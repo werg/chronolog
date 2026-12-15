@@ -1,7 +1,7 @@
 import { perfCounters } from '@chronolog/canonical'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { openWebRtcConnection } from '@chronolog/transport-webrtc'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, type LinkKeys, type LinkParty } from './log-link.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import { connectLogPeer, logPeerSignaling } from './log-rtc.js'
@@ -271,24 +271,24 @@ describe('links between members', () => {
     const page = await meshPage(3)
     // 0 and 2 never link: 1 is between them
     page.network.block('0', '2')
-    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '1|2'])
+    await vi.waitFor(() => expect(page.network.links()).toEqual(['0|1', '1|2']), { timeout: 30_000, interval: 100 })
     const [a, b, c] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
     const got = new Map<string, unknown[]>([['b', []], ['c', []]])
     const stop = new AbortController()
     for (const [name, app] of [['b', b], ['c', c]] as const) void (async () => { for await (const s of app.signals.subscribe({ topics: ['room'], signal: stop.signal })) got.get(name)!.push([s.payload, s.via]) })()
-    for (const app of [b, c]) await expect.poll(() => a.presence.get(app.publicKeyHex)?.topics ?? [], { timeout: 15_000 }).toContain('room')
+    for (const app of [b, c]) await vi.waitFor(() => expect(a.presence.get(app.publicKeyHex)?.topics ?? []).toContain('room'), { timeout: 15_000 })
     const signs = () => perfCounters()['signal.sign:room'] ?? 0
     // Addressed to the linked member: a link frame, no signature
     let before = signs()
     const diag0 = a.signals.diagnostics()
     await a.signals.send('room', 'to b', { to: b.publicKeyHex })
-    await expect.poll(() => got.get('b'), { timeout: 10_000 }).toEqual([['to b', 'peer']])
+    await vi.waitFor(() => expect(got.get('b')).toEqual([['to b', 'peer']]), { timeout: 10_000 })
     expect(signs() - before).toBe(0)
     expect(a.signals.diagnostics().linkOnly - diag0.linkOnly).toBe(1)
     // To the group, which holds c beyond the link: signed once, and forwarded by b
     before = signs()
     await a.signals.send('room', 'to all')
-    await expect.poll(() => got.get('c'), { timeout: 10_000 }).toEqual([['to all', 'peer']])
+    await vi.waitFor(() => expect(got.get('c')).toEqual([['to all', 'peer']]), { timeout: 10_000 })
     expect(got.get('b')).toEqual([['to b', 'peer'], ['to all', 'peer']])
     expect(signs() - before).toBe(1)
     expect(a.signals.diagnostics().signed - diag0.signed).toBe(1)

@@ -1,6 +1,7 @@
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as checkpointInstaller from './log-session-checkpoints.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
 
@@ -141,8 +142,19 @@ describe('history retention', () => {
     atEarly.release()
     expect(expected.n).toEqual({ n: 5 })
 
+    // Materialize the old fold first. Replacing the base must invalidate that fold
+    // even when there were no additional local facts to trim.
+    expect(await count(app)).toBe(5)
+    const forgotten: string[] = []
+    const install = checkpointInstaller.installCheckpoints
+    const installing = vi.spyOn(checkpointInstaller, 'installCheckpoints').mockImplementation((session, candidates, options) =>
+      install({ ...session, forgetFolds(domain) {
+        forgotten.push(domain)
+        session.forgetFolds(domain)
+      } }, candidates, options))
     // It starts again from the newest checkpoint, and the one it leaves still serves its cut
-    await app.caughtUp()
+    try { await app.caughtUp() } finally { installing.mockRestore() }
+    expect(forgotten).toContain('app')
     expect(app.session.checkpointBaseOf('app')?.throughMs).toBe(late!.throughMs)
     expect(await count(app)).toBe(1_010)
     expect(app.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([early!.throughMs])

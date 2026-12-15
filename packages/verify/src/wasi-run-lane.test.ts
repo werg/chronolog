@@ -62,7 +62,7 @@ function workerCode(): string {
     });`
 }
 
-async function fixture(context: TestContext) {
+async function fixture(context: TestContext, onStart?: () => void) {
   clearPureWasiProcV3Memo()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity({ accountId: 'owner' })
@@ -80,7 +80,9 @@ async function fixture(context: TestContext) {
   const counted: typeof node = {
     run: (job, signal) => {
       started++
-      return node.run(job, signal).finally(() => { ended++ })
+      const result = node.run(job, signal)
+      onStart?.()
+      return result.finally(() => { ended++ })
     },
     close: () => { node.close() },
   }
@@ -116,6 +118,15 @@ async function fixture(context: TestContext) {
 
 describe('aborting a one-shot run on a run lane', () => {
   it('stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread', async context => {
+    // Exercise routing and worker termination with finite fuel first. A lost signal on
+    // either path would otherwise strand the test in an uninterruptible spin.
+    const stop = new AbortController()
+    const probe = await fixture(context, () => stop.abort())
+    await expect(probe.run('probe', 2, stop.signal)).rejects.toMatchObject({ name: 'AbortError' })
+    expect(probe.workers()).toEqual({ spawned: 1, terminated: 1 })
+    await probe.app.simulate({ updates: [{ topic: 'tool', command: 'run', input: { key: 'preview', which: 2 } }], signal: new AbortController().signal })
+    expect(probe.lanes()).toEqual({ started: 2, ended: 2 })
+
     const { app, store, run, reopen, lanes, workers } = await fixture(context)
     const content = () => store.keys('cas/')
     const before = await content()

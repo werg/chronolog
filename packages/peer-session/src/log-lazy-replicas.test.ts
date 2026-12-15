@@ -48,7 +48,7 @@ async function page(context: TestContext) {
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device: its own content store, sandbox (its machine runs counted) and, optionally, local store. */
-  const device = async (identity: ReturnType<typeof createLogIdentity>, derive: Derive, store?: { bytes: BytesStore; cas: ContentAddressedStore }) => {
+  const device = async (identity: ReturnType<typeof createLogIdentity>, derive: Derive, store?: { bytes: BytesStore; cas: ContentAddressedStore }, afterBoot?: (session: LogSession) => void) => {
     const sandbox = new QuickJsSandbox()
     sandboxes.push(sandbox)
     const run = sandbox.invoke.bind(sandbox)
@@ -64,6 +64,7 @@ async function page(context: TestContext) {
     const session = await LogSession.open({ logId, domains, identity, host, now, modules: { cas, sandbox, derive },
       ...(store !== undefined ? { store: store.bytes } : {}) })
     await session.bootFromHost()
+    afterBoot?.(session)
     await session.syncWithHost()
     return { session, cas, runs, reduced }
   }
@@ -157,8 +158,8 @@ describe('lazy replicas', () => {
     await write(a.session, 'calc', 'x', 3)
     await b.session.syncWithHost()
     expect(b.session.interruptedFolds.get('d')?.reason).toBe('derivation-pending')
-    const simulated = await b.session.simulateCommand({ domain: 'd', parts: [{ topic: 'plain', command: 'run', input: { key: 'w', n: 9 } }] })
-    expect(simulated.topicStates).toEqual({ plain: { y: 56, w: 9 } })
+    const simulation = b.session.simulateCommand({ domain: 'd', parts: [{ topic: 'plain', command: 'run', input: { key: 'w', n: 9 } }] })
+    await expect(simulation.then(r => r.topicStates)).resolves.toEqual({ plain: { y: 56, w: 9 } })
     expect(inputs(b.runs)).toEqual([run(3, 12), run(9, 0)])
     expect(b.session.interruptedFolds.has('d')).toBe(false)
 
@@ -166,7 +167,7 @@ describe('lazy replicas', () => {
     await write(a.session, 'calc', 'x', 5)
     await b.session.syncWithHost()
     expect(b.session.interruptedFolds.get('d')?.reason).toBe('derivation-pending')
-    await write(b.session, 'plain', 'z', 4, true)
+    await expect(write(b.session, 'plain', 'z', 4, true)).resolves.toEqual(expect.any(String))
     expect(inputs(b.runs)).toEqual([run(3, 12), run(9, 0), run(5, 123), run(4, 0)])
     expect(await states(b.session)).toEqual([{ x: 1235 }, { y: 56, z: 4 }])
     expect(b.session.interruptedFolds.has('d')).toBe(false)
@@ -216,7 +217,10 @@ describe('lazy replicas', () => {
     expect(await states(c.session)).toEqual(await states(a.session))
 
     // No grace: it runs at once
-    const e = await device(await writer('erin'), { policy: TRUST, deferUnclaimedMs: 0 })
+    const e = await device(await writer('erin'), { policy: TRUST, deferUnclaimedMs: 0 }, undefined, session => {
+      // A subsequent sync can discharge even a mistaken zero-length deferral.
+      expect(session.pendingDerivations('d')).toEqual([])
+    })
     expect(e.runs).toHaveLength(2)
     expect(e.session.interruptedFolds.has('d')).toBe(false)
   }, 60_000)
@@ -320,7 +324,9 @@ describe('lazy replicas', () => {
     const b = await device(createLogIdentity(), { policy: TRUST })
     expect(await b.session.query('d', 'files', null)).toEqual({ one: casRef(one), two: casRef(two) })
     expect([await b.cas.get(one, 'public'), await b.cas.get(two, 'public')]).toEqual([null, null])
-    const read = JSON.parse(await b.session.query('d', 'files', 'one') as string) as { bytesHex: string }
+    const result = b.session.query('d', 'files', 'one')
+    await expect(result).resolves.toEqual(expect.any(String))
+    const read = JSON.parse(await result as string) as { bytesHex: string }
     expect(read.bytesHex).toBe(Buffer.from('one'.repeat(2000)).toString('hex'))
     expect(await b.cas.get(one, 'public')).not.toBeNull()
     expect(await b.cas.get(two, 'public')).toBeNull()
@@ -383,10 +389,8 @@ describe('lazy replicas', () => {
     context.onTestFinished(() => requests.mockRestore())
     // A closure fetch of the tree and a fetch of the root alone, at once: the second joins the first,
     // whose answer carries the leaves too, which the second did not ask for and must not be handed
-    const [whole, alone] = await Promise.all([b.session.fetchContent([root]), b.session.fetchContent([root], undefined, { links: false })])
+    await expect(Promise.all([b.session.fetchContent([root]), b.session.fetchContent([root], undefined, { links: false })])).resolves.toEqual([4, 1])
     expect(requests).toHaveBeenCalledTimes(1)
-    expect(whole).toBe(4)
-    expect(alone).toBe(1)
     for (const hash of [root, ...leaves]) expect(await b.cas.get(hash, 'public')).not.toBeNull()
   }, 60_000)
 

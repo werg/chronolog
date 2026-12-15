@@ -140,7 +140,7 @@ describe('one-shot builds', () => {
     // Another device's build, which this one never received.
     builds.kept.set(key, `cas:sha256-${'ab'.repeat(32)}`)
     resetPerfCounters()
-    expect(await runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), counter, { builds })).toEqual(plain)
+    await expect(runOf(new ContentAddressedStore({ store: new MemoryBytesStore() }), counter, { builds })).resolves.toEqual(plain)
     expect(perfCounters()['wasi-proc-v3.build-taken']).toBeUndefined()
     expect(builds.builtKeys).toEqual([key])
     expect(builds.kept.get(key)).not.toBe(`cas:sha256-${'ab'.repeat(32)}`)
@@ -152,7 +152,7 @@ describe('one-shot builds', () => {
     const partial = new ContentAddressedStore({ store: new MemoryBytesStore() })
     expect(await partial.put(root.bytes, root.links, 'public')).toBe(hash)
     builds.kept.set(key, casRef(hash))
-    expect(await runOf(partial, counter, { builds })).toEqual(plain)
+    await expect(runOf(partial, counter, { builds })).resolves.toEqual(plain)
     expect(builds.kept.get(key)).not.toBe(casRef(hash))
   })
 

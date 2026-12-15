@@ -117,12 +117,19 @@ export default {
   const withheld = new Set<string>()
   type Request = (typeof requests)[number]
   const gate = { armed: null as ((r: Request) => boolean) | null, held: false, release: () => {}, arm(which: (r: Request) => boolean) { this.armed = which } }
+  // Lose one speculative request before it reaches the host. Count the
+  // fallback requests separately from that failed transport attempt.
+  const loss = { matches: (_r: Request) => false, dropped: 0 }
   const counted = new Proxy(host, {
     get(target, key) {
       const value = Reflect.get(target, key) as unknown
       if (key !== 'getContent') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
       return async (...args: Parameters<LogService['getContent']>) => {
         const request = { hashes: [...args[1]], closure: args[2]?.closure === true, bytes: 0, got: [] as readonly string[] }
+        if (loss.dropped === 0 && loss.matches(request)) {
+          loss.dropped++
+          throw new Error('test: lost prefetch')
+        }
         requests.push(request)
         if (gate.armed?.(request) === true) {
           gate.armed = null
@@ -148,7 +155,7 @@ export default {
     if (options.sync !== false) await reader.sync()
     return reader
   }
-  return { writer, image: image.slice('cas:sha256-'.length), program, drive, expected, cold, requests, gate, withheld, packages, unread, libraries, libraryRoots }
+  return { writer, image: image.slice('cas:sha256-'.length), program, drive, expected, cold, requests, gate, loss, withheld, packages, unread, libraries, libraryRoots }
 }
 
 const fetched = (requests: readonly { readonly got: readonly string[] }[]) => new Set(requests.flatMap(r => r.got))
@@ -212,11 +219,12 @@ async function whileProgramWaits(
 }
 
 describe('a run\'s package faults', () => {
-  it('a cold run that stats every package\'s library asks once for the package roots, alone, and then for nothing of theirs', async context => {
-    const { expected, cold, requests, packages, unread, libraries } = await packageLog(context,
+  for (const drop of [false, true]) it((drop ? '' : 'prefetched: ') + 'a cold run that stats every package\'s library asks once for the package roots, alone, and then for nothing of theirs', async context => {
+    const { expected, cold, requests, packages, unread, libraries, loss } = await packageLog(context,
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
     expect(expected).toMatchObject({ exitCode: 0 })
     expect((expected as { last: string }).last.split('\n').filter(line => line.includes('dir=true'))).toHaveLength(PACKAGES)
+    if (drop) loss.matches = r => r.hashes.includes(packages.lib0!.slice('cas:sha256-'.length))
     const reader = await cold()
     // The output and the fuel of the run with everything held
     expect(await reader.query('tool', null)).toEqual(expected)
@@ -231,6 +239,7 @@ describe('a run\'s package faults', () => {
     expect(overlap(got, unread)).toEqual([])
     for (const tree of libraries.values()) expect(overlap(got, tree)).toEqual([])
     expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
+    expect(loss.dropped).toBe(Number(drop))
   }, 60_000)
 
   it('a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library\'s files', async context => {
@@ -257,9 +266,10 @@ describe('a run\'s package faults', () => {
     expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
   }, 60_000)
 
-  it('a run\'s fetch of package roots joins an idle prefetch of one already in flight, which goes on afterwards', async context => {
-    const { expected, cold, requests, gate, packages, unread } = await packageLog(context,
+  for (const drop of [false, true]) it((drop ? '' : 'prefetched: ') + 'a run\'s fetch of package roots joins an idle prefetch of one already in flight, which goes on afterwards', async context => {
+    const { expected, cold, requests, gate, packages, unread, loss } = await packageLog(context,
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
+    if (drop) loss.matches = r => !r.closure && r.hashes.includes(packages.lib1!.slice('cas:sha256-'.length))
     const tasks: (() => void)[] = []
     const reader = await cold({ sync: false, idlePrefetch: { schedule: work => { tasks.push(work) }, saveData: false, storageFree: async () => undefined } })
     const roots = Object.values(packages).map(ref => ref.slice('cas:sha256-'.length))
@@ -290,10 +300,11 @@ describe('a run\'s package faults', () => {
       for (const h of unread) if (requests.some(r => r.got.includes(h))) return
       throw new Error('the prefetch did not go on')
     }, { timeout: 10_000, interval: 50 })
+    expect(loss.dropped).toBe(Number(drop))
   }, 60_000)
 
-  it('a cold scratchpad\'s run fetches the image node alone, into the scratchpad, and no node of a package it does not read', async context => {
-    const { writer, image, cold, requests, unread, libraries } = await packageLog(context,
+  for (const drop of [false, true]) it((drop ? '' : 'prefetched: ') + 'a cold scratchpad\'s run fetches the image node alone, into the scratchpad, and no node of a package it does not read', async context => {
+    const { writer, image, cold, requests, unread, libraries, loss } = await packageLog(context,
       names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])], { write: false })
     const submission = { updates: [{ topic: 'tool', command: 'run', input: {} }] }
     // What the run gives where everything is held
@@ -304,6 +315,7 @@ describe('a run\'s package faults', () => {
     expect(expected).toMatchObject({ exitCode: 0 })
     // A replica that holds the log's bindings and none of the image runs it in a scratchpad
     const reader = await cold()
+    if (drop) loss.matches = r => r.hashes.includes(image)
     requests.length = 0
     const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
     context.onTestFinished(() => scratch.close())
@@ -317,6 +329,7 @@ describe('a run\'s package faults', () => {
     expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
     // All it fetched went into the scratchpad: the replica's own store holds none of it
     for (const h of got) expect(await reader.cas.get(h, 'public')).toBeNull()
+    expect(loss.dropped).toBe(Number(drop))
   }, 60_000)
 
   it('a cold scratchpad\'s run fetches a library it reads whole in one closure answer, into the scratchpad alone', async context => {

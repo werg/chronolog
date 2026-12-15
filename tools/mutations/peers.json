@@ -149,7 +149,7 @@
     "find": "    this.#routeDigests.set(digest, member)\n    this.presence.linksChanged()",
     "replace": "    this.#routeDigests.set(digest, member)\n    this.presence.changed()",
     "suite": "packages/peer-session/src/log-signals.test.ts",
-    "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
+    "test": "a member whose link to the author just closed hears its presence from the others, though its presence still declares that link"
   },
   {
     "id": "peers-presence-forward-unpruned",
@@ -157,7 +157,7 @@
     "find": "      if (claimed.length > 0) { this.#holdBack(member, frame, claimed); continue }\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
-    "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
+    "test": "a member whose link to the author just closed hears its presence from the others, though its presence still declares that link"
   },
   {
     "id": "peers-presence-overpruned",
@@ -514,8 +514,8 @@
   {
     "id": "peers-device-signals-for-unsigned-guest",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "    return guestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())",
-    "replace": "    return opensWrites(regs)",
+    "find": "import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, guestMaySignal,",
+    "replace": "import { opensWrites } from './datalog-authority.js'\nconst guestMaySignal = (regs: Parameters<typeof opensWrites>[0], ..._args: unknown[]) => opensWrites(regs)\nimport { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf,",
     "suite": "packages/verify/src/log-guest-signals.test.ts",
     "test": "a signed-in guest whose accepted fact carried a valid sign-in uses signals for that sign-in's window, on the relay and on a member's device"
   },
@@ -1053,7 +1053,7 @@
     "find": "if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#kick(0); return }",
     "replace": "if (entries === null) { this.#kick(0); return }",
     "suite": "packages/peer-session/src/log-signals.test.ts",
-    "test": "a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds"
+    "test": "a linked member syncs on a notice of a fact it does not hold, though a link brought other news at the same time"
   },
   {
     "id": "peers-notice-plain-ids",

@@ -166,6 +166,7 @@ describe('lazy Wasm memory (docs/LAZY_MEMORY.md, B)', () => {
   it('records the pages a quantum filled or wrote as advice outside its output', async () => {
     const s = await setup('fuel')
     const lazy = await s.run(new ContentAddressedStore({ store: s.store }), { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] })
+    expect(lazy.workingSet).toBeDefined()
     const set = lazy.workingSet!
     expect(set.from).toBe((await checkpointMemoryRoot(s.cas, s.checkpoint)).slice('cas:sha256-'.length))
     expect(set.to).toEqual([(lazy.output.memoryRoot as string).slice('cas:sha256-'.length)])
@@ -433,10 +434,12 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
         } catch (err) {
           if (err instanceof MissingDependencyError) await copy([err.hash])
           else if (err instanceof FoldInterruptedError && err.reason === 'missing-content') await copy(err.missing)
-          else throw err
+          else if (err instanceof Error && err.message === 'WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED') {
+            expect.fail('a replica with every requested page available must make progress within the quantum attempt limit')
+          } else throw err
         }
       }
-      throw new Error('too many faults')
+      expect.fail('a lazy replica must resume in fewer than 256 dependency faults')
     }
     return { cas, t, counts, usage, resolve, copy }
   }

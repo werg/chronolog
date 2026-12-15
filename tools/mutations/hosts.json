@@ -401,9 +401,9 @@
   },
   {
     "id": "hosts-worker-working-sets-dropped",
-    "source": "packages/materializer/src/reducer-worker.ts",
-    "find": "reads: [...reads], ...takeWorkingSets(id), perf, ...(report",
-    "replace": "reads: [...reads], perf, ...(report",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "settle(input.cas, reply, input.onCasRead, input.onMachineWorkingSets)",
+    "replace": "settle(input.cas, reply, input.onCasRead, undefined)",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a machine run on a worker reports the pages it touched, as in process: the same answer and the same advice"
   }

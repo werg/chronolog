@@ -169,20 +169,20 @@ describe('signals on the mesh and the relay', () => {
     // 1 runs 47 s ahead and 2 runs 47 s behind (as a device with a wrong clock): beyond the 30 s
     // a frame may be issued ahead of its receiver, and beyond the 30 s a frame lives
     const page = await meshPage(3, { clockOffsetsMs: [0, 47_000, -47_000] })
-    await expect.poll(() => page.network.links(), { timeout: 60_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
+    await vi.waitFor(() => expect(page.network.links()).toEqual(['0|1', '0|2', '1|2']), { timeout: 60_000, interval: 100 })
     const apps = page.apps
     // The mesh already started presence. Send a fresh frame across the established
     // links so a cached announcement from the relay cannot satisfy this check.
     await Promise.all(apps.map(app => app.presence.set('linked')))
     for (const app of apps) for (const other of apps) if (other !== app) {
-      await expect.poll(() => app.presence.get(other.publicKeyHex), { timeout: 15_000 }).toMatchObject({ online: true, state: 'linked' })
+      await vi.waitFor(() => expect(app.presence.get(other.publicKeyHex)).toMatchObject({ online: true, state: 'linked' }), { timeout: 15_000 })
     }
     const got = apps.map(() => [] as unknown[])
     const stop = new AbortController()
     for (const [i, app] of apps.entries()) void (async () => { for await (const s of app.signals.subscribe({ topics: ['room'], signal: stop.signal })) got[i]!.push(s.payload) })()
-    for (const app of apps) for (const other of apps) await expect.poll(() => app.presence.get(other.publicKeyHex)?.topics ?? ['room'], { timeout: 10_000 }).toContain('room')
+    for (const app of apps) for (const other of apps) await vi.waitFor(() => expect(app.presence.get(other.publicKeyHex)?.topics ?? ['room']).toContain('room'), { timeout: 10_000 })
     for (const [i, app] of apps.entries()) await app.signals.send('room', `from ${i}`)
-    await expect.poll(() => got.map(list => [...list].sort()), { timeout: 10_000 }).toEqual([['from 1', 'from 2'], ['from 0', 'from 2'], ['from 0', 'from 1']])
+    await vi.waitFor(() => expect(got.map(list => [...list].sort())).toEqual([['from 1', 'from 2'], ['from 0', 'from 2'], ['from 0', 'from 1']]), { timeout: 10_000 })
     // None of their frames was dropped as expired
     expect(apps.every(app => app.signals.diagnostics().dropped.expired === 0)).toBe(true)
     stop.abort()
@@ -248,9 +248,9 @@ describe('signals on the mesh and the relay', () => {
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     a.presence.start()
     b.presence.start()
-    await expect.poll(() => a.presence.get(b.publicKeyHex)?.online ?? false, { timeout: 10_000 }).toBe(true)
+    await vi.waitFor(() => expect(a.presence.get(b.publicKeyHex)?.online ?? false).toBe(true), { timeout: 10_000 })
     await b.close()
-    await expect.poll(() => a.presence.list().filter(e => e.device !== a.publicKeyHex), { timeout: 10_000 }).toEqual([])
+    await vi.waitFor(() => expect(a.presence.list().filter(e => e.device !== a.publicKeyHex)).toEqual([]), { timeout: 10_000 })
     // Alone: refreshes (every 500 ms here) go nowhere, the relay included
     const alone = a.signals.diagnostics().relayed
     await new Promise(resolve => setTimeout(resolve, 3_000))
@@ -258,8 +258,8 @@ describe('signals on the mesh and the relay', () => {
     // A newcomer announces itself through the relay and hears the member answer
     const c = await page.open(1, false)
     c.presence.start()
-    await expect.poll(() => c.presence.get(a.publicKeyHex)?.online ?? false, { timeout: 5_000 }).toBe(true)
-    await expect.poll(() => a.presence.get(c.publicKeyHex)?.online ?? false, { timeout: 5_000 }).toBe(true)
+    await vi.waitFor(() => expect(c.presence.get(a.publicKeyHex)?.online ?? false).toBe(true), { timeout: 5_000 })
+    await vi.waitFor(() => expect(a.presence.get(c.publicKeyHex)?.online ?? false).toBe(true), { timeout: 5_000 })
     expect(a.signals.diagnostics().relayed).toBeGreaterThan(alone)
   }, 60_000)
 
@@ -268,7 +268,7 @@ describe('signals on the mesh and the relay', () => {
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     await b.close()
     a.presence.start()
-    await expect.poll(() => a.signals.diagnostics().relayed, { timeout: 5_000 }).toBe(1)
+    await vi.waitFor(() => expect(a.signals.diagnostics().relayed).toBe(1), { timeout: 5_000 })
     // The member refreshes every 20 s, and its announcement left the relay's ring long ago (here:
     // the newcomer is handed nothing sent before it came); the newcomer's announcement brings its answer now
     const since = Date.now()
@@ -320,7 +320,7 @@ describe('signals on the mesh and the relay', () => {
     // The reader cannot pull: each sync it tries is counted as refused
     page.gates[2]!.paused = true
     await page.apps[1]!.write('feed', 'add', 'over the links')
-    await expect.poll(feed, { timeout: 10_000 }).toBe(1)
+    await vi.waitFor(async () => expect(await feed()).toBe(1), { timeout: 10_000 })
     await new Promise(resolve => setTimeout(resolve, 4_000))
     expect(page.gates[2]!.refused).toBe(0)
     // A writer with no links: only the service has its write, and the notice is the reader's one news of it
@@ -330,7 +330,7 @@ describe('signals on the mesh and the relay', () => {
     const syncs = vi.spyOn(reader.session, 'syncWithHost')
     await outside.write('feed', 'add', 'from outside the mesh')
     await outside.sync()
-    await expect.poll(feed, { timeout: 10_000 }).toBe(2)
+    await vi.waitFor(async () => expect(await feed()).toBe(2), { timeout: 10_000 })
     expect(syncs).toHaveBeenCalled()
   }, 120_000)
 
@@ -348,7 +348,7 @@ describe('signals on the mesh and the relay', () => {
       return submit(...args)
     })
     await page.apps[1]!.write('notes', 'add', { text: 'over the links' })
-    await expect.poll(async () => (await reader.query<unknown[]>('notes', null)).length, { timeout: 10_000 }).toBe(1)
+    await vi.waitFor(async () => expect((await reader.query<unknown[]>('notes', null)).length).toBe(1), { timeout: 10_000 })
     await new Promise(resolve => setTimeout(resolve, 4_000))
     expect(page.gates[2]!.refused).toBe(0)
   }, 120_000)
@@ -363,8 +363,8 @@ describe('signals on the mesh and the relay', () => {
     // Nobody awaits the outcome (an app reads it as it shows it): only the service's notices bring
     // its statements. A statement names no entry, and no link brings one neither member pulled:
     // the notice must still bring them, not a sync ten minutes on
-    await expect.poll(async () => (await op.inspect()).finalized, { timeout: 10_000, interval: 200 }).toBe(true)
-    await expect.poll(() => reader.session.finality('feed').finalCount, { timeout: 10_000, interval: 200 }).toBeGreaterThanOrEqual(1)
+    await vi.waitFor(async () => expect((await op.inspect()).finalized).toBe(true), { timeout: 10_000, interval: 200 })
+    await vi.waitFor(() => expect(reader.session.finality('feed').finalCount).toBeGreaterThanOrEqual(1), { timeout: 10_000, interval: 200 })
   }, 120_000)
 
   it('a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds', async () => {
@@ -382,7 +382,7 @@ describe('signals on the mesh and the relay', () => {
     await outside.write('feed', 'add', 'only on the service')
     // The link carried the first; the second is named by the notice and held by no link: fetched
     // now, not at a sync ten minutes on
-    await expect.poll(feed, { timeout: 8_000 }).toEqual(expect.arrayContaining(['over the link', 'only on the service']))
+    await vi.waitFor(async () => expect(await feed()).toEqual(expect.arrayContaining(['over the link', 'only on the service'])), { timeout: 8_000 })
   }, 120_000)
 
   it('a change notice names entries by opaque tags: a guest learns no private domain, entry id or private write count, and a member holds the tags of what it took', async () => {
@@ -455,7 +455,7 @@ describe('signals on the mesh and the relay', () => {
     const outside = await page.open(3, false)
     await Promise.all([page.apps[1]!.write('feed', 'add', 'over the links'), outside.write('feed', 'add', 'from outside the mesh')])
     await outside.sync()
-    await expect.poll(feed, { timeout: 10_000 }).toBe(2)
+    await vi.waitFor(async () => expect(await feed()).toBe(2), { timeout: 10_000 })
   }, 120_000)
 
   it('announces its presence again through the relay when the stream comes back after a drop, and not while it stays up', async () => {

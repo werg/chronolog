@@ -72,7 +72,7 @@ async function until(ready: () => boolean | Promise<boolean>): Promise<void> {
     if (await ready()) return
     await new Promise(resolve => setTimeout(resolve, 25))
   }
-  throw new Error('TIMEOUT')
+  expect(await ready()).toBe(true)
 }
 
 /** The keys of writes the device still follows. */

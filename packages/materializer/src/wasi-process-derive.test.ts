@@ -1,3 +1,4 @@
+import { params, sandbox, setup } from './wasi-process-derive-fixture.js'
 import { describe, expect, it, vi } from 'vitest'
 import { CanonicalError, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -7,7 +8,7 @@ import { createWasiProcessRunner } from './wasi-process-runner.js'
 import { compileWasiProcessModule, runWasiProcess } from './wasi-cas-runner.js'
 import { evaluateDerivation } from './derivation.js'
 import {
-  WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
+  WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
   readWasiProcessDescriptor, type WasiProcessDerivationOutput,
 } from './wasi-process-derivation.js'
 import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildManyPageHandlesWasiProcWasm, buildTestWasiProcWasm, buildWasiImportCallWasm } from './wasi-process-test-fixture.js'
@@ -15,22 +16,6 @@ import { MissingDependencyError } from './sandbox-errors.js'
 import { WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
 
 const signer = '1'.repeat(64)
-const sandbox = { invoke: async (): Promise<never> => { throw new Error('WASI must use the standard runner, not a machine host') } }
-const params = { args: ['echo'], env: { LANG: 'C' }, intentId: 'invocation-1', authorTimestampMs: 42, pageRoots: [] }
-
-async function setup(wasm = buildInvocationWasiProcWasm(7), maxFuel = 1_000_000, maxMemoryBytes = 1024 * 1024) {
-  const store = new MemoryBytesStore()
-  const cas = new ContentAddressedStore({ store })
-  const program = await putBlobDag(cas, wasm, 'public')
-  const fn = await putWasiProcessDescriptor(cas, {
-    format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: `cas:sha256-${program.hash}`,
-    maxMemoryBytes, maxFuel,
-  })
-  const stdin = await putBlobDag(cas, utf8('native reducer input'), 'public')
-  const request = { fn, inputs: { inputs: { stdin: `cas:sha256-${stdin.hash}` }, params }, context: { version: 1 } }
-  const table = new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' } })
-  return { store, cas, fn, request, table }
-}
 
 describe('WASI processes inside the reducer derivation table', () => {
   it('requires a separately pinned runtime for a legacy process descriptor', async () => {
@@ -377,20 +362,6 @@ describe('WASI processes inside the reducer derivation table', () => {
       await expect(table.resolve(env.request)).rejects.toThrow('linker unavailable')
       expect(table.known(env.request)).toBeUndefined()
     } finally { link.mockRestore() }
-  })
-
-  it('tables on one thread share the runner but each reads only its own store', async () => {
-    const a = await setup()
-    await a.table.resolve(a.request)
-    expect(a.table.known(a.request)?.output).toMatchObject({ exitCode: 7 })
-    // Another log's store: its input exists only there, so a run that read through the first
-    // table's store would miss it
-    const b = await setup()
-    const stdin = await putBlobDag(b.cas, utf8('only in the second store'), 'public')
-    expect(await a.cas.get(stdin.hash, 'public')).toBeNull()
-    const request = { ...b.request, inputs: { ...b.request.inputs, inputs: { stdin: `cas:sha256-${stdin.hash}` } } }
-    expect(await b.table.resolve(request).then(() => null, (error: unknown) => String(error))).toBeNull()
-    expect(b.table.known(request)?.output).toMatchObject({ exitCode: 7 })
   })
 
   it('cannot turn backend exception text into a deterministic image-limit refusal', async () => {

@@ -89,9 +89,15 @@ const outcome = (run: () => number): number | string => {
   try { return run() } catch (error) { return error instanceof WebAssembly.RuntimeError ? 'trap' : 'exception' }
 }
 
+function lowerValid(...args: Parameters<typeof lowerWasmExceptions>) {
+  let lowered!: ReturnType<typeof lowerWasmExceptions>
+  expect(() => { lowered = lowerWasmExceptions(...args) }).not.toThrow()
+  return lowered
+}
+
 describe('lowering Wasm exceptions', () => {
   it('handles both forms as the engine does, and traps where an exception would escape', () => {
-    const lowered = lowerWasmExceptions(program)
+    const lowered = lowerValid(program)
     const native = instance(program), plain = instance(lowered)
     const results = (exports: Exports) => ['standard', 'indirect', 'reference', 'legacy', 'delegated', 'uncaught'].map(name =>
       [0, 1, 2, 5].map(x => outcome(() => exports[name]!(x))))
@@ -112,7 +118,7 @@ describe('lowering Wasm exceptions', () => {
     expect(outcome(() => native.null_reference!())).toBe('trap')
     // A literal null exnref (binaryen types it noexnref, which V8 before Node 24 refuses as
     // throw_ref's operand) lowers to plain Wasm that V8 compiles, and traps as the engine would
-    const literal = lowerWasmExceptions(wasm('(module (tag) (func (export "f") (result i32) (throw_ref (ref.null exn))))'))
+    const literal = lowerValid(wasm('(module (tag) (func (export "f") (result i32) (throw_ref (ref.null exn))))'))
     expect(outcome(() => instance(literal).f!())).toBe('trap')
     // The result is plain Wasm: metering admits it without the exception profile.
     expect(() => instrumentWasmModule(program)).toThrow('WASM_MODULE_REJECTED')
@@ -121,7 +127,7 @@ describe('lowering Wasm exceptions', () => {
 
   it('lowers a C++ program from wasi-sdk 34, which mixes both forms, and leaves one without exceptions alone', () => {
     const cxx = readFileSync(new URL('./fixtures/cxx-exceptions/main.wasm', import.meta.url))
-    const lowered = lowerWasmExceptions(cxx)
+    const lowered = lowerValid(cxx)
     expect(WebAssembly.Module.exports(new WebAssembly.Module(lowered as Uint8Array<ArrayBuffer>)).map(e => e.name)).toEqual(['memory', '_start'])
     expect(() => instrumentWasmModule(lowered, { allowWasiImports: true, memoryMaxBytes: 1 << 20 })).not.toThrow()
     const plain = wasm('(module (func (export "f") (result i32) (i32.const 1)))')
@@ -158,7 +164,7 @@ describe('lowering Wasm exceptions', () => {
       (func (export "big") (param $x i32) (result i32) ${body} (local.get $x)))`)
     const before = wasmFunctionCost(source, 3)!
     expect(before.blocks).toBe(pads)
-    const lowered = lowerWasmExceptions(source)
+    const lowered = lowerValid(source)
     const after = wasmFunctionCost(lowered, 3)!
     // One handle for the tries (one open at a time), the scratch local and the parameter
     expect(after.locals).toBeLessThanOrEqual(before.locals + 2)
@@ -177,11 +183,11 @@ describe('lowering Wasm exceptions', () => {
     expect([0, 1, 5].map(x => native.nested!(x))).toEqual([0, 1, 3005])
     // (in an instance of its own: a trap ends a run, and leaves the exception in flight)
     const fresh = instance(lowered)
-    expect([0, 1, 5].map(x => fresh.nested!(x)), 'the handler\'s own exception is rethrown').toEqual([0, 1, 3005])
+    expect([0, 1, 5].map(x => outcome(() => fresh.nested!(x))), 'the handler\'s own exception is rethrown').toEqual([0, 1, 3005])
   })
 
   it('moves a side module\'s own globals past the in-flight exception it imports, and copies every other instruction as it is', () => {
-    const side = lowerWasmExceptions(wasm(`(module
+    const side = lowerValid(wasm(`(module
       (import "env" "g" (global $g i32))
       (global $d (mut i32) (i32.const 42))
       (func (export "own") (result i32) (global.set $d (i32.add (global.get $d) (i32.const 1))) (global.get $d))

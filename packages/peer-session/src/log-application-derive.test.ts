@@ -159,6 +159,13 @@ describe('application submissions with same-fact derivation claims', () => {
     await app.simulate({ updates: updates('one') })
     expect(await (await app.submit({ updates: updates('two') })).finalized()).toMatchObject({ outcome: 'accepted' })
     expect(run).toHaveBeenCalledTimes(6)
+
+    // Reserving a later time on the session leaves the application simulation in place.
+    // Even an identical submit must now choose a fresh operation and time.
+    const reserved = await app.simulate({ updates: updates('reserved') })
+    app.session.nextAuthorTime('os')
+    expect(await (await app.submit({ updates: updates('reserved') })).finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await app.operations.get(reserved.operationId!)).toBeNull()
   })
 
   it('refuses evidence that would change the invocation, without recording a fact or consuming the operation ID', async context => {

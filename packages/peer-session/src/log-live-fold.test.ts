@@ -259,7 +259,11 @@ describe('the live fold goes on from itself', () => {
     const bindTime = Math.max(...[...app.session.authority!.facts().values()].map(f => f.authorTime ?? 0))
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
     expect([...bound.values()].some(b => b.topic === 'ledger')).toBe(true)
+    // A live engine holding the newer binding cannot append this older write.
+    // Rebuilding later would mask an incorrect append at the time of writing.
+    const appended = counter('appended')
     await app.write('ledger', 'add', { v: 5 }, { authorTimeMs: tip + STEP_MS / 2 })
+    expect(counter('appended')).toBe(appended)
     // A time asked for before the other topic's binding: every fold would refuse it
     // (TOPIC_UNBOUND_AT_TIME), so the write is refused at once
     await expect(app.write('extra', 'add', { v: 5 }, { authorTimeMs: tip + STEP_MS / 2 + 1 })).rejects.toThrow(/AUTHOR_TIME_BEFORE_BINDING/u)

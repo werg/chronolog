@@ -237,6 +237,7 @@ describe('a proved drive, pipe and child-process run', () => {
     // The package names a module this replica does not hold: binding a proof needs only its name
     const absent = 'ab'.repeat(32)
     const pkg = await putPackageDag(cas, { runtime: 'wasi-proc-v3', fileRefs: { 'bin/tool.wasm': casRef(absent) }, tool: { bin: { tool: 'bin/tool.wasm' }, env: { MODE: 'x' } } }, 'public')
+    expect(() => resolveExecutableIdentity(cas, pkg.ref, 'public', 'tool')).not.toThrow()
     expect(resolveExecutableIdentity(cas, pkg.ref, 'public', 'tool')).toEqual({ wasmHash: absent, toolEnv: { MODE: 'x' } })
     expect(() => resolveExecutableWasm(cas, pkg.ref, 'public', 'tool')).toThrow()
     // A raw module of three chunks with only its root and first chunk here
@@ -307,7 +308,9 @@ describe('a proved drive, pipe and child-process run', () => {
     expect(loads).toBe(0)
     // The first call loads it once; the run starts again and answers as an eager run does, fuel included
     const verify = await put('verify')
-    const lazy = await run(verify, loader)
+    const pending = run(verify, loader)
+    await expect(pending).resolves.toMatchObject({ output: { exitCode: 0 } })
+    const lazy = await pending
     expect(loads).toBe(1)
     expect(lazy).toEqual(await run(verify, { verifierWasm }))
     expect(lazy.output).toMatchObject({ exitCode: 0 })
@@ -325,8 +328,9 @@ describe('a proved drive, pipe and child-process run', () => {
     const zkRun = (args: string[], options: { zkVerifier?: { verifierWasm: Uint8Array } } = {}) => executeWasiProcV3({
       cas: st.cas, descriptor, inputs: { args: ['zk', 'verify', '-', ...args], stdin: bundle }, context: {}, partition: 'public', ...options,
     })
-    const native = await zkRun(['--print'], { zkVerifier: { verifierWasm } })
-    expect(native.output).toMatchObject({ exitCode: 0 })
+    const verification = zkRun(['--print'], { zkVerifier: { verifierWasm } })
+    await expect(verification).resolves.toMatchObject({ output: { exitCode: 0 } })
+    const native = await verification
     const out = native.output as { exitCode: number; stdout: string }
     expect(out.exitCode).toBe(0)
     expect(out.stdout).toContain('verified {"format":"chronolog-wasi-process-run/v2"')

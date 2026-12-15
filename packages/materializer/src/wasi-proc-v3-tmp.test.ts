@@ -228,6 +228,7 @@ describe('a resident process\'s /tmp', () => {
     expect(first.commands ?? []).toEqual([])
     // The checkpoint links /tmp; the file's bytes are a blob of it, not inline in the host state
     const ckpt = await checkpointOf(cas, first.checkpointRoot!)
+    expect(ckpt.tmpRoot).toBeDefined()
     expect(ckpt.tmpRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
     const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { format: string; dirs: unknown[]; files: [string, number, string, number][] }
     expect(tmp).toMatchObject({ format: PROC_TMP_FORMAT, dirs: [['/d', expect.any(Number)]], files: [['/d/x', expect.any(Number), expect.any(String), 9]] })
@@ -364,6 +365,7 @@ describe('a resident process\'s /tmp', () => {
     const { cas, run } = await setup()
     const first = await run()
     const ckpt = await checkpointOf(cas, first.checkpointRoot!)
+    expect(ckpt.tmpRoot).toBeDefined()
     const tmp = JSON.parse(decodeUtf8((await cas.get(ckpt.tmpRoot!.slice('cas:sha256-'.length), 'public'))!.bytes)) as { files: [string, number, string, number][] }
     const blob = await putBlobDag(cas, utf8('hello tmp'), 'public')
     const forge = async (node: Record<string, JsonValue>, links = [blob.hash]) => {

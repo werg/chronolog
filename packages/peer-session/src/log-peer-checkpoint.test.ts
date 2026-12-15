@@ -2,7 +2,7 @@ import { concatBytes, perfCounters, resetPerfCounters } from '@chronolog/canonic
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { MemoryBytesStore } from '@chronolog/records'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { BlobReference } from './content-bytes.js'
 import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -68,12 +68,12 @@ describe('checkpoints from peers', () => {
     const joiner = await coldJoin(page)
     // Its boot was refused: whatever it holds came over the link
     expect(page.gates[1]!.refused).toBeGreaterThan(0)
-    await expect.poll(() => joiner.session.checkpointBaseOf('feed') !== undefined && joiner.session.checkpointBaseOf('secret') !== undefined, { timeout: 30_000, interval: 100 }).toBe(true)
+    await vi.waitFor(() => expect(joiner.session.checkpointBaseOf('feed') !== undefined && joiner.session.checkpointBaseOf('secret') !== undefined).toBe(true), { timeout: 30_000, interval: 100 })
     expect([...joiner.checkpointNotes]).toEqual([])
     expect(joiner.session.checkpointBaseOf('feed')?.entryCount).toBe(40)
     expect(joiner.session.checkpointBaseOf('secret')?.entryCount).toBe(10)
     // Released at once from the checkpoint, the tail comes from the peer
-    await expect.poll(async () => [(await query(joiner, 'feed')).length, (await query(joiner, 'notes')).length], { timeout: 30_000, interval: 100 }).toEqual([45, 15])
+    await vi.waitFor(async () => expect([(await query(joiner, 'feed')).length, (await query(joiner, 'notes')).length]).toEqual([45, 15]), { timeout: 30_000, interval: 100 })
     expect(joiner.session.heldForCheckpoint('feed') || joiner.session.heldForCheckpoint('secret')).toBe(false)
     expect(joiner.session.getEngine('feed').computeStateRoot()).toBe(roots.feed)
     expect(joiner.session.getEngine('secret').computeStateRoot()).toBe(roots.secret)
@@ -126,10 +126,10 @@ describe('checkpoints from peers', () => {
     owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref] } }, nodes: forgedNodes } : null
 
     const joiner = await coldJoin(page, { serviceWaitMs: 1_500 })
-    await expect.poll(() => joiner.checkpointNotes.get('feed'), { timeout: 30_000, interval: 100 }).toBe('CHECKPOINT_CLAIM_INVALID')
+    await vi.waitFor(() => expect(joiner.checkpointNotes.get('feed')).toBe('CHECKPOINT_CLAIM_INVALID'), { timeout: 30_000, interval: 100 })
     expect(joiner.session.checkpointBaseOf('feed')).toBeUndefined()
     // No other source answers: past the wait the domain reads from the peer, from the genesis
-    await expect.poll(async () => (await query(joiner, 'feed')).length, { timeout: 30_000, interval: 100 }).toBe(25)
+    await vi.waitFor(async () => expect((await query(joiner, 'feed')).length).toBe(25), { timeout: 30_000, interval: 100 })
     expect(await query(joiner, 'feed')).not.toContain('one X')
     expect(joiner.session.checkpointBaseOf('feed')).toBeUndefined()
     expect(joiner.session.getEngine('feed').computeStateRoot()).toBe(owner.session.getEngine('feed').computeStateRoot())
@@ -143,14 +143,14 @@ describe('checkpoints from peers', () => {
     await finalAt(owner, 'feed', 8)
     const joiner = await coldJoin(page, { serviceWaitMs: 4_000 })
     const opened = Date.now()
-    await expect.poll(() => joiner.peers.list().length, { timeout: 30_000, interval: 50 }).toBe(1)
+    await vi.waitFor(() => expect(joiner.peers.list().length).toBe(1), { timeout: 30_000, interval: 50 })
     await joiner.peers.settled()
     if (Date.now() - opened < 3_000) {
       // Linked within the wait, and the peer offers no checkpoint: held, nothing taken yet
       expect(joiner.session.heldForCheckpoint('feed')).toBe(true)
       expect(joiner.session.holdsFacts('feed')).toBe(false)
     }
-    await expect.poll(async () => (await query(joiner, 'feed')).length, { timeout: 30_000, interval: 100 }).toBe(8)
+    await vi.waitFor(async () => expect((await query(joiner, 'feed')).length).toBe(8), { timeout: 30_000, interval: 100 })
     expect(joiner.session.heldForCheckpoint('feed')).toBe(false)
     expect(Date.now() - opened).toBeGreaterThanOrEqual(4_000)
     expect(joiner.session.getEngine('feed').computeStateRoot()).toBe(owner.session.getEngine('feed').computeStateRoot())

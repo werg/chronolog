@@ -4,6 +4,7 @@ import { clearMLDSA65Memo } from '@chronolog/protocol/primitives'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import * as checkpointInstaller from './log-session-checkpoints.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy, type AnchorStatement } from './log-anchors.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
@@ -22,10 +23,10 @@ const SLACK = 1_000
  * the test's devices: `settle` lets the open windows pass and closes them, so what the service
  * holds turns final, and syncs the given sessions.
  */
-function anchoringService() {
+function anchoringService(time = Date.now) {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
-  const now = () => Date.now() + clock.offsetMs
+  const now = () => time() + clock.offsetMs
   const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
   const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
   const settle = async (...apps: readonly LogApplicationSession[]) => {
@@ -863,7 +864,8 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
   }, 120_000)
 
   it('a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running', async () => {
-    const { host, now, settlement, settle, clock } = anchoringService()
+    let listingTime: number | undefined
+    const { host, now, settlement, settle, clock } = anchoringService(() => listingTime ?? Date.now())
     const { createPseudonym } = await import('./log-session-identity.js')
     const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
     const { checkpointStateRoot } = await import('./log-session.js')
@@ -900,14 +902,19 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     // that listing (the blind notary closes its own windows a slack after its listings)
     await app.write('counter', 'inc', { late: true })
     await app.caughtUp()
+    // Keep the listings exactly 900 ms apart. A slow admission must not spend
+    // the remaining 100 ms of the notary window on wall time.
+    listingTime = Date.now()
     clock.offsetMs += 800
     await host.anchor()
-    clock.offsetMs += 900
+    clock.offsetMs += 880
     await app.write('counter', 'inc', { next: true })
     // (and an admission, so the authority domain, which bounds the application domain's cut, has a statement then too)
     await app.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    clock.offsetMs += 20 // After both the command and admission author times.
     await app.caughtUp()
     await host.anchor()
+    listingTime = undefined
     await app.caughtUp()
     await app.caughtUp()
     const published = app.session.finality('app').finalCount
@@ -1053,6 +1060,18 @@ describe('checkpoints with no service: peers only', () => {
       installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIMER_UNTRUSTED' }, { domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }],
     })
     expect(refusing.checkpointBaseOf('app')).toBeUndefined()
+
+    // Exercise the resume guard independently of the installer's eager eviction.
+    // Even if an empty fold is retained, it cannot stand for this checkpoint.
+    const retained = await hostlessPeer(genesis, owner, a)
+    const install = checkpointInstaller.installCheckpoints
+    const spy = vi.spyOn(checkpointInstaller, 'installCheckpoints').mockImplementationOnce((session, candidates, options) =>
+      install({ ...session, forgetFolds() {} }, candidates, options))
+    try {
+      expect(await retained.installCheckpoints([{ checkpoint: sign(owner), bundle: bytes }])).toEqual({ installed: ['app'], refused: [] })
+      expect(spy).toHaveBeenCalledOnce()
+      expect(retained.getEngine('app').computeStateRoot()).toBe(a.getEngine('app').computeStateRoot())
+    } finally { spy.mockRestore() }
 
     // The owner's claim installs: the peer starts from the state, folding none of the history
     const bCas = new ContentAddressedStore({ store: new MemoryBytesStore() })

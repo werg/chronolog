@@ -771,7 +771,9 @@ describe('guest limits in the fold', () => {
     // Past the cut the refusal is provisional: the certificate commits to none, and leaves the fact undecided
     const early = await certify()
     expect(early.certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([]), peers: [] })
-    const earlyVerdict = await verifyFinalityCertificate(early.certificate, cas)
+    const verifyingEarly = verifyFinalityCertificate(early.certificate, cas)
+    await expect(verifyingEarly).resolves.toHaveProperty('decided')
+    const earlyVerdict = await verifyingEarly
     expect([...earlyVerdict.decided.accepted, ...earlyVerdict.decided.refused]).not.toContain(thirdId)
     // The owner closes a window over it without listing it (a signer lists no fact past the limits):
     // its verifier refuses it as late, so nothing is left past a limit, in the session and the certificate
@@ -782,7 +784,9 @@ describe('guest limits in the fold', () => {
     expect(certificate.quota).toMatchObject({ excluded: finalityExclusionCommitment([]) })
     expect(certificate.quota!.window).toBeGreaterThanOrEqual(third.authorTime!)
     expect(certificate.quota!.facts).toHaveLength(s.heldFacts('app')!.length)
-    const verdict = await verifyFinalityCertificate(await readFinalityCertificate(cas, ref), cas)
+    const verifying = verifyFinalityCertificate(await readFinalityCertificate(cas, ref), cas)
+    await expect(verifying).resolves.toHaveProperty('decided')
+    const verdict = await verifying
     expect(verdict.decided.refused).toContain(thirdId)
     for (const id of ab) expect(verdict.decided.accepted).toContain(id)
     // A producer cannot choose the set: naming the fact, dropping a held fact or omitting the counts refuses

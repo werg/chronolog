@@ -547,7 +547,7 @@
     "id": "lazy-kept-fold-outputs-dropped",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "      if (outputs.length > 0) this.#keptOutputs.set(id, outputs)\n",
-    "replace": "",
+    "replace": "      if (outputs.length > 0) this.#keptOutputs.delete(id)\n",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a lazy replica takes the submitter's claims without running or fetching the program, and once forced matches an eager replica, also after reopening"
   },

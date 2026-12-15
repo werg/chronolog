@@ -1,5 +1,6 @@
 import binaryen from 'binaryen'
-import { describe, expect, it, type TestContext } from 'vitest'
+import { describe, expect, it, vi, type TestContext } from 'vitest'
+import * as authoring from '../../peer-session/src/log-session-authoring.js'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, putWasmContinuationProgram,
   seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -133,6 +134,29 @@ describe('stopping a runaway job', () => {
     const previewing = app.simulate({ updates: updates('gone'), signal: preview.signal })
     preview.abort()
     await expect(previewing).rejects.toMatchObject({ name: 'AbortError' })
+    // Cancel after preparation has returned, at the last boundary before storage or delivery.
+    const prepared = new AbortController()
+    const author = authoring.authorCommand
+    const hook = vi.spyOn(authoring, 'authorCommand').mockImplementationOnce((session, params) =>
+      author({ ...session, async actOnPending(domain) {
+        await session.actOnPending(domain)
+        prepared.abort()
+      } }, params))
+    try {
+      await expect(app.submit({ updates: updates('prepared'), attest: false, signal: prepared.signal })).rejects.toMatchObject({ name: 'AbortError' })
+      expect(prepared.signal.aborted).toBe(true)
+    } finally { hook.mockRestore() }
+    const simulated = new AbortController()
+    const simulate = app.session.simulateCommand.bind(app.session)
+    const previewHook = vi.spyOn(app.session, 'simulateCommand').mockImplementationOnce(async params => {
+      const result = await simulate(params)
+      simulated.abort()
+      return result
+    })
+    try {
+      await expect(app.simulate({ updates: updates('simulated'), signal: simulated.signal })).rejects.toMatchObject({ name: 'AbortError' })
+      expect(simulated.signal.aborted).toBe(true)
+    } finally { previewHook.mockRestore() }
     // Through a page's owner port, as a notebook or terminal in another context calls it. The owner
     // here gets to the write a task later, as a busy owner does, so the abort reaches it first.
     const channel = new MessageChannel()

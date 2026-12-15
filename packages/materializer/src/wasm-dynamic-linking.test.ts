@@ -432,7 +432,7 @@ describe('dynamic linking', () => {
     clearSideBuilds()
     const junk = casRef(await cas.put(utf8('not a program'), [], 'public'))
     const malformed = device(new Map([...first.compiled, [keyOf('libb.so'), junk]]))
-    expect(await run(malformed.builds)).toMatchObject({ status: 'exited', stdout: done })
+    await expect(run(malformed.builds)).resolves.toMatchObject({ status: 'exited', stdout: done })
     expect(malformed.compiled).toEqual(new Map([[keyOf('libb.so'), await refOf('libb.so')]]))
 
     // A device that holds none of a found build's nodes fetches them: the run stops on the first

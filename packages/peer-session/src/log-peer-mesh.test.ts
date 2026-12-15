@@ -1,5 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { admitAs, deviceSubjectOf } from './datalog-authority.js'
@@ -199,7 +199,7 @@ describe('the peer mesh of a page log', () => {
     // the group's key and hands it over their link
     expect(await admin.session.submitAuthority([keys!])).toMatchObject({ ok: true })
     submitted = page.gates[2]!.requests.length
-    await expect.poll(() => member.session.getGroupKey(SECRET, 1)?.epoch, { timeout: 15_000 }).toBe(1)
+    await vi.waitFor(() => expect(member.session.getGroupKey(SECRET, 1)?.epoch).toBe(1), { timeout: 15_000 })
     // None of it took a request to the service
     expect(page.gates[0]!.requests.slice(before[0])).toEqual([])
     expect(page.gates[1]!.requests.slice(before[1])).toEqual([])

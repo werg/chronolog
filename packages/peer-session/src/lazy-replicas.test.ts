@@ -5,6 +5,8 @@ import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putMachineDescriptor, putWasiProcessDescriptor,
 } from '@chronolog/materializer'
 import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, type BytesStore } from '@chronolog/records'
+import * as persistence from './log-session-persistence.js'
+import { DerivationTable } from '../../materializer/src/derivation-table.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { compareLazyEager, digestReplica, digestMismatch, heldFactIds } from './lazy-replica-harness.js'
 import { createLiveView } from './live-view.js'
@@ -126,7 +128,7 @@ describe('lazy against eager replicas', () => {
     const heldProgram: boolean[] = []
     const heldInputs: boolean[] = []
     const lazyOpen = open(TRUST, lazyIdentity)
-    const run = await compareLazyEager({
+    const comparison = compareLazyEager({
       eager: open(EXECUTE, eagerIdentity),
       lazy: async store => {
         const replica = await lazyOpen(store)
@@ -137,6 +139,8 @@ describe('lazy against eager replicas', () => {
       budget: { instantiations: 0, executedSteps: 0, verifiedSteps: 0 },
       stores: { eager: new MemoryBytesStore(), lazy: new MemoryBytesStore() },
     })
+    await expect(comparison).resolves.toMatchObject({ forced: { verified: 3, overturned: 0 } })
+    const run = await comparison
     expect(run.overBudget).toEqual({})
     expect(run.background.trustedSteps).toBe(3)
     // Folding the log cost the lazy replica the claims' small JSON nodes, never the program
@@ -218,7 +222,11 @@ describe('lazy against eager replicas', () => {
     const store = new MemoryBytesStore()
     const lazy = await open(TRUST)(store)
     // A sibling tab over the same store, open while the first verifies
+    const decisions = vi.spyOn(DerivationTable.prototype, 'answer')
     const sibling = await open(TRUST)(store)
+    const held = decisions.mock.calls.map(([request], i) => ({ request, table: decisions.mock.contexts[i] as DerivationTable }))
+      .find(({ request, table }) => table.known(request)?.output === 99)
+    decisions.mockRestore()
     context.onTestFinished(() => sibling.close())
     expect(await lazy.query('process', null)).toEqual([99, 2])
     expect(await sibling.query('process', null)).toEqual([99, 2])
@@ -226,8 +234,22 @@ describe('lazy against eager replicas', () => {
     expect(await lazy.query('process', null)).toEqual([1, 2])
     await lazy.close()
     // The sibling takes the disproof from the store and stops showing the claim, without verifying
-    expect(await sibling.session.syncFromStore()).toContain('os')
+    // Observe the cached decision after importing the disproof but before
+    // refolding replaces the answer with the locally executed result.
+    expect(held).toBeDefined()
+    const sync = persistence.syncFromStore
+    const observed: unknown[] = []
+    const importing = vi.spyOn(persistence, 'syncFromStore').mockImplementationOnce(session =>
+      sync({ ...session, dropFolds(domain) {
+        if (domain === 'os') observed.push(held!.table.answer(held!.request))
+        session.dropFolds(domain)
+      } }))
+    try { expect(await sibling.session.syncFromStore()).toContain('os') } finally { importing.mockRestore() }
+    expect(observed).toEqual([undefined])
     expect(await sibling.query('process', null)).toEqual([1, 2])
+    // Discard the optional fold cache so recovery must read the persisted disproof.
+    await sibling.close()
+    for (const key of await store.keys()) if (key.endsWith('/fs/os')) await store.delete(key)
     // Reopened from its store: the disproved claim is not taken again, so the step runs here
     const reopened = await open(TRUST)(store)
     context.onTestFinished(() => reopened.close())
@@ -432,8 +454,10 @@ describe('lazy against eager replicas', () => {
     await app.sync()
     const thumbnail = new Uint8Array(900).map((_, i) => (i * 7) & 0xff)
     const pushes = vi.spyOn(host, 'submitEntries')
-    const op = await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'notes' } }, { topic: 'other', command: 'open', input: { title: 'side' } }],
+    const pending = app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'notes' } }, { topic: 'other', command: 'open', input: { title: 'side' } }],
       preview: { bytes: thumbnail, mediaType: 'image/webp' } })
+    await expect(pending).resolves.toBeDefined()
+    const op = await pending
     expect((await op.materialized()).outcome).toBe('accepted')
     await app.sync()
     // Both facts went out in one delivery
@@ -491,7 +515,9 @@ describe('lazy against eager replicas', () => {
     await other.sync()
     // Written offline, delivered after the owner's other device closed its window
     app.setOnline(false)
-    const op = await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'away' } }], preview: { bytes: new Uint8Array(700).fill(3), mediaType: 'image/webp' } })
+    const pending = app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'away' } }], preview: { bytes: new Uint8Array(700).fill(3), mediaType: 'image/webp' } })
+    await expect(pending).resolves.toBeDefined()
+    const op = await pending
     await new Promise(resolve => setTimeout(resolve, SLACK_MS + 200))
     expect((await (await other.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'later' } }] })).finalized()).outcome).toBe('accepted')
     app.setOnline(true)

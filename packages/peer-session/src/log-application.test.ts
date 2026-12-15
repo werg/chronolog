@@ -502,9 +502,10 @@ describe('final outcomes', () => {
     expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
     await app.sync()
     const bound = await app.submit({ operationId: 'bound-op', updates: [{ topic: 'notes', command: 'add', input: 'bound' }] })
-    expect((await bound.materialized()).outcome).toBe('accepted')
-    await app.sync()
+    expect(app.session.interruptedFolds.size).toBe(0)
     const timed = <T,>(p: Promise<T>) => Promise.race([p, new Promise<string>(resolve => setTimeout(() => resolve('timed out'), 20_000))])
+    expect(await timed(bound.materialized())).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
     // Refused, not a fault of this device: the settled fold goes past it and the later write is final
     expect(await timed(early.finalized())).toMatchObject({ outcome: 'rejected', rejectionCode: 'TOPIC_UNBOUND_AT_TIME:notes' })
     expect(await timed(bound.finalized())).toMatchObject({ outcome: 'accepted' })
@@ -535,6 +536,7 @@ describe('final outcomes', () => {
     await app.sync()
     const before = await app.write('notes', 'add', 'before')
     expect((await before.materialized()).outcome).toBe('accepted')
+    expect(app.history().commands).toHaveLength(1)
     const between = Math.max(Date.now(), app.history().commands[0]!.authorTimeMs!) + 1
     await new Promise(resolve => setTimeout(resolve, 30))
     expect((await setup.rebindTopic({ topic: 'notes', module: await moduleOf('B') })).ok).toBe(true)
@@ -823,7 +825,7 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
       for (let i = 2; i < 4; i++) await (await app.write('notes', 'add', { i })).materialized()
       await expect.poll(() => app.session.finality('notes').finalCount, { timeout: 4 * slackMs + 6_000, interval: 250 }).toBe(4)
       expect(await latest()).toBe(first)
-      await expect.poll(latest, { timeout: 10_000, interval: 250 }).toBeGreaterThan(first)
+      await vi.waitFor(async () => expect(await latest()).toBeGreaterThan(first), { timeout: 10_000, interval: 250 })
       expect(app.checkpointedCount('notes')).toBe(4)
     } finally { await app.close() }
   }, 40_000)

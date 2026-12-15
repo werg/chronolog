@@ -41,7 +41,7 @@ const TOUCHED = Array.from({ length: 16 }, (_, i) => i)
 /** Pages of the image nobody runs near. */
 const UNTOUCHED = Array.from({ length: 16 }, (_, i) => 64 + i)
 
-async function origin() {
+async function origin(program = COUNTER_PROGRAM) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const emulator = await cas.put(EMULATOR, [], 'public')
   const host = ref(await cas.put(utf8(HOST), [], 'public'))
@@ -51,7 +51,7 @@ async function origin() {
   })
   const ram = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
   for (const page of [...TOUCHED, ...UNTOUCHED]) ram.writeFrom(page * MACHINE_PAGE_SIZE, new Uint8Array(MACHINE_PAGE_SIZE).fill(page + 1))
-  ram.writeFrom(0, COUNTER_PROGRAM)
+  ram.writeFrom(0, program)
   ram.writeFrom(RAM_SIZE - MACHINE_PAGE_SIZE, new Uint8Array(MACHINE_PAGE_SIZE))
   const ramRoot = ram.commit()
   const leaf = async (page: number) => cas.put(new Uint8Array(MACHINE_PAGE_SIZE).fill(page + 1), [], 'public')
@@ -117,6 +117,20 @@ const ALICE = '1'.repeat(64)
 
 describe('machine working sets (docs/LAZY_MEMORY.md, D)', () => {
   it('a run records the pages it touched as advice outside its output and read set; a cold replica that has it fetches just those pages, runs once, and folds the same output with the same fuel', async () => {
+    // A read-only guest (jal x0, 0) cannot mask a missed fetch by writing
+    // the same emulator page back at checkpoint time.
+    const readOnly = await origin(Uint8Array.of(0x6f, 0, 0, 0))
+    const reader = new QuickJsSandbox()
+    try {
+      const table = new DerivationTable({ cas: readOnly.cas, sandbox: reader, allowed: new Set([readOnly.fn]), policy: { mode: 'execute' } })
+      const request = first(readOnly)
+      await table.resolve(request)
+      const advice = table.known(request)?.hotPagesRef
+      expect(advice).toBeDefined()
+      const pages = parseMachineHotPages((await readOnly.cas.get(hex(advice!), 'public'))!.bytes)
+      expect(pages?.[0]?.pages).toEqual(expect.arrayContaining(TOUCHED))
+    } finally { reader.dispose() }
+
     const o = await origin()
     // The device that ran it first holds everything
     const sandbox = new QuickJsSandbox()

@@ -174,6 +174,13 @@ describe('LogBranch with an AbortSignal', () => {
       context.onTestFinished(() => branch.close())
       // An entry before the aborted batch: a run that ends (out of fuel), on the session's thread.
       expect(await branch.submit(run('short', 1))).toMatchObject({ accepted: true })
+      // Check both routes with bounded fuel before asking either to run indefinitely.
+      const before = started
+      const signal = new AbortController().signal
+      expect(await branch.submit({ ...run('probe-' + before, 1), signal })).toMatchObject({ accepted: true })
+      expect(started).toBe(before + 1)
+      await branch.simulate({ ...run('preview-' + before, 1), signal })
+      expect(started).toBe(before + 2)
       const pending = branch.pending
       const state = await branch.topicState('tool')
       expect(state).toMatchObject({ short: expect.anything() })
