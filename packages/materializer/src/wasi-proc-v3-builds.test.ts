@@ -3,12 +3,13 @@
 // doing that work again. What `find` may give is the session's rule (log-side-builds.test.ts): here
 // a store answers it. The outcome, reads and fuel are the same cold, warm and restored, with or
 // without builds; a build that cannot be read is built again; a program over the compile budget is
-// refused alike, and its build is never kept.
+// refused alike, and its build is never kept. A build the descriptor's packages pin (`tool.builds`) is
+// taken as the caller's builds allow, and only the builds a run takes are read.
 import binaryen from 'binaryen'
 import { readFileSync } from 'node:fs'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putTreeDag, readBlobDag } from '@chronolog/records'
-import { afterEach, describe, expect, it } from 'vitest'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag, readBlobDag } from '@chronolog/records'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import { HOST_READS } from './reducer-host.js'
 import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
@@ -175,6 +176,73 @@ describe('one-shot builds', () => {
     expect(builds.builtKeys).toEqual([])
   })
 
+  it('takes a build the descriptor\'s packages pin, reads no other, and leaves the choice to the caller\'s builds', async () => {
+    const make = (program: Uint8Array) => instrumentWasmModule(program, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
+    const key = wasiProcV3BuildKey(bytesToHex(sha256Sync(counter)), { maxMemoryBytes: MEMORY, lowering: 'none' })
+    /** Prints `no` instead: what a pin that lies about counter's build gives. */
+    const other = wasm(`(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 64) "no\\n")
+      (func (export "_start")
+        (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 3))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+    const run = async (pins: Record<string, Uint8Array>, { builds, inInputs = false, warm = false }: { builds?: WasiProgramBuilds; inInputs?: boolean; warm?: boolean } = {}) => {
+      if (!warm) cold()
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const pinned: Record<string, string> = {}
+      for (const [k, bytes] of Object.entries(pins)) pinned[k] = casRef((await putBlobDag(cas, bytes)).hash)
+      const pkg = casRef((await putPackageDag(cas, {
+        runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': counter }, wasm: { entry: 'bin/p.wasm', abi: 'wasi-proc-v3' }, tool: { bin: { p: 'bin/p.wasm' }, builds: pinned },
+      })).hash)
+      const raw = casRef((await putBlobDag(cas, counter)).hash)
+      const read: string[] = []
+      for (const method of ['get', 'getSyncView'] as const) {
+        const original = cas[method].bind(cas) as (hash: string, ...rest: unknown[]) => unknown
+        vi.spyOn(cas, method).mockImplementation(((hash: string, ...rest: unknown[]) => { read.push(hash); return original(hash, ...rest) }) as never)
+      }
+      resetPerfCounters()
+      const result = await executeWasiProcV3({
+        cas, partition: 'public', context: {}, inputs: { args: ['p'], stdin: '123456', ...(inInputs ? { packages: { p: pkg } } : {}) },
+        descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: inInputs ? raw : pkg, maxMemoryBytes: MEMORY, maxFuel: FUEL },
+        ...(builds === undefined ? {} : { programBuilds: builds }),
+      })
+      return { output: result.output, taken: perfCounters()['wasi-proc-v3.build-taken'], read: new Set(read), pinned }
+    }
+    const plain = await run({})
+    expect(plain.output).toMatchObject({ exitCode: 0, stdout: 'ok\n' })
+    expect(plain.taken).toBeUndefined()
+    // Without the caller's builds the pin is taken; a pinned build the run never asks for (a side
+    // module's, say) is never read.
+    const sideKey = wasiProcV3BuildKey('e'.repeat(64), { maxMemoryBytes: MEMORY, lowering: 'side' })
+    const pinnedRun = await run({ [key]: make(counter), [sideKey]: make(other) })
+    expect(pinnedRun.output).toEqual(plain.output)
+    expect(pinnedRun.taken).toBe(1)
+    expect(pinnedRun.read.has(pinnedRun.pinned[key]!.slice('cas:sha256-'.length))).toBe(true)
+    expect(pinnedRun.read.has(pinnedRun.pinned[sideKey]!.slice('cas:sha256-'.length))).toBe(false)
+    // The pin is what vouches for the build: one that lies is taken as it is…
+    expect((await run({ [key]: make(other) })).output).toMatchObject({ stdout: 'no\n' })
+    // …and only for a run its pin vouches for: in the same process, a run of the same source
+    // without the pin builds its own.
+    expect((await run({}, { warm: true })).output).toEqual(plain.output)
+    // …unless the caller's builds refuse it (a policy that builds it again): `find` is given the
+    // pinned build, the run builds its own, and `built` gets it to compare.
+    const refusing = store()
+    const lie = await run({ [key]: make(other) }, { builds: refusing })
+    expect(lie.output).toEqual(plain.output)
+    expect(lie.taken).toBeUndefined()
+    expect(refusing.builtKeys).toEqual([key])
+    const asked: (string | undefined)[] = []
+    const taking: WasiProgramBuilds = { find: (_k, pinned) => { asked.push(pinned); return pinned?.slice('cas:sha256-'.length) }, built: () => {} }
+    const taken = await run({ [key]: make(counter) }, { builds: taking })
+    expect(taken.taken).toBe(1)
+    expect(asked).toEqual([taken.pinned[key]])
+    // A package an input names pins nothing: only the descriptor's pin vouches.
+    const fromInputs = await run({ [key]: make(other) }, { inInputs: true })
+    expect(fromInputs.output).toEqual(plain.output)
+    expect(fromInputs.taken).toBeUndefined()
+  })
+
   it('pins a build\'s bytes: a change to lowering or metering that changes them needs a new WASI_PROC_V3_BUILDER', () => {
     const made = instrumentWasmModule(counter, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: MEMORY }).bytes
     expect(bytesToHex(sha256Sync(made)), 'bump WASI_PROC_V3_BUILDER, then this digest').toBe(PINNED_BUILD)
@@ -182,8 +250,9 @@ describe('one-shot builds', () => {
 
   it('asks the session from a reducer worker: find, then built, under the session\'s rules', async () => {
     const kept = new Map<string, string>()
+    const pins: (string | undefined)[] = []
     const session: ProgramBuilds = {
-      find: key => kept.get(key)?.slice('cas:sha256-'.length),
+      find: (key, pinned) => { pins.push(pinned); return kept.get(key)?.slice('cas:sha256-'.length) },
       built: (key, programRef, format) => { expect(format).toBe(WASI_PROC_V3_BUILD_FORMAT); kept.set(key, programRef) },
       claims: () => [],
     }
@@ -197,6 +266,9 @@ describe('one-shot builds', () => {
     await worker.built(key, `cas:sha256-${'d'.repeat(64)}`)
     expect(kept.get(key)).toBe(`cas:sha256-${'d'.repeat(64)}`)
     expect(await worker.find(key)).toBe('d'.repeat(64))
+    // The build the run's packages pin reaches the session's `find`.
+    await worker.find(key, `cas:sha256-${'e'.repeat(64)}`)
+    expect(pins).toEqual([undefined, undefined, `cas:sha256-${'e'.repeat(64)}`])
   })
 })
 

@@ -579,7 +579,8 @@ export interface FoldedCommand {
 export type DerivationEvidence =
   | { readonly kind: 'dispute'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly outputs: readonly { readonly outputRoot: string; readonly readsRoot: string; readonly signers: readonly string[] }[] }
   | { readonly kind: 'equivocation'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly signerHex: string; readonly readsRoot: string }
-  | { readonly kind: 'overturn'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly claimedOutputRoot: string; readonly executedOutputRoot: string; readonly claimers: readonly string[] }
+  /** `pinned`: the contradicted build is the one a run's pinned packages name (`tool.builds`); no signer claimed it (`claimers` is empty). */
+  | { readonly kind: 'overturn'; readonly domain: string; readonly topic: string; readonly drvHash: string; readonly claimedOutputRoot: string; readonly executedOutputRoot: string; readonly claimers: readonly string[]; readonly pinned?: true }
 
 /**
  * Which claimed answers a replica runs itself: `never`; `always`; or `{ sample: n }`, about one in

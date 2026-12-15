@@ -381,6 +381,8 @@ export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly outpu
 export function clearCompiledWasiProcV3Modules(): void {
   compiledV3Cache.clear()
   compiledSideCache.clear()
+  takenV3Cache.clear()
+  takenSideCache.clear()
 }
 
 export function clearPureWasiProcV3Memo(): void {
@@ -397,8 +399,19 @@ interface CompiledV3Module {
   compiling?: Promise<WebAssembly.Module> | undefined
   engineHash?: string
 }
+// What this process lowered and metered itself, by source and memory cap: what any run of that
+// source builds, whoever vouches for what. A build a run took (its own kept one, a claimed or a
+// pinned one) is cached apart, by its stored root, so a run is given it only when its own builds
+// name it again.
 const compiledV3Cache = new Map<string, CompiledV3Module>()
 const compiledSideCache = new Map<string, WebAssembly.Module>()
+const takenV3Cache = new Map<string, CompiledV3Module>()
+const takenSideCache = new Map<string, WebAssembly.Module>()
+
+function cacheSet<V>(cache: Map<string, V>, key: string, value: V): void {
+  if (cache.size >= MAX_COMPILED_CACHE && !cache.has(key)) cache.delete(cache.keys().next().value!)
+  cache.set(key, value)
+}
 
 /**
  * A side module, lowered and metered with the process's counters, compiled once per content and
@@ -410,6 +423,10 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
   const hit = compiledSideCache.get(key)
   if (hit !== undefined) return hit
   const stored = builds?.takeSource(side.hash, maxMemoryBytes, 'side')
+  if (stored?.root !== undefined) {
+    const taken = takenSideCache.get(stored.root)
+    if (taken !== undefined) return taken
+  }
   let program: Uint8Array
   if (stored?.bytes !== undefined) {
     perfCount('wasi-proc-v3.build-taken')
@@ -420,8 +437,8 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
   assertWasmCompileBudget(program)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
   const module = compileWasmSync(program, 'wasi-proc-v3.side')
-  if (compiledSideCache.size >= MAX_COMPILED_CACHE) compiledSideCache.delete(compiledSideCache.keys().next().value!)
-  compiledSideCache.set(key, module)
+  if (stored?.bytes !== undefined) cacheSet(takenSideCache, stored.root!, module)
+  else cacheSet(compiledSideCache, key, module)
   return module
 }
 
@@ -450,46 +467,101 @@ async function compileV3Async(mod: CompiledV3Module): Promise<void> {
  * fuel are the same, warm, cold or restored.
  */
 class RunBuilds {
-  readonly #answers = new Map<string, Uint8Array | null>()
+  readonly #answers = new Map<string, { readonly root: string; readonly bytes?: Uint8Array } | null>()
   readonly #sources = new Map<string, string>()
   readonly #made = new Map<string, Uint8Array>()
-  constructor(readonly builds: WasiProgramBuilds, readonly cas: ContentAddressedStore, readonly partition: CasPartition) {}
+  /**
+   * `builds`: the caller's kept builds, which decide whether a pinned one is taken (without them it
+   * is, and a build made here lasts only in memory). `pinned`: the builds the run's packages pin
+   * (`tool.builds`), by build key.
+   */
+  constructor(
+    readonly builds: WasiProgramBuilds | undefined, readonly pinned: ReadonlyMap<string, string>,
+    readonly cas: ContentAddressedStore, readonly partition: CasPartition,
+  ) {}
 
-  /** The build key of `bytes` (content `wasmHash`), and the build `find` gave for it, if any; asks first. */
-  take(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly bytes?: Uint8Array } {
+  /**
+   * The build key of `bytes` (content `wasmHash`), and the build to take for it, if any: its stored
+   * root, with its bytes unless this process holds it compiled already. Asks first.
+   */
+  take(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly root?: string; readonly bytes?: Uint8Array } {
     let source = this.#sources.get(wasmHash)
     if (source === undefined) this.#sources.set(wasmHash, source = bytesToHex(sha256Sync(bytes)))
     return this.takeSource(source, maxMemoryBytes, lowering)
   }
 
   /** As `take`, for a source whose SHA-256 is known (a side module's `hash`). */
-  takeSource(source: string, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly bytes?: Uint8Array } {
+  takeSource(source: string, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly root?: string; readonly bytes?: Uint8Array } {
     const key = wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })
     const answer = this.#answers.get(key)
     if (answer === undefined) {
-      throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key)) }, () => { this.#answers.set(key, null) })
+      throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, lowering)) }, () => { this.#answers.set(key, null) })
     }
-    return answer === null ? { key } : { key, bytes: answer }
+    return answer === null ? { key } : { key, ...answer }
   }
 
-  /** A stored build's bytes; none when there is none to take, or it cannot be read here (then it is built). */
-  async #load(key: string): Promise<Uint8Array | null> {
-    const root = await this.builds.find(key)
-    if (root === undefined) return null
-    try { return await readBlobDag(this.cas, root, this.partition) } catch { return null }
+  /**
+   * The build to take for `key`: `find`'s answer (the pinned build, when there is one, is passed
+   * for it to take or refuse), or the pinned build without `builds`. None when there is none to
+   * take, or it cannot be read here (then it is built). Only the build a run takes is fetched.
+   */
+  async #load(key: string, lowering: WasiProcV3Lowering): Promise<{ readonly root: string; readonly bytes?: Uint8Array } | null> {
+    const pinned = this.pinned.get(key)
+    const ref = this.builds === undefined ? pinned : await this.builds.find(key, pinned)
+    if (ref === undefined) return null
+    const root = tryParseCasRef(ref) ?? ref
+    if ((lowering === 'side' ? takenSideCache : takenV3Cache).has(root)) return { root }
+    try {
+      const bytes = await readBlobDag(this.cas, root, this.partition)
+      return bytes === null ? null : { root, bytes }
+    } catch { return null }
   }
 
-  made(key: string, bytes: Uint8Array): void { this.#made.set(key, bytes) }
+  made(key: string, bytes: Uint8Array): void { if (this.builds !== undefined) this.#made.set(key, bytes) }
 
   /** Store each build this run made and hand it to `built`. */
   async flush(): Promise<void> {
     for (const [key, bytes] of this.#made) {
       const { hash } = await putBlobDag(this.cas, bytes, this.partition)
-      await this.builds.built(key, casRef(hash))
+      await this.builds!.built(key, casRef(hash))
     }
     this.#made.clear()
   }
 }
+
+/**
+ * The builds a descriptor's program and packages pin (`tool.builds`), by build key: never a package
+ * an input names, so only what the run's pin vouches for. A package root this store lacks pins
+ * nothing here (the run builds what it needs). Kept per descriptor once every root was read: a
+ * descriptor names its packages by content, so its pins never change.
+ */
+async function descriptorPins(cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor, partition: CasPartition): Promise<ReadonlyMap<string, string>> {
+  const id = JSON.stringify([descriptor.program, descriptor.image ?? null, descriptor.packages ?? {}])
+  const known = descriptorPinsCache.get(id)
+  if (known !== undefined) return known
+  let packages: Readonly<Record<string, string>>
+  try { packages = await wasiProcV3Packages(cas, descriptor, partition) } catch { return new Map() }
+  const pinned = new Map<string, string>()
+  let whole = true
+  for (const ref of [descriptor.program, ...Object.values(packages)]) {
+    const hash = tryParseCasRef(ref) ?? ref
+    if (!HEX64_RE.test(hash)) continue
+    let builds = packagePins.get(hash)
+    if (builds === undefined) {
+      const node = await cas.get(hash, partition)
+      if (node === null) { whole = false; continue }
+      builds = isWasmMagic(node.bytes) ? {} : tryDecodePackageNode(node.bytes)?.tool?.builds ?? {}
+      if (packagePins.size >= 4096) packagePins.clear()
+      packagePins.set(hash, builds)
+    }
+    for (const [key, build] of Object.entries(builds)) if (!pinned.has(key)) pinned.set(key, build)
+  }
+  if (whole) cacheSet(descriptorPinsCache, id, pinned)
+  return pinned
+}
+const descriptorPinsCache = new Map<string, ReadonlyMap<string, string>>()
+/** The builds each package node pins, by its hash (content: the same in every store that holds it). */
+const packagePins = new Map<string, Readonly<Record<string, string>>>()
 
 function compileV3Module(
   wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, allowExceptions: boolean, builds?: RunBuilds,
@@ -508,6 +580,10 @@ function compileV3Module(
   const lowering: WasiProcV3Lowering = dynamic ? 'main' : allowExceptions ? 'static' : 'none'
   // A build kept beyond one run is taken instead of lowering and metering the source again.
   const stored = builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)
+  if (stored?.root !== undefined) {
+    const taken = takenV3Cache.get(stored.root)
+    if (taken !== undefined) return taken
+  }
   let program: Uint8Array
   if (stored?.bytes !== undefined) {
     perfCount('wasi-proc-v3.build-taken')
@@ -527,11 +603,8 @@ function compileV3Module(
   assertWasmCompileBudget(program)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
   const mod: CompiledV3Module = { bytes: program, dynamic }
-  if (compiledV3Cache.size >= MAX_COMPILED_CACHE) {
-    const oldest = compiledV3Cache.keys().next().value
-    if (oldest !== undefined) compiledV3Cache.delete(oldest)
-  }
-  compiledV3Cache.set(key, mod)
+  if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)
+  else cacheSet(compiledV3Cache, key, mod)
   return mod
 }
 
@@ -2320,7 +2393,11 @@ function runSingleWasmInstance(
 }
 
 export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<WasiProcV3RunResult> {
-  const builds = options.programBuilds === undefined ? undefined : new RunBuilds(options.programBuilds, options.cas, options.partition)
+  const { cas, descriptor, partition } = options
+  // Only the descriptor's pin vouches for a pinned build: its program and packages, not an input's.
+  const pinned = await descriptorPins(cas, descriptor, partition)
+  // With nothing to ask (no caller's builds, no pin), a run asks nothing and never stops to.
+  const builds = options.programBuilds === undefined && pinned.size === 0 ? undefined : new RunBuilds(options.programBuilds, pinned, cas, partition)
   const result = await runWasiProcV3(options, builds)
   // The builds a run made are kept once it ends, whatever its outcome: each is what lowering and
   // metering its source give.

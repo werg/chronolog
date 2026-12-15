@@ -111,8 +111,8 @@ export const JOB_READ_PROXIES: { readonly [K in 'topicQuery' | 'programBuild']: 
   }),
   programBuild: (reads: HostReads): Partial<DerivationJobEnv> => ({
     programBuilds: {
-      find: async (key: string) => {
-        const reply = await reads.load({ kind: 'programBuild', payload: { key } })
+      find: async (key: string, pinned?: string) => {
+        const reply = await reads.load({ kind: 'programBuild', payload: { key, ...(pinned === undefined ? {} : { pinned }) } })
         if ('error' in reply) throw fromWireError(reply.error)
         return typeof reply.value === 'string' ? reply.value : undefined
       },

@@ -2042,8 +2042,8 @@
   {
     "id": "wasm-oneshot-unreadable-build-fails-run",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "    try { return await readBlobDag(this.cas, root, this.partition) } catch { return null }",
-    "replace": "    return await readBlobDag(this.cas, root, this.partition)",
+    "find": "    try {\n      const bytes = await readBlobDag(this.cas, root, this.partition)\n      return bytes === null ? null : { root, bytes }\n    } catch { return null }",
+    "replace": "    return { root, bytes: await readBlobDag(this.cas, root, this.partition) as Uint8Array }",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "builds again a build the store names but cannot give, to the same outcome"
   },
@@ -2058,8 +2058,8 @@
   {
     "id": "wasm-oneshot-stored-build-ignored",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  const stored = builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)\n  let program: Uint8Array\n  if (stored?.bytes !== undefined) {",
-    "replace": "  const stored = builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)\n  let program: Uint8Array\n  if (stored?.bytes !== undefined && stored === undefined) {",
+    "find": "  if (stored?.bytes !== undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    const lowered",
+    "replace": "  if (stored?.bytes !== undefined && stored === undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    const lowered",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "keeps a run's build, and a later cold run takes it: the same outcome, reads and fuel, cold, warm and restored"
   },
@@ -2082,8 +2082,8 @@
   {
     "id": "wasm-oneshot-side-build-ignored",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  const stored = builds?.takeSource(side.hash, maxMemoryBytes, 'side')\n  let program: Uint8Array\n  if (stored?.bytes !== undefined) {",
-    "replace": "  const stored = builds?.takeSource(side.hash, maxMemoryBytes, 'side')\n  let program: Uint8Array\n  if (stored?.bytes !== undefined && stored === undefined) {",
+    "find": "  if (stored?.bytes !== undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    program = instrumentWasmModule(lowerWasmExceptions(side.prepared",
+    "replace": "  if (stored?.bytes !== undefined && stored === undefined) {\n    perfCount('wasi-proc-v3.build-taken')\n    program = stored.bytes\n  } else {\n    program = instrumentWasmModule(lowerWasmExceptions(side.prepared",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "keeps the builds of the side modules a dynamic main loads, and takes them with the main's"
   },
@@ -2286,5 +2286,77 @@
     "replace": "if from_ns == Ns::Pkg && !self.drive.mounted {",
     "suite": "proofs/wasi/core/tests/vfs_moves.rs",
     "test": "drive_moves_match_the_one_shot_runtime"
+  },
+  {
+    "id": "wasm-pinned-build-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "    const pinned = this.pinned.get(key)\n",
+    "replace": "    const pinned: string | undefined = undefined\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
+    "test": "takes a build the descriptor's packages pin, reads no other, and leaves the choice to the caller's builds"
+  },
+  {
+    "id": "wasm-pinned-build-not-offered",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "await this.builds.find(key, pinned)",
+    "replace": "await this.builds.find(key)",
+    "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
+    "test": "takes a build the descriptor's packages pin, reads no other, and leaves the choice to the caller's builds"
+  },
+  {
+    "id": "wasm-pinned-build-cached-as-made",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)\n  else cacheSet(compiledV3Cache, key, mod)\n",
+    "replace": "  cacheSet(compiledV3Cache, key, mod)\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
+    "test": "takes a build the descriptor's packages pin, reads no other, and leaves the choice to the caller's builds"
+  },
+  {
+    "id": "wasm-pinned-build-from-inputs",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  const pinned = await descriptorPins(cas, descriptor, partition)\n",
+    "replace": "  const pinned = await descriptorPins(cas, isRecord(options.inputs) && isRecord(options.inputs.packages) ? { ...descriptor, packages: { ...descriptor.packages, ...(options.inputs.packages as Record<string, string>) } } : descriptor, partition)\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
+    "test": "takes a build the descriptor's packages pin, reads no other, and leaves the choice to the caller's builds"
+  },
+  {
+    "id": "wasm-pinned-build-skips-verify",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        const claimed = pinned ?? this.#claimedBuild(key)?.outputRoot\n",
+    "replace": "        if (pinned !== undefined) return tryParseCasRef(pinned) ?? pinned\n        const claimed = this.#claimedBuild(key)?.outputRoot\n",
+    "suite": "packages/peer-session/src/log-oneshot-builds.test.ts",
+    "test": "takes the build its package pins, fetched when taken; a device that verifies builds it and reports a pin that is not the build"
+  },
+  {
+    "id": "wasm-pinned-build-overturn-unreported",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: pinned, executedOutputRoot: programRef, claimers: [], pinned: true })\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-oneshot-builds.test.ts",
+    "test": "takes the build its package pins, fetched when taken; a device that verifies builds it and reports a pin that is not the build"
+  },
+  {
+    "id": "wasm-pinned-build-not-fetched",
+    "source": "packages/materializer/src/program-builds.ts",
+    "find": "      if (root !== undefined && fetch !== undefined) await fetch([root]).catch(() => undefined)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-oneshot-builds.test.ts",
+    "test": "takes the build its package pins, fetched when taken; a device that verifies builds it and reports a pin that is not the build"
+  },
+  {
+    "id": "wasm-pinned-build-linked",
+    "source": "packages/records/src/cas-objects.ts",
+    "find": "      for (const [k, v] of Object.entries(clean.tool.builds)) pinned.set(k, v)\n",
+    "replace": "      for (const [k, v] of Object.entries(clean.tool.builds)) { pinned.set(k, v); linkSet.add(parseCasRef(v)) }\n",
+    "suite": "packages/records/src/cas-objects.test.ts",
+    "test": "pins builds in the package by build key, as lazy refs that are not links, and refuses a key that is not one"
+  },
+  {
+    "id": "wasm-trusted-build-cached-by-source",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)\n  else cacheSet(compiledV3Cache, key, mod)\n",
+    "replace": "  if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)\n  cacheSet(compiledV3Cache, key, mod)\n",
+    "suite": "packages/peer-session/src/log-oneshot-builds.test.ts",
+    "test": "a build taken on trust serves no later run in the process that does not trust its signer: that run builds its own"
   }
 ]

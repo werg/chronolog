@@ -121,6 +121,27 @@ describe('Unified CAS Merkle-DAG objects', () => {
     }
   })
 
+  it('pins builds in the package by build key, as lazy refs that are not links, and refuses a key that is not one', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const base = {
+      runtime: 'wasi-proc-v3' as const, files: { 'bin/cc.wasm': Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0) },
+      tool: { bin: { cc: 'bin/cc.wasm' } },
+    }
+    // A build this store does not hold: storing the package does not need it.
+    const build = casRef(computeBlobDagHash(Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, 0)))
+    const key = 'a'.repeat(64)
+    const stored = await putPackageDag(cas, { ...base, tool: { ...base.tool, builds: { [key]: build } } })
+    const node = (await cas.get(stored.hash))!
+    expect(decodePackageNode(node.bytes).tool?.builds).toEqual({ [key]: build })
+    // Lazy: the build is not a link, so the package's closure leaves it out.
+    expect(node.links).not.toContain(parseCasRef(build))
+    // The builds are part of the package's content: without them, another package.
+    expect((await putPackageDag(cas, base)).hash).not.toBe(stored.hash)
+    for (const bad of ['A'.repeat(64), 'a'.repeat(63), 'cc']) {
+      await expect(putPackageDag(cas, { ...base, tool: { ...base.tool, builds: { [bad]: build } } })).rejects.toThrow('PKG_TOOL_BUILD_KEY_INVALID')
+    }
+  })
+
   it('stores, stats, reads, and streams small and multi-chunk chronolog-blob/v1 DAGs', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
 

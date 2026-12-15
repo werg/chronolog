@@ -34,7 +34,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode, parseCasRef, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
+import { computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode, parseCasRef, tryParseCasRef, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -668,6 +668,8 @@ export class LogSession {
 
   /** Builds this device made (build key to the stored program), kept in its store. */
   readonly #ownBuilds = new Map<string, string>()
+  /** The build a run's pinned packages named for a key (`ProgramBuilds.find`), to compare one made here with. */
+  readonly #pinnedBuilds = new Map<string, string>()
   /** Builds made here that this device claims with its next attestations, by key. */
   readonly #pendingBuildClaims = new Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>()
 
@@ -707,18 +709,25 @@ export class LogSession {
 
   #buildsFor(domain: string, topic: string): ProgramBuilds {
     return {
-      find: key => {
+      find: (key, pinned) => {
         const own = this.#ownBuilds.get(key)
         if (own !== undefined) return own.slice('cas:sha256-'.length)
-        const claimed = this.#claimedBuild(key)
-        if (claimed === null) return undefined
+        // A pinned build is vouched for by the run's pin, on an executing replica too; a claimed one
+        // only under `trust`. The verification policy may have this device build either again.
+        if (pinned !== undefined) this.#pinnedBuilds.set(key, pinned)
+        const claimed = pinned ?? this.#claimedBuild(key)?.outputRoot
+        if (claimed === undefined) return undefined
         const policy = policyFor(this.#deriveOptions?.verify, domain, topic, 'checkpoint')
         const seed = typeof policy === 'object' ? policy.seed ?? this.identity.publicKeyHex : ''
         if (policy === 'always' || (typeof policy === 'object' && sampled(seed, key, policy.sample))) return undefined
-        return claimed.outputRoot.slice('cas:sha256-'.length)
+        return tryParseCasRef(claimed) ?? claimed
       },
       built: (key, programRef, format) => {
+        const pinned = this.#pinnedBuilds.get(key)
         const claimed = this.#claimedBuild(key)
+        if (pinned !== undefined && pinned !== programRef) {
+          this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: pinned, executedOutputRoot: programRef, claimers: [], pinned: true })
+        }
         if (claimed !== null && claimed.outputRoot !== programRef) {
           this.#derivationEvidence.push({ kind: 'overturn', domain, topic, drvHash: key, claimedOutputRoot: claimed.outputRoot, executedOutputRoot: programRef, claimers: claimed.claimers })
         }

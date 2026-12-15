@@ -74,6 +74,15 @@ export interface ChronologPackageToolMeta {
    * two fuel slices; a command without one runs to completion inside the job's step.
    */
   readonly continuation?: Readonly<Record<string, string>>
+  /**
+   * Builds pinned with the package, by build key (`buildKey`, 64 hex): a stored program each,
+   * such as the one-shot build of its entry and of the side modules it loads
+   * (`chronolog-build/wasi-proc-v3/v1`). A run takes one instead of building it, as far as its
+   * caller's verification policy lets it; the package's pin is what vouches for it. The refs are
+   * lazy: not links of the package, so no closure, prefetch or copy of the package carries them,
+   * and a build is fetched only by a run that takes it.
+   */
+  readonly builds?: Readonly<Record<string, string>>
 }
 
 /** A package's per-program limits (`tool.limits`). */
@@ -966,6 +975,14 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
         continuation[cmdName] = casRef(parseCasRef(ref))
       }
     }
+    let builds: Record<string, string> | undefined
+    if (raw.builds !== undefined) {
+      builds = {}
+      for (const [key, ref] of Object.entries(raw.builds).sort(compareEntryKeys)) {
+        if (!/^[0-9a-f]{64}$/u.test(key)) throw new Error(`PKG_TOOL_BUILD_KEY_INVALID:${key}`)
+        builds[key] = casRef(parseCasRef(ref))
+      }
+    }
     tool = {
       ...(raw.schema === undefined ? {} : { schema: normalizeToolSchema(raw.schema) }),
       ...(bin !== undefined ? { bin } : {}),
@@ -974,6 +991,7 @@ export function assertValidPackageNode(pkg: ChronologPackageNode): ChronologPack
       ...(description !== undefined ? { description } : {}),
       ...(limits !== undefined ? { limits } : {}),
       ...(continuation !== undefined ? { continuation } : {}),
+      ...(builds !== undefined ? { builds } : {}),
     }
   }
 
@@ -1057,6 +1075,12 @@ export function encodePackageNode(pkg: ChronologPackageNode): {
       }
       toolMap.set('continuation', builds)
     }
+    if (clean.tool.builds !== undefined) {
+      // Lazy refs: not links (see `ChronologPackageToolMeta.builds`).
+      const pinned = new Map<CborMapKey, CborValue>()
+      for (const [k, v] of Object.entries(clean.tool.builds)) pinned.set(k, v)
+      toolMap.set('builds', pinned)
+    }
     map.set('tool', toolMap)
   }
   return { bytes: encodeCanonicalCbor(map), links: [...linkSet].sort() }
@@ -1130,6 +1154,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
       const rawSchema = toolMap.get('schema')
       const rawLimits = toolMap.get('limits')
       const rawBuilds = toolMap.get('continuation')
+      const rawPinned = toolMap.get('builds')
       if (rawBuilds !== undefined && !(rawBuilds instanceof Map)) return null
       if (rawBin !== undefined && !(rawBin instanceof Map)) return null
       if (rawLimits !== undefined && !(rawLimits instanceof Map)) return null
@@ -1144,6 +1169,7 @@ export function tryDecodePackageNode(rawBytes: Uint8Array): ChronologPackageNode
         ...(typeof rawDesc === 'string' ? { description: rawDesc } : {}),
         ...(rawLimits instanceof Map ? { limits: limitsRecord(rawLimits as ReadonlyMap<CborMapKey, CborValue>) } : {}),
         ...(rawBuilds instanceof Map ? { continuation: toStringRecord(rawBuilds as ReadonlyMap<CborMapKey, CborValue>) } : {}),
+        ...(rawPinned instanceof Map ? { builds: toStringRecord(rawPinned as ReadonlyMap<CborMapKey, CborValue>) } : {}),
       }
     }
     return assertValidPackageNode({

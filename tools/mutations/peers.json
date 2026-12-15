@@ -634,8 +634,8 @@
   {
     "id": "peers-side-build-claims-ignored",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "        if (claimed === null) return undefined\n",
-    "replace": "        if (claimed === null || this.#ownBuilds.size >= 0) return undefined\n",
+    "find": "        if (claimed === undefined) return undefined\n",
+    "replace": "        if (claimed === undefined || this.#ownBuilds.size >= 0) return undefined\n",
     "suite": "packages/peer-session/src/log-side-builds.test.ts",
     "test": "keeps and claims a build, and a trusting device takes it instead of compiling"
   },

@@ -35,8 +35,12 @@ export function buildKey(spec: BuildSpec): string {
  * here is checked against what its key names, and compiled instead when it is not that build.
  */
 export interface ProgramBuilds {
-  /** The stored program (its manifest hash) for a build key, when one may be taken. */
-  find(key: string): string | undefined
+  /**
+   * The stored program (its manifest hash) for a build key, when one may be taken. `pinned`: the
+   * build the run's pinned packages name for it (`tool.builds`), taken unless the verification
+   * policy has this device build it again (then `built` compares the two).
+   */
+  find(key: string, pinned?: string): string | undefined
   /** This device compiled the build `key` (of `format`), stored as `programRef`. */
   built(key: string, programRef: string, format: string): void
   /**
@@ -100,15 +104,29 @@ export function wasiProcV3BuildKey(sourceHash: string, options: { readonly maxMe
  * and `built` keeps, and may claim, one made here. On a reducer worker both ask the session.
  */
 export interface WasiProgramBuilds {
-  /** The stored build (its blob root hash) for a build key, when one may be taken. */
-  find(key: string): string | undefined | Promise<string | undefined>
+  /**
+   * The stored build (its blob root hash) for a build key, when one may be taken; `pinned` as for
+   * `ProgramBuilds.find`.
+   */
+  find(key: string, pinned?: string): string | undefined | Promise<string | undefined>
   /** The run built `key`, stored as `programRef` (`cas:sha256-<root>`). */
   built(key: string, programRef: string): void | Promise<void>
 }
 
-/** `builds`' one-shot builds (`WasiProgramBuilds`). */
-export function wasiProgramBuilds(builds: ProgramBuilds): WasiProgramBuilds {
-  return { find: key => builds.find(key), built: (key, programRef) => builds.built(key, programRef, WASI_PROC_V3_BUILD_FORMAT) }
+/**
+ * `builds`' one-shot builds (`WasiProgramBuilds`). `fetch`: fetch a build to take, with what it
+ * links, when this device lacks it; only a build a run takes is fetched (a pinned build is not a
+ * link of its package, so nothing else fetches it).
+ */
+export function wasiProgramBuilds(builds: ProgramBuilds, fetch?: (hashes: readonly string[]) => Promise<unknown>): WasiProgramBuilds {
+  return {
+    find: async (key, pinned) => {
+      const root = builds.find(key, pinned)
+      if (root !== undefined && fetch !== undefined) await fetch([root]).catch(() => undefined)
+      return root
+    },
+    built: (key, programRef) => builds.built(key, programRef, WASI_PROC_V3_BUILD_FORMAT),
+  }
 }
 
 /** The key of side module `sideHash`'s build for `main`: its limits and profile. */

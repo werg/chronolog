@@ -4,7 +4,9 @@
 // building. An executing device never takes another peer's build, whatever is claimed; a trusting
 // device that verifies builds builds it anyway and reports a claim that is not the build. The
 // outcome is the same in every case. (A trusting device that does not verify takes what its trusted
-// signers claimed alike, as for every derivation it trusts them with.)
+// signers claimed alike, as for every derivation it trusts them with.) A build the program's
+// package pins (`tool.builds`) is vouched for by the pin: an executing device takes it, fetching it
+// only then; one that verifies builds it again and reports a pin that is not the build.
 import { readFileSync } from 'node:fs'
 import { perfCounters, resetPerfCounters, bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { signFact } from '@chronolog/kernel'
@@ -35,7 +37,7 @@ export default {
 
 type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; attest?: boolean; verify?: VerifySetting }
 
-async function page(context: TestContext) {
+async function page(context: TestContext, pin?: Uint8Array) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
   const { logId, domains } = await createLog(host, { creator: owner, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['proc'] }] })
@@ -62,8 +64,15 @@ async function page(context: TestContext) {
     return identity
   }
   const a = await device(owner, { policy: { mode: 'execute' }, attest: true })
+  // With `pin`, the program is a package that pins `pin` as its build: content of the host's, not
+  // a link of the package.
+  const pinned = pin === undefined ? undefined : casRef((await putBlobDag(a.cas, pin, 'public')).hash)
+  if (pinned !== undefined) await a.session.publishContent([pinned.slice('cas:sha256-'.length)])
+  const programRef = pinned === undefined ? casRef((await putBlobDag(a.cas, program, 'public')).hash) : (await putPackageDag(a.cas, {
+    runtime: 'wasi-proc-v3', files: { 'bin/p.wasm': program }, wasm: { entry: 'bin/p.wasm', abi: 'wasi-proc-v3' }, tool: { bin: { p: 'bin/p.wasm' }, builds: { [KEY]: pinned } },
+  }, 'public')).ref
   const descriptor = await putWasiProcV3Descriptor(a.cas, {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef((await putBlobDag(a.cas, program, 'public')).hash),
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: programRef,
     maxMemoryBytes: MEMORY, maxFuel: 50_000_000, exceptions: WASI_PROC_V3_EXCEPTIONS_V1,
   }, 'public')
   const reducer = await putPackageDag(a.cas, { name: 'test/oneshot-builds', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },
@@ -72,8 +81,8 @@ async function page(context: TestContext) {
   await a.session.syncWithHost()
   let runs = 0
   /** Run the program on `s` (a step of its own) as a fresh worker would: no build in memory, no result memo; how many builds it took. */
-  const run = async (s: LogSession, stdin: string) => {
-    clearCompiledWasiProcV3Modules()
+  const run = async (s: LogSession, stdin: string, { warm = false } = {}) => {
+    if (!warm) clearCompiledWasiProcV3Modules()
     clearPureWasiProcV3Memo()
     resetPerfCounters()
     await s.authorCommand({ domain: 'd', topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
@@ -92,7 +101,7 @@ async function page(context: TestContext) {
     expect(await host.submitEntry(logId, { domain: 'd', publicFact: fact })).toMatchObject({ ok: true })
     return ref
   }
-  return { owner, a, device, writer, run, claim }
+  return { owner, a, device, writer, run, claim, pinned }
 }
 
 describe('one-shot program builds', () => {
@@ -126,6 +135,48 @@ describe('one-shot program builds', () => {
     const right = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), meter(lowerWasmExceptions(program), MEMORY), 'public')).hash)
     expect(c.session.derivationEvidence).toEqual([{
       kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.publicKeyHex],
+    }])
+  }, 120_000)
+
+  it('a build taken on trust serves no later run in the process that does not trust its signer: that run builds its own', async context => {
+    const { a, device, writer, run, claim } = await page(context)
+    const { out } = await run(a.session, 'ab')
+    await a.session.syncWithHost()
+    const mallory = await writer('mallory')
+    await claim(mallory, meter(lowerWasmExceptions(program), 2 * MEMORY))
+    // C trusts Mallory and does not verify: it takes Mallory's build
+    const c = await device(await writer('c'), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    expect((await run(c.session, 'ab')).taken).toBe(1)
+    expect(await c.kept()).toEqual([])
+    // B, in the same process with C's run still in memory, executes: it neither takes nor is served
+    // Mallory's build, but builds and keeps its own
+    const b = await device(await writer('b'), { policy: { mode: 'execute' } })
+    expect(await run(b.session, 'ab', { warm: true })).toEqual({ out, taken: 0 })
+    expect(await b.kept()).toEqual([KEY])
+  }, 120_000)
+
+  it('takes the build its package pins, fetched when taken; a device that verifies builds it and reports a pin that is not the build', async context => {
+    const right = meter(lowerWasmExceptions(program), MEMORY)
+    const { a, device, writer, run } = await page(context, right)
+    // The binding device made nothing: it took the pinned build
+    const first = await run(a.session, 'ab')
+    expect(first.out).toMatch(/cleanup:/u)
+    expect(first.taken).toBe(1)
+    expect(await a.kept()).toEqual([])
+    // B executes, with its own content store: it fetches the pinned build and takes it
+    const b = await device(await writer('b'), { policy: { mode: 'execute' } })
+    expect(await run(b.session, 'ab')).toEqual({ out: first.out, taken: 1 })
+    expect(b.session.derivationEvidence).toEqual([])
+    // A pin that lies (the build for another memory cap): a device that verifies builds its own,
+    // with the right outcome, and reports the pin
+    const wrong = meter(lowerWasmExceptions(program), 2 * MEMORY)
+    const liar = await page(context, wrong)
+    const c = await liar.device(await liar.writer('c'), { policy: { mode: 'execute' }, verify: 'always' })
+    expect(await liar.run(c.session, 'ab')).toEqual({ out: first.out, taken: 0 })
+    expect(await c.kept()).toEqual([KEY])
+    const made = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), right, 'public')).hash)
+    expect(c.session.derivationEvidence).toEqual([{
+      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: liar.pinned, executedOutputRoot: made, claimers: [], pinned: true,
     }])
   }, 120_000)
 })
