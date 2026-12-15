@@ -378,6 +378,8 @@ describe('the peer mesh of a page log', () => {
     const stop = new AbortController()
     const { got, third } = await twoSessions(page, 'tunnel', stop.signal)
     await settle(() => page.network.links(), ['0|1'], 30_000)
+    // The transport opens before the session has installed its signal route.
+    await settle(() => third.peers.list().map(peer => peer.session), [page.apps[1]!.signals.session], 30_000)
     page.gates[0]!.socketDown = true
     await expect(third.signals.send('tunnel', 'host down', { to: page.identities[1]!.publicKeyHex })).resolves.toMatchObject({ seq: expect.any(Number) })
     await settle(() => got[0]!.at(-1), ['host down', 'peer'], 10_000)
@@ -385,6 +387,7 @@ describe('the peer mesh of a page log', () => {
     page.network.block('0', '1')
     page.network.cut('0', '1')
     await settle(() => page.network.links(), [], 30_000)
+    await settle(() => third.peers.list(), [], 30_000)
     await expect(third.signals.send('tunnel', 'nowhere', { to: page.identities[1]!.publicKeyHex })).rejects.toThrow('SIGNAL_STREAM_UNAVAILABLE')
     stop.abort()
   }, 120_000)
