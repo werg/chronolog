@@ -3,7 +3,9 @@ import { mkdir, open, readFile, stat, writeFile } from 'node:fs/promises'
 import { basename, dirname, extname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import type { BindRegister, DomainLogGenesis } from '@chronolog/peer-session'
+import { parseReleaseChannelEntry, type BindRegister, type DomainLogGenesis } from '@chronolog/peer-session'
+import { parseChronologGitUrl, parseGitRemotePushOptions, planGitMirror } from './git-remote-chronolog.js'
+import { verifyOuterShellArtifact } from './release-channel-client.js'
 import { CHRONOLOG_VERSION } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, decodeDerivationNode, parseCasRef } from '@chronolog/records'
 import {
@@ -72,6 +74,15 @@ Usage:
 
   chronolog inspect <file> [--log-id <hex>] [--op <opId>] [--json]
       Inspect a lockfile, bundle, encoded log genesis, or local SQLite log store.
+
+  chronolog release verify-shell --file <path> --entry <entry.json>
+  chronolog release push-options <opt...>
+      Verify outer-shell archives against quorum-settled Release Channel entries
+      and parse Chronolog-as-Git push options (-o ci, -o propose, -o stage=...).
+
+  chronolog git-remote parse-url <chronolog://...>
+  chronolog git-remote mirror-plan <canonical-refs.json> <mirror-refs.json> [--prune]
+      Parse Chronolog-as-Git remote URLs and plan lossless Git mirror updates.
 
   chronolog --help | --version
 `
@@ -1008,6 +1019,67 @@ async function cmdInspect(args: readonly string[], cwd: string, out: (s: string)
 }
 
 /** Programmatic entry point for the `chronolog` CLI (used by both the binary and tests). */
+async function cmdRelease(
+  args: readonly string[],
+  cwd: string,
+  out: (text: string) => void,
+  err: (text: string) => void,
+): Promise<number> {
+  const [sub, ...rest] = args
+  if (!sub || sub === '--help' || sub === '-h') {
+    out(
+      'Usage: chronolog release <subcommand>\n'
+      + '  verify-shell --file <path> --entry <json-path>   Verify outer-shell archive against a release entry\n'
+      + '  push-options <opt...>                            Parse git push -o options for channel staging\n',
+    )
+    return 0
+  }
+  if (sub === 'verify-shell') {
+    const fileIdx = rest.indexOf('--file')
+    const entryIdx = rest.indexOf('--entry')
+    if (fileIdx < 0 || entryIdx < 0 || !rest[fileIdx + 1] || !rest[entryIdx + 1]) {
+      err('Usage: chronolog release verify-shell --file <path> --entry <entry.json>\n')
+      return 1
+    }
+    const bytes = await readFile(resolve(cwd, rest[fileIdx + 1]!))
+    const entry = parseReleaseChannelEntry(await readFile(resolve(cwd, rest[entryIdx + 1]!)))
+    if (entry === null) {
+      err('Invalid release channel entry\n')
+      return 1
+    }
+    const checked = verifyOuterShellArtifact(bytes, entry)
+    out(JSON.stringify(checked, null, 2) + '\n')
+    return checked.ok ? 0 : 1
+  }
+  if (sub === 'push-options') {
+    const parsed = parseGitRemotePushOptions(rest)
+    out(JSON.stringify({ ...parsed, forceWithLease: Object.fromEntries(parsed.forceWithLease) }, null, 2) + '\n')
+    return 0
+  }
+  err(`Unknown release subcommand: ${sub}\n`)
+  return 1
+}
+
+async function cmdGitRemote(
+  args: readonly string[],
+  out: (text: string) => void,
+  err: (text: string) => void,
+): Promise<number> {
+  const [sub, ...rest] = args
+  if (sub === 'parse-url' && rest[0]) {
+    out(JSON.stringify(parseChronologGitUrl(rest[0]), null, 2) + '\n')
+    return 0
+  }
+  if (sub === 'mirror-plan' && rest[0] && rest[1]) {
+    const canonical = JSON.parse(rest[0]) as Record<string, string>
+    const mirror = JSON.parse(rest[1]) as Record<string, string>
+    out(JSON.stringify(planGitMirror(canonical, mirror, { prune: rest.includes('--prune') }), null, 2) + '\n')
+    return 0
+  }
+  err('Usage: chronolog git-remote <parse-url <url> | mirror-plan <canonical-json> <mirror-json> [--prune]>\n')
+  return 1
+}
+
 export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<number> {
   const cwd = io.cwd ?? process.cwd()
   const out = io.stdout ?? (text => { process.stdout.write(text) })
@@ -1032,6 +1104,8 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       case 'plan-upgrade': return await cmdPlanUpgrade(rest, cwd, out)
       case 'pack-npm': return await cmdPackNpm(rest, cwd, out)
       case 'inspect': return await cmdInspect(rest, cwd, out)
+      case 'release': return await cmdRelease(rest, cwd, out, err)
+      case 'git-remote': return await cmdGitRemote(rest, out, err)
       default:
         err(`Unknown command: ${cmd}\nRun "chronolog --help" for usage.\n`)
         return 1

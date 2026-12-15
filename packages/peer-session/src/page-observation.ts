@@ -1,3 +1,4 @@
+import { syncTrackedBinding } from './release-migration.js'
 /**
  * Verified observations of a page log (docs/PAGE_OBSERVATIONS.md): a result bound to an exact set of
  * signed facts, checked by replaying them through the page's own fold code or by a sequence proof.
@@ -350,7 +351,8 @@ function programContent(bindings: Iterable<BindRegister>, domain: string): strin
   const out = new Set<string>()
   for (const b of bindings) {
     if (b.domain !== domain) continue
-    for (const ref of [b.module, ...Object.values(b.imports)]) {
+    const migrations = (b.migrations ?? []).flatMap(({ program }) => program.testPkgRef ? [program.pkgRef, program.testPkgRef] : [program.pkgRef])
+    for (const ref of [b.module, ...Object.values(b.imports), ...migrations]) {
       const h = contentHash(ref)
       if (h !== null) out.add(h)
     }
@@ -408,7 +410,7 @@ async function syncBindings(engine: DomainFoldEngine, view: LogAuthorityView, pr
     if (missing.length > 0) throw new MissingDependencyError(missing[0]!, 'cas')
     const program = programs.forBinding(b)
     if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
-    engine.rebind(b.topic, program.hash, b.initialState)
+    await syncTrackedBinding(engine, b, programs)
   }
 }
 

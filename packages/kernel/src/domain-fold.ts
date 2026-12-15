@@ -642,6 +642,14 @@ export class DomainFoldEngine {
     if (!this.#state.has(topic)) this.#state.set(topic, structuredClone(initialState))
   }
 
+  /** Install a verified on-log migration atomically, subject to the same seals as an upgrade part. */
+  bindMigrated(topic: string, programHash: string, state: unknown): void {
+    if (!this.hasProgram(programHash)) throw new ProgramRejectedError('UPGRADE_PROGRAM_MISSING')
+    const seal = checkPathSeals(topic, this.#state.get(topic), state, this.#pathSeals)
+    if (!seal.ok) throw new ProgramRejectedError(seal.reason)
+    this.bindInitial(topic, programHash, state)
+  }
+
   hasProgram(programHash: string): boolean {
     return this.#programs.has(programHash)
   }

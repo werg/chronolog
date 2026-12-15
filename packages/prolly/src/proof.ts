@@ -38,6 +38,9 @@ import type {
 } from './chunker.js'
 
 export const PROLLY_PROOF_FORMAT = 'chronolog-prolly-proof/v1' as const
+export const PROLLY_RANGE_PROOF_FORMAT = 'chronolog-prolly-range-proof/v1' as const
+/** Default upper bound on entries returned by one range proof. */
+export const DEFAULT_MAX_RANGE_PROOF_ENTRIES = 1024
 
 /** Minimal read-only CAS interface satisfied by `ContentAddressedStore`. */
 export interface ProllyCasReader {
@@ -79,6 +82,64 @@ export interface ProllyAbsenceProof {
 }
 
 export type ProllyProof = ProllyInclusionProof | ProllyAbsenceProof
+
+export interface ProllyRangeProofEntry {
+  /** Unhashed key inside the proven range `[startKey, endKey)`. */
+  readonly key: Uint8Array
+  /** Value bytes verified against `entry.valueHash`. */
+  readonly value: Uint8Array
+  /** Blinded Merkle path proving this entry and its exact global sorted index. */
+  readonly entry: ProllyEntryProof
+}
+
+export interface ProllyRangeProof {
+  readonly kind: 'range'
+  readonly rootHeader: ProllyRootHeader
+  /** Inclusive lower bound of the proven range. */
+  readonly startKey: Uint8Array
+  /** Exclusive upper bound of the proven range, or `null` for unbounded tail (`>= startKey`). */
+  readonly endKey: Uint8Array | null
+  /** Complete, strictly contiguous sorted entries inside `[startKey, endKey)`. */
+  readonly entries: readonly ProllyRangeProofEntry[]
+  /** Immediate predecessor (`index = startIndex - 1`, `< startKey`) when `startIndex > 0`. */
+  readonly left?: ProllyEntryProof
+  /** Immediate successor (`index = endIndex`, `>= endKey`) when `endIndex < count`. */
+  readonly right?: ProllyEntryProof
+}
+
+export interface ProveProllyRangeQuery {
+  /** Convenience prefix query: proves `[prefix, nextPrefixBytes(prefix))`. Mutually exclusive with `startKey`/`endKey`. */
+  readonly prefix?: Uint8Array
+  /** Inclusive lower bound (when not using `prefix`). */
+  readonly startKey?: Uint8Array
+  /** Exclusive upper bound, or `null`/omitted for unbounded tail (when not using `prefix`). */
+  readonly endKey?: Uint8Array | null
+  readonly partition?: CasPartition | 'any'
+  /** Upper bound on entries included in the range proof (default `DEFAULT_MAX_RANGE_PROOF_ENTRIES`). */
+  readonly maxEntries?: number
+}
+
+export interface VerifyProllyRangeProofOptions {
+  /** Assert the proof covers exactly this prefix's `[prefix, nextPrefix(prefix))` bounds. */
+  readonly expectedPrefix?: Uint8Array
+  /** Assert the proof has this exact inclusive `startKey`. */
+  readonly expectedStartKey?: Uint8Array
+  /** Assert the proof has this exact exclusive `endKey` (`null` for unbounded tail). */
+  readonly expectedEndKey?: Uint8Array | null
+  /** Assert the tree uses this domain separator. */
+  readonly expectedDomain?: string
+  /** Upper bound on accepted entries (default `DEFAULT_MAX_RANGE_PROOF_ENTRIES`). */
+  readonly maxEntries?: number
+}
+
+export interface ProllyRangeProofVerificationResult {
+  readonly valid: boolean
+  readonly reason?: string
+  readonly domain?: string
+  readonly startIndex?: number
+  readonly endIndex?: number
+  readonly count?: number
+}
 
 export interface ProveProllyOptions {
   readonly partition?: CasPartition | 'any'
@@ -863,4 +924,325 @@ export function decodeProllyProof(bytes: Uint8Array): ProllyProof {
     }
   }
   throw new Error('PROLLY_PROOF_INVALID')
+}
+
+// ---------------------------------------------------------------------------
+// Order-keyed Range / Prefix Completeness Proofs (`chronolog-prolly-range-proof/v1`)
+// ---------------------------------------------------------------------------
+
+/** Compute the exclusive byte upper bound for all keys starting with `prefix`, or `null` if unbounded. */
+export function nextPrefixBytes(prefix: Uint8Array): Uint8Array | null {
+  if (prefix.length === 0) return null
+  for (let i = prefix.length - 1; i >= 0; i--) {
+    if (prefix[i]! < 0xff) {
+      const out = new Uint8Array(i + 1)
+      out.set(prefix.subarray(0, i))
+      out[i] = prefix[i]! + 1
+      return out
+    }
+  }
+  return null
+}
+
+/** Convert a prefix into canonical `[startKey, endKey)` byte bounds. */
+export function prefixRangeBounds(prefix: Uint8Array): { readonly startKey: Uint8Array; readonly endKey: Uint8Array | null } {
+  return { startKey: copyBytes(prefix), endKey: nextPrefixBytes(prefix) }
+}
+
+function resolveRangeQuery(query: ProveProllyRangeQuery): { readonly startKey: Uint8Array; readonly endKey: Uint8Array | null } {
+  if (query.prefix !== undefined) {
+    if (query.startKey !== undefined || query.endKey !== undefined) {
+      throw new Error('PROLLY_RANGE_QUERY_INVALID: specify either prefix or startKey/endKey, not both')
+    }
+    return prefixRangeBounds(query.prefix)
+  }
+  const startKey = query.startKey !== undefined ? copyBytes(query.startKey) : new Uint8Array(0)
+  const endKey = query.endKey !== undefined && query.endKey !== null ? copyBytes(query.endKey) : null
+  if (endKey !== null && compareBytes(startKey, endKey) > 0) {
+    throw new Error('PROLLY_RANGE_QUERY_INVALID: startKey must be <= endKey')
+  }
+  return { startKey, endKey }
+}
+
+/**
+ * Generate a complete Merkle range/prefix proof over an `order-keyed` Prolly tree.
+ * Proves every key-value pair in `[startKey, endKey)` and proves via adjacent count-Merkle
+ * boundaries that no entry inside the range was omitted.
+ */
+export async function proveProllyRange(
+  store: ProllyCasReader,
+  root: string,
+  query: ProveProllyRangeQuery = {},
+): Promise<ProllyRangeProof> {
+  const partition = query.partition ?? 'any'
+  const maxEntries = query.maxEntries ?? DEFAULT_MAX_RANGE_PROOF_ENTRIES
+  if (!Number.isSafeInteger(maxEntries) || maxEntries < 0) {
+    throw new Error('PROLLY_RANGE_MAX_ENTRIES_INVALID')
+  }
+  const { startKey, endKey } = resolveRangeQuery(query)
+  const header = await loadRootHeader(store, root, partition)
+  if (header.keyMode !== 'order-keyed') {
+    throw new Error('PROLLY_RANGE_ORDER_KEYED_REQUIRED: range proofs require an order-keyed Prolly tree')
+  }
+  if (header.count === 0) {
+    return {
+      kind: 'range',
+      rootHeader: header,
+      startKey,
+      endKey,
+      entries: [],
+    }
+  }
+  const startLoc = await locateStorageKey(store, header, startKey, partition, false)
+  const startIndex = startLoc.index
+  const endIndex =
+    endKey === null
+      ? header.count
+      : (await locateStorageKey(store, header, endKey, partition, false)).index
+  const rangeCount = Math.max(0, endIndex - startIndex)
+  if (rangeCount > maxEntries) {
+    throw new Error(`PROLLY_RANGE_LIMIT_EXCEEDED: ${rangeCount} entries exceeds maxEntries (${maxEntries})`)
+  }
+
+  const entries: ProllyRangeProofEntry[] = []
+  for (let idx = startIndex; idx < endIndex; idx++) {
+    const entryProof = await proveEntryByIndex(store, header, idx, partition)
+    const valueNode = await store.get(entryProof.valueHash, partition)
+    if (valueNode === null) {
+      throw new ProllyMissingNodeError(entryProof.valueHash, 'value')
+    }
+    entries.push({
+      key: copyBytes(entryProof.storageKey),
+      value: copyBytes(valueNode.bytes),
+      entry: entryProof,
+    })
+  }
+
+  const [left, right] = await Promise.all([
+    startIndex > 0 ? proveEntryByIndex(store, header, startIndex - 1, partition) : Promise.resolve(undefined),
+    endIndex < header.count ? proveEntryByIndex(store, header, endIndex, partition) : Promise.resolve(undefined),
+  ])
+
+  return {
+    kind: 'range',
+    rootHeader: header,
+    startKey,
+    endKey,
+    entries,
+    ...(left !== undefined ? { left } : {}),
+    ...(right !== undefined ? { right } : {}),
+  }
+}
+
+/**
+ * Pure-JS verifier for `ProllyRangeProof`.
+ * Verifies exact root binding, strict key order, value hashes, contiguous global sorted indices,
+ * and bracketing boundaries so no key in `[startKey, endKey)` can be omitted or altered.
+ */
+export function verifyProllyRangeProof(
+  root: string,
+  proof: ProllyRangeProof,
+  options: VerifyProllyRangeProofOptions = {},
+): ProllyRangeProofVerificationResult {
+  if (typeof root !== 'string' || !isHex32(root)) {
+    return { valid: false, reason: 'invalid root hash' }
+  }
+  if (proof == null || typeof proof !== 'object' || proof.kind !== 'range' || proof.rootHeader == null) {
+    return { valid: false, reason: 'malformed range proof' }
+  }
+  const header = proof.rootHeader
+  if (header.keyMode !== 'order-keyed') {
+    return { valid: false, reason: 'range proofs require order-keyed mode' }
+  }
+  let computedRoot: string
+  try {
+    validateDomain(header.domain)
+    validateChunkerConfig(header.chunker)
+    computedRoot = computeProllyRootHeaderHash(header)
+  } catch {
+    return { valid: false, reason: 'invalid root header' }
+  }
+  if (computedRoot !== root) {
+    return { valid: false, reason: 'root header does not match root hash' }
+  }
+  if (options.expectedDomain !== undefined && header.domain !== options.expectedDomain) {
+    return { valid: false, reason: 'domain mismatch' }
+  }
+  if (!(proof.startKey instanceof Uint8Array)) {
+    return { valid: false, reason: 'invalid startKey' }
+  }
+  if (proof.endKey !== null && !(proof.endKey instanceof Uint8Array)) {
+    return { valid: false, reason: 'invalid endKey' }
+  }
+  if (proof.endKey !== null && compareBytes(proof.startKey, proof.endKey) > 0) {
+    return { valid: false, reason: 'startKey exceeds endKey' }
+  }
+  if (options.expectedPrefix !== undefined) {
+    const bounds = prefixRangeBounds(options.expectedPrefix)
+    if (!equalBytes(proof.startKey, bounds.startKey)) {
+      return { valid: false, reason: 'expectedPrefix startKey mismatch' }
+    }
+    if (bounds.endKey === null ? proof.endKey !== null : proof.endKey === null || !equalBytes(proof.endKey, bounds.endKey)) {
+      return { valid: false, reason: 'expectedPrefix endKey mismatch' }
+    }
+  }
+  if (options.expectedStartKey !== undefined && !equalBytes(proof.startKey, options.expectedStartKey)) {
+    return { valid: false, reason: 'expectedStartKey mismatch' }
+  }
+  if (options.expectedEndKey !== undefined) {
+    const expected = options.expectedEndKey
+    if (expected === null ? proof.endKey !== null : proof.endKey === null || !equalBytes(proof.endKey, expected)) {
+      return { valid: false, reason: 'expectedEndKey mismatch' }
+    }
+  }
+  const isArray: (value: unknown) => boolean = Array.isArray
+  if (!isArray(proof.entries)) {
+    return { valid: false, reason: 'invalid entries array' }
+  }
+  const maxEntries = options.maxEntries ?? DEFAULT_MAX_RANGE_PROOF_ENTRIES
+  if (proof.entries.length > maxEntries) {
+    return { valid: false, reason: 'range proof exceeds maxEntries' }
+  }
+
+  // Empty tree case
+  if (header.count === 0) {
+    if (header.height !== 0 || header.nodeCasHash !== '' || !equalBytes(header.merkleRoot, EMPTY_TREE_MERKLE_HASH)) {
+      return { valid: false, reason: 'invalid empty tree header' }
+    }
+    if (proof.entries.length !== 0 || proof.left !== undefined || proof.right !== undefined) {
+      return { valid: false, reason: 'unexpected entries or boundaries for empty tree' }
+    }
+    return { valid: true, domain: header.domain, startIndex: 0, endIndex: 0, count: 0 }
+  }
+
+  // Verify boundaries (if provided)
+  let leftIndex: number | undefined
+  if (proof.left !== undefined) {
+    const leftRes = verifyEntryPath(header, proof.left)
+    if (!leftRes.valid || leftRes.index === undefined) {
+      return { valid: false, reason: `invalid left boundary: ${leftRes.reason ?? 'unknown'}` }
+    }
+    if (compareBytes(proof.left.storageKey, proof.startKey) >= 0) {
+      return { valid: false, reason: 'left boundary key is not strictly less than startKey' }
+    }
+    leftIndex = leftRes.index
+  }
+
+  let rightIndex: number | undefined
+  if (proof.right !== undefined) {
+    if (proof.endKey === null) {
+      return { valid: false, reason: 'unexpected right boundary for unbounded range' }
+    }
+    const rightRes = verifyEntryPath(header, proof.right)
+    if (!rightRes.valid || rightRes.index === undefined) {
+      return { valid: false, reason: `invalid right boundary: ${rightRes.reason ?? 'unknown'}` }
+    }
+    if (compareBytes(proof.right.storageKey, proof.endKey) < 0) {
+      return { valid: false, reason: 'right boundary key is less than endKey' }
+    }
+    rightIndex = rightRes.index
+  }
+
+  const expectedStartIndex = leftIndex === undefined ? 0 : leftIndex + 1
+  const expectedEndIndex = rightIndex === undefined ? header.count : rightIndex
+
+  if (expectedStartIndex > expectedEndIndex) {
+    return { valid: false, reason: 'invalid boundary indices' }
+  }
+  if (expectedEndIndex - expectedStartIndex !== proof.entries.length) {
+    return { valid: false, reason: 'entry count does not match proven boundary gap' }
+  }
+
+  // Verify every entry in [expectedStartIndex, expectedEndIndex)
+  let prevKey: Uint8Array | null = null
+  for (let i = 0; i < proof.entries.length; i++) {
+    const item = proof.entries[i]!
+    if (item == null || !(item.key instanceof Uint8Array) || !(item.value instanceof Uint8Array) || item.entry == null) {
+      return { valid: false, reason: `malformed range entry at ${i}` }
+    }
+    if (!equalBytes(item.entry.storageKey, item.key)) {
+      return { valid: false, reason: `entry key mismatch at ${i}` }
+    }
+    if (compareBytes(item.key, proof.startKey) < 0) {
+      return { valid: false, reason: `entry key below startKey at ${i}` }
+    }
+    if (proof.endKey !== null && compareBytes(item.key, proof.endKey) >= 0) {
+      return { valid: false, reason: `entry key at or above endKey at ${i}` }
+    }
+    if (prevKey !== null && compareBytes(prevKey, item.key) >= 0) {
+      return { valid: false, reason: `entries not strictly ascending at ${i}` }
+    }
+    const actualValueHash = computeCasHashPure(item.value, prollyValueLinks(item.value))
+    if (actualValueHash !== item.entry.valueHash) {
+      return { valid: false, reason: `value hash mismatch at ${i}` }
+    }
+    const pathRes = verifyEntryPath(header, item.entry)
+    if (!pathRes.valid || pathRes.index !== expectedStartIndex + i) {
+      return { valid: false, reason: `entry index mismatch at ${i}: ${pathRes.reason ?? 'non-contiguous index'}` }
+    }
+    prevKey = item.key
+  }
+
+  return {
+    valid: true,
+    domain: header.domain,
+    startIndex: expectedStartIndex,
+    endIndex: expectedEndIndex,
+    count: proof.entries.length,
+  }
+}
+
+export function encodeProllyRangeProof(proof: ProllyRangeProof): Uint8Array {
+  const fields: [CborMapKey, CborValue][] = [
+    ['format', PROLLY_RANGE_PROOF_FORMAT],
+    ['kind', 'range'],
+    ['rootHeader', encodeRootHeaderCbor(proof.rootHeader)],
+    ['startKey', proof.startKey],
+    ['endKey', proof.endKey],
+    ['entries', proof.entries.map(e => [e.key, e.value, encodeEntryProofCbor(e.entry)])],
+  ]
+  if (proof.left !== undefined) fields.push(['left', encodeEntryProofCbor(proof.left)])
+  if (proof.right !== undefined) fields.push(['right', encodeEntryProofCbor(proof.right)])
+  return encodeCanonicalCbor(new Map<CborMapKey, CborValue>(fields))
+}
+
+export function decodeProllyRangeProof(bytes: Uint8Array): ProllyRangeProof {
+  const raw = assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
+  if (!(raw instanceof Map)) throw new Error('PROLLY_RANGE_PROOF_INVALID')
+  const decoded: ReadonlyMap<CborMapKey, CborValue> = raw
+  if (decoded.get('format') !== PROLLY_RANGE_PROOF_FORMAT || decoded.get('kind') !== 'range') {
+    throw new Error('PROLLY_RANGE_PROOF_INVALID')
+  }
+  const rootHeader = decodeRootHeaderCbor(decoded.get('rootHeader'))
+  const startKey = decoded.get('startKey')
+  const endKey = decoded.get('endKey')
+  const rawEntries = decoded.get('entries')
+  if (
+    !(startKey instanceof Uint8Array) ||
+    (endKey !== null && !(endKey instanceof Uint8Array)) ||
+    !Array.isArray(rawEntries)
+  ) {
+    throw new Error('PROLLY_RANGE_PROOF_INVALID')
+  }
+  const entries: ProllyRangeProofEntry[] = (rawEntries as readonly CborValue[]).map(item => {
+    if (!Array.isArray(item) || item.length !== 3) throw new Error('PROLLY_RANGE_PROOF_INVALID')
+    const [key, value, rawEntry] = item as readonly CborValue[]
+    if (!(key instanceof Uint8Array) || !(value instanceof Uint8Array)) throw new Error('PROLLY_RANGE_PROOF_INVALID')
+    return {
+      key: copyBytes(key),
+      value: copyBytes(value),
+      entry: decodeEntryProofCbor(rawEntry),
+    }
+  })
+  const leftRaw = decoded.get('left')
+  const rightRaw = decoded.get('right')
+  return {
+    kind: 'range',
+    rootHeader,
+    startKey: copyBytes(startKey),
+    endKey: endKey === null ? null : copyBytes(endKey),
+    entries,
+    ...(leftRaw === undefined ? {} : { left: decodeEntryProofCbor(leftRaw) }),
+    ...(rightRaw === undefined ? {} : { right: decodeEntryProofCbor(rightRaw) }),
+  }
 }

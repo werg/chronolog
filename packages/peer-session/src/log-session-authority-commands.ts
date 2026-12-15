@@ -1,4 +1,5 @@
 import { signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
+import { defaultTrackRule, type ImportProofBundle } from './release-track.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
@@ -29,7 +30,7 @@ async function settleAuthorityFact(
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
   'finality', 'creator', 'createdAtMs', 'domains', 'badNoticeThreshold', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
-  'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority',
+  'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
 const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex'])
@@ -73,6 +74,7 @@ export function buildLogGenesis(
   assertForkBaseBeforeGenesis(body)
   const genesis: DomainLogGenesis = { ...body, logId: computeGenesisLogId(body) }
   const initial: AuthorityAssertion[] = [
+    ...(options.track && options.track !== 'none' ? [{ relation: 'track' as const, id: 'main', rule: defaultTrackRule(options.track) }] : []),
     ...(options.initialAuthority ?? []),
     ...(options.initialGroups ?? []).map(g => ({ relation: 'group_epoch' as const, ...g })),
   ]
@@ -349,6 +351,8 @@ export async function activateForeignImport(
     readonly cut: ExportedViewCut
     /** A delegation view's changes since the cut the import holds (`readDelegationImport`); a delegated import needs them. */
     readonly grants?: DelegationViewChanges
+    /** Selective Prolly inclusion/range proof bundle (`chronolog-release-view/v1`). */
+    readonly proofs?: ImportProofBundle
     readonly authorTimeMs?: number
   },
 ): Promise<StoredLogEntry> {
@@ -365,6 +369,7 @@ export async function activateForeignImport(
         ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis as unknown as SourceGenesis } : {}),
         cut: params.cut,
         ...(params.grants !== undefined ? { grants: params.grants } : {}),
+        ...(params.proofs !== undefined ? { proofs: params.proofs } : {}),
       },
     ],
   })

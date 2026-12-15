@@ -421,6 +421,25 @@ declare module 'chronolog/registry' {
   export const packageRegistry: BuiltReducer
 }
 
+declare module 'chronolog/release-channel' {
+  import type { BuiltReducer } from 'chronolog/reducer'
+  export const releaseChannel: BuiltReducer
+  export default releaseChannel
+}
+
+declare module 'chronolog/private-track' {
+  import type { BuiltReducer } from 'chronolog/reducer'
+  const privateTrack: BuiltReducer
+  export default privateTrack
+}
+
+declare module 'chronolog/upgrade-planner' {
+  import type { BuiltReducer } from 'chronolog/reducer'
+  export function planUpgrade(input: Record<string, unknown>): Record<string, unknown>
+  export const upgradePlanner: BuiltReducer
+  export default upgradePlanner
+}
+
 declare module 'chronolog/quotas' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export function consumeTokenBucket(bucket: Record<string, unknown>, nowMs: number, cost?: number, config?: Record<string, unknown>): { readonly ok: boolean; readonly bucket: Record<string, unknown>; readonly code?: string }

@@ -362,6 +362,10 @@ export class ModulePrograms {
   /** Content hashes of the binding's module and import targets absent from the CAS. */
   async missing(binding: BindRegister): Promise<readonly string[]> {
     const refs = new Set<string>([binding.module, ...Object.values(binding.imports)])
+    for (const { program } of binding.migrations ?? []) {
+      refs.add(program.pkgRef)
+      if (program.testPkgRef) refs.add(program.testPkgRef)
+    }
     const absent: string[] = []
     for (const ref of refs) {
       const m = /^cas:sha256-([0-9a-f]{64})$/u.exec(ref)

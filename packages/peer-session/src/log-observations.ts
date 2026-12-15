@@ -519,7 +519,17 @@ export class PageObservations {
    * content from that log, verify it here and keep it. `poll()` runs once; with `intervalMs`, it
    * polls until `stop()`.
    */
-  async follow(input: { readonly genesis: DomainLogGenesis; readonly host: LogServiceApi; readonly identity?: LogPrincipalIdentity; readonly intervalMs?: number }): Promise<PageFollower> {
+  async follow(input: {
+    readonly genesis: DomainLogGenesis
+    readonly host: LogServiceApi
+    readonly identity?: LogPrincipalIdentity
+    readonly intervalMs?: number
+    /** Optional durable shared store & CAS so restarts boot from checkpoints instead of cold-syncing. */
+    readonly store?: BytesStore
+    readonly cas?: ContentAddressedStore
+    /** Optional broadcast channel targets to subscribe to alongside `'*'` and this page's logId. */
+    readonly channels?: readonly string[]
+  }): Promise<PageFollower> {
     const follower = new PageFollower(this, this.#host, input)
     this.#followers.add(follower)
     follower.onStop(() => this.#followers.delete(follower))
@@ -541,6 +551,9 @@ export class PageFollower {
   readonly #sourceHost: LogServiceApi
   readonly #identity: LogPrincipalIdentity | undefined
   readonly #intervalMs: number
+  readonly #store: BytesStore | undefined
+  readonly #cas: ContentAddressedStore | undefined
+  readonly #channels: readonly string[]
   #reader: Promise<{ readonly session: LogSession; readonly cas: ContentAddressedStore }> | null = null
   #timer: ReturnType<typeof setTimeout> | null = null
   #stopped = false
@@ -549,13 +562,28 @@ export class PageFollower {
   /** Deliveries that failed to verify, by certificate (they change nothing). */
   readonly rejected = new Map<string, string>()
 
-  constructor(observations: PageObservations, host: PageObservationsHost, input: { readonly genesis: DomainLogGenesis; readonly host: LogServiceApi; readonly identity?: LogPrincipalIdentity; readonly intervalMs?: number }) {
+  constructor(
+    observations: PageObservations,
+    host: PageObservationsHost,
+    input: {
+      readonly genesis: DomainLogGenesis
+      readonly host: LogServiceApi
+      readonly identity?: LogPrincipalIdentity
+      readonly intervalMs?: number
+      readonly store?: BytesStore
+      readonly cas?: ContentAddressedStore
+      readonly channels?: readonly string[]
+    },
+  ) {
     this.#observations = observations
     this.#host = host
     this.#genesis = input.genesis
     this.#sourceHost = input.host
     this.#identity = input.identity
     this.#intervalMs = input.intervalMs ?? 0
+    this.#store = input.store
+    this.#cas = input.cas
+    this.#channels = input.channels ? [...input.channels] : []
   }
 
   get source(): string { return this.#genesis.logId }
@@ -565,19 +593,26 @@ export class PageFollower {
   #open(): Promise<{ readonly session: LogSession; readonly cas: ContentAddressedStore }> {
     this.#reader ??= (async () => {
       const [{ LogSession }, { createLogIdentity }] = await Promise.all([import('./log-session.js'), import('./log-session-identity.js')])
-      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const store = this.#store ?? new MemoryBytesStore()
+      const cas = this.#cas ?? new ContentAddressedStore({ store })
       // A follower reads what any visitor reads: the source's public domains (its outbox among them).
       // A key-group domain is a members' read; asking for it would only be refused.
       const domains = this.#genesis.domains.filter(d => domainLabel(d) === 'public')
-      const session = new LogSession({ logId: this.#genesis.logId, identity: this.#identity ?? createLogIdentity(), host: this.#sourceHost, domains,
-        modules: { cas, sandbox: this.#host.sandbox } })
+      const session = new LogSession({
+        logId: this.#genesis.logId,
+        identity: this.#identity ?? createLogIdentity(),
+        host: this.#sourceHost,
+        store,
+        domains,
+        modules: { cas, sandbox: this.#host.sandbox },
+      })
       await session.bootFromHost()
       return { session, cas }
     })()
     return this.#reader
   }
 
-  /** Read the source's outbox once and receive every new delivery to this page. Returns how many were taken. */
+  /** Read the source's outbox once and receive every new targeted or broadcast delivery. Returns how many were taken. */
   async poll(): Promise<number> {
     const lib = await observationLib()
     if (this.#stopped) return 0
@@ -585,7 +620,11 @@ export class PageFollower {
     await reader.syncWithHost()
     const domain = reader.domainOfTopic(PAGE_OUTBOX_TOPIC)
     if (domain === undefined) return 0
-    const deliveries = await reader.query(domain, PAGE_OUTBOX_TOPIC, { to: this.#host.logId }) as { readonly certificate: string }[] | null
+    const deliveries = await reader.query(domain, PAGE_OUTBOX_TOPIC, {
+      to: this.#host.logId,
+      includeBroadcast: true,
+      ...(this.#channels.length > 0 ? { channels: this.#channels } : {}),
+    }) as { readonly certificate: string }[] | null
     let taken = 0
     for (const d of deliveries ?? []) {
       if (this.#seen.has(d.certificate)) continue
@@ -653,14 +692,17 @@ export class PageOutbox {
    */
   async send(name: string, target: string, options: { readonly evidence?: 'replay' | 'proof' | 'attested' } = {}): Promise<{ readonly certificate: string }> {
     const lib = await observationLib()
-    if (!/^[0-9a-f]{64}$/u.test(target)) throw new Error('PAGE_OUTBOX_TARGET_INVALID')
+    const isBroadcast = target === '*' || /^channel:[A-Za-z0-9][A-Za-z0-9_.:/-]{0,63}$/u.test(target)
+    if (!isBroadcast && !/^[0-9a-f]{64}$/u.test(target)) throw new Error('PAGE_OUTBOX_TARGET_INVALID')
     const entry = (await this.#observations.exports()).find(e => e.name === name)
     if (entry === undefined) throw new Error(`PAGE_OBSERVATION_EXPORT_UNKNOWN:${name}`)
     const label = domainLabel(this.#host.genesis.domains.find(d => d.domain === entry.domain))
     if (label !== 'public' && (entry.projection.kind !== 'page-sequence' || options.evidence === 'replay')) throw new Error('PAGE_OUTBOX_PRIVATE_REPLAY')
     if (this.#host.session.domainOfTopic(PAGE_OUTBOX_TOPIC) === undefined) throw new Error('PAGE_OUTBOX_NOT_INSTALLED')
     const consent = await this.#observations.consentOf(name)
-    if (consent === null || (consent.to !== '*' && !consent.to.includes(target))) throw new Error('PAGE_OUTBOX_NOT_CONSENTED')
+    if (consent === null || (isBroadcast ? consent.to !== '*' : (consent.to !== '*' && !consent.to.includes(target)))) {
+      throw new Error('PAGE_OUTBOX_NOT_CONSENTED')
+    }
     const packet = await this.#observations.share(name, options)
     // Attestations are delivered only once they meet the declared quorum
     if (options.evidence === 'attested') await lib.verifyPageObservation(packet, { sandbox: this.#host.sandbox })

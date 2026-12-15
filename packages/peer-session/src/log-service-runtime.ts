@@ -1,11 +1,13 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
-import { evaluateLogAuthority, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCut, type ExportedViewCut } from './log-entries.js'
+import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
+import { deriveInitialQuorumFromGenesis } from './release-track.js'
+import { verifyReleaseObservation } from './release-observation.js'
 import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8 } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC } from './log-signals.js'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, encodeKernelCbor, importedFactOf, verifyEnvelopeOuter, validateDeclaredContent, flowRulePermitsRead, verifyOuterNoticeHeader, verifySignedFact, type EncryptedFactEnvelope, type FactPart, type FactLabel, type NegentropyMessage, type OuterNoticeHeader, type SignedFact } from '@chronolog/kernel'
-import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, rangeProllyEntries, type ProllyKeyMode } from '@chronolog/prolly'
+import { buildProllyTree, diffProllyTreeHashes, mutateProllyTree, proveProllyLookup, proveProllyRange, rangeProllyEntries, type ProllyKeyMode, type ProveProllyRangeQuery } from '@chronolog/prolly'
 import {
   BYTES_STORE_CONDITIONAL_BATCH_LIMIT,
   ContentAddressedStore,
@@ -18,7 +20,7 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -26,7 +28,7 @@ import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
+import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -1208,6 +1210,50 @@ export class LogService {
     await prepareAuthorityHooks({ facts: [fact], registers: prior })
     const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior), fact, authorTime)
     if (!res.ok) return res
+    // Chunk-aware host ingress coalescing for idempotent `import` / `track_activate` relays (§5.6).
+    if (fact.parts.length === 1 && fact.parts[0]?.kind === 'assertion') {
+      const decoded = partToAssertion(fact.parts[0])
+      const authorHex = bytesToHex(fact.author)
+      if (decoded?.relation === 'import') {
+        const cut: ExportedViewCut = decoded.cut
+        const held = log.authority.imports.get(decoded.alias)
+        const chunk = decoded.proofs?.chunk
+        const isPartial = chunk?.partial === true || decoded.grants?.partial === true
+        const alreadyActive = !isPartial && decoded.grants === undefined && decoded.proofs !== undefined &&
+          held !== undefined && held.staged === undefined && held.sourceDomain === cut.domain &&
+          held.opaqueGroupId === decoded.proofs.opaquePrivateCommitment?.sourceGroupId &&
+          (decoded.proofs.entries ?? []).every(e => held.entries?.has(e.key)) &&
+          (decoded.proofs.ranges ?? []).every(r => held.ranges?.has(r.prefix)) &&
+          held.sourceLogId === decoded.sourceLogId && held.viewName === decoded.viewName
+          && held.cutTimeMs === cut.cutTimeMs && held.root === cut.viewRoot
+        const alreadyStagedChunk = isPartial && chunk !== undefined
+          && held?.pending?.get(authorHex)?.cutTimeMs === cut.cutTimeMs
+          && held?.pending?.get(authorHex)?.viewRoot === cut.viewRoot
+          && held?.pending?.get(authorHex)?.chunks.get(chunk.chunkIndex)?.chunkDigest === chunk.chunkDigest
+        if (alreadyActive || alreadyStagedChunk) {
+          return {
+            ok: true,
+            deduplicated: true,
+            entry: { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact },
+            epochWakeups: 0,
+            authorityRoot: log.authorityRoot,
+            factId,
+          }
+        }
+      } else if (decoded?.relation === 'track_activate') {
+        const tr = log.authority.tracks.get(decoded.trackId)
+        if (tr !== undefined && !tr.soaking.has(decoded.key) && (tr.activeSeqs.get(decoded.key) ?? 0) >= decoded.seq) {
+          return {
+            ok: true,
+            deduplicated: true,
+            entry: { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact },
+            epochWakeups: 0,
+            authorityRoot: log.authorityRoot,
+            factId,
+          }
+        }
+      }
+    }
     const before = log.authority
     // A fact dated after every held one (the usual case) ends the authored order: the fold through
     // it is the fold before it plus this fact, so nothing is replayed. One sorting inside the held
@@ -2572,8 +2618,8 @@ export class LogService {
     logId: string,
     request: SignedHostRequest<ExportedViewBody & {
       /**
-       * The cut, signed by the log's creator (who signs the request) over the root the service
-       * computes from the body: importers trust only cuts by the source creator (`verifyExportedViewCut`).
+       * The cut: v1 (creator-signed), v2 quorum (M-of-N with optional rotationChain), or
+       * v2 observation (`chronolog-release-observation/v1`).
        */
       readonly cut: ExportedViewCut
     }>,
@@ -2589,9 +2635,27 @@ export class LogService {
       const signed = request.body.cut
 
       const viewRoot = await this.#exportedViewRoot(logId, request.body, keyMode)
-      if (signed === null || typeof signed !== 'object' || signed.logId !== logId || signed.domain !== domain || signed.viewName !== viewName
-        || signed.viewRoot !== viewRoot || checked.signerHex !== log.genesis.creatorPublicKeyHex || !verifyExportedViewCut(signed, log.genesis.creatorPublicKeyHex)) {
-        throw new Error('EXPORT_CUT_INVALID: the cut must be signed by the log creator, who signs the request, over the view root')
+      if (signed === null || typeof signed !== 'object' || signed.logId !== logId || signed.domain !== domain || signed.viewName !== viewName || signed.viewRoot !== viewRoot) {
+        throw new Error('EXPORT_CUT_INVALID: cut header does not match exported view')
+      }
+      let verifiedQuorumState: QuorumState | undefined
+      if (signed.v === 2 && signed.auth.kind === 'quorum') {
+        const latestPrevTime = await this.#get<number>(LogStoreKeys.latestView(logId, viewName))
+        const prevView = latestPrevTime !== null ? await this.#get<PublishedExportView>(LogStoreKeys.view(logId, viewName, latestPrevTime)) : null
+        const heldQuorum = prevView?.quorumState ?? deriveInitialQuorumFromGenesis(log.genesis, viewName)
+        const verified = verifyExportedViewCutQuorum(signed, heldQuorum)
+        if (!verified.ok) throw new Error(`EXPORT_CUT_INVALID: ${verified.reason}`)
+        verifiedQuorumState = verified.state
+      } else if (signed.v === 2 && signed.auth.kind === 'observation') {
+        if (!isWellFormedObservationCut(signed)) throw new Error('EXPORT_CUT_INVALID: malformed observation cut')
+        const obs = await verifyReleaseObservation(this.cas, signed.auth.certificateRef, {
+          expectedCut: signed,
+          expectedSourceLogId: logId,
+          expectedViewName: viewName,
+        })
+        if (!obs.valid) throw new Error(`EXPORT_CUT_INVALID: ${obs.reason ?? 'invalid release observation'}`)
+      } else {
+        throw new Error('EXPORT_CUT_INVALID: unsupported cut version')
       }
       const cutTimeMs = signed.cutTimeMs
       if (cutTimeMs > this.#now() + REQUEST_FRESHNESS_MS) throw new Error('EXPORT_CUT_INVALID: dated ahead of the service clock')
@@ -2605,8 +2669,16 @@ export class LogService {
       }
       const latestTime = await this.#get<number>(LogStoreKeys.latestView(logId, viewName))
       if (latestTime !== null && cutTimeMs < latestTime) throw new Error('EXPORT_CUT_STALE: a later cut of this view is published')
-      const cut: ExportedViewCut = { v: 1, logId, domain, viewName, cutTimeMs, viewRoot, signer: signed.signer, signature: signed.signature }
-      const published: PublishedExportView = {logId, domain, viewName, cutTimeMs, viewRoot, keyMode, cut}
+      const published: PublishedExportView = {
+        logId,
+        domain,
+        viewName,
+        cutTimeMs,
+        viewRoot,
+        keyMode,
+        cut: signed,
+        ...(verifiedQuorumState !== undefined ? { quorumState: verifiedQuorumState } : {}),
+      }
       this.#put(key, published)
       this.#put(LogStoreKeys.latestView(logId, viewName), cutTimeMs)
       // Push-deliver notice to all target subscribers listening on `export:<viewName>`
@@ -2630,6 +2702,25 @@ export class LogService {
       await this.#getLog(logId)
       const view = await this.#exportedView(logId, viewName, cutTimeMs)
       const proof = await proveProllyLookup(this.cas, view.viewRoot, key)
+      return { ...view, proof }
+    })
+  }
+
+  /**
+   * Prove completeness of every entry matching `query` (`prefix` or `[startKey, endKey)`) in an
+   * `order-keyed` exported view at `cutTimeMs` (or the latest cut).
+   */
+  proveExportedViewRange(
+    logId: string,
+    viewName: string,
+    query: Omit<ProveProllyRangeQuery, 'partition'>,
+    cutTimeMs?: number,
+  ): Promise<ExportedViewRangeBundle> {
+    return this.#run(async () => {
+      await this.#getLog(logId)
+      const view = await this.#exportedView(logId, viewName, cutTimeMs)
+      if (view.keyMode !== 'order-keyed') throw new Error(`EXPORT_VIEW_NOT_ENUMERABLE:${viewName} is hash-keyed`)
+      const proof = await proveProllyRange(this.cas, view.viewRoot, { ...query, partition: 'public' })
       return { ...view, proof }
     })
   }
@@ -3482,6 +3573,7 @@ export const LOG_SERVICE_METHODS = [
   'publishExportedView',
   'draftExportedView',
   'proveExportedViewLookup',
+  'proveExportedViewRange',
   'readExportedView',
   'genesisOf',
   'beginRestore',

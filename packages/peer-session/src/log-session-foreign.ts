@@ -1,5 +1,6 @@
 import { domainLabel } from './domain-records.js'
-import { compareAuthored, signExportedViewCut, verifyExportedViewCut, validLogEntry } from './log-entries.js'
+import { compareAuthored, isWellFormedObservationCut, signExportedViewCut, verifyExportedViewCutQuorum, validLogEntry } from './log-entries.js'
+import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 import type { ForeignImportCut } from './log-session-types.js'
 import { bytesToHex, equalBytes } from '@chronolog/canonical'
@@ -119,11 +120,17 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
     latestPos,
   )
 
-  // The source's creator signs its exported view cuts
+  // Verify unified ExportedViewCut (quorum or observation)
   const exporterHex = sub.sourceGenesis.creatorPublicKeyHex
   if (sub.trustedClaimers && !sub.trustedClaimers.has(exporterHex)) throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
-  const {cut} = bundle
-  if (!verifyExportedViewCut(cut, exporterHex) || cut.logId !== sub.sourceLogId || cut.domain !== sub.sourceDomain || cut.viewName !== sub.viewName || cut.cutTimeMs !== bundle.cutTimeMs || cut.viewRoot !== bundle.viewRoot) throw new Error('FOREIGN_IMPORT_CUT_INVALID')
+  const { cut } = bundle
+  const cutMatches = cut.logId === sub.sourceLogId && cut.domain === sub.sourceDomain && cut.viewName === sub.viewName && cut.cutTimeMs === bundle.cutTimeMs && cut.viewRoot === bundle.viewRoot
+  const cutValid = cutMatches && (
+    cut.auth.kind === 'quorum'
+      ? verifyExportedViewCutQuorum(cut, session.authority?.latest().registers.imports.get(localAlias)?.quorum ?? deriveInitialQuorumFromGenesis(sub.sourceGenesis, sub.viewName)).ok
+      : isWellFormedObservationCut(cut)
+  )
+  if (!cutValid) throw new Error('FOREIGN_IMPORT_CUT_INVALID')
   const verified = verifyProllyProof(bundle.viewRoot, bundle.proof, {
     expectedKey: lookupKey,
     expectedDomain: `export:${sub.viewName}`,

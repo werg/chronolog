@@ -169,6 +169,19 @@ export * from './notification-rules.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 
-export { type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority, compareAuthored } from './log-entries.js'
+export * from './release-track.js'
+export * from './release-observation.js'
+export * from './channel-follower.js'
+export {
+  type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim,
+  type ExportedViewCut, type ExportedViewCutAuth, type ExportedViewCutQuorumAuth, type ExportedViewCutObservationAuth,
+  type QuorumState, type QuorumRotationCert,
+  signExportedViewCut, verifyExportedViewCut,
+  canonicalQuorumState, signQuorumRotationCert, verifyQuorumRotationCert, verifyQuorumRotationChain,
+  signExportedViewCutQuorum, createExportedViewCutObservation, verifyExportedViewCutQuorum, isWellFormedObservationCut,
+  evaluateLogAuthority, compareAuthored,
+} from './log-entries.js'
 export * from './log-anchors.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
+
+export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation } from './release-migration.js'

@@ -29,7 +29,7 @@ import { bytesToHex, concatBytes, hexToBytes, sha256Sync } from '@chronolog/cano
 import { computeFactId, decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, genesisLogId, opensGuestWrites } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, prepareAuthorityHooks, genesisLogId, opensGuestWrites } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { guestQuotaExcluded, guestQuotaItem, type GuestQuotaItem } from './log-guest-quota.js'
 import { AnchorBook, decideDomain, verifyAnchorStatement, type AnchorStatement, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
@@ -516,6 +516,7 @@ export async function verifyFinalityCertificate(raw: FinalityCertificate, cas: C
   // The signer context: exactly the authority facts the authority certificate accepted (for the
   // authority domain, exactly its held facts), so none can be left out to change a signer set
   const authorityFacts = await readFacts(cas, c.segments[0]!.authority)
+  await prepareAuthorityHooks({ facts: authorityFacts })
   const fixed = new Set(authorityFacts.map(computeFactId))
   const expected = c.authority === null ? [...held.keys()] : (await verifyNested(cas, c.authority)).decided.accepted
   if (fixed.size !== expected.length || expected.some(id => !fixed.has(id))) fail('segment-authority')
@@ -584,6 +585,7 @@ export async function createFinalityCertificate(cas: ContentAddressedStore, inpu
   /** Every other public domain's held facts, their map and evidence: required when the guest limits apply and the log has more than one public domain. */
   readonly peers?: readonly { readonly domain: string; readonly held: ReadonlyMap<string, FinalityHeldFact>; readonly evidence: readonly AnchorStatement[]; readonly facts: readonly SignedFact[] }[]
 }): Promise<{ readonly certificate: FinalityCertificate; readonly ref: string }> {
+  await prepareAuthorityHooks({ facts: input.authorityFacts })
   const policy = finalityOf(genesisRegistersOf(input.genesis), input.domain)
   if (policy === null) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:binding')
   let ceiling: number | null = null

@@ -129,6 +129,13 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['grants that never expire', 'Live(v, h, t) == (t <= h + MaxStale /\\ (v # "admin1" \\/ t <= 1)) = TRUE', 'Live(v, h, t) == TRUE', 'RoleMatchesCut'],
     ['a non-member advancing the cut', 'RelayAuthorized(d, t) == MemberIn(d, pageGrants, t)', 'RelayAuthorized(d, t) == TRUE', 'NoOutsiderAdvance'],
   ],
+  ReleaseChannelTrack: [
+    ['folding despite a failed migration', 'MigrationPassed == activeSeq # FailedMigrationSeq', 'MigrationPassed == TRUE', 'NoFailedMigration'],
+    ['relaying an older channel cut', 'CutForward(c) == c >= pageCut', 'CutForward(c) == TRUE', 'CutMonotone'],
+    ['activating a soaking release before finalTime matures', 'SoakMatured == finalTime >= soakReadyAt', 'SoakMatured == TRUE', 'NoPrematureSoak'],
+    ['auto-updating past a seal or local override', 'TrackMutable == ~sealed /\\ ~localOverride', 'TrackMutable == TRUE', 'SealAndOverrideHold'],
+    ['folding a post-cut fact without CAS readiness', 'CasAvailable(r) == casReady[r]', 'CasAvailable(r) == TRUE', 'NoFoldWithoutCas'],
+  ],
   DerivedCommands: [
     ['letting a banned key or account decide', 'CanDecide(s) == ~s.banned /\\ s.holdsDecide', 'CanDecide(s) == s.holdsDecide', 'NoBannedClaim'],
     ['a sign-in deciding without a verified credential', ' /\\ (s.viaSignIn => s.verifiedCredential)', '', 'SignInRequiresCredential'],

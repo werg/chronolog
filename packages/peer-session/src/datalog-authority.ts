@@ -1,4 +1,30 @@
-import { verifyExportedViewCut, type ExportedViewCut } from './log-signatures.js'
+import type { TrackedMigration } from './release-migration.js'
+import {
+  isWellFormedObservationCut,
+  verifyExportedViewCutQuorum,
+  type ExportedViewCut,
+  type QuorumState,
+} from './log-signatures.js'
+import {
+  canonicalTrackRule,
+  checkTrackedSubscriptionCompleteness,
+  decodeImportProofBundleCbor,
+  deriveInitialQuorumFromGenesis,
+  encodeImportProofBundleCbor,
+  evaluateTrackedEntryActivation,
+  MAX_TRACK_RULES,
+  parseReleaseChannelEntry,
+  parseTrackRule,
+  validTrackId,
+  verifyImportProofBundle,
+  type ReleaseEvidence,
+  type ReleaseChannelEntry,
+  type ImportProofBundle,
+  type PendingImportAssembly,
+  type StagedImportChunk,
+  type TrackRegister,
+  type TrackRule,
+} from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
 import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -35,7 +61,7 @@ import {
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
-import { decodeKernelCbor, encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
+import { computeFactId, decodeKernelCbor, encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
 import type { FactPart, SignedFact } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
@@ -64,7 +90,7 @@ export const AUTHORITY_DOMAIN = 'authority' as const
  * registry names a domain lists. Seals only accumulate: nothing lifts one.
  */
 export type SealableAction =
-  | 'bind' | 'release' | 'lane' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | `registry:${string}`
+  | 'bind' | 'release' | 'lane' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | 'track' | `registry:${string}`
 const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'lane', 'finality', 'privacy', 'uses'])
 /** Whether `action` on `resource` is a seal a log may state. */
 function validSeal(action: string, resource: string): boolean {
@@ -73,6 +99,7 @@ function validSeal(action: string, resource: string): boolean {
   if (action === 'role') return ROLE_NAME_RE.test(resource)
   if (action === 'grants') return targetKind(resource) !== null
   if (action === 'govern') return resource === PAGE
+  if (action === 'track') return resource === PAGE || validTrackId(resource)
   return SEALABLE.has(action)
 }
 const ROLE_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/u
@@ -88,6 +115,9 @@ const MODULE_REF = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** A topic's on-log program binding. */
 export interface BindRegister {
+  readonly tracked?: boolean
+  readonly migrations?: readonly TrackedMigration[]
+  readonly migrationDepths?: Readonly<Record<string, number>>
   readonly topic: string
   readonly domain: string
   readonly module: string
@@ -121,10 +151,10 @@ function sameInitialState(a: unknown, b: unknown): boolean {
  * build, with the same `ctx.config`. `interpreterRef` is the ref the binding's interpreter name
  * resolved to, so an interpreter change is a program change.
  */
-export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef'>): string {
+export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef' | 'migrations'>): string {
   const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
   const config = b.config ?? null
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v2', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, ...(config === null ? [] : [config])])))
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v2', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, ...(config === null ? [] : [config]), ...(b.migrations?.length ? ['migrations', b.migrations] : [])])))
 }
 
 /** Largest binding `config`, in canonical JSON bytes. */
@@ -682,7 +712,7 @@ export type AuthorityAssertion =
       readonly alias: string
       readonly sourceLogId: string
       readonly viewName: string
-      /** The source log's genesis (`{ logId, creatorPublicKeyHex, ... }`); required to declare. Its creator signs every cut. */
+      /** The source log's genesis (`{ logId, creatorPublicKeyHex, ... }`); required to declare. */
       readonly sourceGenesis?: SourceGenesis
       readonly cut: ExportedViewCut
       /**
@@ -693,7 +723,23 @@ export type AuthorityAssertion =
        * advances only with them.
        */
       readonly grants?: DelegationViewChanges
+      /**
+       * Selective Prolly inclusion/range proofs (`chronolog-release-view/v1`) and optional chunk
+       * metadata (`ImportChunkMeta`) or opaque private-channel commitment.
+       */
+      readonly proofs?: ImportProofBundle
     }
+  /**
+   * Governed release-channel auto-update tracking rule (needs `govern`; individually sealable via
+   * `seal` on `track`). Pins `(alias, sourceLogId, sourceDomain, viewName, authPolicy)` so `bind`
+   * cannot redirect the tracked alias. `null` removes the rule.
+   */
+  | { readonly relation: 'track'; readonly id: string; readonly rule: TrackRule | null }
+  /**
+   * Deterministic soak-maturity activation for a previously imported tracked release entry once
+   * the authority fold's authenticated time reaches `readyAtMs` (needs `read`; idempotent).
+   */
+  | { readonly relation: 'track_activate'; readonly trackId: string; readonly key: string; readonly seq: number; readonly finality?: ReleaseEvidence }
   /**
    * Let the current cut of import `alias` (a delegation view, imported with its grants) grant roles
    * on this page (needs `govern`): each device or account it lists holds `map[its source role]` on the
@@ -1392,8 +1438,23 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
           a.viewName,
           a.sourceGenesis === undefined ? '' : bytesToHex(encodeKernelCbor(a.sourceGenesis)),
           bytesToHex(encodeKernelCbor(a.cut)),
-          ...(a.grants !== undefined ? [bytesToHex(encodeKernelCbor(changesToCbor(canonicalChanges(a.grants))))] : []),
+          ...(a.grants !== undefined || a.proofs !== undefined
+            ? [a.grants === undefined ? '' : bytesToHex(encodeKernelCbor(changesToCbor(canonicalChanges(a.grants))))]
+            : []),
+          ...(a.proofs !== undefined ? [bytesToHex(encodeKernelCbor(encodeImportProofBundleCbor(a.proofs)))] : []),
         ],
+      }
+    case 'track':
+      return {
+        kind: 'assertion',
+        relation: 'track',
+        tuple: [a.id, a.rule === null ? '' : bytesToHex(encodeKernelCbor(canonicalTrackRule(a.rule)))],
+      }
+    case 'track_activate':
+      return {
+        kind: 'assertion',
+        relation: 'track_activate',
+        tuple: [a.trackId, a.key, a.seq, ...(a.finality ? [bytesToHex(encodeKernelCbor(a.finality))] : [])],
       }
     case 'delegate':
       return { kind: 'assertion', relation: 'delegate', tuple: [a.alias, a.delegation === null ? '' : bytesToHex(encodeKernelCbor(canonicalDelegation(a.delegation)))] }
@@ -1660,13 +1721,16 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 3 || !isStr(t[0]) || !isInt(t[1]) || !isStr(t[2])) return null
       return { relation: 'group_pseudonyms', group: t[0], epoch: t[1], pseudonyms: splitPseudonyms(t[2]) }
     case 'import':
-      if ((t.length !== 5 && t.length !== 6) || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !isStr(t[4])) return null
-      if (t.length === 6 && typeof t[5] !== 'string') return null
+      if ((t.length < 5 || t.length > 7) || !isStr(t[0]) || !isStr(t[1]) || !isStr(t[2]) || typeof t[3] !== 'string' || !isStr(t[4])) return null
+      if (t.length >= 6 && typeof t[5] !== 'string') return null
+      if (t.length === 7 && typeof t[6] !== 'string') return null
       try {
         const cut = decodeKernelCbor(hexToBytes(t[4])) as ExportedViewCut
         const sourceGenesis = t[3] === '' ? undefined : (decodeKernelCbor(hexToBytes(t[3])) as SourceGenesis)
-        const grants = t.length === 6 ? changesFromCbor(decodeKernelCbor(hexToBytes(t[5] as string))) : undefined
+        const grants = t.length >= 6 && t[5] !== '' ? changesFromCbor(decodeKernelCbor(hexToBytes(t[5] as string))) : undefined
         if (grants === null) return null
+        const proofs = t.length === 7 && t[6] !== '' ? decodeImportProofBundleCbor(decodeKernelCbor(hexToBytes(t[6] as string))) : undefined
+        if (proofs === null) return null
         return {
           relation: 'import',
           alias: t[0],
@@ -1675,10 +1739,25 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
           ...(sourceGenesis !== undefined ? { sourceGenesis } : {}),
           cut,
           ...(grants !== undefined ? { grants } : {}),
+          ...(proofs !== undefined ? { proofs } : {}),
         }
       } catch {
         return null
       }
+    case 'track': {
+      if (t.length !== 2 || !validTrackId(t[0]) || typeof t[1] !== 'string') return null
+      if (t[1] === '') return { relation: 'track', id: t[0], rule: null }
+      let rule: TrackRule | null
+      try { rule = parseTrackRule(decodeKernelCbor(hexToBytes(t[1]))) } catch { return null }
+      return rule === null ? null : { relation: 'track', id: t[0], rule }
+    }
+    case 'track_activate': {
+      if ((t.length !== 3 && t.length !== 4) || !validTrackId(t[0]) || !isStr(t[1]) || !isInt(t[2]) || t[2] < 1) return null
+      try {
+        const finality = typeof t[3] === 'string' ? decodeKernelCbor(hexToBytes(t[3])) as ReleaseEvidence : undefined
+        return { relation: 'track_activate', trackId: t[0], key: t[1], seq: t[2], ...(finality ? { finality } : {}) }
+      } catch { return null }
+    }
     case 'delegate': {
       if (t.length !== 2 || !isStr(t[0]) || typeof t[1] !== 'string') return null
       if (t[1] === '') return { relation: 'delegate', alias: t[0], delegation: null }
@@ -1981,18 +2060,33 @@ function concatGenesis(body: Uint8Array): Uint8Array {
 export interface ImportRegister {
   readonly sourceLogId: string
   readonly viewName: string
-  /** The key every cut must be signed by: the source log's creator. */
+  readonly sourceDomain?: string
+  /** The key v1 cuts must be signed by: the source log's creator. */
   readonly exporterHex: string
+  /** Active quorum signer set & threshold (seeded from source genesis, rotated via `QuorumRotationCert`). */
+  readonly quorum?: QuorumState
+  /** Auth mode of the latest committed cut (`'quorum' | 'observation'`). */
+  readonly authKind?: 'quorum' | 'observation'
   readonly cutTimeMs: number
   readonly root: string
   /** A delegation view's entries, by view key (imported with its `grants`). Expiry is compared at lookup. */
   readonly grants?: ReadonlyMap<string, DelegationGrant>
-
+  /** Verified exact-key Prolly proof entries (`null` marks proven absence). */
+  readonly entries?: ReadonlyMap<string, Uint8Array | null>
+  /** Verified prefix Prolly range proofs (`prefix -> Map<key, value>`). */
+  readonly ranges?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>
+  /** Opaque source key-group id for a private encrypted Release Channel Log commitment (§4.1). */
+  readonly opaqueGroupId?: string
   /**
-   * Changes `author` staged by `partial` imports of the signed export cut (a removal is `null`).
+   * Changes `author` staged by `partial` delegation imports of the signed export cut (a removal is `null`).
    * Another author's staging, or another cut's, replaces them: one relayer cannot spoil another's.
    */
   readonly staged?: { readonly viewRoot: string; readonly author: string; readonly changes: ReadonlyMap<string, DelegationGrant | null> }
+  /**
+   * Per-author pending chunked proof assemblies (`partial: true` chunks for `entries`/`ranges`).
+   * Incomplete assemblies NEVER alter the active cut (`cutTimeMs`, `root`, `entries`, `ranges`).
+   */
+  readonly pending?: ReadonlyMap<string, PendingImportAssembly>
 }
 
 // ---------------------------------------------------------------------------
@@ -2375,6 +2469,8 @@ export interface AuthorityRegistersRecord {
   readonly proposals: ReadonlyMap<string, ProposalRegister>
   /** Delegation rules (`delegate`) by import alias. */
   readonly delegations: ReadonlyMap<string, DelegationRegister>
+  /** Governed release-channel tracking rules (`track`) by track id. */
+  readonly tracks?: ReadonlyMap<string, TrackRegister>
   /** The page's recovery guardians (`guardians`); absent: none. */
   readonly guardians: LogGuardiansRegister | null
   /** Pending recovery requests by requesting device. */
@@ -2887,6 +2983,8 @@ export class AuthorityRegisters {
   readonly proposals = new Map<string, ProposalRegister>()
   /** Delegation rules (`delegate`) by import alias. */
   readonly delegations = new Map<string, DelegationRegister>()
+  /** Governed release-channel tracking rules (`track`) by track id. */
+  readonly tracks = new Map<string, TrackRegister>()
   /** The log's recovery guardians (`guardians`); null: none. */
   guardians: LogGuardiansRegister | null = null
   /** Pending recovery requests by requesting device, oldest first. */
@@ -2974,6 +3072,16 @@ export class AuthorityRegisters {
     r.quorum = this.quorum
     for (const [k, v] of this.proposals) r.proposals.set(k, v)
     for (const [k, v] of this.delegations) r.delegations.set(k, v)
+    for (const [k, v] of this.tracks) {
+      r.tracks.set(k, {
+        id: v.id,
+        rule: v.rule,
+        activeEntries: new Map(v.activeEntries),
+        activeSeqs: new Map(v.activeSeqs),
+        soaking: new Map(v.soaking),
+        detachedTargets: new Set(v.detachedTargets),
+      })
+    }
     r.guardians = this.guardians
     for (const [k, v] of this.recoveryRequests) r.recoveryRequests.set(k, v)
     r.historyRetention = this.historyRetention
@@ -3027,6 +3135,7 @@ export class AuthorityRegisters {
       quorum: this.quorum,
       proposals: this.proposals,
       delegations: this.delegations,
+      tracks: this.tracks,
       guardians: this.guardians,
       recoveryRequests: this.recoveryRequests,
       historyRetention: this.historyRetention,
@@ -3076,6 +3185,18 @@ export class AuthorityRegisters {
     r.quorum = record.quorum
     for (const [k, v] of record.proposals) r.proposals.set(k, v)
     for (const [k, v] of record.delegations) r.delegations.set(k, v)
+    if (record.tracks !== undefined) {
+      for (const [k, v] of record.tracks) {
+        r.tracks.set(k, {
+          id: v.id,
+          rule: v.rule,
+          activeEntries: new Map(v.activeEntries),
+        activeSeqs: new Map(v.activeSeqs),
+          soaking: new Map(v.soaking),
+          detachedTargets: new Set(v.detachedTargets),
+        })
+      }
+    }
     r.guardians = record.guardians
     for (const [k, v] of record.recoveryRequests) r.recoveryRequests.set(k, v)
     r.historyRetention = record.historyRetention
@@ -3209,6 +3330,22 @@ export type AuthorityRejection =
   | 'AUTHORITY_READ_NOT_PRIVATE'
   /** A grant of `anchor` to an unbounded subject. */
   | 'AUTHORITY_ANCHOR_UNBOUNDED'
+  /** Attempt to redirect or alter a governed `track` alias without `govern`. */
+  | 'AUTHORITY_TRACK_PINNED'
+  /** Imported cut auth mode does not satisfy the track's `authPolicy`. */
+  | 'AUTHORITY_TRACK_AUTH_POLICY'
+  /** Public authority `import` attempted to carry decrypted private-channel proofs. */
+  | 'AUTHORITY_PRIVATE_CHANNEL_LEAK'
+  /** Private release channel import targeting a public destination without explicit `declassify: true`. */
+  | 'TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN'
+  /** One or more Prolly inclusion/range proofs in `import` failed verification. */
+  | 'AUTHORITY_IMPORT_PROOF_INVALID'
+  /** Conflicting chunk digest for a staged partial `import`. */
+  | 'AUTHORITY_IMPORT_CHUNK_CONFLICT'
+  /** Import cut is missing chunks or required tracked key/prefix proofs. */
+  | 'AUTHORITY_IMPORT_INCOMPLETE'
+  /** `track_activate` submitted before the soaking entry's `readyAtMs` elapsed. */
+  | 'TRACK_SOAK_NOT_ELAPSED'
   /** A pinned hook of the rule set in force (`authorize` or `post`) answered anything but 1. */
   | 'AUTHORITY_HOOK_REFUSED'
   | 'AUTHORITY_SEALED'
@@ -3365,6 +3502,100 @@ const INVITEE = `pid:${'0'.repeat(64)}`
  * alike (docs/AUTHORITY_MODEL.md §3: one `can` check per assertion, plus dominance where marked).
  * Pure: `regs` is not modified.
  */
+// Both chunked and single-fact imports use the same transition. A delayed activation
+// rereads the latest authenticated entry and reevaluates every guard at this position.
+function applyTrackedCut(regs: AuthorityRegisters, tr: TrackRegister, now: number, author: string,
+  delayed?: { key: string; seq: number; through: number }): void {
+  const rule = tr.rule
+  const cut = regs.imports.get(rule.alias)
+  if (!cut || cut.sourceLogId !== rule.sourceLogId || cut.sourceDomain !== rule.sourceDomain || cut.viewName !== rule.viewName ||
+      rule.policy !== 'auto' || rule.targetPrivateDomain !== undefined || regs.isSealed('govern', PAGE)) return
+  const items = new Map(cut.entries)
+  for (const range of cut.ranges?.values() ?? []) for (const [key, bytes] of range) items.set(key, bytes)
+  const activeSeqs = new Map(tr.activeSeqs)
+  const activeEntries = new Map(tr.activeEntries)
+  const soaking = new Map(delayed ? tr.soaking : [])
+  for (const key of [...items.keys()].sort()) {
+    if (delayed && key !== delayed.key) continue
+    if (!rule.keys.some(k => k.endsWith('*') ? key.startsWith(k.slice(0, -1)) : key === k)) continue
+    const scope = rule.scopes.find(k => key.startsWith(k + '/'))
+    if (!scope) continue
+    const name = key.slice(scope.length + 1)
+    const raw = items.get(key)
+    const entry = raw && parseReleaseChannelEntry(raw)
+    if (!entry || (delayed && entry.seq !== delayed.seq)) continue
+    const bound = scope === 'std' ? regs.bindings.get(name) : undefined
+    const current = activeEntries.get(key)
+    const config = bound?.config as { version?: unknown; stateSchemaVersion?: unknown } | undefined
+    const currentVersion = current?.version ?? (typeof config?.version === 'string' ? config.version : undefined)
+    const currentSchemaVersion = current?.stateSchemaVersion ?? (typeof config?.stateSchemaVersion === 'string' ? config.stateSchemaVersion : undefined)
+    const target = scope === 'template' ? 'branch:' + name : 'topic:' + name
+    const decision = evaluateTrackedEntryActivation({
+      rule, entry, currentSeq: activeSeqs.get(key) ?? 0,
+      ...(currentVersion ? { currentVersion } : {}),
+      ...(currentSchemaVersion ? { currentSchemaVersion } : {}),
+      ...(bound ? { currentInterpreterRef: bound.interpreterRef } : {}),
+      authorityFinalThroughMs: delayed?.through ?? -1,
+      isSealed: regs.isSealed('track', tr.id) || regs.isSealed('track', PAGE) ||
+        (scope === 'std' && regs.isSealed('bind', name)) || (scope === 'template' && regs.isSealed('release', name)),
+      isDetached: tr.detachedTargets.has(target) || tr.detachedTargets.has(key),
+    })
+    if (decision.action === 'soaking') {
+      soaking.set(key, { seq: entry.seq, publishedAtMs: entry.publishedAtMs, readyAtMs: decision.readyAtMs })
+      continue
+    }
+    if (decision.action !== 'activate') continue
+    if (decision.mode === 'auto-drv' && (!rule.scopes.includes('migration') || !bound || !currentSchemaVersion)) continue
+    if (!installTrackedEntry(regs, tr, name, scope, entry, now, author, currentSchemaVersion)) continue
+    activeSeqs.set(key, entry.seq)
+    activeEntries.set(key, entry)
+    soaking.delete(key)
+  }
+  regs.tracks.set(tr.id, { ...tr, activeEntries, activeSeqs, soaking })
+}
+
+function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: string, scope: string,
+  entry: ReleaseChannelEntry, now: number, author: string, currentSchema: string | undefined): boolean {
+  if (scope === 'advisory') return true
+  if (scope === 'template') {
+    if (!entry.entry || !entry.treeRoot || !validRelease(name, entry.treeRoot, entry.entry, entry.files)) return false
+    regs.releases.set(name, { treeRoot: entry.treeRoot, entry: entry.entry, files: entry.files, author })
+    return true
+  }
+  if (scope === 'verifier') {
+    const [kind, id, extra] = name.split('/')
+    if (!id || extra !== undefined || (kind !== 'proof' && kind !== 'finality') || !entry.ref || !entry.profile ||
+        !REGISTRY_NAME.test(id) || regs.isSealed(`registry:${id}`, AUTHORITY_DOMAIN)) return false
+    const old = registryAt(regs, id, now + 1)
+    if (!old || old.registry !== kind || old.profile !== entry.profile) return false
+    for (const [domain, segments] of regs.domainFinality) {
+      if (segments.at(-1)?.verifier.verifier === id && regs.isSealed('finality', domain)) return false
+    }
+    regs.registry.set(id, withSegment(regs.registry.get(id) ?? [], { from: now + 1, registry: kind, ref: entry.ref, profile: entry.profile }))
+    return true
+  }
+  if (!entry.pkgRef || (scope !== 'std' && scope !== 'pkg')) return false
+  const ref = entry.pkgRef
+  const spec = scope === 'pkg' ? '/pkg/' + name : name.startsWith('chronolog/') ? name : 'chronolog/' + name
+  const targets = [...regs.bindings.values()].filter(b => (scope === 'std' && b.topic === name) || Object.hasOwn(b.imports, spec))
+  if (!targets.length || targets.some(b => regs.isSealed('bind', b.topic) || tr.detachedTargets.has('topic:' + b.topic) ||
+      (entry.requiredInterpreter !== undefined && b.interpreterRef !== entry.requiredInterpreter))) return false
+  const migration = entry.migration === 'auto-drv' ? entry.migrationProgram : undefined
+  if (migration && (targets.length !== 1 || !currentSchema || !migration.fromSchemaVersions.includes(currentSchema) ||
+      migration.toSchemaVersion !== entry.stateSchemaVersion || (migration.exportName && migration.exportName !== 'default'))) return false
+  for (const bound of targets) {
+    const updated = { ...bound, tracked: true,
+      ...(migration && currentSchema ? { migrations: [...bound.migrations ?? [], { program: migration, from: currentSchema, config: bound.config ?? null }] } : {}),
+      ...(migration || bound.migrations ? { migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations?.length ?? 0 } } : {}),
+      module: scope === 'std' && bound.topic === name ? ref : bound.module,
+      imports: Object.hasOwn(bound.imports, spec) ? { ...bound.imports, [spec]: ref } : bound.imports,
+    }
+    const programHash = bindingProgramHash(updated)
+    if (programHash !== bound.programHash) regs.bindings.set(bound.topic, { ...updated, programHash, revision: bound.revision + 1 })
+  }
+  return true
+}
+
 export function applyAuthorityFact(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
@@ -3777,26 +4008,144 @@ export function applyAuthorityFact(
           const relay =
             declared !== undefined && declared.sourceLogId === a.sourceLogId && declared.viewName === a.viewName
           const delegated = next.delegations.has(a.alias)
-          // Who a delegation's source is decides who holds grants here: changing it is the delegation's (govern) business
+          const activeTracks = [...next.tracks.values()].filter(tr => tr.rule.alias === a.alias && tr.rule.policy !== 'off')
+          // Governed source pinning: neither `delegate` nor `track` aliases can be redirected by `bind`.
           if (delegated && !relay) return reject('AUTHORITY_MALFORMED', `import ${a.alias} gives grants (delegate): remove its delegation before pointing it elsewhere`)
           if (delegated && a.grants === undefined) return reject('AUTHORITY_MALFORMED', `import ${a.alias} gives grants (delegate): it advances only with its grants`)
+          for (const tr of activeTracks) {
+            if (tr.rule.sourceLogId !== a.sourceLogId || tr.rule.viewName !== a.viewName || tr.rule.sourceDomain !== a.cut.domain) {
+              return reject('AUTHORITY_TRACK_PINNED', `import ${a.alias} is pinned by governed track ${tr.id} to (${tr.rule.sourceLogId}, ${tr.rule.sourceDomain}, ${tr.rule.viewName})`)
+            }
+          }
           const source = a.sourceGenesis
           if (!relay && (!source || source.logId !== a.sourceLogId || genesisLogId(source) !== a.sourceLogId)) {
             return reject('AUTHORITY_MALFORMED', 'the import genesis is not the source log genesis')
           }
           const exporterHex = relay ? declared.exporterHex : source!.creatorPublicKeyHex
           const cut = a.cut
-          if (!verifyExportedViewCut(cut, exporterHex) || cut.logId !== a.sourceLogId || cut.viewName !== a.viewName) return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
-          if (relay && (cut.cutTimeMs < declared.cutTimeMs || (cut.cutTimeMs === declared.cutTimeMs && cut.viewRoot !== declared.root))) return reject('AUTHORITY_MALFORMED', 'stale or conflicting exported view')
+          if (cut.logId !== a.sourceLogId || cut.viewName !== a.viewName) {
+            return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
+          }
+          let nextQuorum: QuorumState | undefined = relay ? declared.quorum : (source !== undefined ? deriveInitialQuorumFromGenesis(source, a.viewName) : undefined)
+          let authKind: 'quorum' | 'observation'
+          if (cut.v === 2 && cut.auth.kind === 'quorum') {
+            const heldQuorum = nextQuorum ?? { authoritySeq: 0, signers: [exporterHex], threshold: 1 }
+            const qres = verifyExportedViewCutQuorum(cut, heldQuorum)
+            if (!qres.ok) return reject('AUTHORITY_MALFORMED', `invalid exported view signature: ${qres.reason}`)
+            nextQuorum = qres.state
+            authKind = 'quorum'
+          } else if (cut.v === 2 && cut.auth.kind === 'observation') {
+            if (!isWellFormedObservationCut(cut)) return reject('AUTHORITY_MALFORMED', 'malformed observation cut')
+            if (preparedCut(fact, cut.auth.certificateRef, cut) === undefined) return reject('AUTHORITY_TRACK_AUTH_POLICY', 'unverified release observation')
+            authKind = 'observation'
+          } else {
+            return reject('AUTHORITY_MALFORMED', 'invalid exported view signature')
+          }
+          // Check governed `authPolicy` for every active track rule on this alias
+          for (const tr of activeTracks) {
+            if (tr.rule.authPolicy === 'observation' && authKind !== 'observation') {
+              return reject('AUTHORITY_TRACK_AUTH_POLICY', `track ${tr.id} requires observation-authenticated cuts`)
+            }
+          }
+          if (relay && (cut.cutTimeMs < declared.cutTimeMs || (cut.cutTimeMs === declared.cutTimeMs && cut.viewRoot !== declared.root))) {
+            return reject('AUTHORITY_MALFORMED', 'stale or conflicting exported view')
+          }
           const refused = need(relay ? 'read' : 'bind', PAGE, relay ? 'relaying an import cut' : 'declaring an import')
           if (refused !== null) return refused
-          const register: ImportRegister = {
+
+          // Private-channel confidentiality boundary (§4.1):
+          const privateTracks = activeTracks.filter(tr => tr.rule.targetPrivateDomain !== undefined)
+          const publicTracks = activeTracks.filter(tr => tr.rule.targetPrivateDomain === undefined)
+          if (privateTracks.length > 0 && (a.proofs?.observation !== undefined || a.proofs?.entries !== undefined || a.proofs?.ranges !== undefined)) {
+            return reject('AUTHORITY_PRIVATE_CHANNEL_LEAK', `import ${a.alias} targets a private domain: entries/ranges must stay in encrypted chronolog.track.<group>, not public authority`)
+          }
+          if (a.proofs?.opaquePrivateCommitment !== undefined && privateTracks.length === 0) {
+            const declassified = publicTracks.some(tr => tr.rule.declassify === true)
+            if (!declassified) {
+              return reject('TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN', `private channel import ${a.alias} requires targetPrivateDomain or explicit declassify: true`)
+            }
+          }
+
+          const baseRegister: ImportRegister = {
             sourceLogId: a.sourceLogId,
             viewName: a.viewName,
-            exporterHex, cutTimeMs: cut.cutTimeMs, root: cut.viewRoot,
+            sourceDomain: cut.domain,
+            exporterHex,
+            ...(nextQuorum !== undefined ? { quorum: nextQuorum } : {}),
+            authKind,
+            cutTimeMs: cut.cutTimeMs,
+            root: cut.viewRoot,
+            ...(a.proofs?.opaquePrivateCommitment !== undefined ? { opaqueGroupId: a.proofs.opaquePrivateCommitment.sourceGroupId } : {}),
           }
+
+          if (privateTracks.length && (!a.proofs?.opaquePrivateCommitment || a.grants)) {
+            return reject('AUTHORITY_PRIVATE_CHANNEL_LEAK', 'private imports require a commitment only')
+          }
+          if (activeTracks.length && a.grants) return reject('AUTHORITY_MALFORMED', 'delegation and release proofs cannot share an alias')
+          // Path A: Selective Prolly inclusion/range proof bundle with chunked pending-import state machine (§5.2)
+          if (a.proofs !== undefined && a.proofs.opaquePrivateCommitment === undefined) {
+            const verified = verifyImportProofBundle(cut.viewRoot, a.viewName, a.proofs)
+            if (!verified.ok) return reject('AUTHORITY_IMPORT_PROOF_INVALID', verified.reason)
+            const chunk = a.proofs.chunk
+            const held = relay ? declared : undefined
+
+            if (chunk !== undefined && chunk.chunkCount > 1) {
+              const prevPendingMap = new Map(held?.pending ?? [])
+              const prevAuthor = prevPendingMap.get(author)
+              const sameTarget = prevAuthor !== undefined && prevAuthor.cutTimeMs === cut.cutTimeMs && prevAuthor.viewRoot === cut.viewRoot && prevAuthor.chunkCount === chunk.chunkCount
+              const chunks = new Map<number, StagedImportChunk>(sameTarget ? prevAuthor.chunks : [])
+              const existingChunk = chunks.get(chunk.chunkIndex)
+              if (existingChunk !== undefined) {
+                if (existingChunk.chunkDigest !== verified.chunkDigest) {
+                  return reject('AUTHORITY_IMPORT_CHUNK_CONFLICT', `conflicting digest for chunk ${chunk.chunkIndex} of import ${a.alias}`)
+                }
+              } else {
+                chunks.set(chunk.chunkIndex, { chunkDigest: verified.chunkDigest, entries: verified.entries, ranges: verified.ranges })
+              }
+              if (chunk.partial) {
+                prevPendingMap.set(author, { cutTimeMs: cut.cutTimeMs, viewRoot: cut.viewRoot, chunkCount: chunk.chunkCount, chunks })
+                // Incomplete import MUST leave the previous active cut completely intact!
+                if (held !== undefined) {
+                  next.imports.set(a.alias, { ...held, pending: prevPendingMap })
+                } else {
+                  next.imports.set(a.alias, { ...baseRegister, cutTimeMs: 0, root: '', pending: prevPendingMap })
+                }
+                break
+              }
+              // Final completing chunk: verify all 0..chunkCount-1 chunks exist before committing atomically
+              if (chunks.size !== chunk.chunkCount) {
+                return reject('AUTHORITY_IMPORT_INCOMPLETE', `completing chunk for ${a.alias} received with only ${chunks.size}/${chunk.chunkCount} chunks`)
+              }
+              const assembledEntries = new Map<string, Uint8Array | null>()
+              const assembledRanges = new Map<string, ReadonlyMap<string, Uint8Array>>()
+              for (let idx = 0; idx < chunk.chunkCount; idx++) {
+                const c = chunks.get(idx)
+                if (c === undefined) return reject('AUTHORITY_IMPORT_INCOMPLETE', `missing chunk ${idx} for ${a.alias}`)
+                for (const [k, v] of c.entries) assembledEntries.set(k, v)
+                for (const [p, m] of c.ranges) assembledRanges.set(p, m)
+              }
+              const complete = checkTrackedSubscriptionCompleteness(publicTracks.map(t => t.rule), assembledEntries, assembledRanges)
+              if (!complete.ok) return reject('AUTHORITY_IMPORT_INCOMPLETE', complete.reason)
+              next.imports.set(a.alias, { ...baseRegister, entries: assembledEntries, ranges: assembledRanges })
+              for (const tr of publicTracks) applyTrackedCut(next, tr, nowMs, author)
+              break
+            }
+
+            // Single-fact complete proof bundle
+            const complete = checkTrackedSubscriptionCompleteness(publicTracks.map(t => t.rule), verified.entries, verified.ranges)
+            if (!complete.ok) return reject('AUTHORITY_IMPORT_INCOMPLETE', complete.reason)
+            next.imports.set(a.alias, { ...baseRegister, entries: verified.entries, ranges: verified.ranges })
+            for (const tr of publicTracks) applyTrackedCut(next, tr, nowMs, author)
+            break
+          }
+
+          // Path B: Public tracked alias without required proofs must fail closed
+          if (publicTracks.length > 0) {
+            return reject('AUTHORITY_IMPORT_INCOMPLETE', `tracked public import ${a.alias} requires selective Prolly proofs`)
+          }
+
           if (a.grants === undefined) {
-            next.imports.set(a.alias, register)
+            next.imports.set(a.alias, baseRegister)
             break
           }
           let changes: DelegationViewChanges
@@ -3814,14 +4163,71 @@ export function applyAuthorityFact(
           if (staged.size > MAX_DELEGATION_GRANTS) return reject('AUTHORITY_MALFORMED', `an import stages at most ${MAX_DELEGATION_GRANTS} changes`)
           if (changes.partial === true) {
             // Nothing holds until the cut is complete: the import keeps the cut it has (a new one holds none yet)
-            next.imports.set(a.alias, { ...(held ?? register), staged: { viewRoot: cut.viewRoot, author, changes: staged } })
+            next.imports.set(a.alias, { ...(held ?? baseRegister), staged: { viewRoot: cut.viewRoot, author, changes: staged } })
             break
           }
           // The held cut and the changes must give the root the source notary signed
           const grants = applyViewChanges(a.viewName, held?.grants ?? NO_GRANTS, staged, cut.viewRoot)
           if (grants === null) return reject('AUTHORITY_MALFORMED', `the changes of import ${a.alias} do not give the delegation view the cut commits to`)
           if (grants.size > MAX_DELEGATION_GRANTS) return reject('AUTHORITY_MALFORMED', `a delegation view holds at most ${MAX_DELEGATION_GRANTS} entries`)
-          next.imports.set(a.alias, { ...register, grants })
+          next.imports.set(a.alias, { ...baseRegister, grants })
+          break
+        }
+        case 'track': {
+          const refused = governs(`configuring release track ${a.id}`)
+          if (refused !== null) return refused
+          if (next.isSealed('track', PAGE) || next.isSealed('track', a.id)) {
+            return reject('AUTHORITY_SEALED', `track ${a.id} is sealed`)
+          }
+          if (a.rule === null) {
+            next.tracks.delete(a.id)
+            break
+          }
+          const canonical = canonicalTrackRule(a.rule)
+          if (!next.tracks.has(a.id) && next.tracks.size >= MAX_TRACK_RULES) {
+            return reject('AUTHORITY_MALFORMED', `a log keeps at most ${MAX_TRACK_RULES} track rules`)
+          }
+          if (canonical.targetPrivateDomain !== undefined) {
+            // Confirm the target private domain exists in domainPrivacy (if seeded)
+            const privSegs = next.domainPrivacy.get(canonical.targetPrivateDomain)
+            const latestPriv = privSegs?.[privSegs.length - 1]?.privacy
+            if (!latestPriv || latestPriv.content === 'public') {
+              return reject('TRACK_PRIVATE_TO_PUBLIC_FORBIDDEN', `targetPrivateDomain ${canonical.targetPrivateDomain} is not a private domain`)
+            }
+          }
+          const existing = next.tracks.get(a.id)
+          next.tracks.set(a.id, {
+            id: a.id,
+            rule: canonical,
+            activeEntries: new Map(existing?.activeEntries),
+            activeSeqs: new Map(existing?.activeSeqs),
+            soaking: new Map(),
+            detachedTargets: existing ? new Set(existing.detachedTargets) : new Set(),
+          })
+          break
+        }
+        case 'track_activate': {
+          const refused = need('read', PAGE, `activating soaked release ${a.trackId}/${a.key}`)
+          if (refused !== null) return refused
+          if (next.isSealed('track', PAGE) || next.isSealed('track', a.trackId)) {
+            return reject('AUTHORITY_SEALED', `track ${a.trackId} is sealed`)
+          }
+          const tr = next.tracks.get(a.trackId)
+          if (tr === undefined) return reject('AUTHORITY_MALFORMED', `unknown track ${a.trackId}`)
+          const soaked = tr.soaking.get(a.key)
+          if (soaked === undefined || soaked.seq !== a.seq) {
+            // Idempotent no-op if already activated at >= seq; reject otherwise
+            if ((tr.activeSeqs.get(a.key) ?? 0) >= a.seq) break
+            return reject('AUTHORITY_MALFORMED', `no soaking release ${a.key}@${a.seq} on track ${a.trackId}`)
+          }
+          const through = a.finality && preparedCut(fact, a.finality.ref)
+          if (through === undefined || through < soaked.readyAtMs || through > nowMs) {
+            return reject('TRACK_SOAK_NOT_ELAPSED', `${a.key}@${a.seq} requires target finality through ${soaked.readyAtMs}`)
+          }
+          applyTrackedCut(next, tr, nowMs, author, { key: a.key, seq: a.seq, through })
+          if (next.tracks.get(tr.id)?.activeSeqs.get(a.key) !== a.seq) {
+            return reject('AUTHORITY_MALFORMED', 'release is no longer eligible')
+          }
           break
         }
         case 'delegate': {
@@ -3890,7 +4296,7 @@ export function applyAuthorityFact(
           if (bound === undefined) return reject('AUTHORITY_REBIND_UNBOUND', `${a.topic} is not bound`)
           const interpreter = a.interpreter ?? DEFAULT_INTERPRETER
           const interpreterRef = registryAt(next, interpreter, nowMs + 1)?.ref ?? ''
-          const programHash = bindingProgramHash({ ...a, interpreterRef })
+          const programHash = bindingProgramHash({ ...a, interpreterRef, ...(bound.migrations ? { migrations: bound.migrations } : {}) })
           // Already running it: a repeat or a raced twin changes nothing
           if (bound.programHash === programHash && (a.initialState === undefined || sameInitialState(bound.initialState, a.initialState))) break
           if (bound.programHash !== a.from.programHash || bound.revision !== a.from.revision) {
@@ -3910,8 +4316,16 @@ export function applyAuthorityFact(
             interpreter,
             interpreterRef,
             programHash,
+            ...(bound.migrations ? { migrations: bound.migrations, migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations.length } } : {}),
             revision: bound.revision + 1,
           })
+          // Local override auto-detaches this topic from any release track with `detachOnLocalOverride: true`.
+          for (const [trackId, tr] of next.tracks) {
+            if (!tr.rule.detachOnLocalOverride) continue
+            const detached = new Set(tr.detachedTargets)
+            detached.add(`topic:${a.topic}`)
+            next.tracks.set(trackId, { ...tr, detachedTargets: detached })
+          }
           break
         }
         case 'wrap_key': {
@@ -3948,6 +4362,9 @@ export function applyAuthorityFact(
           const refused = need('bind', `branch:${a.branch}`, a.relation === 'release' ? 'publishing a release' : 'withdrawing a release')
           if (refused !== null) return refused
           if (next.isSealed('release', a.branch)) return reject('AUTHORITY_SEALED', `branch ${a.branch} is sealed`)
+          for (const [id, tr] of next.tracks) {
+            next.tracks.set(id, { ...tr, detachedTargets: new Set([...tr.detachedTargets, 'branch:' + a.branch]) })
+          }
           if (a.relation === 'release') next.releases.set(a.branch, { treeRoot: a.treeRoot, entry: a.entry, files: a.files, author })
           else next.releases.delete(a.branch)
           break
@@ -4457,6 +4874,30 @@ export function applyAuthorityFact(
  * "Compiling WebAssembly"). Only a body that stands for its ref is compiled (the cache is keyed by
  * ref); one the fold would refuse is left to it. Never fails: the fold decides every outcome.
  */
+// Bound to the exact signed bytes. A decoded fact must prepare its evidence again after transport.
+const preparedReleases = new WeakMap<SignedFact, { id: string; cuts: Map<string, number> }>()
+
+function preparedCut(fact: SignedFact, ref: string, cut?: ExportedViewCut): number | undefined {
+  const receipt = preparedReleases.get(fact)
+  return receipt?.id === computeFactId(fact) ? receipt.cuts.get(bytesToHex(encodeKernelCbor([ref, cut ?? null]))) : undefined
+}
+
+async function prepareRelease(fact: SignedFact, a: AuthorityAssertion): Promise<void> {
+  const cut = a.relation === 'import' && a.cut?.v === 2 && a.cut.auth?.kind === 'observation' ? a.cut : undefined
+  const evidence = a.relation === 'track_activate' ? a.finality : a.relation === 'import' && cut ? a.proofs?.observation : undefined
+  if (!evidence || fact.target.kind !== 'log') return
+  const id = computeFactId(fact)
+  const { verifyReleaseEvidence } = await import('./release-observation.js')
+  try {
+    const time = await verifyReleaseEvidence(evidence, fact.target.logId, cut)
+    if (time === null || id !== computeFactId(fact)) return
+    const previous = preparedReleases.get(fact)
+    const cuts = previous?.id === id ? previous.cuts : new Map<string, number>()
+    cuts.set(bytesToHex(encodeKernelCbor([evidence.ref, cut ?? null])), time)
+    preparedReleases.set(fact, { id, cuts })
+  } catch { /* An incomplete or malformed signed evidence bundle grants nothing. */ }
+}
+
 export async function prepareAuthorityHooks(source: {
   readonly facts?: readonly SignedFact[]
   readonly registers?: Pick<AuthorityRegistersRecord, 'authorityRules'>
@@ -4469,7 +4910,12 @@ export async function prepareAuthorityHooks(source: {
   for (const segment of source.registers?.authorityRules ?? []) take(segment.hooks)
   for (const fact of source.facts ?? []) {
     for (const part of fact.parts) {
-      if (part.kind !== 'assertion' || part.relation !== 'authority_rules') continue
+      if (part.kind !== 'assertion') continue
+      if (part.relation === 'import' || part.relation === 'track_activate') {
+        const assertion = partToAssertion(part)
+        if (assertion) await prepareRelease(fact, assertion)
+      }
+      if (part.relation !== 'authority_rules') continue
       const a = partToAssertion(part)
       if (a?.relation === 'authority_rules') take(a.hooks)
     }

@@ -60,6 +60,24 @@ export const packageRegistryComponent = {
     if (tx.guest === undefined && !isWriter(ctx, tx.author)) return { ok: false, code: 'writer_required' };
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_registry_input' };
+    if (input.action === 'publish' && ctx.config?.releaseTopic) {
+      const staged = ctx.topic(ctx.config.releaseTopic)?.staged;
+      if (staged?.opId !== tx.opId || !staged?.topics?.packages?.some(item =>
+        item.name === input.name && item.version === input.version && item.pkgRef === input.pkgRef && item.drvRef === input.drvRef)) {
+        return { ok: false, code: 'registry:promotion_required' };
+      }
+    }
+    if (input.action === 'applyFrom' && input.topic === 'releases') {
+      const staged = ctx.topic('releases')?.staged;
+      if (!staged || staged.opId !== tx.opId || !Array.isArray(staged.topics?.packages)) return { ok: false, code: 'registry:nothing_to_apply' };
+      let next = state;
+      for (const item of staged.topics.packages) {
+        const result = packageRegistryComponent.reduce(next, { ...tx, payload: { ...item, action: 'publish' } }, ctx);
+        if (!result.ok) return result;
+        next = result.state;
+      }
+      return { ok: true, state: next };
+    }
     const curRoot = state && typeof state === 'object' && typeof state.dbRoot === 'string' ? state.dbRoot : null;
 
     return withDb(curRoot, db => {

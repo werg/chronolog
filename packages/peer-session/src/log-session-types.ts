@@ -1,10 +1,11 @@
-import type { LogCheckpointClaim, ExportedViewCut } from './log-signatures.js'
+import type { defaultTrackRule } from './release-track.js'
+import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-signatures.js'
 import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
 import type { CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, ForkBaseCut, ForkDescriptor, ForkLifetime, ForkScope, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
-import type { ProllyKeyMode, ProllyProof } from '@chronolog/prolly'
+import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
 import type { AuthorityRegisters } from './datalog-authority.js'
@@ -182,6 +183,8 @@ export interface CreateDomainLogOptions {
    * Authority assertions the creator states in its first fact, before its group epochs: who reads
    * each key group (`grant` on `keys:<group>`), say, so no group is ever without its holders.
    */
+  /** Standard updatable pages supply their pinned release channel at creation. */
+  readonly track?: 'none' | Parameters<typeof defaultTrackRule>[0]
   readonly initialAuthority?: readonly AuthorityAssertion[]
 }
 
@@ -308,12 +311,15 @@ export interface PublishedExportView {
   readonly viewRoot: string
   readonly keyMode: ProllyKeyMode
   readonly cut: ExportedViewCut
+  /** Verified active quorum state after applying `cut` (for quorum-authenticated views). */
+  readonly quorumState?: QuorumState
 }
 export interface ExportedViewPage extends PublishedExportView {
   readonly entries: readonly { readonly key: Uint8Array; readonly value: Uint8Array | null }[]
   readonly next: Uint8Array | null
 }
 export interface ExportedViewLookupBundle extends PublishedExportView { readonly proof: ProllyProof }
+export interface ExportedViewRangeBundle extends PublishedExportView { readonly proof: ProllyRangeProof }
 
 export type SubmitEntryResult =
   | { readonly ok: true; readonly entry: StoredLogEntry }
@@ -430,7 +436,7 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry; readonly epochWakeups: number; readonly authorityRoot: string; readonly factId: string; readonly authorityPage?: PullAfterResponse }
+  | { readonly ok: true; readonly entry: StoredLogEntry; readonly epochWakeups: number; readonly authorityRoot: string; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 

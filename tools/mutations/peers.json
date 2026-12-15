@@ -1,5 +1,13 @@
 [
   {
+    "id": "peers-release-unverified-time",
+    "source": "packages/peer-session/src/release-track.ts",
+    "find": "params.authorityFinalThroughMs < readyAtMs",
+    "replace": "params.authorityFinalThroughMs + 1 < readyAtMs",
+    "suite": "packages/verify/src/release-track.test.ts",
+    "test": "requires compatible inputs before authenticated time can enable a tracked release"
+  },
+  {
     "id": "peers-authority-write-extra-pull",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "const page = result.authorityPage",

@@ -1,3 +1,4 @@
+import { syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForeignImportCut, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
@@ -272,7 +273,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     for (const binding of session.authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []) {
       if (binding.domain !== domain) continue
       clone.registerProgram(scratchPrograms.forBinding(binding))
-      if (clone.getBinding(binding.topic) !== binding.programHash) clone.rebind(binding.topic, binding.programHash, binding.initialState)
+      if (clone.getBinding(binding.topic) !== binding.programHash) await syncTrackedBinding(clone, binding, scratchPrograms)
     }
     for (const hash of clone.topicPrograms().values()) {
       const binding = session.modulePrograms?.get(hash, domain)?.binding

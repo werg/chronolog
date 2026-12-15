@@ -40,6 +40,9 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/exports', file: 'exports.mjs', builtins: [] },
   { name: 'chronolog/builders', file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
+  { name: 'chronolog/release-channel', file: 'release-channel.mjs', builtins: ['chronolog:crypto'] },
+  { name: 'chronolog/private-track', file: 'private-track.mjs', builtins: [] },
+  { name: 'chronolog/upgrade-planner', file: 'upgrade-planner.mjs', builtins: [] },
   { name: 'chronolog/quotas', file: 'quotas.mjs', builtins: [] },
   { name: 'chronolog/effects', file: 'effects.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'], closed: true, ref: 'EFFECTS_PROGRAM_REF', standard: false },
 ]

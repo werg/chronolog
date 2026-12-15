@@ -62,13 +62,43 @@ function branchOfRef(ref) {
   return null;
 }
 
+function safeCan(ctx, cap, author, target) {
+  try {
+    return target !== undefined ? Boolean(ctx.can(cap, author, target)) : Boolean(ctx.can(cap, author));
+  } catch {
+    return false;
+  }
+}
+
 function checkRefWriteAuth(ctx, tx, ref) {
   const author = tx.author;
+  const cfg = ctx && ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
+  if (cfg.releaseTopic && typeof ref === 'string' && /^(?:refs\/(?:heads|releases)\/(?:staging|production)$|refs\/tags\/v)/.test(ref)) {
+    const staged = ctx.topic(cfg.releaseTopic)?.staged;
+    const planned = staged?.topics?.source;
+    if (staged?.opId !== tx.opId || !Array.isArray(planned) || !planned.some(c => c.arguments.ref === ref && c.arguments.newSha === tx.payload.newSha)) {
+      return { ok: false, code: 'source:release_approval_required' };
+    }
+  }
   const pub = ref === undefined ? null : ctx.topic('$publications');
   const branches = pub && typeof pub === 'object' && pub.branches && typeof pub.branches === 'object' ? pub.branches : null;
   const branch = branchOfRef(ref);
   if (branch && branches && branches[branch] && branches[branch].policy) {
     return branchWriteAllowed(ctx, branchAdmissionOf(ctx), author, branches[branch].policy, a => isPublisherOrAdmin(ctx, a));
+  }
+  // Branch-scoped authority (AUTHORITY_MODEL.md + SOVEREIGN_UPDATES.md §3.3)
+  const protectedBranches = cfg.protectedBranches && typeof cfg.protectedBranches === 'object' ? cfg.protectedBranches : null;
+  if (branch && protectedBranches && protectedBranches[branch]) {
+    const reqCap = protectedBranches[branch];
+    if (typeof reqCap === 'string' && reqCap.length > 0) {
+      if (isPublisherOrAdmin(ctx, author) || safeCan(ctx, reqCap, author, 'branch:' + branch) || safeCan(ctx, 'scope:' + reqCap, author)) {
+        return { ok: true };
+      }
+      return { ok: false, code: 'branch_protected' };
+    }
+  }
+  if (typeof ref === 'string' && ref.startsWith('refs/releases/')) {
+    return isPublisherOrAdmin(ctx, author) ? { ok: true } : { ok: false, code: 'publisher_required' };
   }
   return tx.guest !== undefined || mayPush(ctx, author) ? { ok: true } : { ok: false, code: 'writer_required' };
 }
@@ -89,7 +119,14 @@ function configuredDefaultBranch(ctx) {
 
 function validRefName(ref) {
   if (typeof ref !== 'string' || ref.length === 0 || ref.length > 256) return false;
-  if (!ref.startsWith('refs/heads/') && !ref.startsWith('refs/tags/') && !ref.startsWith(CONFLICT_PREFIX)) return false;
+  if (
+    !ref.startsWith('refs/heads/')
+    && !ref.startsWith('refs/tags/')
+    && !ref.startsWith('refs/proposals/')
+    && !ref.startsWith('refs/releases/')
+    && !ref.startsWith('refs/notes/')
+    && !ref.startsWith(CONFLICT_PREFIX)
+  ) return false;
   if (ref.includes('..') || ref.includes('@{') || ref.endsWith('.') || ref.endsWith('/')) return false;
   for (let i = 0; i < ref.length; i++) {
     const c = ref.charCodeAt(i);
@@ -410,6 +447,9 @@ function push(db, ctx, tx, input) {
     return { ok: false, code: 'source:admin_required_for_force' };
   }
   const current = refSha(db, ref);
+  if (ctx.config?.releaseTopic && ref.startsWith('refs/tags/v') && current !== null && current !== newSha) {
+    return { ok: false, code: 'source:immutable_release_tag' };
+  }
   // The pusher's view still holds (or the push is forced without a lease): only a non-fast-forward
   // without force is refused. The ref moved since the pusher read it: a fast-forward of the new tip
   // still applies; anything else, and every push whose lease (`cas`: force-with-lease) no longer
@@ -507,6 +547,7 @@ export const sourceRepo = {
       if (action === 'push') {
         const result = push(db, ctx, tx, input);
         if (!result.ok) return result;
+        if (ctx.config?.releaseTopic && result.outcome === 'conflict' && ctx.topic(ctx.config.releaseTopic)?.staged?.opId === tx.opId) return { ok: false, code: 'source:release_conflict' };
         recordRequest(db, tx, result);
         events = [{ topic: 'source.push', payload: { ref: result.ref, oldSha: result.oldSha, newSha: result.sha, outcome: result.outcome, conflictRef: result.conflictRef, added: result.added.length } }];
       } else if (action === 'deleteRef') {

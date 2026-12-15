@@ -1,3 +1,4 @@
+import { syncTrackedBinding } from './release-migration.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
@@ -1937,7 +1938,12 @@ export class LogSession {
     for (const [domain, engine] of this.#engines) {
       if (this.#bindingsAfterCheckpoint.has(domain)) continue
       const before = new Map([...engine.topics].map(t => [t, engine.getBinding(t)]))
-      await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+      try { await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER) }
+      catch (err) {
+        if (!(err instanceof FoldInterruptedError)) throw err
+        this.#setInterruption(domain, err)
+        continue
+      }
       if ([...engine.topics].some(t => engine.getBinding(t) !== before.get(t))) changed.push(domain)
     }
     if (changed.length > 0) this.#notifyChange(changed)
@@ -1947,7 +1953,7 @@ export class LogSession {
    * Bring an engine's bindings to the log's on-log bindings at authority height `height`: each
    * topic bound in this domain runs its pinned module (fetched from the host when absent).
    */
-  async #syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number, programs = this.#modulePrograms): Promise<void> {
+  async #syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number, programs = this.#modulePrograms, restoring = false): Promise<void> {
     if (this.#authorityView === null || programs === null) return
     for (const b of this.#authorityView.bindings(cutTimeMs).values()) {
       // A checkpoint restores binding hashes independently of the local
@@ -1956,7 +1962,12 @@ export class LogSession {
       if (engine.getBinding(b.topic) === b.programHash && engine.hasProgram(b.programHash)) continue
       const program = await this.#programFor(b, programs)
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
-      engine.rebind(b.topic, program.hash, b.initialState)
+      if (restoring) continue
+      try { await syncTrackedBinding(engine, b, programs) }
+      catch (cause) {
+        if (!b.migrations?.length || cause instanceof FoldInterruptedError) throw cause
+        throw new FoldInterruptedError({ reason: 'host-fault', detail: 'TRACK_MIGRATION_FAILED:' + b.topic, cause })
+      }
     }
     // When each topic is first bound, bound by `cutTimeMs` or later: a command dated before it is
     // refused alike in a live fold (bound now) and a settled one (not bound yet at that fact)
@@ -1968,7 +1979,15 @@ export class LogSession {
   async #programFor(b: BindRegister, programs = this.#modulePrograms!): Promise<ModuleProgram> {
     if (bindingDerivations(b) !== null) await this.#ensureDerivations()
     const missing = await programs.missing(b)
-    if (missing.length > 0) await this.fetchContent(missing)
+    if (missing.length > 0) {
+      try { await this.fetchContent(missing) }
+      catch (cause) {
+        if (!b.tracked && !b.migrations?.length) throw cause
+        throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'TRACK_CONTENT_MISSING:' + b.topic, cause })
+      }
+      const absent = await programs.missing(b)
+      if (absent.length) throw new FoldInterruptedError({ reason: 'missing-content', missing: absent, detail: 'TRACK_CONTENT_MISSING:' + b.topic })
+    }
     return programs.forBinding(b)
   }
 
@@ -3200,7 +3219,8 @@ export class LogSession {
       missing: err.missing,
       ...(err.factId !== undefined ? { factId: err.factId } : {}),
       ...(err.derivation !== undefined ? { derivation: err.derivation } : {}),
-      message: err.message,
+      message: err.reason === 'missing-content' && err.detail?.startsWith('TRACK_CONTENT_MISSING:')
+        ? err.detail + ' ' + err.message : err.message,
     })
   }
 
@@ -5663,7 +5683,7 @@ export class LogSession {
     const engineAt = async (part: FoldSnapshotPart, items: readonly FoldItem[]) => {
       if (part.count === 0 && items.length === 0) return fresh()
       const engine = this.#freshEngine(domain)
-      await this.#syncBindings(engine, domain, items[items.length - 1]?.t ?? base?.throughMs ?? 0)
+      await this.#syncBindings(engine, domain, items[items.length - 1]?.t ?? base?.throughMs ?? 0, this.#modulePrograms, true)
       engine.importState(part.state)
       engine.restoreHistory(part)
       return engine
@@ -5899,7 +5919,7 @@ export class LogSession {
     const final = through === null ? [] : rows.filter(r => r.t <= through)
     const fresh = async () => {
       const engine = this.#freshEngine(domain)
-      if (base) { await this.#syncBindings(engine, domain, base.throughMs); engine.importState({ ...base.state, settledHeight: -1 }) }
+      if (base) { await this.#syncBindings(engine, domain, base.throughMs, this.#modulePrograms, true); engine.importState({ ...base.state, settledHeight: -1 }) }
       return engine
     }
     const tried = new Set<string>()
@@ -5942,7 +5962,13 @@ export class LogSession {
       count = from + await apply(live, rows.slice(from), false, n => { if ((from + n) % LIVE_KEEP_EVERY === 0) kept64.push({ count: from + n, engine: live.clone() }) })
       if (start === null || from < count) perfCount(start === null || start !== resumed ? 'session.live-fold.refolded' : 'session.live-fold.extended', count - from)
     }
-    if (view) await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
+    if (view && !interruption) {
+      try { await this.#syncBindings(live, domain, Number.MAX_SAFE_INTEGER) }
+      catch (err) {
+        if (!(err instanceof FoldInterruptedError)) throw err
+        interruption = err
+      }
+    }
     this.#setInterruption(domain, interruption)
     this.#engines.set(domain, live)
     this.#keepLive(domain, live, rows.slice(0, count), kept64, { engine: settled, applied })
@@ -6070,7 +6096,7 @@ export class LogSession {
     const covered = start === undefined ? 0 : after < 0 ? rows.length : after
     const from: { readonly count: number; readonly engine: DomainFoldEngine } = best.start !== null && best.start.count >= covered ? best.start : { count: covered, engine: await (async () => {
       const engine = this.#freshEngine(domain)
-      if (start) { await this.#syncBindings(engine, domain, start.throughMs, past); engine.importState({ ...start.state, settledHeight: -1 }) }
+      if (start) { await this.#syncBindings(engine, domain, start.throughMs, past, true); engine.importState({ ...start.state, settledHeight: -1 }) }
       return engine
     })() }
     const engine = from.engine
