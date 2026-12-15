@@ -4,7 +4,7 @@ import { basename, join, resolve } from 'node:path'
 import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { authority: 55, checkpoint: 10, domains: 28, ecosystem: 45, engines: 1, finality: 50, guests: 46, hosts: 51, lazy: 102, lean: 6, operations: 27, peers: 203, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, verifiers: 25, wasm: 238 }
+const minimum = { authority: 55, checkpoint: 10, domains: 28, ecosystem: 45, engines: 1, finality: 55, guests: 46, hosts: 51, lazy: 102, lean: 6, operations: 27, peers: 203, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, verifiers: 25, wasm: 238 }
 const rustSource = /^protocols\/(?:src|abi\/src)\/(?:[\w-]+\/)*[\w-]+\.rs$/u
 const rustSuite = /^protocols\/tests\/\w+\.rs$/u
 

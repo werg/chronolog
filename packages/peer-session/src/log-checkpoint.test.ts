@@ -5,7 +5,7 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
-import { notaryPolicy } from './log-anchors.js'
+import { notaryPolicy, type AnchorStatement } from './log-anchors.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { signCheckpointClaim } from './log-signatures.js'
 import {
@@ -474,6 +474,84 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await reopened.close()
     await app.close()
   }, 120_000)
+
+  it('a reader starting from a checkpoint reads each signer\'s statements from the head the checkpoint names: none before it is fetched, and it decides as a replica of the whole history, across reopen', async () => {
+    const { host, owner, genesis, now, settle } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })
+    // Each settle has the service sign two statements: the history's chain grows with the page's age
+    for (let round = 0; round < 6; round++) {
+      for (let i = 0; i < 8; i++) await app.write('counter', 'inc', { round, i })
+      await settle(app)
+    }
+    await settle(app)
+    const latest = (await host.getLatestCheckpoint(genesis.logId, 'app'))!
+    // Every statement the readers below are handed, as they are handed it
+    const handed: AnchorStatement[] = []
+    const watched = new Proxy(host, { get(target, key) {
+      const value = Reflect.get(target, key) as unknown
+      if (typeof value !== 'function') return value
+      if (key === 'pullAfter') return async (...args: Parameters<LogService['pullAfter']>) => { const r = await target.pullAfter(...args); handed.push(...r.anchors.filter(a => a.domain === 'app')); return r }
+      if (key === 'boot') return async (...args: Parameters<LogService['boot']>) => { const r = await target.boot(...args); handed.push(...(r.anchors.app ?? [])); return r }
+      return (value as (...a: unknown[]) => unknown).bind(target)
+    } })
+    const store = new MemoryBytesStore()
+    const id = createLogIdentity()
+    resetPerfCounters()
+    const reader = await LogApplicationSession.open({ genesis, identity: id, host: watched, store, syncIntervalMs: 0, now })
+    await reader.sync()
+    const base = reader.session.checkpointBaseOf('app')!
+    expect(base.throughMs).toBe(latest.throughMs)
+    const heads = reader.session.checkpointAnchorHeads('app')
+    const [head] = heads
+    expect(heads).toHaveLength(1)
+    // The service's chain, signed through the history, and where the checkpoint has it start
+    const chain = (await host.anchorsAfter(genesis.logId, 'app', '', { limit: 1000 })).anchors
+    expect(head!.seq).toBeGreaterThanOrEqual(4)
+    expect(chain.filter(a => a.seq <= head!.seq).every(a => a.atMs <= base.throughMs)).toBe(true)
+    // None of the statements before the head was fetched: those after the cut and the head itself
+    expect(handed.length).toBeGreaterThan(0)
+    expect(handed.every(a => a.seq >= head!.seq)).toBe(true)
+    expect(reader.session.anchorStatements('app').map(a => a.seq).sort((a, b) => a - b)).toEqual(chain.filter(a => a.seq >= head!.seq).map(a => a.seq).sort((a, b) => a - b))
+    // The tail bound: the verifier is fed the head and the statements dated past the cut, no more
+    expect(perfCounters()['finality.verifierCalls'] ?? 0).toBeLessThanOrEqual(chain.filter(a => a.seq >= head!.seq).length + (await host.anchorsAfter(genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1000 })).anchors.length + 4)
+
+    // A replica of the whole history (no checkpoint) links the chain from its first statement and decides alike
+    const whole = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { trust: 'none' } })
+    await whole.sync()
+    expect(whole.session.checkpointBaseOf('app')).toBeUndefined()
+    expect(Math.min(...whole.session.anchorStatements('app').map(a => a.seq))).toBe(0)
+    const agree = async (decidedPastCut: boolean) => {
+      const [r, w] = [reader.session.finality('app'), whole.session.finality('app')]
+      expect(r.finalThroughMs).toBe(w.finalThroughMs)
+      expect(r.finalCount).toBe(w.finalCount)
+      const decided = whole.session.finalityRecord('app').decisions
+      const mine = reader.session.finalityRecord('app').decisions
+      expect(mine.size > 0).toBe(decidedPastCut)
+      for (const [fact, d] of mine) expect(decided.get(fact)).toBe(d)
+      expect(await reader.query('counter', null)).toEqual(await whole.query('counter', null))
+    }
+    await agree(false)
+    for (let i = 0; i < 5; i++) await app.write('counter', 'inc', { after: i })
+    await settle(app, reader, whole)
+    expect((await reader.query<{ n: number }>('counter', null)).n).toBe(53)
+    await agree(true)
+    await reader.close()
+
+    // Reopened from its own store: its chain still starts at the head, and goes on from there
+    handed.length = 0
+    const reopened = await LogApplicationSession.open({ genesis, identity: id, host: watched, store, syncIntervalMs: 0, now })
+    await reopened.sync()
+    expect(Math.min(...reopened.session.anchorStatements('app').map(a => a.seq))).toBe(head!.seq)
+    for (let i = 0; i < 3; i++) await app.write('counter', 'inc', { reopened: i })
+    await settle(app, reopened, whole)
+    expect(handed.every(a => a.seq >= head!.seq)).toBe(true)
+    expect(reopened.session.finality('app').finalThroughMs).toBe(whole.session.finality('app').finalThroughMs)
+    expect(reopened.session.finality('app').finalCount).toBe(56)
+    expect(whole.session.finality('app').finalCount).toBe(56)
+    await reopened.close()
+    await whole.close()
+    await app.close()
+  }, 300_000)
 
   it('reopens a domain started from a checkpoint with its kept fold, and installing that checkpoint again keeps the live fold', async context => {
     const { host, owner, genesis, now, settle } = await publicPage()

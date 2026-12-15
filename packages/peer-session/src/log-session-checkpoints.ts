@@ -1,7 +1,7 @@
 import { domainLabel } from './domain-records.js'
 import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
-import type { DomainDecisions } from './log-anchors.js'
+import { validAnchorHeads, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
@@ -36,6 +36,10 @@ export interface LogSessionCheckpointsAccess {
   readonly store: LogSessionStore | null
   /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
   guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
+  /** The chain heads a checkpoint of `domain` through `throughMs` names (`anchorHeadsAt`). */
+  anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[]
+  /** Start the domain's chains at a checkpoint's heads, before its statements are read. */
+  startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Keep a checked checkpoint as a starting point for reads of the past. */
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** Drop the live fold of `domain` and the copies reads of the past kept of it. */
@@ -68,7 +72,8 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size,
-        ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)) }
+        ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)),
+        ...(heads => heads.length > 0 ? { anchorHeads: heads } : {})(session.anchorHeads(domain, throughMs)) }
       return { header, nodes, externalPublicRoots, stateRoot: checkpointStateRoot(header) }
   })
 }
@@ -161,6 +166,7 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
   if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
   if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
+  if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
   return { domain, header, nodes, headerText, claim }
 }
 
@@ -224,6 +230,8 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         session.forgetFolds(domain)
         session.checkpointBases.set(domain, base)
         session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
+        // Its statements from the heads it names on (a chain held already goes on as it is)
+        session.startChains(domain, header.anchorHeads)
         await session.rebuildDomainEngine(domain)
         installed.push(domain)
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }

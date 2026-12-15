@@ -17,6 +17,11 @@ type Mutation = [description: string, guard: string, replacement: string, violat
 // Every model needs a positive run and at least one deliberately wrong transition.
 // Require the expected invariant to fail, so syntax errors and budget limits cannot pass.
 const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
+  AnchorChainHeads: [
+    ['a head dated past the floor by more than the slack', 'BeforeFloor(k) == at[k] <= Fl', 'BeforeFloor(k) == at[k] <= Fl + Slack + 1', 'HeadVotesAgree'],
+    ['dropping the listings before the head', 'Carried(f) == IF Settled(f) THEN 0 ELSE FirstIn(f, 1, Head - 1)', 'Carried(f) == 0', 'HeadVotesAgree'],
+    ['taking a fact as settled by the time its listings show', 'Settled(f) == AT[f] <= Fl', 'Settled(f) == \\A k \\in 1..n : cov[k][f] = "none" \\/ (Shown(f, k) # 0 /\\ Shown(f, k) <= Fl)', 'HeadVotesAgree'],
+  ],
   AuthorityAndTakeover: [
     [
       'weakening monotonic recovery fence (revoked standby self-resurrection)',
@@ -397,6 +402,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   GuestQuotaCuts: { maxStates: 100_000, maxDepth: 48, minStates: 30_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   LazyReplicas: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
+  // A signer's chains of up to 3 statements over 2 facts (TLC: 84,545 states)
+  AnchorChainHeads: { maxStates: 100_000, maxDepth: 8, minStates: 80_000 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PendingFold: { maxStates: 100_000, maxDepth: 14, minStates: 350 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },

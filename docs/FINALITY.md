@@ -509,6 +509,48 @@ from peers and pulls nothing from the service until a boot tried the checkpoint 
 readable. A member whose key arrives after its first sync boots again once it holds the key. A
 link offering a device the history behind the checkpoint it started from is not opened or kept.
 
+#### Statements from a checkpoint
+
+A device that starts a domain from a checkpoint reads the anchor statements after it, not every
+statement since the page began. The checkpoint's header (`anchorHeads`, signed through the
+claimed root) names each signer's chain head: the signer's last statement dated at or before the
+cut, by seq and hash, with the listings its earlier statements made that the checkpoint does not
+settle (`carried`: the first listing of each id its publisher cannot place as a fact dated at or
+before the cut, at the time the listing shows). The device starts each such chain there
+(`AnchorBook.startAt`):
+- the named statement is the only one it takes at the head's position (another one there, even
+  validly signed, is refused), and the chain links on from it as any chain does;
+- a statement before the head is behind the checkpoint: it is taken as known, never verified,
+  stored or fed to the verifier;
+- pulls and boots name the heads (`anchorsFrom`, per signer the SHA-256 of its key and the first
+  seq wanted), so the service sends nothing before them. A boot offering a checkpoint to a device
+  with no cursor for the domain sends that domain no statements at all: the device reads them
+  once it has started from the checkpoint.
+
+The verifier is fed the chain from its head, positions counted from it, the carried listings
+counted as the head's. On every fact dated past the cut each signer casts the vote the whole
+chain casts (`anchorHeadsAt` gives the argument; `specs/tla/AnchorChainHeads.tla` checks it, with
+late, hidden and mistimed listings):
+- no statement before the head is dated past the cut, so none is a fact's deadline (its first
+  statement dated `t + slackMs`);
+- a listing before the head of a fact past the cut is carried, so it counts before the deadline as
+  it did, under the time it showed (a mistimed first listing still voids the signer's acceptance);
+- a dropped listing is of a fact the checkpoint settled, which the device never holds and never
+  decides;
+- the bound a listing puts on a hidden time (`vetoesThrough`) stays at or below the cut either
+  way, and the device's floor lifts it to the cut.
+
+So a device that started from a checkpoint decides as a replica of the whole history, and its
+verifier calls and statement checks follow the tail after the cut: the head and the statements
+dated after it, per signer. A forked signer, one that signed nothing by the cut, or a domain whose
+verifier is not `anchor-quorum` from the cut on gets no head: that chain is read whole. A chain a
+device held before installing a checkpoint (a domain started again past pruned history) goes on as
+it is. A device keeps its heads with its base and starts its chains there again on reopen, before
+it takes its stored statements. Heads leave one older difference as it was: a statement after the
+head listing a fact the checkpoint settled, under a hidden time or a time past the cut, holds the
+cut of a device that started from the checkpoint (which does not hold that fact) where a replica of
+the whole history passes it; no decision differs.
+
 #### Checkpoints from peers
 
 The service is storage, not the only way in. While the service does not answer (a boot failed,

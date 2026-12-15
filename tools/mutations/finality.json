@@ -398,5 +398,45 @@
     "replace": "    await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER, programs)\n    return this.#fold(engine, { facts: [r.fact]",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "a write dated between a rebind's programs runs the program in force at its time, alike in the live and settled folds and on another device"
+  },
+  {
+    "id": "finality-head-takes-another-statement-at-its-position",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "    if (known?.head != null && s.seq === known.base && hash !== known.head.hash) return 'invalid'",
+    "replace": "    if (known?.head != null && s.seq === known.base && hash !== known.head.hash && false) return 'invalid'",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a chain started at a named head takes that statement alone there, links on from it, and takes what is behind it as known without reading it"
+  },
+  {
+    "id": "finality-head-carried-listings-dropped",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "      if (placed === undefined || placed > floor) carried.push([id, t])",
+    "replace": "      if (false) carried.push([id, t])",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a replica holding each chain from the heads decides every fact past the cut as one holding the whole history (random histories, skewed, late, hidden and mistimed listings)"
+  },
+  {
+    "id": "finality-head-dated-past-the-cut",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "    while (at + 1 < c.statements.length && c.statements[at + 1]!.atMs <= floor) at++",
+    "replace": "    while (at + 1 < c.statements.length && c.statements[at + 1]!.atMs <= floor + 15) at++",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a replica holding each chain from the heads decides every fact past the cut as one holding the whole history (random histories, skewed, late, hidden and mistimed listings)"
+  },
+  {
+    "id": "checkpoint-service-sends-statements-before-the-heads",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "        if (s.seq < (from.get(id) ?? 0)) continue",
+    "replace": "        if (s.seq < (from.get(id) ?? 0) && false) continue",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a reader starting from a checkpoint reads each signer's statements from the head the checkpoint names: none before it is fetched, and it decides as a replica of the whole history, across reopen"
+  },
+  {
+    "id": "checkpoint-reopen-forgets-the-heads",
+    "source": "packages/peer-session/src/log-session-persistence.ts",
+    "find": "session.checkpointBases.set(d,b); session.startChains(d, b.anchorHeads) }",
+    "replace": "session.checkpointBases.set(d,b) }",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "a reader starting from a checkpoint reads each signer's statements from the head the checkpoint names: none before it is fetched, and it decides as a replica of the whole history, across reopen"
   }
 ]

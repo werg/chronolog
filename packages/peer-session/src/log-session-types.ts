@@ -218,6 +218,11 @@ export interface BootRequest {
   readonly trustedClaimers?: ReadonlySet<string>
   /** The service cursor this device holds per domain: the answer's delta starts after it. */
   readonly cursors?: Readonly<Record<string, string>>
+  /**
+   * Per domain whose chains this device holds from a checkpoint's heads: per signer
+   * (`[SHA-256 of its key, hex, seq]`), the first statement it reads (`pullAfter`'s `anchorsFrom`).
+   */
+  readonly anchorsFrom?: Readonly<Record<string, readonly (readonly [string, number])[]>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
   readonly checkpoints?: boolean
 }
@@ -234,7 +239,11 @@ export interface BootResponse {
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
-  /** Anchor statements the service holds, per domain (the authority domain included). */
+  /**
+   * Anchor statements the service holds, per domain (the authority domain included): the first
+   * page. None for a domain offered a checkpoint to a device with no cursor there: it reads them
+   * from the heads the checkpoint names once it starts from it (docs/FINALITY.md).
+   */
   readonly anchors: Readonly<Record<string, readonly AnchorStatement[]>>
   readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
   readonly authenticated: boolean

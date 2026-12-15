@@ -5,7 +5,8 @@ import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_PO
 import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { AnchorBook, anchorSignatureCheck, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { AnchorBook, anchorHeadsAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
 import { DEFAULT_INTERPRETER } from './program-registry.js'
@@ -1954,6 +1955,11 @@ export class LogSession {
     if (base) return { throughMs: base.throughMs, entryCount: base.entryCount, withdrawn: base.withdrawn ?? 0 }
   }
 
+  /** The chain heads the checkpoint a domain started from names (docs/FINALITY.md "Statements from a checkpoint"); empty without. */
+  checkpointAnchorHeads(domain: string): readonly AnchorChainHead[] {
+    return this.#checkpointBases.get(domain)?.anchorHeads ?? []
+  }
+
   /** Export the final fold and referenced content at the domain's final cut. */
   exportCheckpoint(domain: string): Promise<LogCheckpointBundle | null> {
     return this.#whileOpen(() => exportCheckpoint(this.#checkpointsAccess, domain))
@@ -3816,6 +3822,45 @@ export class LogSession {
     return book
   }
 
+  /**
+   * Per domain started from a checkpoint naming chain heads: per signer id, the seq its chain
+   * starts at here. Pulls ask the service for nothing before (`pullAfter`'s `anchorsFrom`).
+   */
+  readonly #anchorsFrom = new Map<string, Map<string, number>>()
+
+  /**
+   * Start `domain`'s chains at the heads its checkpoint names (docs/FINALITY.md "Statements from a
+   * checkpoint"), before any of its statements is taken: a signer whose chain is held already goes
+   * on from there.
+   */
+  #startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void {
+    if (heads === undefined || heads.length === 0) return
+    const book = this.#anchorBook(domain)
+    let from = this.#anchorsFrom.get(domain)
+    for (const head of heads) {
+      if (!book.startAt(head)) continue
+      if (from === undefined) this.#anchorsFrom.set(domain, from = new Map<string, number>())
+      from.set(this.#verifiers.signerId(head.signer), head.seq)
+    }
+  }
+
+  /**
+   * The chain heads a checkpoint of `domain` through `throughMs` names: none unless the
+   * anchor-quorum program decides every segment from the cut on (`anchorHeadsAt` is its rule). A
+   * listing is settled when its id is a fact this device holds dated at or before the cut.
+   */
+  #anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[] {
+    const book = this.#anchors.get(domain)
+    const segments = this.#verifiers.record(domain).segments
+    if (book === undefined || segments.length === 0 || segments.some(seg => seg.until >= throughMs && seg.program !== ANCHOR_QUORUM_PROGRAM_REF)) return []
+    const placed = new Map<string, number>()
+    for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
+      const t = fact.authorTime ?? 0
+      for (const alias of this.#aliases(domain, id)) placed.set(alias, t)
+    }
+    return anchorHeadsAt(book, throughMs, id => placed.get(id))
+  }
+
   /** The finality verifier runtime: per domain and binding segment, the verifier state and decision record. */
   #verifierRuntime: SessionFinality | null = null
 
@@ -4143,6 +4188,8 @@ export class LogSession {
     if (this.#computePool === null) return checks
     for (const s of statements) {
       if (s === null || typeof s !== 'object') continue
+      // Behind the checkpoint its chain starts from: never checked (`AnchorBook.add`)
+      if (this.#anchors.get(s.domain)?.behind(s) === true) continue
       const check = anchorSignatureCheck(s)
       if (check !== null) checks.push(check)
     }
@@ -4189,7 +4236,9 @@ export class LogSession {
     let anchorsAfter = this.#anchorCursors.get(domain) ?? ''
     let added = 0
     for (;;) {
+      const from = this.#anchorsFrom.get(domain)
       const response = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter,
+        ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
         ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
       if (typeof response.next !== 'string' || typeof response.nextAnchors !== 'string') throw new Error('LOG_PULL_INVALID')
       if (response.anchors.length > 0) {
@@ -6598,6 +6647,7 @@ export class LogSession {
       anchorStatements: domain => this.anchorStatements(domain),
       authorNow: domain => this.#authorNow(domain),
       serviceCursors: this.#serviceCursors,
+      anchorsFrom: this.#anchorsFrom,
       get host() { return session.host },
       ensureAuthorityView: (...args) => this.#ensureAuthorityView(...args),
       logGenesis: (...args) => this.#logGenesis(...args),
@@ -6693,6 +6743,8 @@ export class LogSession {
       finality: domain => this.finality(domain),
       decide: domain => this.#decide(domain),
       guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
+      anchorHeads: (domain, throughMs) => this.#anchorHeads(domain, throughMs),
+      startChains: (domain, heads) => this.#startChains(domain, heads),
       keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
       forgetFolds: domain => { this.#liveFolds.delete(domain); this.#pastKept.delete(domain) },
       settledHistory: this.#settledHistory,
@@ -6835,6 +6887,7 @@ export class LogSession {
       ingestEntries: (domain, entries, source) => this.#ingestEntries(domain, entries, source),
       // The store holds only statements this device verified (`restore`)
       takeStoredAnchors: statements => this.#takeAnchors(statements, true),
+      startChains: (domain, heads) => this.#startChains(domain, heads),
       store: this.#store,
       logId: this.logId,
       get genesis() { return session.#genesis },

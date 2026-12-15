@@ -22,6 +22,8 @@ export interface LogSessionAuthorityAccess {
   /** The author time for a new fact of `domain` (clock clamped above the newest anchor and the last write). */
   authorNow(domain: string): number
   readonly serviceCursors: Map<string, string>
+  /** Per domain started from a checkpoint's chain heads: per signer id, the seq its chain starts at here. */
+  readonly anchorsFrom: ReadonlyMap<string, ReadonlyMap<string, number>>
   readonly host: LogSession['host']
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   logGenesis(): Promise<DomainLogGenesis>
@@ -126,6 +128,9 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   const wantAuth = options?.authenticated ?? true
   const cursors: Record<string, string> = {}
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
+  // Its chains from the heads its checkpoints named: the answer leaves out what came before
+  const anchorsFrom: Record<string, (readonly [string, number])[]> = {}
+  for (const [d, from] of session.anchorsFrom) if (from.size > 0) anchorsFrom[d] = [...from]
 
   const bootOnce = (): Promise<BootResponse> => {
     const authProof = wantAuth
@@ -142,6 +147,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
       cursors,
+      ...(Object.keys(anchorsFrom).length > 0 ? { anchorsFrom } : {}),
     })
   }
   const response = await session.withHostClock(bootOnce)

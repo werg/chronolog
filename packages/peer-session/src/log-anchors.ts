@@ -247,16 +247,44 @@ export interface AnchorEquivocation {
   readonly b: AnchorStatement
 }
 
+/**
+ * Where a signer's chain starts on a device that started its domain from a checkpoint
+ * (`LogCheckpointHeader.anchorHeads`, docs/FINALITY.md "Statements from a checkpoint"): the
+ * signer's last statement at or before the checkpoint's cut, by position and hash, and the
+ * listings its earlier statements made that the checkpoint does not settle (`carried`, ascending
+ * by id, each the first listing of its id). A chain started there votes on every fact past the cut
+ * as the whole chain does (`anchorHeadsAt`).
+ */
+export interface AnchorChainHead {
+  readonly signer: string
+  readonly seq: number
+  readonly hash: string
+  readonly carried: readonly AnchorCover[]
+}
+
 interface Chain {
-  /** Statements seq 0..n-1, verified and linked. */
+  /** The seq of `statements[0]`: 0, or the head a checkpoint named. */
+  readonly base: number
+  /** The head a checkpoint named, until its statement is held. */
+  head: AnchorChainHead | null
+  /** Listings before `base`, counted as the first statement's (`AnchorChainHead.carried`). */
+  readonly carried: readonly AnchorCover[]
+  /** Statements seq base..base+n-1, verified and linked. */
   readonly statements: AnchorStatement[]
   readonly hashes: string[]
-  /** First seq listing each id, with the listed time. */
+  /** First position (seq - base) listing each id, with the listed time. */
   readonly listed: Map<string, { readonly seq: number; readonly t: number | null }>
   /** Statements past a gap, by seq, until their predecessors arrive. */
   readonly waiting: Map<number, AnchorStatement>
-  /** Set when the signer equivocated: its statements from this seq on are ignored. */
+  /** Set when the signer equivocated: its statements from this position (seq - base) on are ignored. */
   forkedAt: number | null
+}
+
+/** A listing in a chain's first statement: the carried listings, then the statement's own not carried. */
+function firstCovers(carried: readonly AnchorCover[], covers: readonly AnchorCover[]): readonly AnchorCover[] {
+  if (carried.length === 0) return covers
+  const ids = new Set(carried.map(c => c[0]))
+  return [...carried, ...covers.filter(c => !ids.has(c[0]))].sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
 }
 
 export type AnchorAddResult = 'added' | 'known' | 'waiting' | 'equivocation' | 'invalid'
@@ -285,8 +313,31 @@ export class AnchorBook {
 
   #chain(signer: string): Chain {
     let c = this.#chains.get(signer)
-    if (c === undefined) this.#chains.set(signer, c = { statements: [], hashes: [], listed: new Map(), waiting: new Map(), forkedAt: null })
+    if (c === undefined) this.#chains.set(signer, c = { base: 0, head: null, carried: [], statements: [], hashes: [], listed: new Map(), waiting: new Map(), forkedAt: null })
     return c
+  }
+
+  /**
+   * Start `head.signer`'s chain at the statement a checkpoint names: statements before it are
+   * behind the checkpoint and taken as known, the named statement links with no predecessor and
+   * any other statement at its position is refused. False (nothing changes) when the book holds a
+   * chain for the signer already: it goes on from there.
+   */
+  startAt(head: AnchorChainHead): boolean {
+    if (this.#chains.has(head.signer) || !Number.isSafeInteger(head.seq) || head.seq < 0) return false
+    this.#chains.set(head.signer, { base: head.seq, head, carried: head.carried, statements: [], hashes: [], listed: new Map(), waiting: new Map(), forkedAt: null })
+    return true
+  }
+
+  /** Whether `s` is behind the head its signer's chain started at (nothing here reads it). */
+  behind(s: AnchorStatement): boolean {
+    const c = this.#chains.get(s.signer)
+    return c !== undefined && s.seq < c.base
+  }
+
+  /** Where each signer's chain starts (its first statement's seq), the listings carried into it, and its statements. */
+  chainsFrom(): { readonly signer: string; readonly base: number; readonly carried: readonly AnchorCover[]; readonly statements: readonly AnchorStatement[]; readonly hashes: readonly string[]; readonly forked: boolean }[] {
+    return [...this.#chains].map(([signer, c]) => ({ signer, base: c.base, carried: c.carried, statements: c.statements, hashes: c.hashes, forked: c.forkedAt !== null }))
   }
 
   /**
@@ -297,19 +348,24 @@ export class AnchorBook {
    */
   add(s: AnchorStatement, signatureChecked = false): AnchorAddResult {
     if (s === null || typeof s !== 'object' || s.logId !== this.logId || s.domain !== this.domain || anchorStatementProblem(s) !== null) return 'invalid'
-    const hash = anchorStatementHash(s)
     const known = this.#chains.get(s.signer)
-    const copy = known === undefined ? undefined : s.seq < known.statements.length ? known.statements[s.seq] : known.waiting.get(s.seq)
+    // Behind the checkpoint this chain starts from: it decides nothing here
+    if (known !== undefined && s.seq < known.base) return 'known'
+    const hash = anchorStatementHash(s)
+    const at = s.seq - (known?.base ?? 0)
+    const copy = known === undefined ? undefined : at < known.statements.length ? known.statements[at] : known.waiting.get(s.seq)
     if (copy !== undefined && equalBytes(copy.signature, s.signature) && anchorStatementHash(copy) === hash) return 'known'
+    // The head a checkpoint named is that statement alone
+    if (known?.head != null && s.seq === known.base && hash !== known.head.hash) return 'invalid'
     if (!signatureChecked && !verifyAnchorStatement(s)) return 'invalid'
     const c = this.#chain(s.signer)
     const held = c.waiting.get(s.seq)
-    if (s.seq < c.statements.length) {
-      if (c.hashes[s.seq] === hash) return 'known'
-      this.#fork(c, s.seq, c.statements[s.seq]!, s)
+    if (at < c.statements.length) {
+      if (c.hashes[at] === hash) return 'known'
+      this.#fork(c, at, c.statements[at]!, s)
       return 'equivocation'
     }
-    if (s.seq > c.statements.length) {
+    if (at > c.statements.length) {
       if (held !== undefined) {
         if (anchorStatementHash(held) === hash) return 'known'
         this.#fork(c, s.seq, held, s)
@@ -321,34 +377,41 @@ export class AnchorBook {
     }
     const result = this.#append(c, s, hash)
     if (result !== 'added') return result
-    for (let next = c.waiting.get(c.statements.length); next !== undefined; next = c.waiting.get(c.statements.length)) {
+    for (let next = c.waiting.get(c.base + c.statements.length); next !== undefined; next = c.waiting.get(c.base + c.statements.length)) {
       c.waiting.delete(next.seq)
       if (this.#append(c, next, anchorStatementHash(next)) !== 'added') break
     }
     return 'added'
   }
 
+  /** Link `s` at the chain's next position (`s.seq - c.base`); the first statement of a chain started at a head has no predecessor here. */
   #append(c: Chain, s: AnchorStatement, hash: string): AnchorAddResult {
     const prev = c.statements.at(-1)
+    const at = c.statements.length
     if (prev !== undefined && s.prev !== c.hashes.at(-1)) {
       // Signed over a different predecessor: the signer signed two statements at seq - 1
-      this.#fork(c, s.seq - 1, prev, s)
+      this.#fork(c, at - 1, prev, s)
       return 'equivocation'
     }
     // A chain whose clock runs backwards cannot be extended (its signer is faulty)
     if (prev !== undefined && s.atMs < prev.atMs) return 'invalid'
+    const covers = at === 0 ? firstCovers(c.carried, s.covers) : s.covers
     c.statements.push(s)
     c.hashes.push(hash)
-    for (const [id, t] of s.covers) if (!c.listed.has(id)) c.listed.set(id, { seq: s.seq, t })
+    if (at === 0) c.head = null
+    for (const [id, t] of covers) if (!c.listed.has(id)) c.listed.set(id, { seq: at, t })
     this.#version++
-    this.#onEvidence?.({ kind: 'statement', signer: s.signer, seq: s.seq, atMs: s.atMs, covers: s.covers })
+    // The verifier counts positions from the chain's start: the same votes as from seq 0 (`anchorHeadsAt`)
+    this.#onEvidence?.({ kind: 'statement', signer: s.signer, seq: at, atMs: s.atMs, covers })
     return 'added'
   }
 
-  #fork(c: Chain, seq: number, a: AnchorStatement, b: AnchorStatement): void {
+  /** The signer forked at position `at` (seq - base). */
+  #fork(c: Chain, at: number, a: AnchorStatement, b: AnchorStatement): void {
     const before = c.forkedAt
-    c.forkedAt = Math.min(seq, c.forkedAt ?? seq)
+    c.forkedAt = Math.min(at, c.forkedAt ?? at)
     if (c.forkedAt !== before) this.#onEvidence?.({ kind: 'fork', signer: a.signer, seq: c.forkedAt })
+    const seq = c.base + at
     if (this.#equivocations.some(e => e.signer === a.signer && e.seq === seq)) return
     this.#equivocations.push({ domain: this.domain, signer: a.signer, seq, a, b })
     this.#version++
@@ -460,11 +523,73 @@ export class AnchorBook {
   evidence(): AnchorEvidence[] {
     const out: AnchorEvidence[] = []
     for (const [signer, c] of this.#chains) {
-      for (const st of c.statements) out.push({ kind: 'statement', signer, seq: st.seq, atMs: st.atMs, covers: st.covers })
+      c.statements.forEach((st, at) => out.push({ kind: 'statement', signer, seq: at, atMs: st.atMs, covers: at === 0 ? firstCovers(c.carried, st.covers) : st.covers }))
     }
     for (const [signer, c] of this.#chains) if (c.forkedAt !== null) out.push({ kind: 'fork', signer, seq: c.forkedAt })
     return out
   }
+}
+
+/** Most carried listings one head names: past it the signer's chain is read from its start. */
+export const MAX_CARRIED_LISTINGS = 2048
+
+/**
+ * The chain heads a checkpoint through `floor` names (docs/FINALITY.md "Statements from a
+ * checkpoint"): per signer whose chain `book` holds unforked, its last statement dated at or before
+ * `floor`, with every first listing of an id before it that `placedAt` does not settle (an id it
+ * does not know as a fact dated at or before `floor`). A chain started there, those listings
+ * counted as its first statement's, gives every fact past `floor` the vote the whole chain gives:
+ * - no statement before the head is dated past `floor`, so none is a fact's deadline (its first
+ *   statement dated `t + slackMs`, `t > floor`), and the head itself is held;
+ * - a listing before the head of a fact past `floor` is carried, so it counts before the deadline
+ *   as it did, at its first listed time;
+ * - a listing dropped is of a fact at or before `floor`, which the checkpoint settled: the reader
+ *   never holds it, and a listing time at or before `floor` blocks nothing there.
+ * The quiet bound a listing gives (`vetoesThrough`) stays at or below `floor` either way, and a
+ * reader's floor lifts it to `floor`. A signer whose chain is forked, or that signed nothing by
+ * `floor`, is not named (its chain is read whole).
+ */
+export function anchorHeadsAt(book: AnchorBook, floor: number, placedAt: (id: string) => number | undefined): AnchorChainHead[] {
+  const out: AnchorChainHead[] = []
+  for (const c of book.chainsFrom()) {
+    if (c.forked) continue
+    let at = -1
+    while (at + 1 < c.statements.length && c.statements[at + 1]!.atMs <= floor) at++
+    if (at < 0) continue
+    const first = new Map<string, number | null>()
+    const note = (covers: readonly AnchorCover[]) => { for (const [id, t] of covers) if (!first.has(id)) first.set(id, t) }
+    note(c.carried)
+    for (let i = 0; i < at; i++) note(c.statements[i]!.covers)
+    const carried: AnchorCover[] = []
+    for (const [id, t] of first) {
+      const placed = placedAt(id)
+      if (placed === undefined || placed > floor) carried.push([id, t])
+    }
+    if (carried.length > MAX_CARRIED_LISTINGS) continue
+    carried.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    out.push({ signer: c.signer, seq: c.base + at, hash: c.hashes[at]!, carried })
+  }
+  return out.sort((a, b) => (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : 0))
+}
+
+/** Whether `heads` is a well-formed `LogCheckpointHeader.anchorHeads` (signers distinct). */
+export function validAnchorHeads(heads: unknown): heads is readonly AnchorChainHead[] {
+  if (!Array.isArray(heads) || heads.length > 256) return false
+  const signers = new Set<string>()
+  for (const h of heads as unknown[]) {
+    if (h === null || typeof h !== 'object') return false
+    const { signer, seq, hash, carried } = h as Partial<AnchorChainHead>
+    if (typeof signer !== 'string' || !HEX_KEY.test(signer) || signers.has(signer) || !Number.isSafeInteger(seq) || seq! < 0 || typeof hash !== 'string' || !HASH.test(hash)) return false
+    if (!Array.isArray(carried) || carried.length > MAX_CARRIED_LISTINGS) return false
+    let last = ''
+    for (const c of carried as unknown[]) {
+      if (!Array.isArray(c) || c.length !== 2 || typeof c[0] !== 'string' || !HASH.test(c[0]) || c[0] <= last) return false
+      if (c[1] !== null && (!Number.isSafeInteger(c[1]) || (c[1] as number) < 0)) return false
+      last = c[0]
+    }
+    signers.add(signer)
+  }
+  return true
 }
 
 // --- The anchor-quorum verifier: its state, its rules and the final cut ---

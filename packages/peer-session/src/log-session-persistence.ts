@@ -1,6 +1,6 @@
 import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { StoredLogEntry } from './log-session-types.js'
-import type { AnchorStatement } from './log-anchors.js'
+import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogSessionStore } from './log-session-store.js'
@@ -24,6 +24,8 @@ export interface LogSessionPersistenceAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
   /** Take statements from the store into their books without folding (signatures not checked again); returns the domains that took any. */
   takeStoredAnchors(statements: readonly AnchorStatement[]): Set<string>
+  /** Start a domain's chains at its checkpoint's heads, before its statements are read. */
+  startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
   genesis: DomainLogGenesis | null
@@ -81,7 +83,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
     for (const [d, b] of loaded.checkpointBases) {
-      if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) session.checkpointBases.set(d,b)
+      if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) { session.checkpointBases.set(d,b); session.startChains(d, b.anchorHeads) }
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
     // Offered to peers as stored: a peer checks the claim and the bundle itself

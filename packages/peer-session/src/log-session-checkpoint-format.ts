@@ -2,6 +2,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState } from '@chronolog/kernel'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { TransferredCasNode } from './log-session-types.js'
+import type { AnchorChainHead } from './log-anchors.js'
 
 /**
  * The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`) and of the base a
@@ -27,6 +28,13 @@ export interface LogCheckpointHeader {
    * after the cut.
    */
   readonly guestQuota?: readonly GuestQuotaCarried[]
+  /**
+   * Per signer of the domain's statements, where a device starting from this checkpoint starts its
+   * chain (`AnchorChainHead`: the last statement at or before `throughMs`, and the listings before it
+   * the checkpoint does not settle). It reads no statement before them (docs/FINALITY.md
+   * "Statements from a checkpoint"); a signer not named is read from its first statement.
+   */
+  readonly anchorHeads?: readonly AnchorChainHead[]
 }
 
 /** A counted guest fact a checkpoint carries (`LogCheckpointHeader.guestQuota`). */

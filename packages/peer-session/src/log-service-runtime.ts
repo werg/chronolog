@@ -115,6 +115,23 @@ export const PUT_ANCHORS_BATCH = 256
 const SEQ_CURSOR = /^s(\d{15})$/u
 const TIME_CURSOR = /^t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~))$/u
 const ANCHOR_CURSOR = /^\d{15}$/u
+/** Most signers one pull names where it starts their chains (`pullAfter`'s `anchorsFrom`). */
+const MAX_ANCHORS_FROM = 256
+
+/**
+ * A pull's `anchorsFrom`: per signer (the SHA-256 of its key, hex), the first seq it wants, its
+ * chain started at a checkpoint's head (docs/FINALITY.md "Statements from a checkpoint").
+ */
+function anchorsFromOf(given: unknown): ReadonlyMap<string, number> | undefined {
+  if (given === undefined) return undefined
+  if (!Array.isArray(given) || given.length > MAX_ANCHORS_FROM) throw new Error('ANCHORS_FROM_INVALID')
+  const out = new Map<string, number>()
+  for (const item of given as unknown[]) {
+    if (!Array.isArray(item) || item.length !== 2 || typeof item[0] !== 'string' || !/^[0-9a-f]{64}$/u.test(item[0]) || !Number.isSafeInteger(item[1]) || (item[1] as number) < 0) throw new Error('ANCHORS_FROM_INVALID')
+    out.set(item[0], item[1] as number)
+  }
+  return out
+}
 /** A device's own id for one log (`LogSessionStore.deviceId`): 128 random bits, hex. */
 const DEVICE_ID = /^[0-9a-f]{32}$/u
 
@@ -1353,7 +1370,11 @@ export class LogService {
         const page = await this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES)
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
-        anchors[domain] = finalityOf(log.authority, domain) === null ? [] : (await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES)).anchors
+        // A device offered a checkpoint reads the statements once it starts from it, from the heads
+        // the checkpoint names (`pullAfter`'s `anchorsFrom`): none here, where it would read every
+        // chain from its start
+        if (known === undefined && best !== null) continue
+        anchors[domain] = finalityOf(log.authority, domain) === null ? [] : (await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain]))).anchors
       }
       return { authenticated, principalHex, genesis: log.genesis,
         bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
@@ -1918,6 +1939,12 @@ export class LogService {
       readonly reader?: SignedHostRequest<{ readonly domain: string }>
       /** The statement cursor (`nextAnchors` of the last page); '' or absent from the first. */
       readonly anchorsAfter?: string
+      /**
+       * Per signer (`[SHA-256 of its key, hex, seq]`), the first statement wanted: a device that
+       * started the domain from a checkpoint reads each chain from the head it named, never what
+       * came before (docs/FINALITY.md "Statements from a checkpoint").
+       */
+      readonly anchorsFrom?: readonly (readonly [string, number])[]
       readonly limit?: number
     },
   ): Promise<PullAfterResponse> {
@@ -1926,26 +1953,35 @@ export class LogService {
       await this.#checkDomainRead(log, domain, options?.reader)
       if (typeof cursor !== 'string') throw new Error('PULL_CURSOR_INVALID')
       const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
+      const from = anchorsFromOf(options?.anchorsFrom)
       const page = await this.#entryPage(logId, domain, cursor, limit)
-      const anchors = await this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit)
+      const anchors = await this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from)
       return { entries: page.entries, anchors: anchors.anchors, more: page.more || anchors.more, next: page.next, nextAnchors: anchors.next }
     })
   }
 
   // --- Anchors (docs/FINALITY.md): statements by the log's settlement signers, stored and relayed ---
 
-  async #anchorPage(logId: string, domain: string, cursor: string, limit: number): Promise<{ anchors: AnchorStatement[]; more: boolean; next: string }> {
+  /** Statements after `cursor`, leaving out those before the seq `from` names for their signer (never sent, the cursor passes them). */
+  async #anchorPage(logId: string, domain: string, cursor: string, limit: number, from?: ReadonlyMap<string, number>): Promise<{ anchors: AnchorStatement[]; more: boolean; next: string }> {
     if (cursor !== '' && !ANCHOR_CURSOR.test(cursor)) throw new Error('ANCHOR_CURSOR_INVALID')
     const prefix = EntryKeys.anchors(logId, domain)
     const after = prefix + cursor
     const anchors: AnchorStatement[] = []
+    const ids = new Map<string, string>()
     let size = 0, next = cursor
     for await (const row of this.store.iteratePrefix!(prefix, { after })) {
       if (row.key <= after) continue
       if (anchors.length >= limit || (anchors.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) return { anchors, more: true, next }
-      anchors.push(decodeRecord<AnchorStatement>(row.value))
-      size += row.value.length
+      const s = decodeRecord<AnchorStatement>(row.value)
       next = row.key.slice(prefix.length)
+      if (from !== undefined && from.size > 0) {
+        let id = ids.get(s.signer)
+        if (id === undefined) ids.set(s.signer, id = bytesToHex(sha256Sync(hexToBytes(s.signer))))
+        if (s.seq < (from.get(id) ?? 0)) continue
+      }
+      anchors.push(s)
+      size += row.value.length
     }
     return { anchors, more: false, next }
   }

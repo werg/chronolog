@@ -1,6 +1,6 @@
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { AnchorBook, AnchorChains, anchorStatementHash, committeePolicy, decideDomain as decideBook, equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
+import { AnchorBook, AnchorChains, anchorHeadsAt, anchorStatementHash, validAnchorHeads, committeePolicy, decideDomain as decideBook, equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
 
 const logId = 'a'.repeat(64)
@@ -282,5 +282,133 @@ describe('decisions and the final cut', () => {
     const r = decideDomain({ ...base, facts: [fact(1, 10), fact(2, 15)] })
     expect([r.decisions.get(id(1)), r.decisions.get(id(2))]).toEqual(['accepted', 'accepted'])
     expect(r.finalThroughMs).toBe(20)
+  })
+})
+
+describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements from a checkpoint")', () => {
+  it('a chain started at a named head takes that statement alone there, links on from it, and takes what is behind it as known without reading it', () => {
+    const a = chain(alice)
+    const s = [a.next(10, [[id(1), 5]]), a.next(20, [[id(2), 15]]), a.next(30), a.next(40, [[id(3), 35]])]
+    const book = new AnchorBook(logId, domain)
+    expect(book.startAt({ signer: alice.publicKeyHex, seq: 2, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })).toBe(true)
+    // Started once: a chain held goes on as it is
+    expect(book.startAt({ signer: alice.publicKeyHex, seq: 1, hash: anchorStatementHash(s[1]!), carried: [] })).toBe(false)
+    // A forged head: another statement the signer signed at the head's position (what a service
+    // could hand out to hide what came before), and one whose predecessor is not the named head
+    const forged = signAnchorStatement(alice, { logId, domain, seq: 2, prev: anchorStatementHash(s[1]!), atMs: 30, covers: [[id(9), 29]] })
+    expect(book.add(forged)).toBe('invalid')
+    const stranger = signAnchorStatement(alice, { logId, domain, seq: 3, prev: anchorStatementHash(forged), atMs: 40, covers: [] })
+    expect(book.add(stranger)).toBe('waiting')
+    expect(book.behind(s[0]!)).toBe(true)
+    expect(book.add(s[0]!)).toBe('known')
+    expect(book.add({ ...s[1]!, signature: new Uint8Array(3309) })).toBe('known')
+    expect(book.add(s[2]!)).toBe('added')
+    // The statement held past the gap was signed over the forged head: the signer forked there,
+    // and nothing of its chain counts
+    expect(book.equivocations.map(e => e.seq)).toEqual([2])
+    expect(book.tip(alice.publicKeyHex)).toBeUndefined()
+    // The carried listing counts as the head's; the verifier is fed positions from the chain's start
+    expect(book.evidence()).toEqual([
+      { kind: 'statement', signer: alice.publicKeyHex, seq: 0, atMs: 30, covers: [[id(2), 15]] },
+      { kind: 'fork', signer: alice.publicKeyHex, seq: 0 },
+    ])
+    const clean = new AnchorBook(logId, domain)
+    clean.startAt({ signer: alice.publicKeyHex, seq: 2, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })
+    for (const x of [s[3]!, s[2]!]) clean.add(x)
+    expect(clean.tip(alice.publicKeyHex)?.seq).toBe(3)
+    expect(clean.vote(alice.publicKeyHex, [id(2)], 15, 100)).toBe('accept')
+    expect(clean.statements().map(x => x.seq)).toEqual([2, 3])
+  })
+
+  it('the heads are each signer\'s last statement at or before the cut, carrying the earlier listings the checkpoint does not settle; a forked chain is named nowhere', () => {
+    const [a, b] = [chain(alice), chain(bob)]
+    // alice lists fact 1 (at 5, settled), fact 2 early under a time behind the cut though it is
+    // dated past it, and an id nobody holds
+    a.next(10, [[id(1), 5], [id(2), 40], [id(7), null]]); a.next(45); a.next(60, [[id(2), 55]])
+    b.next(60, [[id(2), 55]])
+    const book = new AnchorBook(logId, domain)
+    for (const x of [...a.out, ...b.out]) book.add(x)
+    const placed = new Map([[id(1), 5], [id(2), 55]])
+    const heads = anchorHeadsAt(book, 50, i => placed.get(i))
+    expect(heads).toEqual([{ signer: alice.publicKeyHex, seq: 1, hash: anchorStatementHash(a.out[1]!), carried: [[id(2), 40], [id(7), null]] }])
+    expect(validAnchorHeads(heads)).toBe(true)
+    expect(validAnchorHeads([{ ...heads[0]!, carried: [...heads[0]!.carried].reverse() }])).toBe(false)
+    expect(validAnchorHeads([heads[0], heads[0]])).toBe(false)
+    const forked = new AnchorBook(logId, domain)
+    for (const x of a.out) forked.add(x)
+    forked.add(signAnchorStatement(alice, { logId, domain, seq: 2, prev: anchorStatementHash(a.out[1]!), atMs: 61, covers: [] }))
+    expect(anchorHeadsAt(forked, 50, i => placed.get(i))).toEqual([])
+  })
+
+  it('a replica holding each chain from the heads decides every fact past the cut as one holding the whole history (random histories, skewed, late, hidden and mistimed listings)', () => {
+    let seed = 0x9e3779b9
+    const rand = () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
+    const int = (n: number) => Math.floor(rand() * n)
+    const signers = [alice, bob, carol]
+    const keys = signers.map(x => x.publicKeyHex)
+    const slack = 10, floor = 50
+    let compared = 0, carriedSeen = 0, cutsCompared = 0
+    for (let round = 0; round < 1000; round++) {
+      const facts = Array.from({ length: 10 }, (_, i) => ({ n: 100 + i, t: 1 + int(100) }))
+      // Some facts past the cut are listed but held by no replica here
+      const unheld = new Set(facts.filter(f => f.t > floor && rand() < 0.1).map(f => f.n))
+      const chains = keys.map(signer => {
+        const out: AnchorStatement[] = []
+        let at = 1 + int(10)
+        const count = 3 + int(7)
+        for (let k = 0; k < count; k++) {
+          at += int(20)
+          const covers = new Map<string, number | null>()
+          for (const f of facts) {
+            if (rand() >= 0.4) continue
+            const r = rand()
+            covers.set(id(f.n), r < 0.9 ? f.t : r < 0.95 ? null : 1 + int(100))
+          }
+          if (rand() < 0.03) covers.set(id(900 + int(5)), rand() < 0.5 ? null : 1 + int(100))
+          const prev = out.at(-1)
+          out.push({ v: 1, logId, domain, signer, seq: k, prev: prev === undefined ? null : anchorStatementHash(prev), atMs: at,
+            covers: [...covers].sort((x, y) => (x[0] < y[0] ? -1 : 1)), signature: new Uint8Array(0) })
+        }
+        return out
+      })
+      const all = new AnchorBook(logId, domain)
+      for (const c of chains) for (const st of c) all.add(st, true)
+      const placed = new Map(facts.filter(f => !unheld.has(f.n)).map(f => [id(f.n), f.t]))
+      const heads = anchorHeadsAt(all, floor, i => placed.get(i))
+      carriedSeen += heads.reduce((n, h) => n + h.carried.length, 0)
+      const from = new AnchorBook(logId, domain)
+      for (const h of heads) expect(from.startAt(h)).toBe(true)
+      // Delivered in any order, those behind the heads included
+      const delivered = chains.flat().sort(() => rand() - 0.5)
+      for (const st of delivered) {
+        const r = from.add(st, true)
+        const head = heads.find(h => h.signer === st.signer)
+        if (head !== undefined && st.seq < head.seq) expect(r).toBe('known')
+      }
+      const held = facts.filter(f => !unheld.has(f.n)).map(f => fact(f.n, f.t))
+      const past = held.filter(f => f.t > floor)
+      for (const signer of keys) {
+        expect(from.latestAtMs(signer)).toBe(all.latestAtMs(signer))
+        for (const f of facts.filter(x => x.t > floor)) expect(from.vote(signer, [id(f.n)], f.t, slack)).toBe(all.vote(signer, [id(f.n)], f.t, slack))
+      }
+      const input = { policy: policy('majority', slack), segments: one(keys), signersKnownThrough: Number.POSITIVE_INFINITY }
+      // The whole history, every fact held; and the replica that started from the checkpoint
+      const whole = decideDomain({ ...input, book: all, facts: held })
+      const started = decideDomain({ ...input, book: from, facts: past, floor })
+      for (const f of past) { expect(started.decisions.get(f.id)).toBe(whole.decisions.get(f.id)); compared++ }
+      // A checkpoint through the floor exists only where the whole history is final through it. A
+      // statement past the heads listing a fact the checkpoint settled under a hidden time or one
+      // past the floor holds any replica that started from a checkpoint at the floor, heads or not
+      // (it does not hold that fact): the cut is compared where none does
+      const stray = chains.flat().some(st => {
+        const head = heads.find(h => h.signer === st.signer)
+        return (head === undefined || st.seq >= head.seq) && st.covers.some(([i, t]) => { const p = placed.get(i); return p !== undefined && p <= floor && (t === null || t > floor) })
+      })
+      if (!stray && whole.finalThroughMs !== null && whole.finalThroughMs >= floor) { expect(started.finalThroughMs).toBe(whole.finalThroughMs); cutsCompared++ }
+    }
+    // The histories exercised what the heads are for
+    expect(compared).toBeGreaterThan(500)
+    expect(carriedSeen).toBeGreaterThan(50)
+    expect(cutsCompared).toBeGreaterThan(50)
   })
 })
