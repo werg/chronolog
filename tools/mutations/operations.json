@@ -214,5 +214,37 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "a write dated before its topic's binding is refused by every fold alike (TOPIC_UNBOUND_AT_TIME) and stops no finality; an explicit time before the binding is refused at submit"
+  },
+  {
+    "id": "operations-scratchpad-write-fresh-nonce",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "    const kept = key === null ? undefined : simulatedNonces.get(key)\n",
+    "replace": "    const kept = key === null || use === 'apply' ? undefined : simulatedNonces.get(key)\n",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "a submit takes its identical simulation's nonce: the same fact, step id and state, two simulations agree, and so does the command typed next"
+  },
+  {
+    "id": "operations-scratchpad-simulations-disagree",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "      if (outcomes.length > 0) keep()\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "a submit takes its identical simulation's nonce: the same fact, step id and state, two simulations agree, and so does the command typed next"
+  },
+  {
+    "id": "operations-scratchpad-nonce-taken-twice",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "    if (kept !== undefined && use === 'apply') simulatedNonces.delete(key!)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "a write that differs from the simulated one is a fresh fact and leaves it the simulation's nonce, and a repeated write is a fresh fact"
+  },
+  {
+    "id": "operations-scratchpad-nonce-keyed-on-time",
+    "source": "packages/peer-session/src/log-session-branches.ts",
+    "find": "computeIntentId(declared(unsigned(undefined)))\n",
+    "replace": "String(nowMs)\n",
+    "suite": "packages/peer-session/src/log-branch.test.ts",
+    "test": "a write that differs from the simulated one is a fresh fact and leaves it the simulation's nonce, and a repeated write is a fresh fact"
   }
 ]

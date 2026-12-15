@@ -194,6 +194,70 @@ describe('LogBranch with an AbortSignal', () => {
   }, 60_000)
 })
 
+/** Each step is recorded by the fact that ran it, as a process records its step id. */
+const STEP_MODULE = `
+export default {
+  reduce(state, tx) {
+    if (tx.payload.refuse) return { ok: false, code: 'steps:refused' };
+    const s = state ?? { step: 0, ids: [], typed: '' };
+    return { ok: true, state: { step: s.step + 1, stepId: tx.opId, ids: [...s.ids, tx.opId], typed: s.typed + tx.payload.data } };
+  },
+  query(state) { return state ?? null; },
+};
+`
+
+async function stepScratchpad(context: TestContext) {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity({ accountId: 'owner' })
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['steps'] }] })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  context.onTestFinished(() => app.close())
+  await app.sync()
+  const pkg = await putPackageDag(app.cas, { name: 'test/branch-steps', version: '1.0.0', runtime: 'esm-quickjs',
+    files: { 'index.mjs': STEP_MODULE }, exports: { '.': 'index.mjs' } }, 'public')
+  expect((await app.session.bindTopic({ domain: 'app', topic: 'steps', module: pkg.ref, imports: {} })).ok).toBe(true)
+  await app.sync()
+  const branch = await app.branch({ domain: 'app', follow: false, scratchpad: true })
+  context.onTestFinished(() => branch.close())
+  const at = Date.now()
+  const command = (data: string, offset: number, extra: Record<string, unknown> = {}) =>
+    ({ updates: [{ topic: 'steps', command: 'deliver', input: { data, ...extra } }], authorTimeMs: at + offset })
+  type Steps = { readonly step: number; readonly stepId: string; readonly ids: readonly string[]; readonly typed: string }
+  return { branch, command, steps: (result: { readonly states?: Readonly<Record<string, unknown>> }) => result.states!.steps as Steps }
+}
+
+describe('a scratchpad write is the fact its simulation ran', () => {
+  it('a submit takes its identical simulation\'s nonce: the same fact, step id and state, two simulations agree, and so does the command typed next', async context => {
+    const { branch, command, steps } = await stepScratchpad(context)
+    // A second command typed while the first commits is planned on the first one's projection
+    for (const [i, data] of ['ls\r', 'pwd\r'].entries()) {
+      const projected = await branch.simulate(command(data, i))
+      expect(steps(await branch.simulate(command(data, i))), 'two simulations of one intent agree').toEqual(steps(projected))
+      const written = await branch.submit(command(data, i))
+      expect(written.accepted).toBe(true)
+      expect(steps(written), 'a scratchpad submit is the run its simulation projected').toEqual(steps(projected))
+    }
+    expect(steps(await branch.simulate(command('x', 9)))).toMatchObject({ step: 3, typed: 'ls\rpwd\rx' })
+  })
+
+  it('a write that differs from the simulated one is a fresh fact and leaves it the simulation\'s nonce, and a repeated write is a fresh fact', async context => {
+    const { branch, command, steps } = await stepScratchpad(context)
+    const projected = await branch.simulate(command('ls\r', 0))
+    // At the same author time, other input (refused here, so the state stays where it was)
+    const other = await branch.submit(command('ls\r', 0, { refuse: true }))
+    expect(other.accepted).toBe(false)
+    const written = await branch.submit(command('ls\r', 0))
+    expect(steps(written), 'the simulated write still takes its nonce').toEqual(steps(projected))
+    expect(other.factId).not.toBe(written.factId)
+    // The nonce is taken once: the same write again is another fact
+    const again = await branch.submit(command('ls\r', 0))
+    expect(again.accepted).toBe(true)
+    expect(again.factId, 'a repeated write is a fresh fact').not.toBe(written.factId)
+    expect(steps(again).ids[0]).toBe(steps(written).stepId)
+    expect(steps(again).stepId, 'a repeated write is a step of its own').not.toBe(steps(written).stepId)
+  })
+})
+
 describe('LogApplicationSession.branch', () => {
   it('runs local branches over the real fold engine, auto-rebases with conflict reporting, and publishes back', async context => {
     const { app } = await setupCounter(context)

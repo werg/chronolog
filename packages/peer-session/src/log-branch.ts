@@ -100,7 +100,11 @@ export interface LogBranch {
   query(topic: string, input: unknown): Promise<unknown>
   /** Read a topic's raw folded state from the branch. */
   topicState(topic: string): unknown
-  /** Preview a submission against the branch's current state without keeping its mutations. `signal`: as for `submit`. */
+  /**
+   * Preview a submission against the branch's current state without keeping its mutations. `signal`: as for `submit`.
+   * On a local branch, with an `authorTimeMs`, the identical `submit` that follows is the fact this ran (its nonce is kept, once), so its
+   * run, step ids and state are the ones previewed, and a second preview of it agrees.
+   */
   simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation>
   /** Subscribe to branch state updates (local submits, rebases, or shared-branch syncs). */
   subscribe(listener: () => void): () => void

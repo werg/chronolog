@@ -279,14 +279,20 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     if (current === null) throw new Error('BRANCH_CLOSED')
     return current
   }
+  // The nonce of an intent this branch simulated, kept for the identical write to take (as
+  // simulatedNonces keeps a candidate's for the log's write): the write is then the fact the
+  // simulation ran, the same fact id and so the same run, steps and state. Keyed on the intent
+  // without its nonce, with an explicit author time; taken once; at most 64.
+  const simulatedNonces = new Map<string, Uint8Array>()
   const buildFact = (
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
     options: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] } = {},
-  ): { readonly fact: SignedFact; readonly nowMs: number } => {
+    use: 'simulate' | 'apply',
+  ): { readonly fact: SignedFact; readonly nowMs: number; readonly keep: () => void } => {
     if (parts.length === 0) throw new Error('BRANCH_EMPTY')
     const nowMs = options.authorTimeMs ?? session.now()
     const epoch = domainLabel(spec) === 'public' ? undefined : (session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
-    const unsigned: UnsignedFact = {
+    const unsigned = (nonce: Uint8Array | undefined): UnsignedFact => ({
       v: 1,
       author: session.identity.publicKey,
       authorTime: nowMs,
@@ -297,11 +303,23 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
         ...session.guestCredentialParts(spec),
       ],
-      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
+      ...(nonce !== undefined ? { nonce } : {}),
       ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
+    })
+    const declared = (u: UnsignedFact): UnsignedFact => {
+      const content = session.declarations(u)
+      return content.length > 0 ? { ...u, content } : u
     }
-    const content = session.declarations(unsigned)
-    return { fact: signFact(content.length > 0 ? { ...unsigned, content } : unsigned, session.identity.signingSeed), nowMs }
+    const key = options.authorTimeMs === undefined ? null : computeIntentId(declared(unsigned(undefined)))
+    const kept = key === null ? undefined : simulatedNonces.get(key)
+    if (kept !== undefined && use === 'apply') simulatedNonces.delete(key!)
+    const nonce = kept ?? globalThis.crypto.getRandomValues(new Uint8Array(12))
+    const keep = (): void => {
+      if (key === null || use !== 'simulate') return
+      simulatedNonces.set(key, nonce)
+      if (simulatedNonces.size > 64) simulatedNonces.delete(simulatedNonces.keys().next().value!)
+    }
+    return { fact: signFact(declared(unsigned(nonce)), session.identity.signingSeed), nowMs, keep }
   }
   const snapshotStates = (engine: DomainFoldEngine): Record<string, unknown> => {
     const states: Record<string, unknown> = {}
@@ -311,10 +329,11 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   const foldOn = async (
     engine: DomainFoldEngine,
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal },
+    options: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal } | undefined,
+    use: 'simulate' | 'apply',
   ) => {
     options?.signal?.throwIfAborted()
-    const { fact, nowMs } = buildFact(parts, options)
+    const { fact, nowMs, keep } = buildFact(parts, options, use)
     const base = session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries()))
     const authority: AuthorityOracle = scratchPrograms === null ? base : {
       ...base,
@@ -339,6 +358,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       }, undefined, scratchPrograms !== null ? { cas: scratchPrograms.options.cas, signal: abort.signal } : undefined)
       // An abort while it folded rejects it: the caller keeps nothing of the fold.
       signal?.throwIfAborted()
+      if (outcomes.length > 0) keep()
       return { factId, outcomes }
     } catch (error) {
       // A run the abort stopped fails the fold: the batch rejects with the reason.
@@ -371,7 +391,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     },
     apply: async (parts, options) => {
       const next = active().clone()
-      const { factId, outcomes } = await foldOn(next, parts, options)
+      const { factId, outcomes } = await foldOn(next, parts, options, 'apply')
       const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
       abort.signal.throwIfAborted()
       if (accepted) current = next
@@ -379,7 +399,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     },
     simulate: async (parts, options) => {
       const probe = active().clone()
-      const { factId, outcomes } = await foldOn(probe, parts, options)
+      const { factId, outcomes } = await foldOn(probe, parts, options, 'simulate')
       abort.signal.throwIfAborted()
       return { factId, outcomes, topicStates: snapshotStates(probe) }
     },
