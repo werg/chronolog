@@ -2297,7 +2297,7 @@ export class LogSession {
       const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)
       let cursor = 0
       // A host that fails leaves its slices to the fallback sources (peers, other hosts), if any
-      let hostError: unknown = null
+      let hostError: Error | null = null
       const fallback = this.#hasContentFallback()
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
@@ -2310,7 +2310,7 @@ export class LogSession {
             results[index] = await this.#getContentOnce(slices[index]!, closure, progress?.idle === true)
           } catch (error) {
             if (!fallback || progress?.signal?.aborted === true) throw error
-            hostError ??= error
+            hostError ??= error instanceof Error ? error : new Error("CONTENT_HOST_FAILED", { cause: error })
             results[index] = { nodes: [], absent: slices[index]! }
           }
         }
@@ -2358,7 +2358,9 @@ export class LogSession {
           nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
         }
         if (missing.size > 0) {
-          if (hostError !== null) throw hostError
+          // Set by the workers above, which flow analysis does not see
+          const failure = hostError as Error | null
+          if (failure !== null) throw failure
           const first = [...missing].sort()[0]!
           if (first === refused) throw new Error(`CAS_NODE_HASH_MISMATCH:${first}`)
           throw new Error(`CONTENT_MISSING:${first}`)
