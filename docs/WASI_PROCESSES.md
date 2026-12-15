@@ -459,6 +459,11 @@ process cut into slices is charged what it would be charged in one step. A check
 is not one, names a file outside its directories, does not link its blob or holds more than the
 cap is refused (`wasi:invalid_checkpoint`).
 
+The separate canonical directory manifest is limited to 1 MiB and 65,536 JSON nodes.
+A larger manifest cannot be checkpointed (`wasi:run_failed`). Older readers that used
+the event limit cannot resume manifests over 64 KiB or 8,192 nodes. The encoding of
+previously accepted manifests stays identical.
+
 All of `/tmp` together may hold at most the descriptor's `maxMemoryBytes`: a write that would take
 it past that answers `NOSPC` and writes nothing. A process whose environment names no `HOME` gets
 `HOME=/tmp`, so a program that keeps files under `~` (IPython's profile directory, pip's cache)

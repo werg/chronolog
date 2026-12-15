@@ -272,6 +272,14 @@
     "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
   },
   {
+    "id": "wasm-tmp-manifest-unbounded",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "const TMP_MANIFEST_LIMITS = { maxBytes: 1024 * 1024,",
+    "replace": "const TMP_MANIFEST_LIMITS = { maxBytes: 2 * 1024 * 1024,",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "resumes a large temporary build directory and refuses oversized metadata"
+  },
+  {
     "id": "wasm-tuple-as-scalar",
     "source": "packages/materializer/src/wasm-continuation-compiler.ts",
     "find": "info.vars.forEach(numericTypes)",
@@ -1810,7 +1818,7 @@
   {
     "id": "wasm-tmp-restore-unlinked-blob",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "!CAS_REF_RE.test(file) || !node.links.includes(parseCasRef(file)) ||",
+    "find": "!CAS_REF_RE.test(file) || !links.has(parseCasRef(file)) ||",
     "replace": "!CAS_REF_RE.test(file) ||",
     "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
     "test": "refuses a checkpoint whose /tmp is malformed or holds more than the cap"

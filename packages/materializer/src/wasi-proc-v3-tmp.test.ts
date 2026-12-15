@@ -265,6 +265,34 @@ describe('a resident process\'s /tmp', () => {
     expect(env).not.toContain('HOME=/tmp')
   })
 
+  it('resumes a large temporary build directory and refuses oversized metadata', async () => {
+    const { cas, run, cold } = await setup()
+    const first = await run()
+    const ckpt = await checkpointOf(cas, first.checkpointRoot!)
+    const blob = await putBlobDag(cas, utf8('hello tmp'), 'public')
+    const ref = casRef(blob.hash)
+    const ino = 2 ** 30
+    const files = Array.from({ length: 1800 }, (_, i) => ['/d/pkg' + String(i).padStart(4, '0'), ino + i + 2, ref, 9])
+    const encoded = utf8(canonicalJson({
+      format: PROC_TMP_FORMAT, nextIno: ino + files.length + 2, dirs: [['/d', ino]], files: [...files, ['/d/x', ino + 1, ref, 9]],
+    }, { maxBytes: 1024 * 1024, maxNodes: 65536, maxDepth: 32 }))
+    expect(encoded.length).toBeGreaterThan(171477)
+    const checkpoint = async (data: Uint8Array) => {
+      const tmpRoot = casRef(await cas.put(data, [blob.hash], 'public'))
+      return casRef(await cas.put(utf8(canonicalJson({ ...ckpt, tmpRoot } as unknown as JsonValue)), [], 'public'))
+    }
+    const root = await checkpoint(encoded)
+    const waiting = await cold()({ checkpointRoot: root })
+    expect(waiting.status).toBe('suspended')
+    expect((await checkpointOf(cas, waiting.checkpointRoot!)).tmpRoot).toBe(casRef(await cas.put(encoded, [blob.hash], 'public')))
+    const resume = { checkpointRoot: waiting.checkpointRoot!, deliveries: GO }
+    const warm = await run(resume)
+    expect(warm.stdout?.endsWith('hello tmp')).toBe(true)
+    expect(await cold()(resume)).toEqual(warm)
+    const oversized = await checkpoint(utf8(JSON.stringify({ dirs: [], files: [], format: PROC_TMP_FORMAT, nextIno: ino, pad: 'x'.repeat(1024 * 1024) })))
+    expect(await cold()({ checkpointRoot: oversized, deliveries: GO })).toEqual({ rejected: 'wasi:invalid_checkpoint' })
+  })
+
   it('refuses a checkpoint whose /tmp is malformed or holds more than the cap', async () => {
     const { cas, run } = await setup()
     const first = await run()

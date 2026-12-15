@@ -838,6 +838,9 @@ const ERRNO_XDEV = 75
  * `/tmp`, each list strictly increasing, linking every file's blob.
  */
 export const PROC_TMP_FORMAT = 'chronolog-proc-tmp/v1'
+// The manifest is its own CAS object. A pip build environment has thousands
+// of paths even when its files are small. Keep the file byte cap separate.
+const TMP_MANIFEST_LIMITS = { maxBytes: 1024 * 1024, maxNodes: 65_536, maxDepth: 32 }
 /** `/tmp`'s inode, as in a one-shot run; its entries count from `TMP_FIRST_INO`, apart from the drive's and the packages'. */
 const TMP_ROOT_INO = 2
 const TMP_FIRST_INO = 2 ** 30
@@ -852,13 +855,18 @@ async function readProcTmp(cas: ContentAddressedStore, ref: string, partition: C
   const hash = parseCasRef(ref)
   const node = await cas.get(hash, partition)
   if (node === null) throw new MissingDependencyError(hash, 'cas')
+  if (node.bytes.byteLength > TMP_MANIFEST_LIMITS.maxBytes) return null
   let parsed: { format?: unknown; nextIno?: unknown; dirs?: unknown; files?: unknown }
-  try { parsed = JSON.parse(decodeUtf8(node.bytes)) as typeof parsed } catch { return null }
+  try {
+    const text = decodeUtf8(node.bytes)
+    parsed = JSON.parse(text) as typeof parsed
+    if (!equalBytes(utf8(canonicalJson(parsed as JsonValue, TMP_MANIFEST_LIMITS)), node.bytes)) return null
+  } catch { return null }
   if (parsed === null || typeof parsed !== 'object' || parsed.format !== PROC_TMP_FORMAT || !Array.isArray(parsed.dirs) || !Array.isArray(parsed.files) ||
-      typeof parsed.nextIno !== 'number' || !Number.isSafeInteger(parsed.nextIno) || parsed.nextIno < TMP_FIRST_INO ||
-      !equalBytes(utf8(canonicalJson(parsed as JsonValue)), node.bytes)) return null
+      typeof parsed.nextIno !== 'number' || !Number.isSafeInteger(parsed.nextIno) || parsed.nextIno < TMP_FIRST_INO) return null
   const tmp = emptyTmp()
   tmp.nextIno = parsed.nextIno
+  const links = new Set(node.links)
   const inodes = new Set<number>()
   const entry = (path: unknown, ino: unknown, prev: string): path is string => typeof path === 'string' && path !== '/' && normVfsPath(path) === path && path > prev &&
     typeof ino === 'number' && Number.isSafeInteger(ino) && ino >= TMP_FIRST_INO && ino < tmp.nextIno && !inodes.has(ino) &&
@@ -874,7 +882,7 @@ async function readProcTmp(cas: ContentAddressedStore, ref: string, partition: C
   for (const row of parsed.files) {
     if (!Array.isArray(row) || row.length !== 4 || !entry(row[0], row[1], prev) || tmp.dirs.has(row[0])) return null
     const [path, ino, file, size] = row as [string, number, unknown, unknown]
-    if (typeof file !== 'string' || !CAS_REF_RE.test(file) || !node.links.includes(parseCasRef(file)) ||
+    if (typeof file !== 'string' || !CAS_REF_RE.test(file) || !links.has(parseCasRef(file)) ||
         typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0 || (total += size) > cap) return null
     tmp.files.set(prev = path, { ref: file, size, ino })
     inodes.add(ino)
@@ -883,18 +891,23 @@ async function readProcTmp(cas: ContentAddressedStore, ref: string, partition: C
 }
 
 /** Store `tmp` for a checkpoint: its node's ref, or undefined when it holds nothing. A file restored unread keeps its blob. */
-async function writeProcTmp(cas: ContentAddressedStore, tmp: ProcTmp, partition: CasPartition): Promise<string | undefined> {
+async function writeProcTmp(cas: ContentAddressedStore, tmp: ProcTmp, partition: CasPartition): Promise<string | null | undefined> {
   if (tmp.files.size === 0 && tmp.dirs.size === 0) return undefined
   const byPath = <T>(map: Map<string, T>): [string, T][] => [...map].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
   const files: JsonValue[] = []
-  const links: string[] = []
+  const links = new Set<string>()
   for (const [path, file] of byPath(tmp.files)) {
     const ref = file.ref ?? casRef((await putBlobDag(cas, file.bytes!, partition)).hash)
     files.push([path, file.ino, ref, file.size])
-    if (!links.includes(parseCasRef(ref))) links.push(parseCasRef(ref))
+    links.add(parseCasRef(ref))
   }
   const node = { format: PROC_TMP_FORMAT, nextIno: tmp.nextIno, dirs: byPath(tmp.dirs).map(([path, ino]) => [path, ino]), files }
-  return casRef(await cas.put(utf8(canonicalJson(node)), links, partition))
+  let bytes: Uint8Array
+  try { bytes = utf8(canonicalJson(node, TMP_MANIFEST_LIMITS)) } catch (error) {
+    if ((error as { code?: string }).code === 'SCHEMA_INVALID') return null
+    throw error
+  }
+  return casRef(await cas.put(bytes, [...links], partition))
 }
 /** The root directory, the one path outside the drive and the packages. */
 const ROOT_DIR: VfsEntry = { kind: 'dir', path: '/', ino: 1 }
@@ -3211,6 +3224,7 @@ async function runQuantum(
       linkHash = await cas.put(encodeCanonicalCbor([decoded[12], libraries]), libraries.map(parseCasRef), partition)
     }
     const tmpRoot = wasiHost !== null ? await writeProcTmp(cas, wasiHost.tmp(), partition) : undefined
+    if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
     const stored: StoredMerkleCheckpoint = {
       format: WASM_MERKLE_CHECKPOINT_FORMAT,
       commitment: decoded[1] as string,
