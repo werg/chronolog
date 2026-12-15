@@ -163,7 +163,14 @@ it('a protected main stays at its reviewed target across direct and stale writes
   const from = 'refs/heads/proposal'
   const ref = 'refs/heads/main'
   const read = () => session.query('app', 'source', { kind: 'mergeReview', topic: 'source', author, from }) as Promise<{ message: string; head: string }>
-  expect(await write({ action: 'protectMain', mode: 'server', server: server.publicKeyHex })).toBe('accepted')
+  const offline = createLogIdentity()
+  expect(await write({ action: 'protectMain', mode: 'server', server: server.publicKeyHex, recovery: offline.publicKeyHex })).toBe('accepted')
+  const rotate = { action: 'recoverMain', server: server.publicKeyHex, recovery: createLogIdentity().publicKeyHex }
+  const request = await session.query('app', 'source', { ...rotate, kind: 'recoveryReview', topic: 'source', owner: author }) as { message: string }
+  const signRotation = (seed: Uint8Array) => Buffer.from(signMLDSA65Sync(seed, utf8(request.message))).toString('hex')
+  expect(await write({ ...rotate, signature: signRotation(server.signingSeed) })).toBe('rejected')
+  expect(await write({ ...rotate, signature: signRotation(offline.signingSeed) })).toBe('accepted')
+  expect(await session.query('app', 'source', { kind: 'mainApproval' })).toMatchObject({ mode: 'server', owner: author, recovery: rotate.recovery })
   expect(await write({ action: 'push', ref: from, newSha: CHAIN[0]!.sha, commits: CHAIN.map(c => c.item) })).toBe('accepted')
   const old = await read()
   expect(await write({ action: 'push', ref: from, newSha: CHAIN[1]!.sha })).toBe('accepted')

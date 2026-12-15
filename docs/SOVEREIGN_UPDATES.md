@@ -15,12 +15,21 @@ independent commits, refs and approval policies. The release channel's own
 source repository is the topic named `source`. Keep the private administration
 interface on a separate log from publicly readable release evidence.
 
-An administrator submits `{ action: 'protectMain', mode: 'dual', server }`
+An administrator submits `{ action: 'protectMain', mode: 'dual', server, recovery }`
 before accepting writes. The server is a distinct ML-DSA-65 public key in
 lowercase hex. Dual control pins the enrolling device as the author. Server
 mode (`mode: 'server'`) allows any otherwise authorized writer to present a
 service approval. Without enrollment the ordinary branch policy applies.
-Enrollment pins the policy for the lifetime of the reducer state. Separately
+Enrollment requires a distinct offline ML-DSA-65 recovery public key and fixes the mode.
+A current administrator on the replacement device queries
+`{ kind: 'recoveryReview', topic, owner, server, recovery }` with their own
+public key and a fresh offline key. Independently check the log, topic, revision
+and fingerprints. The current offline signer signs the UTF-8 message
+`chronolog/source/recover/v1:` followed by the lowercase SHA-256 of the canonical
+review body. Submit only `{ action: 'recoverMain', server, recovery, signature }`
+from the reviewed device. This replaces the policy keys, consumes the revision
+and invalidates prior receipts. It neither admits a new administrator nor
+restores encrypted data. Keep a second enrolled administrator available. Separately
 seal the topic's `bind` authority to prevent program replacement. A seal is
 permanent. Preserve the keys and test recovery before choosing it.
 

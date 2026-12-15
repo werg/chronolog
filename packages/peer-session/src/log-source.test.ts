@@ -220,7 +220,9 @@ it('protects main against direct writes and merges only the reviewed branch once
     const write = async (input: Record<string, unknown>) => (await app.submit({ updates: [{ topic: 'source', input }] })).finalized()
     const branch = 'refs/heads/review'
     expect(await write({ action: 'push', ref: branch, commits: [next.item], newSha: next.sha })).toMatchObject({ outcome: 'accepted' })
-    expect(await write({ action: 'protectMain', mode: 'dual', server: server.publicKeyHex })).toMatchObject({ outcome: 'accepted' })
+    const recovery = createLogIdentity()
+    expect(await write({ action: 'protectMain', mode: 'dual', server: server.publicKeyHex })).toMatchObject({ outcome: 'rejected' })
+    expect(await write({ action: 'protectMain', mode: 'dual', server: server.publicKeyHex, recovery: recovery.publicKeyHex })).toMatchObject({ outcome: 'accepted' })
     const ref = 'refs/heads/main'
     for (const action of ['push', 'deleteRef', 'setDefaultBranch']) {
       expect(await write({ action, ref, newSha: next.sha, force: true, branch: 'review' })).toMatchObject({ rejectionCode: 'source:approval_required' })
@@ -234,8 +236,25 @@ it('protects main against direct writes and merges only the reviewed branch once
     const sign = (message: string) => Buffer.from(signMLDSA65Sync(server.signingSeed, new TextEncoder().encode(message + ':' + issued))).toString('hex')
     expect(await write({ ...merge, signature: sign(review.message + 'x') })).toMatchObject({ rejectionCode: 'source:invalid_approval' })
     const approved = { ...merge, signature: sign(review.message) }
-    expect(await write(approved)).toMatchObject({ outcome: 'accepted' })
+    const replacement = createLogIdentity()
+    const rotate = { action: 'recoverMain', server: replacement.publicKeyHex, recovery: createLogIdentity().publicKeyHex }
+    const request = await app.query<{ message: string }>('source', { ...rotate, kind: 'recoveryReview', topic: 'source', owner: owner.publicKeyHex })
+    const signature = Buffer.from(signMLDSA65Sync(recovery.signingSeed, new TextEncoder().encode(request.message))).toString('hex')
+    const signed = { ...rotate, signature }
+    expect(await write({ ...signed, server: server.publicKeyHex })).toMatchObject({ outcome: 'rejected' })
+    expect(await write({ ...signed, recovery: recovery.publicKeyHex })).toMatchObject({ outcome: 'rejected' })
+    expect(await write(signed)).toMatchObject({ outcome: 'accepted' })
+    expect(await write(signed)).toMatchObject({ outcome: 'rejected' })
+    expect(await app.query('source', { kind: 'mainApproval' })).toMatchObject({ server: rotate.server, recovery: rotate.recovery })
+    expect(await app.query('source', { kind: 'resolve', ref })).toMatchObject({ sha: null })
     expect(await write(approved)).toMatchObject({ outcome: 'rejected' })
+    const fresh = await app.query<{ message: string }>('source', { kind: 'mergeReview', topic: 'source', from: branch, author: owner.publicKeyHex })
+    expect(fresh.message).not.toBe(review.message)
+    const renewed = { ...merge, message: fresh.message }
+    expect(await write({ ...renewed, signature: sign(fresh.message) })).toMatchObject({ outcome: 'rejected' })
+    const valid = { ...renewed, signature: Buffer.from(signMLDSA65Sync(replacement.signingSeed, new TextEncoder().encode(fresh.message + ':' + issued))).toString('hex') }
+    expect(await write(valid)).toMatchObject({ outcome: 'accepted' })
+    expect(await write(valid)).toMatchObject({ outcome: 'rejected' })
     expect(await app.query('source', { kind: 'resolve', ref })).toMatchObject({ sha: next.sha })
   } finally { await app.close() }
 }, 30000)

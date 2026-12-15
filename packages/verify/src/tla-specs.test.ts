@@ -334,6 +334,8 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['reusing a receipt for a later wait', 'checkpoint = 1 /\\ step = 1)', 'checkpoint = 1)', 'NoStaleWait'],
   ],
   ProtectedMerge: [
+    ['accepting administrator-only recovery', 'Recoverable == admin /\\ offline', 'Recoverable == admin', 'RecoveryAuthorized'],
+    ['accepting a pre-recovery receipt', 'Approved /\\ owner /\\ ~rotated', 'Approved /\\ owner', 'OldApprovalInvalid'],
     ['accepting a changed proposal', 'Current == branch = reviewed', 'Current == TRUE', 'ReviewedOnly'],
     ['omitting service approval', 'Approved == service', 'Approved == TRUE', 'BothRequired'],
   ],

@@ -502,6 +502,21 @@ const MAIN = 'refs/heads/main';
 const KEY = /^[0-9a-f]{3904}$/;
 const protection = db => JSON.parse(setting(db, 'mainApproval') || 'null');
 
+function distinctKeys(...keys) {
+  return keys.every(k => typeof k === 'string' && KEY.test(k)) && new Set(keys).size === keys.length;
+}
+
+// The replacement owner signs the transaction as a current administrator.
+// The independent offline key signs only this repository and policy transition.
+function recoveryReview(ctx, policy, topic, owner, server, recovery) {
+  if (!policy || !ctx.logId || topic !== policy.topic || !distinctKeys(owner, server, recovery) ||
+      !distinctKeys(policy.owner, policy.server, policy.recovery, recovery) ||
+      [policy.recovery, policy.server].includes(owner) || [policy.recovery, policy.owner].includes(server)) return null;
+  const body = { log: ctx.logId, topic, mode: policy.mode, revision: policy.revision,
+    previous: sha256(policy.recovery), owner: sha256(owner), server: sha256(server), recovery: sha256(recovery) };
+  return { body, message: 'chronolog/source/recover/v1:' + sha256(canonicalJson(body)) };
+}
+
 // A branch is the proposal. Bind both ref revisions (including a move away and
 // back), the content commitment and the repository identity to the confirmation.
 function mergeReview(db, ctx, policy, topic, from, author) {
@@ -561,11 +576,11 @@ export const sourceRepo = {
       }
       return { ok: true, state: next, events };
     }
-    if (!['protectMain', 'mergeMain', 'push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
+    if (!['protectMain', 'recoverMain', 'mergeMain', 'push', 'deleteRef', 'setDefaultBranch', 'setMirror'].includes(action)) return { ok: false, code: 'source:unknown_action' };
     if (action === 'mergeMain' && (input.ref !== MAIN || tx.updates?.length !== 1 || tx.updates[0].input?.action !== 'mergeMain')) {
       return { ok: false, code: 'source:invalid_input' };
     }
-    if (action === 'setDefaultBranch' || action === 'protectMain') {
+    if (action === 'setDefaultBranch' || action === 'protectMain' || action === 'recoverMain') {
       if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
     } else if (action === 'setMirror') {
       if (!isPublisherOrAdmin(ctx, tx.author)) return { ok: false, code: 'publisher_required' };
@@ -588,12 +603,21 @@ export const sourceRepo = {
       if (action === 'protectMain') {
         const topic = tx.updates?.[tx.updateIndex]?.topic;
         if (policy || !ctx.logId || defaultBranch(db, ctx) !== 'main' || typeof topic !== 'string' || !['dual', 'server'].includes(input.mode) ||
-            typeof input.server !== 'string' || !KEY.test(input.server) || input.server === tx.author) {
+            !distinctKeys(tx.author, input.server, input.recovery)) {
           return { ok: false, code: 'source:invalid_policy' };
         }
-        const enrolled = { topic, mode: input.mode, server: input.server, owner: tx.author, revision: tx.opId };
+        const enrolled = { topic, mode: input.mode, server: input.server, recovery: input.recovery, owner: tx.author, revision: tx.opId };
         db.exec('INSERT INTO settings(key, value) VALUES(?, ?)', ['mainApproval', JSON.stringify(enrolled)], { mode: 'admin' });
         events = [{ topic: 'source.protected', payload: { mode: input.mode } }];
+      } else if (action === 'recoverMain') {
+        const review = recoveryReview(ctx, policy, tx.updates?.[tx.updateIndex]?.topic, tx.author, input.server, input.recovery);
+        if (!review || tx.updates.length !== 1 || typeof input.signature !== 'string' || !/^[0-9a-f]{6618}$/.test(input.signature) ||
+            !verifyMLDSA65(policy.recovery, review.message, input.signature)) {
+          return { ok: false, code: 'source:invalid_recovery' };
+        }
+        const nextPolicy = { ...policy, owner: tx.author, server: input.server, recovery: input.recovery, revision: tx.opId };
+        db.exec('UPDATE settings SET value = ? WHERE key = ?', [JSON.stringify(nextPolicy), 'mainApproval'], { mode: 'admin' });
+        events = [{ topic: 'source.recovered', payload: review.body }];
       } else if (action === 'push' || action === 'mergeMain') {
         const result = action === 'push' ? push(db, ctx, tx, input) : approvedMerge(db, ctx, tx, policy, input);
         if (!result.ok) return result;
@@ -649,6 +673,7 @@ export const sourceRepo = {
     }
     return withDb(root, db => {
       if (kind === 'mainApproval') return protection(db);
+      if (kind === 'recoveryReview') return recoveryReview(ctx, protection(db), q.topic, q.owner, q.server, q.recovery);
       if (kind === 'mergeReview') return mergeReview(db, ctx, protection(db), q.topic, q.from, q.author);
       if (kind === 'summary') {
         const mirror = setting(db, 'mirror');

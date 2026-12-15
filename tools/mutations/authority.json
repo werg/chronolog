@@ -1,5 +1,13 @@
 [
   {
+    "id": "authority-source-recovery-signature",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "!verifyMLDSA65(policy.recovery,",
+    "replace": "false && !verifyMLDSA65(policy.recovery,",
+    "suite": "packages/peer-session/src/log-source.test.ts",
+    "test": "protects main against direct writes and merges only the reviewed branch once"
+  },
+  {
     "id": "authority-source-main-direct-push",
     "source": "packages/materializer/src/std-programs.generated.ts",
     "find": "if (policy && (action",
