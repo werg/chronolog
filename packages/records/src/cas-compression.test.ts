@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { deflateSync } from 'fflate'
 import { describe, expect, it } from 'vitest'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   CAS_COMPRESSION_MIN_BYTES,
   casBodyEncoding,
@@ -11,7 +12,7 @@ import {
   inflateRawBounded,
   isCompressedCasBody,
 } from './cas-body-encoding.js'
-import { ContentAddressedStore, encodeCasNode, hashCasNode, inflateCasTransferFrame, plainCasTransferBody, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
+import { casNodeHashMatches, ContentAddressedStore, encodeCasNode, hashCasNode, hashCasNodes, inflateCasTransferFrame, plainCasTransferBodies, plainCasTransferBody, PUBLIC_CAS_STORE_PREFIX } from './cas.js'
 import { MemoryBytesStore, type BytesStore } from './bytes-store.js'
 import { NativeBytesStore } from './native.js'
 import { plainPrivateCasValue } from './private-cas-envelope.js'
@@ -337,5 +338,41 @@ describe('inflateRawBounded (guest-visible inflate)', () => {
         expect(typeof (thrown as { code?: unknown }).code).toBe('number')
       }
     }
+  })
+
+  it('hashes and inflates many transferred nodes in one batch to what each alone gives, and stores them without hashing again', async () => {
+    resetPerfCounters()
+    const nodes = Array.from({ length: 24 }, (_, i) => encodeCasNode(utf8(`batched node ${i} `.repeat(40 + i * 30)), []))
+    const hashes = nodes.map(node => hashCasNode(node))
+    for (const webCrypto of [true, false]) expect(await hashCasNodes(nodes, { webCrypto })).toEqual(hashes)
+    // A plain node, a frame of it, a frame of another node, a bare leaf, a frame that does not inflate
+    const leaf = utf8('a bare leaf, named by computeCasHash(bytes, [])')
+    const truncated = encodeCasBody(nodes[2]!, 'deflate-raw').slice(0, 12)
+    const items = [
+      { hash: hashes[0]!, body: nodes[0]! },
+      { hash: hashes[1]!, body: encodeCasBody(nodes[1]!, 'deflate-raw') },
+      { hash: hashes[3]!, body: encodeCasBody(nodes[4]!, 'deflate-raw') },
+      { hash: hashCasNode(encodeCasNode(leaf, [])), body: leaf },
+      { hash: hashes[2]!, body: truncated },
+    ]
+    const alone = items.map(({ hash, body }) => plainCasTransferBody(hash, body, 1 << 20))
+    const batched = await plainCasTransferBodies(items, 1 << 20)
+    expect(batched).toEqual(alone)
+    // A frame that inflates to its node gives the node; one that inflates to another node stays as it came
+    expect(batched[1]).toEqual(nodes[1])
+    expect(batched[2]).toBe(items[2]!.body)
+    expect(casNodeHashMatches(hashes[1]!, batched[1]!)).toBe(true)
+    expect(casNodeHashMatches(hashes[3]!, nodes[4]!)).toBe(false)
+    // Past the budget for inflated bytes it throws, as one at a time
+    const over = { inflated: 0, max: nodes[1]!.byteLength - 1 }
+    await expect(plainCasTransferBodies(items, 1 << 20, over)).rejects.toThrow('CAS_TRANSFER_TOO_LARGE')
+    // Once hashed in a batch, the store compares each node with what was hashed, and hashes none of them again
+    const fresh = Array.from({ length: 8 }, (_, i) => encodeCasNode(utf8(`stored after a batch ${i} `.repeat(60)), []))
+    const named = await hashCasNodes(fresh, { webCrypto: true })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore(), maxCacheBytes: 1 })
+    resetPerfCounters()
+    await cas.putManyVerified(fresh.map((bytes, i) => ({ hash: named[i]!, bytes, partition: 'public' as const })))
+    expect(perfCounters().sha256Sync ?? 0).toBe(0)
+    for (const [i, hash] of named.entries()) expect(await cas.getRaw(hash, 'public')).toEqual(fresh[i])
   })
 })

@@ -34,7 +34,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode, parseCasRef, tryParseCasRef, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
+import { casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -446,7 +446,7 @@ const CONTENT_SOURCE_HASHES = 64
 
 /** Whether `bytes` (a node's encoding, or a raw leaf) hash to `hash`. */
 function casNodeNamed(hash: string, bytes: Uint8Array): boolean {
-  if (hashCasNode(bytes) === hash) return true
+  if (casNodeHashMatches(hash, bytes)) return true
   try { return computeCasHash(bytes, []) === hash } catch { return false }
 }
 
@@ -2445,13 +2445,16 @@ export class LogSession {
         // An answer carries only what it was asked for and what a node before it in the answer links.
         const allowed = new Set(slices[index])
         let dropped = false
-        for (const n of got.nodes) {
+        // Every node of the answer inflated, then hashed in one batch (WebCrypto in a browser): the
+        // checks below compare with what was hashed
+        const plain = await plainCasTransferBodies(got.nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536, inflate)
+        for (const [at, n] of got.nodes.entries()) {
           if (!allowed.has(n.hash)) {
             // A node linked only by a refused one is left for the next round
             if (dropped) continue
             throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
           }
-          const bytes = plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate)
+          const bytes = plain[at]!
           if (!casNodeNamed(n.hash, bytes)) {
             refused ??= n.hash
             dropped = true

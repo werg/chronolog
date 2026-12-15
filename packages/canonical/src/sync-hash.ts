@@ -20,6 +20,11 @@ const nativeCrypto: NativeCrypto | null = (() => {
   }
 })()
 
+/** Whether SHA-256 runs natively here, synchronously (Node's OpenSSL): faster than any batch of WebCrypto calls. */
+export function hasNativeSha256(): boolean {
+  return nativeCrypto !== null
+}
+
 /** Below this size the portable hasher wins (native call overhead dominates); measured crossover ~512-1024 B. */
 const NATIVE_MIN_BYTES = 768
 

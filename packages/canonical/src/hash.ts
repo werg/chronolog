@@ -1,5 +1,5 @@
 import { bytesToHex, concatBytes, utf8 } from './bytes.js'
-import { sha256TwoSync } from './sync-hash.js'
+import { hasNativeSha256, sha256TwoSync } from './sync-hash.js'
 import { finePerfTimers, perfCount, perfNow } from './perf.js'
 
 export const HASH_DOMAINS = Object.freeze({
@@ -65,6 +65,40 @@ export async function sha256(payload: Uint8Array): Promise<Uint8Array> {
 
 export function hashDomainSync(domain: HashDomainKey, payload: Uint8Array): Uint8Array {
   return sha256TwoSync(DOMAIN_PREFIXES[domain], payload)
+}
+
+/** Digests in flight at once in one `hashDomainMany` batch. */
+const HASH_MANY_PARALLEL = 256
+
+/**
+ * `hashDomainSync(domain, payload)` of each payload, the same bytes, hashed in one batch where it
+ * is fastest. Where SHA-256 runs natively and synchronously (Node) each is hashed so. Elsewhere,
+ * with WebCrypto (browsers), the batch's digests run in parallel, HASH_MANY_PARALLEL at a time;
+ * the portable JavaScript hasher is 5-10 times slower there on nodes of 4 KB or more. `webCrypto`
+ * forces (true) or forbids (false) WebCrypto. The caller's buffers are copied before it returns, never kept.
+ */
+export async function hashDomainMany(domain: HashDomainKey, payloads: readonly Uint8Array[], options: { readonly webCrypto?: boolean } = {}): Promise<Uint8Array[]> {
+  const subtle = globalThis.crypto?.subtle
+  if (options.webCrypto === false || subtle === undefined || (options.webCrypto === undefined && hasNativeSha256())) {
+    return payloads.map(payload => hashDomainSync(domain, payload))
+  }
+  perfCount('sha256Many')
+  // Private prefixed copies of every payload, before the first await: what is hashed is what the
+  // caller passed, whatever it writes while the batch runs
+  const joined = payloads.map(payload => {
+    perfCount('sha256Many.bytes', payload.length)
+    return domainSeparatedBytes(domain, payload)
+  })
+  const out = new Array<Uint8Array>(payloads.length)
+  const start = finePerfTimers() ? perfNow() : -1
+  try {
+    for (let at = 0; at < joined.length; at += HASH_MANY_PARALLEL) {
+      await Promise.all(joined.slice(at, at + HASH_MANY_PARALLEL).map(async (bytes, index) => {
+        out[at + index] = new Uint8Array(await subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>))
+      }))
+    }
+  } finally { if (start >= 0) perfCount('sha256Many.ms', perfNow() - start) }
+  return out
 }
 
 // Principal IDs use a raw ASCII prefix, without hashDomain's length and separator.

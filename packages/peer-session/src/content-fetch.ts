@@ -1,4 +1,4 @@
-import { compressedCasBodyPlainLength, computeCasHash, decodeCasNode, inflateCasTransferFrame, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
+import { compressedCasBodyPlainLength, decodeCasNode, hashCasNodes, inflateCasTransferFrame, isCompressedCasBody, type ContentAddressedStore } from '@chronolog/records'
 
 /** Local admission limits for one public content-graph traversal, including cached nodes. */
 export interface ContentFetchLimits {
@@ -95,17 +95,36 @@ export async function fetchBoundedContent(
   let edges = 0
   let fetched = 0
   let cursor = 0
+  /** Nodes admitted and not yet checked against their hashes (`verify`), with what `onNode` is told of each. */
+  let unverified: { readonly hash: string; readonly encoded: Uint8Array; readonly size: number; readonly links: readonly string[]; readonly fetched: boolean }[] = []
+  /**
+   * Admit a node's canonical encoding: its budget, its structure and its links now; its hash with
+   * the others of its batch (`verify`), before any of them is stored, followed or reported.
+   */
   const admit = (hash: string, encoded: Uint8Array, fetched: boolean): readonly string[] => {
     if (encoded.byteLength > maxBytes - bytes) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:bytes')
     bytes += encoded.byteLength
     const node = decodeCasNode(encoded)
-    if (node.links.some((link, index) => index > 0 && link <= node.links[index - 1]!) || computeCasHash(node.bytes, node.links) !== hash) {
-      throw new Error('CONTENT_FETCH_NODE_INVALID')
-    }
+    if (node.links.some((link, index) => index > 0 && link <= node.links[index - 1]!)) throw new Error('CONTENT_FETCH_NODE_INVALID')
     if (node.links.length > maxEdges - edges) throw new Error('CONTENT_FETCH_LIMIT_EXCEEDED:edges')
     edges += node.links.length
-    options.onNode?.(hash, node.bytes.byteLength, node.links, fetched)
+    unverified.push({ hash, encoded, size: node.bytes.byteLength, links: node.links, fetched })
     return traversal === 'tree' ? node.links : []
+  }
+  /**
+   * Hash every node admitted since the last call in one batch (`hashCasNodes`: WebCrypto in
+   * parallel in a browser, instead of JavaScript SHA-256 one node after another); any that does not
+   * hash to its name fails the fetch. A decoded node's encoding is canonical, so its hash is
+   * `computeCasHash` of its bytes and links. Each verified one is remembered, so `putManyVerified`
+   * compares it instead of hashing it again.
+   */
+  const verify = async (): Promise<void> => {
+    const batch = unverified
+    unverified = []
+    if (batch.length === 0) return
+    const hashes = await hashCasNodes(batch.map(node => node.encoded))
+    if (batch.some((node, index) => hashes[index] !== node.hash)) throw new Error('CONTENT_FETCH_NODE_INVALID')
+    for (const node of batch) options.onNode?.(node.hash, node.size, node.links, node.fetched)
   }
   while (cursor < pending.length) {
     // A byte-capped host can answer one requested node at a time. Discard processed queue
@@ -114,14 +133,16 @@ export async function fetchBoundedContent(
     const batch = pending.slice(cursor, cursor + 1024)
     cursor += batch.length
     const missing: string[] = []
+    const held: string[] = []
     for (const hash of batch) {
       if (visited.has(hash)) continue
       const encoded = await cas.getRaw(hash, 'public')
       if (encoded === null) { missing.push(hash); continue }
-      const links = admit(hash, encoded, false)
+      held.push(...admit(hash, encoded, false))
       visited.add(hash)
-      for (const link of links) discover(link)
     }
+    await verify()
+    for (const link of held) discover(link)
     if (missing.length === 0) continue
     if (fetch === undefined) throw new Error(`CONTENT_MISSING:${missing[0]}`)
     // In parallel, each answered up to the host's budget; admitted one answer after another, in order
@@ -173,6 +194,7 @@ export async function fetchBoundedContent(
       }
       // Progress is an answered request: carried nodes alone could repeat forever.
       if (!part.some(hash => answered.has(hash))) throw new Error('CONTENT_FETCH_NO_PROGRESS')
+      await verify()
       await cas.putManyVerified(captured)
       fetched += captured.length
       options.onAnswer?.()

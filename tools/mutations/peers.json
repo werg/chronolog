@@ -1678,5 +1678,53 @@
     "replace": "missing.length",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library's files"
+  },
+  {
+    "id": "peers-hash-many-unprefixed",
+    "source": "packages/canonical/src/hash.ts",
+    "find": "    return domainSeparatedBytes(domain, payload)\n  })",
+    "replace": "    return new Uint8Array(payload)\n  })",
+    "suite": "packages/canonical/src/hash-many.test.ts",
+    "test": "gives hashDomainSync's bytes for every payload, by WebCrypto or not, as the portable hasher and OpenSSL compute them"
+  },
+  {
+    "id": "peers-hash-many-never-webcrypto",
+    "source": "packages/canonical/src/hash.ts",
+    "find": "  if (options.webCrypto === false || subtle === undefined || (options.webCrypto === undefined && hasNativeSha256())) {",
+    "replace": "  if (options.webCrypto !== true || subtle === undefined || hasNativeSha256()) {",
+    "suite": "packages/peer-session/src/content-fetch-webcrypto.test.ts",
+    "test": "a bounded closure fetch and the session's own store the same nodes, hashing each once in a batch and never one at a time"
+  },
+  {
+    "id": "peers-fetch-batch-unverified",
+    "source": "packages/peer-session/src/content-fetch.ts",
+    "find": "    if (batch.some((node, index) => hashes[index] !== node.hash)) throw new Error('CONTENT_FETCH_NODE_INVALID')\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/content-fetch-webcrypto.test.ts",
+    "test": "refuses an answer with a node that does not hash to its name, storing none of it"
+  },
+  {
+    "id": "peers-hash-batch-unremembered",
+    "source": "packages/records/src/cas.ts",
+    "find": "    if (bytes !== encoded[index]) rememberVerifiedBytes(hash, bytes)\n",
+    "replace": "",
+    "suite": "packages/records/src/cas-compression.test.ts",
+    "test": "hashes and inflates many transferred nodes in one batch to what each alone gives, and stores them without hashing again"
+  },
+  {
+    "id": "peers-transfer-batch-unchecked",
+    "source": "packages/records/src/cas.ts",
+    "find": "    if (plain === null || plain === undefined || !casNodeHashMatches(hash, plain)) return body",
+    "replace": "    if (plain === null || plain === undefined) return body",
+    "suite": "packages/records/src/cas-compression.test.ts",
+    "test": "hashes and inflates many transferred nodes in one batch to what each alone gives, and stores them without hashing again"
+  },
+  {
+    "id": "peers-session-fetch-unbatched",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        const plain = await plainCasTransferBodies(got.nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536, inflate)",
+    "replace": "        const plain = got.nodes.map(n => plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate))",
+    "suite": "packages/peer-session/src/content-fetch-webcrypto.test.ts",
+    "test": "a bounded closure fetch and the session's own store the same nodes, hashing each once in a batch and never one at a time"
   }
 ]

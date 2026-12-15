@@ -922,8 +922,8 @@
   {
     "id": "lazy-transfer-frame-forgotten",
     "source": "packages/records/src/cas.ts",
-    "find": "  if (hashCasNode(plain) !== expectedHash) return body\n  transferFrames.set(plain, copyBytes(body))\n",
-    "replace": "  if (hashCasNode(plain) !== expectedHash) return body\n",
+    "find": "  if (hashAgainstExpected(expectedHash, plain) !== expectedHash) return body\n  transferFrames.set(plain, copyBytes(body))\n",
+    "replace": "  if (hashAgainstExpected(expectedHash, plain) !== expectedHash) return body\n",
     "suite": "packages/records/src/cas-compression.test.ts",
     "test": "keeps a frame it received as it came instead of compressing the node again, and still checks the node"
   },

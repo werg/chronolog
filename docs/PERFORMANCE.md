@@ -1355,6 +1355,17 @@ makes it safe.
   `equalBytes` compares four bytes at a time where both inputs are aligned, still in time that
   depends on the length only. It was 1.2 s of the same run, mostly the canonical checks of
   arriving CAS nodes. *Trusted:* nothing.
+- **Arriving nodes hashed in batches by WebCrypto.** A bounded fetch (`fetchBoundedContent`) and
+  the session's own (`fetchContent`) check an answer's structure and budget node by node. They then
+  hash all its nodes in one batch (`hashCasNodes`, `hashDomainMany`) before any node is stored,
+  followed or reported. In a browser, with no native synchronous SHA-256, the batch runs on
+  WebCrypto, 256 digests at a time. Before, each node was hashed one after another by JavaScript
+  SHA-256 (noble). Each node hashed is remembered as verified, so `putManyVerified` and the checks
+  after it compare bytes instead of hashing again. The hashes are the same bytes either way. In
+  Node, measured on 25 MB: noble takes 330, 220 and 210 ms for 1, 4 and 16 KB nodes; WebCrypto in
+  parallel takes 230, 44 and 19 ms; OpenSSL takes 135, 46 and 23 ms. Node keeps OpenSSL
+  (`hasNativeSha256`), so its time is unchanged. A browser's first Python run hashed its arriving
+  nodes for about 0.85 s, which should now take about a fifth of that. *Trusted:* nothing.
 - **A 32 MiB read cache in the browser store.** `IndexedDbBytesStore` keeps the content-addressed
   bodies (`cas/pub/<hash>`, `cas/priv/<hash>`) it read, least recently read first out. A cached body
   is served while the handle holds the store's shared Web Lock; taking it reads the latest change

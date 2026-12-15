@@ -7,6 +7,7 @@ import {
   DEFAULT_DECODE_LIMITS,
   encodeCanonicalCbor,
   equalBytes,
+  hashDomainMany,
   hashDomainSync,
   hexToBytes,
   perfCount,
@@ -224,6 +225,28 @@ export function hashCasNode(encoded: Uint8Array): string {
 }
 
 /**
+ * The hashes of nodes' encodings (`hashCasNode` of each), hashed in one batch (`hashDomainMany`:
+ * WebCrypto in parallel in a browser). Each is remembered as verified, so a later check of the same
+ * bytes against its hash (`casNodeHashMatches`, `putManyVerified`) compares them instead of hashing
+ * again. `webCrypto` is `hashDomainMany`'s.
+ */
+export async function hashCasNodes(encoded: readonly Uint8Array[], options: { readonly webCrypto?: boolean } = {}): Promise<string[]> {
+  // Captured before hashing, as `hashCasNode` does: what is remembered is what was hashed
+  const captured = encoded.map(bytes => bytes.byteLength <= MAX_VERIFIED_NODE_BYTES ? copyBytes(bytes) : bytes)
+  const digests = await hashDomainMany('cas', captured, options)
+  return captured.map((bytes, index) => {
+    const hash = bytesToHex(digests[index]!)
+    if (bytes !== encoded[index]) rememberVerifiedBytes(hash, bytes)
+    return hash
+  })
+}
+
+/** Whether `encoded` hashes to `expected` (`hashCasNode`), compared with bytes verified before when they were. */
+export function casNodeHashMatches(expected: string, encoded: Uint8Array): boolean {
+  return hashAgainstExpected(expected, encoded) === expected
+}
+
+/**
  * The canonical bytes a transferred body stands for when it is a compressed frame
  * (`encodeCasBody`) that inflates, within `maxPlainBytes`, to a node hashing to `expectedHash`;
  * otherwise `body` itself (a canonical node or bare leaf, which the caller verifies as before).
@@ -239,9 +262,36 @@ export function plainCasTransferBody(
   try { plain = decodeCasBody(body, maxPlainBytes) } catch { return body }
   budget.inflated += plain.byteLength
   if (budget.inflated > (budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES)) throw new Error('CAS_TRANSFER_TOO_LARGE')
-  if (hashCasNode(plain) !== expectedHash) return body
+  if (hashAgainstExpected(expectedHash, plain) !== expectedHash) return body
   transferFrames.set(plain, copyBytes(body))
   return plain
+}
+
+/**
+ * `plainCasTransferBody` of each `items` body, the same bytes, with every node hashed in one batch
+ * (`hashCasNodes`) instead of one after another: what each inflates to, and each body as it came.
+ * Throws `CAS_TRANSFER_TOO_LARGE` as `plainCasTransferBody` does, before any node is hashed.
+ */
+export async function plainCasTransferBodies(
+  items: readonly { readonly hash: string; readonly body: Uint8Array }[], maxPlainBytes: number,
+  budget: { inflated: number; readonly max?: number } = { inflated: 0 },
+): Promise<Uint8Array[]> {
+  const plains = items.map(({ body }) => {
+    if (!isCompressedCasBody(body)) return null
+    let plain: Uint8Array
+    try { plain = decodeCasBody(body, maxPlainBytes) } catch { return null }
+    budget.inflated += plain.byteLength
+    if (budget.inflated > (budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES)) throw new Error('CAS_TRANSFER_TOO_LARGE')
+    return plain
+  })
+  // Every candidate encoding at once: a plain body, and what a frame inflates to
+  await hashCasNodes(items.map(({ body }, index) => plains[index] ?? body))
+  return items.map(({ hash, body }, index) => {
+    const plain = plains[index]
+    if (plain === null || plain === undefined || !casNodeHashMatches(hash, plain)) return body
+    transferFrames.set(plain, copyBytes(body))
+    return plain
+  })
 }
 
 /**

@@ -4,7 +4,7 @@ import { basename, join, resolve } from 'node:path'
 import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 61, guests: 46, hosts: 51, lazy: 122, lean: 6, operations: 27, peers: 210, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, tools: 2, verifiers: 25, wasm: 257 }
+const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 61, guests: 46, hosts: 51, lazy: 122, lean: 6, operations: 27, peers: 216, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, tools: 2, verifiers: 25, wasm: 257 }
 /**
  * The Rust workspaces cases run in: a case's source and its suite (an integration test file) lie in
  * one, whose `package` (when set) holds the test.
