@@ -402,7 +402,7 @@
   {
     "id": "wasm-children-output-dropped",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "if (typeof d.data === 'string') (d.fd === 2 ? childOutput.stderr : childOutput.stdout).push(utf8(d.data))",
+    "find": "if (typeof d.data === 'string') (d.fd === 2 && baseState.tty === undefined ? childOutput.stderr : childOutput.stdout).push(utf8(d.data))",
     "replace": "",
     "suite": "packages/verify/src/proc-tree-children.test.ts",
     "test": "runs a child as a process its parent waits for, in the same fact, and keeps a child without a stoppable build inline"
@@ -1878,5 +1878,29 @@
     "replace": "    for (const path of [...overlay.keys(), ...overlayDirs]) {\n",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "renames a linked file, counts linked files as a directory's entries, and links into a directory removed in the step"
+  },
+  {
+    "id": "wasm-tty-stderr-apart",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (kind === 'stdout' || tty !== undefined) {\n",
+    "replace": "    if (kind === 'stdout') {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-terminal.test.ts",
+    "test": "reaches its terminal with standard output, in the order of the writes, on every replica"
+  },
+  {
+    "id": "wasm-stderr-merged-without-tty",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (kind === 'stdout' || tty !== undefined) {\n",
+    "replace": "    if (kind === 'stdout' || kind === 'stderr') {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-terminal.test.ts",
+    "test": "keeps standard error apart without a terminal"
+  },
+  {
+    "id": "wasm-tty-child-stderr-apart",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "(d.fd === 2 && baseState.tty === undefined ? childOutput.stderr : childOutput.stdout)",
+    "replace": "(d.fd === 2 ? childOutput.stderr : childOutput.stdout)",
+    "suite": "packages/materializer/src/wasi-proc-v3-terminal.test.ts",
+    "test": "takes a child's standard error to its terminal in the order delivered"
   }
 ]

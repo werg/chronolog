@@ -1047,9 +1047,11 @@ function buildQuantumWasiHost(init: {
   let line = base64ToBytes(stored?.lineBase64 ?? '')
   let eofs = (stored?.eofs ?? []).map(at => at + stdinOff)
   let breaks = (stored?.breaks ?? []).map(at => at + stdinOff)
+  // With a terminal, descriptor 2 writes to it as 1 does, in the order of the writes (CPython's
+  // prompts and tracebacks go to stderr); without one, the two streams stay apart.
   const emit = (kind: 'stdout' | 'stderr', chunk: Uint8Array): void => {
     if (tty !== undefined) chunk = postOutput(termios, chunk)
-    if (kind === 'stdout') {
+    if (kind === 'stdout' || tty !== undefined) {
       if (stdoutTotal + chunk.byteLength <= MAX_STDIO_BYTES) stdoutChunks.push(chunk)
       stdoutTotal += chunk.byteLength
     } else {
@@ -2909,7 +2911,8 @@ async function runQuantum(
       if (d.kind === 'stdin' && typeof d.data === 'string') {
         extraStdin.push(utf8(d.data))
       } else if (d.kind === 'output') {
-        if (typeof d.data === 'string') (d.fd === 2 ? childOutput.stderr : childOutput.stdout).push(utf8(d.data))
+        // A child's standard error reaches the process's terminal with its output, as delivered
+        if (typeof d.data === 'string') (d.fd === 2 && baseState.tty === undefined ? childOutput.stderr : childOutput.stdout).push(utf8(d.data))
       } else if (d.kind === 'signal') {
         // Signals are high priority interrupts at the front of the inbox
         nextInbox.unshift(d)
