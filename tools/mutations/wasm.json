@@ -650,8 +650,8 @@
   {
     "id": "wasm-eh-lowering-indirect-callee-never-throws",
     "source": "packages/materializer/src/wasm-exception-lowering.ts",
-    "find": "if (scan.throws || scan.indirect || scan.callees",
-    "replace": "if (scan.throws || scan.callees",
+    "find": "    let throws = scan.throws || scan.indirect\n",
+    "replace": "    let throws = scan.throws\n",
     "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
     "test": "handles both forms as the engine does, and traps where an exception would escape"
   },
@@ -2058,8 +2058,8 @@
   {
     "id": "wasm-compile-budget-off-by-one",
     "source": "packages/materializer/src/wasm-compile-budget.ts",
-    "find": "if (locals * blocks > WASM_COMPILE_BUDGET) return",
-    "replace": "if (locals * blocks >= WASM_COMPILE_BUDGET) return",
+    "find": "cost => cost.locals * cost.blocks > WASM_COMPILE_BUDGET)",
+    "replace": "cost => cost.locals * cost.blocks >= WASM_COMPILE_BUDGET)",
     "suite": "packages/materializer/src/wasm-compile-budget.test.ts",
     "test": "names the first function over the budget with its counts, and passes one under it"
   },
