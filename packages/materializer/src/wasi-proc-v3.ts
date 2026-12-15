@@ -143,7 +143,10 @@ export interface WasiProcV3JetInput {
   readonly descriptor: WasiProcV3Descriptor
   readonly inputs: JsonValue
   readonly context: JsonValue
-  /** Run the same host, deterministic metering and child spawns using a local engine. */
+  /**
+   * Run the same host, deterministic metering and child spawns using a local engine. The engine
+   * instantiates static modules only: a dynamic main (the program or a child) runs canonically.
+   */
   readonly runWithEngine: (instantiate: WasiProcV3Instantiate) => Promise<{
     readonly output: JsonValue
     readonly reads: WasiProcV3Reads
@@ -2341,9 +2344,11 @@ function runSingleWasmInstance(
     ...(mod.dynamic ? { env: dl.env } : {}),
   }
   // Hash the actual metered module, including the memory cap. Only give the
-  // local engine a copy so it cannot modify the canonical audit's input.
+  // local engine a copy so it cannot modify the canonical audit's input. A dynamic main, whether
+  // the run's own program or a child, always runs here: the linker needs the instance's own table
+  // and memory, which an engine's instance does not expose, and the run is the same either way.
   const linked = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
-  const inst = shared.instantiate === undefined
+  const inst = shared.instantiate === undefined || mod.dynamic
     ? instantiateWasm(v3Module(mod), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
   const exports = inst.exports as Record<string, unknown>
@@ -2589,7 +2594,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         try {
           const exec = resolveProgram(descriptor.program, args[0])
           // The root program compiles before the run starts, not by stopping it
-          if (instantiate === undefined) await compileV3Async(exec.mod)
+          if (instantiate === undefined || exec.mod.dynamic) await compileV3Async(exec.mod)
           let res: ReturnType<typeof runSingleWasmInstance>
           try {
             res = runSingleWasmInstance(shared, exec, { args, env: { ...exec.defaults, ...env }, cwd, stdin }, 0, childBudget(shared, RUN_BUDGET, exec.maxFuel))

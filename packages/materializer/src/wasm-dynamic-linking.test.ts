@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
+import { JetRegistry } from '@chronolog/kernel'
 import { decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putTreeDag } from '@chronolog/records'
@@ -11,7 +12,7 @@ import { WASM_CONTINUATION_COMPILER } from './wasm-continuation-prototype.js'
 import { clearSideBuilds, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { sideBuildKey, type ProgramBuilds } from './program-builds.js'
 import {
-  clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Output,
+  clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3JetInput, type WasiProcV3Output,
 } from './wasi-proc-v3.js'
 import {
   DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, MAX_LOADED_MODULES, parseSideModule,
@@ -481,5 +482,75 @@ describe('dynamic linking', () => {
     const missing = 'dlopen liba.so: liba.so: cannot open shared object file\n'
     expect(await oneShot({}, 'aq')).toMatchObject({ exitCode: 0, stdout: `start\n${missing}` })
     expect(await step({}, 'aq')).toMatchObject({ status: 'exited', exitCode: 0, stdout: `start\n${missing}` })
+  })
+  it('runs a dynamic main canonically under a local engine, the program or a child, with the run the engine-free one gives', async () => {
+    // A parent that spawns `path` (named `name`), waits for it and exits with its status.
+    const parent = (path: string, name: string) => wasmFromText(`(module
+      (import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+      (import "wasi_ext" "waitpid" (func $wait (param i32 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
+      (memory (export "memory") 1 2)
+      (data (i32.const 72) "${path}") (data (i32.const 88) "${name}\\00")
+      (func (export "_start")
+        (if (call $spawn (i32.const 72) (i32.const ${path.length}) (i32.const 88) (i32.const ${name.length + 1}) (i32.const 0) (i32.const 0) (i32.const 16))
+          (then (unreachable)))
+        (if (call $wait (i32.load (i32.const 16)) (i32.const 20) (i32.const 0)) (then (unreachable)))
+        (call $exit (i32.shr_u (i32.load (i32.const 20)) (i32.const 8)))))`)
+    const hello = wasmFromText(`(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1 2)
+      (data (i32.const 64) "static child\\n")
+      (func (export "_start")
+        (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 13))
+        (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const put = async (bytes: Uint8Array) => casRef(await cas.put(bytes, [], 'public'))
+    const lib = (await putTreeDag(cas, Object.fromEntries(LIBRARIES.map(n => [n, fixture(n)])), 'public')).ref
+    const dyn = await put(fixture('main.wasm'))
+    const stat = await put(hello)
+    const base = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib, dyn, stat },
+      maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 20_000_000,
+    } as const
+    // The engine a native jet gives: it runs a module in its own instance, whose table and memory
+    // the host cannot reach. It runs static modules alone; it records what it is given.
+    const given: string[] = []
+    const engine = (bytes: Uint8Array, imports: WebAssembly.Imports): WebAssembly.Instance => {
+      given.push(isDynamicMain(bytes) ? 'dynamic' : 'static')
+      const instance = new WebAssembly.Instance(new WebAssembly.Module(bytes.slice()), imports)
+      const { __indirect_function_table: _table, ...exports } = instance.exports
+      return { exports }
+    }
+    const run = async (program: string, stdin: string, jet: boolean) => {
+      clearPureWasiProcV3Memo()
+      const jetRegistry = new JetRegistry({ auditSampleRate: 0 })
+      if (jet) {
+        jetRegistry.register<WasiProcV3JetInput, undefined, unknown>({
+          jetId: 'native-engine', version: '1', profileId: WASI_PROC_V3_PROFILE, programHash: parseCasRef(program),
+          async invoke({ runWithEngine }) {
+            const value = await runWithEngine(engine)
+            return { value, usage: (value.output as unknown as WasiProcV3Output).usage, maxCallDepth: 0 }
+          },
+        })
+      }
+      return executeWasiProcV3({
+        cas, partition: 'public', context: {}, jetRegistry,
+        inputs: { stdin, env: { LD_LIBRARY_PATH: '/pkg/lib' } }, descriptor: { ...base, program },
+      })
+    }
+    const done = (await runMain('abXtsq')).stdout
+    for (const program of [await put(parent('/pkg/dyn', 'dyn')), dyn]) {
+      given.length = 0
+      const canonical = await run(program, 'abXtsq', false)
+      expect(canonical.output).toMatchObject({ exitCode: 0, stdout: done })
+      // The same output, fuel and reads: the engine was asked for the static parent alone.
+      await expect(run(program, 'abXtsq', true)).resolves.toEqual(canonical)
+      expect(given).toEqual(program === dyn ? [] : ['static'])
+    }
+    // Nearest refusal to run in the engine: a static child still runs there, as its parent does.
+    given.length = 0
+    const viaStatic = await run(await put(parent('/pkg/stat', 'stat')), '', true)
+    expect(viaStatic.output).toMatchObject({ exitCode: 0, stdout: 'static child\n' })
+    expect(given).toEqual(['static', 'static'])
   })
 })

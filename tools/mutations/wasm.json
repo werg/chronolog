@@ -330,7 +330,7 @@
   {
     "id": "wasm-slices-no-raise-at-boundary",
     "source": "packages/materializer/src/wasm-continuation-compiler.ts",
-    "find": "module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))])",
+    "find": "module.block(null, [poll(), module.drop(module.call(stopSignals, [], binaryen.i32))])",
     "replace": "poll()",
     "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
     "test": "raises a queued signal at the next boundary in a program that exports raise, whose handler decides"
@@ -2486,5 +2486,21 @@
     "replace": "parsed.length > MAX_CONTINUATION_ENTRIES + 1)",
     "suite": "packages/materializer/src/wasm-continuation-store.test.ts",
     "test": "reads an entries table only within its bounds"
+  },
+  {
+    "id": "wasm-local-engine-dynamic-child",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "shared.instantiate === undefined || mod.dynamic",
+    "replace": "shared.instantiate === undefined",
+    "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
+    "test": "runs a dynamic main canonically under a local engine, the program or a child, with the run the engine-free one gives"
+  },
+  {
+    "id": "wasm-slices-libc-signal",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "(sliced || !ownNext)",
+    "replace": "!ownNext",
+    "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
+    "test": "delivers SIGINT at a fuel stop when libc also imports sig_next for blocking calls"
   }
 ]

@@ -91,15 +91,15 @@ function stopsIn(program: WasmContinuationProgram, name: string): number {
 }
 
 /** Spins forever. With `raise`, the handler (`$mode`: 0 ignores, 1 ends the loop on SIGINT) prints `!` and the signal. */
-function spin(handler: 'none' | 'ignore' | 'stop' | 'sig_next'): Uint8Array {
-  const raise = handler === 'ignore' || handler === 'stop' ? `
+function spin(handler: 'none' | 'ignore' | 'stop' | 'sig_next' | 'both'): Uint8Array {
+  const raise = handler === 'ignore' || (handler === 'stop' || handler === 'both') ? `
   (func (export "raise") (param $sig i32) (result i32)
     (i32.store8 (i32.const 98) (i32.add (i32.const 48) (local.get $sig)))
     (call $out (i32.const 97) (i32.const 2))
-    ${handler === 'stop' ? '(if (i32.eq (local.get $sig) (i32.const 2)) (then (global.set $stop (i32.const 1))))' : ''}
+    ${(handler === 'stop' || handler === 'both') ? '(if (i32.eq (local.get $sig) (i32.const 2)) (then (global.set $stop (i32.const 1))))' : ''}
     (i32.const 0))` : ''
   return wasmFromText(`(module ${WRITE}
-  ${handler === 'sig_next' ? '(import "wasi_ext" "sig_next" (func $sig_next (param i32) (result i32)))' : ''}
+  ${handler === 'sig_next' || handler === 'both' ? '(import "wasi_ext" "sig_next" (func $sig_next (param i32) (result i32)))' : ''}
   (memory (export "memory") 1)
   (global $stop (mut i32) (i32.const 0))
   (data (i32.const 96) "x!")
@@ -248,6 +248,16 @@ describe('fuel slices of a program compiled to stop where it waits', () => {
     // Queued before the first step: it lands at the first boundary, a fuel count.
     const early = await run({ quantumFuel: QUANTUM, deliveries: [{ kind: 'signal', signal: 'SIGINT' }] })
     expect(early).toMatchObject({ status: 'exited', exitCode: 130, signal: 2, cumulativeFuelUsed: first.cumulativeFuelUsed })
+  })
+
+  it('delivers SIGINT at a fuel stop when libc also imports sig_next for blocking calls', async () => {
+    const run = await processOf(await compileWasmContinuation(spin('both'), { ...limits, polls: 'io+fuel' }))
+    const first = await run({ quantumFuel: QUANTUM })
+    expect(first).toMatchObject({ status: 'suspended', waitReason: 'quantum' })
+    const resume = { quantumFuel: QUANTUM, checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'signal', signal: 'SIGINT' }] } as const
+    const handled = await run(resume)
+    expect(handled).toMatchObject({ status: 'exited', exitCode: 0, stdout: '!2x', remainingInbox: 0 })
+    expect(await run.cold()(resume)).toEqual(handled)
   })
 
   it('raises a queued signal at the next boundary in a program that exports raise, whose handler decides', async () => {

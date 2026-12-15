@@ -164,13 +164,15 @@ const SLICED_WAIT_IMPORTS: ReadonlyMap<string, 'eagain'> = new Map([['wasi_ext.w
 const EAGAIN = 6
 const EINTR = 27
 /**
- * A program that exports its libc `raise(signo)` and does not take signals itself through
- * `wasi_ext.sig_next` gets its signals where it waits under `polls: 'io'` and `'io+fuel'`: a read
- * or poll that would block first raises each queued signal, which runs the program's handler
- * (CPython's raises KeyboardInterrupt on SIGINT) or its default action, and then returns EINTR, as
- * an interrupted read does. Under `'io+fuel'` it also raises them where it resumes after a fuel
- * stop, so a program that never waits still gets them at the next quantum boundary. The export is
- * removed. (A program with neither gets each signal's default action from the host at a boundary:
+ * A program that exports its libc `raise(signo)` gets its signals at its stops. One that does not
+ * take signals itself through `wasi_ext.sig_next` gets them where it waits under `polls: 'io'` and
+ * `'io+fuel'`: a read or poll that would block first raises each queued signal, which runs the
+ * program's handler (CPython's raises KeyboardInterrupt on SIGINT) or its default action, and then
+ * returns EINTR, as an interrupted read does. Under `'io+fuel'` every such program, also one that
+ * takes its signals itself where it waits (a C program on libchronolog-posix, such as a
+ * dynamically linked CPython), raises them where it resumes after a fuel stop, so a program that
+ * never waits still gets them at the next quantum boundary. The export is removed. (A program with
+ * neither gets each signal's default action from the host at a boundary:
  * `runWasmContinuationQuantum`'s `boundarySignal`.)
  */
 export const WASM_CONTINUATION_SIGNAL_EXPORT = 'raise'
@@ -485,14 +487,18 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     // Under `polls: 'io'` and `'io+fuel'`, each waiting import is called through a wrapper that
     // stops only when the call would block, and then calls it again.
     const wrappers = new Map<string, string>()
+    // Where the program waits, the routine that raises its signals (none when it takes them there
+    // itself); at its slice stops, the routine (also when it takes them itself where it waits).
     let signals: string | null = null
+    let stopSignals: string | null = null
     if (waits) {
       const infos = functions.map(fn => binaryen.getFunctionInfo(fn))
-      if (raise !== null && !infos.some(f => f.module === WASI_EXT_IMPORT_MODULE && f.base === 'sig_next')) {
+      const ownNext = infos.find(f => f.module === WASI_EXT_IMPORT_MODULE && f.base === 'sig_next')
+      if (raise !== null && (sliced || !ownNext)) {
         // Take each queued signal (through 4 bytes at address 0, restored before the handler
         // runs) and raise it. Returns whether one was taken.
-        const next = `${WASM_CONTINUATION_PREFIX}sig_next`
-        module.addFunctionImport(next, WASI_EXT_IMPORT_MODULE, 'sig_next', binaryen.i32, binaryen.i32)
+        const next = ownNext?.name ?? `${WASM_CONTINUATION_PREFIX}sig_next`
+        if (!ownNext) module.addFunctionImport(next, WASI_EXT_IMPORT_MODULE, 'sig_next', binaryen.i32, binaryen.i32)
         const [saved, signo, taken] = [0, 1, 2]
         const local = (i: number): binaryen.ExpressionRef => module.local.get(i, binaryen.i32)
         const body = module.block(null, [
@@ -509,16 +515,18 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
           ])),
           local(taken),
         ], binaryen.i32)
-        signals = WASM_CONTINUATION_SIGNALS
-        module.addFunction(signals, binaryen.none, binaryen.i32, [binaryen.i32, binaryen.i32, binaryen.i32], body)
+        stopSignals = WASM_CONTINUATION_SIGNALS
+        module.addFunction(stopSignals, binaryen.none, binaryen.i32, [binaryen.i32, binaryen.i32, binaryen.i32], body)
+        if (!ownNext) signals = stopSignals
       }
       if (sliced && side) {
-        // A side module's stops raise through its main's routine.
+        // A side module's stops raise through its main's routine; where it waits it has none of its own.
         module.addFunctionImport(WASM_CONTINUATION_SIGNALS, 'env', WASM_CONTINUATION_SIGNALS, binaryen.none, binaryen.i32)
+        stopSignals = WASM_CONTINUATION_SIGNALS
         signals = WASM_CONTINUATION_SIGNALS
       } else if (sliced && dynamic) {
         // A dynamic main exports one for its side modules, which does nothing when it has none.
-        if (signals === null) module.addFunction(WASM_CONTINUATION_SIGNALS, binaryen.none, binaryen.i32, [], module.i32.const(0))
+        if (stopSignals === null) module.addFunction(WASM_CONTINUATION_SIGNALS, binaryen.none, binaryen.i32, [], module.i32.const(0))
         module.addFunctionExport(WASM_CONTINUATION_SIGNALS, WASM_CONTINUATION_SIGNALS)
       }
       for (const info of infos) {
@@ -569,9 +577,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
      * stop is one call site for Asyncify.
      */
     let stopCall = POLL
-    if (sliced && signals !== null) {
+    if (sliced && stopSignals !== null) {
       stopCall = `${WASM_CONTINUATION_PREFIX}slice_stop`
-      module.addFunction(stopCall, binaryen.none, binaryen.none, [], module.block(null, [poll(), module.drop(module.call(signals, [], binaryen.i32))]))
+      module.addFunction(stopCall, binaryen.none, binaryen.none, [], module.block(null, [poll(), module.drop(module.call(stopSignals, [], binaryen.i32))]))
     }
     const sliceStop = (): binaryen.ExpressionRef => module.if(
       module.i64.le_s(module.global.get(fuelName, binaryen.i64), module.global.get(WASM_CONTINUATION_SLICE, binaryen.i64)),
@@ -716,7 +724,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
       return expression
     }
     // Under `polls: 'io'`, the signal helper reads and restores the word at address 0: it is checked too.
-    const signalsFunction = resident !== null && signals !== null ? module.getFunction(signals) : null
+    const signalsFunction = resident !== null && stopSignals !== null && !side ? module.getFunction(stopSignals) : null
     const bodies = [...functions, ...(signalsFunction !== null ? [signalsFunction] : [])]
     for (const fn of bodies) {
       const info = binaryen.getFunctionInfo(fn)

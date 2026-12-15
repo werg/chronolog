@@ -255,7 +255,7 @@ export function lowerWasmExceptions(bytes: Uint8Array, linking: ExceptionLinking
   // their callers. Host imports never raise a guest exception; another module's functions may.
   const scans = bodies.map(scanBody)
   // Each function's callers, once each (a callee past the functions fails validation below)
-  const callers: (number[] | undefined)[] = new Array(funcTypes.length)
+  const callers = new Array<number[] | undefined>(funcTypes.length)
   const mayThrow = new Set<number>()
   const pending: number[] = []
   scans.forEach((scan, i) => {
