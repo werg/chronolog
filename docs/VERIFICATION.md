@@ -185,6 +185,9 @@ For each affected row, describe the invariant, an accepting case, a case that mu
   host answers the join with the keys it seals the device (Tendriller's central access), the device
   reads at once and asks for no lockbox, even when a sync runs mid-join, within
   `SOLO_JOIN_PRIVATE_REQUESTS` (mutations `peers-sync-fetches-keys-mid-join`, `peers-non-member-fetches-keys`).
+  On a page with a checkpoint whose bundle read is held (the device's content store waits), the join
+  still resolves within the same budget, the first write is accepted and reaches the host while the
+  domain is held, and once the read is released the data comes from the checkpoint.
   `log-admitted-input.test.ts` types into a process a guest forked and was admitted during, before
   and after the admission reaches the guest and across a reload before the input reached the host:
   the input is accepted and final, and both tabs, both reopened stores and a cold replica hold it. The seeded

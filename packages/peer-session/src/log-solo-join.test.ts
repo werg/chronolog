@@ -1,6 +1,6 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { sealGroupLockbox } from './log-session-identity.js'
@@ -165,4 +165,57 @@ describe('a device joins and writes with no other device online', () => {
       await device.close()
     }
   }, 60_000)
+
+  it('a page with a checkpoint, its read held: the join resolves, the first write is accepted and reaches the host, and the data comes from the checkpoint once read', async context => {
+    // A host that anchors on demand, its clock moved past the settlement window, so the owner's
+    // writes are final and its checkpoint covers them
+    const clock = { offsetMs: 0 }
+    const now = () => Date.now() + clock.offsetMs
+    const hostIdentity = createLogIdentity()
+    const host = new LogService({ identity: hostIdentity, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(hostIdentity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner,
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }], grants: [{ subject: ANYONE, role: 'writer', target: 'page' }] })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })
+    context.onTestFinished(() => app.close())
+    await app.sync()
+    const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } } }'), [], 'public')}`
+    expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    for (let i = 0; i < 45; i++) await app.write('notes', 'add', { i })
+    await app.caughtUp()
+    await host.anchor()
+    clock.offsetMs += SLACK_MS + 1
+    await host.anchor()
+    await app.caughtUp()
+    await app.caughtUp()
+    expect((await host.getLatestCheckpoint(genesis.logId, 'notes'))?.bundle).toBeDefined()
+    await app.close()
+
+    const { proxy, calls } = countedHost(host)
+    const device = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: proxy, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+    context.onTestFinished(() => device.close())
+    // The checkpoint's bundle comes through the device's content store: every read of it waits
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const get = device.content.get.bind(device.content)
+    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => { await held; return get(...args) })
+    let timer: ReturnType<typeof setTimeout> | undefined
+    await Promise.race([device.join({ open: true }), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('the join waited for the checkpoint')), 10_000) })])
+    clearTimeout(timer)
+    expect(device.isWriter()).toBe(true)
+    expect(device.session.heldForCheckpoint('notes')).toBe(true)
+    const op = await device.write('notes', 'add', { text: 'alone' })
+    expect((await op.materialized()).outcome).toBe('accepted')
+    const counted = [...calls]
+    await device.sync()
+    expect((await host.pullAfter(genesis.logId, 'notes', '', { limit: 1000 })).entries.some(entry => entry.factId === op.id)).toBe(true)
+    expect(device.session.heldForCheckpoint('notes')).toBe(true)
+    // Once read: the checkpoint's 45 notes and the device's own
+    release()
+    await device.caughtUp()
+    expect(device.session.heldForCheckpoint('notes')).toBe(false)
+    expect(device.session.checkpointBaseOf('notes')).toBeDefined()
+    expect(device.topic('notes') as unknown[]).toHaveLength(46)
+    expect(counted.length, counted.join(' ')).toBeLessThanOrEqual(SOLO_JOIN_HOST_REQUESTS)
+  }, 120_000)
 })
