@@ -424,7 +424,7 @@
     "test": "a replica holding each chain from the heads decides every fact past the cut as one holding the whole history (random histories, skewed, late, hidden and mistimed listings)"
   },
   {
-    "id": "checkpoint-service-sends-statements-before-the-heads",
+    "id": "finality-checkpoint-service-sends-statements-before-the-heads",
     "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "        if (s.seq < (from.get(id) ?? 0)) continue",
     "replace": "        if (s.seq < (from.get(id) ?? 0) && false) continue",
@@ -432,7 +432,7 @@
     "test": "a reader starting from a checkpoint reads each signer's statements from the head the checkpoint names: none before it is fetched, and it decides as a replica of the whole history, across reopen"
   },
   {
-    "id": "checkpoint-reopen-forgets-the-heads",
+    "id": "finality-checkpoint-reopen-forgets-the-heads",
     "source": "packages/peer-session/src/log-session-persistence.ts",
     "find": "session.checkpointBases.set(d,b); session.startChains(d, b.anchorHeads) }",
     "replace": "session.checkpointBases.set(d,b) }",
