@@ -2,7 +2,7 @@
 
 Chronolog is a **local-first runtime for programmable interpretation and deterministic applications**. A log retains signed facts. A pinned program selects their execution sequence and derives an immutable context; one application executor produces a complete revision. A separate evidence policy determines when that revision may become authoritative.
 
-The default interpretation orders facts by signed timestamp, author and operation ID. Late arrivals trigger deterministic rollback and replay, so ordinary sequential programs converge while devices work offline. Public logs can pin other interpretation programs, including a protocol-selected sequence. Native hosts integrate **raft-rs** for crash-fault agreement and **Malachite** for Tendermint-family Byzantine agreement with the same application executor, durable signing journals and portable certificates.
+Page domains fold facts in order of signed author time and fact ID. Late arrivals trigger deterministic rollback and replay, so ordinary sequential programs converge while devices work offline. Public logs can pin other interpretation programs, including a protocol-selected sequence. Native hosts integrate **raft-rs** for crash-fault agreement and **Malachite** for Tendermint-family Byzantine agreement with the same application executor, durable signing journals and portable certificates.
 
 SQLite transactions, pure WebAssembly and JavaScript applications share this model. Code, original facts, database pages, encrypted data and continuation resources live in one content-addressed graph.
 
@@ -68,7 +68,7 @@ Logs can fork, import reviewed operations, mount verified snapshots and exchange
 
 ## Core architecture
 
-Chronolog combines two layers in one repository: the deterministic log runtime (`TopicKernel`, `ApplicationSession`, `$*` control topics, QuickJS-NG + `sqlite-cas.wasm`, Key-Tagged TreeKEM, and `BlindHostControl`) and the modular v3 engine packages (`@chronolog/prolly`, `@chronolog/datalog`, `@chronolog/kernel`, `@chronolog/derivations`, and `LogService`/`LogSession`):
+Build applications with `LogApplicationSession` over `LogSession` and `LogService`. Start with the [runnable examples](docs/EXTERNAL_DX.md). The runtime combines deterministic reducer execution (including QuickJS-NG and SQLite) with the following engine packages.
 
 - **`@chronolog/prolly`:** history-independent, content-defined Merkle search trees supporting O(Δ) diffs and selective-disclosure inclusion/absence proofs (`hash-keyed` for zero-plaintext-leakage revocations/capabilities, `order-keyed` for ranges).
 - **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with bit-identical parity across the Reference Interpreter and live incremental Semi-Naive + DRed authority views.
@@ -85,13 +85,7 @@ Unless a section says otherwise, the behavior it describes is the default of a s
 
 A log is an **unordered set** of standalone signed operations. A root log is identified by the hash of its genesis; a fork extends that identity with a chain of signed fork origins. Ordinary operations carry no causal parent links.
 
-Peers merge their sets by union. Under the default chronological interpretation, replicas that share a genesis and admission inputs derive this total order:
-
-```text
-(author timestamp, author public key, operation id)
-```
-
-This default does not require an ordering service. A different pinned interpretation can select an explicit proposed sequence; consensus acceptance then requires the corresponding agreement and execution evidence. Replication remains set reconciliation over WebRTC or HTTP, with referenced content fetched on demand by hash.
+Peers merge their sets by union. For a page domain, compare signed author time first and fact ID second. Devices with the same accepted facts derive the same order. The [kernel interpretation contract](docs/INTERPRETATION.md) also covers other programs, including an explicit proposed sequence with agreement and execution evidence.
 
 Because every replica executes in the same order, transitions need not commute: a reducer may depend on what came before it. In the reservation example, SQLite checks that the seat is free inside the same transaction that claims it. See the [CRDT contract](docs/CRDT_CONTRACT.md).
 
@@ -113,7 +107,7 @@ Kernel : (State, Operation) -> State
 
 The code that interprets operations is itself content in the log, so replicas agree on which version of the rules applied to which operation. The sandbox ensures that code produces the same result everywhere.
 
-State is a map of named **topics**. The `$reducers` control topic binds each topic to a hash-pinned ES module or package and, on private logs, to a key group.
+A page log groups named **topics** into domains. The authority binding pins the program for each topic. Use [bindTopic and rebindTopic](docs/TEMPLATES.md) to create and update these bindings. A private domain specifies the group that can read its content.
 
 - **Packages and capabilities:** reducers run in QuickJS-NG. Each package resolves its own dependencies, so two packages can use incompatible versions of one library, and each gets only the host modules (crypto, content store, SQLite, WASM) it declares.
 - **A deterministic sandbox:** inputs are deep-frozen, and clocks, randomness and locale APIs are removed. A reducer can read other topics, check the author's permissions and reject an operation.
@@ -178,13 +172,19 @@ Rollback-and-replay works for any deterministic reducer, so a relational databas
 
 Without a server to decide who may write, every replica must reach the same authorization decision independently. The decision is therefore made by code in the log, evaluated against the state at each operation's position in the order. A permission revoked at one point in history applies to everything that sorts after it, on every replica.
 
-One state-defined control topic, `$admission`, holds membership, roles, invites, guardians, per-topic access and the history schedule. Its code decides, for every operation, whether the author may target this log and write the topics it touches. It fails closed, and topic reducers can only tighten its decision. It can also check cross-topic invariants after a write, and it decides which history to admit on what evidence. The admission module and its configuration are themselves log state, governed by the log's own rules. Presets cover host-attested membership with guardian recovery (the default), open public logs with blocking and vouching, and multisig governance without a host. Custom rules can be layered on any of them.
-
-The **history schedule** is a list of time-scoped policies. Open admission is the default; other policies close history behind a signed frontier, a threshold or member quorum, an optimistic challenge window, a Merkle anchor or a pinned checkpoint. Admission never assigns order, and a missing checkpoint never blocks local authoring. Transport and admission are independent choices: a blockchain integration could supply agreement on an available, closed history while Chronolog executes it. The [admission trace](docs/GETTING_STARTED.md#compare-history-admission) delivers the same late reservation under open and signed-frontier admission and checks the expected state and history roots for each.
+A page log evaluates authority facts and rules for membership, grants and
+bindings. Check the calling device's capabilities on the destination
+log. A service login alone cannot grant authority to write a fact.
 
 ### Seals
 
-`$seals` is a ratchet the kernel checks before every commit. It can pin a topic's reducer forever, or mark parts of a topic's state frozen or append-only: for example, the history schedule can be frozen while membership stays editable. Seals can never be removed or weakened. On private logs, seals over application data are themselves encrypted, so the host never sees them.
+A sealed binding rejects a rebind with `AUTHORITY_SEALED`. Check the
+binding before planning an upgrade. For a state migration, test both
+the old state under the new program and the transition itself.
+
+The lower-level kernel documentation also describes control topics such
+as `$admission` and `$seals`. Use the [page session API](packages/peer-session/README.md)
+for application code.
 
 ### Key groups
 
@@ -208,7 +208,7 @@ See [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md) for the threa
 
 ### Blind hosting
 
-On a private log, control topics change only through public operations, and application topics change only through encrypted ones. An untrusted server holding no decryption keys can therefore replay the control plane and derive exactly the same membership, key metadata, admission schedule, public roots and reachable public content as every full replica.
+A page log can combine public and encrypted domains. A service can store and synchronize encrypted facts without holding their group keys. It can check public authority information. Devices with the necessary keys compute the private state. The diagram shows one possible grouping.
 
 ```mermaid
 flowchart LR
@@ -217,7 +217,7 @@ flowchart LR
     bob["Member of groups A and B"]
     subgraph log ["One private log"]
         direction TB
-        pub["Public partition<br/>control topics: code, admission, keys, seals"]
+        pub["Public authority and public content"]
         ga["Key group A<br/>encrypted topics"]
         gb["Key group B<br/>encrypted topics"]
     end
@@ -226,7 +226,7 @@ flowchart LR
     bob --> pub & ga & gb
 ```
 
-Each partition has its own root, and every party holding a partition computes the same root for it: the host and both members agree on the public partition, and both members agree on group A.
+Members with the same verified inputs and keys compute the same domain state. In this example both members can check group A, and only Bob can read group B.
 
 ### Snapshots, views and signals
 

@@ -220,7 +220,7 @@ const check = await verifyDerivationOutput({
 if (!check.valid) throw new Error('process result mismatch')
 ```
 
-The direct evaluator needs no QuickJS sandbox for this profile. `ApplicationSession.evaluateDerivation()` accepts the same profile-scoped `runners` registry and uses the existing CAS publication and memo ownership machinery. `verificationRunners` supplies session verification/audit defaults. A profile's registrations never execute another profile's descriptor.
+The direct evaluator needs no QuickJS sandbox for this profile. Supply the profile-scoped `runners` registry to the evaluator. A profile’s registrations never execute another profile’s descriptor.
 
 ## Complete inputs
 

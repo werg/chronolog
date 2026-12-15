@@ -6,23 +6,25 @@ This guide covers building applications, reducers, blind hosts, and custom sover
 
 ## 1. Quickstart with the `chronolog` CLI
 
-Install the runtime and developer CLI (or scaffold a new project directly):
+Use matching builds of `@chronolog/pack` and `@chronolog/peer-session`. The
+commands below assume the registry supplies the unified log API. For a
+checkout using pinned tarballs, use its matching CLI and runtime instead
+of replacing the pins with registry versions.
 
 ```sh
-npm install @chronolog/peer-session
-npm install -D @chronolog/pack
-npx chronolog init my-app --template counter   # or --template sql | --template private | --template worker
+npx --package @chronolog/pack chronolog init my-app --template counter
 cd my-app
 npm install
 npm run check
 npm test
+npm start
 ```
 
 What `chronolog init` generates:
 - `tsconfig.json` pre-wired with `"types": ["@chronolog/pack/reducer-env"]` so TypeScript recognizes `chronolog:sqlite`, `chronolog:crypto`, `chronolog:cas`, `chronolog:wasm`, and every pinned `chronolog/*` standard module.
 - `chronolog.config.json` declaring reducer entries, lockfile (`chronolog.lock.json`), and the generated bundle path (`src/generated/reducers.bundle.mjs`).
 - `src/reducers/main.ts` — a typed deterministic reducer.
-- `test/app.test.mjs` — offline multi-peer convergence and replay-determinism tests using `@chronolog/peer-session/testing`.
+- `test/app.test.mjs` checks offline submission and retry with the same operation ID. The separate multi-peer harness is shown below.
 
 ### CLI commands (`@chronolog/pack`)
 
@@ -32,7 +34,7 @@ What `chronolog init` generates:
 | `chronolog pack [alias=path ...] [--out file.mjs\|file.json] [--lockfile chronolog.lock.json] [--watch]` | Deterministically bundle TS/JS reducers + npm dependencies with hash-pinned `esbuild-wasm`, lint for non-determinism, detect minimal `chronolog:*` capabilities, emit `chronolog-pkg/v1` + `chronolog-drv/v2` + matching `.d.ts`. Pass `--watch` for live rebuilds. |
 | `chronolog check [alias=path ...]` | CI-friendly determinism lint, capability check, and build/property verification without writing files. |
 | `chronolog verify [alias=path ...] [--lockfile chronolog.lock.json]` | Independently re-derive every `chronolog-drv/v2` build via `createPinnedBuildRunner()`, assert lockfile parity, and run Tier-0 property checks. |
-| `chronolog plan-upgrade --current bindings.json [--bundle bundle.json] [--include-std]` | Compare a log's binding pins (an exported `session.bindings()` array) with the packed bundle, reporting changed imports and affected topics. |
+| `chronolog plan-upgrade --current bindings.json [--bundle bundle.json] [--include-std]` | Compare a log's binding pins (an exported `app.session.bindings()` array) with the packed bundle, reporting changed imports and affected topics. |
 | `chronolog pack-npm <tarball.tgz> [--integrity sri] [--out file.mjs]` | Ingest an npm or JSR tarball directly into CAS as a deterministic `chronolog-pkg/v1` package. |
 | `chronolog inspect <file> [--log-id <hex>] [--op <opId>] [--json]` | Inspect a `chronolog.lock.json`, `chronolog-bundle/v1` JSON, snapshot header, encoded `LogGenesis`, or local Node SQLite device file. |
 
@@ -40,54 +42,40 @@ What `chronolog init` generates:
 
 ## 2. Writing typed reducers in TypeScript
 
-Both `@chronolog/pack` and `@chronolog/peer-session` ship ambient module declarations (`./reducer-env`) and portable reducer types (`./reducer-types`).
+The counter template supplies the reducer type declarations through
+`@chronolog/pack/reducer-env`. In `src/reducers/main.ts`, use
+`defineReducer` from `chronolog/reducer`. Its command handlers return
+the next state. For example, the increment handler converts the validated
+`args.delta` to a number, adds it to `state.count` and records `tx.author`.
+Keep the command and query names aligned with `defineApplication` in
+`src/app.mjs`.
 
-Add to `tsconfig.json`:
+`npm run pack` produces the lockfile and the module under `src/generated/`.
+The scaffold creates an in-memory log, stores the verified bundle nodes,
+seeds the standard modules, binds `app/main` to topic `app` and returns
+a bound application. Save this consumer as `src/example.mjs` and run
+`node src/example.mjs` after packing.
 
-```json
-{
-  "compilerOptions": {
-    "types": ["@chronolog/pack/reducer-env"]
-  }
+```js
+import assert from 'node:assert/strict'
+import { createApp } from './app.mjs'
+
+const app = await createApp()
+try {
+  const operation = await app.command('increment', { delta: 3 }, { operationId: 'count.1' })
+  const receipt = await operation.materialized()
+  assert.equal(receipt.outcome, 'accepted', receipt.rejectionCode)
+  const { value } = await app.query('summary', {})
+  assert.equal(value.count, 3)
+} finally {
+  await app.close()
 }
 ```
 
-Or add a triple-slash reference at the top of a reducer file:
-
-```ts
-/// <reference types="@chronolog/pack/reducer-env" />
-import { sha256 } from 'chronolog:crypto'
-import { typedReducer } from '@chronolog/peer-session/reducer-types'
-
-interface NoteState {
-  readonly items: readonly { readonly id: string; readonly text: string }[]
-}
-
-export default typedReducer<NoteState, { readonly text: string }>({
-  reduce(state, tx, ctx) {
-    if (!ctx.can('writer')) ctx.reject('writer_required')
-    const items = state?.items ?? []
-    const id = sha256(`${tx.opId}:${tx.authorTimestampMs}`).slice(0, 16)
-    return { ok: true, state: { items: [...items, { id, text: tx.payload.text }] } }
-  },
-  query(state) {
-    return state?.items ?? []
-  },
-})
-```
-
-When you run `chronolog pack`, it emits a universal (Node / Browser / Cloudflare Workers) ES module (`reducers.bundle.mjs` + `reducers.bundle.d.ts`) that you pass directly to `createLogGenesis`:
-
-```ts
-import { createLogGenesis } from '@chronolog/peer-session'
-import { bundle } from './generated/reducers.bundle.mjs'
-
-const created = await createLogGenesis({
-  creator,
-  bundle,
-  topics: { notes: { module: 'app/notes' } },
-})
-```
+For a durable app, keep the identity, log ID and store across opens.
+After opening an existing log, await `caughtUp()` on the underlying
+`LogApplicationSession` before making decisions that depend on remote
+history. See [log templates](TEMPLATES.md) for installing and updating bindings.
 
 ---
 
@@ -103,39 +91,32 @@ const created = await createLogGenesis({
 
 ## 4. Testing reducers and multi-peer convergence
 
-`@chronolog/peer-session/testing` provides a zero-boilerplate, browser- and Node-compatible harness for testing reducers, SQL topics, private logs, offline edits, and late-arrival rewinds:
+Use `createLogSessionTest` to check a domain program on two peers. This
+fixture supplies the function directly. The generated counter test above
+exercises the packed reducer separately.
 
-```ts
+```js
 import assert from 'node:assert/strict'
-import { createReducerTest, testReplayDeterminism } from '@chronolog/peer-session/testing'
-import { bundle } from '../src/generated/reducers.bundle.mjs'
+import { createHash } from 'node:crypto'
+import { createLogSessionTest } from '@chronolog/peer-session/testing'
 
-const t = await createReducerTest({
-  bundle,
-  peers: ['alice', 'bob'],
-  privateLog: true,
-})
-try {
-  await t.command('increment', { delta: 10 }, { as: 'alice', timestampMs: 10 })
-  await t.command('decrement', { delta: 4 }, { as: 'bob', timestampMs: 20 })
-  await t.syncAll()
-  const converged = await t.assertConverged({ query: 'summary', arguments: {} })
-  assert.equal(converged.value.count, 6)
-} finally {
-  await t.close()
+const hash = createHash('sha256').update('test/counter/v1').digest('hex')
+const counter = {
+  hash,
+  reduce(state, command, input) {
+    if (command !== 'add') throw new Error('unknown command')
+    return { state: state + input }
+  },
 }
-
-// Verify forward vs reversed arrival orders yield the exact same stateRoot
-await testReplayDeterminism({
-  bundle,
-  steps: [
-    { peer: 'alice', input: { command: 'increment', arguments: { delta: 5 } }, timestampMs: 100 },
-    { peer: 'bob', input: { command: 'decrement', arguments: { delta: 2 } }, timestampMs: 200 },
-  ],
+const t = await createLogSessionTest({
+  peers: ['alice', 'bob'],
+  programs: [counter],
+  bindings: [{ domain: 'public', topic: 'counter', programHash: hash, initialState: 0 }],
 })
+await t.command({ domain: 'public', topic: 'counter', command: 'add', input: 3, as: 'alice' })
+await t.syncAll()
+assert.equal(t.assertConverged('public', 'counter'), 3)
 ```
-
-For multi-topic logs, use `createTestLog({ peers, bundle, topics })` with `submit()`, `sync(from, to)`, `syncAll()`, and `assertConverged()`. For the unified `LogService` / `LogSession` API (Datalog authority presets, Prolly proofs, encrypted private domains, ML-KEM-768 lockboxes), use `createLogSessionTest({ peers, programs, bindings })`.
 
 ---
 
@@ -161,8 +142,8 @@ Every package below is built as a standalone, zero-native-build ESM package with
 
 ## 6. Adapting core functionality à la carte
 
-- **Custom storage:** Implement `BytesStore` (`@chronolog/records`) and pass it into `openApplicationDevice({ store })` or `new ContentAddressedStore({ store })`.
-- **Custom transport:** Implement `FramedPeerConnection` or exchange facts directly with `session.exportFacts()` / `session.mergeFacts()`, or back an HTTP sync server with `createHttpSyncHandler({ store })` over any `BlindSyncStore`.
+- **Storage** — Pass a `BytesStore` to `LogApplicationSession.open`. A `MemoryBytesStore` only lasts for this process.
+- **Transport** — Expose a `LogService` with `createLogServiceHandler` and use `connectLogService` from `@chronolog/peer-session/mirror` for the remote host. See the [session guide](../packages/peer-session/README.md).
 - **Custom governance:** a page log's permissions are a Datalog rule set (`authority_rules`) it may replace, and standard programs (`chronolog/builders`, `chronolog/publications`, ...) are pinned on-log modules, not hardcoded rules. Bind your own, and freeze selected rules permanently with `seal` facts ([templates](TEMPLATES.md#freeze-a-binding)).
-- **Zero-key blind hosting & mirrors:** Use `@chronolog/peer-session/kernel` (`openBlindHostControl`) and `@chronolog/peer-session/mirror` (`createCasMirrorHandler`) on Cloudflare Workers, Deno, Bun, or Node without ever touching application decryption keys.
-- **Custom runtime without `ApplicationSession`:** Install `@chronolog/materializer`, `@chronolog/records`, and `chronolog-db` (or `@chronolog/prolly` + `@chronolog/datalog` + `@chronolog/kernel`) directly and wire your own session shell over `TopicKernel` or `LogService`.
+- **Mirrors** — Use `createCasMirrorHandler` from `@chronolog/peer-session/mirror` for public content. Restrict which release trees it can serve. Keep private group keys on authorized devices.
+- **Custom runtime without `LogApplicationSession`:** Install `@chronolog/materializer`, `@chronolog/records`, and `chronolog-db` (or `@chronolog/prolly` + `@chronolog/datalog` + `@chronolog/kernel`) directly and wire your own session shell over `TopicKernel` or `LogService`.

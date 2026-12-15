@@ -81,9 +81,9 @@ A new device calls `requestRecovery({ label?, attestation? })` (a `recovery_requ
 
 **Binding config.** A `bind` assertion may carry a `config` (`LogSession.bindTopic({ ..., config })`): plain JSON (`isBindConfig`: no bytes, non-finite or unsafe numbers, at most 32 deep and `MAX_BIND_CONFIG_BYTES`), signed into the binding and part of its program hash (`bindingProgramHash`; key order aside, one hash per value, and a binding without config keeps its hash), so a replica that folds the log runs the same program under the same config. The program sees it deep-frozen as `ctx.config`, in its own calls and when another program queries it. Each part of a multi-part write sees the fact's command parts as `tx.updates` and its own place among them as `tx.updateIndex`. Programs of one domain read and query each other's topics (`ctx.topic`, `ctx.query`, SQL `chronolog_topic`): the fold already hands a program only what its domain may read.
 
-**Effects.** A page log has the same effect model as the v2 session (`createSessionEffects(app)`, also `app.effects()`): a program names an effect by `ctx.effectId(slot, generation)`, which derives from the request identity `(logId, application, scope, author, commandId)`, so a request retried under its operation id names the same effect; it records an intention `{ id, topic, payload }` a query of its topic returns. `bindLogEffects(app, config)` (`@chronolog/peer-session/effects`) binds the closed `chronolog/effects` program (`EFFECTS_PROGRAM_REF`) beside the source topic, in its domain with its import map, with the effect config as its binding config, and seals its `bind`. A member holding the config's capability records a reviewed release (`effects.request({ effectId, payloadDigest, destination })`); the program checks it against the source's intention and keeps the first release of an effect id. `effects.release(effectId)` hands out a `VerifiedEffectRelease` only from the domain's final prefix (`LogSession.queryFinal`: the settled fold when every fact it folded is inside the contiguous prefix this device pulled, so every replica holding it answers alike; its settlement is `{ kind: 'log-final', domain, height, position }`), only on an `arrival`-ordered domain, and only while the topic still runs the sealed effects program that answered. `effects.releases({ after, limit })` pages the final releases in the order the program recorded them (its `releases` query), which needs no history before a checkpoint. `app.deliverEffects({ sink })` is one bounded delivery pass (`deliverLogEffects`): it resumes every unfinished delivery record in the session's store (re-verified against the log), then delivers the releases for the sink's destination after the sink's durable cursor, which moves past a page only once each of its releases has a delivery record. With `createEffectDeliverySupervisor`'s records and a sink's idempotency key (`createTransactionalEffectSink` takes a page-log session too), a lost reply, a crash or a repeated pass never dispatches an effect twice. Residual trust: whoever may bind and seal decides which programs run, as for every page-log topic.
+**Effects.** Use the page log effect API (`createSessionEffects(app)`, also `app.effects()`): a program names an effect by `ctx.effectId(slot, generation)`, which derives from the request identity `(logId, application, scope, author, commandId)`, so a request retried under its operation id names the same effect; it records an intention `{ id, topic, payload }` a query of its topic returns. `bindLogEffects(app, config)` (`@chronolog/peer-session/effects`) binds the closed `chronolog/effects` program (`EFFECTS_PROGRAM_REF`) beside the source topic, in its domain with its import map, with the effect config as its binding config, and seals its `bind`. A member holding the config's capability records a reviewed release (`effects.request({ effectId, payloadDigest, destination })`); the program checks it against the source's intention and keeps the first release of an effect id. `effects.release(effectId)` hands out a `VerifiedEffectRelease` only from the domain's final prefix (`LogSession.queryFinal`: the settled fold when every fact it folded is inside the contiguous prefix this device pulled, so every replica holding it answers alike; its settlement is `{ kind: 'log-final', domain, height, position }`), only on an `arrival`-ordered domain, and only while the topic still runs the sealed effects program that answered. `effects.releases({ after, limit })` pages the final releases in the order the program recorded them (its `releases` query), which needs no history before a checkpoint. `app.deliverEffects({ sink })` is one bounded delivery pass (`deliverLogEffects`): it resumes every unfinished delivery record in the session's store (re-verified against the log), then delivers the releases for the sink's destination after the sink's durable cursor, which moves past a page only once each of its releases has a delivery record. With `createEffectDeliverySupervisor`'s records and a sink's idempotency key (`createTransactionalEffectSink` takes a page-log session too), a lost reply, a crash or a repeated pass never dispatches an effect twice. Residual trust: whoever may bind and seal decides which programs run, as for every page-log topic.
 
-**Live views.** `createLiveView` follows any session with `readView()`, `onChange` and `onStatus`: a v2 session, a `LogApplicationSession` or its port client (`connectLogApplication`). Its snapshots carry the session's own revision type (`LogRevision` on a page log; persisted snapshots skip provisional ones) and its status type. `createViewStore` keeps drafts and retained operations by `(applicationId, author, opId)`, which a page-log operation's `inspect()` gives.
+**Live views.** `createLiveView` follows any session with `readView()`, `onChange` and `onStatus`: a `LogApplicationSession` or its port client (`connectLogApplication`). Its snapshots carry the session's own revision type (`LogRevision` on a page log; persisted snapshots skip provisional ones) and its status type. `createViewStore` keeps drafts and retained operations by `(applicationId, author, opId)`, which a page-log operation's `inspect()` gives.
 
 **Direct peers.** `connectLogPeer(app, { peer })` (`@chronolog/peer-session/webrtc`; `connectNativeLogPeer` in `/webrtc-native`) opens a WebRTC connection to another member, both sides calling it with each other's key (the lower key offers). The rendezvous runs over the log's signals (`rtc` topic, sealed under the log key on a private log). Every message travels in a signal frame the sending device signs with ML-DSA-65, bound to the log and the recipient. Inside it a hello exchange fixes both sides' fresh nonces, and every message names both devices, both nonces and its sequence number, and is taken only from a current member. The service only relays: dropping or replaying signals can stop a connection, never splice into one, since the signed SDP carries the DTLS fingerprints. The signed offer and answer also carry an ML-KEM-768 exchange whose link key seals every data-channel frame (`log-link.ts`): link traffic is post-quantum authenticated and confidential whatever DTLS and a TURN server do, and signals a device sends straight to a linked member carry no signature. The connection gives `session.streams` (`app:*` data channels), `session.media` (tracks, renegotiated in-band over the connection's reliable lane), `live` (disposable frames) and `facts` (a reliable lane for the fact protocol). A session in a browser Worker, where there is no RTCPeerConnection, calls `connectWorkerLogPeer(app, endpoint, { peer })` instead: it signs and signals in the Worker, and the page that serves `serveWorkerWebRtcConnections` on the endpoint holds the RTCPeerConnection, its tracks and data channels, and lists the connection (`peers()`, `onPeer`); the signing key never leaves the Worker. With the `peers` open option the session runs a mesh itself (`app.peers`): it links online readers found through presence, reconciles and pushes facts over the links, and routes signals over them, with the service as notary and fallback relay. See [Peer-to-peer page logs](PAGE_PEERS.md).
 
@@ -109,7 +109,7 @@ The runtime gives this fact set an explicit meaning per domain: the domain's seq
 
 `genesis.interpretation` pins a CAS module and export. The production QuickJS runtime executes its `derive` method with explicit facts, imported views and proposal context. Custom programs may select and order exact available facts; unknown or duplicate command references are rejected. The chronological native index is an optimization for the pinned standard program, with equivalence coverage against that program.
 
-The current kernel represents one application owner as topic `application`; its named state components retain their existing reducer bindings and privacy partitions. This is not a claim that independently governed topic owners or a validator network are already created automatically by `ApplicationSession`.
+The current kernel represents one application owner as topic `application`; its named state components retain their existing reducer bindings and privacy partitions. Page sessions do not automatically create independent topic owners or a validator network.
 
 `ctx.views` is an immutable part of the execution plan. The same production candidate pipeline serves replay, simulations and conflict alternatives, and copy-on-write storage keeps simulation effects isolated. A complete revision exists only when the exact plan has finished; missing inputs remain resumable dependencies rather than rejected commands. Checkpoints bind the exact plan, so a changed selection or context cannot silently reuse a different computation's prefix.
 
@@ -161,7 +161,7 @@ Publication paths must be relative and have valid components. A host can reserve
 
 ### 5. Cross-Log Mounts, Registry & `@chronolog/pack`
 
-- **Registry (`chronolog/registry`):** package registries are ordinary logs (`createRegistryGenesis()`) on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v2` provenance and signed claims.
+- **Registry (`chronolog/registry`):** package registries are ordinary logs on `chronolog:sqlite` + FTS5, holding `chronolog-pkg/v1` releases, `chronolog-drv/v2` provenance and signed claims.
 - **`@chronolog/pack`:** bundles TypeScript/JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism, ingests tarballs into `chronolog-tree/v1`, writes `chronolog.lock.json`, and emits ready-to-install `chronolog-pkg/v1` DAGs.
 
 ### 6. Forks and Reviewed Imports
@@ -250,7 +250,7 @@ On `privateLog: true`, the control topics (`CONTROL_TOPICS`: `$reducers`, `$admi
 
 - **Page-log checkpoints:** a page-log reader starts each domain from the newest checkpoint an owner or admin claimed. It checks the claim's signature, that its cut is inside the authority domain's final prefix, the claimer's role in the authority registers at that cut and the bundle's state root, and folds only the facts after it. Replay from the genesis is opt-in (CRDT contract §4, "Page-log checkpoints").
 - **Kernel snapshots (`TopicKernel`):** a replica can stage a materialized snapshot while independently replaying its original facts. The candidate must match that replay before supplying verified reads or permissions. Explicit provisional UI views may present application data using verified code and controls. See the [CRDT contract](CRDT_CONTRACT.md).
-- **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation, over a v2 session or a page log's `LogApplicationSession`), `forwardSessionEvents` (explicit retractions on suffix rewind) and `createViewStore` (local drafts).
+- **Reactive views:** `createLiveView` (coherent snapshots with topic and SQL-table invalidation, over a page log's `LogApplicationSession`), `forwardSessionEvents` (explicit retractions on suffix rewind) and `createViewStore` (local drafts).
 - **Signals:** a page log's signed, bounded, ephemeral live lane (`log-signals.ts`), carried by the peer mesh and governed by the log's signal rules.
 
 ---
@@ -281,109 +281,29 @@ Chronolog pins 22 ES modules into public CAS at genesis. They are defaults, not 
 
 ## Usage
 
-### 1. Creating and Querying a Replicated SQL Log
+### Open, read and update a log
 
-```ts
-import { createLogGenesis, createApplicationSession } from '@chronolog/peer-session'
-import { openNativeDevice } from '@chronolog/peer-session/native'
+Use the [external developer guide](EXTERNAL_DX.md) for a runnable counter
+and a two-peer test. For a SQL application select `--template sql` at
+scaffold time. The generated app declares commands and queries over the
+SQL reducer. Inspect the migration and row policies before applying them
+to an existing log.
 
-const device = await openNativeDevice({ path: './app.sqlite', create: true })
+1. For a new log, call `createLog` with the creator, domains and topics.
+   For an existing log, recover its identity, genesis and local store.
+2. Open `LogApplicationSession` with the service or its remote client.
+   Use `caughtUp()` before a first decision that needs remote state.
+   See the [session guide](../packages/peer-session/README.md) for local reads.
+3. Put verified bundle nodes in CAS before binding. Follow [log templates](TEMPLATES.md)
+   for updates to existing topics. Rebinding preserves state.
+4. Submit through the bound application with a stable operation ID.
+   Inspect the materialized outcome before reading back the change.
+   Wait for finality separately when an external action depends on it.
+5. Close the owner when done. Reopen with the same store and check the result.
 
-const created = await createLogGenesis({
-  privateLog: true,
-  creator: {
-    publicKey: device.identity.publicKey,
-    wrapKey: device.wrapKey.publicKey,
-    reader: true,
-    writer: true,
-    administrator: true,
-  },
-  topics: { tasks: { module: 'chronolog/sql' } },
-})
-
-const session = await createApplicationSession({
-  device,
-  genesis: created.genesisBytes,
-  casNodes: created.casNodes,
-  epochKeys: new Map([[0, created.epoch0Key!]]),
-})
-
-const migration = {
-  updates: [{
-    topic: 'tasks',
-    input: {
-      command: 'migrate',
-      arguments: {
-        statements: ['CREATE TABLE tasks (id TEXT PRIMARY KEY, owner TEXT NOT NULL, title TEXT NOT NULL)'],
-        policies: {
-          tasks: { insert: 'NEW.owner = actor()', update: 'OLD.owner = actor()', delete: 'OLD.owner = actor()' },
-        },
-      },
-    },
-  }],
-}
-const dryRun = await session.simulate(migration)   // { ok, outcome, rejectionCode, changedTopics, ... }
-if (dryRun.ok) await (await session.submit(migration)).materialized()
-
-const rows = await session.query('tasks.sql', { sql: 'SELECT id, owner, title FROM tasks ORDER BY id', format: 'objects' })
-console.log(rows.value)
-await session.close()
-```
-
-### 2. Packages, Mounts and a CAS Mirror
-
-```ts
-import { createCasMirrorHandler, createBytesStoreCasMirrorStore } from '@chronolog/peer-session/mirror'
-
-// Install a scoped, capability-attenuated multi-file package into $reducers
-await session.installPackage({
-  name: 'app/inventory',
-  version: '1.0.0',
-  files: {
-    'index.js': 'import { clamp } from "./math.js"; export default { reduce(s, tx) { return { ok: true, state: clamp((s || 0) + tx.payload.delta) }; } };',
-    'math.js': 'export const clamp = n => Math.max(0, n);',
-  },
-  exports: { '.': 'index.js' },
-  builtins: [], // no host capabilities for this package
-}, {
-  alias: 'app/inventory',
-  topics: { stock: {} },
-})
-
-// Serve public CAS subgraphs, attestations and allowlisted release trees from an edge worker
-const mirrorFetch = createCasMirrorHandler({
-  store: createBytesStoreCasMirrorStore(bytesStore),
-  basePath: '/_cas',
-  isServableTree: hash => servedReleaseTrees.has(hash),
-})
-```
-
-### 3. HTTP Sync Fallback
-
-```ts
-import { connectHttpSync } from '@chronolog/peer-session'
-
-// Reconciles over POST <baseUrl>/sync/control and /sync/mailbox while no peer link is up
-const link = connectHttpSync(session, { baseUrl: 'https://host.example/_sync', mode: 'fallback' })
-const { control } = await link.synchronize()   // { converged, pushed, pulled, rejected?, casRejected? }
-```
-
-Requests page complete CBOR messages to 8 MiB by default, including facts, CAS nodes, ids and
-ranges. The handler pages replies to the existing 16 MiB decoder limit and explicitly continues
-unanswered CAS requests. Set the client's `maxRequestBytes` to a host's lower request limit when
-needed; the handler's `maxResponseBytes` can lower its reply budget. An individual item that cannot
-fit fails explicitly. Facts left by `maxRounds` remain pending for a subsequent synchronization.
-
-### 4. Packing TypeScript/npm Reducers with `@chronolog/pack`
-
-```ts
-import { packReducers } from '@chronolog/pack'
-
-const bundle = await packReducers({
-  entries: { 'app/planner': { path: './src/reducers/planner.ts', builtins: ['chronolog:sqlite'] } },
-})
-// Deterministic CAS DAG for createLogGenesis({ bundle }) or session.installPackage(...)
-```
+For HTTP transport, pair `createLogServiceHandler` with `connectLogService`
+from `@chronolog/peer-session/mirror`. A public CAS mirror has a separate
+job. Limit its served trees to the releases you intend to publish.
 
 ---
 
@@ -425,7 +345,7 @@ Chronolog requires **Node.js >= 22.15** and has **no native C/C++ build dependen
 | [`@chronolog/datalog`](../packages/datalog/src/index.ts) | Biscuit-style stratifiable Datalog authority, Reference Interpreter, SQL/DBSP + DRed evaluator, and prolly commitments. |
 | [`@chronolog/kernel`](../packages/kernel/src/index.ts) | ML-DSA-65 signed facts, height-stratified settlement clocks and takeover fences, atomic `upgrade` folds, sovereign fuel/gas and intrinsic Negentropy. |
 | [`@chronolog/derivations`](../packages/derivations/src/index.ts) | ML-DSA-65 signed claims, challenges, sanctions and disclosure-scoped clean-fork SQLite-CAS reconstruction. |
-| [`@chronolog/peer-session`](../packages/peer-session/README.md) | `ApplicationSession`, `LogSession`, `LogService`, genesis builders, HTTP sync, tab owners, the kernel entrypoint (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
+| [`@chronolog/peer-session`](../packages/peer-session/README.md) | `LogApplicationSession`, `LogSession`, `LogService`, genesis builders, HTTP sync, tab owners, the kernel entrypoint (`/kernel`), the CAS mirror (`/mirror`), native ownership, views and tools. |
 | [`chronolog-consensus-cores`](../protocols/README.md) | Pinned Raft/Malachite cores behind one step machine and WASI reactor, certified checkpoint compaction/catch-up, and actual Stateright model checking. |
 | [`@chronolog/pack`](../packages/pack/README.md) | Deterministic esbuild packer, determinism linter, tarball ingester, lockfile, registry client. |
 
@@ -455,7 +375,7 @@ pnpm package:pack        # @chronolog/pack
 - [Derivations, claims, challenges and sanctions](DERIVATIONS.md): one derivation model, salted private inputs, independent computation verification, quorum-resolved challenges and sanctions.
 - [Lifecycle of a write](authored-operation-set.md): authoring, the returned operation, ordering, reactive views and checkpoints on a page log.
 - [Browser Storage Architecture](browser-storage.md): multi-tab IndexedDB, tab owners and capability probing.
-- [Log templates](TEMPLATES.md): many logs from one pinned reducer set and `planReducerSync` upgrades.
+- [Log templates](TEMPLATES.md): many logs from one pinned reducer set and `rebindTopic` upgrades.
 - [Forking and merging](FORKS.md): Merkle fork identities, closed/open forks, registration, reviewed cherry-picks and selective merges.
 - [Performance](PERFORMANCE.md): the sync-v3 protocol, kernel cost model and the `pnpm bench` harness.
 - [Reducer worker](KERNEL_WORKER.md): reducer calls off the session thread (`reducerHost`), so a long call never stalls sync, storage, queries or signing.

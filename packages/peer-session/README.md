@@ -26,6 +26,24 @@ type differ. `assertKnownOptions` applies the same check to your own bags.
 
 ## Application reads and writes
 
+### First reads and writes
+
+Choose the wait for the result the caller needs. These names are for a direct
+`LogApplicationSession`. A connected application may expose only named queries
+and commands. Use its declared readiness and revision APIs there.
+
+| Need | Action |
+| --- | --- |
+| Paint a local view, including offline | Read a snapshot and release it after use. Show progress separately while syncing. |
+| Push pending writes and pull once | `await app.sync()`. Checkpoint installation may still be running. |
+| Read an existing log after joining or reopening online | `await app.caughtUp()` before querying or deciding a binding is missing. This includes sync, background checkpoint installation and follow-up pulls for readable domains. |
+| Show the result of a command | Keep the returned operation. Inspect `await op.materialized()` for acceptance or rejection. Earlier facts arriving later may revise this result. |
+| Act on a settled outcome | Check `await op.finalized()` before an irreversible external action. A rejected outcome can also be final. |
+
+Catch-up does not grant access to an unreadable domain or ensure future
+freshness. Check membership and keys before interpreting an empty view.
+Avoid a second sync before `caughtUp()` or a polling loop after each write.
+
 Define named commands and queries with `defineApplication`, `defineCommand` and
 `defineQuery`. Pass the definition and a local session or a connected worker client
 to `bindApplicationSession(session, definition)`. Its commands return operations.
@@ -43,8 +61,7 @@ try {
 ```
 
 A read view is the device's current fold. `view.revision.basis.state` is
-`provisional` while writes made here or by peers wait for the service. Apps never
-wait for finality. Ask for it only where a decision needs it: `op.finalized()`,
+`provisional` while writes made here or by peers wait for the service. Ordinary views can render immediately. For decisions that require finality use `op.finalized()`,
 `LogSession.whenFinal`, `queryFinal` and `factStatus`.
 
 `createLiveView(session, derive, { persistKey, profileId })` paints a saved IndexedDB

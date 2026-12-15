@@ -12,6 +12,8 @@ Expect `Counter: 3`. [Browser playground](https://werg.github.io/chronolog/) · 
 
 The remaining commands run from a source checkout after `pnpm install --frozen-lockfile`.
 
+For an existing page, start with the [session read and write guide](../packages/peer-session/README.md#first-reads-and-writes). For a software update, check the [release channel and source policy](SOVEREIGN_UPDATES.md) and [format breaks](MIGRATION.md) before changing persisted data.
+
 ## Try the browser playground
 
 Run `pnpm demo` and open the printed loopback URL. Click **Reserve seat** in both panels, then deliver one writer’s operations to the other. Watch the losing transaction and the two state roots. Start over, reverse the delivery order, or give both operations the same timestamp to exercise the public-key tie breaker. Each Worker owns a separate device and store. The page lets you control delivery using `exportFacts()` and `mergeFacts()`.
@@ -20,7 +22,7 @@ Run `pnpm demo:build` to generate the static site in `artifacts/playground`. Ser
 
 ## Write a reducer
 
-Run `pnpm tsx examples/reducer.mjs`. The example installs this module at genesis, binds it to a topic with an initial value of zero, submits the number three, waits for materialization, and reads the resulting value.
+Run `pnpm tsx examples/reducer.mjs`. The example creates a log, adds this module to CAS, binds it to a topic with an initial value of zero, submits the number three, waits for materialization, and reads the resulting value.
 
 ```js
 export default {
@@ -33,9 +35,14 @@ This code executes in the deterministic sandbox on each replica. The host choose
 
 ## Compare history admission
 
-Run `pnpm tsx examples/admission-trace.mjs`. The two observers share genesis, schema, and the exact signed Alice and Bob reservations. Alice arrives first at time 20. Bob arrives later with signed time 10. Only the frontier observer receives the governance operation activating signed-frontier admission and verified checkpoint evidence closing history through 30. Open admission replays Bob first and awards him the seat. The frontier observer stores Bob’s signed fact, excludes it from execution, and keeps Alice’s row. Both state and history commitments are asserted against the checked-in fixture. The different governance inputs also contribute to the roots.
-
-The [fixture](../examples/admission-trace.json.gz) is gzip-compressed JSON containing public genesis, signed facts, CAS nodes, evidence and expected roots. `--generate` creates fresh identities and replaces that fixture. Ordinary runs only replay it. [Trace source](../examples/admission-trace.mjs)
+Run `pnpm tsx examples/admission-trace.mjs`. Alice's reservation reaches
+the reader first. Bob's has an earlier signed time, so the reader replays
+the two facts and prints `open` with Bob holding the seat. Only Alice
+has delivered her reservation to the service when it anchors the log.
+After synchronization the reader prints `final` with Alice holding the
+seat and Bob's fact marked `refused`. The [trace](../examples/admission-trace.mjs)
+creates fresh identities on each run. Compare the outcomes and the
+matching Bob IDs within one run.
 
 ## Build a package from source
 

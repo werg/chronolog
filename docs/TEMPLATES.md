@@ -8,24 +8,35 @@ version a log runs by reading its bindings (`LogSession.bindings()`).
 
 ## Create a log from a template
 
+This example uses an existing `service`, owner identity, fresh device
+`store` and reducer source `SESSION_SOURCE`. Pack once per version and
+create one genesis per new log. Keep the identity, store and genesis
+for subsequent opens.
+
 ```ts
-import { createLog, LogSession } from '@chronolog/peer-session'
+import { createLog, LogApplicationSession } from '@chronolog/peer-session'
 import { packReducers } from '@chronolog/pack'
 
-// Once per template version: a deterministic chronolog-pkg/v1 DAG, the same refs on every machine
-const packed = await packReducers({ entries: { 'app/session': { source: SESSION_SOURCE, name: 'session', version: '1.0.0' } } })
-
-// Per log
+const packed = await packReducers({
+  entries: { 'app/session': { source: SESSION_SOURCE, name: 'session', version: '1.0.0' } },
+})
 const genesis = await createLog(service, {
   creator: owner,
   domains: [{ domain: 'app', isDefaultDomain: true, topics: ['session'] }],
 })
-const session = await LogSession.open({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox } })
-await session.bootFromHost()
-await session.bindTopic({ domain: 'app', topic: 'session', module: packed.imports['app/session']!, imports: packed.imports, initialState: null })
+const app = await LogApplicationSession.open({ host: service, identity: owner, genesis, store })
+try {
+  await app.caughtUp()
+  await app.cas.putManyVerified(packed.casNodes)
+  await app.bindTopic({
+    topic: 'session', module: packed.imports['app/session']!,
+    imports: packed.imports, initialState: null,
+  })
+} finally {
+  await app.close()
+}
 ```
 
-Put the package's CAS nodes (`packed.casNodes`) in the session's content store before binding.
 `bindTopic` publishes the module, its imports, its config and its initial state to the service,
 then settles a `bind` authority fact, which needs the `bind` capability. A service or peer that
 already holds a node keeps one copy (content addressing), so a thousand logs from one template
@@ -40,8 +51,12 @@ upgrade at exactly the same point on every replica. The topic keeps its state, d
 state.
 
 ```ts
-// Needs `bind` on the topic. Safe to call on every open: nothing is submitted when it already runs it
-const { submitted, programHash } = await app.rebindTopic({ topic: 'notes', module, imports })
+// On the reopened app, with bind authority and the reviewed next bundle
+await app.caughtUp()
+await app.cas.putManyVerified(next.casNodes)
+const { submitted, programHash } = await app.rebindTopic({
+  topic: 'session', module: next.imports['app/session']!, imports: next.imports,
+})
 ```
 
 `rebindTopic` (on `LogApplicationSession`, `LogSession` and the owner worker API) submits a
@@ -59,7 +74,7 @@ a different one (`AUTHORITY_BIND_EXISTS`). `bindTopic` on a topic that is alread
 goes through `rebindTopic`, so existing callers get the guarded upgrade without a change.
 
 `chronolog plan-upgrade --current bindings.json` compares a log's pins (an exported
-`session.bindings()` array, or one binding's import map) with the template's packed bundle or
+`app.session.bindings()` array, or one binding's import map) with the template's packed bundle or
 config and lists the specifiers that would change; `--include-std` also diffs pinned `chronolog/*`
 standard modules. Bind the new version only after its tests pass against the log's current state.
 

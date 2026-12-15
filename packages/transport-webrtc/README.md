@@ -2,14 +2,12 @@
 
 Implements `FramedPeerConnection` over WebRTC for browser and native (`werift`) peers using two fixed SCTP channels (`chronolog.peer.v2`): stream 0 for reliable ordered history/control and stream 1 for unordered disposable live signals, plus in-band W3C Perfect Negotiation for mid-session RTP media tracks and dynamic `app:*` binary/text DataChannels.
 
-## How it integrates with `ApplicationSession`
+## Integration boundary
 
-Every peer link authenticated by `session.connectPeer({ connection, peerIdentity })` shares one `RTCPeerConnection`:
-
-- **Authentication & encryption**: Chronolog membership and `ApplicationSecureChannel` authenticate `peerId` and encrypt both CRDT replication and in-band renegotiation control frames (`kind: 'rtc'`).
-- **Mid-session tracks & custom channels**: After initial connection, adding/removing RTP tracks (`addTrack` / `removeTrack` / `onTrack`) or opening custom DataChannels whose labels start with `app:` (`openDataChannel` / `onDataChannel`) negotiates entirely peer-to-peer over the authenticated `ApplicationSecureChannel`—no extra external signaling round-trips.
-- **Session inspection**: Native and owned sessions expose active links via `session.peerLinks()` and `session.onPeerLink(listener)`.
-- **Browser Worker bridge**: In browsers, the active tab's Window owns `RTCPeerConnection` and local `MediaStreamTrack`s while its dedicated Worker owns keys, storage, and Chronolog execution. `serveWorkerWebRtcConnections(endpoint)` registers live `PagePeerHandle`s on the Window (`peers()`, `onPeer(listener)`) and bridges Chronolog's fixed SCTP streams plus in-band `rtc` frames to `openWorkerWebRtcConnection(endpoint, options)` in the Worker (from `@chronolog/peer-session/webrtc`).
+`openWebRtcConnection` returns a framed transport. The caller handles
+authentication, membership, message encryption and reconnect policy.
+Opening a channel alone does not join or synchronize a log. For an
+application that needs log sync, start with the [page session API](../peer-session/README.md).
 
 ## Native peer connection
 
@@ -24,8 +22,7 @@ const connection = await openWebRtcConnection({
   createPeerConnection: config => createNativePeerConnection(config),
   signal: lifetime,
 })
-const peer = await session.connectPeer({ connection, signal: lifetime })
-await peer.synchronize()
+// Hand connection to your framed transport consumer.
 ```
 
 `./native` wraps `werift` (including `createNativeAudioTrack()` for outbound Opus RTP) and is excluded from browser bundles. No default STUN/TURN server is chosen implicitly.
@@ -42,4 +39,4 @@ A reachable native peer can accept SDP offers over HTTPS via `createWebRtcOfferH
 - **Live lane**: `live.trySend()` returns `false` on congestion rather than queuing retries.
 - **Route inspection**: `connection.getRoute()` reports `direct`, `relay`, or `unknown` without exposing IP addresses.
 
-Use the maintained `session.connectPeer()` and browser/native RTC adapters from `@chronolog/peer-session`. Product-owned discovery/residency code chooses reconnects and an explicit WebSocket relay fallback; those choices do not assign application operation order. See [peer-session entrypoints](../peer-session/README.md#entrypoints).
+The application chooses reconnects and relay fallback independently of operation ordering.

@@ -1,7 +1,7 @@
 # Verified observations on page logs
 
 Status: implemented for page logs (`LogSession`, `LogApplicationSession`, `LogService`). It brings
-the observation protocol of the standalone `ApplicationSession` ([verified sharing](VERIFIED_SHARING.md),
+the observation protocol ([verified sharing](VERIFIED_SHARING.md),
 [sequence proofs](SEQUENCE_PROOFS.md)) to the log every Tendriller page runs on: replay evidence,
 page-fact proofs (the pinned page guests in `proofs/sequence/page`), on-log consent, the outbox,
 following and the outsider verifier.

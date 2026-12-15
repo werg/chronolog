@@ -160,10 +160,13 @@ Serialized local caches and blind-host `exportState()` records are checked by re
 
 An admission checkpoint signs the derivation descriptor, the inclusion-set digest and a public `coverageRef` in the one shared CAS coverage format (`putCoverage` / `readCoverageIds`). There is no inline inclusion list. Coverage may be paged and carries exact operation IDs independently of the signed operation bodies. The runtime resolves each checkpoint's coverage, checks it against `includedSetDigest`, and hands the IDs to `$admission.admit` as `resolvedCoverage` (by evidence index); evidence whose coverage is missing stays unverified while the replica requests its CAS dependencies. Replay derivations recursively establish their ancestry from original signed facts. Serialized state-only bases are not accepted as computation evidence; an independently verified in-process prefix may avoid repeated work. A verified record that a later record of the same scope contains, signed by at least its signers, is superseded (`AdmissionDecision.supersededEvidence`, never for an equivocating signer): replicas drop its body and keep its digest as a held fact id, so each evaluation reads the latest coverage rather than every checkpoint's.
 
-`createLiveView` and the browser Worker facade request provisional presentation by default;
-`ApplicationSession.query()` / `readView()` remain verified by default, with `{ provisional: true }`
-for UI use and `{ provisional: false }` for explicit verified reads. Final reads, operation receipts,
-permissions, key release, observations, event forwarding, snapshots and checkpoints use original replay.
+For page logs, `LogApplicationSession.query()` reads the current local fold.
+Use `queryFinal()` for final state. A materialized result can still change
+as facts arrive. See [first reads and writes](../packages/peer-session/README.md#first-reads-and-writes)
+for the difference between local execution, catch-up and finality.
+
+For the kernel preview model, final reads, operation receipts, permissions,
+key release, observations, event forwarding, snapshots and checkpoints use original replay.
 A preview may project retained application-only operations strictly after the candidate timestamp;
 backdated operations, history inclusions and control changes wait for canonical replay. It never issues
 an accepted-operation receipt or verified-frontier capability. Drafts remain outside materialized state;
