@@ -39,8 +39,8 @@ function countWrites(store) {
 const COUNT = { query: 'sql', arguments: { sql: 'SELECT count(*) AS n FROM journal', format: 'objects' } }
 const INSERT = { command: 'exec', arguments: { statements: ['INSERT INTO journal VALUES(1)'] } }
 
-/** `runtime`: extra `LogApplicationSession.open` options (a browser passes its sandbox and builtins). */
-export async function replayWorkload({ length, repeats, runtime = {}, makeStore, begin, end }) {
+/** `makeRuntime`: fresh `LogApplicationSession.open` options per device (a browser passes its sandbox and builtins). */
+export async function replayWorkload({ length, repeats, makeRuntime = () => ({}), makeStore, begin, end }) {
   const results = []
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const distances = [0, Math.ceil(length / 2), length]
@@ -51,7 +51,7 @@ export async function replayWorkload({ length, repeats, runtime = {}, makeStore,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['journal'] }],
     initialAuthority: authors.flatMap(a => admitAs(a.publicKeyHex, 'writer')),
   })
-  const open = (identity, store) => LogApplicationSession.open({ ...runtime, host, genesis, identity, store, syncIntervalMs: 0 })
+  const open = (identity, store) => LogApplicationSession.open({ ...makeRuntime(), host, genesis, identity, store, syncIntervalMs: 0 })
   // Author times count from just after the binding: an insert at slot i is authored at t0 + i
   let t0 = 0
   async function write(app, time, command, input) {

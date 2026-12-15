@@ -90,6 +90,9 @@ describe('an idle page', () => {
     // Load the modules a session uses in real time, before the simulated clock starts
     const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     await warm.close()
+    // RTC loads lazily on the first dial. Module loading runs in real time,
+    // so finish it before advancing through simulated connection deadlines.
+    await import('./log-rtc.js')
 
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
     const advance = async (ms: number) => { await vi.advanceTimersByTimeAsync(ms) }
