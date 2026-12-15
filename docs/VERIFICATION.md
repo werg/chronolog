@@ -178,6 +178,9 @@ For each affected row, describe the invariant, an accepting case, a case that mu
   no settlement transition or exception to independent claim verification.
 - **Data commands and ACLs:** `log-guest-writes.test.ts` compares ordinary VFS, SQL and process
   commands with SQL DDL and process gateway commands that remain privileged.
+  `log-solo-join.test.ts` joins a page with no other device online (an open page, the host's
+  sign-in attestation, an invitation made before its maker closed): each join resolves and the first
+  write is accepted at once, within `SOLO_JOIN_HOST_REQUESTS` host requests.
   `log-admitted-input.test.ts` types into a process a guest forked and was admitted during, before
   and after the admission reaches the guest and across a reload before the input reached the host:
   the input is accepted and final, and both tabs, both reopened stores and a cold replica hold it. The seeded
