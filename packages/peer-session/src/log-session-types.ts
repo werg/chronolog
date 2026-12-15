@@ -236,6 +236,8 @@ export interface LogCheckpoint {
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
+  /** No entries have been appended to this log at the cut of this answer. */
+  readonly emptyLog?: true
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>

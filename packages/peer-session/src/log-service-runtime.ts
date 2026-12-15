@@ -1386,6 +1386,7 @@ export class LogService {
         anchors[domain] = finalityOf(log.authority, domain) === null ? [] : (await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain]))).anchors
       }
       return { authenticated, principalHex, genesis: log.genesis,
+        ...(seqNow === 0 ? { emptyLog: true as const } : {}),
         bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes: principalHex ? await this.#lockboxesFor(log, principalHex) : [] }
     })

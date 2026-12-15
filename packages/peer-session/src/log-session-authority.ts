@@ -43,7 +43,7 @@ export interface LogSessionAuthorityAccess {
   lastBootResponse: BootResponse | null
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
-  pullAuthority(): Promise<number>
+  pullAuthority(reply?: { readonly from: { readonly entries: string; readonly anchors: string }; readonly page: PullAfterResponse }): Promise<number>
   /**
    * Domains whose bindings wait for the boot answer's checkpoint (`bootFromHost`): an authority pull
    * binds no topic of theirs, so their programs are not fetched before the bundle that carries them
@@ -164,13 +164,22 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     // An empty public domain offered a checkpoint gets its programs from the bundle (its working
     // set): bind it once the checkpoint is checked and installed, not from the service before. A
     // refused or unreadable bundle changes nothing: the bindings then fetch what they lack as before
+    // On a fresh log the service's first page already answers an empty pull.
+    // Either page may be byte-limited, but the service always returns its first
+    // item. Missing pages, retained cursors and checkpoint cuts still need a pull.
+    const emptyPage = (domain: string): PullAfterResponse | undefined =>
+      response.emptyLog === true && cursors[domain] === undefined && !session.serviceCursors.has(domain) &&
+      response.bestCheckpoints[domain] === null && response.cursors?.[domain] === '' &&
+      response.deltaEntries[domain]?.length === 0 && response.anchors?.[domain]?.length === 0
+        ? { entries: [], anchors: [], next: '', nextAnchors: '', more: false } : undefined
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => cp?.bundle !== undefined &&
         domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
     try {
-      await session.pullAuthority()
+      const page = emptyPage(AUTHORITY_DOMAIN)
+      await session.pullAuthority(page ? { from: { entries: '', anchors: '' }, page } : undefined)
     } catch (err) {
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
       throw err
@@ -199,8 +208,9 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       // The delta starts at this device's cursor, or past the checkpoint the answer offered: only
       // usable if this device installed that checkpoint (otherwise it replays from the start)
       const from = cursors[domain] !== undefined ? 'cursor' : response.bestCheckpoints[domain] ?? null
-      if (cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
-      await session.pullDomain(domain)
+      const page = emptyPage(domain)
+      if (!page && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
+      await session.pullDomain(domain, page)
     }))
     return { response, principalProofVerified: false, unwrappedLockboxCount }
 }
