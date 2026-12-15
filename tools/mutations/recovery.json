@@ -74,10 +74,26 @@
   {
     "id": "recovery-close-drops-running-writes",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "      while (this.#writesRunning.size > 0) await Promise.all([...this.#writesRunning])\n",
+    "find": "      while (this.#running.size > 0) await Promise.all([...this.#running])\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-session-robustness.test.ts",
     "test": "close lets a running write finish, then refuses every call with SESSION_CLOSED; a reopen from the store holds the same state"
+  },
+  {
+    "id": "recovery-close-skips-domain-locks",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      await Promise.all([...this.#domainLocks.values()])\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close waits for an operation that holds a domain when it is called, a rebuild from the store, before it keeps the fold and closes the store"
+  },
+  {
+    "id": "recovery-close-drops-running-ingests",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerFactsNow(domain, facts, from)))",
+    "replace": "this.#whileOpen(() => this.#ingestPeerFactsNow(domain, facts, from))",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "close lets a peer ingest already running finish: the store keeps what it took and its fold, so a reopen folds nothing again"
   },
   {
     "id": "recovery-close-keeps-branches",

@@ -256,10 +256,91 @@ describe('log session robustness', () => {
     await reopened.close()
   })
 
+  it('close lets a peer ingest already running finish: the store keeps what it took and its fold, so a reopen folds nothing again', async () => {
+    const owner = createLogIdentity()
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+    let reduces = 0
+    const counted: DomainProgram = { hash: 'c'.repeat(64), reduce: (state, command, input, read) => { reduces += 1; return slowNotes.reduce(state, command, input, read) } }
+    const open = (store: MemoryBytesStore) => LogSession.open({
+      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [counted], store,
+      initialBindings: [{ domain: 'notes', topic: 'list', programHash: counted.hash, initialState: [] }],
+    })
+    // A peer's device wrote 1..3; this one holds 1 and 2 and takes the peer's facts as close is called
+    const peer = await open(new MemoryBytesStore())
+    for (const input of [1, 2, 3]) await peer.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
+    const facts = peer.heldFacts('notes')!
+    await peer.close()
+    const store = new MemoryBytesStore()
+    const session = await open(store)
+    expect((await session.ingestPeerFacts('notes', facts.slice(0, 2))).added).toHaveLength(2)
+    const ingesting = session.ingestPeerFacts('notes', facts)
+    await session.close()
+    const result = await ingesting
+    expect(result).toMatchObject({ added: [expect.any(String)], rejected: 0 })
+    expect(result.accepted).toHaveLength(3)
+    await expect(session.ingestPeerFacts('notes', facts)).rejects.toMatchObject({ code: 'SESSION_CLOSED' })
+    // Close waited for the ingest's fold and kept it: a reopen restores it, folding nothing again
+    reduces = 0
+    const reopened = await open(store)
+    expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
+    expect(reduces).toBe(0)
+    await reopened.close()
+  })
+
+  it('close waits for an operation that holds a domain when it is called, a rebuild from the store, before it keeps the fold and closes the store', async () => {
+    const owner = createLogIdentity()
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+    // Folding 3 stops until the test lets it go, while armed
+    let armed = false, reduces = 0
+    let entered!: () => void, release!: () => void
+    const reached = new Promise<void>(resolve => { entered = resolve })
+    const gate = new Promise<void>(resolve => { release = resolve })
+    const gated: DomainProgram = {
+      hash: 'g'.repeat(64),
+      reduce: async (state, _command, input) => {
+        reduces += 1
+        if (armed && input === 3) { entered(); await gate }
+        return { state: [...(Array.isArray(state) ? state : []), input] }
+      },
+    }
+    const store = new MemoryBytesStore()
+    const open = (s: MemoryBytesStore) => LogSession.open({
+      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [gated], store: s,
+      initialBindings: [{ domain: 'notes', topic: 'list', programHash: gated.hash, initialState: [] }],
+    })
+    const add = (s: LogSession, input: number) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input })
+    const session = await open(store)
+    for (const i of [1, 2]) await add(session, i)
+    // A sibling over the same store (another tab) writes 3; this session takes it from the store
+    const sibling = await open(store)
+    await add(sibling, 3)
+    armed = true
+    const syncing = session.syncFromStore()
+    await reached
+    // The rebuild holds the domain (it folds 3) when close is called
+    let closed = false
+    const closing = session.close().then(() => { closed = true })
+    await new Promise(resolve => setTimeout(resolve, 10))
+    expect(closed).toBe(false)
+    release()
+    await closing
+    expect(await syncing).toEqual(['notes'])
+    // It kept the fold the rebuild finished: a reopen restores it, folding nothing again
+    reduces = 0
+    const reopened = await open(store)
+    expect(reopened.getEngine('notes').getTopicState('list')).toEqual([1, 2, 3])
+    expect(reduces).toBe(0)
+    await reopened.close()
+    await sibling.close()
+  })
+
   it('a closed session holds no timer or handle that keeps the process alive', async () => {
     const owner = createLogIdentity()
     const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
     const settle = () => new Promise(resolve => setImmediate(resolve))
+    // The runner's own report timer (vitest batches task updates 100 ms apart) may still be pending
+    // from the test before: let it fire, so the resources compared are this test's alone
+    await new Promise(resolve => setTimeout(resolve, 150))
     await settle()
     const before = process.getActiveResourcesInfo().sort()
     const store = new MemoryBytesStore()

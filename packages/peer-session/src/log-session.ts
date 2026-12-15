@@ -1683,10 +1683,11 @@ export class LogSession {
     if (this.#closing !== null) return this.#closing
     this.#idle?.close()
     this.#closing = (async () => {
-      // A write started before close is running from its call on (`#startWriting`), though it takes
-      // its domain's lock only once it is signed, with the turn's other writes (`signAuthored`):
-      // wait for every one, then for whatever else holds a domain
-      while (this.#writesRunning.size > 0) await Promise.all([...this.#writesRunning])
+      // A write or peer ingest started before close is running from its call on (`#startRunning`),
+      // though it takes its domain's lock only later: a write once it is signed, with the turn's
+      // other writes (`signAuthored`), an ingest once its facts are checked. Wait for every one,
+      // then for whatever else holds a domain
+      while (this.#running.size > 0) await Promise.all([...this.#running])
       await Promise.all([...this.#domainLocks.values()])
       // This device's own folds are kept with its writes (`#saveFolds`), so a reopen folds only what is new
       this.#saveFolds()
@@ -5378,22 +5379,33 @@ export class LogSession {
   /** Per domain, the author times of this device's writes being written now (`commitAuthored`), by token. */
   readonly #writing = new Map<string, Map<object, number>>()
 
-  /** This device's writes being written now, each settled when it is stored or failed: `close` waits for them. */
-  readonly #writesRunning = new Set<Promise<void>>()
+  /**
+   * This device's writes being written now and the peer facts being ingested, each settled when
+   * it is stored or failed: `close` waits for them before it tears anything down.
+   */
+  readonly #running = new Set<Promise<void>>()
+
+  /** Count an operation as running from its call on; the returned function ends it. */
+  #startRunning(): () => void {
+    let done!: () => void
+    const running = new Promise<void>(resolve => { done = resolve })
+    this.#running.add(running)
+    return () => {
+      this.#running.delete(running)
+      done()
+    }
+  }
 
   #startWriting(domain: string, authorTime: number): () => void {
     let times = this.#writing.get(domain)
     if (times === undefined) this.#writing.set(domain, times = new Map<object, number>())
     const token = {}
     times.set(token, authorTime)
-    let done!: () => void
-    const running = new Promise<void>(resolve => { done = resolve })
-    this.#writesRunning.add(running)
+    const ended = this.#startRunning()
     return () => {
       times.delete(token)
       if (times.size === 0 && this.#writing.get(domain) === times) this.#writing.delete(domain)
-      this.#writesRunning.delete(running)
-      done()
+      ended()
     }
   }
 
@@ -6304,10 +6316,23 @@ export class LogSession {
    * the domain's signers decide them. A fact this device already holds (its id hashes the fact with
    * its signature) is accepted as held without checking its signature again; several neighbours
    * pass on each new fact. `from` names the link they came by (`PeerFactEvent.from`): the facts
-   * are not sent back over it.
+   * are not sent back over it. A close called meanwhile waits for it.
    */
-  async ingestPeerFacts(domain: string, facts: readonly SignedFact[], from?: object): Promise<PeerIngestResult> {
-    this.#assertOpen()
+  ingestPeerFacts(domain: string, facts: readonly SignedFact[], from?: object): Promise<PeerIngestResult> {
+    return this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerFactsNow(domain, facts, from)))
+  }
+
+  /** Run `run`, counted as running (`#startRunning`) from this call until it settles. */
+  async #whileRunning<T>(run: () => Promise<T>): Promise<T> {
+    const ended = this.#startRunning()
+    try {
+      return await run()
+    } finally {
+      ended()
+    }
+  }
+
+  async #ingestPeerFactsNow(domain: string, facts: readonly SignedFact[], from: object | undefined): Promise<PeerIngestResult> {
     const spec = this.peerDomain(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     if (this.#heldForCheckpoint.has(domain)) return { accepted: [], added: [], rejected: 0 }
@@ -6375,10 +6400,13 @@ export class LogSession {
    * envelope of an epoch this device holds no key for is skipped), and the inner fact must carry
    * its author's signature and target this log under the domain's label. An envelope whose outer
    * header names a fact this device holds, with an envelope for it, is accepted as held unopened.
-   * `from` as for `ingestPeerFacts`.
+   * `from` as for `ingestPeerFacts`; a close called meanwhile waits for it too.
    */
-  async ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[], from?: object): Promise<PeerIngestResult> {
-    this.#assertOpen()
+  ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[], from?: object): Promise<PeerIngestResult> {
+    return this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerEnvelopesNow(domain, envelopes, from)))
+  }
+
+  async #ingestPeerEnvelopesNow(domain: string, envelopes: readonly EncryptedFactEnvelope[], from: object | undefined): Promise<PeerIngestResult> {
     const spec = this.peerDomain(domain)
     const known = this.#knownFacts.get(domain)
     if (spec === undefined || known === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
