@@ -195,6 +195,16 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // The anyone rule checked before the ban (U-M1): a banned anonymous key still signals
     ['a banned anonymous signer that signals where anyone writes', 'MaySignal(o) == open /\\ ~banned /\\ (mode = "anyone" \\/ SignedInHolds(o))', 'MaySignal(o) == open /\\ (mode = "anyone" \\/ (~banned /\\ SignedInHolds(o)))', 'NoBannedSignal'],
   ],
+  TerminalInput: [
+    // A positioned line taken wherever the stream stands: it runs past input its author never saw
+    ['a positioned line that lands anywhere', 'Guard(at, cur) == at = cur', 'Guard(at, cur) == TRUE', 'NoMovedPrompt'],
+    // The topic's last write as the position (the old topic-wide assumption on procs): another tab's resize refuses a line
+    ['a position moved by resizes and other processes', 'Counts(k) == IsInput(k)', 'Counts(k) == TRUE', 'RefusedOnlyByUnseenInput'],
+    // An interrupt key that moves no prompt: a line typed before an unseen ^C still runs
+    ['an interrupt key outside the input stream', 'Counts(k) == IsInput(k)', 'Counts(k) == k \\in {"key", "line"}', 'NoMovedPrompt'],
+    // Plain typing positioned too: two tabs typing at once refuse each other's keys
+    ['plain typing that names a position', 'Lands(k, at, cur) == k # "line" \\/ Guard(at, cur)', 'Lands(k, at, cur) == k \\notin {"key", "line"} \\/ Guard(at, cur)', 'AppendsLand'],
+  ],
   GuestQuotaCuts: [
     // A quota refusal committed past the shared cut: an earlier fact the lagging domain later refuses as late releases it
     ['exclusion committed beyond the shared cut', 'Committed(r) == {f \\in Provisional(r) : AT[f] <= Window(r)}', 'Committed(r) == Provisional(r)', 'CommittedInCut'],
@@ -404,6 +414,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   // 76,248 states since a signer's standing became four booleans (holds decide, via sign-in, credential, banned)
   DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 75_000 },
   GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },
+  // Two tabs, three facts of five kinds and every order of seeing them (TLC: 61,041 states)
+  TerminalInput: { maxStates: 100_000, maxDepth: 48, minStates: 60_000 },
   GuestQuotaCuts: { maxStates: 100_000, maxDepth: 48, minStates: 30_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   LazyReplicas: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },

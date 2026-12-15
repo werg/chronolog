@@ -221,6 +221,44 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     expect(await run('signal', { pid: 'term', signal: 'SIGKILL' })).toMatchObject({ ok: true })
   })
 
+  it('appends typed input from every tab, and lands input naming the one it follows only right after it; resizes, steps and other processes move nothing', async context => {
+    const { run, state } = await harness(context)
+    const room = { compute: 'anyone', deliver: 'anyone', signal: 'owner', fork: 'anyone' }
+    const last = (pid: string) => (state().procs[pid] as unknown as { lastInput?: string }).lastInput ?? null
+    const inbox = (pid: string) => (state().procs[pid] as unknown as { inbox: { data?: string }[] }).inbox.map(item => item.data)
+    expect(await run('spawn', { pid: 'term', permissions: room })).toMatchObject({ ok: true })
+    expect(await run('spawn', { pid: 'other', permissions: room })).toMatchObject({ ok: true })
+    // Two people typing into one terminal at once: each key is an append, none refuses the other
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'l' }, MEMBER)).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'p' }, GUEST, anonymous)).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 's\r' }, MEMBER)).toMatchObject({ ok: true })
+    expect(inbox('term')).toEqual(['l', 'p', 's\r'])
+    const typed = last('term')
+    expect(typeof typed === 'string' && /^[0-9a-f]{64}$/u.test(typed), 'the last input is named in the stream').toBe(true)
+    // Another tab resizes the terminal and steps it, and someone types into another process
+    expect(await run('resize', { pid: 'term', cols: 83, rows: 32, step: true })).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'other', kind: 'stdin', data: 'elsewhere\r' }, GUEST, anonymous)).toMatchObject({ ok: true })
+    expect(last('term'), 'a resize, a step and another process move no prompt').toBe(typed)
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'make\r', inputAfter: typed }, GUEST, anonymous)).toMatchObject({ ok: true })
+    // Input naming the one it follows never runs where someone else's input has come in between
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'rm -rf *\r', inputAfter: typed }, OWNER)).toMatchObject({ ok: false, code: 'proc:input_moved' })
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'rm -rf *\r', inputAfter: null }, OWNER), 'nor at an empty stream it no longer is').toMatchObject({ ok: false, code: 'proc:input_moved' })
+    expect(inbox('term')).not.toContain('rm -rf *\r')
+    // An interrupt key moves the prompt as a line does
+    const made = last('term')
+    expect(await run('signal', { pid: 'term', signal: 'SIGINT' }, GUEST, anonymous)).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'ls\r', inputAfter: made }, OWNER)).toMatchObject({ ok: false, code: 'proc:input_moved' })
+    expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'ls\r', inputAfter: last('term') }, OWNER)).toMatchObject({ ok: true })
+    for (const inputAfter of [1, false, { opId: made }]) {
+      expect(await run('deliver', { pid: 'term', kind: 'stdin', data: 'x', inputAfter })).toMatchObject({ ok: false, code: 'proc:invalid_input_position' })
+    }
+    expect(await run('deliver', { pid: 'other', kind: 'stdin', data: 'first\r', inputAfter: null }, GUEST, anonymous), 'null names an empty stream').toMatchObject({ ok: false, code: 'proc:input_moved' })
+    // A fork's stream starts where its parent's stood
+    expect(await run('fork', { pid: 'term', childPid: 'copy' }, GUEST, anonymous)).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'copy', kind: 'stdin', data: 'mine\r', inputAfter: last('term') }, GUEST, anonymous)).toMatchObject({ ok: true })
+    expect(last('copy')).not.toBe(last('term'))
+  })
+
   it('takes members at spawn: a guest is refused even with a writer grant, a member is not', async context => {
     const { run } = await harness(context)
     expect(await run('spawn', { pid: 'p', permissions: { deliver: 'members' } })).toMatchObject({ ok: true })

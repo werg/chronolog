@@ -15,6 +15,11 @@ import { componentProgram } from 'chronolog/reducer';
  *   them on a running process (`setPermissions`), for its child processes too.
  * - Deterministic `deliver` inbox (`stdin` | `message`) driving incoming information into a
  *   suspended continuation (with optional immediate `step: true` in the same fact).
+ * - A process's typed input is a stream: `lastInput` names the fact of the last input that reached
+ *   it (a `stdin` or `message` delivery, an interrupt key). Typed input is an append and names
+ *   nothing; a `deliver` naming `inputAfter` (that fact, or null for none) lands only right after
+ *   it (`proc:input_moved` otherwise), for input whose meaning depends on the prompt it was typed
+ *   at. A resize, a step, or any other process's write moves nothing it names.
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
@@ -57,6 +62,9 @@ const PERMISSION_KINDS = ['compute', 'deliver', 'signal', 'fork'];
 // The signals a terminal's keys raise (^C, ^\): typed input the tty turns into a signal, so whoever
 // may type into a process may send them, as the line discipline does for its own ISIG characters.
 const TERMINAL_SIGNALS = new Set(['SIGINT', 'SIGQUIT']);
+
+/** The process with `tx`'s input last in its stream (`lastInput`). */
+const withInput = (proc, tx) => ({ ...proc, lastInput: tx.opId });
 
 const SIGNAL_NUMBERS = {
   SIGHUP: 1,
@@ -1151,10 +1159,18 @@ export const procTreeComponent = {
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
+      if (kind !== 'http' && input.inputAfter !== undefined) {
+        if (input.inputAfter !== null && typeof input.inputAfter !== 'string') return { ok: false, code: 'proc:invalid_input_position' };
+        // Right after the input its author saw last, or not at all
+        if (input.inputAfter !== (existing.lastInput ?? null)) return { ok: false, code: 'proc:input_moved' };
+      }
       // Input to a job reaches the process in its foreground: the child it waits for, if any.
       if (kind !== 'http') {
         const target = foreground(cur, existing).at(-1);
-        if (target !== existing) return deliverTo(cur, target, kind, input, tx, ctx, nowMs);
+        if (target !== existing) {
+          cur.procs[pid] = withInput(existing, tx);
+          return deliverTo(cur, target, kind, input, tx, ctx, nowMs);
+        }
       }
       if (kind === 'http') {
         if (!matchesFence(existing, input.fence) || !existing.httpRequest ||
@@ -1169,7 +1185,7 @@ export const procTreeComponent = {
         typeof input.data === 'string' ? input.data : JSON.stringify(input.data ?? '');
       if (data === null) return { ok: false, code: 'proc:invalid_receipt' };
       const proc = {
-        ...existing,
+        ...(kind === 'http' ? existing : withInput(existing, tx)),
         inbox: [...existing.inbox, { kind, data, ...(kind === 'http' ? { requestId: input.requestId } : {}),
           author: principalOf(tx), opId: tx.opId, timestampMs: nowMs }],
         lastTimeMs: nowMs,
@@ -1229,6 +1245,8 @@ export const procTreeComponent = {
       const front = chain[chain.length - 1];
       if (front.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
       for (const p of chain) cur.procs[p.pid] = queueSignal(cur.procs[p.pid], sig, signo, tx, nowMs);
+      // An interrupt key is typed input: it moves the prompt as a line would
+      if (typed) cur.procs[pid] = withInput(cur.procs[pid], tx);
       const events = chain.map(p => ({ type: 'proc.signaled', payload: { pid: p.pid, signal: sig, signo } }));
       return stepIf(cur, cur.procs[front.pid], input, tx, ctx, events);
     }
@@ -1377,7 +1395,7 @@ export const procTreeComponent = {
         commands: {
           spawn: { description: 'Start an ephemeral or resident process with deterministic halt, tty & permission policies' },
           step: { description: 'Advance a suspended process by one bounded quantum (enforces permissions.compute)' },
-          deliver: { description: 'Send stdin or message payload into a suspended process inbox (optional immediate step)' },
+          deliver: { description: 'Send stdin or message payload into a suspended process inbox (optional immediate step; `inputAfter`: only right after that input)' },
           resize: { description: 'Resize virtual TTY dimensions (cols, rows) and optionally deliver SIGWINCH + step' },
           signal: { description: 'Send SIGKILL or enqueue a catchable interrupt (SIGINT/SIGTERM/SIGUSR1/SIGHUP/SIGWINCH)' },
           fork: { description: 'O(1) CoW fork a live process into a child PID sharing checkpointRoot and ramRoot' },

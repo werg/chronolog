@@ -414,5 +414,37 @@
     "replace": "return ",
     "suite": "packages/materializer/src/std-history.test.ts",
     "test": "ships a history whose current refs are this build's, which knows the process tree before its interrupt keys"
+  },
+  {
+    "id": "ecosystem-proc-input-after-unchecked",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (input.inputAfter !== (existing.lastInput ?? null)) return { ok: false, code: 'proc:input_moved' };",
+    "replace": "if (false) return { ok: false, code: 'proc:input_moved' };",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "appends typed input from every tab, and lands input naming the one it follows only right after it; resizes, steps and other processes move nothing"
+  },
+  {
+    "id": "ecosystem-proc-input-not-recorded",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...(kind === 'http' ? existing : withInput(existing, tx)),",
+    "replace": "...existing,",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "appends typed input from every tab, and lands input naming the one it follows only right after it; resizes, steps and other processes move nothing"
+  },
+  {
+    "id": "ecosystem-proc-interrupt-moves-no-prompt",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (typed) cur.procs[pid] = withInput(cur.procs[pid], tx);",
+    "replace": "",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "appends typed input from every tab, and lands input naming the one it follows only right after it; resizes, steps and other processes move nothing"
+  },
+  {
+    "id": "ecosystem-proc-resize-moves-prompt",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "...existing,\\n        tty: nextTty,",
+    "replace": "...withInput(existing, tx),\\n        tty: nextTty,",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "appends typed input from every tab, and lands input naming the one it follows only right after it; resizes, steps and other processes move nothing"
   }
 ]
