@@ -6,7 +6,7 @@ import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fi
 import { notaryPolicy } from './log-anchors.js'
 import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { signHostRequest } from './datalog-authority.js'
-import { verifyLogSignalFrame } from './log-signal-frame.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, signalClockOffset, verifyLogSignalFrame } from './log-signal-frame.js'
 import { linkDigestOf } from './log-signals.js'
 
 /** Signed signals and presence (`log-signals.ts`) over peer links and the service relay. */
@@ -130,6 +130,43 @@ describe('signals on the mesh and the relay', () => {
       expect(app.signals.diagnostics().dropped.duplicate - before[i]!.dropped.duplicate).toBe(0)
     }
     expect(got.slice(1)).toEqual([3, 3, 3])
+    stop.abort()
+  }, 120_000)
+
+  it('reads a frame on the receiver\'s clock: as sent while the clocks agree, as issued on arrival from a clock off by up to the request freshness, and not at all past it or once old', () => {
+    const now = 1_800_000_000_000
+    const at = (ahead: number, ttl = 30_000) => signalClockOffset({ issuedAtMs: now + ahead, expiresAtMs: now + ahead + ttl }, now)
+    expect(at(0)).toBe(0)
+    expect(at(20_000)).toBe(0)
+    expect(at(-20_000)).toBe(0)
+    // Clocks that agree: a frame past its time is old
+    expect(at(-20_000, 10_000)).toBeNull()
+    expect(at(47_000)).toBe(47_000)
+    expect(at(-47_000)).toBe(-47_000)
+    expect(at(LOG_SIGNAL_MAX_CLOCK_OFFSET_MS)).toBe(LOG_SIGNAL_MAX_CLOCK_OFFSET_MS)
+    expect(at(LOG_SIGNAL_MAX_CLOCK_OFFSET_MS + 1)).toBeNull()
+    expect(at(-LOG_SIGNAL_MAX_CLOCK_OFFSET_MS - 1)).toBeNull()
+    // Read as issued on arrival, living as long as its sender gave it
+    const frame = { issuedAtMs: now - 47_000, expiresAtMs: now - 17_000 }
+    expect(atReceiverClock(frame, signalClockOffset(frame, now)!)).toEqual({ issuedAtMs: now, expiresAtMs: now + 30_000 })
+  })
+
+  it('devices whose clocks are up to the request freshness apart link, see each other\'s presence and take each other\'s signals, over the relay and the links', async () => {
+    // 1 runs 47 s ahead and 2 runs 47 s behind (as a device with a wrong clock): beyond the 30 s
+    // a frame may be issued ahead of its receiver, and beyond the 30 s a frame lives
+    const page = await meshPage(3, { clockOffsetsMs: [0, 47_000, -47_000] })
+    await expect.poll(() => page.network.links(), { timeout: 60_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
+    const apps = page.apps
+    for (const app of apps) app.presence.start()
+    for (const app of apps) for (const other of apps) if (other !== app) await expect.poll(() => app.presence.get(other.publicKeyHex)?.online ?? false, { timeout: 15_000 }).toBe(true)
+    const got = apps.map(() => [] as unknown[])
+    const stop = new AbortController()
+    for (const [i, app] of apps.entries()) void (async () => { for await (const s of app.signals.subscribe({ topics: ['room'], signal: stop.signal })) got[i]!.push(s.payload) })()
+    for (const app of apps) for (const other of apps) await expect.poll(() => app.presence.get(other.publicKeyHex)?.topics ?? ['room'], { timeout: 10_000 }).toContain('room')
+    for (const [i, app] of apps.entries()) await app.signals.send('room', `from ${i}`)
+    await expect.poll(() => got.map(list => [...list].sort()), { timeout: 10_000 }).toEqual([['from 1', 'from 2'], ['from 0', 'from 2'], ['from 0', 'from 1']])
+    // None of their frames was dropped as expired
+    expect(apps.every(app => app.signals.diagnostics().dropped.expired === 0)).toBe(true)
     stop.abort()
   }, 120_000)
 

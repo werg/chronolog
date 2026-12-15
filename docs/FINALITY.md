@@ -649,7 +649,7 @@ Each feature, the clock it read before, and what it needs now. "Fold" means ever
 | Ingress rate limit | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
 | Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Service clock (in-memory windows) | Local | Author-time windows in authored order, decided in the fold; refused as `quota` ([guest limits](#guest-limits)) |
 | Guest limits on content uploads | `log-service-runtime.ts` | Service clock | Local | Unchanged, with the window's guest facts counted |
-| Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Issuer vs receiver clock | Local | Unchanged |
+| Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Issuer vs receiver clock | Local | Read on the receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`). Devices further apart than 30 s used to drop each other's frames and never linked |
 | `serviceNowMs` / skew correction | `log-session.ts` | Service clock | Local | Removed. Authors use their own clock with the anchor clamp |
 | `watermarkLagMs` | genesis | | | Removed. `slackMs` and `intervalMs` replace it |
 | Game simulation ticks | none found | | | A reducer tick is a fact. It reads author time like proc timers |

@@ -34,8 +34,34 @@ export const LOG_LINK_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal-link/v1'
 export const LOG_SIGNAL_MAX_FRAME_BYTES = 60 * 1024
 /** Longest a frame may live. */
 export const LOG_SIGNAL_MAX_TTL_MS = 120_000
-/** How far ahead of the receiver's clock a frame may be issued. */
+/** How far ahead of the receiver's clock a frame may be issued, read on the sender's clock. */
 export const LOG_SIGNAL_MAX_SKEW_MS = 30_000
+/**
+ * How far apart two devices' clocks may be for their frames to be taken: the service's request
+ * freshness (`REQUEST_FRESHNESS_MS`), so a device the service serves can also link to the others.
+ */
+export const LOG_SIGNAL_MAX_CLOCK_OFFSET_MS = 5 * 60_000
+
+/**
+ * How far to move a frame's times to read them on the receiver's clock, or null when it is not to
+ * be taken. Frames from a device whose clock agrees with this one (within `LOG_SIGNAL_MAX_SKEW_MS`)
+ * are read as they are and taken while they live. A frame from further off, up to
+ * `LOG_SIGNAL_MAX_CLOCK_OFFSET_MS`, is read as sent by a device whose clock is off by that much: as
+ * issued when it came, and living as long as its sender gave it. Before, such a frame was dropped
+ * as expired, and two devices whose clocks were more than 30 s apart never linked.
+ */
+export function signalClockOffset(frame: { readonly issuedAtMs: number; readonly expiresAtMs: number }, now: number): number | null {
+  const ahead = frame.issuedAtMs - now
+  if (frame.expiresAtMs > now && ahead <= LOG_SIGNAL_MAX_SKEW_MS) return 0
+  // Clocks that agree: the frame is old, not off
+  if (Math.abs(ahead) <= LOG_SIGNAL_MAX_SKEW_MS || Math.abs(ahead) > LOG_SIGNAL_MAX_CLOCK_OFFSET_MS) return null
+  return ahead
+}
+
+/** A frame's times on the receiver's clock (`signalClockOffset`). */
+export function atReceiverClock<T extends { readonly issuedAtMs: number; readonly expiresAtMs: number }>(frame: T, offset: number): T {
+  return offset === 0 ? frame : { ...frame, issuedAtMs: frame.issuedAtMs - offset, expiresAtMs: frame.expiresAtMs - offset }
+}
 const TOPIC = /^[A-Za-z0-9][A-Za-z0-9_.:/-]{0,159}$/u
 const GROUP_MAX = 128
 

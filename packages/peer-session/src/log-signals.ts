@@ -39,7 +39,7 @@
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import {
-  LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalAuthorUnknownError, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
+  LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalAuthorUnknownError, atReceiverClock, signalClockOffset, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
   isLinkSignalFrame, signLogSignalFrame, signalKeyId, signalRecipientDigest,
   MAX_PRESENCE_CHAIN_STEPS, checkPresenceChain, createPresenceChain, decodePresenceTick, encodePresenceTick, isPresenceTick,
   type DecodedLogSignalFrame, type PresenceChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
@@ -427,7 +427,7 @@ export class LogSignals {
     const bytes = encodePresenceTick(this.#host.logId, this.#host.publicKeyHex, this.#session, step, value)
     const frame: LogSignalFrame = { ...anchor, bytes, id: `${anchor.id}#${step}`, tick: step, signed: true }
     this.#diag.ticks += 1
-    this.#remember(frame)
+    this.#remember(frame, frame.issuedAtMs)
     this.#toSiblings(frame, frame)
     if (!this.#paused) await this.#route(frame, null, null, false)
     return frame
@@ -450,7 +450,7 @@ export class LogSignals {
     const frame = this.#paused ? encodeLinkSignalFrame(chain === undefined ? draft : { ...draft, expiresAtMs: draft.expiresAtMs - chain.steps * chain.stepMs }) : await this.#send(fields, null, options.announce === true)
     this.#toSiblings(fields, this.#paused ? null : frame)
     // Remembered as seen: an echo from a neighbour is a duplicate
-    this.#remember(frame)
+    this.#remember(frame, frame.issuedAtMs)
     return frame
   }
 
@@ -687,10 +687,10 @@ export class LogSignals {
       this.#diag.dropped.invalid += 1
       return false
     }
-    const now = this.#host.now()
-    if (frame.expiresAtMs <= now || frame.issuedAtMs > now + LOG_SIGNAL_MAX_SKEW_MS) { this.#diag.dropped.expired += 1; return false }
+    const offset = signalClockOffset(frame, this.#host.now())
+    if (offset === null) { this.#diag.dropped.expired += 1; return false }
     if (frame.to !== null && frame.to !== this.#selfDigest) { this.#diag.dropped.notForMe += 1; return false }
-    return this.#admit(frame, { link: signalMember(peer, session) })
+    return this.#admit(atReceiverClock(frame, offset), { link: signalMember(peer, session) }, frame.issuedAtMs)
   }
 
   /** A signal the service relayed: its payload must carry a frame; who relayed it is ignored. */
@@ -700,11 +700,15 @@ export class LogSignals {
     return this.#receive(bytes, 'relay')
   }
 
-  #remember(frame: LogSignalFrame): boolean {
+  /**
+   * Remembered until no copy of it could be taken again: a copy is read as from a device whose clock
+   * is off (`signalClockOffset`) until `LOG_SIGNAL_MAX_CLOCK_OFFSET_MS` past its issue time as sent.
+   */
+  #remember(frame: LogSignalFrame, sentIssuedAtMs: number): boolean {
     if (this.#seen.has(frame.id)) return false
     if (this.#seen.size >= MAX_REMEMBERED_FRAMES) this.#prune()
     if (this.#seen.size >= MAX_REMEMBERED_FRAMES) return false
-    this.#seen.set(frame.id, frame.expiresAtMs)
+    this.#seen.set(frame.id, Math.max(frame.expiresAtMs, sentIssuedAtMs + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS))
     if (this.#seen.size % 1024 === 0) this.#prune()
     return true
   }
@@ -726,7 +730,7 @@ export class LogSignals {
     try {
       decoded = decodeLogSignalFrame(bytes, this.#host.logId, this.#resolve)
     } catch (error) {
-      if (error instanceof LogSignalAuthorUnknownError && error.expiresAtMs > this.#host.now()) {
+      if (error instanceof LogSignalAuthorUnknownError && error.expiresAtMs > this.#host.now() - LOG_SIGNAL_MAX_CLOCK_OFFSET_MS) {
         // An author this device's authority does not list yet: held until it changes, never trusted
         this.#diag.dropped.unknownAuthor += 1
         if (this.#unresolved.length >= MAX_PARKED_FRAMES) this.#unresolved.shift()
@@ -736,8 +740,8 @@ export class LogSignals {
     }
     const unchecked = decoded.frame
     if (unchecked.author === this.#host.publicKeyHex && unchecked.session === this.#session) { this.#diag.dropped.duplicate += 1; return false }
-    const now = this.#host.now()
-    if (unchecked.expiresAtMs <= now || unchecked.issuedAtMs > now + LOG_SIGNAL_MAX_SKEW_MS) { this.#diag.dropped.expired += 1; return false }
+    const offset = signalClockOffset(unchecked, this.#host.now())
+    if (offset === null) { this.#diag.dropped.expired += 1; return false }
     if (this.#seen.has(unchecked.id)) { this.#diag.dropped.duplicate += 1; return false }
     if (unchecked.to !== null && unchecked.to !== this.#selfDigest) { this.#diag.dropped.notForMe += 1; return false }
     let frame: LogSignalFrame
@@ -747,7 +751,8 @@ export class LogSignals {
       this.#diag.dropped.forged += 1
       return false
     }
-    return this.#admit(frame, source)
+    // On this device's clock from here on: presence, its chain's ticks and holding all read it so
+    return this.#admit(atReceiverClock(frame, offset), source, unchecked.issuedAtMs)
   }
 
   /**
@@ -774,8 +779,8 @@ export class LogSignals {
   }
 
   /** A frame whose author is established (its signature, or its link): remembered, then taken if its author may signal. */
-  #admit(frame: LogSignalFrame, source: FrameSource): Promise<boolean> | boolean {
-    if (!this.#remember(frame)) { this.#diag.dropped.duplicate += 1; return false }
+  #admit(frame: LogSignalFrame, source: FrameSource, sentIssuedAtMs: number): Promise<boolean> | boolean {
+    if (!this.#remember(frame, sentIssuedAtMs)) { this.#diag.dropped.duplicate += 1; return false }
     if (!this.#host.mayUseSignals(frame.author)) {
       // The authority this device folded may lag the sender's admission (or not be pulled yet):
       // hold the frame until it expires, and look again when the authority changes
@@ -797,7 +802,8 @@ export class LogSignals {
   authorityChanged(): void {
     const now = this.#host.now()
     for (const { bytes, source, expiresAtMs } of this.#unresolved.splice(0)) {
-      if (expiresAtMs <= now) continue
+      // As sent: one from a device whose clock is behind is read on this one's (`signalClockOffset`)
+      if (expiresAtMs <= now - LOG_SIGNAL_MAX_CLOCK_OFFSET_MS) continue
       this.#diag.dropped.unknownAuthor -= 1
       void this.#receive(bytes, source).catch(() => undefined)
     }

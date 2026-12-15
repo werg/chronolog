@@ -146,8 +146,8 @@
   {
     "id": "peers-signal-forged-remembered",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    } catch {\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    return this.#admit(frame, source)",
-    "replace": "    } catch {\n      this.#remember(unchecked)\n      this.#diag.dropped.forged += 1\n      return false\n    }\n    return this.#admit(frame, source)",
+    "find": "    } catch {\n      this.#diag.dropped.forged += 1\n      return false\n    }\n",
+    "replace": "    } catch {\n      this.#remember(unchecked, unchecked.issuedAtMs)\n      this.#diag.dropped.forged += 1\n      return false\n    }\n",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a forged copy ahead of the genuine frame does not shadow it, and a replay is dropped before its signature is checked"
   },
@@ -1622,5 +1622,21 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "linked members that sign no statements take the service's statements: a write on a page the service anchors becomes final on both"
+  },
+  {
+    "id": "peers-signal-relay-refuses-a-clock-behind",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (offset === null) throw new Error('SIGNAL_REQUEST_STALE')",
+    "replace": "      if (offset === null || f.expiresAtMs <= this.#now()) throw new Error('SIGNAL_REQUEST_STALE')",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "devices whose clocks are up to the request freshness apart link, see each other's presence and take each other's signals, over the relay and the links"
+  },
+  {
+    "id": "peers-signal-frame-kept-on-the-sender-clock",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "    return this.#admit(atReceiverClock(frame, offset), source, unchecked.issuedAtMs)",
+    "replace": "    return this.#admit(frame, source, unchecked.issuedAtMs)",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "devices whose clocks are up to the request freshness apart link, see each other's presence and take each other's signals, over the relay and the links"
   }
 ]

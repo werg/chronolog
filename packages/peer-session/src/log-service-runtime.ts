@@ -37,7 +37,7 @@ import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetM
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
-  LogSignalAuthorUnknownError, checkPresenceChain, decodePresenceTick, isPresenceTick, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
+  LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
 } from './log-signal-frame.js'
 interface HostLogState {
@@ -3166,8 +3166,10 @@ export class LogService {
       try { f = verifyLogSignalFrame(frame, log.genesis.logId, keyId => log.authority.devices.get(`pid:${keyId}`) ?? null) } catch (error) {
         throw new Error(error instanceof LogSignalAuthorUnknownError ? 'SIGNAL_AUTHOR_UNKNOWN' : 'SIGNAL_REQUEST_INVALID', { cause: error })
       }
-      const now = this.#now()
-      if (Math.abs(now - f.issuedAtMs) > REQUEST_FRESHNESS_MS || f.expiresAtMs <= now) throw new Error('SIGNAL_REQUEST_STALE')
+      // Read on this service's clock as a member reads it (`signalClockOffset`): a sender whose clock
+      // is off by up to the request freshness is relayed, an old frame is not
+      const offset = signalClockOffset(f, this.#now())
+      if (offset === null) throw new Error('SIGNAL_REQUEST_STALE')
       if (to !== null && (typeof to !== 'string' || !/^[0-9a-f]{64,4000}$/u.test(to))) throw new Error('SIGNAL_RECIPIENT_INVALID')
       // A recipient by key id (64 hex) is one this log's authority lists; else it is a whole key
       const recipient = to === null || to.length !== 64 ? to : log.authority.devices.get(`pid:${to}`) ?? null
@@ -3184,7 +3186,8 @@ export class LogService {
         if (ring.chains.size >= SIGNAL_CHAINS_MAX) ring.chains.delete(ring.chains.keys().next().value!)
         const key = `${signalKeyId(f.author)}:${f.session}`
         ring.chains.delete(key)
-        ring.chains.set(key, { author: f.author, issuedAtMs: f.issuedAtMs, expiresAtMs: f.expiresAtMs, steps: f.chain.steps, stepMs: f.chain.stepMs, step: 0, value: hexToBytes(f.chain.head) })
+        const local = atReceiverClock(f, offset)
+        ring.chains.set(key, { author: f.author, issuedAtMs: local.issuedAtMs, expiresAtMs: local.expiresAtMs, steps: f.chain.steps, stepMs: f.chain.stepMs, step: 0, value: hexToBytes(f.chain.head) })
       }
       return { author: f.author, recipient, topic: f.topic, ring }
     })

@@ -158,9 +158,11 @@ export interface MeshPageOptions {
   readonly retry?: { readonly baseMs: number; readonly maxMs: number }
   readonly timeoutMs?: number
   readonly unlinkable?: readonly number[]
+  /** Per member, how far its clock is from the others' (ms; a device whose clock is wrong). */
+  readonly clockOffsetsMs?: readonly number[]
 }
 
-const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'retry', 'timeoutMs', 'unlinkable'])
+const MESH_PAGE_OPTIONS = optionKeys<MeshPageOptions>()(['writers', 'mesh', 'presenceTtlMs', 'lingerMs', 'workers', 'iceProvider', 'finality', 'retry', 'timeoutMs', 'unlinkable', 'clockOffsetsMs'])
 
 export async function meshPage(n: number, options: MeshPageOptions = {}): Promise<Page> {
   assertKnownOptions(options, MESH_PAGE_OPTIONS, 'meshPage')
@@ -226,11 +228,15 @@ export async function meshPage(n: number, options: MeshPageOptions = {}): Promis
   // Dials retry and time out as a deployed page's do (on the order of seconds): every member runs in
   // this one process, so a rendezvous signal can take seconds under load, and retrying within
   // milliseconds restarts the peer's attempt (LOG_RTC_PEER_RESTARTED) before any can finish
+  const clockOf = (i: number) => {
+    const offset = options.clockOffsetsMs?.[i] ?? 0
+    return offset === 0 ? {} : { now: () => Date.now() + offset }
+  }
   const page: Page = {
     service, identities, apps, gates, stores, network, secretKey, iceCalls, served,
     async open(i, peers = options.mesh !== false, checkpoints) {
       const app = await LogApplicationSession.open({
-        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0,
+        genesis, identity: identities[i]!, host: gatedHost(service, watchers, gates[i]!), store: stores[i]!, syncIntervalMs: 0, ...clockOf(i),
         ...(checkpoints !== undefined ? { checkpoints } : {}),
         ...(options.presenceTtlMs !== undefined ? { presence: { ttlMs: options.presenceTtlMs } } : {}),
         ...(peers ? { peers: { ...connector(i), ice: iceFor(i), retry: options.retry ?? { baseMs: 1_000, maxMs: 8_000 }, lingerMs: options.lingerMs ?? 500, timeoutMs: options.timeoutMs ?? 30_000 } } : {}),

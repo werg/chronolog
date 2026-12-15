@@ -144,7 +144,7 @@ A peer that stays silent for `PEER_BODY_TIMEOUT_MS` (10 s) counts as `body-none`
 | From | Trusted with | Checked by the receiver |
 | --- | --- | --- |
 | A linked peer | Its own link frames (the link key authenticates them as its own, never as another member's) | Each public fact by its author's signature, label, target and write policy. Each anchor statement by its signature, chain link and whether the domain's settlement policy names its signer. Each envelope by its outer signature and, after decryption with the group key, the inner fact. Each program body by its ref. Anything invalid closes the link |
-| The service relay | Delivery only | Every signal frame's signature, log id, recipient digest, expiry and skew, and the sender's right to signal. The rendezvous binds both nonces and the sequence inside signed frames |
+| The service relay | Delivery only | Every signal frame's signature, log id, recipient digest, expiry and skew (read on the relay's clock as a member reads it, `signalClockOffset`), and the sender's right to signal. The rendezvous binds both nonces and the sequence inside signed frames |
 | The service as storage | Nothing; at most availability | Everything it returns is checked like a peer's. Its cursors are opaque positions in its own storage. If the log's policy names the service's key, its anchor statements count as one signer's |
 | A signal's author | Its own frames | The signature binds the author, session, sequence and time |
 
