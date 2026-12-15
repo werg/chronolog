@@ -74,8 +74,8 @@
   {
     "id": "ecosystem-children-input-to-job",
     "source": "packages/materializer/src/std-programs.generated.ts",
-    "find": "if (target !== existing) return deliverTo(",
-    "replace": "if (false) return deliverTo(",
+    "find": "if (target !== existing) {",
+    "replace": "if (false) {",
     "suite": "packages/verify/src/proc-tree-children.test.ts",
     "test": "sends Ctrl-C to the job's foreground chain: the child stops at its next slice, and the parent decides"
   },
