@@ -21,7 +21,7 @@ import {
   type ChronologProgramLimits,
   type ContentAddressedStore,
 } from '@chronolog/records'
-import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
+import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
   digestStr, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault, missingInTree, openCommittedVfsFile, PackageMounts,
@@ -317,7 +317,11 @@ export async function putWasiImage(
   return casRef(await cas.put(utf8(canonicalJson({ format: WASI_IMAGE_FORMAT, packages: valid })), imageLinks(valid), partition))
 }
 
-/** The packages of an image (`putWasiImage`). Throws `MissingDependencyError` while the node is not held. */
+/**
+ * The packages of an image (`putWasiImage`). Reads the image node alone: while it is not held,
+ * throws `MissingContentNodesError` for it, so a fold fetches that node by itself and never what
+ * it links (every package of the image; a run fetches each package only as it reads it).
+ */
 export async function readWasiImage(
   cas: ContentAddressedStore,
   ref: string,
@@ -325,7 +329,7 @@ export async function readWasiImage(
 ): Promise<Readonly<Record<string, string>>> {
   const hash = parseCasRef(ref)
   const node = await cas.get(hash, partition)
-  if (node === null) throw new MissingDependencyError(hash, 'cas')
+  if (node === null) throw new MissingContentNodesError(hash)
   const packages = validWasiImage(JSON.parse(decodeUtf8(node.bytes)))
   const links = imageLinks(packages)
   if (!equalBytes(node.bytes, utf8(canonicalJson({ format: WASI_IMAGE_FORMAT, packages }))) ||
@@ -337,7 +341,7 @@ export async function readWasiImage(
 
 /**
  * The packages a run of `descriptor` mounts at `/pkg`: its image's, then its own over them. Reads
- * the image node (only that node); throws `MissingDependencyError` for it while it is not held.
+ * the image node (only that node); throws `MissingContentNodesError` for it while it is not held.
  */
 export async function wasiProcV3Packages(
   cas: ContentAddressedStore,

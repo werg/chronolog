@@ -3150,27 +3150,42 @@ export class LogSession {
           if (loaded) continue
         }
         // A node of a tree its reader reads whole: fetch the whole tree in as few answers as its
-        // bytes allow, bounded and checked node by node, instead of one restart per node.
-        // (A scratchpad's fold fetches node by node into its overlay, as it did before.)
-        const trees = fresh.length > 0 && scratch === undefined ? err.trees.filter(h => !tried.has(h)) : []
+        // bytes allow, bounded and checked node by node, instead of one restart per node. A
+        // scratchpad's tree goes into its own overlay (`cas` is the overlay), stopping at its abort.
+        const trees = fresh.length > 0 ? err.trees.filter(h => !tried.has(h)) : []
         if (trees.length > 0) {
           for (const h of trees) tried.add(h)
-          const cas = this.#modulePrograms?.options.cas
           const host = this.host
           // One tree a run reads whole (a package): pages can show it streaming in
           const shown = trees.length === 1 && this.#contentProgress.active ? new ContentReadProgress(this.#contentProgress, trees) : null
-          const loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS,
-            hashes => host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true }), 'tree', {
-              closure: true,
-              ...(shown !== null ? { onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => shown.node(h, bytes, links, fetched), onAnswer: () => shown.flush() } : {}),
-            },
-          ).then(() => true, () => false) : false
+          const loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
+            scratch?.signal.throwIfAborted()
+            const answer = await host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true })
+            scratch?.signal.throwIfAborted()
+            return answer
+          }, 'tree', {
+            closure: true,
+            ...(shown !== null ? { onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => shown.node(h, bytes, links, fetched), onAnswer: () => shown.flush() } : {}),
+          }).then(() => true, () => false) : false
           shown?.flush(true, loaded)
+          scratch?.signal.throwIfAborted()
           if (loaded) continue
         }
         if (fresh.length > 0) {
           for (const h of fresh) tried.add(h)
           scratch?.signal.throwIfAborted()
+          // A node its reader reads alone is never fetched with what it links, even past a failed
+          // fetch of the nodes named with it: it is asked for by itself once more (a package root
+          // whose fellow root the host lacks must not bring its whole package).
+          const named = new Set(err.nodes)
+          if (fresh.every(h => named.has(h))) {
+            if (await (scratch
+              ? this.#fetchContentInto(scratch.cas, fresh, { signal: scratch.signal, links: false })
+              : this.fetchContent(fresh, undefined, { links: false })).then(() => true, () => false)) continue
+            fresh.length = 0
+          }
+        }
+        if (fresh.length > 0) {
           if (cas && windows > 0 && fresh.length === 1) {
             // The siblings after the missing node, up to READ_AHEAD_NODES, asked for in parallel
             // requests of READ_AHEAD_REQUEST_NODES each. Each request is charged to the fold's

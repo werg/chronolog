@@ -1336,7 +1336,10 @@ makes it safe.
 - **Read-ahead of 64 nodes in parallel requests.** A content fault in a public fold reads up to 64
   sibling nodes ahead, in parallel requests of 24 (one request's limit), each charged to the fold's
   budget of 16 requests. A scratchpad branch reads ahead into its own overlay, never the session's
-  store, and closing it cancels the requests still out. *Trusted:* nothing; every node is hash
+  store, and closing it cancels the requests still out; a tree its run reads whole comes the same
+  way as on the session (one closure answer per byte budget), into that overlay. A node a reader
+  reads alone (a package root, an image node) is fetched alone even past a failed request for the
+  nodes named with it, never with what it links. *Trusted:* nothing; every node is hash
   checked as it arrives (`fetchBoundedContent`).
 - **A 32 MiB read cache in the browser store.** `IndexedDbBytesStore` keeps the content-addressed
   bodies (`cas/pub/<hash>`, `cas/priv/<hash>`) it read, least recently read first out. A cached body

@@ -878,5 +878,37 @@
     "replace": "          for (const h of alone) tried.add(h)\n          scratch?.signal.throwIfAborted()",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library's files"
+  },
+  {
+    "id": "lazy-image-read-with-its-packages",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  if (node === null) throw new MissingContentNodesError(hash)\n  const packages = validWasiImage(",
+    "replace": "  if (node === null) throw new MissingDependencyError(hash, 'cas')\n  const packages = validWasiImage(",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold scratchpad's run fetches the image node alone, into the scratchpad, and no node of a package it does not read"
+  },
+  {
+    "id": "lazy-scratchpad-trees-node-by-node",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        const trees = fresh.length > 0 ? err.trees.filter(h => !tried.has(h)) : []\n",
+    "replace": "        const trees = fresh.length > 0 && scratch === undefined ? err.trees.filter(h => !tried.has(h)) : []\n",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold scratchpad's run fetches a library it reads whole in one closure answer, into the scratchpad alone"
+  },
+  {
+    "id": "lazy-scratchpad-trees-into-the-session",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          const loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {\n",
+    "replace": "          const loaded = cas && host ? await fetchBoundedContent(this.#modulePrograms?.options.cas ?? cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {\n",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold scratchpad's run fetches a library it reads whole in one closure answer, into the scratchpad alone"
+  },
+  {
+    "id": "lazy-alone-nodes-past-a-failure-with-links",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          if (fresh.every(h => named.has(h))) {\n",
+    "replace": "          if (fresh.length < 0 && fresh.every(h => named.has(h))) {\n",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a package root whose fellow root the host lacks is still fetched alone, never with its package"
   }
 ]

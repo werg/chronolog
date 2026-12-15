@@ -511,12 +511,19 @@ same package map an inline descriptor would give.
 The descriptor names the image without linking it. A descriptor and what it links stay small, so a
 replica that faults a descriptor in fetches its program, not the image. Before it runs or adopts a
 proof, the derivation table fetches the image node by itself (`fetchClaimNodes`), and the run then
-loads only the packages it reads, each as a tree (below). Whoever binds such a descriptor declares
+loads only the packages it reads, each as a tree (below). Where the table cannot fetch it first (a
+scratchpad branch's table), the run's read of the image faults on that node alone
+(`MissingContentNodesError` from `readWasiImage`), so the fold fetches it by itself, never with
+every package it links. Whoever binds such a descriptor declares
 the image as content (in the binding's config), so the log, or a host's shared store
 ([shared content](PERFORMANCE.md#shared-content-one-copy-per-host)), holds it.
 `wasi-proc-v3.test.ts` runs an image descriptor on a store without an unused package and matches
 the inline run; `log-shared-content.test.ts` checks that a cold executing device fetches the image
 node and the one package its run reads, and of another package only its root, alone.
+`wasi-package-faults.test.ts` checks the same of a cold scratchpad's run: the image node alone, a
+library it reads whole in one closure answer, all of it in the scratchpad's overlay and none in the
+replica's store, and a package root still fetched alone when the request for its fellow roots
+fails.
 
 ## Loading packages and drive files
 

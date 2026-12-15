@@ -29,7 +29,7 @@ function noise(seed: number, length: number): Uint8Array {
  * A log whose `tool` topic runs the proof fixture's tool over an image of PACKAGES library
  * packages (a `lib/` tree and a large file outside it), with `argv`; and a cold replica of it.
  */
-async function packageLog(context: { onTestFinished(fn: () => unknown): void }, argv: (names: readonly string[]) => readonly string[]) {
+async function packageLog(context: { onTestFinished(fn: () => unknown): void }, argv: (names: readonly string[]) => readonly string[], { write = true } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const alice = createLogIdentity({ accountId: 'alice' })
   const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice,
@@ -76,8 +76,9 @@ export default {
   const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
   expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] }, image } })).ok).toBe(true)
   await writer.session.syncWithHost()
-  expect((await (await writer.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
-  const expected = await writer.query('tool', null)
+  // Without the write the log only binds the topic: a run happens where a scratchpad submits one
+  if (write) expect((await (await writer.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
+  const expected = write ? await writer.query('tool', null) : null
 
   /**
    * What a cold executing replica asks the host for: each request's hashes, as it leaves, and the
@@ -85,6 +86,8 @@ export default {
    * `gate.release()`.
    */
   const requests: { readonly hashes: readonly string[]; readonly closure: boolean; bytes: number; got: readonly string[] }[] = []
+  /** Nodes the host answers as absent, asked for or carried in a closure answer. */
+  const withheld = new Set<string>()
   type Request = (typeof requests)[number]
   const gate = { armed: null as ((r: Request) => boolean) | null, held: false, release: () => {}, arm(which: (r: Request) => boolean) { this.armed = which } }
   const counted = new Proxy(host, {
@@ -99,7 +102,8 @@ export default {
           gate.held = true
           await new Promise<void>(resolve => { gate.release = resolve })
         }
-        const answer = await target.getContent(...args)
+        const full = await target.getContent(...args)
+        const answer = { ...full, nodes: full.nodes.filter(node => !withheld.has(node.hash)), absent: [...full.absent, ...args[1].filter(h => withheld.has(h))] }
         request.bytes = answer.nodes.reduce((sum, node) => sum + node.encoded.byteLength, 0)
         request.got = answer.nodes.map(node => node.hash)
         return answer
@@ -117,7 +121,7 @@ export default {
     if (options.sync !== false) await reader.sync()
     return reader
   }
-  return { expected, cold, requests, gate, packages, unread, libraries, libraryRoots }
+  return { writer, image: image.slice('cas:sha256-'.length), expected, cold, requests, gate, withheld, packages, unread, libraries, libraryRoots }
 }
 
 const fetched = (requests: readonly { readonly got: readonly string[] }[]) => new Set(requests.flatMap(r => r.got))
@@ -202,5 +206,82 @@ describe('a run\'s package faults', () => {
       for (const h of unread) if (requests.some(r => r.got.includes(h))) return
       throw new Error('the prefetch did not go on')
     }, { timeout: 10_000, interval: 50 })
+  }, 60_000)
+
+  it('a cold scratchpad\'s run fetches the image node alone, into the scratchpad, and no node of a package it does not read', async context => {
+    const { writer, image, cold, requests, unread, libraries } = await packageLog(context,
+      names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])], { write: false })
+    const submission = { updates: [{ topic: 'tool', command: 'run', input: {} }] }
+    // What the run gives where everything is held
+    const warm = await writer.branch({ domain: 'os', follow: false, scratchpad: true })
+    context.onTestFinished(() => warm.close())
+    expect(await warm.submit(submission)).toMatchObject({ accepted: true })
+    const expected = await warm.query('tool', null)
+    expect(expected).toMatchObject({ exitCode: 0 })
+    // A replica that holds the log's bindings and none of the image runs it in a scratchpad
+    const reader = await cold()
+    requests.length = 0
+    const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
+    context.onTestFinished(() => scratch.close())
+    expect(await scratch.submit(submission)).toMatchObject({ accepted: true })
+    expect(await scratch.query('tool', null)).toEqual(expected)
+    // The image node by itself, not with every package it links
+    expect(requests.filter(r => r.hashes.includes(image)).map(r => r.closure)).toEqual([false])
+    const got = fetched(requests)
+    expect(overlap(got, unread)).toEqual([])
+    for (const tree of libraries.values()) expect(overlap(got, tree)).toEqual([])
+    expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
+    // All it fetched went into the scratchpad: the replica's own store holds none of it
+    for (const h of got) expect(await reader.cas.get(h, 'public')).toBeNull()
+  }, 60_000)
+
+  it('a cold scratchpad\'s run fetches a library it reads whole in one closure answer, into the scratchpad alone', async context => {
+    const { writer, cold, requests, unread, libraries, libraryRoots } = await packageLog(context,
+      names => ['tool', ...names.flatMap(name => ['stat', `/pkg/${name}/lib`, ';;']), 'ls', '/pkg/lib3/lib/lib3', ';;', 'cat', '/pkg/lib3/lib/lib3/__init__.py'], { write: false })
+    const submission = { updates: [{ topic: 'tool', command: 'run', input: {} }] }
+    const warm = await writer.branch({ domain: 'os', follow: false, scratchpad: true })
+    context.onTestFinished(() => warm.close())
+    expect(await warm.submit(submission)).toMatchObject({ accepted: true })
+    const expected = await warm.query('tool', null)
+    expect((expected as { last: string }).last).toContain("name = 'lib3'")
+    const reader = await cold()
+    requests.length = 0
+    const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
+    context.onTestFinished(() => scratch.close())
+    expect(await scratch.submit(submission)).toMatchObject({ accepted: true })
+    expect(await scratch.query('tool', null)).toEqual(expected)
+    // The library it reads a file of comes whole, in one closure answer, as on the replica itself
+    const tree = libraries.get('lib3')!
+    const lib = libraryRoots.get('lib3')!
+    expect(requests.filter(r => r.got.some(h => tree.has(h) && h !== lib)).map(r => [r.hashes, r.closure]))
+      .toEqual([[[...tree].filter(h => h !== lib).sort(), true]])
+    const got = fetched(requests)
+    expect(overlap(got, unread)).toEqual([])
+    // Into the scratchpad's overlay: the replica's store holds none of it
+    for (const h of got) expect(await reader.cas.get(h, 'public')).toBeNull()
+  }, 60_000)
+
+  it('a package root whose fellow root the host lacks is still fetched alone, never with its package', async context => {
+    const { expected, cold, requests, withheld, packages, unread, libraries } = await packageLog(context,
+      names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
+    const roots = Object.values(packages).map(ref => ref.slice('cas:sha256-'.length))
+    // The host lacks the last package's root: the one request for every root fails
+    const lacking = roots[roots.length - 1]!
+    withheld.add(lacking)
+    const reader = await cold()
+    // The run stops at the root the host lacks, and asked for each other root by itself
+    expect(reader.session.interruptedFolds.get('os')).toMatchObject({ reason: 'missing-content', missing: [lacking] })
+    for (const root of roots) expect(requests.some(r => r.hashes.includes(root) && !r.closure)).toBe(true)
+    expect(requests.filter(r => r.closure && r.hashes.some(h => roots.includes(h)))).toEqual([])
+    // Nothing below any root: no package's files, no library
+    const got = fetched(requests)
+    expect(overlap(got, unread)).toEqual([])
+    for (const tree of libraries.values()) expect(overlap(got, tree)).toEqual([])
+    // Once the host has it, the run goes on from there with the same output as where all is held
+    withheld.clear()
+    await reader.sync()
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    expect(await reader.query('tool', null)).toEqual(expected)
+    expect(overlap(fetched(requests), unread)).toEqual([])
   }, 60_000)
 })
