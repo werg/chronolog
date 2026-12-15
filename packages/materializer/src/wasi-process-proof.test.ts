@@ -403,3 +403,39 @@ describe('a proved run on a jet', () => {
     expect(replica.t.known(request)?.basis).toBe('proven')
   }, 120_000)
 })
+
+/**
+ * A by-reference directory move, proved (`proofs/wasi/fixtures/proofs/drive-mv-dir-jet`): the
+ * `drive-mv-dir` case (`mv /mnt/notes /mnt/archive`, then `cat /mnt/archive/b.txt`) on the jet
+ * built from `tool.wasm`. Its journal is the runtime's, and its output stages the one `move` the
+ * one-shot run stages, not a copy of the files.
+ */
+describe('a proved by-reference directory move', () => {
+  const dir = new URL('../../../proofs/wasi/fixtures/proofs/drive-mv-dir-jet/', import.meta.url)
+  const file = (name: string) => new Uint8Array(readFileSync(new URL(name, dir)))
+  const built = JSON.parse(new TextDecoder().decode(file('proof.json'))) as { image: string; jet: WasiProcessJetBuild }
+
+  async function certificate(st: ScenarioStore, receipt = file('receipt.bin')): Promise<WasiProcessProof> {
+    const run = await runWasiProcessForProof({ cas: st.cas, descriptor: st.descriptor, inputs: st.inputs, context: st.context, partition: 'public' })
+    expect(new TextDecoder().decode(file('journal.json'))).toBe(run.journal)
+    return putWasiProcessProof(st.cas, {
+      engine: 'jet', image: built.image, jet: built.jet, receipt, journal: run.journal,
+      executables: run.invocation.executables, output: run.output, reads: run.observed,
+    })
+  }
+
+  it('verifies on its trusted jet and proves the move staged by reference; untrusted or changed, it is refused', async () => {
+    const st = await scenarioStore(scenario('drive-mv-dir'))
+    const proof = await certificate(st)
+    expect(built.jet).toMatchObject({ translator: WASI_PROCESS_JET_TRANSLATOR, maxMemoryBytes: 16777216, imageId: built.image })
+    const trustedJetImages = new Set([built.image])
+    const verdict = await verifyWasiProcessProof(st.cas, proof, { verifierWasm, trustedJetImages })
+    expect(verdict.statement).toEqual(parseWasiProcessJournal(cases.find(c => c.name === 'drive-mv-dir')!.journal!))
+    expect(verdict.output).toMatchObject({ exitCode: 0, stdout: 'beta\n', commands: [{ command: 'move', arguments: { from: '/notes', to: '/archive' } }] })
+    expect((verdict.output as { commands: unknown[] }).commands).toHaveLength(1)
+    await expect(verifyWasiProcessProof(st.cas, proof, { verifierWasm })).rejects.toThrow('WASI_PROCESS_JET_UNTRUSTED')
+    const receipt = file('receipt.bin')
+    receipt[receipt.length - 9]! ^= 1
+    await expect(verifyWasiProcessProof(st.cas, await certificate(st, receipt), { verifierWasm, trustedJetImages })).rejects.toThrow('WASI_PROCESS_PROOF_INVALID')
+  }, 120_000)
+})

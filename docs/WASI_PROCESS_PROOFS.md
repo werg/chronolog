@@ -272,13 +272,18 @@ with other jobs, so wall times are upper bounds; cycle counts are exact.
 | `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 41,506,608 / 47,710,208 | 46 at po2 20 | not proved (about 30 times the jet's cycles) |
 | | | jet | 872,459 / 1,572,864 | 3 | 21 min 01 s |
 | `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,378,110 / 3,801,088 | 8 | 17 min 28 s |
+| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 21,714 | reference | 41,885,538 / 48,234,496 | 46 at po2 20 | not proved (executed only) |
+| | | jet | 848,072 / 1,572,864 | 3 | 8 min 51 s |
 
-The `notes` jet and `pipeline` rows were proved again on 2026-12-15 (reference image `174a10d2…`,
-translator `0970f507…`, after one-shot drive moves); the others are from the previous image.
+The `notes` jet, `pipeline` and `drive-mv-dir` rows were proved on 2026-12-15 (reference image
+`174a10d2…`, translator `0970f507…`, after one-shot drive moves); the others are from the previous
+image. The `drive-mv-dir` jet (`e2ed44c9…`) proves the one `move` a one-shot run stages for a
+directory rename, with the run's journal byte for byte.
 Peak RSS was 4.8 GB for every proof at po2 19, and every receipt is about 225 KB. Wall times
 vary with the machine's load more than with segment count. Both `notes`
 proofs commit the same journal. The committed receipts are `proofs/wasi/fixtures/proofs/notes-jet`
-(jet) and `proofs/wasi/fixtures/proofs/pipeline` (reference).
+and `drive-mv-dir-jet` (jets) and `proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in
+`wasi-process-proof.test.ts`.
 
 The reference pays a fixed cost per module in the guest (hashing, metering, validating and
 compiling every executable with wasmi), which dominates small runs: about 1 M cycles for the

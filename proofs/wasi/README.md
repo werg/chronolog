@@ -12,7 +12,7 @@ the engines and the trust model are in [WASI_PROCESS_PROOFS.md](../../docs/WASI_
 | `methods` | Embeds the reference guest |
 | `host` | `chronolog-wasi-prover`: native runs, jet builds, zkVM execution, proving, verification |
 | `verifier` | Portable verifier library and the `zk` WASI command |
-| `fixtures` | Differential cases shared with `wasi-process-proof.test.ts`, their programs (`posix`, `pipeline` with `notes`, `coreutil`, `wat`) and proved runs (`proofs/pipeline` on the reference, `proofs/notes-jet` on a jet) |
+| `fixtures` | Differential cases shared with `wasi-process-proof.test.ts`, their programs (`posix`, `pipeline` with `notes`, `coreutil`, `wat`) and proved runs (`proofs/pipeline` on the reference, `proofs/notes-jet` and `proofs/drive-mv-dir-jet`, a directory moved by reference, on jets) |
 
 ## Use
 

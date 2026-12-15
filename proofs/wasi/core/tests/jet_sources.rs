@@ -58,12 +58,13 @@ fn append(root: &Path, path: &str) {
 #[test]
 fn the_pin_lists_every_file_the_jet_guest_compiles() {
     let listed: Vec<String> = jet_sources(&wasi_root()).unwrap().into_iter().map(|(path, _)| path).collect();
-    for path in ["core/Cargo.toml", "core/src/lib.rs", "core/src/vfs.rs", "core/src/sources.rs", "guest-jet/Cargo.lock",
+    // Plain assert_eq!: the mutation runner takes only `assertion ... failed` panics as evidence
+    let missing: Vec<&str> = ["core/Cargo.toml", "core/src/lib.rs", "core/src/vfs.rs", "core/src/sources.rs", "guest-jet/Cargo.lock",
         "guest-jet/Cargo.toml", "guest-jet/build.rs", "guest-jet/src/main.rs", "guest-jet/runtime/jet-rt.c",
-        "guest-jet/runtime/include/wasm-rt.h"] {
-        assert!(listed.iter().any(|p| p == path), "{path} is not pinned");
-    }
-    assert!(!listed.iter().any(|p| p.starts_with("core/tests/")), "a test file is pinned");
+        "guest-jet/runtime/include/wasm-rt.h"].into_iter().filter(|path| !listed.iter().any(|p| p == path)).collect();
+    assert_eq!(missing, Vec::<&str>::new(), "files the jet guest compiles that the pin leaves out");
+    let tests: Vec<&String> = listed.iter().filter(|p| p.starts_with("core/tests/")).collect();
+    assert_eq!(tests, Vec::<&String>::new(), "test files are not compiled into the guest");
     let mut sorted = listed.clone();
     sorted.sort();
     assert_eq!(listed, sorted);
