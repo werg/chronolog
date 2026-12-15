@@ -268,11 +268,13 @@ with other jobs, so wall times are upper bounds; cycle counts are exact.
 | Run | Fuel used | Engine | User / total cycles | Segments (po2 19) | Proving |
 | --- | ---: | --- | ---: | ---: | --- |
 | `notes` (1.4 KB `no_std` module): drive read, drive write | 1,104 | reference | 1,096,648 / 1,835,008 | 4 | 25 min 57 s |
-| | | jet | 281,333 / 524,288 | 1 | 6 min 59 s |
+| | | jet | 284,336 / 524,288 | 1 | 2 min 28 s |
 | `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 41,506,608 / 47,710,208 | 46 at po2 20 | not proved (about 30 times the jet's cycles) |
 | | | jet | 872,459 / 1,572,864 | 3 | 21 min 01 s |
-| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,364,979 / 3,735,552 | 8 | 23 min 10 s |
+| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,378,110 / 3,801,088 | 8 | 17 min 28 s |
 
+The `notes` jet and `pipeline` rows were proved again on 2026-12-15 (reference image `174a10d2…`,
+translator `0970f507…`, after one-shot drive moves); the others are from the previous image.
 Peak RSS was 4.8 GB for every proof at po2 19, and every receipt is about 225 KB. Wall times
 vary with the machine's load more than with segment count. Both `notes`
 proofs commit the same journal. The committed receipts are `proofs/wasi/fixtures/proofs/notes-jet`
@@ -284,8 +286,8 @@ compiling every executable with wasmi), which dominates small runs: about 1 M cy
 posix/v1 (decoding the witness, hashing the executables and the drive pages, the statement).
 For a large program the jet needs 48 times fewer user cycles (30 times fewer in total, with
 paging) on `drive-cat`; for a tiny `no_std` one, 4 times. Building a jet takes 26 s once the guest's dependencies are compiled, and an
-independent rebuild of the `notes` jet reproduced its image id
-(`66d4ab37…`). A run with children still needs the reference image.
+independent rebuild of the `notes` jet under translator `0970f507…` reproduced its build record
+and image id (`0e3eb838…`). A run with children still needs the reference image.
 
 **Jet differential.** `tools/wasi-process-proof.ts jet-differential` builds one jet per
 (module, memory limit) and executes every proven case on it in the zkVM:
