@@ -103,6 +103,26 @@ function overHttp(host: LogServiceHost, methods?: Parameters<typeof createLogSer
 }
 
 describe('hosted log service', () => {
+  it('folds an authority submit with its missing predecessors in one service request', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const transport = signalService(host)
+    const client = connectLogService('http://service.test/log', { fetch: transport.fetch })
+    const owner = createLogIdentity()
+    const genesis = await createLog(client, { creator: owner })
+    const session = new LogSession({ logId: genesis.logId, identity: owner, host: client, domains: genesis.domains })
+    await session.bootFromHost()
+    const first = createLogIdentity().publicKeyHex
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: first, role: 'writer' })
+    const second = createLogIdentity().publicKeyHex
+    transport.requests.length = 0
+    expect(await session.submitAuthority(admitAs(second, 'reader'))).toMatchObject({ ok: true })
+    expect(transport.requests).toEqual(['/log/submitAuthorityFact'])
+    const grants = session.authority!.grants(Number.MAX_SAFE_INTEGER)
+    expect(grants[first]).toContain('write')
+    expect(grants[second]).toContain('read')
+    await session.close()
+  })
+
   it('round-trips bytes, maps, sets, bigints and undefined on the wire', () => {
     const value = { b: new Uint8Array([0, 255, 7]), m: new Map([['k', 1n]]), s: new Set(['x']), u: [undefined, null], n: -3.5 }
     const back = decodeLogWire(encodeLogWire(value)) as typeof value

@@ -948,15 +948,23 @@ export class LogService {
 
   // --- Authority ---
 
-  submitAuthorityFact(
+  async submitAuthorityFact(
     logId: string,
     fact: SignedFact,
     options?: {
       /** Lockboxes of epochs the fact starts or lists; kept only if the fact settles, and it settles only if they are all kept. */
       readonly lockboxes?: readonly GroupLockbox[]
+      /** Entry and statement cursors for an optional authority pull in the same round trip. */
+      readonly catchUp?: { readonly entries: string; readonly anchors: string }
     },
   ): Promise<AuthorityFactResult> {
-    return this.#run(() => this.#submitAuthorityFact(logId, fact, options))
+    const result = await this.#run(() => this.#submitAuthorityFact(logId, fact, options))
+    if (!result.ok || options?.catchUp === undefined) return result
+    // Pull through the ordinary reader after the write commits. The pull is an optional shortcut:
+    // a failure reading the page cannot undo the write or hide its accepted receipt.
+    const cursor = options.catchUp
+    const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { anchorsAfter: cursor.anchors }).catch(() => undefined)
+    return authorityPage === undefined ? result : { ...result, authorityPage }
   }
 
   #saveAuthorityRoot(log: HostLogState): void {

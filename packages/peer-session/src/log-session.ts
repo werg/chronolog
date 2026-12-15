@@ -162,6 +162,7 @@ import type {
   DomainLogGenesis,
   BootCheckpoint,
   BootResponse,
+  PullAfterResponse,
   NoticeSubscription,
   PublishedExportView,
   TransferredCasNode,
@@ -1842,8 +1843,14 @@ export class LogSession {
   }
 
   /** Pull the authority domain's new facts and fold them; returns how many were new. One pull at a time. */
-  #pullAuthority(): Promise<number> {
-    const run = this.#authorityPull.then(() => this.#pullAuthorityNow())
+  #pullAuthority(reply?: { readonly from: { readonly entries: string; readonly anchors: string }; readonly page: PullAfterResponse }): Promise<number> {
+    const run = this.#authorityPull.then(() => {
+      const current = this.#authorityCursor()
+      // A pull that ran while the request was in flight may have advanced either cursor.
+      const page = reply !== undefined && reply.from.entries === current.entries && reply.from.anchors === current.anchors
+        ? reply.page : undefined
+      return pullAuthorityNow(this.#authorityAccess, page)
+    })
     this.#authorityPull = run.then(() => undefined, () => undefined)
     return run
   }
@@ -1870,8 +1877,15 @@ export class LogSession {
     await this.#authorityPull
   }
 
-  #pullAuthorityNow(): Promise<number> {
-    return pullAuthorityNow(this.#authorityAccess)
+  #authorityCursor(): { readonly entries: string; readonly anchors: string } {
+    return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', anchors: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '' }
+  }
+
+  #pullAfterAuthorityWrite(from: { readonly entries: string; readonly anchors: string }, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
+    const page = result.authorityPage
+    // A complete page must cover the write it came back with. An older host sends no page.
+    return this.#pullAuthority(page !== undefined && (page.more || page.entries.some(entry => entry.factId === result.factId))
+      ? { from, page } : undefined)
   }
 
   /** Domains whose unread history the service dropped (`HISTORY_PRUNED`): they start again from a checkpoint. */
@@ -2895,8 +2909,9 @@ export class LogSession {
     const fact = createAuthorityFact({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
     const host = this.host
     return this.#trackAuthorityWrite((async () => {
-      const res = await host.submitAuthorityFact(this.logId, fact)
-      if (res.ok) await this.#pullAuthority()
+      const catchUp = this.#authorityCursor()
+      const res = await host.submitAuthorityFact(this.logId, fact, { catchUp })
+      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, res)
       return res
     })())
   }
@@ -2974,10 +2989,12 @@ export class LogSession {
       const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - encodeLogWire(fact).length)
       const host = this.host
       res = await this.#trackAuthorityWrite((async () => {
-        const submitted = await host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
+        const catchUp = this.#authorityCursor()
+        const submitted = await host.submitAuthorityFact(this.logId, fact, { catchUp, ...(first.length > 0 ? { lockboxes: first } : {}) })
         if (submitted.ok) {
           for (const chunk of rest) await this.#storeLockboxChunk(chunk)
-          await this.#pullAuthority()
+          if (rest.length === 0) await this.#pullAfterAuthorityWrite(catchUp, submitted)
+          else await this.#pullAuthority()
         }
         return submitted
       })())
@@ -4452,7 +4469,7 @@ export class LogSession {
   }
 
   /** Pull one domain's new entries and statements from the service, then fold. */
-  async #pullDomain(domain: string): Promise<number> {
+  async #pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number> {
     // Held for its checkpoint: the next boot reads it, from the checkpoint (`holdForCheckpoint`)
     if (this.#heldForCheckpoint.has(domain)) return 0
     // Stopped at a fact whose key this device lacks: ask for that key alone (its lockbox). The page
@@ -4466,9 +4483,10 @@ export class LogSession {
     let added = 0
     for (;;) {
       const from = this.#anchorsFrom.get(domain)
-      const response = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter,
+      const response = initialPage ?? await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter,
         ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
         ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+      initialPage = undefined
       if (typeof response.next !== 'string' || typeof response.nextAnchors !== 'string') throw new Error('LOG_PULL_INVALID')
       if (response.anchors.length > 0) {
         await this.#prewarm(this.#anchorChecks(response.anchors), 'ingest')
@@ -6916,7 +6934,7 @@ export class LogSession {
     const session = this
     return this.#authorityAccessView = {
       ingestEntries: (domain, entries) => this.#ingestEntries(domain, entries),
-      pullDomain: domain => this.#pullDomain(domain),
+      pullDomain: (domain, initialPage) => this.#pullDomain(domain, initialPage),
       takeBootDelta: (domain, entries, cursor, from) => this.#takeBootDelta(domain, entries, cursor, from),
       takeAnchors: statements => this.#takeAnchors(statements),
       anchorStatements: domain => this.anchorStatements(domain),

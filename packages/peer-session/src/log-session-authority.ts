@@ -1,4 +1,4 @@
-import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
+import type { LogCheckpoint, PullAfterResponse, StoredLogEntry } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
@@ -14,7 +14,7 @@ import type { LogSession } from './log-session.js'
 
 export interface LogSessionAuthorityAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
-  pullDomain(domain: string): Promise<number>
+  pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
   takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void>
   /** Take statements into their books without folding; returns the domains that took any. */
   takeAnchors(statements: readonly AnchorStatement[]): Set<string>
@@ -54,12 +54,12 @@ export interface LogSessionAuthorityAccess {
   applyNewBindings(): Promise<void>
 }
 
-export async function pullAuthorityNow(session: LogSessionAuthorityAccess): Promise<number> {
+export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initialPage?: PullAfterResponse): Promise<number> {
   if (!session.host) return 0
   const genesis = await session.logGenesis()
   const view = session.ensureAuthorityView(genesis)
     const withdrawnBefore = view.latest().registers.withdrawn.size
-    const added = await session.pullDomain(AUTHORITY_DOMAIN)
+    const added = await session.pullDomain(AUTHORITY_DOMAIN, initialPage)
   if (view.latest().registers.withdrawn.size > withdrawnBefore) await foldWithoutWithdrawn(session)
   return added
 }

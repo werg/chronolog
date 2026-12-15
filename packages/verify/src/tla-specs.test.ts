@@ -260,6 +260,9 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['refolding the tail over a valid kept fold', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == base', 'KeptFoldResumes'],
     ['resuming from a kept fold whose digest does not match', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == IF kept # "none" THEN cursor ELSE base', 'StaleKeptRefolds'],
   ],
+  AuthorityReplyCursor: [
+    ['a delayed authority reply rewinds a pull cursor', 'IF cursor = replyFrom', 'IF TRUE', 'ExactPrefix'],
+  ],
   PageLogFold: [
     // The split-brain bug: a device lacking a content node (or with a crashed sandbox) refused the fact
     ['a missing node or host fault committed as a refusal', "/\\ waiting' = cursorB + 1\n  /\\ named' = IF fault THEN \"fault\" ELSE \"tree\"\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, cursorB, outB, heldB, fault, cp>>", "/\\ waiting' = 0\n  /\\ named' = \"nothing\"\n  /\\ outB' = [outB EXCEPT ![cursorB + 1] = \"rejected\"]\n  /\\ cursorB' = cursorB + 1\n  /\\ UNCHANGED <<kind, pub, status, sub, cursorA, outA, heldB, fault, cp>>", 'NoFaultDecides'],
@@ -432,6 +435,7 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   LazyReplicas: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
   // A signer's chains of up to 3 statements over 2 facts (TLC: 84,545 states)
   AnchorChainHeads: { maxStates: 100_000, maxDepth: 8, minStates: 80_000 },
+  AuthorityReplyCursor: { maxStates: 100, maxDepth: 16, minStates: 25 },
   PageLogCheckpoint: { maxStates: 100_000, maxDepth: 48, minStates: 600 },
   PendingFold: { maxStates: 100_000, maxDepth: 14, minStates: 350 },
   PeerFactDelivery: { maxStates: 100_000, maxDepth: 48, minStates: 10_000 },

@@ -1,5 +1,21 @@
 [
   {
+    "id": "peers-authority-write-extra-pull",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "const page = result.authorityPage",
+    "replace": "const page = undefined as PullAfterResponse | undefined",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "folds an authority submit with its missing predecessors in one service request"
+  },
+  {
+    "id": "peers-authority-write-stale-page",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "reply !== undefined && reply.from.entries === current.entries && reply.from.anchors === current.anchors",
+    "replace": "reply !== undefined",
+    "suite": "packages/verify/src/authority-reply-cursor.test.ts",
+    "test": "discards the delayed page when both the writer and its reopened copy must keep the newer cursor"
+  },
+  {
     "id": "peers-entry-unchecked",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "        if (!verifySignedFact(f)) { rejected += 1; continue }",
