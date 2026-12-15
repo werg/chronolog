@@ -84,6 +84,101 @@ const PROGRAM = (() => {
   return bytes
 })()
 
+/**
+ * Renames and rmdirs, each errno printed as one byte (a `|` ends them): a file renamed while open
+ * (the descriptor follows it), a rename that is gone, two across /tmp and the drive (EXDEV), a
+ * directory's subtree moved, one into itself, rmdirs of a non-empty directory, a file, an empty one
+ * (twice), a drive rename and a drive rmdir (non-empty, then emptied), and the /tmp root. Waits,
+ * then prints the renamed /tmp file and the renamed drive file.
+ */
+const RENAMES = (() => {
+  const code = (call: string) => `(call $code ${call})`
+  const rename = (from: [number, number], to: [number, number]) =>
+    `(call $rename (i32.const 3) (i32.const ${from[0]}) (i32.const ${from[1]}) (i32.const 3) (i32.const ${to[0]}) (i32.const ${to[1]}))`
+  const rmdir = ([at, len]: [number, number]) => `(call $rmdir (i32.const 3) (i32.const ${at}) (i32.const ${len}))`
+  const A: [number, number] = [100, 5], B: [number, number] = [110, 5], D: [number, number] = [120, 5]
+  const E: [number, number] = [140, 5], M: [number, number] = [160, 5], N: [number, number] = [170, 5]
+  const C: [number, number] = [180, 5], D2: [number, number] = [190, 6], K: [number, number] = [200, 5]
+  const EG: [number, number] = [210, 7], TMP: [number, number] = [240, 3]
+  const printFile = (at: number, len: number) => `(call $ok ${openAt(at, len, 0, 0)})
+      (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 64))
+      (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
+      (call $print (i32.const 512) (i32.load (i32.const 16)))`
+  const module = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_close" (func $close (param i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
+    (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 100) "tmp/a")
+    (data (i32.const 110) "tmp/b")
+    (data (i32.const 120) "tmp/d")
+    (data (i32.const 130) "tmp/d/f")
+    (data (i32.const 140) "tmp/e")
+    (data (i32.const 150) "tmp/e/f")
+    (data (i32.const 160) "mnt/m")
+    (data (i32.const 170) "mnt/n")
+    (data (i32.const 180) "tmp/c")
+    (data (i32.const 190) "tmp/d2")
+    (data (i32.const 200) "mnt/k")
+    (data (i32.const 210) "tmp/e/g")
+    (data (i32.const 220) "hello")
+    (data (i32.const 230) "|")
+    (data (i32.const 240) "tmp")
+    (data (i32.const 250) "mnt/k/x")
+    (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func $print (param $ptr i32) (param $len i32)
+      (i32.store (i32.const 8) (local.get $ptr)) (i32.store (i32.const 12) (local.get $len))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16))))
+    (func $code (param $rc i32) (i32.store8 (i32.const 40) (local.get $rc)) (call $print (i32.const 40) (i32.const 1)))
+    (func (export "_start")
+      (call $ok (call $mkdir (i32.const 3) (i32.const 120) (i32.const 5)))
+      (call $ok ${openAt(100, 5, 9, 0)})
+      (call $ok ${writeTo(0, 220, 3)})
+      ${code(rename(A, B))}
+      (call $ok ${writeTo(0, 223, 2)})
+      (call $ok (call $close (i32.load (i32.const 0))))
+      ${code(rename(A, C))}
+      ${code(rename(B, M))}
+      (call $ok ${openAt(160, 5, 9, 0)})
+      (call $ok ${writeTo(0, 220, 5)})
+      (call $ok (call $close (i32.load (i32.const 0))))
+      ${code(rename(M, C))}
+      (call $ok ${openAt(130, 7, 9, 0)})
+      (call $ok (call $close (i32.load (i32.const 0))))
+      ${code(rename(D, E))}
+      ${code(openAt(130, 7, 0, 4))}
+      ${code(openAt(150, 7, 0, 4))}
+      ${code(rename(E, EG))}
+      ${code(rmdir(E))}
+      ${code(rmdir(B))}
+      (call $ok (call $mkdir (i32.const 3) (i32.const 190) (i32.const 6)))
+      ${code(rmdir(D2))}
+      ${code(rmdir(D2))}
+      ${code(rename(M, N))}
+      ${code(openAt(160, 5, 0, 4))}
+      (call $ok (call $mkdir (i32.const 3) (i32.const 200) (i32.const 5)))
+      (call $ok ${openAt(250, 7, 9, 0)})
+      (call $ok (call $close (i32.load (i32.const 0))))
+      ${code(rmdir(K))}
+      (call $ok (call $unlink (i32.const 3) (i32.const 250) (i32.const 7)))
+      ${code(rmdir(K))}
+      ${code(rmdir(TMP))}
+      (call $print (i32.const 230) (i32.const 1))
+      (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
+      ${printFile(110, 5)}
+      ${printFile(170, 5)})
+  )`)
+  const bytes = module.emitBinary()
+  module.dispose()
+  return bytes
+})()
+
 /** The names in a buffer of WASI dirents. */
 function direntNames(bytes: Uint8Array): string[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -98,10 +193,10 @@ function direntNames(bytes: Uint8Array): string[] {
 
 interface Output { status?: string; checkpointRoot?: string; stdout?: string; cumulativeFuelUsed?: string; exitCode?: number; rejected?: string; commands?: unknown[] }
 
-async function setup() {
+async function setup(wasm = PROGRAM) {
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(PROGRAM, {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(wasm, {
     allowWasi: true, maxMemoryBytes: CAP, stackMemoryBytes: 64 * 1024,
   }), 'public')
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: CAP, maxFuel: 1_000_000 } as const
@@ -185,5 +280,40 @@ describe('a resident process\'s /tmp', () => {
     expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), CAP + 1]] })).toEqual(invalid)
     expect(await forge({ ...base, files: [['/e/x', 2 ** 30 + 1, casRef(blob.hash), 9]] })).toEqual(invalid)
     expect(await forge({ ...base, files: [['/d/x', 2 ** 30 + 1, casRef(blob.hash), 9]] }, [])).toEqual(invalid)
+  })
+})
+
+describe('renames and rmdirs in a resident process', () => {
+  // 0 ok, 2 EACCES, 28 EINVAL, 44 ENOENT, 54 ENOTDIR, 55 ENOTEMPTY, 75 EXDEV
+  const CODES = [0, 44, 75, 75, 0, 44, 0, 28, 55, 54, 0, 44, 0, 44, 55, 0, 2]
+
+  it('renames within /tmp and on the drive, never across them, and removes only empty directories', async () => {
+    const { run, cold } = await setup(RENAMES)
+    const first = await run()
+    expect(first).toMatchObject({ status: 'suspended' })
+    expect([...utf8(first.stdout!.split('|')[0]!)]).toEqual(CODES)
+    // The drive gets the renamed file alone: the old name, the directory made and removed, and the
+    // file made and removed in it stage nothing
+    const staged = JSON.stringify(first.commands ?? [])
+    expect(staged).toContain('"/n"')
+    for (const gone of ['"/m"', '"/k"', '"/k/x"']) expect(staged).not.toContain(gone)
+    // The renamed files, written through an open descriptor that followed the rename, come back
+    // on a restored replica as on this one
+    const warm = await run({ checkpointRoot: first.checkpointRoot!, deliveries: GO })
+    expect(warm).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect(warm.stdout!.endsWith('|hellohello')).toBe(true)
+    expect(await cold()({ checkpointRoot: first.checkpointRoot!, deliveries: GO })).toEqual(warm)
+  })
+
+  it('charges a run cut into fuel slices on restored replicas the same as one that never stopped', async () => {
+    const { run, cold } = await setup(RENAMES)
+    const whole = await run({ deliveries: GO })
+    expect(whole).toMatchObject({ status: 'exited', exitCode: 0 })
+    let state = await cold()({ deliveries: GO, quantumFuel: 40 })
+    let slices = 1
+    for (; state.status === 'suspended' && slices < 400; slices++) state = await cold()({ checkpointRoot: state.checkpointRoot!, quantumFuel: 40 })
+    expect(slices).toBeGreaterThan(3)
+    expect(state).toMatchObject({ status: 'exited', exitCode: 0 })
+    expect([state.stdout, state.cumulativeFuelUsed]).toEqual([whole.stdout, whole.cumulativeFuelUsed])
   })
 })

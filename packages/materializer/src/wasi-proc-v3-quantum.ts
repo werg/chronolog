@@ -748,7 +748,8 @@ interface QuantumVfs {
 
 interface QuantumFd {
   readonly kind: BuiltinFd | 'dir' | 'file'
-  readonly path: string
+  /** Where it is open: a rename moves it with its file. */
+  path: string
   data: Uint8Array
   /** A read-only `/pkg` file, read in place: its bytes are never copied into `data` or a checkpoint. */
   readonly reader?: BlobDagReader
@@ -777,6 +778,8 @@ const fdSize = (entry: QuantumFd): number => entry.reader?.byteLength ?? entry.d
 
 const ERRNO_NOTCAPABLE = 76
 const ERRNO_NOSPC = 51
+const ERRNO_NOTEMPTY = 55
+const ERRNO_XDEV = 75
 
 /**
  * A resident process's own `/tmp` (docs/WASI_PROCESSES.md#a-resident-processs-tmp): never on the
@@ -1183,6 +1186,48 @@ function buildQuantumWasiHost(init: {
     const parent = tmpStat(tmpParent(sub))
     return parent === null ? 44 : parent.kind !== 'dir' ? 54 : 0
   }
+  /** Whether the directory at `sub` holds anything. */
+  const tmpHasChildren = (sub: string): boolean => {
+    const prefix = sub === '/' ? '/' : sub + '/'
+    return [...tmp.dirs.keys(), ...tmp.files.keys()].some(path => path.startsWith(prefix))
+  }
+  /**
+   * POSIX rename within `/tmp`: a file replaces a file, a directory (its whole subtree, inodes and
+   * all) an empty directory. The `/tmp` root never moves.
+   */
+  const tmpRename = (from: string, to: string, fromFull: string, toFull: string): number => {
+    if (from === '/' || to === '/') return 2
+    const src = tmpStat(from)
+    if (src === null) return 44
+    const placed = tmpPlace(to)
+    if (placed !== 0) return placed
+    if (from === to) return 0
+    if (src.kind === 'dir' && to.startsWith(from + '/')) return 28
+    const dst = tmpStat(to)
+    if (src.kind === 'file') {
+      if (dst?.kind === 'dir') return 31
+      const file = tmp.files.get(from)!
+      if (dst !== null) {
+        tmpBytes -= dst.size ?? 0
+        detachFds(toFull)
+      }
+      tmp.files.delete(from)
+      tmp.files.set(to, file)
+    } else {
+      if (dst !== null && dst.kind !== 'dir') return 54
+      if (dst !== null && tmpHasChildren(to)) return ERRNO_NOTEMPTY
+      tmp.dirs.delete(to)
+      const moved = (path: string) => path === from || path.startsWith(from + '/')
+      for (const map of [tmp.dirs, tmp.files] as Map<string, unknown>[]) {
+        for (const [path, value] of [...map].filter(([path]) => moved(path))) {
+          map.delete(path)
+          map.set(to + path.slice(from.length), value)
+        }
+      }
+    }
+    moveFds(fromFull, toFull)
+    return 0
+  }
 
   let extUsed = init.state.ext !== undefined
   let fds = new Map<number, QuantumFd>([
@@ -1245,6 +1290,45 @@ function buildQuantumWasiHost(init: {
     const copyLen = Math.min(bytes.byteLength, outCap >>> 0)
     if (copyLen > 0) u8().set(bytes.subarray(0, copyLen), outPtr >>> 0)
     return bytes.byteLength
+  }
+
+  /** The names a drive directory lists (the committed ones read as this step's reads). */
+  const driveNames = (sub: string): string[] => {
+    const names = new Set<string>()
+    if (treeRoot !== null) {
+      const committedNames = getCommittedVfsChildren(cas, treeRoot, sub, partition, onMissingCas)
+      reads.pure = false
+      reads.dirs[sub] = digestStr(canonicalJson(committedNames))
+      for (const name of committedNames) names.add(name)
+    }
+    const prefix = sub === '/' ? '/' : sub + '/'
+    for (const path of [...overlay.keys(), ...overlayDirs, ...linked.keys(), ...linkedDirs]) {
+      const name = path.slice(prefix.length)
+      if (path.startsWith(prefix) && name && !name.includes('/')) names.add(name)
+    }
+    return [...names].sort()
+  }
+  /** Take the file at `sub` off the drive: a `delete` is staged when it was there before this step. */
+  const driveRemoveFile = (sub: string): void => {
+    overlay.delete(sub)
+    linked.delete(sub)
+    deleted.add(sub)
+    quantumWritten.delete(sub)
+    const wasPresent = treeRoot === null ? Object.hasOwn(init.state.overlayFiles, sub) : lookup(sub) !== null
+    if (wasPresent) quantumDeleted.add(sub)
+    flushedPaths.delete(sub)
+  }
+  const liveFds = (): Set<QuantumFd> => new Set([...fds.values(), ...mappedFiles.values()])
+  /** An open descriptor of a file removed or replaced keeps the bytes it has, apart from the tree. */
+  const detachFds = (full: string): void => {
+    for (const fd of liveFds()) if (fd.path === full) fd.detached = true
+  }
+  /** Descriptors open at `from` or below it follow it to `to`. */
+  const moveFds = (from: string, to: string): void => {
+    for (const fd of liveFds()) {
+      if (fd.path === from) fd.path = to
+      else if (fd.path.startsWith(from + '/')) fd.path = to + fd.path.slice(from.length)
+    }
   }
 
   const resolveRel = (dirFd: number, ptr: number, len: number): string | null => {
@@ -1996,10 +2080,7 @@ function buildQuantumWasiHost(init: {
         if (entry.kind === 'dir') return 31
         tmpBytes -= entry.size ?? 0
         tmp.files.delete(inTmp)
-        // An open descriptor keeps the bytes it has, apart from /tmp
-        for (const fd of fds.values()) {
-          if (fd.path === full) fd.detached = true
-        }
+        detachFds(full)
         return 0
       }
       if (!allowed(full)) return ERRNO_NOTCAPABLE
@@ -2008,16 +2089,78 @@ function buildQuantumWasiHost(init: {
       const entry = stat(sub)
       if (entry === null) return 44
       if (entry.kind === 'dir') return 31
-      overlay.delete(sub)
-      linked.delete(sub)
-      deleted.add(sub)
-      quantumWritten.delete(sub)
-      const wasPresent = treeRoot === null ? Object.hasOwn(init.state.overlayFiles, sub) : lookup(sub) !== null
-      if (wasPresent) quantumDeleted.add(sub)
-      flushedPaths.delete(sub)
-      for (const fd of fds.values()) {
-        if (fd.path === full) fd.detached = true
+      driveRemoveFile(sub)
+      detachFds(full)
+      return 0
+    },
+    path_remove_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
+      const full = resolveRel(dirFd, pathPtr, pathLen)
+      if (full === null) return 28
+      const inTmp = tmpSub(full)
+      if (inTmp !== null) {
+        if (inTmp === '/') return 2
+        const entry = tmpStat(inTmp)
+        if (entry === null) return 44
+        if (entry.kind !== 'dir') return 54
+        if (tmpHasChildren(inTmp)) return ERRNO_NOTEMPTY
+        tmp.dirs.delete(inTmp)
+        return 0
       }
+      if (!allowed(full)) return ERRNO_NOTCAPABLE
+      const sub = stripMnt(full)
+      if (sub === null) return 69
+      if (sub === '/') return 2
+      const entry = stat(sub)
+      if (entry === null) return 44
+      if (entry.kind !== 'dir') return 54
+      // Children outside a narrowed scope count too: the directory is not empty
+      const prefix = sub + '/'
+      if (driveNames(sub).some(name => stat(prefix + name) !== null)) return ERRNO_NOTEMPTY
+      overlayDirs.delete(sub)
+      quantumDirs.delete(sub)
+      linkedDirs.delete(sub)
+      deleted.add(sub)
+      const wasPresent = treeRoot === null ? (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null
+      if (wasPresent) quantumDeleted.add(sub)
+      return 0
+    },
+    // As in a one-shot run, a rename on the drive moves one file (a directory gets ENOSYS), and
+    // none crosses between `/tmp` and the drive (EXDEV: the caller copies).
+    path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
+      const from = resolveRel(oldFd, oldPtr, oldLen)
+      const to = resolveRel(newFd, newPtr, newLen)
+      if (from === null || to === null) return 28
+      const fromTmp = tmpSub(from)
+      const toTmp = tmpSub(to)
+      if ((fromTmp === null) !== (toTmp === null)) return ERRNO_XDEV
+      if (fromTmp !== null && toTmp !== null) return tmpRename(fromTmp, toTmp, from, to)
+      if (!allowed(from) || !allowed(to)) return ERRNO_NOTCAPABLE
+      const fromSub = stripMnt(from)
+      const toSub = stripMnt(to)
+      if (fromSub === null || toSub === null) return 69
+      if (fromSub === '/' || toSub === '/') return 2
+      const src = stat(fromSub)
+      if (src === null) return 44
+      if (src.kind !== 'file') return 52
+      const dst = stat(toSub)
+      if (dst?.kind === 'dir') return 31
+      const parent = toSub.slice(0, toSub.lastIndexOf('/')) || '/'
+      if (dst === null && allowed(mountPath(parent))) {
+        const entry = stat(parent)
+        if (entry === null) return 44
+        if (entry.kind !== 'dir') return 54
+      }
+      if (fromSub === toSub) return 0
+      const bytes = readFile(from)!
+      detachFds(to)
+      driveRemoveFile(fromSub)
+      overlay.set(toSub, bytes)
+      quantumWritten.set(toSub, bytes)
+      quantumDeleted.delete(toSub)
+      deleted.delete(toSub)
+      linked.delete(toSub)
+      if (treeRoot === null) flushedPaths.add(toSub)
+      moveFds(from, to)
       return 0
     },
     fd_readdir: (fd: number, bufPtr: number, bufLen: number, cookie: bigint, outUsedPtr: number) => {
@@ -2046,19 +2189,8 @@ function buildQuantumWasiHost(init: {
         items.set('tmp', { kind: 'dir', path: '/', ino: TMP_ROOT_INO })
       } else {
         if (stat(sub)?.kind !== 'dir') return 44
-        const names = new Set<string>()
-        if (treeRoot !== null) {
-          const committedNames = getCommittedVfsChildren(cas, treeRoot, sub, partition, onMissingCas)
-          reads.pure = false
-          reads.dirs[sub] = digestStr(canonicalJson(committedNames))
-          for (const name of committedNames) names.add(name)
-        }
         const prefix = sub === '/' ? '/' : sub + '/'
-        for (const path of [...overlay.keys(), ...overlayDirs, ...linked.keys(), ...linkedDirs]) {
-          const name = path.slice(prefix.length)
-          if (path.startsWith(prefix) && name && !name.includes('/')) names.add(name)
-        }
-        for (const name of [...names].sort()) {
+        for (const name of driveNames(sub)) {
           const path = prefix + name
           if (!allowed(mountPath(path))) continue
           const child = stat(path)
@@ -2206,11 +2338,13 @@ function buildQuantumWasiHost(init: {
       else if (entry.kind !== 'dir') return { error: 'link:not_a_directory' }
       else break
     }
-    for (const p of missing) linkedDirs.add(p)
+    // A directory removed earlier in the step is made again
+    const makeDir = (p: string) => { linkedDirs.add(p); deleted.delete(p) }
+    for (const p of missing) makeDir(p)
     const group = links.push(base) - 1
     for (const file of files) {
       const target = `${base}/${file.path}`
-      for (let at = target.indexOf('/', base.length + 1); at > 0; at = target.indexOf('/', at + 1)) linkedDirs.add(target.slice(0, at))
+      for (let at = target.indexOf('/', base.length + 1); at > 0; at = target.indexOf('/', at + 1)) makeDir(target.slice(0, at))
       overlay.delete(target)
       quantumWritten.delete(target)
       deleted.delete(target)
@@ -2408,7 +2542,10 @@ function buildQuantumWasiHost(init: {
       const scopes = init.vfsAllow?.map(stripMnt).filter((r): r is string => r !== null)
       const written = [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([p, bytes]) => [p, bytes, 0o644] as const)
       const { trees, writes } = stageDriveFiles(written, scopes, blobs)
-      for (const p of [...quantumDeleted].sort()) cmds.push({ command: 'delete', arguments: { path: p } })
+      // Deepest first, as a one-shot run stages them: a removed directory's files go before it
+      for (const p of [...quantumDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
+        cmds.push({ command: 'delete', arguments: { path: p } })
+      }
       // A writeTree makes the directories above its files: a mkdir of one of them is not staged.
       const made = driveTreeDirs([...linkTrees, ...trees])
       for (const p of [...quantumDirs].sort()) if (!made.has(p)) cmds.push({ command: 'mkdir', arguments: { path: p } })

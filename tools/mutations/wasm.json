@@ -1750,5 +1750,133 @@
     "replace": "    true\n",
     "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
     "test": "refuses a checkpoint whose /tmp is malformed or holds more than the cap"
+  },
+  {
+    "id": "wasm-rename-crosses-tmp-and-drive",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if ((fromTmp === null) !== (toTmp === null)) return ERRNO_XDEV\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "renames within /tmp and on the drive, never across them, and removes only empty directories"
+  },
+  {
+    "id": "wasm-tmp-rename-leaves-subtree",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      const moved = (path: string) => path === from || path.startsWith(from + '/')\n",
+    "replace": "      const moved = (path: string) => path === from\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "renames within /tmp and on the drive, never across them, and removes only empty directories"
+  },
+  {
+    "id": "wasm-tmp-rename-into-itself",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    if (src.kind === 'dir' && to.startsWith(from + '/')) return 28\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "renames within /tmp and on the drive, never across them, and removes only empty directories"
+  },
+  {
+    "id": "wasm-tmp-rename-fds-stay",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    moveFds(fromFull, toFull)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "renames within /tmp and on the drive, never across them, and removes only empty directories"
+  },
+  {
+    "id": "wasm-tmp-rmdir-not-empty",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (tmpHasChildren(inTmp)) return ERRNO_NOTEMPTY\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "renames within /tmp and on the drive, never across them, and removes only empty directories"
+  },
+  {
+    "id": "wasm-tmp-rmdir-root",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (inTmp === '/') return 2\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "renames within /tmp and on the drive, never across them, and removes only empty directories"
+  },
+  {
+    "id": "wasm-drive-rmdir-not-empty",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (driveNames(sub).some(name => stat(prefix + name) !== null)) return ERRNO_NOTEMPTY\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+  },
+  {
+    "id": "wasm-drive-rmdir-unstaged",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      const wasPresent = treeRoot === null ? (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null\n",
+    "replace": "      const wasPresent = false\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+  },
+  {
+    "id": "wasm-drive-rename-keeps-old",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      driveRemoveFile(fromSub)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+  },
+  {
+    "id": "wasm-drive-rename-unstaged",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      quantumWritten.set(toSub, bytes)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+  },
+  {
+    "id": "wasm-drive-rename-directory",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (src.kind !== 'file') return 52\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+  },
+  {
+    "id": "wasm-drive-deletes-parent-first",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      for (const p of [...quantumDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {\n",
+    "replace": "      for (const p of [...quantumDeleted].sort()) {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+  },
+  {
+    "id": "wasm-drive-rename-outside-scope",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (!allowed(from) || !allowed(to)) return ERRNO_NOTCAPABLE\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "rejects disallowed path operations in the suspended quantum"
+  },
+  {
+    "id": "wasm-drive-rmdir-outside-scope",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (!allowed(full)) return ERRNO_NOTCAPABLE\n      const sub = stripMnt(full)\n      if (sub === null) return 69\n      if (sub === '/') return 2\n",
+    "replace": "      const sub = stripMnt(full)\n      if (sub === null) return 69\n      if (sub === '/') return 2\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "rejects disallowed path operations in the suspended quantum"
+  },
+  {
+    "id": "wasm-link-into-removed-directory",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    const makeDir = (p: string) => { linkedDirs.add(p); deleted.delete(p) }\n",
+    "replace": "    const makeDir = (p: string) => { linkedDirs.add(p) }\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a linked file, counts linked files as a directory's entries, and links into a directory removed in the step"
+  },
+  {
+    "id": "wasm-drive-rmdir-ignores-linked",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    for (const path of [...overlay.keys(), ...overlayDirs, ...linked.keys(), ...linkedDirs]) {\n",
+    "replace": "    for (const path of [...overlay.keys(), ...overlayDirs]) {\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a linked file, counts linked files as a directory's entries, and links into a directory removed in the step"
   }
 ]

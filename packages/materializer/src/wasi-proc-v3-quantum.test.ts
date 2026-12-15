@@ -43,6 +43,8 @@ async function fixture(body: string, partition: 'public' | 'private' = 'public',
     (import "wasi_snapshot_preview1" "fd_readdir" (func $dir (param i32 i32 i32 i64 i32) (result i32)))
     (import "wasi_snapshot_preview1" "path_create_directory" (func $mkdir (param i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
     (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
     (import "chronolog_proc" "user_lookup" (func $user (param i32 i32 i32 i32 i32) (result i32)))
     (import "chronolog_proc" "last_out_len" (func $last_len (result i32)))
@@ -50,6 +52,8 @@ async function fixture(body: string, partition: 'public' | 'private' = 'public',
     (memory (export "memory") 1)
     (data (i32.const 64) "/mnt/note/a")
     (data (i32.const 80) "/mnt/note/new")
+    (data (i32.const 96) "/mnt/note/b")
+    (data (i32.const 112) "/mnt/note")
     (func (export "_start") ${body})
   )`)
   const bytes = wasm.emitBinary()
@@ -200,6 +204,8 @@ it.each(['suspended', 'exited'] as const)('rejects disallowed path operations in
     ${check('(call $dir (i32.const 3) (i32.const 256) (i32.const 64) (i64.const 0) (i32.const 16))', 76)}
     ${check('(call $mkdir (i32.const 3) (i32.const 80) (i32.const 13))', 76)}
     ${check('(call $unlink (i32.const 3) (i32.const 64) (i32.const 11))', 76)}
+    ${check('(call $rename (i32.const 3) (i32.const 64) (i32.const 11) (i32.const 3) (i32.const 80) (i32.const 13))', 76)}
+    ${check('(call $rmdir (i32.const 3) (i32.const 112) (i32.const 9))', 76)}
     ${status === 'suspended' ? wait : ''}
   `)
   const result = await run(drive('A'), { vfsAllow: ['/mnt/allowed'] })
@@ -232,6 +238,38 @@ it('returns stat and dirent metadata, stages mkdir and unlink, and hides deleted
   expect(result.reads).toMatchObject({ entries: { '/note/new': null }, dirs: { '/note': expect.any(String) }, pure: false })
   expect(await validateWasiProcV3Reads(cas, 'public', { drive: mounted }, result.reads as unknown as JsonValue)).toBe(true)
   expect(await validateWasiProcV3Reads(cas, 'public', { drive: drive('B') }, result.reads as unknown as JsonValue)).toBe(false)
+})
+
+it('renames a committed drive file as a delete and a write, and removes a directory only once it is empty', async () => {
+  const rename = (from: number, to: number) => `(call $rename (i32.const 3) (i32.const ${from}) (i32.const 11) (i32.const 3) (i32.const ${to}) (i32.const 11))`
+  const rmdir = '(call $rmdir (i32.const 3) (i32.const 112) (i32.const 9))'
+  const { drive, run } = await fixture(`
+    ${check(rmdir, 55)}
+    ${check(rename(64, 96))}
+    ${check('(call $stat (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 11) (i32.const 256))', 44)}
+    ${check(rename(64, 96), 44)}
+    ${check(rmdir, 55)}
+    ${check('(call $rename (i32.const 3) (i32.const 112) (i32.const 9) (i32.const 3) (i32.const 80) (i32.const 13))', 52)}
+    ${wait}
+  `)
+  const result = await run(drive('A'), { vfsAllow: ['/mnt/note'] })
+  expect(result.output).toMatchObject({ status: 'suspended', commands: [
+    { command: 'delete', arguments: { path: '/note/a' } },
+    { command: 'writeFile', arguments: { path: '/note/b', base64: 'QQ==', mode: 0o644 } },
+  ] })
+  // Emptied, the committed directory is removed: its delete is staged after its file's, which a
+  // delete of the directory first would leave missing
+  const emptied = await fixture(`
+    ${check('(call $unlink (i32.const 3) (i32.const 64) (i32.const 11))')}
+    ${check(rmdir)}
+    ${check('(call $stat (i32.const 3) (i32.const 0) (i32.const 112) (i32.const 9) (i32.const 256))', 44)}
+    ${check(rmdir, 44)}
+    ${wait}
+  `)
+  expect((await emptied.run(emptied.drive('A'), { vfsAllow: ['/mnt/note'] })).output).toMatchObject({ status: 'suspended', commands: [
+    { command: 'delete', arguments: { path: '/note/a' } },
+    { command: 'delete', arguments: { path: '/note' } },
+  ] })
 })
 
 for (const initial of ['initialized', 'empty']) {
@@ -665,7 +703,9 @@ it('refuses /dev/chronolog calls a program may not make, and charges each reques
 // A `link` request, its answer on stdout, then (with `readBack`) the bytes of a linked file read
 // back, and a wait, so the step ends suspended with what it staged. With `later`, the file is read
 // after the wait, in the next step, from the drive the first step's writes made.
-function linkGuest(request: string, readBack: string | null, later = false): Uint8Array {
+// `extra` adds data, and calls before the request and after the read back.
+function linkGuest(request: string, readBack: string | null, later = false,
+  extra: { data?: string; before?: string; after?: string } = {}): Uint8Array {
   const bytes = utf8(request)
   const hex = (b: Uint8Array) => Array.from(b, x => `\\${x.toString(16).padStart(2, '0')}`).join('')
   const back = readBack === null ? '' : `
@@ -677,13 +717,20 @@ function linkGuest(request: string, readBack: string | null, later = false): Uin
     (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
     (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_remove_directory" (func $rmdir (param i32 i32 i32) (result i32)))
     (import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))
     (memory (export "memory") 1)
     (data (i32.const 100) "dev/chronolog")
     (data (i32.const 200) "${hex(utf8(readBack ?? ''))}")
     (data (i32.const 1024) "${hex(bytes)}")
+    ${extra.data ?? ''}
     (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func $is (param $rc i32) (param $want i32) (if (i32.ne (local.get $rc) (local.get $want)) (then (unreachable))))
     (func (export "_start") (local $n i32)
+      ${extra.before ?? ''}
       (call $ok ${openAt(100, 13, 0, 0)})
       (i32.store (i32.const 8) (i32.const 1024)) (i32.store (i32.const 12) (i32.const ${bytes.byteLength}))
       (call $ok (call $write (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
@@ -691,6 +738,7 @@ function linkGuest(request: string, readBack: string | null, later = false): Uin
       (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 24)))
       (local.set $n (i32.load (i32.const 24)))
       ${later ? '(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))' : ''}${back}
+      ${extra.after ?? ''}
       (i32.store (i32.const 8) (i32.const 4096)) (i32.store (i32.const 12) (local.get $n))
       (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 24)))
       ${later ? '' : '(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))'})
@@ -734,6 +782,41 @@ it('links a package directory onto the drive by reference: readable at once, sta
   const once = await deviceDescriptors(cas, deviceGuest(link('/pkg/wheels/pkg', '/mnt/note/site')))
   expect((await executeWasiProcV3({ cas, descriptor: { ...once.oneShot, packages: { wheels: tree.ref } }, inputs: {}, context: { drive: drive('A') }, partition: 'public' })).output)
     .toMatchObject({ exitCode: 0, stdout: `${JSON.stringify({ error: 'chronolog:unavailable' })}\n` })
+})
+
+it('renames a linked file, counts linked files as a directory\'s entries, and links into a directory removed in the step', async () => {
+  // pip's atomic install (a temporary name renamed over a file in a directory a link made) and its
+  // rmtree, removedirs and rollback, on files linked in the same step
+  const { cas, drive } = await fixture('')
+  const big = new Uint8Array(20_000).map((_, i) => i & 0xff)
+  const tree = await putTreeDag(cas, { 'pkg/a.py': utf8('print(1)'), 'pkg/sub/b.so': big }, 'public')
+  const request = `${JSON.stringify({ call: 'link', request: { from: '/pkg/wheels/pkg', to: '/mnt/note/site' } })}\n`
+  const step = async (extra: Parameters<typeof linkGuest>[3]) => {
+    const d = await deviceDescriptors(cas, linkGuest(request, null, false, extra))
+    return (await executeWasiProcV3({
+      cas, descriptor: { ...d.resident, packages: { wheels: tree.ref } }, context: { drive: drive('A') }, partition: 'public',
+      inputs: { quantum: { entry: '_start', quantumFuel: 50_000, vfsAllow: ['/mnt/note'] } },
+    })).output as { status?: string; stdout?: string; commands?: unknown[] }
+  }
+  const data = `(data (i32.const 300) "mnt/note/site/a.py") (data (i32.const 330) "mnt/note/site/RECORD")
+    (data (i32.const 360) "mnt/note/site/sub") (data (i32.const 380) "mnt/note/a") (data (i32.const 400) "mnt/note")`
+  const rename = '(call $rename (i32.const 3) (i32.const 300) (i32.const 18) (i32.const 3) (i32.const 330) (i32.const 20))'
+  const rmdir = (at: number, length: number) => `(call $rmdir (i32.const 3) (i32.const ${at}) (i32.const ${length}))`
+  const stat = (at: number, length: number) => `(call $stat (i32.const 3) (i32.const 0) (i32.const ${at}) (i32.const ${length}) (i32.const 512))`
+  // The renamed file leaves the link's tree; the directory holding only a linked file is not empty
+  const files = driveFileList([['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])
+  expect(await step({ data, after: `(call $ok ${rename}) (call $is ${rmdir(360, 17)} (i32.const 55)) (call $is ${stat(300, 18)} (i32.const 44))` }))
+    .toMatchObject({ status: 'suspended', commands: [
+      { command: 'writeTree', arguments: { path: '/note/site', tree: casRef(computeBlobDagHash(files)) } },
+      { command: 'writeFile', arguments: { path: '/note/site/RECORD', base64: bytesToBase64(utf8('print(1)')), mode: 0o644 } },
+    ] })
+  // A link into a directory removed earlier in the step makes it again
+  expect(await step({ data, before: `(call $ok (call $unlink (i32.const 3) (i32.const 380) (i32.const 10))) (call $ok ${rmdir(400, 8)})`, after: `(call $ok ${stat(400, 8)})` }))
+    .toMatchObject({ status: 'suspended', commands: [
+      { command: 'delete', arguments: { path: '/note/a' } },
+      { command: 'delete', arguments: { path: '/note' } },
+      { command: 'writeTree', arguments: { path: '/note/site', tree: expect.any(String) } },
+    ] })
 })
 
 it('applies a link with the step that made it, and the next step reads the files from the drive', async context => {

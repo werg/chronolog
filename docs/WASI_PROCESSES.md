@@ -438,6 +438,29 @@ it past that answers `NOSPC` and writes nothing. A process whose environment nam
 `HOME=/tmp`, so a program that keeps files under `~` (IPython's profile directory, pip's cache)
 finds a writable home that never reaches the drive.
 
+### Renaming and removing directories in a resident process
+
+A resident process renames (`path_rename`) and removes empty directories (`path_remove_directory`)
+as POSIX does, so pip's atomic installs (a temporary file renamed over `RECORD`) and its temporary
+directories' cleanup work:
+
+- In `/tmp`, a rename moves a file over a missing path or a file, and a directory, with
+  everything below it and their inodes, over a missing path or an empty directory. A directory
+  moved below itself answers `INVAL`, and the `/tmp` root never moves or goes (`ACCES`).
+- On the drive, as in a one-shot run, a rename moves one file. The step stages it as a `delete` of
+  the old path (when it was there before the step) and a write of the new one. It moves a file
+  linked in the step too, which then leaves its link's `writeTree`. A directory answers `NOSYS`:
+  Python's `shutil.move` then copies the tree and removes the old one.
+- A rename never crosses between `/tmp` and the drive. It answers `XDEV`, and `shutil.move` copies
+  the file instead.
+- A descriptor open on a renamed file, or on one below a renamed directory, follows it. One open
+  on the file a rename replaces keeps its bytes but no longer writes to the tree.
+- `rmdir` answers `NOTEMPTY` for a directory that lists anything: committed entries, files
+  written or linked in the step, and entries outside a narrowed `vfsAllow` all count. On the
+  drive it stages a `delete` of a directory that was there before the step. Deletes are staged
+  deepest first, as in a one-shot run, so a directory's files go before it. A `link` or `mkdir`
+  into a directory removed earlier in the step makes it again.
+
 ## Images: packages many descriptors share
 
 A descriptor may name an **image** (`image: casRef`, stored with `putWasiImage`): one node
