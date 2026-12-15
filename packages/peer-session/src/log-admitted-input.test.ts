@@ -73,7 +73,8 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     for (const [name, identity, store] of [['bob reopened', page.bob, page.bobStore], ['ada reopened', page.owner, page.ownerStore],
       ['cold', createLogIdentity(), new MemoryBytesStore()]] as const) {
       const app = await open(page.genesis, identity, page.host, store)
-      await app.sync()
+      // A new device's sync does not wait for its checkpoint (f233630c): read once it holds what the log held
+      await app.caughtUp()
       seen[name] = await inbox(app, 'bob-fork')
       await app.close()
     }
