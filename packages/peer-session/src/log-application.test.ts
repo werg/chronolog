@@ -441,6 +441,12 @@ describe('final outcomes', () => {
     await new Promise(resolve => setTimeout(resolve, 1_300))
     app.setOnline(true)
     await app.sync()
+    // A late offline fact can be reissued on a timer in the next open
+    // window. Establish the order asserted below before the peer writes.
+    const late = (await app.operations.get('offline-op'))!
+    expect(await Promise.race([late.finalized(), new Promise(resolve => setTimeout(() => resolve('timed out'), 20_000))])).toMatchObject({ outcome: 'accepted' })
+    expect((await late.inspect()).finalized).toBe(true)
+    expect((await (await app.operations.get('earlier-op'))!.finalized()).outcome).toBe('accepted')
     // Back online, the device admits another, which writes, edits and deletes
     const peer = createLogIdentity()
     await app.admitMember({ principalHex: peer.publicKeyHex, role: 'writer' })
@@ -455,11 +461,10 @@ describe('final outcomes', () => {
     const settled = await Promise.race([again!.finalized(), new Promise(resolve => setTimeout(() => resolve('timed out'), 20_000))])
     expect(settled).toMatchObject({ outcome: 'accepted' })
     expect((await again!.inspect()).finalized).toBe(true)
-    const late = (await app.operations.get('offline-op'))!
-    expect(await Promise.race([late.finalized(), new Promise(resolve => setTimeout(() => resolve('timed out'), 20_000))])).toMatchObject({ outcome: 'accepted' })
-    expect((await late.inspect()).finalized).toBe(true)
-    expect((await (await app.operations.get('earlier-op'))!.finalized()).outcome).toBe('accepted')
-    expect(await app.query('notes', null)).toEqual(['earlier', 'online', 'offline', 'peer'])
+    const expected = ['earlier', 'online', 'offline', 'peer']
+    expect(await app.query('notes', null)).toEqual(expected)
+    await other.caughtUp()
+    expect(await other.query('notes', null)).toEqual(expected)
     await other.close()
     await app.close()
   }, 90_000)
