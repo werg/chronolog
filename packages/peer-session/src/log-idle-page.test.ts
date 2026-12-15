@@ -14,6 +14,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
+import { LOG_CHANGED_SIGNAL, noticeTag } from './log-session-wire-limits.js'
 
 const MEMBERS = 3
 const IDLE_MINUTES = 10
@@ -152,4 +153,47 @@ describe('an idle page', () => {
 
     for (const app of apps) { const closing = app.close(); await advance(100); await closing }
   }, 600_000)
+
+  it('a member no link reaches syncs for a change notice only when it names an entry the member does not hold', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), member = createLogIdentity()
+    const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
+    await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer' })
+    // The service's notices are kept here and handed to the member by the test, one at a time
+    const notices: RelayedSignal[] = []
+    service.signalListener = (_logId, signal) => { if (signal.topic === LOG_CHANGED_SIGNAL) notices.push(signal) }
+    const watchers: Watchers = new Set()
+    const calls = new Map<string, number>()
+    const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+    const app = await LogApplicationSession.open({ genesis, identity: member, host: meteredHost(service, watchers, calls, { open: 0 }), store: new MemoryBytesStore(), syncIntervalMs: 600_000 })
+    try {
+      for (let i = 0; i < 250 && watchers.size === 0; i++) await sleep(20)
+      const [watcher] = watchers
+      expect(watcher).toBeDefined()
+      const pulls = () => calls.get('pullAfter') ?? 0
+      notices.length = 0
+      await app.write('feed', 'add', 'mine')
+      await app.sync()
+      await sleep(50)
+      // The notices of its own write: what they name, it holds (the submit's acknowledgement brought it)
+      const own = notices.filter(n => Array.isArray((n.payload as { entries?: unknown } | null)?.entries) && (n.payload as { entries: unknown[] }).entries.length > 0)
+      expect(own.length).toBeGreaterThan(0)
+      expect(own.every(n => (n.payload as { statements?: boolean }).statements !== true)).toBe(true)
+      const before = pulls()
+      watcher!.push(own)
+      await sleep(300)
+      expect(pulls()).toBe(before)
+      // A notice naming an entry it does not hold: it syncs
+      watcher!.push([{ ...own.at(-1)!, payload: { ...(own.at(-1)!.payload as object), entries: [noticeTag(genesis.logId, 'feed', 'f'.repeat(64))] } }])
+      for (let i = 0; i < 100 && pulls() === before; i++) await sleep(20)
+      expect(pulls()).toBeGreaterThan(before)
+    } finally {
+      await app.close()
+    }
+  }, 60_000)
 })

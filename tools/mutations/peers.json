@@ -82,7 +82,7 @@
   {
     "id": "peers-linked-pulls-on-every-notice",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "    if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }",
+    "find": "    if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#heardUnlinked(notice, named); return }",
     "replace": "    this.#kick(0); return",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a linked member skips the sync a change notice asks for when links carried the change, not when the writer is outside the mesh"
@@ -1638,5 +1638,21 @@
     "replace": "    return this.#admit(frame, source, unchecked.issuedAtMs)",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "devices whose clocks are up to the request freshness apart link, see each other's presence and take each other's signals, over the relay and the links"
+  },
+  {
+    "id": "peers-unlinked-syncs-for-held-notice",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      else this.#emitStatus()\n",
+    "replace": "      else this.#kick(0)\n",
+    "suite": "packages/peer-session/src/log-idle-page.test.ts",
+    "test": "a member no link reaches syncs for a change notice only when it names an entry the member does not hold"
+  },
+  {
+    "id": "peers-unlinked-skips-unheld-notice",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (lacking()) this.#kick(0)\n",
+    "replace": "      if (!lacking()) this.#kick(0)\n",
+    "suite": "packages/peer-session/src/log-idle-page.test.ts",
+    "test": "a member no link reaches syncs for a change notice only when it names an entry the member does not hold"
   }
 ]

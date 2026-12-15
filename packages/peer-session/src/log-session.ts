@@ -1788,6 +1788,26 @@ export class LogSession {
 
   #authorityPull: Promise<void> = Promise.resolve()
 
+  /** This device's authority submissions under way, each until the pull that brings it back in ended. */
+  readonly #authorityWrites = new Set<Promise<unknown>>()
+
+  #trackAuthorityWrite<T>(write: Promise<T>): Promise<T> {
+    const settled = write.then(() => undefined, () => undefined)
+    this.#authorityWrites.add(settled)
+    void settled.then(() => { this.#authorityWrites.delete(settled) })
+    return write
+  }
+
+  /**
+   * Resolves once this device's authority submissions and authority pulls under way have ended:
+   * the entries they bring in are then held (`holdsTag`). A change notice can arrive while its own
+   * write is still coming back; this says when to look again.
+   */
+  async ownWritesSettled(): Promise<void> {
+    await Promise.all([...this.#authorityWrites])
+    await this.#authorityPull
+  }
+
   #pullAuthorityNow(): Promise<number> {
     return pullAuthorityNow(this.#authorityAccess)
   }
@@ -2793,9 +2813,12 @@ export class LogSession {
     this.#assertOpen()
     if (!this.host) throw new Error('SESSION_NO_HOST')
     const fact = createAuthorityFact({ logId: this.logId, author, authorTimeMs: this.#authorNow(AUTHORITY_DOMAIN), assertions })
-    const res = await this.host.submitAuthorityFact(this.logId, fact)
-    if (res.ok) await this.#pullAuthority()
-    return res
+    const host = this.host
+    return this.#trackAuthorityWrite((async () => {
+      const res = await host.submitAuthorityFact(this.logId, fact)
+      if (res.ok) await this.#pullAuthority()
+      return res
+    })())
   }
 
   /** Store lockboxes of started epochs on the host (members sealing keys for other members). */
@@ -2869,11 +2892,15 @@ export class LogSession {
     } else {
       // A request stays within LOG_BATCH_BYTES: the fact takes the lockboxes that fit, the rest follow it
       const [first = [], ...rest] = lockboxChunks(options?.lockboxes ?? [], LOG_BATCH_BYTES - encodeLogWire(fact).length)
-      res = await this.host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
-      if (res.ok) {
-        for (const chunk of rest) await this.#storeLockboxChunk(chunk)
-        await this.#pullAuthority()
-      }
+      const host = this.host
+      res = await this.#trackAuthorityWrite((async () => {
+        const submitted = await host.submitAuthorityFact(this.logId, fact, first.length > 0 ? { lockboxes: first } : undefined)
+        if (submitted.ok) {
+          for (const chunk of rest) await this.#storeLockboxChunk(chunk)
+          await this.#pullAuthority()
+        }
+        return submitted
+      })())
     }
     // A refused fact starts nothing: its keys are no epoch's
     if (!res.ok) for (const s of starting) this.#startingKeys.delete(s.commitment)

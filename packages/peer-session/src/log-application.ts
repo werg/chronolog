@@ -4394,8 +4394,8 @@ export class LogApplicationSession {
    * of the log's anchor statements always syncs: the sync signs and hands in what it owes.
    */
   #heardChange(notice: unknown): void {
-    if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#kick(0); return }
     const named = noticeTags(notice)
+    if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#heardUnlinked(notice, named); return }
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
     if (isRecordLike(notice) && notice.lockboxes === true && this.#missingKeys().length > 0) { this.#kick(0); return }
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
@@ -4421,6 +4421,27 @@ export class LogApplicationSession {
       this.#kick(this.#changeSyncAt - now)
     }, CHANGE_LINK_GRACE_MS)
     ;(check as { unref?: () => void }).unref?.()
+  }
+
+  /**
+   * A change notice to a member no link reaches (or one that signs statements): it syncs at once,
+   * unless the notice names only entries this member holds. Its own writes come back that way: the
+   * submit's acknowledgement and the authority pull after it bring them in, so a sync would pull
+   * nothing. A notice that names its entries in part (`null`), flags statements, or flags lockboxes
+   * while this member lacks a key still syncs at once; one that names an entry this member does
+   * not hold once its own submissions under way have ended syncs then.
+   */
+  #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null): void {
+    const flagged = isRecordLike(notice) && (notice.statements === true || (notice.lockboxes === true && this.#missingKeys().length > 0))
+    if (this.session.signsAnchors || flagged || named === null) { this.#kick(0); return }
+    const lacking = () => named.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))
+    void Promise.all([this.#syncing, this.session.ownWritesSettled()]).catch(() => undefined).then(() => {
+      if (this.#closed) return
+      if (lacking()) this.#kick(0)
+      // What a sync would show of its own writes shows now: an authority they advanced (who may
+      // signal, whom to link) and the status
+      else this.#emitStatus()
+    })
   }
 
   /** The wait before the next signal stream after `failures` failed or dropped ones in a row (`SIGNAL_STREAM_RETRY_*`). */
