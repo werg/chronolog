@@ -1,3 +1,4 @@
+import { hexToBytes } from '@chronolog/canonical'
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
@@ -89,6 +90,17 @@ function maxLocals(program: WasmContinuationProgram): number {
 }
 
 describe('resumable compiler', () => {
+  it('preserves both values of a numeric tuple temporary and still rejects a reference local', async () => {
+    // A block returns (7, 8n). Save the i64 and trap if either value differs.
+    // Binaryen represents the stack across local.set as a tuple temporary.
+    const bytes = hexToBytes('0061736d010000000109026000006000027f7e03020100070a01065f737461727400000a1f011d01017e0201410742080b21004107470440000b20004208520440000b0b')
+    const options = { ...limits, polls: 'io+fuel' } as const
+    const run = compileWasmContinuation(bytes, options).then(processOf).then(step => step({}))
+    await expect(run).resolves.toMatchObject({ status: 'exited' })
+    const ref = wasmFromText('(module (func (export "_start") (local externref) (drop (local.get 0))))')
+    await expect(compileWasmContinuation(ref, options)).rejects.toThrow('reference_or_vector_value')
+  })
+
   it('stops a polls:io program only where a read would block, and makes the read again once resumed', async () => {
     const io = await compileWasmContinuation(ECHO, { ...limits, polls: 'io' })
     expect(io.profile).toMatchObject({ polls: 'io', optimize: 'fast' })

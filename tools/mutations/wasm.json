@@ -272,6 +272,14 @@
     "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
   },
   {
+    "id": "wasm-tuple-as-scalar",
+    "source": "packages/materializer/src/wasm-continuation-compiler.ts",
+    "find": "info.vars.forEach(numericTypes)",
+    "replace": "info.vars.forEach(numeric)",
+    "suite": "packages/materializer/src/wasm-continuation-compiler.test.ts",
+    "test": "preserves both values of a numeric tuple temporary and still rejects a reference local"
+  },
+  {
     "id": "wasm-slices-no-loop-stop",
     "source": "packages/materializer/src/wasm-continuation-compiler.ts",
     "find": "api('LoopSetBody', expression, current.slicing ? module.block(null, [sliceStop(), body], binaryen.auto) : body)",

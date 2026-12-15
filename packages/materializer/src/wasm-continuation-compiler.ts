@@ -345,7 +345,9 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
         const allowedLink = info.module === 'env' && (side || (dynamic && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, info.base ?? '')))
         if (!allowedWasiMod && !allowedLink) reject('host_import')
       }
-      numericTypes(info.params); numericTypes(info.results); info.vars.forEach(numeric)
+      numericTypes(info.params); numericTypes(info.results)
+      // Binaryen can introduce tuple locals for multivalue blocks. Validate each component.
+      info.vars.forEach(numericTypes)
     }
     for (let i = 0; i < module.getNumGlobals(); i++) numeric(binaryen.getGlobalInfo(module.getGlobalByIndex(i)).type)
     for (let i = 0; i < module.getNumMemorySegments(); i++) {
@@ -369,7 +371,7 @@ export function compileWasmContinuationSync(source: Uint8Array, options: WasmCon
     if (tableEntries > maxMemoryBytes / 8) reject('table_limit')
     // The metering pass strips name sections. Binaryen 123 names the first memory "0".
     // If the original pure function has no memory, this new memory is unreachable by its code.
-    if (!module.hasMemory()) module.setMemory(1, maxMemoryBytes / PAGE, null, null, false, false, '0')
+    if (!module.hasMemory()) module.setMemory(1, maxMemoryBytes / PAGE, null, [], false, false, '0')
     // A side module's memory is the main's.
     if (!side) module.addMemoryExport('0', WASM_CONTINUATION_MEMORY)
     const importedGlobal = (base: string): string => {
