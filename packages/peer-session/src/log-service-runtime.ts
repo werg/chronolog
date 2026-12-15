@@ -14,6 +14,7 @@ import {
   plainCasTransferBody,
   type BytesStore,
   type BytesStoreEntry,
+  type TransferOutcome,
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
@@ -3056,32 +3057,57 @@ export class LogService {
       let bytes = 0, plainBytes = 0
       // The log's own content first, then content shared beyond it (an admitted image)
       // With a closure, the node's links come with its body, from the one read that checks it
-      const lookup = async (hash: string) => {
-        const transfer = (cas: ContentAddressedStore) => options?.closure === true
-          ? cas.getTransferBody(hash, compression, { links: true })
-          : cas.getTransferBody(hash, compression).then(body => body === null ? null : { ...body, links: [] as readonly string[] })
-        let got = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await transfer(this.cas)
-        if (got === null && this.#shared !== null) got = await transfer(this.#shared.cas)
-        return got
-      }
-      // Reads go out LOG_SERVICE_CONTENT_READ_AHEAD at a time, ahead of the node the answer takes
-      // next: a store a round trip away (a host's object store) is read in parallel, while the
-      // answer is still made one node after another, so it is the same nodes in the same order with
-      // the same cut-off. A read the answer never reaches (past its budget) is dropped, its failure too.
-      const reads = new Map<string, Promise<Awaited<ReturnType<typeof lookup>>>>()
-      const readAhead = (upcoming: readonly string[], from: number) => {
-        for (let at = from, started = 0; at < upcoming.length && started < LOG_SERVICE_CONTENT_READ_AHEAD; at++) {
-          const hash = upcoming[at]!
-          if (sent.has(hash) || typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) continue
-          started++
-          if (reads.has(hash)) continue
-          const read = lookup(hash)
-          read.catch(() => {})
-          reads.set(hash, read)
+      type Got = { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] } | null
+      const withLinks = (value: { readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[] } | null): Got =>
+        value === null ? null : { body: value.body, plainByteLength: value.plainByteLength, links: value.links ?? [] }
+      const outcome = (o: TransferOutcome): Got => { if (!o.ok) throw o.error; return withLinks(o.value) }
+      const transferOptions = options?.closure === true ? { links: true } : {}
+      /**
+       * Read `batch` in one go: which of them the log holds, then the log's in one batch from its
+       * store and the rest in one batch from shared content (a host serves a batch in a few ranged
+       * reads). Each hash has its own outcome.
+       */
+      const lookupMany = (batch: readonly string[]): Map<string, Promise<Got>> => {
+        const held = Promise.all(batch.map(hash => this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)))
+        const own = held.then(flags => this.cas.getTransferBodies(batch.filter((_, i) => flags[i] !== null), compression, transferOptions))
+        const shared = Promise.all([held, own]).then(([flags, mine]) => {
+          const ownHashes = batch.filter((_, i) => flags[i] !== null)
+          const missing = batch.filter(hash => { const at = ownHashes.indexOf(hash); return at < 0 || (mine[at]!.ok && mine[at]!.value === null) })
+          return { ownHashes, mine, missing, theirs: this.#shared === null || missing.length === 0 ? [] : this.#shared.cas.getTransferBodies(missing, compression, transferOptions) }
+        })
+        const out = new Map<string, Promise<Got>>()
+        for (const hash of batch) {
+          const got = shared.then(async ({ ownHashes, mine, missing, theirs }) => {
+            const at = ownHashes.indexOf(hash)
+            const first = at < 0 ? null : outcome(mine[at]!)
+            if (first !== null) return first
+            const other = missing.indexOf(hash)
+            return other < 0 || this.#shared === null ? null : outcome((await theirs)[other]!)
+          })
+          got.catch(() => {})
+          out.set(hash, got)
         }
+        return out
+      }
+      // Reads go out in batches of LOG_SERVICE_CONTENT_READ_AHEAD, from the node the answer takes
+      // next when it is not read yet: a store a round trip away (a host's object store) is read in
+      // a few round trips, a batch in one call (`getMany`), while the answer is still made one node
+      // after another, so it is the same nodes in the same order with the same cut-off. A read the
+      // answer never reaches (past its budget) is dropped, its failure too: fewer than one batch.
+      const reads = new Map<string, Promise<Got>>()
+      const readAhead = (upcoming: readonly string[], from: number) => {
+        if (reads.has(upcoming[from]!)) return
+        const batch: string[] = []
+        for (let at = from; at < upcoming.length && batch.length < LOG_SERVICE_CONTENT_READ_AHEAD; at++) {
+          const hash = upcoming[at]!
+          if (sent.has(hash) || reads.has(hash) || batch.includes(hash) || typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) continue
+          batch.push(hash)
+        }
+        if (batch.length > 0) for (const [hash, got] of lookupMany(batch)) reads.set(hash, got)
       }
       const add = async (hash: string): Promise<'added' | 'absent' | 'full'> => {
-        const got = await (reads.get(hash) ?? lookup(hash))
+        if (!reads.has(hash)) for (const [h, got] of lookupMany([hash])) reads.set(h, got)
+        const got = await reads.get(hash)!
         if (got === null) return 'absent'
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'

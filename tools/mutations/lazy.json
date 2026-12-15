@@ -730,8 +730,8 @@
   {
     "id": "lazy-shared-not-read-through",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "        if (got === null && this.#shared !== null) got = await transfer(this.#shared.cas)",
-    "replace": "        if (got === null && this.#shared === null) got = await transfer(this.#shared.cas)",
+    "find": "            return other < 0 || this.#shared === null ? null : outcome((await theirs)[other]!)",
+    "replace": "            return other < 0 || this.#shared !== null ? null : outcome((await theirs)[other]!)",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },
@@ -938,8 +938,8 @@
   {
     "id": "lazy-transfer-links-dropped",
     "source": "packages/records/src/cas.ts",
-    "find": "    const links = options.links === true ? { links: decodeCasNodeTrusted(plain).links } : {}",
-    "replace": "    const links = options.links === true ? { links: [] } : {}",
+    "find": "  const linked = links ? { links: decodeCasNodeTrusted(plain).links } : {}",
+    "replace": "  const linked = links ? { links: [] } : {}",
     "suite": "packages/records/src/cas-compression.test.ts",
     "test": "answers a node's links with its transfer body, from the one read that checks it"
   },

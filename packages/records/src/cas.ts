@@ -313,6 +313,27 @@ export function inflateCasTransferFrame(frame: Uint8Array, maxPlainBytes: number
   return plain
 }
 
+/** A node's transfer body, as `getTransferBody` gives it. */
+export interface TransferBody { readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[] }
+/** One hash's outcome in `getTransferBodies`: what `getTransferBody` gives, or what it throws. */
+export type TransferOutcome = { readonly ok: true; readonly value: TransferBody | null } | { readonly ok: false; readonly error: unknown }
+/** Store reads a batch of transfer bodies has out at once on a store without `getMany`. */
+const TRANSFER_READS_PARALLEL = 16
+
+function transferOf(got: Uint8Array | { readonly plain: Uint8Array; readonly body: Uint8Array } | null, links: boolean): TransferBody | null {
+  if (got === null) return null
+  const plain = got instanceof Uint8Array ? got : got.plain
+  const linked = links ? { links: decodeCasNodeTrusted(plain).links } : {}
+  return got instanceof Uint8Array ? { body: got, plainByteLength: got.byteLength, ...linked } : { body: got.body, plainByteLength: got.plain.byteLength, ...linked }
+}
+
+async function settle(read: () => Promise<TransferBody | null>, options: { readonly links?: boolean }): Promise<TransferOutcome> {
+  try {
+    const value = await read()
+    return { ok: true, value: value === null || options.links === true ? value : { body: value.body, plainByteLength: value.plainByteLength } }
+  } catch (error) { return { ok: false, error } }
+}
+
 export function computeCasHash(bytes: Uint8Array, links: readonly string[] = []): string {
   return hashFreshCasNode(encodeCasNode(bytes, links))
 }
@@ -1360,16 +1381,54 @@ export class ContentAddressedStore {
   async getTransferBody(hash: string, compression: CasCompression = 'deflate-raw', options: { readonly links?: boolean } = {}): Promise<{ readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[] } | null> {
     assertHashHex(hash)
     const got = compression === 'none' ? await this.getRaw(hash, 'public') : await this.#getTransferPublic(hash)
-    if (got === null) return null
-    const plain = got instanceof Uint8Array ? got : got.plain
-    const links = options.links === true ? { links: decodeCasNodeTrusted(plain).links } : {}
-    return got instanceof Uint8Array ? { body: got, plainByteLength: got.byteLength, ...links } : { body: got.body, plainByteLength: got.plain.byteLength, ...links }
+    return transferOf(got, options.links === true)
+  }
+
+  /**
+   * `getTransferBody` of each of `hashes`, their stored bodies read in one batch (the store's
+   * `getMany`, which a host can serve in a few ranged reads; else TRANSFER_READS_PARALLEL reads at
+   * a time). Each hash has its own outcome, the value `getTransferBody` gives or the error it
+   * throws, so a node that fails affects no other. A batch read that fails is read again one key
+   * at a time, so each key's failure stays its own.
+   */
+  async getTransferBodies(hashes: readonly string[], compression: CasCompression, options: { readonly links?: boolean } = {}): Promise<readonly TransferOutcome[]> {
+    for (const hash of hashes) assertHashHex(hash)
+    if (compression === 'none') return Promise.all(hashes.map(hash => settle(() => this.getTransferBody(hash, 'none', { links: true }), options)))
+    // A small node this store holds in memory is read as `getRaw` reads it; the rest from the store
+    const read = hashes.filter(hash => !this.#transferHeld(hash))
+    const keys = read.map(hash => this.#key('public', hash))
+    const stored = new Map<string, Promise<Uint8Array | null>>()
+    const batch = this.#store.getMany !== undefined ? this.#store.getMany(keys) : null
+    if (batch !== null) {
+      const all = batch.then(values => values, () => null)
+      read.forEach((hash, index) => stored.set(hash, all.then(values => values === null ? this.#store.get(keys[index]!) : values[index] ?? null)))
+    } else {
+      for (let at = 0; at < read.length; at += TRANSFER_READS_PARALLEL) {
+        const window = read.slice(at, at + TRANSFER_READS_PARALLEL)
+        const before = at === 0 ? Promise.resolve() : Promise.allSettled([...stored.values()].slice(-TRANSFER_READS_PARALLEL))
+        for (const hash of window) stored.set(hash, before.then(() => this.#store.get(this.#key('public', hash))))
+      }
+    }
+    for (const value of stored.values()) value.catch(() => {})
+    return Promise.all(hashes.map(hash => settle(async () => {
+      const got = stored.has(hash) ? await this.#transferFromStored(hash, await stored.get(hash)!) : await this.#getTransferPublic(hash)
+      return transferOf(got, options.links === true)
+    }, options)))
+  }
+
+  /** Whether a public read of `hash` for transfer comes from memory (`#getTransferPublic`'s first step). */
+  #transferHeld(hash: string): boolean {
+    const cached = this.#staged.get(hash)?.encoded ?? this.#cache.get(hash)?.encoded
+    return cached !== undefined && cached.byteLength < CAS_COMPRESSION_MIN_BYTES
   }
 
   async #getTransferPublic(hash: string): Promise<Uint8Array | { readonly plain: Uint8Array; readonly body: Uint8Array } | null> {
-    const cached = this.#staged.get(hash)?.encoded ?? this.#cache.get(hash)?.encoded
-    if (cached !== undefined && cached.byteLength < CAS_COMPRESSION_MIN_BYTES) return this.getRaw(hash, 'public')
-    const stored = await this.#store.get(this.#key('public', hash))
+    if (this.#transferHeld(hash)) return this.getRaw(hash, 'public')
+    return this.#transferFromStored(hash, await this.#store.get(this.#key('public', hash)))
+  }
+
+  /** The transfer form of what the store holds under `hash` (`stored`, just read), checked against its hash. */
+  async #transferFromStored(hash: string, stored: Uint8Array | null): Promise<Uint8Array | { readonly plain: Uint8Array; readonly body: Uint8Array } | null> {
     // What was just read is checked as it is, never read again (a shared image's nodes are stored
     // plain: one read each, which a host pays for in storage round trips)
     if (stored === null) {

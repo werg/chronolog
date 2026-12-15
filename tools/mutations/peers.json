@@ -1730,16 +1730,16 @@
   {
     "id": "peers-content-read-ahead-serial",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "started < LOG_SERVICE_CONTENT_READ_AHEAD; at++) {",
-    "replace": "started < 1; at++) {",
+    "find": "batch.length < LOG_SERVICE_CONTENT_READ_AHEAD; at++) {",
+    "replace": "batch.length < 1; at++) {",
     "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
     "test": "reads each node once, LOG_SERVICE_CONTENT_READ_AHEAD at a time, and is the answer read one node after another gives"
   },
   {
     "id": "peers-content-read-ahead-unused",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "        const got = await (reads.get(hash) ?? lookup(hash))",
-    "replace": "        const got = await lookup(hash)",
+    "find": "        if (!reads.has(hash)) for (const [h, got] of lookupMany([hash])) reads.set(h, got)",
+    "replace": "        for (const [h, got] of lookupMany([hash])) reads.set(h, got)",
     "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
     "test": "reads each node once, LOG_SERVICE_CONTENT_READ_AHEAD at a time, and is the answer read one node after another gives"
   },
@@ -1756,6 +1756,30 @@
     "source": "packages/records/src/cas.ts",
     "find": "      return held !== undefined && held.partitions.has('public') ? copyBytes(held.encoded) : null",
     "replace": "      return held !== undefined && held.partitions.has('public') ? copyBytes(held.encoded) : this.getRaw(hash, 'public')",
+    "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
+    "test": "answers a node it lacks, one whose read fails past the cut-off and one that is not what it is named, as one node after another does"
+  },
+  {
+    "id": "peers-transfer-batch-unused",
+    "source": "packages/records/src/cas.ts",
+    "find": "const batch = this.#store.getMany !== undefined ? this.#store.getMany(keys) : null",
+    "replace": "const batch = false ? this.#store.getMany!(keys) : null",
+    "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
+    "test": "reads a batch in one call where the store serves one, the same answer, and a batch that fails is read again key by key"
+  },
+  {
+    "id": "peers-transfer-batch-not-retried",
+    "source": "packages/records/src/cas.ts",
+    "find": "values === null ? this.#store.get(keys[index]!) : values[index] ?? null",
+    "replace": "values === null ? null : values[index] ?? null",
+    "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
+    "test": "reads a batch in one call where the store serves one, the same answer, and a batch that fails is read again key by key"
+  },
+  {
+    "id": "peers-transfer-batch-failure-shared",
+    "source": "packages/records/src/cas.ts",
+    "find": "  } catch (error) { return { ok: false, error } }",
+    "replace": "  } catch (error) { throw error }",
     "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
     "test": "answers a node it lacks, one whose read fails past the cut-off and one that is not what it is named, as one node after another does"
   }

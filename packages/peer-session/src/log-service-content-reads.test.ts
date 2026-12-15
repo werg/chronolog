@@ -36,15 +36,32 @@ function remote(inner: MemoryBytesStore) {
   return { store, reads, fail, most: () => most, reset: () => { reads.clear(); most = 0 } }
 }
 
+/** `remote`, serving a batch in one call (`getMany`, as a host's pack reads do), each call's keys recorded; `failBatches` makes a call fail whole. */
+function batched(inner: MemoryBytesStore) {
+  const base = remote(inner)
+  const calls: (readonly string[])[] = []
+  const state = { failBatches: false }
+  const store = {
+    ...base.store,
+    async getMany(keys: readonly string[]) {
+      calls.push(keys)
+      await new Promise(resolve => setTimeout(resolve, 2))
+      if (state.failBatches) throw new Error('BATCH_READ_FAILED')
+      return Promise.all(keys.map(async key => { if (base.fail.has(key)) throw new Error(`STORE_READ_FAILED:${key}`); return inner.get(key) }))
+    },
+  }
+  return { ...base, store, calls, state }
+}
+
 /** A shared image over 150 pages of 20 KiB (3 MiB, past one answer's budget), and a page log on a host reading it. */
-async function hosted() {
+async function hosted(options: { readonly batches?: true } = {}) {
   const inner = new MemoryBytesStore()
   const image = new ContentAddressedStore({ store: inner })
   const pages = await Promise.all(Array.from({ length: 150 }, (_, i) => image.put(noise(i + 1, 20 * 1024), [], 'public')))
   // One page that compresses: stored as a frame, sent as it is stored
   const text = await image.put(utf8('compressible '.repeat(2000)), [], 'public')
   const root = await image.put(utf8('image'), [...pages, text].sort(), 'public')
-  const shared = remote(inner)
+  const shared = options.batches === true ? batched(inner) : remote(inner)
   const nodes = new Set([root, text, ...pages])
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: { store: shared.store, holdsWhole: async h => h === root } })
   const genesis = await createLog(host, { creator: createLogIdentity() })
@@ -109,11 +126,33 @@ describe('a content answer from a store a round trip away', () => {
     const beyond = [...pages, text].sort().filter(h => !full.nodes.includes(h)).slice(1)
     expect(beyond.length).toBeGreaterThan(LOG_SERVICE_CONTENT_READ_AHEAD)
     for (const hash of beyond) shared.fail.add(`cas/pub/${hash}`)
-    expect((await host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })).nodes.map(n => n.hash)).toEqual(full.nodes)
+    await expect(host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true }).then(a => a.nodes.map(n => n.hash))).resolves.toEqual(full.nodes)
     shared.fail.clear()
     // A node within the answer that is not what it is named fails it, as before
     const victim = full.nodes[5]!
     await inner.put(`cas/pub/${victim}`, (await inner.get(`cas/pub/${full.nodes[6]!}`))!)
     await expect(host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })).rejects.toThrow(`CAS_CORRUPT: ${victim}`)
+  })
+
+  it('reads a batch in one call where the store serves one, the same answer, and a batch that fails is read again key by key', async () => {
+    const { host, logId, inner, shared, root } = await hosted({ batches: true })
+    const { calls, state } = shared as ReturnType<typeof batched>
+    const expected = await oneByOne(inner, [root], true)
+    calls.length = 0
+    shared.reset()
+    const answer = await host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })
+    expect(answer.nodes.map(n => n.hash)).toEqual(expected.nodes)
+    // Every node through a batch call, each batch at most LOG_SERVICE_CONTENT_READ_AHEAD, each key once
+    const keys = calls.flat()
+    expect(new Set(keys).size).toBe(keys.length)
+    for (const n of answer.nodes) expect(keys).toContain(`cas/pub/${n.hash}`)
+    expect(calls.every(batch => batch.length <= LOG_SERVICE_CONTENT_READ_AHEAD)).toBe(true)
+    expect(calls.length).toBeLessThanOrEqual(Math.ceil(answer.nodes.length / LOG_SERVICE_CONTENT_READ_AHEAD) + 2)
+    expect(shared.reads.size).toBe(0)
+    // A batch call that fails whole: each of its keys is read alone, and the answer is the same
+    state.failBatches = true
+    shared.reset()
+    expect((await host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })).nodes.map(n => n.hash)).toEqual(expected.nodes)
+    for (const n of answer.nodes) expect(shared.reads.get(`cas/pub/${n.hash}`)).toBe(1)
   })
 })
