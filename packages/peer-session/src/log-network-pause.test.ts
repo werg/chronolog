@@ -95,8 +95,13 @@ describe('app.network.pause() and resume()', () => {
     const toOwner = collect(owner, 'room', stop.signal)
     const toMember = collect(member, 'room', stop.signal)
     await settle(() => page.network.links(), ['0|1'], 30_000)
-    await settle(() => member.status.signalStream, true, 10_000)
-    expect(member.status).toMatchObject({ network: 'online', online: true, links: 1 })
+    // The transport can report its connection before the session has attached
+    // the peer. Wait for the same complete status before pause and after resume.
+    const connected = (timeoutMs: number) => settle(() => {
+      const { network, online, links, signalStream } = member.status
+      return { network, online, links, signalStream }
+    }, { network: 'online', online: true, links: 1, signalStream: true }, timeoutMs)
+    await connected(10_000)
 
     await member.network.pause()
     expect(member.network.paused).toBe(true)
@@ -128,7 +133,7 @@ describe('app.network.pause() and resume()', () => {
     expect(member.network.paused).toBe(false)
     await settle(() => member.status.pendingOperations, 0, 20_000)
     await settle(() => page.network.links(), ['0|1'], 60_000)
-    await settle(() => { const st = member.status; return { network: st.network, online: st.online, links: st.links, signalStream: st.signalStream } }, { network: 'online', online: true, links: 1, signalStream: true }, 20_000)
+    await connected(20_000)
     await owner.sync()
     expect(await query(owner, 'feed')).toContain('while paused')
     await member.signals.send('room', 'back')
