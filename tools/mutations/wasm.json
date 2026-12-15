@@ -2026,16 +2026,16 @@
   {
     "id": "wasm-oneshot-build-kept-before-budget",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  assertWasmCompileBudget(program)\n  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)",
-    "replace": "  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)\n  assertWasmCompileBudget(program)",
+    "find": "  assertWasmCompileBudget(program)\n  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)\n  const mod: CompiledV3Module",
+    "replace": "  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)\n  assertWasmCompileBudget(program)\n  const mod: CompiledV3Module",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "refuses a program over the compile budget alike, cold or with a stored build, and never keeps its build"
   },
   {
     "id": "wasm-oneshot-taken-build-skips-budget",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  assertWasmCompileBudget(program)\n  if (stored !== undefined",
-    "replace": "  if (stored?.bytes === undefined) assertWasmCompileBudget(program)\n  if (stored !== undefined",
+    "find": "  assertWasmCompileBudget(program)\n  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)\n  const mod: CompiledV3Module",
+    "replace": "  if (stored?.bytes === undefined) assertWasmCompileBudget(program)\n  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)\n  const mod: CompiledV3Module",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "refuses a program over the compile budget alike, cold or with a stored build, and never keeps its build"
   },
@@ -2058,8 +2058,8 @@
   {
     "id": "wasm-oneshot-stored-build-ignored",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  if (stored?.bytes !== undefined) {\n    perfCount('wasi-proc-v3.build-taken')",
-    "replace": "  if (stored?.bytes !== undefined && stored === undefined) {\n    perfCount('wasi-proc-v3.build-taken')",
+    "find": "  const stored = builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)\n  let program: Uint8Array\n  if (stored?.bytes !== undefined) {",
+    "replace": "  const stored = builds?.take(wasmHash, bytes, maxMemoryBytes, lowering)\n  let program: Uint8Array\n  if (stored?.bytes !== undefined && stored === undefined) {",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "keeps a run's build, and a later cold run takes it: the same outcome, reads and fuel, cold, warm and restored"
   },
@@ -2078,5 +2078,21 @@
     "replace": "    if (policy === undefined) return null\n    const byOutput",
     "suite": "packages/peer-session/src/log-oneshot-builds.test.ts",
     "test": "an executing device never takes another peer's build; a trusting one that verifies builds it and reports a wrong claim"
+  },
+  {
+    "id": "wasm-oneshot-side-build-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "  const stored = builds?.takeSource(side.hash, maxMemoryBytes, 'side')\n  let program: Uint8Array\n  if (stored?.bytes !== undefined) {",
+    "replace": "  const stored = builds?.takeSource(side.hash, maxMemoryBytes, 'side')\n  let program: Uint8Array\n  if (stored?.bytes !== undefined && stored === undefined) {",
+    "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
+    "test": "keeps the builds of the side modules a dynamic main loads, and takes them with the main's"
+  },
+  {
+    "id": "wasm-oneshot-side-build-not-kept",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "      compile: side => compileWasiSideModule(side, program.memory, shared.builds),",
+    "replace": "      compile: side => compileWasiSideModule(side, program.memory),",
+    "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
+    "test": "keeps the builds of the side modules a dynamic main loads, and takes them with the main's"
   }
 ]

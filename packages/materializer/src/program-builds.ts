@@ -72,7 +72,8 @@ export function continuationBuildKey(sourceHash: string, options: WasmContinuati
 
 /**
  * A one-shot program as `executeWasiProcV3` runs it: the source with its exception handling lowered
- * (`lowering`: none, `static`, or `main` for a dynamic main) and metered (`instrumentWasmModule`).
+ * (`lowering`: none, `static`, `main` for a dynamic main, `side` for a side module it loads) and
+ * metered (`instrumentWasmModule`).
  */
 export const WASI_PROC_V3_BUILD_FORMAT = 'chronolog-build/wasi-proc-v3/v1' as const
 /**
@@ -81,7 +82,7 @@ export const WASI_PROC_V3_BUILD_FORMAT = 'chronolog-build/wasi-proc-v3/v1' as co
  * (`wasi-proc-v3-builds.test.ts` pins a build's bytes).
  */
 export const WASI_PROC_V3_BUILDER = 'chronolog-wasi-proc-v3-builder/v1' as const
-export type WasiProcV3Lowering = 'none' | 'static' | 'main'
+export type WasiProcV3Lowering = 'none' | 'static' | 'main' | 'side'
 
 /** The key of the one-shot build of the source with hash `sourceHash` (hex SHA-256), under the memory cap `maxMemoryBytes`. */
 export function wasiProcV3BuildKey(sourceHash: string, options: { readonly maxMemoryBytes: number; readonly lowering: WasiProcV3Lowering }): string {

@@ -7,7 +7,7 @@
 import binaryen from 'binaryen'
 import { readFileSync } from 'node:fs'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
 import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import { HOST_READS } from './reducer-host.js'
@@ -95,6 +95,34 @@ describe('one-shot builds', () => {
       expect(perfCounters()['wasi-proc-v3.build-taken']).toBe(1)
       expect(builds.builtKeys).toEqual([key])
     }
+  })
+
+  it('keeps the builds of the side modules a dynamic main loads, and takes them with the main\'s', async () => {
+    const fixture = (name: string) => new Uint8Array(readFileSync(new URL(`./fixtures/dynamic-linking/${name}`, import.meta.url)))
+    const content = new MemoryBytesStore()
+    const run = async (builds?: WasiProgramBuilds) => {
+      cold()
+      const cas = new ContentAddressedStore({ store: content })
+      const lib = (await putTreeDag(cas, Object.fromEntries(['liba.so', 'libb.so'].map(n => [n, fixture(n)])), 'public')).ref
+      return executeWasiProcV3({
+        cas, partition: 'public', context: {}, inputs: { stdin: 'abXtsq', env: { LD_LIBRARY_PATH: '/pkg/lib' } },
+        descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(await cas.put(fixture('main.wasm'), [], 'public')),
+          packages: { lib }, maxMemoryBytes: MEMORY, maxFuel: FUEL },
+        ...(builds === undefined ? {} : { programBuilds: builds }),
+      })
+    }
+    const plain = await run()
+    expect(plain.output).toMatchObject({ stdout: expect.stringMatching(/^start\na: liba count=1007/u) })
+    const builds = store()
+    expect(await run(builds)).toEqual(plain)
+    const keyOf = (bytes: Uint8Array, lowering: 'main' | 'side') => wasiProcV3BuildKey(bytesToHex(sha256Sync(bytes)), { maxMemoryBytes: MEMORY, lowering })
+    const keys = [keyOf(fixture('main.wasm'), 'main'), keyOf(fixture('liba.so'), 'side'), keyOf(fixture('libb.so'), 'side')]
+    expect([...builds.builtKeys].sort()).toEqual([...keys].sort())
+    // Restored: the main and both libraries are taken, none built again.
+    resetPerfCounters()
+    expect(await run(builds)).toEqual(plain)
+    expect(perfCounters()['wasi-proc-v3.build-taken']).toBe(3)
+    expect(builds.builtKeys).toHaveLength(3)
   })
 
   it('builds again a build the store names but cannot give, to the same outcome', async () => {

@@ -378,6 +378,7 @@ export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly outpu
 /** Tests: forget every compiled module (the next run compiles its modules again). */
 export function clearCompiledWasiProcV3Modules(): void {
   compiledV3Cache.clear()
+  compiledSideCache.clear()
 }
 
 export function clearPureWasiProcV3Memo(): void {
@@ -397,14 +398,26 @@ interface CompiledV3Module {
 const compiledV3Cache = new Map<string, CompiledV3Module>()
 const compiledSideCache = new Map<string, WebAssembly.Module>()
 
-/** A side module, lowered and metered with the process's counters, compiled once per content and memory cap. */
-export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number): WebAssembly.Module {
+/**
+ * A side module, lowered and metered with the process's counters, compiled once per content and
+ * memory cap. With a run's `builds`, a kept build is taken instead of lowering and metering it
+ * again (the `dlopen` stops the run until `find` answers), and one made here is kept.
+ */
+export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, builds?: RunBuilds): WebAssembly.Module {
   const key = `${side.hash}:${maxMemoryBytes}`
   const hit = compiledSideCache.get(key)
   if (hit !== undefined) return hit
-  const instrumented = instrumentWasmModule(lowerWasmExceptions(side.prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes })
-  assertWasmCompileBudget(instrumented.bytes)
-  const module = compileWasmSync(instrumented.bytes, 'wasi-proc-v3.side')
+  const stored = builds?.takeSource(side.hash, maxMemoryBytes, 'side')
+  let program: Uint8Array
+  if (stored?.bytes !== undefined) {
+    perfCount('wasi-proc-v3.build-taken')
+    program = stored.bytes
+  } else {
+    program = instrumentWasmModule(lowerWasmExceptions(side.prepared, 'side'), { linking: 'side', memoryMaxBytes: maxMemoryBytes }).bytes
+  }
+  assertWasmCompileBudget(program)
+  if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
+  const module = compileWasmSync(program, 'wasi-proc-v3.side')
   if (compiledSideCache.size >= MAX_COMPILED_CACHE) compiledSideCache.delete(compiledSideCache.keys().next().value!)
   compiledSideCache.set(key, module)
   return module
@@ -444,6 +457,11 @@ class RunBuilds {
   take(wasmHash: string, bytes: Uint8Array, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly bytes?: Uint8Array } {
     let source = this.#sources.get(wasmHash)
     if (source === undefined) this.#sources.set(wasmHash, source = bytesToHex(sha256Sync(bytes)))
+    return this.takeSource(source, maxMemoryBytes, lowering)
+  }
+
+  /** As `take`, for a source whose SHA-256 is known (a side module's `hash`). */
+  takeSource(source: string, maxMemoryBytes: number, lowering: WasiProcV3Lowering): { readonly key: string; readonly bytes?: Uint8Array } {
     const key = wasiProcV3BuildKey(source, { maxMemoryBytes, lowering })
     const answer = this.#answers.get(key)
     if (answer === undefined) {
@@ -2153,7 +2171,7 @@ function runSingleWasmInstance(
       libraryPath: () => (invocation.env.LD_LIBRARY_PATH ?? '').split(':').filter(dir => dir !== ''),
       charge: bytes => chargeHost(bytes),
       // A library shares the process's memory, so it counts toward the process's maximum.
-      compile: side => compileWasiSideModule(side, program.memory),
+      compile: side => compileWasiSideModule(side, program.memory, shared.builds),
       compiled: () => { throw new Error('WASI_PROC_V3_DYNAMIC_RESTORE') },
       callGuest: call => call(),
     }, inst)
@@ -2250,7 +2268,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         ...(limits?.maxFuel !== undefined ? { maxFuel: limits.maxFuel } : {}),
         // A dynamic child runs to completion inside its parent's step, so it loads side modules
         // as a one-shot run does.
-        ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory) } : {}),
+        ...(mod.dynamic ? { compileSide: (side: SideModule) => compileWasiSideModule(side, memory, builds) } : {}),
       }
     }
     // A continuation program's exceptions were lowered when it was compiled.
