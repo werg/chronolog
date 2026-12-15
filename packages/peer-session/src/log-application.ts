@@ -4346,6 +4346,8 @@ export class LogApplicationSession {
   #changeHeardAt: number | null = null
   /** What the notices heard since then name (`null`: one could not name them all). */
   #changeNamed: [string | null, string][] | null = []
+  /** A notice since the grace began said the service stored statements, and how many this session held then. */
+  #changeStatements: number | null = null
   /** When the last (or next planned) change sync of a member with links is due (opening syncs). */
   #changeSyncAt = Date.now()
 
@@ -4360,13 +4362,19 @@ export class LogApplicationSession {
     if (isRecordLike(notice) && notice.lockboxes === true && this.#missingKeys().length > 0) { this.#kick(0); return }
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
     else this.#changeNamed.push(...named)
+    if (isRecordLike(notice) && notice.statements === true && this.#changeStatements === null) this.#changeStatements = this.session.statementsTaken
     if (this.#changeHeardAt !== null) return
     this.#changeHeardAt = Date.now()
     const check = setTimeout(() => {
       this.#changeHeardAt = null
       const entries = this.#changeNamed
       this.#changeNamed = []
+      const statementsBefore = this.#changeStatements
+      this.#changeStatements = null
       if (this.#closed) return
+      // The service stored statements and no link brought one since: links carry only statements a
+      // member pulled, so with every linked member waiting none would come (finality would stall)
+      if (statementsBefore !== null && this.session.statementsTaken === statementsBefore) { this.#kick(0); return }
       // Anything named that no link brought (or a notice that could not say) is fetched now
       // (a domain this member cannot read is not fetched by a sync either)
       if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#kick(0); return }

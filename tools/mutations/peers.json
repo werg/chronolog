@@ -1614,5 +1614,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a peer serves only nodes it holds, within its link's byte budget, and names the rest at once"
+  },
+  {
+    "id": "peers-linked-member-waits-out-statement-notice",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "      if (statementsBefore !== null && this.session.statementsTaken === statementsBefore) { this.#kick(0); return }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "linked members that sign no statements take the service's statements: a write on a page the service anchors becomes final on both"
   }
 ]

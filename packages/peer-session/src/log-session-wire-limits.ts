@@ -149,7 +149,10 @@ const TAG_BLOCK_LOGS = 1024
  *    `NOTICE_MAX_ENTRIES` or after a restore;
  *  - `sealed`: for readers of the log only, the tags of entries in other domains, by domain; absent
  *    when there are none, `null` past `NOTICE_MAX_ENTRIES` or after a restore;
- *  - `lockboxes`: for readers only, when it stored key lockboxes.
+ *  - `lockboxes`: for readers only, when it stored key lockboxes;
+ *  - `statements`: when it stored anchor statements. They are not named: a statement only a
+ *    signer and the service hold reaches no link, so a linked member that took no new statement
+ *    since the notice syncs for it. The flag says no more than the notice's coming does.
  * A listener that may not read the log (a guest of a public signal domain) gets `noticeForGuest`
  * of it: public tags only, so it learns neither the log's private domains, nor their entry ids,
  * nor how many entries they took. A member with links that holds every tag need not sync: its
@@ -160,9 +163,10 @@ export interface LogChangeNotice {
   readonly entries: readonly string[] | null
   readonly sealed?: readonly (readonly [string, readonly string[]])[] | null
   readonly lockboxes?: true
+  readonly statements?: true
 }
 
 /** A change notice as a listener that may not read the log gets it: no `sealed` part, no `lockboxes`. */
 export function noticeForGuest(notice: LogChangeNotice): LogChangeNotice {
-  return { mark: notice.mark, entries: notice.entries }
+  return { mark: notice.mark, entries: notice.entries, ...(notice.statements === true ? { statements: true } : {}) }
 }

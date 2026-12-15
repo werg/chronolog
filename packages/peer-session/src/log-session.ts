@@ -4304,6 +4304,13 @@ export class LogSession {
     return this.#heldTags.has(tag)
   }
 
+  /** How many statements this session took, from any source (the service, a link, a file): it grows with each new one. */
+  get statementsTaken(): number {
+    let n = 0
+    for (const book of this.#anchors.values()) n += book.version
+    return n
+  }
+
   /** How many tags `holdsTag` knows. */
   get heldTagCount(): number {
     return this.#heldTags.size

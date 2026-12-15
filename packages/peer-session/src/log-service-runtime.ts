@@ -471,14 +471,14 @@ export class LogService {
   /**
    * Per log, what its next notice names (`LogChangeNotice`): the tags of the entries stored since the
    * last one, public ones apart from the others (by domain), each part `null` once more than
-   * `NOTICE_MAX_ENTRIES` or after a restore (a listener then syncs), and whether lockboxes were
-   * stored. Statements alone name nothing.
+   * `NOTICE_MAX_ENTRIES` or after a restore (a listener then syncs), and whether lockboxes or
+   * statements were stored.
    */
   readonly #announced = new Map<string, Announced>()
 
   #announce(logId: string): Announced {
     let a = this.#announced.get(logId)
-    if (a === undefined) this.#announced.set(logId, a = { entries: [], sealed: new Map(), sealedCount: 0, lockboxes: false })
+    if (a === undefined) this.#announced.set(logId, a = { entries: [], sealed: new Map(), sealedCount: 0, lockboxes: false, statements: false })
     return a
   }
 
@@ -504,10 +504,11 @@ export class LogService {
       this.#announced.delete(logId)
       const payload: LogChangeNotice | null = log === undefined ? null : {
         mark: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
-        // Statements alone name nothing: links pass them on, and the next sync takes the rest
+        // Statements are named by a flag alone: a linked member that took none since syncs for them
         entries: announced === undefined ? [] : announced.entries,
         ...(announced === undefined || (announced.sealed !== null && announced.sealed.size === 0) ? {} : { sealed: announced.sealed === null ? null : [...announced.sealed] }),
         ...(announced?.lockboxes === true ? { lockboxes: true } : {}),
+        ...(announced?.statements === true ? { statements: true } : {}),
       }
       this.#emitSignal(logId, { seq: ring.seq, from: signalKeyId(this.identity.publicKeyHex), to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() }, log)
     }
@@ -2016,6 +2017,7 @@ export class LogService {
     this.#put(hashKey, 1)
     this.#put(slotKey, held + 1)
     this.#appended.add(logId)
+    this.#announce(logId).statements = true
     // One of this service's own statements it does not remember signing (its store was lost and
     // restored): its chain goes on after it, never again at a position it used
     if (!own && s.signer === this.identity.publicKeyHex) await this.#adoptOwnStatement(logId, s)
@@ -3285,6 +3287,7 @@ interface Announced {
   sealed: Map<string, string[]> | null
   sealedCount: number
   lockboxes: boolean
+  statements: boolean
 }
 
 interface SignalRing {

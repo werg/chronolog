@@ -298,6 +298,20 @@ describe('signals on the mesh and the relay', () => {
     expect(page.gates[2]!.refused).toBe(0)
   }, 120_000)
 
+  it('linked members that sign no statements take the service\'s statements: a write on a page the service anchors becomes final on both', async () => {
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(1)
+    const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
+    expect(writer.session.signsAnchors || reader.session.signsAnchors).toBe(false)
+    const op = await writer.write('feed', 'add', 'settles')
+    expect((await op.materialized()).outcome).toBe('accepted')
+    // Nobody awaits the outcome (an app reads it as it shows it): only the service's notices bring
+    // its statements. A statement names no entry, and no link brings one neither member pulled:
+    // the notice must still bring them, not a sync ten minutes on
+    await expect.poll(async () => (await op.inspect()).finalized, { timeout: 10_000, interval: 200 }).toBe(true)
+    await expect.poll(() => reader.session.finality('feed').finalCount, { timeout: 10_000, interval: 200 }).toBeGreaterThanOrEqual(1)
+  }, 120_000)
+
   it('a member whose link is busy still fetches at once a fact only the service has: it defers only for what it holds', async () => {
     // The service anchors the log, so no member owes it a sync for its statements
     const page = await meshPage(3, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
