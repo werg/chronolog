@@ -1,0 +1,119 @@
+import { utf8 } from '@chronolog/canonical'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { describe, expect, it } from 'vitest'
+import { LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_READ_AHEAD } from './log-session-wire-limits.js'
+import { createLog, createLogIdentity, LogService } from './log-session.js'
+
+/** Bytes that do not compress: stored plain, as a host's shared image keeps every node. */
+function noise(seed: number, length: number): Uint8Array {
+  const out = new Uint8Array(length)
+  let x = (seed * 0x9e3779b1) >>> 0 || 1
+  for (let i = 0; i < length; i++) { x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0; out[i] = x & 0xff }
+  return out
+}
+
+/**
+ * A host's shared store a round trip away: each read waits, and is counted by key, with the most
+ * reads out at once. `fail` makes a key's read throw.
+ */
+function remote(inner: MemoryBytesStore) {
+  const reads = new Map<string, number>()
+  let out = 0, most = 0
+  const fail = new Set<string>()
+  const store = {
+    async get(key: string) {
+      reads.set(key, (reads.get(key) ?? 0) + 1)
+      out++; most = Math.max(most, out)
+      try {
+        await new Promise(resolve => setTimeout(resolve, 2))
+        if (fail.has(key)) throw new Error(`STORE_READ_FAILED:${key}`)
+        return await inner.get(key)
+      } finally { out-- }
+    },
+    put: () => Promise.reject(new Error('read only')),
+    delete: () => Promise.reject(new Error('read only')),
+  }
+  return { store, reads, fail, most: () => most, reset: () => { reads.clear(); most = 0 } }
+}
+
+/** A shared image over 150 pages of 20 KiB (3 MiB, past one answer's budget), and a page log on a host reading it. */
+async function hosted() {
+  const inner = new MemoryBytesStore()
+  const image = new ContentAddressedStore({ store: inner })
+  const pages = await Promise.all(Array.from({ length: 150 }, (_, i) => image.put(noise(i + 1, 20 * 1024), [], 'public')))
+  // One page that compresses: stored as a frame, sent as it is stored
+  const text = await image.put(utf8('compressible '.repeat(2000)), [], 'public')
+  const root = await image.put(utf8('image'), [...pages, text].sort(), 'public')
+  const shared = remote(inner)
+  const nodes = new Set([root, text, ...pages])
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: { store: shared.store, holdsWhole: async h => h === root } })
+  const genesis = await createLog(host, { creator: createLogIdentity() })
+  return { host, logId: genesis.logId, inner, shared, root, text, pages, nodes }
+}
+
+/** The answer as the host reads one node after another: the requested ones, then what they link breadth first, to the byte budget. */
+async function oneByOne(inner: MemoryBytesStore, hashes: readonly string[], closure: boolean) {
+  const image = new ContentAddressedStore({ store: inner })
+  const nodes: string[] = [], absent: string[] = [], linked: string[] = []
+  let bytes = 0
+  const add = async (hash: string) => {
+    const stored = await inner.get(`cas/pub/${hash}`)
+    if (stored === null) return 'absent'
+    if (nodes.length > 0 && bytes + stored.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES) return 'full'
+    nodes.push(hash)
+    bytes += stored.byteLength
+    if (closure) linked.push(...(await image.get(hash, 'public'))!.links)
+    return 'added'
+  }
+  for (const hash of hashes) {
+    if (nodes.includes(hash)) continue
+    const added = await add(hash)
+    if (added === 'absent') absent.push(hash)
+    if (added === 'full') return { nodes, absent }
+  }
+  for (const hash of linked) if (!nodes.includes(hash) && await add(hash) === 'full') break
+  return { nodes, absent }
+}
+
+describe('a content answer from a store a round trip away', () => {
+  it('reads each node once, LOG_SERVICE_CONTENT_READ_AHEAD at a time, and is the answer read one node after another gives', async () => {
+    const { host, logId, inner, shared, root } = await hosted()
+    shared.reset()
+    const answer = await host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })
+    const expected = await oneByOne(inner, [root], true)
+    // The same nodes, in the same order, cut off at the same node, with the bodies as stored
+    expect(answer.nodes.map(n => n.hash)).toEqual(expected.nodes)
+    expect(answer.nodes.length).toBeLessThan(152)
+    for (const n of answer.nodes) expect(n.encoded).toEqual(await inner.get(`cas/pub/${n.hash}`))
+    // Each node read once, in parallel windows; past the cut-off at most one window more
+    for (const n of answer.nodes) expect(shared.reads.get(`cas/pub/${n.hash}`)).toBe(1)
+    expect([...shared.reads.values()].every(n => n === 1)).toBe(true)
+    expect(shared.reads.size).toBeLessThanOrEqual(answer.nodes.length + LOG_SERVICE_CONTENT_READ_AHEAD)
+    expect(shared.most()).toBe(LOG_SERVICE_CONTENT_READ_AHEAD)
+  })
+
+  it('answers a node it lacks, one whose read fails past the cut-off and one that is not what it is named, as one node after another does', async () => {
+    const { host, logId, inner, shared, root, text, pages } = await hosted()
+    const missing = 'ab'.repeat(32)
+    // Requested, with one the host lacks among them: absent, read once, and the others still come
+    shared.reset()
+    const asked = [pages[3]!, missing, text, pages[3]!, pages[7]!]
+    const answer = await host.getContent(logId, asked, { encodings: ['deflate-raw'] })
+    expect(answer).toEqual({ ...await oneByOne(inner, asked, false), nodes: expect.anything() })
+    expect(answer.nodes.map(n => n.hash)).toEqual([pages[3], text, pages[7]])
+    expect(answer.absent).toEqual([missing])
+    expect(shared.reads.get(`cas/pub/${missing}`)).toBe(1)
+    // A read the answer never reaches may fail: the answer is unchanged. (The first node past the
+    // budget is read either way: its size is what cuts the answer off.)
+    const full = await oneByOne(inner, [root], true)
+    const beyond = [...pages, text].sort().filter(h => !full.nodes.includes(h)).slice(1)
+    expect(beyond.length).toBeGreaterThan(LOG_SERVICE_CONTENT_READ_AHEAD)
+    for (const hash of beyond) shared.fail.add(`cas/pub/${hash}`)
+    expect((await host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })).nodes.map(n => n.hash)).toEqual(full.nodes)
+    shared.fail.clear()
+    // A node within the answer that is not what it is named fails it, as before
+    const victim = full.nodes[5]!
+    await inner.put(`cas/pub/${victim}`, (await inner.get(`cas/pub/${full.nodes[6]!}`))!)
+    await expect(host.getContent(logId, [root], { encodings: ['deflate-raw'], closure: true })).rejects.toThrow(`CAS_CORRUPT: ${victim}`)
+  })
+})

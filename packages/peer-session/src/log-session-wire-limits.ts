@@ -57,6 +57,13 @@ export const LOG_SERVICE_CONTENT_BATCH_BYTES = 2 * 1024 * 1024
  */
 export const LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES = 8 * LOG_SERVICE_CONTENT_BATCH_BYTES
 
+/**
+ * Reads a `getContent` answer has out at once, ahead of the node it takes next: a host whose store
+ * is a round trip away per read (an object store) answers in about 1/16 of the round trips, with
+ * the same answer. At most this many reads past the answer's cut-off are made and dropped.
+ */
+export const LOG_SERVICE_CONTENT_READ_AHEAD = 16
+
 /** Most nodes a `getContent` answer with `closure: true` carries, and links it queues, besides the requested ones. */
 export const LOG_SERVICE_CONTENT_CLOSURE_NODES = 4096
 

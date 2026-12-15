@@ -34,7 +34,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
@@ -3054,14 +3054,34 @@ export class LogService {
       const sent = new Set<string>()
       const linked: string[] = []
       let bytes = 0, plainBytes = 0
-      const add = async (hash: string): Promise<'added' | 'absent' | 'full'> => {
-        // The log's own content first, then content shared beyond it (an admitted image)
-        // With a closure, the node's links come with its body, from the one read that checks it
+      // The log's own content first, then content shared beyond it (an admitted image)
+      // With a closure, the node's links come with its body, from the one read that checks it
+      const lookup = async (hash: string) => {
         const transfer = (cas: ContentAddressedStore) => options?.closure === true
           ? cas.getTransferBody(hash, compression, { links: true })
-          : cas.getTransferBody(hash, compression).then(body => body === null ? null : { ...body, links: [] })
+          : cas.getTransferBody(hash, compression).then(body => body === null ? null : { ...body, links: [] as readonly string[] })
         let got = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await transfer(this.cas)
         if (got === null && this.#shared !== null) got = await transfer(this.#shared.cas)
+        return got
+      }
+      // Reads go out LOG_SERVICE_CONTENT_READ_AHEAD at a time, ahead of the node the answer takes
+      // next: a store a round trip away (a host's object store) is read in parallel, while the
+      // answer is still made one node after another, so it is the same nodes in the same order with
+      // the same cut-off. A read the answer never reaches (past its budget) is dropped, its failure too.
+      const reads = new Map<string, Promise<Awaited<ReturnType<typeof lookup>>>>()
+      const readAhead = (upcoming: readonly string[], from: number) => {
+        for (let at = from, started = 0; at < upcoming.length && started < LOG_SERVICE_CONTENT_READ_AHEAD; at++) {
+          const hash = upcoming[at]!
+          if (sent.has(hash) || typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) continue
+          started++
+          if (reads.has(hash)) continue
+          const read = lookup(hash)
+          read.catch(() => {})
+          reads.set(hash, read)
+        }
+      }
+      const add = async (hash: string): Promise<'added' | 'absent' | 'full'> => {
+        const got = await (reads.get(hash) ?? lookup(hash))
         if (got === null) return 'absent'
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
@@ -3072,9 +3092,10 @@ export class LogService {
         if (options?.closure === true) for (const link of got.links) if (linked.length < 16 * LOG_SERVICE_CONTENT_CLOSURE_NODES) linked.push(link)
         return 'added'
       }
-      for (const hash of hashes) {
+      for (const [index, hash] of hashes.entries()) {
         if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
         if (sent.has(hash)) continue
+        readAhead(hashes, index)
         const added = await add(hash)
         if (added === 'absent') absent.push(hash)
         if (added === 'full') return { nodes, absent }
@@ -3083,6 +3104,7 @@ export class LogService {
       for (let at = 0; at < linked.length && nodes.length < hashes.length + LOG_SERVICE_CONTENT_CLOSURE_NODES; at++) {
         const hash = linked[at]!
         if (sent.has(hash)) continue
+        readAhead(linked, at)
         if (await add(hash) === 'full') break
       }
       return { nodes, absent }

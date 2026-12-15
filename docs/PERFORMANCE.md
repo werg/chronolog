@@ -1366,6 +1366,15 @@ makes it safe.
   parallel takes 230, 44 and 19 ms; OpenSSL takes 135, 46 and 23 ms. Node keeps OpenSSL
   (`hasNativeSha256`), so its time is unchanged. A browser's first Python run hashed its arriving
   nodes for about 0.85 s, which should now take about a fifth of that. *Trusted:* nothing.
+- **A host reads an answer's nodes once each, 16 at a time.** `getContent` reads ahead of the
+  node it takes next, LOG_SERVICE_CONTENT_READ_AHEAD (16) reads at a time. It still makes the
+  answer one node after another: the same nodes, in the same order, cut off at the same node. A
+  read past the cut-off is dropped, and so is its failure. A stored plain body is checked as read
+  (`getTransferBody`), where it used to be read again through `getRaw`; shared image content is
+  always stored plain. Measured in a Node harness of a Tendriller host's own code: 1,535 nodes,
+  19.6 MB, an in-memory R2 that waits on each call. At 1 ms per call, an answer went from
+  359 ms to 25 ms; at 10 ms, from 3.2 s to 164 ms, and the whole tree from 32 s to 1.6 s.
+  *Trusted:* nothing; every node is checked as before.
 - **A 32 MiB read cache in the browser store.** `IndexedDbBytesStore` keeps the content-addressed
   bodies (`cas/pub/<hash>`, `cas/priv/<hash>`) it read, least recently read first out. A cached body
   is served while the handle holds the store's shared Web Lock; taking it reads the latest change

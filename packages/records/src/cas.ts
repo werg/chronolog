@@ -1331,17 +1331,22 @@ export class ContentAddressedStore {
     for (const partition of partitions) {
       const stored = await this.#store.get(this.#key(partition, hash))
       if (stored === null) continue
-      const raw = this.#readBody(stored, partition, hash)
-      if (raw !== null) {
-        if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
-        this.#grantRead(hash, partition)
-        const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-        parts.add(partition)
-        this.#known.set(hash, parts)
-        return raw
-      }
+      const raw = this.#storedRaw(hash, partition, stored)
+      if (raw !== null) return raw
     }
     return null
+  }
+
+  /** The node `stored` holds under `hash` in `partition`, checked against its hash, or null when it holds none. */
+  #storedRaw(hash: string, partition: CasPartition, stored: Uint8Array): Uint8Array | null {
+    const raw = this.#readBody(stored, partition, hash)
+    if (raw === null) return null
+    if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
+    this.#grantRead(hash, partition)
+    const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+    parts.add(partition)
+    this.#known.set(hash, parts)
+    return raw
   }
 
   /**
@@ -1365,7 +1370,13 @@ export class ContentAddressedStore {
     const cached = this.#staged.get(hash)?.encoded ?? this.#cache.get(hash)?.encoded
     if (cached !== undefined && cached.byteLength < CAS_COMPRESSION_MIN_BYTES) return this.getRaw(hash, 'public')
     const stored = await this.#store.get(this.#key('public', hash))
-    if (stored === null || !isCompressedCasBody(stored)) return this.getRaw(hash, 'public')
+    // What was just read is checked as it is, never read again (a shared image's nodes are stored
+    // plain: one read each, which a host pays for in storage round trips)
+    if (stored === null) {
+      const held = this.#staged.get(hash) ?? this.#cache.get(hash)
+      return held !== undefined && held.partitions.has('public') ? copyBytes(held.encoded) : null
+    }
+    if (!isCompressedCasBody(stored)) return this.#storedRaw(hash, 'public', stored)
     const plain = this.#readBody(stored, 'public', hash)!
     if (hashAgainstExpected(hash, plain) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
     const parts = this.#known.get(hash) ?? new Set<CasPartition>()
