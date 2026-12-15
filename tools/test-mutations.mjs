@@ -7,9 +7,9 @@ import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, rustWorkspaceOf, spawnFailure, theoremLines } from './lib/mutations.mjs'
+import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, rustWorkspaceOf, selectCases, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
-const { values } = parseArgs({ options: { json: { type: 'string' }, group: { type: 'string' } } })
+const { values } = parseArgs({ options: { json: { type: 'string' }, group: { type: 'string' }, ids: { type: 'string' } } })
 const root = resolve(import.meta.dirname, '..')
 const dir = mkdtempSync(join(tmpdir(), 'chronolog-mutations-'))
 const output = values.json === undefined ? null : resolve(root, values.json)
@@ -96,8 +96,7 @@ function lean(source, mutation) {
 }
 
 try {
-  const cases = inventory().filter(c => values.group === undefined || c.group === values.group)
-  if (!cases.length) throw new Error('Unknown or empty group: ' + values.group)
+  const cases = selectCases(inventory(), { group: values.group, ids: values.ids })
   summary.total = cases.length
   for (const c of cases) {
     const proof = c.group === 'proofs'
@@ -125,7 +124,7 @@ try {
     console.log(row.status, c.id, '→', c.test, `(${Math.round(row.ms / 1000)} s, cap ${Math.round(row.capMs / 1000)} s)`)
   }
   summary.ok = summary.killed === summary.total
-  summary.complete = summary.ok && values.group === undefined
+  summary.complete = summary.ok && values.group === undefined && values.ids === undefined
 } catch (error) {
   summary.error = error.message
   console.error(summary.error)

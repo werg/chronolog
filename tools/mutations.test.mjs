@@ -3,7 +3,7 @@ import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:f
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import test from 'node:test'
-import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, spawnFailure, theoremLines } from './lib/mutations.mjs'
+import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, selectCases, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 test('the checked-in inventory contains every group and only unique, applicable edits', () => {
   const dir = mkdtempSync(join(tmpdir(), 'mutation-inventory-'))
@@ -126,4 +126,15 @@ test('a timed-out process is reported with its cap, apart from crashes and verdi
   assert.equal(spawnFailure({ status: 2 }, 1), 'Abnormal exit: 2')
   assert.equal(spawnFailure({ status: 0 }, 1), null)
   assert.equal(spawnFailure({ status: 1 }, 1), null)
+})
+
+test('a run takes every case, one group or the named ids, and refuses an unknown selection', () => {
+  const cases = [{ id: 'a', group: 'wasm' }, { id: 'b', group: 'wasm' }, { id: 'c', group: 'proofs' }]
+  assert.deepEqual(selectCases(cases).map(c => c.id), ['a', 'b', 'c'])
+  assert.deepEqual(selectCases(cases, { group: 'wasm' }).map(c => c.id), ['a', 'b'])
+  assert.deepEqual(selectCases(cases, { ids: 'c, a' }).map(c => c.id), ['a', 'c'])
+  assert.throws(() => selectCases(cases, { ids: 'a,z' }), /Unknown mutation ids: z/u)
+  assert.throws(() => selectCases(cases, { ids: ',' }), /Unknown mutation ids/u)
+  assert.throws(() => selectCases(cases, { group: 'lean' }), /Unknown or empty group/u)
+  assert.throws(() => selectCases(cases, { group: 'wasm', ids: 'a' }), /not both/u)
 })

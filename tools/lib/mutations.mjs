@@ -18,6 +18,23 @@ export const RUST_WORKSPACES = [
 /** The workspace a Rust suite runs in, or null. */
 export const rustWorkspaceOf = suite => RUST_WORKSPACES.find(w => w.suite.test(suite)) ?? null
 
+/**
+ * The cases a run takes: every case, one group's, or the named ids (comma-separated). An unknown
+ * group or id, or both selectors at once, is refused rather than run as an empty or partial set.
+ */
+export function selectCases(cases, { group, ids } = {}) {
+  if (group !== undefined && ids !== undefined) throw new Error('Choose a group or ids, not both')
+  if (ids !== undefined) {
+    const wanted = ids.split(',').map(id => id.trim()).filter(Boolean)
+    const unknown = wanted.filter(id => !cases.some(c => c.id === id))
+    if (!wanted.length || unknown.length) throw new Error('Unknown mutation ids: ' + (unknown.join(', ') || '(none given)'))
+    return cases.filter(c => wanted.includes(c.id))
+  }
+  const chosen = cases.filter(c => group === undefined || c.group === group)
+  if (!chosen.length) throw new Error('Unknown or empty group: ' + group)
+  return chosen
+}
+
 /** A case whose suite is a Rust integration test file runs through cargo, its test name the filter. */
 export const isCargoCase = c => typeof c.suite === 'string' && c.suite.endsWith('.rs')
 
