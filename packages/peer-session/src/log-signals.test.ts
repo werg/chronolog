@@ -588,13 +588,19 @@ describe('signals on the mesh and the relay', () => {
     // The neighbour ring, and the group rings of the topics members join as their presence shows
     // them (more links, which may link one member to all): wait until the links stop changing
     const want = expectedLinks(page, members)
+    // A stable link graph does not imply the devices know whom to
+    // reach. A sender that sees only its own neighbours can legitimately
+    // send an unsigned link-only frame, which nobody can forward.
+    const allPresent = () => members.every(i => members.every(j =>
+      i === j || page.apps[i]!.presence.get(keys[j]!)?.online === true))
     let seen = '', since = Date.now()
     await until(() => {
       const now = JSON.stringify(page.network.links())
       if (now !== seen) { seen = now; since = Date.now() }
-      return want.every(l => page.network.links().includes(l)) && Date.now() - since >= 3_000
+      return allPresent() && want.every(l => page.network.links().includes(l)) && Date.now() - since >= 3_000
     }, 60_000)
     expect(page.network.links()).toEqual(expect.arrayContaining(want))
+    expect(allPresent()).toBe(true)
     // Links only from now on
     for (const gate of page.gates) gate.muted = true
     // An author some member has no link to: that member can hear it only from a forwarder

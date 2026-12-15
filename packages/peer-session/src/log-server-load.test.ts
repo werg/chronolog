@@ -261,7 +261,19 @@ async function scenario(members: number) {
   const opened = totals(meters, now, started)
 
   // The idle page: once the windows of the facts that made it pass (and the signer closed them), nothing is owed
-  if (idle) await advance(11 * 60_000)
+  if (idle) {
+    // Match log-idle-page: advancing the fake clock in a single jump
+    // can put setup's closing statement inside the measured idle period.
+    const app = apps[0]!
+    let owedAt = now()
+    for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
+      if (app.session.nextAnchorDueAt() !== null) owedAt = now()
+      else if ((app.status.lastSyncAtMs ?? -Infinity) > owedAt) break
+      await advance(1_000)
+    }
+    expect(app.session.nextAnchorDueAt()).toBeNull()
+    expect(app.status.lastSyncAtMs).toBeGreaterThan(owedAt)
+  }
   // Steady state: count from here
   for (const m of meters) { m.requests.clear(); m.upgrades = 0; m.pushed = 0; m.heldMs = 0; m.since = now(); m.maxHeld = m.held }
   const from = now()
