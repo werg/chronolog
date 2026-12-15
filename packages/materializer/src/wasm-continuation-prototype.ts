@@ -50,7 +50,7 @@ export const WASM_CONTINUATION_PREFIX = '__chronolog_continuation_'
 export const WASM_CONTINUATION_SLICE = `${WASM_CONTINUATION_PREFIX}slice`
 
 /** The compiler a program's profile names; a process builds side modules only with this one. */
-export const WASM_CONTINUATION_COMPILER = 'chronolog-wasm-continuation-compiler/v1+binaryen-123'
+export const WASM_CONTINUATION_COMPILER = 'chronolog-wasm-continuation-compiler/v2+binaryen-123'
 
 export type ContinuationNumericType = 'i32' | 'i64' | 'f32' | 'f64'
 /** How a program was compiled (`compileWasmContinuation`), so its side modules build the same way. */

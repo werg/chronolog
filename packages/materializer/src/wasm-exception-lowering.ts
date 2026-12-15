@@ -398,6 +398,7 @@ interface BodyScan {
   readonly throws: boolean
   readonly indirect: boolean
   readonly callees: number[]
+  /** The most tries open at once: a try's handle is a local only while it is open, so tries in sequence share one. */
   readonly tries: number
 }
 
@@ -418,24 +419,30 @@ function scanBody(body: Uint8Array): BodyScan {
   readLocals(r)
   let throws = false, indirect = false, tries = 0
   const callees: number[] = []
+  // Whether each open construct is a try, and how many tries are open
+  const open: boolean[] = []
+  let openTries = 0
+  const enterTry = (): void => { open.push(true); tries = Math.max(tries, ++openTries) }
+  const leave = (): void => { if (open.pop() === true) openTries-- }
   while (!r.done) {
     const op = r.byte()
-    if (op === 0x02 || op === 0x03 || op === 0x04) skipBlockType(r)
-    else if (op === 0x06) { skipBlockType(r); tries++ }
+    if (op === 0x02 || op === 0x03 || op === 0x04) { skipBlockType(r); open.push(false) }
+    else if (op === 0x06) { skipBlockType(r); enterTry() }
     else if (op === 0x1f) {
-      skipBlockType(r); tries++
+      skipBlockType(r); enterTry()
       for (let n = r.u32(), i = 0; i < n; i++) { const kind = r.byte(); if (kind < 2) r.u32(); r.u32() }
-    } else if (op === 0x07) r.u32()
+    } else if (op === 0x0b) leave()
+    else if (op === 0x07) r.u32()
     else if (op === 0x08) { r.u32(); throws = true }
     else if (op === 0x09) { r.u32(); throws = true }
     else if (op === 0x0a) throws = true
-    else if (op === 0x18) { r.u32(); throws = true }
+    else if (op === 0x18) { r.u32(); throws = true; leave() }
     else if (op === 0x10) callees.push(r.u32())
     else if (op === 0x11) { r.u32(); r.u32(); indirect = true }
     else if (op === 0x12 || op === 0x13) reject('tail_call')
     else if (op === 0xd0) r.byte()
     else if (op === 0x1c) { for (let n = r.u32(), i = 0; i < n; i++) readValtype(r) }
-    else if (op !== 0x05 && op !== 0x0b && op !== 0x19) skipImmediates(r, op, PLAIN)
+    else if (op !== 0x05 && op !== 0x19) skipImmediates(r, op, PLAIN)
   }
   return { throws, indirect, callees, tries }
 }
@@ -471,7 +478,8 @@ function lowerBody(body: Uint8Array, ctx: {
   for (const [count, t] of groups) for (let i = 0; i < count; i++) localTypes.push(t)
   const firstHandle = localTypes.length
   const scratch = firstHandle + ctx.tries
-  let nextHandle = firstHandle
+  // A try's handle: the local of its nesting depth among the open tries (`BodyScan.tries`)
+  const handleOfNext = (): number => firstHandle + frames.reduce((n, f) => n + (f.kind === 'try' || f.kind === 'try_table' ? 1 : 0), 0)
   const out = new Bytes()
   const g = encodeU32(ctx.exnGlobal)
   let depth = 1 // output labels open; the function body is label 0
@@ -480,8 +488,8 @@ function lowerBody(body: Uint8Array, ctx: {
   const br = (op: number, target: number): void => { out.push(op, ...encodeU32(depth - 1 - target)) }
   const open = (bt: readonly number[]): number => { out.push(0x02, ...bt); return depth++ }
   const end = (): void => { out.push(0x0b); depth-- }
-  const unwindTo = (u: Unwind): void => {
-    if (u !== 'return') { br(0x0c, u.out); return }
+  // The function's results as zeros (what a function an exception leaves returns)
+  const zeros = (): void => {
     for (const t of ctx.type.results.map(valtype)) {
       if (t === I32) out.push(0x41, 0x00)
       else if (t === I64) out.push(0x42, 0x00)
@@ -489,13 +497,29 @@ function lowerBody(body: Uint8Array, ctx: {
       else if (t === F64) out.push(0x44, 0, 0, 0, 0, 0, 0, 0, 0)
       else out.push(0xd0, t)
     }
+  }
+  const unwindTo = (u: Unwind): void => {
+    if (u !== 'return') { br(0x0c, u.out); return }
+    zeros()
     out.push(0x0f)
   }
+  // An exception that leaves the function from a call goes to one escape block around the body,
+  // which returns zeros once: every check is then a branch, not a construct of its own (a function
+  // of n calls would otherwise have n more blocks, and the engine's compile cost is locals × blocks).
+  // The body is a block with the function's results inside it; a function of several results (no
+  // short block type) checks with an if instead.
+  const escapes = ctx.type.results.length <= 1
+  let escaped = false
   // if (exception in flight) unwind
   const checkAfterCall = (): void => {
-    out.push(0x23, ...g, 0x42, 0x00, 0x52, 0x04, 0x40)
+    out.push(0x23, ...g, 0x42, 0x00, 0x52)
+    const u = top().unwind
+    if (u !== 'return') { br(0x0d, u.out); return }
+    // One past the function's label (the body block): the escape block
+    if (escapes) { escaped = true; out.push(0x0d, ...encodeU32(depth)); return }
+    out.push(0x04, 0x40)
     depth++
-    unwindTo(top().unwind)
+    unwindTo(u)
     end()
   }
   const tagOf = (handle: number, tag: number): void => {
@@ -539,7 +563,12 @@ function lowerBody(body: Uint8Array, ctx: {
       case 0x05: out.push(0x05); break
       case 0x0b: {
         const f = frames.pop() ?? reject('unbalanced_end')
-        if (f.kind === 'func') { out.push(0x0b); break }
+        if (f.kind === 'func') {
+          // The body block ends and returns its results; the escape block returns zeros
+          if (escaped) { out.push(0x0b, 0x0f, 0x0b); zeros() }
+          out.push(0x0b)
+          break
+        }
         if (f.kind === 'block') { end(); break }
         if (f.kind === 'try') {
           if (f.phase === 'body') {
@@ -583,7 +612,7 @@ function lowerBody(body: Uint8Array, ctx: {
         const outer = top().unwind
         const done = open(bt.bytes)
         const land = open([0x40])
-        frames.push({ kind: 'try', target: done, unwind: { out: land }, outer, handle: nextHandle++, phase: 'body' })
+        frames.push({ kind: 'try', target: done, unwind: { out: land }, outer, handle: handleOfNext(), phase: 'body' })
         break
       }
       case 0x07: case 0x19: {
@@ -640,7 +669,7 @@ function lowerBody(body: Uint8Array, ctx: {
         const outer = top().unwind
         const done = open(bt.bytes)
         const land = open([0x40])
-        frames.push({ kind: 'try_table', target: done, unwind: { out: land }, outer, handle: nextHandle++, catches })
+        frames.push({ kind: 'try_table', target: done, unwind: { out: land }, outer, handle: handleOfNext(), catches })
         break
       }
       case 0x08: {
@@ -718,5 +747,8 @@ function lowerBody(body: Uint8Array, ctx: {
   merged.push([1, I64])
   locals.push(...encodeU32(merged.length))
   for (const [n, t] of merged) locals.push(...encodeU32(n), t)
-  return [locals, out.bytes]
+  if (!escaped) return [locals, out.bytes]
+  // escape: block; body: block (result <the function's>)
+  const result = ctx.type.results.length === 0 ? 0x40 : valtype(ctx.type.results[0]!)
+  return [locals, [0x02, 0x40, 0x02, result], out.bytes]
 }

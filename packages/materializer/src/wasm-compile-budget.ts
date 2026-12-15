@@ -141,6 +141,21 @@ function countBlocks(r: WasmReader, end: number): number {
  * function and code sections only; anything it cannot read is refused (`WasmModuleRejectedError`).
  */
 export function wasmCompileCost(bytes: Uint8Array): WasmCompileCost | null {
+  return scanFunctions(bytes, (_index, locals, size) => locals * Math.floor(size / 2) > WASM_COMPILE_BUDGET,
+    cost => cost.locals * cost.blocks > WASM_COMPILE_BUDGET)
+}
+
+/** One function's locals (parameters included) and control constructs, by index (imports included), or null when it has no body. */
+export function wasmFunctionCost(bytes: Uint8Array, functionIndex: number): WasmCompileCost | null {
+  return scanFunctions(bytes, index => index === functionIndex, () => true)
+}
+
+/**
+ * The first function that `read` asks to count (from its index, locals and body size) and `found`
+ * accepts once counted, or null.
+ */
+function scanFunctions(bytes: Uint8Array, read: (index: number, locals: number, size: number) => boolean,
+  found: (cost: WasmCompileCost) => boolean): WasmCompileCost | null {
   const r = new WasmReader(bytes)
   r.pos = 8
   const params: number[] = []
@@ -185,9 +200,9 @@ export function wasmCompileCost(bytes: Uint8Array): WasmCompileCost | null {
         const groups = r.u32()
         for (let g = 0; g < groups; g++) { locals += r.u32(); skipValType(r) }
         // Most functions are small: only one whose size allows an overrun is read.
-        if (locals * Math.floor((bodyEnd - r.pos) / 2) > WASM_COMPILE_BUDGET) {
-          const blocks = countBlocks(r, bodyEnd)
-          if (locals * blocks > WASM_COMPILE_BUDGET) return { functionIndex: imported + i, locals, blocks }
+        if (read(imported + i, locals, bodyEnd - r.pos)) {
+          const cost = { functionIndex: imported + i, locals, blocks: countBlocks(r, bodyEnd) }
+          if (found(cost)) return cost
         }
         r.pos = bodyEnd
       }

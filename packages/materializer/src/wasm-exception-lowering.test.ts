@@ -3,6 +3,7 @@ import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
+import { WASM_COMPILE_BUDGET, wasmCompileCost, wasmFunctionCost } from './wasm-compile-budget.js'
 
 function wasm(wat: string): Uint8Array {
   const module = binaryen.parseText(wat)
@@ -125,6 +126,58 @@ describe('lowering Wasm exceptions', () => {
     expect(() => instrumentWasmModule(lowered, { allowWasiImports: true, memoryMaxBytes: 1 << 20 })).not.toThrow()
     const plain = wasm('(module (func (export "f") (result i32) (i32.const 1)))')
     expect(lowerWasmExceptions(plain)).toBe(plain)
+  })
+
+  it('keeps a function\'s compile cost its own: tries in sequence share one handle, and a call\'s check is a branch, not a block', () => {
+    // A C++ function as compilers make them (HiGHS's largest, in SciPy): many cleanup pads one
+    // after another, each a try around a call, and many calls outside any try
+    const pads = 2_400
+    const calls = 2_400
+    const body = [
+      ...Array.from({ length: pads }, () => '(try (do (drop (call $raise (local.get $x)))) (catch_all (global.set $cleanups (i32.add (global.get $cleanups) (i32.const 1))) (rethrow 0)))'),
+      ...Array.from({ length: calls }, () => '(drop (call $raise (local.get $x)))'),
+    ].join('\n')
+    const source = wasm(`(module
+      (tag $e (param i32))
+      (global $cleanups (mut i32) (i32.const 0))
+      (func $raise (param $x i32) (result i32)
+        (if (i32.ge_s (local.get $x) (i32.const 2)) (then (throw $e (local.get $x))))
+        (local.get $x))
+      (func (export "cleanups") (result i32) (global.get $cleanups))
+      ;; A try inside a handler takes a handle of its own: the handler's exception is rethrown after it
+      (func (export "nested") (param $x i32) (result i32)
+        (try (result i32)
+          (do
+            (try (result i32)
+              (do (call $raise (local.get $x)))
+              (catch_all
+                (try (do (drop (call $raise (i32.const 2)))) (catch $e (drop (pop i32))))
+                (rethrow 0))))
+          (catch $e (i32.add (i32.const 3000)))
+          (catch_all (i32.const 77))))
+      (func (export "big") (param $x i32) (result i32) ${body} (local.get $x)))`)
+    const before = wasmFunctionCost(source, 3)!
+    expect(before.blocks).toBe(pads)
+    const lowered = lowerWasmExceptions(source)
+    const after = wasmFunctionCost(lowered, 3)!
+    // One handle for the tries (one open at a time), the scratch local and the parameter
+    expect(after.locals).toBeLessThanOrEqual(before.locals + 2)
+    // Each try becomes its body and landing blocks; the checks add none (the escape block adds 2)
+    expect(after.blocks).toBeLessThanOrEqual(2 * pads + 2)
+    expect(wasmCompileCost(instrumentWasmModule(lowered).bytes)).toBeNull()
+    expect(after.locals * after.blocks).toBeLessThan(WASM_COMPILE_BUDGET / 100)
+    // It runs as the engine does: a call that throws unwinds through every pad's cleanup
+    const native = instance(source), plain = instance(lowered)
+    expect(plain.big!(1)).toBe(1)
+    expect(native.big!(1)).toBe(1)
+    expect(outcome(() => native.big!(5))).toBe('exception')
+    expect(outcome(() => plain.big!(5))).toBe('trap')
+    expect(plain.cleanups!()).toBe(native.cleanups!())
+    expect(plain.cleanups!()).toBe(1)
+    expect([0, 1, 5].map(x => native.nested!(x))).toEqual([0, 1, 3005])
+    // (in an instance of its own: a trap ends a run, and leaves the exception in flight)
+    const fresh = instance(lowered)
+    expect([0, 1, 5].map(x => fresh.nested!(x)), 'the handler\'s own exception is rethrown').toEqual([0, 1, 3005])
   })
 
   it.each([

@@ -704,6 +704,38 @@
     "test": "refuses exception_tag_type (1)"
   },
   {
+    "id": "wasm-eh-lowering-handle-per-try",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "  const leave = (): void => { if (open.pop() === true) openTries-- }",
+    "replace": "  const leave = (): void => { open.pop() }",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "keeps a function's compile cost its own: tries in sequence share one handle, and a call's check is a branch, not a block"
+  },
+  {
+    "id": "wasm-eh-lowering-handles-shared-when-nested",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "handle: handleOfNext(), phase: 'body' })",
+    "replace": "handle: firstHandle, phase: 'body' })",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "keeps a function's compile cost its own: tries in sequence share one handle, and a call's check is a branch, not a block"
+  },
+  {
+    "id": "wasm-eh-lowering-check-blocks",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "    if (escapes) { escaped = true; out.push(0x0d, ...encodeU32(depth)); return }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "keeps a function's compile cost its own: tries in sequence share one handle, and a call's check is a branch, not a block"
+  },
+  {
+    "id": "wasm-eh-lowering-check-blocks-in-try",
+    "source": "packages/materializer/src/wasm-exception-lowering.ts",
+    "find": "    if (u !== 'return') { br(0x0d, u.out); return }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasm-exception-lowering.test.ts",
+    "test": "keeps a function's compile cost its own: tries in sequence share one handle, and a call's check is a branch, not a block"
+  },
+  {
     "id": "wasm-eh-oneshot-native-exceptions",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
     "find": ": lowering === 'static' ? lowerWasmExceptions(bytes) : bytes",
