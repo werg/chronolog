@@ -2526,5 +2526,13 @@
     "replace": "!ownNext",
     "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
     "test": "delivers SIGINT at a fuel stop when libc also imports sig_next for blocking calls"
+  },
+  {
+    "id": "wasm-tmp-resize-cap",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "length > init.tmpCap - used",
+    "replace": "length > init.tmpCap + 1 - used",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "resizes a compiler output without moving its offset or exceeding the temporary budget"
   }
 ]

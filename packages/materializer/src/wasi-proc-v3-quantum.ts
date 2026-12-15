@@ -1970,6 +1970,34 @@ function buildQuantumWasiHost(init: {
       return 0
     },
     // The drive keeps no times a process can set.
+    // The resident filesystem has no hard links or symbolic links, like the one-shot runtime.
+    path_link: () => 52,
+    path_symlink: () => 52,
+    fd_filestat_set_size: (fd: number, size: bigint) => {
+      const entry = fds.get(fd)
+      if (entry === undefined || entry.kind !== 'file') return 8
+      if (!entry.writable) return 2
+      if (size < 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) return 28
+      const length = Number(size)
+      if (length === entry.data.byteLength) return 0
+      const sub = entry.detached ? null : tmpSub(entry.path)
+      // No allocation on refusal. Bound a detached file and a drive file too.
+      const used = sub === null ? 0 : tmpBytes - (tmp.files.get(sub)?.size ?? 0)
+      if (length > init.tmpCap - used) return ERRNO_NOSPC
+      const data = new Uint8Array(length)
+      data.set(entry.data.subarray(0, length))
+      entry.data = data
+      entry.dirty = true
+      if (sub !== null) tmpPut(sub, data)
+      else if (!entry.detached) {
+        const path = stripMnt(entry.path)
+        if (path !== null) {
+          overlay.set(path, data.slice())
+          flushedPaths.delete(path)
+        }
+      }
+      return 0
+    },
     fd_filestat_set_times: () => 58, // ENOTSUP
     // Build tools touch unpacked directories. Temporary timestamps, like the
     // one-shot runtime's, are normalized to zero and never read a wall clock.
