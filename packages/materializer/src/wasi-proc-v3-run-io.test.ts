@@ -285,7 +285,8 @@ describe('cold side modules', () => {
     const cold = new ContentAddressedStore({ store, maxCacheBytes: 64 * 1024 })
     const faults = vi.spyOn(cold, 'ensureLoaded')
     expect(await run(cold)).toEqual(warm)
-    // One restart for the library package, whose files dlopen reads, however many it loads.
-    expect(faults.mock.calls.length).toBeLessThanOrEqual(1)
+    // Two restarts, however many files dlopen loads: one for the mounted packages' roots, read alone
+    // (a run may only stat a package), and one for the library package's files, loaded whole.
+    expect(faults.mock.calls.length).toBeLessThanOrEqual(2)
   })
 })

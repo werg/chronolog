@@ -814,5 +814,69 @@
     "replace": "        const previews: PreviewAttachment[] = []\n",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a write for the fork family refused as late is written again with its preview: a new companion names the new write"
+  },
+  {
+    "id": "lazy-package-roots-faulted-one-by-one",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "    throw new MissingContentNodesError(hash, roots)\n",
+    "replace": "    throw new MissingContentNodesError(hash, roots.filter(root => root === hash))\n",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold run that stats every package's library asks once for the package roots, alone, and then for nothing of theirs"
+  },
+  {
+    "id": "lazy-package-lib-stat-reads-library",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "    const idx = this.#index(parts[0]!, rel.startsWith('/lib/'))\n",
+    "replace": "    const idx = this.#index(parts[0]!, inLib(rel))\n",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold run that stats every package's library asks once for the package roots, alone, and then for nothing of theirs"
+  },
+  {
+    "id": "lazy-library-file-faults-whole-package",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "const treeOf = (idx: PkgFileIndex, rel: string): string => idx.lib !== undefined && rel.startsWith('/lib/') ? idx.lib : idx.root",
+    "replace": "const treeOf = (idx: PkgFileIndex, rel: string): string => idx.root",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library's files"
+  },
+  {
+    "id": "lazy-alone-nodes-fetched-with-links",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            : this.fetchContent(alone, undefined, { links: false })).then(() => true, () => false)",
+    "replace": "            : this.fetchContent(alone)).then(() => true, () => false)",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold run that stats every package's library asks once for the package roots, alone, and then for nothing of theirs"
+  },
+  {
+    "id": "lazy-alone-nodes-bypass-shared-requests",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "            : this.fetchContent(alone, undefined, { links: false })).then(() => true, () => false)",
+    "replace": "            : fetchBoundedContent(this.#modulePrograms!.options.cas, alone, CONTENT_TREE_FETCH_LIMITS, hashes => this.host!.getContent(this.logId, hashes, { encodings: ['deflate-raw'] }), 'nodes')).then(() => true, () => false)",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a run's fetch of package roots joins an idle prefetch of one already in flight, which goes on afterwards"
+  },
+  {
+    "id": "lazy-wire-drops-alone-nodes",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "  if (error instanceof MissingContentNodesError) return { kind: 'missing', hash: error.hash, dep: 'cas', nodes: error.nodes }\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold run that stats every package's library asks once for the package roots, alone, and then for nothing of theirs"
+  },
+  {
+    "id": "lazy-library-indexes-one-by-one",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "    throw new MissingContentNodesError(hash, libs)\n",
+    "replace": "    throw new MissingContentNodesError(hash)\n",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library's files"
+  },
+  {
+    "id": "lazy-alone-nodes-tried-as-trees",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "          for (const h of alone) tried.add(`alone:${h}`)\n          scratch?.signal.throwIfAborted()",
+    "replace": "          for (const h of alone) tried.add(h)\n          scratch?.signal.throwIfAborted()",
+    "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
+    "test": "a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library's files"
   }
 ]

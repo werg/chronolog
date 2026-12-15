@@ -286,7 +286,7 @@ export default {
 };`
 
 describe('a run of a descriptor that names an image', () => {
-  it('fetches the descriptor, its program, the image node and the one package it reads: never another package', async () => {
+  it('fetches the descriptor, its program, the image node and the one package it reads: of another package its root alone', async () => {
     clearPureWasiProcV3Memo()
     // The host shares an image of two packages: `data`, which the run reads, and `unused`
     const store = new MemoryBytesStore()
@@ -312,7 +312,8 @@ describe('a run of a descriptor that names an image', () => {
     await a.session.syncWithHost()
     expect(seenA.putNodes.filter(h => imageNodes.has(h))).toEqual([])
 
-    // A device that holds nothing runs it: it fetches the image node alone and the package it reads
+    // A device that holds nothing runs it: it fetches the image node alone and the package it reads,
+    // and of the other package its root alone (asked for with the first: a run may stat it), none of its files
     const seen = traffic()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const session = await LogSession.open({ logId: genesis.logId, identity: owner, host: watched(host, seen), domains: genesis.domains,
@@ -323,7 +324,7 @@ describe('a run of a descriptor that names an image', () => {
     expect(await session.query('os', 'os', null)).toBe('from the image')
     const dataNodes = await sharedCas.reachable([data.slice('cas:sha256-'.length)])
     const fetchedOfImage = new Set(seen.gets.filter(h => imageNodes.has(h)))
-    expect(fetchedOfImage).toEqual(new Set([imageRef.slice('cas:sha256-'.length), ...dataNodes]))
+    expect(fetchedOfImage).toEqual(new Set([imageRef.slice('cas:sha256-'.length), ...dataNodes, unused.slice('cas:sha256-'.length)]))
   }, 120_000)
 })
 

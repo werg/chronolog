@@ -516,7 +516,7 @@ the image as content (in the binding's config), so the log, or a host's shared s
 ([shared content](PERFORMANCE.md#shared-content-one-copy-per-host)), holds it.
 `wasi-proc-v3.test.ts` runs an image descriptor on a store without an unused package and matches
 the inline run; `log-shared-content.test.ts` checks that a cold executing device fetches the image
-node and the one package its run reads, never another.
+node and the one package its run reads, and of another package only its root, alone.
 
 ## Loading packages and drive files
 
@@ -536,6 +536,20 @@ the store is (`wasi-proc-v3-run-io.test.ts` compares a run through a 256 KiB cac
 one). A resident process's program is read from the store once and reused across steps. A side
 module whose file the store has not loaded interrupts the step like any other fault; it never
 fails the `dlopen`, so a cold device records what a warm one does.
+
+A mounted package is read whole only once the run reads a file in it. Its root node (the package
+and its file list) and its library's index are read alone, without what they link: a `stat` of
+`/pkg/<name>/lib` needs the root alone, and a listing of it the index alone. A fault on a root
+names every mounted package root the store does not hold, and a fault on a library's index names
+the index of every library whose `/lib` the run looked at (a search path lists each in turn, as
+Python's path finder does on an import). All of them come in one request, each alone, through the
+requests already in flight, so an idle prefetch of one is joined rather than repeated
+(`MissingContentNodesError`, `FoldInterruptedError.nodes`). A run that stats N packages restarts
+once, not N times, and fetches none of their files. A file below `/lib` loads its library's tree;
+any other file of the package loads the package's tree. Which nodes are fetched never changes what
+a run reads: `wasi-package-faults.test.ts` (peer-session) checks that a cold replica gets the
+output and fuel of a warm one, asks once for all the roots, and fetches no file of a package it
+only stats, and no file of another library when it reads one.
 
 In a resident process, an engine stack overflow (the host's own stack, below the program's
 metered depth limit) is a host fault: it depends on the engine and the thread, so it is never

@@ -1,0 +1,206 @@
+import { readFileSync } from 'node:fs'
+import { describe, expect, it, vi } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import {
+  clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
+} from '@chronolog/materializer'
+import { casRef, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
+import { LogApplicationSession } from './log-application.js'
+import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { notaryPolicy } from './log-anchors.js'
+
+const SLACK_MS = 2_500
+const PACKAGES = 8
+/** Bytes of each package's file that no run here reads. */
+const UNREAD_BYTES = 256 * 1024
+
+/** Bytes that do not compress: a cold read of them shows in what crossed the wire. */
+function noise(seed: number, length: number): Uint8Array {
+  const out = new Uint8Array(length)
+  let x = (seed * 0x9e3779b1) >>> 0 || 1
+  for (let i = 0; i < length; i++) {
+    x ^= x << 13; x >>>= 0; x ^= x >>> 17; x ^= x << 5; x >>>= 0
+    out[i] = x & 0xff
+  }
+  return out
+}
+
+/**
+ * A log whose `tool` topic runs the proof fixture's tool over an image of PACKAGES library
+ * packages (a `lib/` tree and a large file outside it), with `argv`; and a cold replica of it.
+ */
+async function packageLog(context: { onTestFinished(fn: () => unknown): void }, argv: (names: readonly string[]) => readonly string[]) {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const alice = createLogIdentity({ accountId: 'alice' })
+  const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice,
+    domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }] })
+  const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+    derive: { policy: { mode: 'execute' }, attest: false } })
+  context.onTestFinished(() => writer.close())
+  await writer.sync()
+  const tool = new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/tool.wasm', import.meta.url)))
+  const packages: Record<string, string> = {}
+  const unread = new Set<string>()
+  /** Each package's library tree (its root, and every node of it), by name. */
+  const libraries = new Map<string, ReadonlySet<string>>()
+  const libraryRoots = new Map<string, string>()
+  for (let i = 0; i < PACKAGES; i++) {
+    const name = `lib${i}`
+    const lib = await putTreeDag(writer.cas, { [`${name}/__init__.py`]: `name = '${name}'\n`, [`${name}/core.py`]: `size = ${i}\n` }, 'public')
+    libraryRoots.set(name, lib.ref.slice('cas:sha256-'.length))
+    libraries.set(name, await writer.cas.reachable([libraryRoots.get(name)!]))
+    const big = noise(i + 1, UNREAD_BYTES)
+    const bigRef = casRef((await putBlobDag(writer.cas, big, 'public')).hash)
+    for (const hash of await writer.cas.reachable([bigRef.slice('cas:sha256-'.length)])) unread.add(hash)
+    packages[name] = (await putPackageDag(writer.cas, {
+      name, version: '1.0.0', runtime: 'wasi-proc-v3', files: { 'share/data.bin': big },
+      tool: { libRoot: lib.ref, description: `library ${name}` },
+    }, 'public')).ref
+  }
+  const image = await putWasiImage(writer.cas, packages)
+  const descRef = await putWasiProcV3Descriptor(writer.cas, {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+    program: casRef((await putBlobDag(writer.cas, tool, 'public')).hash), image,
+    maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 400_000_000,
+  })
+  const reducer = `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ${JSON.stringify(argv(Object.keys(packages)))} }, context: {} });
+    if (out.rejected) return { ok: false, code: out.rejected };
+    return { ok: true, state: { last: out.stdout, exitCode: out.exitCode, fuel: out.usage?.wasmOps ?? null } };
+  },
+  query(state) { return state; },
+};`
+  const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
+  expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] }, image } })).ok).toBe(true)
+  await writer.session.syncWithHost()
+  expect((await (await writer.write('tool', 'run', {})).finalized()).outcome).toBe('accepted')
+  const expected = await writer.query('tool', null)
+
+  /**
+   * What a cold executing replica asks the host for: each request's hashes, as it leaves, and the
+   * bytes and nodes it got. After `gate.arm(which)` the next request `which` matches waits for
+   * `gate.release()`.
+   */
+  const requests: { readonly hashes: readonly string[]; readonly closure: boolean; bytes: number; got: readonly string[] }[] = []
+  type Request = (typeof requests)[number]
+  const gate = { armed: null as ((r: Request) => boolean) | null, held: false, release: () => {}, arm(which: (r: Request) => boolean) { this.armed = which } }
+  const counted = new Proxy(host, {
+    get(target, key) {
+      const value = Reflect.get(target, key) as unknown
+      if (key !== 'getContent') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      return async (...args: Parameters<LogService['getContent']>) => {
+        const request = { hashes: [...args[1]], closure: args[2]?.closure === true, bytes: 0, got: [] as readonly string[] }
+        requests.push(request)
+        if (gate.armed?.(request) === true) {
+          gate.armed = null
+          gate.held = true
+          await new Promise<void>(resolve => { gate.release = resolve })
+        }
+        const answer = await target.getContent(...args)
+        request.bytes = answer.nodes.reduce((sum, node) => sum + node.encoded.byteLength, 0)
+        request.got = answer.nodes.map(node => node.hash)
+        return answer
+      }
+    },
+  })
+  /** A replica that executes and holds nothing; it folds the log when `sync` is set. */
+  const cold = async (options: { readonly sync?: false; readonly idlePrefetch?: { readonly schedule: (work: () => void) => void; readonly saveData: false; readonly storageFree: () => Promise<undefined> } } = {}) => {
+    clearPureWasiProcV3Memo()
+    requests.length = 0
+    const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: counted, store: new MemoryBytesStore(),
+      syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false },
+      ...(options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : { prefetch: false }) })
+    context.onTestFinished(() => reader.close())
+    if (options.sync !== false) await reader.sync()
+    return reader
+  }
+  return { expected, cold, requests, gate, packages, unread, libraries, libraryRoots }
+}
+
+const fetched = (requests: readonly { readonly got: readonly string[] }[]) => new Set(requests.flatMap(r => r.got))
+const overlap = (a: ReadonlySet<string>, b: ReadonlySet<string>) => [...a].filter(h => b.has(h))
+
+describe('a run\'s package faults', () => {
+  it('a cold run that stats every package\'s library asks once for the package roots, alone, and then for nothing of theirs', async context => {
+    const { expected, cold, requests, packages, unread, libraries } = await packageLog(context,
+      names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
+    expect(expected).toMatchObject({ exitCode: 0 })
+    expect((expected as { last: string }).last.split('\n').filter(line => line.includes('dir=true'))).toHaveLength(PACKAGES)
+    const reader = await cold()
+    // The output and the fuel of the run with everything held
+    expect(await reader.query('tool', null)).toEqual(expected)
+    const roots = new Set(Object.values(packages).map(ref => ref.slice('cas:sha256-'.length)))
+    // Every package root in one request, each alone: one restart, not one per package
+    const asking = requests.filter(r => r.hashes.some(h => roots.has(h)))
+    expect(asking).toHaveLength(1)
+    expect(new Set(asking[0]!.hashes)).toEqual(roots)
+    expect(asking[0]!.closure).toBe(false)
+    // A stat of `/lib` reads the package's root alone: none of its library or other files
+    const got = fetched(requests)
+    expect(overlap(got, unread)).toEqual([])
+    for (const tree of libraries.values()) expect(overlap(got, tree)).toEqual([])
+    expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
+  }, 60_000)
+
+  it('a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library\'s files', async context => {
+    const { expected, cold, requests, unread, libraries, libraryRoots } = await packageLog(context,
+      names => ['tool', ...names.flatMap(name => ['stat', `/pkg/${name}/lib`, ';;']), 'ls', '/pkg/lib3/lib/lib3', ';;', 'cat', '/pkg/lib3/lib/lib3/__init__.py'])
+    expect(expected).toMatchObject({ exitCode: 0 })
+    expect((expected as { last: string }).last).toContain("name = 'lib3'")
+    const reader = await cold()
+    // The output and the fuel of the run with everything held
+    expect(await reader.query('tool', null)).toEqual(expected)
+    const got = fetched(requests)
+    // Listing a library the run looked at brings the index of each it looked at, alone, in one
+    // request (a search path lists them in turn); reading a file in one brings the rest of that
+    // library in one answer (a package whose root came alone is still read whole): no restart per file
+    const indexes = new Set(libraryRoots.values())
+    const tree = libraries.get('lib3')!
+    const lib = libraryRoots.get('lib3')!
+    expect(requests.filter(r => r.hashes.some(h => indexes.has(h))).map(r => [new Set(r.hashes), r.closure])).toEqual([[indexes, false]])
+    expect(requests.filter(r => r.got.some(h => tree.has(h) && h !== lib)).map(r => [r.hashes, r.closure]))
+      .toEqual([[[...tree].filter(h => h !== lib).sort(), true]])
+    // No file of another library, nor any package's file outside its library
+    for (const [name, nodes] of libraries) if (name !== 'lib3') expect(overlap(got, nodes).filter(h => !indexes.has(h))).toEqual([])
+    expect(overlap(got, unread)).toEqual([])
+    expect(requests.reduce((sum, r) => sum + r.bytes, 0)).toBeLessThan(64 * 1024)
+  }, 60_000)
+
+  it('a run\'s fetch of package roots joins an idle prefetch of one already in flight, which goes on afterwards', async context => {
+    const { expected, cold, requests, gate, packages, unread } = await packageLog(context,
+      names => ['tool', ...names.flatMap((name, i) => [...(i > 0 ? [';;'] : []), 'stat', `/pkg/${name}/lib`])])
+    const tasks: (() => void)[] = []
+    const reader = await cold({ sync: false, idlePrefetch: { schedule: work => { tasks.push(work) }, saveData: false, storageFree: async () => undefined } })
+    const roots = Object.values(packages).map(ref => ref.slice('cas:sha256-'.length))
+    // The page asks for the first package whole while idle; its request goes out (before the
+    // catch-up open started on a timer folds anything) and waits
+    reader.session.prefetch([packages.lib0!])
+    gate.arm(r => r.closure && r.hashes.includes(roots[0]!))
+    try {
+      await vi.waitFor(() => {
+        for (const task of tasks.splice(0)) task()
+        expect(gate.held).toBe(true)
+      }, { timeout: 10_000, interval: 20 })
+      expect(requests.find(r => r.hashes.includes(roots[0]!))).toMatchObject({ hashes: [roots[0]], closure: true })
+      // The run faults on a package root: it asks for the other roots and waits for the first's answer
+      const synced = reader.sync()
+      await vi.waitFor(() => expect(requests.some(r => !r.closure && r.hashes.includes(roots[1]!))).toBe(true), { timeout: 20_000 })
+      gate.release()
+      await synced
+    } finally {
+      gate.release()
+    }
+    expect(await reader.query('tool', null)).toEqual(expected)
+    // Each root asked for once: the run joined the prefetch's request, which it did not repeat
+    for (const root of roots) expect(requests.filter(r => r.hashes.includes(root))).toHaveLength(1)
+    // Idle again, the prefetch goes on to the package's other files
+    await vi.waitFor(async () => {
+      for (const task of tasks.splice(0)) task()
+      for (const h of unread) if (requests.some(r => r.got.includes(h))) return
+      throw new Error('the prefetch did not go on')
+    }, { timeout: 10_000, interval: 50 })
+  }, 60_000)
+})

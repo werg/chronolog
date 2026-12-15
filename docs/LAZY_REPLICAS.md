@@ -80,7 +80,7 @@ and leases only add the ability to say "not any more".
 | Answer a derivation in a fold | In order: an answer already known, a proof that binds, an eligible claim. Failing those, execute it if it is this device's fact, its topic has an `act` lease, or the grace for a late claim passed. Otherwise leave it pending |
 | Re-execute a claimed answer | When the verification policy selects it, or on an explicit `verify`. Runs in the background after the fold and never delays what the user sees |
 | Release a result | Nothing pending, and the release's policy met (below) |
-| Fetch content | When a reader faults on a node, with the node's siblings read ahead up to the bound. A whole tree only for readers that read whole trees (a program, a package), within `CONTENT_TREE_FETCH_LIMITS` |
+| Fetch content | When a reader faults on a node, with the node's siblings read ahead up to the bound. A whole tree only for readers that read whole trees (a program, a package once a file in it is read), within `CONTENT_TREE_FETCH_LIMITS`. Nodes a reader reads alone (a run's package roots and library indexes) come together in one request, without what they link |
 | Prefetch (builtins, machine images, programs) | Only for targets with an `act` lease or a recent local run |
 
 ### Verification policy

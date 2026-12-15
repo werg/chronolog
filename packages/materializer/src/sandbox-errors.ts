@@ -4,6 +4,7 @@ import type { MerklePageSize } from '@chronolog/records'
 const MISSING_DEP_BRAND = Symbol.for('chronolog.MissingDependencyError')
 const MISSING_PAGE_FILE_BRAND = Symbol.for('chronolog.MissingPageFileError')
 const MISSING_CONTENT_TREE_BRAND = Symbol.for('chronolog.MissingContentTreeError')
+const MISSING_CONTENT_NODES_BRAND = Symbol.for('chronolog.MissingContentNodesError')
 const OP_TIMEOUT_BRAND = Symbol.for('chronolog.OperationalTimeoutError')
 const UNSUPPORTED_RUNTIME_BRAND = Symbol.for('chronolog.UnsupportedReducerRuntimeError')
 const UNSUPPORTED_SCOPE_BRAND = Symbol.for('chronolog.UnsupportedInterpretationScopeError')
@@ -75,6 +76,26 @@ export class MissingContentTreeError extends MissingDependencyError {
   }
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (MISSING_CONTENT_TREE_BRAND in value || Object.prototype.isPrototypeOf.call(MissingContentTreeError.prototype, value))
+  }
+}
+
+/**
+ * A WASI run hit an unloaded node it reads alone, without what it links: a mounted package's root
+ * or the index of its library. `nodes` (sorted, `hash` among them) also names the nodes of that
+ * kind the run is likely to read next and does not hold, such as the other mounted packages' roots.
+ * All of them are loaded alone in one request before the run restarts, so a run that stats N
+ * packages restarts once, not N times, and loads none of their files.
+ */
+export class MissingContentNodesError extends MissingDependencyError {
+  readonly [MISSING_CONTENT_NODES_BRAND] = true
+  readonly nodes: readonly string[]
+  constructor(hash: string, nodes: readonly string[] = []) {
+    super(hash, 'cas')
+    this.name = 'MissingContentNodesError'
+    this.nodes = [...new Set([hash, ...nodes])].sort()
+  }
+  static override [Symbol.hasInstance](value: unknown): boolean {
+    return typeof value === 'object' && value !== null && (MISSING_CONTENT_NODES_BRAND in value || Object.prototype.isPrototypeOf.call(MissingContentNodesError.prototype, value))
   }
 }
 

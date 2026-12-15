@@ -334,6 +334,11 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
    * run's package, drive file or program): fetching each tree at once spares a restart per node.
    */
   readonly trees: readonly string[]
+  /**
+   * Nodes the reader reads alone, without what they link (a WASI run's mounted package roots):
+   * the missing node and those it will likely read next, fetched together in one request.
+   */
+  readonly nodes: readonly string[]
   readonly factId?: string
   readonly derivation?: string
   /** The fault, as the error that raised it described it. */
@@ -348,6 +353,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     readonly reason: FoldInterruptionReason
     readonly missing?: readonly string[]
     readonly trees?: readonly string[]
+    readonly nodes?: readonly string[]
     readonly factId?: string
     readonly derivation?: string
     readonly folded?: FoldedPrefix
@@ -357,7 +363,8 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
   }) {
     const missing = [...new Set(init.missing ?? [])].sort()
     const trees = [...new Set(init.trees ?? [])].sort()
-    for (const h of [...missing, ...trees]) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
+    const nodes = [...new Set(init.nodes ?? [])].sort()
+    for (const h of [...missing, ...trees, ...nodes]) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
     if (init.derivation !== undefined && !HEX64.test(init.derivation)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${init.derivation}`)
     if ((init.reason === 'derivation-pending') !== (init.derivation !== undefined)) throw new Error('FOLD_INTERRUPTION_DERIVATION_MISMATCH')
     const what = init.reason === 'missing-content'
@@ -369,6 +376,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     this.reason = init.reason
     this.missing = missing
     this.trees = trees
+    this.nodes = nodes
     if (init.factId !== undefined) this.factId = init.factId
     if (init.derivation !== undefined) this.derivation = init.derivation
     if (init.detail !== undefined) this.detail = init.detail
@@ -393,13 +401,15 @@ function isDeterministicOutcome(err: unknown): boolean {
 function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedError['folded']): FoldInterruptedError {
   const at = { factId, ...(folded !== undefined ? { folded } : {}), cause: err }
   if (err instanceof FoldInterruptedError) {
-    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, trees: err.trees, ...(err.derivation !== undefined ? { derivation: err.derivation } : {}), ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
+    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, trees: err.trees, nodes: err.nodes, ...(err.derivation !== undefined ? { derivation: err.derivation } : {}), ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
   }
-  const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown } : {}
+  const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown; readonly nodes?: unknown } : {}
   if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE' || rec.code === 'PROLLY_NODE_MISSING') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {
-    // A node of a tree read whole (`MissingContentTreeError`) names its tree, fetched at once.
+    // A node of a tree read whole (`MissingContentTreeError`) names its tree, fetched at once;
+    // one read alone (`MissingContentNodesError`) names the nodes fetched alone with it.
     const trees = typeof rec.treeRoot === 'string' && HEX64.test(rec.treeRoot) ? [rec.treeRoot] : []
-    return new FoldInterruptedError({ reason: 'missing-content', missing: [rec.hash], trees, ...at })
+    const nodes = Array.isArray(rec.nodes) && rec.nodes.every(h => typeof h === 'string' && HEX64.test(h)) ? rec.nodes as string[] : []
+    return new FoldInterruptedError({ reason: 'missing-content', missing: [rec.hash], trees, nodes, ...at })
   }
   return new FoldInterruptedError({ reason: 'host-fault', detail: err instanceof Error ? err.message : String(err), ...at })
 }

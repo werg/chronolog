@@ -54,5 +54,13 @@
     "replace": "const trees: string[] = []",
     "suite": "packages/kernel/src/domain-fold-interruption.test.ts",
     "test": "a missing node of a tree read whole stops the batch before the fact, commits nothing of it, and a retry ends where a fault-free fold does"
+  },
+  {
+    "id": "reducer-fold-alone-nodes-unnamed",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "? rec.nodes as string[] : []",
+    "replace": "? [] : []",
+    "suite": "packages/kernel/src/domain-fold-interruption.test.ts",
+    "test": "a missing node read alone, with others stops the batch before the fact, commits nothing of it, and a retry ends where a fault-free fold does"
   }
 ]

@@ -1036,7 +1036,16 @@ export class LogSession {
     const tried = new Set<string>()
     for (;;) {
       try { return await work() } catch (err) {
-        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown } : {}
+        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown; readonly nodes?: unknown } : {}
+        // Nodes read alone (a run's package roots) come alone, in one round trip
+        const alone = (err instanceof FoldInterruptedError ? err.nodes
+          : rec.code === 'MISSING_DEPENDENCY' && Array.isArray(rec.nodes) ? rec.nodes as readonly string[] : []).filter(h => !tried.has(`alone:${h}`))
+        if (alone.length > 0 && tried.size < 4096) {
+          // Under their own keys: a later read of such a package whole still fetches its tree
+          for (const h of alone) tried.add(`alone:${h}`)
+          await this.fetchContent(alone, undefined, { links: false })
+          continue
+        }
         const missing = err instanceof FoldInterruptedError && err.reason === 'missing-content' ? [...err.missing, ...err.trees]
           : rec.code === 'MISSING_DEPENDENCY' && typeof rec.hash === 'string' ? [typeof rec.treeRoot === 'string' ? rec.treeRoot : rec.hash] : []
         const fresh = missing.filter(h => !tried.has(h))
@@ -3127,6 +3136,19 @@ export class LogSession {
         done += folded.facts
         fuel = folded.statementFuelUsed
         const fresh = err.reason === 'missing-content' ? err.missing.filter(h => !tried.has(h)) : []
+        // Nodes their reader reads alone (a run's package roots): all of them in one round trip,
+        // without what they link, through the requests in flight (an idle prefetch of one is
+        // joined, not repeated). Past a failure the missing node is fetched as any other. Tried
+        // under their own keys: a later read of such a package whole still fetches its tree.
+        const alone = fresh.length > 0 ? err.nodes.filter(h => !tried.has(`alone:${h}`)) : []
+        if (alone.length > 0) {
+          for (const h of alone) tried.add(`alone:${h}`)
+          scratch?.signal.throwIfAborted()
+          const loaded = await (scratch
+            ? this.#fetchContentInto(scratch.cas, alone, { signal: scratch.signal, links: false })
+            : this.fetchContent(alone, undefined, { links: false })).then(() => true, () => false)
+          if (loaded) continue
+        }
         // A node of a tree its reader reads whole: fetch the whole tree in as few answers as its
         // bytes allow, bounded and checked node by node, instead of one restart per node.
         // (A scratchpad's fold fetches node by node into its overlay, as it did before.)
@@ -3182,6 +3204,7 @@ export class LogSession {
           reason: err.reason,
           missing: err.missing,
           trees: err.trees,
+          nodes: err.nodes,
           ...(err.factId !== undefined ? { factId: err.factId } : {}),
           ...(err.derivation !== undefined ? { derivation: err.derivation } : {}),
           ...(err.detail !== undefined ? { detail: err.detail } : {}),
@@ -3662,12 +3685,18 @@ export class LogSession {
     const tried = new Set<string>()
     for (;;) {
       try { return await read() } catch (err) {
-        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown } : {}
+        const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly nodes?: unknown } : {}
         const hash = (rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' ? rec.hash : null
         const cas = this.#modulePrograms?.options.cas
         const host = this.host
         if (hash === null || tried.has(hash) || cas === undefined || host === null || tried.size >= 4096) throw err
         tried.add(hash)
+        // Nodes read alone with it (a run's package roots), in one round trip
+        if (Array.isArray(rec.nodes) && rec.nodes.length > 1) {
+          const alone = (rec.nodes as readonly string[]).filter(h => h === hash || !tried.has(`alone:${h}`))
+          for (const h of alone) tried.add(`alone:${h}`)
+          if (await this.fetchContent(alone, undefined, { links: false }).then(() => true, () => false)) continue
+        }
         const batch = this.#readAheadWindow(engine, cas, hash, READ_AHEAD_REQUEST_NODES)
         if (batch.length > 1) {
           const limits = { maxRoots: 24, maxNodes: 24, maxEdges: 2048, maxBytes: 512 * 1024 }
