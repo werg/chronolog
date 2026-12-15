@@ -439,7 +439,9 @@ ${sql ? `    const toggle = await app.command('toggle', { id: '1' })
     const { value } = await app.query('list', {})
     assert.equal(value.length, 1)
     assert.equal(value[0].done, 1)` : `    const tooMuch = await app.command('decrement', { delta: 4 })
-    assert.equal((await tooMuch.materialized()).rejectionCode, 'underflow')
+    const refused = await tooMuch.materialized()
+    assert.equal(refused.outcome, 'rejected')
+    assert.equal(refused.rejectionCode, 'underflow: Counter cannot go below zero')
     const { value } = await app.query('summary', {})
     assert.equal(value.count, 3)`}
   } finally {
