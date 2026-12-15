@@ -1488,3 +1488,68 @@ describe('guest limits across public domains whose cuts differ', () => {
     await Promise.all([owned.close(), watcher.close()])
   }, 120_000)
 })
+
+describe('a guest admitted while its write is on its way', () => {
+  /** A signed-in guest's write, held on its device (not yet at the service), then the owner admits the guest. */
+  async function admittedInFlight(topic: 'book' | 'admin', then?: (owned: LogApplicationSession, visitorHex: string) => Promise<void>) {
+    const { host, owner, owned, genesis } = await guestbookPage()
+    await openGuests(owned, 'signed-in', ['book'])
+    const visitor = createLogIdentity()
+    const guest = await LogApplicationSession.open({ genesis, identity: visitor, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    await guest.sync()
+    guest.writeAsGuest({ accountId: 'acct:bob', attestation: host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:bob', issuedAtMs: Date.now() }) })
+    const op = await guest.write(topic, 'sign', { fork: 1 })
+    const inFlight = (await op.inspect()).opId
+    expect((await host.pullAfter(genesis.logId, 'app', '', { anchorsAfter: '' })).entries).toHaveLength(0)
+    await owned.admitMember({ principalHex: visitor.publicKeyHex, role: 'writer' })
+    await then?.(owned, visitor.publicKeyHex)
+    await owned.sync()
+    // The guest learns of its admission and pushes the write after it, then everyone catches up
+    await guest.sync()
+    await owned.sync()
+    await guest.sync()
+    return { host, owner, owned, genesis, guest, visitor, op, inFlight }
+  }
+
+  it('the write lands as the guest\'s, on the service and every replica, and stays in its author\'s history: it is judged by the authority at its own time', async () => {
+    const { host, owner, owned, genesis, guest, visitor, op, inFlight } = await admittedInFlight('book')
+    expect(guest.session.refusalOf(inFlight)).toBeUndefined()
+    expect((await op.materialized()).outcome).toBe('accepted')
+    expect(await book(guest)).toEqual({ n: 1, last: 'acct:bob' })
+    expect(await book(owned)).toEqual({ n: 1, last: 'acct:bob' })
+    expect((await host.pullAfter(genesis.logId, 'app', '', { anchorsAfter: '' })).entries.map(e => e.factId)).toContain(inFlight)
+    for (const app of [guest, owned]) expect(app.history({ topics: ['book'] }).commands.map(c => c.factId)).toContain(inFlight)
+    // Its next write is a member's, under the role it was admitted with
+    await guest.write('book', 'sign', { fork: 2 })
+    await guest.sync()
+    await owned.sync()
+    expect(await book(owned)).toEqual({ n: 2, last: 'member' })
+    // A service restored from the log after the admission takes a guest write dated before it too
+    const restored = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    await restoreLog({ service: restored, history: sourceOf(genesis, await historyOf(host, genesis)), signer: owner })
+    const before = (await op.inspect()).authorTimestampMs
+    const attestation = host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:bob', issuedAtMs: Date.now() })
+    const late = signFact({ v: 1, author: visitor.publicKey, authorTime: Number(before) + 1, target: { kind: 'log', logId: genesis.logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: { fork: 3 } }, credentialPart('acct:bob', attestation)],
+      nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
+    expect(await restored.submitEntry(genesis.logId, { domain: 'app', publicFact: late }), 'a guest write dated before the admission, at a restored service').toMatchObject({ ok: true })
+    await Promise.all([guest.close(), owned.close()])
+  }, 120_000)
+
+  it('a ban after the admission refuses the write still on its way, as any guest write dated back, and says so', async () => {
+    const { owned, guest, op, inFlight } = await admittedInFlight('book', (owner, visitorHex) => owner.ban(visitorHex))
+    expect(guest.session.refusalOf(inFlight)).toMatchObject({ code: 'UNAUTHORIZED' })
+    expect(await op.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'UNAUTHORIZED' })
+    expect(await book(owned)).toEqual({ n: 0 })
+    await Promise.all([guest.close(), owned.close()])
+  }, 120_000)
+
+  it('a write the guest had no standing for at its time stays refused after the admission, and says so: never silently gone', async () => {
+    const { owned, guest, op, inFlight } = await admittedInFlight('admin')
+    expect(guest.session.refusalOf(inFlight)).toMatchObject({ code: 'UNAUTHORIZED' })
+    expect(await op.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'UNAUTHORIZED' })
+    expect((await op.inspect()).status).toBe('refused')
+    expect((await owned.query<{ n: number }>('admin', null)).n).toBe(0)
+    await Promise.all([guest.close(), owned.close()])
+  }, 120_000)
+})

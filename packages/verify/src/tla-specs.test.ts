@@ -182,6 +182,8 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a refused fact counted over a link', 'Vetoed(r) == {f \\in held[r] : AT[f] <= sealed /\\ f \\notin svc}', 'Vetoed(r) == {}', 'FinalIsServiceLog'],
     // The service storing a fact past the limit (an in-memory meter that restarted)
     ['a service that stores past the limit', '/\\ f \\in Counted(svc \\cup {f})', '/\\ TRUE', 'ServiceCounts'],
+    // The service judging a guest's standing under the latest authority: a guest admitted while its write was on its way is a member there, and the write is refused
+    ['a guest write judged under the admission that followed it', 'IntakeAuthority(f) == AuthorityFor(f)', 'IntakeAuthority(f) == admit', 'NoLostWrite'],
   ],
   GuestSignals: [
     // The relay or a device learning a sign-in from a fact the fold refused (or one only held)
@@ -397,7 +399,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
   ContinuationPrefixes: { maxStates: 50_000, maxDepth: 48, minStates: 31 },
   ContinuationWork: { maxStates: 100_000, maxDepth: 48, minStates: 101 },
-  GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 2_000 },
+  // 23,808 states since the guest may be admitted while its writes are on their way
+  GuestQuota: { maxStates: 100_000, maxDepth: 48, minStates: 20_000 },
   // 76,248 states since a signer's standing became four booleans (holds decide, via sign-in, credential, banned)
   DerivedCommands: { maxStates: 600_000, maxDepth: 48, minStates: 75_000 },
   GuestSignals: { maxStates: 100_000, maxDepth: 16, minStates: 450 },

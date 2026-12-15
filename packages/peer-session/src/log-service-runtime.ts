@@ -17,7 +17,7 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -1502,12 +1502,20 @@ export class LogService {
   }
 
   /**
-   * A fact's guest standing (`guestStanding`) under the latest authority: every command part's
-   * topic open to guests, and nothing else in it (no upgrade, no authority assertion but its credential).
+   * A fact's guest standing (`guestStanding`) under `registers`, the authority through its author
+   * time, as every replica judges it: every command part's topic open to guests, and nothing else in
+   * it (no upgrade, no authority assertion but its credential). The latest authority only narrows
+   * it: a ban or a closed topic since refuses it, as it would any guest write dated back. An
+   * admission since does not: its author is a member there, so no guest, yet its write, on its way
+   * when the admission folded, was a guest's at its time (specs/tla/GuestQuota.tla `NoLostWrite`).
    */
-  async #guestOf(log: HostLogState, domain: string, fact: SignedFact): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
-    if (!opensWrites(log.authority)) return undefined
+  async #guestOf(log: HostLogState, registers: AuthorityRegisters, domain: string, fact: SignedFact): Promise<{ readonly account: string | null; readonly joins?: unknown } | undefined> {
+    if (!opensWrites(registers)) return undefined
     const genesis = authorityGenesisOf(log.genesis)
+    const authorHex = bytesToHex(fact.author)
+    const account = credentialOf(fact)?.accountId
+    const admittedSince = !isJoined(registers, authorHex) && isJoined(log.authority, authorHex) &&
+      !log.authority.banned.has(authorHex) && (account === undefined || !log.authority.banned.has(accountBanSubject(account)))
     let standing: { readonly account: string | null; readonly joins?: unknown } | undefined
     const claimIntentIds: (string | null)[] = []
     for (const part of fact.parts) {
@@ -1520,8 +1528,9 @@ export class LogService {
         continue
       }
       if (part.kind !== 'command') return undefined
-      const next = guestStanding(genesis, log.authority, fact, part.topic, this.#now())
+      const next = guestStanding(genesis, registers, fact, part.topic, this.#now())
       if (next === undefined) return undefined
+      if (!admittedSince && guestStanding(genesis, log.authority, fact, part.topic, this.#now()) === undefined) return undefined
       // One fact is a joining member's write or a guest's, never both
       if (standing !== undefined && (standing.joins === undefined) !== (next.joins === undefined)) return undefined
       standing = next
@@ -1769,7 +1778,7 @@ export class LogService {
       if (this.#isSuspended(log, senderHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${senderHex.slice(0, 12)} is suspended on this service` }
       const registers = await this.#registersAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations)
       if (!isJoined(registers, senderHex) || !this.#allowsIn(log, registers, senderHex, 'write', logId)) {
-        const standing = params.publicFact !== undefined ? await this.#guestOf(log, params.domain, params.publicFact) : undefined
+        const standing = params.publicFact !== undefined ? await this.#guestOf(log, registers, params.domain, params.publicFact) : undefined
         if (standing === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${senderHex.slice(0, 12)} lacks write capability` }
         if (standing.joins === undefined) guest = standing
       }
@@ -1782,7 +1791,7 @@ export class LogService {
       if (this.#isSuspended(log, authorHex)) return { ok: false, code: 'PRINCIPAL_SUSPENDED', reason: `Principal ${authorHex.slice(0, 12)} is suspended on this service` }
       const registers = await this.#registersAt(log, shown ?? Number.MAX_SAFE_INTEGER, evaluations)
       if (!isJoined(registers, authorHex) || !this.#allowsIn(log, registers, authorHex, 'write', logId)) {
-        const authorStanding = await this.#guestOf(log, params.domain, { ...imported, target: params.publicFact!.target })
+        const authorStanding = await this.#guestOf(log, registers, params.domain, { ...imported, target: params.publicFact!.target })
         if (authorStanding === undefined) return { ok: false, code: 'UNAUTHORIZED', reason: `Principal ${authorHex.slice(0, 12)} lacks write capability` }
         if (authorStanding.joins === undefined) guest = authorStanding
       }

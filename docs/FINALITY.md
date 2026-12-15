@@ -770,8 +770,12 @@ Chronolog OS and Tendriller migrate as follows.
     three facts of one account in one window, two of them in one millisecond, submitted to the
     service in any order, pulled by two replicas or handed to them over links. No replica folds more
     than the limit, every final prefix is the service log's counted facts, and the service stores
-    only facts that count unless an earlier-authored one reached it later. Its mutations: a fold that
-    ignores the limits, a refused fact counted over a link, and a service that stores past the limit.
+    only facts that count unless an earlier-authored one reached it later. An owner may admit the
+    guest while its writes are on their way: a fact dated before the admission stays a guest's, and
+    the service judges its standing under the authority through its author time, never refusing it
+    for want of a standing its author then held (`NoLostWrite`). Its mutations: a fold that ignores
+    the limits, a refused fact counted over a link, a service that stores past the limit, and a guest
+    write judged under the admission that followed it.
   - [`GuestQuotaCuts.tla`](../specs/tla/GuestQuotaCuts.tla) models [the closed window](#guest-limits):
     two public domains whose signers seal their cuts independently, one account with one fact
     counted per window, an earlier fact in the lagging domain, and two replicas that receive the

@@ -366,5 +366,37 @@
     "replace": "  const writing: SignedFact = fact",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "an imported guest command counts toward the guest limits in the import's window"
+  },
+  {
+    "id": "guests-standing-latest-authority",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "const next = guestStanding(genesis, registers, fact, part.topic, this.#now())",
+    "replace": "const next = guestStanding(genesis, log.authority, fact, part.topic, this.#now())",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "the write lands as the guest's, on the service and every replica, and stays in its author's history: it is judged by the authority at its own time"
+  },
+  {
+    "id": "guests-standing-admission-narrows",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (!admittedSince && guestStanding(genesis, log.authority, fact, part.topic, this.#now()) === undefined) return undefined",
+    "replace": "if (guestStanding(genesis, log.authority, fact, part.topic, this.#now()) === undefined) return undefined",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "the write lands as the guest's, on the service and every replica, and stays in its author's history: it is judged by the authority at its own time"
+  },
+  {
+    "id": "guests-standing-admitted-ignores-ban",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      !log.authority.banned.has(authorHex) && (account === undefined",
+    "replace": "      (account === undefined",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a ban after the admission refuses the write still on its way, as any guest write dated back, and says so"
+  },
+  {
+    "id": "guests-standing-ignores-later-ban",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (!admittedSince && guestStanding(genesis, log.authority, fact, part.topic, this.#now()) === undefined) return undefined",
+    "replace": "if (false && guestStanding(genesis, log.authority, fact, part.topic, this.#now()) === undefined) return undefined",
+    "suite": "packages/peer-session/src/log-guest-writes.test.ts",
+    "test": "a ban judges a fact at its own date: the service refuses a banned key's fact dated before the ban, a peer link may still deliver it, and a provisional sweep since a time withdraws it"
   }
 ]
