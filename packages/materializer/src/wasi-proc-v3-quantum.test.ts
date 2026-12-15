@@ -240,7 +240,7 @@ it('returns stat and dirent metadata, stages mkdir and unlink, and hides deleted
   expect(await validateWasiProcV3Reads(cas, 'public', { drive: drive('B') }, result.reads as unknown as JsonValue)).toBe(false)
 })
 
-it('renames a committed drive file as a delete and a write, and removes a directory only once it is empty', async () => {
+it('moves a committed drive file by reference, and removes a directory only once it is empty', async () => {
   const rename = (from: number, to: number) => `(call $rename (i32.const 3) (i32.const ${from}) (i32.const 11) (i32.const 3) (i32.const ${to}) (i32.const 11))`
   const rmdir = '(call $rmdir (i32.const 3) (i32.const 112) (i32.const 9))'
   const { drive, run } = await fixture(`
@@ -249,14 +249,13 @@ it('renames a committed drive file as a delete and a write, and removes a direct
     ${check('(call $stat (i32.const 3) (i32.const 0) (i32.const 64) (i32.const 11) (i32.const 256))', 44)}
     ${check(rename(64, 96), 44)}
     ${check(rmdir, 55)}
-    ${check('(call $rename (i32.const 3) (i32.const 112) (i32.const 9) (i32.const 3) (i32.const 80) (i32.const 13))', 52)}
+    ${check('(call $rename (i32.const 3) (i32.const 112) (i32.const 9) (i32.const 3) (i32.const 80) (i32.const 13))', 28)}
     ${wait}
   `)
   const result = await run(drive('A'), { vfsAllow: ['/mnt/note'] })
-  expect(result.output).toMatchObject({ status: 'suspended', commands: [
-    { command: 'delete', arguments: { path: '/note/a' } },
-    { command: 'writeFile', arguments: { path: '/note/b', base64: 'QQ==', mode: 0o644 } },
-  ] })
+  // Its bytes are never read: the drive moves the entry, with its pages
+  expect(result.output).toMatchObject({ status: 'suspended', commands: [{ command: 'move', arguments: { from: '/note/a', to: '/note/b' } }] })
+  expect(Object.keys(result.reads.entries)).toEqual(['/note', '/note/a', '/note/b', '/note/new'])
   // Emptied, the committed directory is removed: its delete is staged after its file's, which a
   // delete of the directory first would leave missing
   const emptied = await fixture(`
@@ -269,6 +268,22 @@ it('renames a committed drive file as a delete and a write, and removes a direct
   expect((await emptied.run(emptied.drive('A'), { vfsAllow: ['/mnt/note'] })).output).toMatchObject({ status: 'suspended', commands: [
     { command: 'delete', arguments: { path: '/note/a' } },
     { command: 'delete', arguments: { path: '/note' } },
+  ] })
+  // A file removed before a rename is off the drive the next phase starts on: made and removed
+  // again after it, it stages nothing more
+  const unlinkA = '(call $unlink (i32.const 3) (i32.const 64) (i32.const 11))'
+  const again = await fixture(`
+    ${check(unlinkA)}
+    ${check('(call $mkdir (i32.const 3) (i32.const 80) (i32.const 13))')}
+    ${check('(call $rename (i32.const 3) (i32.const 80) (i32.const 13) (i32.const 3) (i32.const 96) (i32.const 11))')}
+    ${write} ${check(`(call $close ${fd})`)}
+    ${check(unlinkA)}
+    ${wait}
+  `)
+  expect((await again.run(again.drive('A'), { vfsAllow: ['/mnt/note'] })).output).toMatchObject({ status: 'suspended', commands: [
+    { command: 'delete', arguments: { path: '/note/a' } },
+    { command: 'mkdir', arguments: { path: '/note/new' } },
+    { command: 'move', arguments: { from: '/note/new', to: '/note/b' } },
   ] })
 })
 
@@ -799,16 +814,20 @@ it('renames a linked file, counts linked files as a directory\'s entries, and li
     })).output as { status?: string; stdout?: string; commands?: unknown[] }
   }
   const data = `(data (i32.const 300) "mnt/note/site/a.py") (data (i32.const 330) "mnt/note/site/RECORD")
-    (data (i32.const 360) "mnt/note/site/sub") (data (i32.const 380) "mnt/note/a") (data (i32.const 400) "mnt/note")`
+    (data (i32.const 360) "mnt/note/site/sub") (data (i32.const 380) "mnt/note/a") (data (i32.const 400) "mnt/note")
+    (data (i32.const 420) "mnt/note/site/sub2")`
   const rename = '(call $rename (i32.const 3) (i32.const 300) (i32.const 18) (i32.const 3) (i32.const 330) (i32.const 20))'
   const rmdir = (at: number, length: number) => `(call $rmdir (i32.const 3) (i32.const ${at}) (i32.const ${length}))`
   const stat = (at: number, length: number) => `(call $stat (i32.const 3) (i32.const 0) (i32.const ${at}) (i32.const ${length}) (i32.const 512))`
-  // The renamed file leaves the link's tree; the directory holding only a linked file is not empty
+  // The renamed file leaves the link's tree; the directory holding only a linked file is not empty.
+  // A directory's rename then stages the link before it, once
   const files = driveFileList([['sub/b.so', casRef(computeBlobDagHash(big)), 20_000]])
-  expect(await step({ data, after: `(call $ok ${rename}) (call $is ${rmdir(360, 17)} (i32.const 55)) (call $is ${stat(300, 18)} (i32.const 44))` }))
+  const moveSub = '(call $rename (i32.const 3) (i32.const 360) (i32.const 17) (i32.const 3) (i32.const 420) (i32.const 18))'
+  expect(await step({ data, after: `(call $ok ${rename}) (call $is ${rmdir(360, 17)} (i32.const 55)) (call $is ${stat(300, 18)} (i32.const 44)) (call $ok ${moveSub})` }))
     .toMatchObject({ status: 'suspended', commands: [
       { command: 'writeTree', arguments: { path: '/note/site', tree: casRef(computeBlobDagHash(files)) } },
       { command: 'writeFile', arguments: { path: '/note/site/RECORD', base64: bytesToBase64(utf8('print(1)')), mode: 0o644 } },
+      { command: 'move', arguments: { from: '/note/site/sub', to: '/note/site/sub2' } },
     ] })
   // A link into a directory removed earlier in the step makes it again
   expect(await step({ data, before: `(call $ok (call $unlink (i32.const 3) (i32.const 380) (i32.const 10))) (call $ok ${rmdir(400, 8)})`, after: `(call $ok ${stat(400, 8)})` }))

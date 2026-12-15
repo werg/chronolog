@@ -142,6 +142,13 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     expect(await bounded.run('spawn', { pid: 'sandboxed', capabilities: { vfsAllow: ['/mnt'] } })).toMatchObject({ code: 'proc:invalid_capabilities' })
     bounded.commands([{ command: 'writeFile', arguments: { path: '/bot/p' } }])
     expect(await bounded.run('spawn', { pid: 'sandboxed' })).toMatchObject({ ok: true })
+    // A move's both ends are in scope
+    for (const [from, to] of [['/bot/p', '/bot-2/p'], ['/elsewhere', '/bot/q']]) {
+      bounded.commands([{ command: 'move', arguments: { from: from!, to: to! } }])
+      expect(await bounded.run('spawn', { pid: 'mover' })).toMatchObject({ code: 'proc:path_denied' })
+    }
+    bounded.commands([{ command: 'move', arguments: { from: '/bot/p', to: '/bot/q' } }])
+    expect(await bounded.run('spawn', { pid: 'mover' })).toMatchObject({ ok: true })
   })
 
   it('records bounded ANSI stdout per step, restores it on historical fork, and accepts bounded initialStdout on spawn', async context => {

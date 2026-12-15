@@ -22,8 +22,8 @@ import {
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  digestStr, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
-  missingInTree, openCommittedVfsFile, PackageMounts,
+  committedPathOf, digestStr, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry,
+  isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
   readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
@@ -987,16 +987,23 @@ function buildQuantumWasiHost(init: {
   const linkedDirs = new Set<string>()
   const onMissingCas = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
   const committed = new Map<string, VfsEntry | null>()
+  // The step's renames on the drive, in order: each is staged as a `move` after the commands for
+  // what came before it, so a committed entry the step sees may stand elsewhere in the tree.
+  const moves: DriveMove[] = []
   const lookup = (sub: string): VfsEntry | null => {
     if (treeRoot === null) return sub === '/' ? { kind: 'dir', path: '/', ino: 1 } : null
-    const cached = committed.get(sub)
-    if (cached !== undefined) return cached
-    const entry = getCommittedVfsEntry(cas, treeRoot, sub, partition, onMissingCas)
-    reads.pure = false
-    reads.entries[sub] = vfsEntryDigest(entry)
-    if (committed.size < 4096) committed.set(sub, entry)
-    return entry
+    const at = committedPathOf(moves, sub)
+    if (at === null) return null
+    let entry = committed.get(at)
+    if (entry === undefined) {
+      entry = getCommittedVfsEntry(cas, treeRoot, at, partition, onMissingCas)
+      reads.pure = false
+      reads.entries[at] = vfsEntryDigest(entry)
+      if (committed.size < 4096) committed.set(at, entry)
+    }
+    return entry === null || at === sub ? entry : { ...entry, path: sub }
   }
+
   const stat = (sub: string): VfsEntry | null => {
     if (deleted.has(sub)) return null
     const bytes = overlay.get(sub)
@@ -1296,11 +1303,12 @@ function buildQuantumWasiHost(init: {
 
   /** The names a drive directory lists (the committed ones read as this step's reads). */
   const driveNames = (sub: string): string[] => {
-    const names = new Set<string>()
-    if (treeRoot !== null) {
-      const committedNames = getCommittedVfsChildren(cas, treeRoot, sub, partition, onMissingCas)
+    const names = new Set<string>(movedInNames(moves, sub))
+    const at = treeRoot === null ? null : committedPathOf(moves, sub)
+    if (treeRoot !== null && at !== null) {
+      const committedNames = getCommittedVfsChildren(cas, treeRoot, at, partition, onMissingCas)
       reads.pure = false
-      reads.dirs[sub] = digestStr(canonicalJson(committedNames))
+      reads.dirs[at] = digestStr(canonicalJson(committedNames))
       for (const name of committedNames) names.add(name)
     }
     const prefix = sub === '/' ? '/' : sub + '/'
@@ -1310,15 +1318,57 @@ function buildQuantumWasiHost(init: {
     }
     return [...names].sort()
   }
-  /** Take the file at `sub` off the drive: a `delete` is staged when it was there before this step. */
+  // A rename seals the commands for what the step did before it (its phase), so that the `move`
+  // applies to the drive as the step saw it. What the drive holds as a phase begins: the committed
+  // tree, moved, and what the sealed commands put there or took away.
+  const sealed: DriveCommand[] = []
+  const sealedBlobs: Uint8Array[] = []
+  const sealedPresent = new Set<string>()
+  const sealedGone = new Set<string>()
+  let phaseLinks = 0
+  const atPhaseStart = (sub: string): boolean => !sealedGone.has(sub) && (sealedPresent.has(sub) || (treeRoot === null
+    ? Object.hasOwn(init.state.overlayFiles, sub) || (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null))
+  /** Take the file at `sub` off the drive: a `delete` is staged when it was there as the phase began. */
   const driveRemoveFile = (sub: string): void => {
     overlay.delete(sub)
     linked.delete(sub)
     deleted.add(sub)
     quantumWritten.delete(sub)
-    const wasPresent = treeRoot === null ? Object.hasOwn(init.state.overlayFiles, sub) : lookup(sub) !== null
-    if (wasPresent) quantumDeleted.add(sub)
+    if (atPhaseStart(sub)) quantumDeleted.add(sub)
     flushedPaths.delete(sub)
+  }
+  /** The commands for what the step did in its current phase; `blobs` receives the files by reference. */
+  const phaseCommands = (blobs: Uint8Array[]): DriveCommand[] => {
+    const cmds: DriveCommand[] = []
+    // Each link's files that are still its own (not deleted, linked again or written since).
+    const lists = links.map(() => [] as [string, string, number][])
+    for (const [p, link] of linked) {
+      if (link.group >= phaseLinks && !quantumWritten.has(p)) lists[link.group]!.push([p.slice(links[link.group]!.length + 1), link.ref, link.size])
+    }
+    const linkTrees = lists.flatMap((files, group) => files.length > 0 ? [{ path: links[group]!, files }] : [])
+    const scopes = init.vfsAllow?.map(stripMnt).filter((r): r is string => r !== null)
+    const written = [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([p, bytes]) => [p, bytes, 0o644] as const)
+    const { trees, writes } = stageDriveFiles(written, scopes, blobs)
+    // Deepest first, as a one-shot run stages them: a removed directory's files go before it
+    for (const p of [...quantumDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
+      cmds.push({ command: 'delete', arguments: { path: p } })
+    }
+    // A writeTree makes the directories above its files: a mkdir of one of them is not staged.
+    const made = driveTreeDirs([...linkTrees, ...trees])
+    for (const p of [...quantumDirs].sort()) if (!made.has(p)) cmds.push({ command: 'mkdir', arguments: { path: p } })
+    cmds.push(...driveTreeCommands([...linkTrees, ...trees], blobs), ...writes)
+    return cmds
+  }
+  /** Stage the phase's commands, and begin the next phase on the drive they leave. */
+  const seal = (): void => {
+    sealed.push(...phaseCommands(sealedBlobs))
+    for (const p of quantumDeleted) { sealedGone.add(p); sealedPresent.delete(p) }
+    const phaseLinked = [...linked].filter(([p, link]) => link.group >= phaseLinks && !quantumWritten.has(p)).map(([p]) => p)
+    for (const p of [...quantumDirs, ...linkedDirs, ...phaseLinked, ...quantumWritten.keys()]) { sealedPresent.add(p); sealedGone.delete(p) }
+    quantumWritten.clear()
+    quantumDeleted.clear()
+    quantumDirs.clear()
+    phaseLinks = links.length
   }
   const liveFds = (): Set<QuantumFd> => new Set([...fds.values(), ...mappedFiles.values()])
   /** An open descriptor of a file removed or replaced keeps the bytes it has, apart from the tree. */
@@ -2122,12 +2172,12 @@ function buildQuantumWasiHost(init: {
       quantumDirs.delete(sub)
       linkedDirs.delete(sub)
       deleted.add(sub)
-      const wasPresent = treeRoot === null ? (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null
-      if (wasPresent) quantumDeleted.add(sub)
+      if (atPhaseStart(sub)) quantumDeleted.add(sub) // a directory there as the phase began
       return 0
     },
-    // As in a one-shot run, a rename on the drive moves one file (a directory gets ENOSYS), and
-    // none crosses between `/tmp` and the drive (EXDEV: the caller copies).
+    // A rename never crosses between `/tmp` and the drive (EXDEV: the caller copies). On the drive, a
+    // directory, or a file the drive holds as the phase began, moves by reference: the step stages
+    // what it did so far, then a `move`. A file the phase wrote moves with its bytes.
     path_rename: (oldFd: number, oldPtr: number, oldLen: number, newFd: number, newPtr: number, newLen: number) => {
       const from = resolveRel(oldFd, oldPtr, oldLen)
       const to = resolveRel(newFd, newPtr, newLen)
@@ -2143,16 +2193,35 @@ function buildQuantumWasiHost(init: {
       if (fromSub === '/' || toSub === '/') return 2
       const src = stat(fromSub)
       if (src === null) return 44
-      if (src.kind !== 'file') return 52
+      if (fromSub === toSub) return 0
       const dst = stat(toSub)
-      if (dst?.kind === 'dir') return 31
+      if (src.kind === 'dir') {
+        // Without a drive tree, what the step wrote stays in its checkpoint: nothing to move
+        if (treeRoot === null) return 52
+        if (dst !== null && dst.kind !== 'dir') return 54
+        if (toSub.startsWith(fromSub + '/')) return 28
+        if (dst !== null && driveNames(toSub).some(name => stat(`${toSub}/${name}`) !== null)) return ERRNO_NOTEMPTY
+      } else if (src.kind !== 'file') {
+        return 52
+      } else if (dst?.kind === 'dir') {
+        return 31
+      }
       const parent = toSub.slice(0, toSub.lastIndexOf('/')) || '/'
       if (dst === null && allowed(mountPath(parent))) {
         const entry = stat(parent)
         if (entry === null) return 44
         if (entry.kind !== 'dir') return 54
       }
-      if (fromSub === toSub) return 0
+      const phaseOwns = quantumWritten.has(fromSub) || quantumDeleted.has(fromSub) || (linked.get(fromSub)?.group ?? -1) >= phaseLinks
+      if (src.kind === 'dir' || (treeRoot !== null && !phaseOwns && atPhaseStart(fromSub))) {
+        seal()
+        sealed.push({ command: 'move', arguments: { from: fromSub, to: toSub, ...(dst !== null ? { overwrite: true } : {}) } })
+        moves.push({ from: fromSub, to: toSub })
+        for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, sealedPresent, sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)
+        detachFds(to)
+        moveFds(from, to)
+        return 0
+      }
       const bytes = readFile(from)!
       detachFds(to)
       driveRemoveFile(fromSub)
@@ -2534,25 +2603,8 @@ function buildQuantumWasiHost(init: {
     },
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
     stagedCommands: (blobs: Uint8Array[]) => {
-      const cmds: { command: string; arguments: Record<string, JsonValue> }[] = []
-      // Each link's files that are still its own (not deleted, linked again or written since).
-      const lists = links.map(() => [] as [string, string, number][])
-      for (const [p, link] of linked) {
-        if (!quantumWritten.has(p)) lists[link.group]!.push([p.slice(links[link.group]!.length + 1), link.ref, link.size])
-      }
-      const linkTrees = lists.flatMap((files, group) => files.length > 0 ? [{ path: links[group]!, files }] : [])
-      const scopes = init.vfsAllow?.map(stripMnt).filter((r): r is string => r !== null)
-      const written = [...quantumWritten.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([p, bytes]) => [p, bytes, 0o644] as const)
-      const { trees, writes } = stageDriveFiles(written, scopes, blobs)
-      // Deepest first, as a one-shot run stages them: a removed directory's files go before it
-      for (const p of [...quantumDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {
-        cmds.push({ command: 'delete', arguments: { path: p } })
-      }
-      // A writeTree makes the directories above its files: a mkdir of one of them is not staged.
-      const made = driveTreeDirs([...linkTrees, ...trees])
-      for (const p of [...quantumDirs].sort()) if (!made.has(p)) cmds.push({ command: 'mkdir', arguments: { path: p } })
-      cmds.push(...driveTreeCommands([...linkTrees, ...trees], blobs), ...writes)
-      return cmds
+      blobs.push(...sealedBlobs)
+      return [...sealed, ...phaseCommands(blobs)]
     },
     stdoutText: () => decodeUtf8(concatBytes(...stdoutChunks)),
     stdoutDeltaText: () => decodeUtf8(concatBytes(...stdoutChunks.slice(1))),

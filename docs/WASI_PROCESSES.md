@@ -447,19 +447,32 @@ directories' cleanup work:
 - In `/tmp`, a rename moves a file over a missing path or a file, and a directory, with
   everything below it and their inodes, over a missing path or an empty directory. A directory
   moved below itself answers `INVAL`, and the `/tmp` root never moves or goes (`ACCES`).
-- On the drive, as in a one-shot run, a rename moves one file. The step stages it as a `delete` of
-  the old path (when it was there before the step) and a write of the new one. It moves a file
-  linked in the step too, which then leaves its link's `writeTree`. A directory answers `NOSYS`:
-  Python's `shutil.move` then copies the tree and removes the old one.
+- On the drive, a directory, or a file the drive already holds, moves by reference. A file the
+  drive holds is committed, or written before an earlier rename in the step. The step stages the
+  commands for what it did so far, then `move { from, to }`, with `overwrite` when the rename
+  replaces a file or an empty directory. It then goes on from the drive those commands leave.
+  - The drive moves the entries with their pages and blob refs. The step never reads or copies the
+    bytes, so a pip upgrade that stashes a package directory moves it whole.
+  - Later lookups in the step find a moved entry where the moves left it. Its read set names the
+    path where the entry stood in the committed tree.
+  - A directory may not replace a non-empty directory (`NOTEMPTY`) or a file (`NOTDIR`), and may
+    not move below itself (`INVAL`). A run without a drive tree answers `NOSYS` for a directory.
+  - A file written since the step's last rename moves with its bytes, as a `delete` of the old
+    path (when the drive held it) and a write of the new one. So does a file linked since, which
+    then leaves its link's `writeTree`.
+  - A one-shot run still moves only files, as a delete and a write, and answers `NOSYS` for a
+    directory, so `shutil.move` copies the tree. Its drive has a mirror in the `posix/v1` proof
+    host (`proofs/wasi`), and the two change together.
+  - A proc-tree process may stage a `move` only with both ends within its `vfsAllow`.
 - A rename never crosses between `/tmp` and the drive. It answers `XDEV`, and `shutil.move` copies
   the file instead.
 - A descriptor open on a renamed file, or on one below a renamed directory, follows it. One open
   on the file a rename replaces keeps its bytes but no longer writes to the tree.
 - `rmdir` answers `NOTEMPTY` for a directory that lists anything: committed entries, files
   written or linked in the step, and entries outside a narrowed `vfsAllow` all count. On the
-  drive it stages a `delete` of a directory that was there before the step. Deletes are staged
-  deepest first, as in a one-shot run, so a directory's files go before it. A `link` or `mkdir`
-  into a directory removed earlier in the step makes it again.
+  drive it stages a `delete` of a directory the drive held. Within the commands between two
+  renames, deletes are staged deepest first, as in a one-shot run, so a directory's files go before
+  it. A `link` or `mkdir` into a directory removed earlier in the step makes it again.
 
 ## Images: packages many descriptors share
 

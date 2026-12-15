@@ -88,7 +88,8 @@ const PROGRAM = (() => {
  * Renames and rmdirs, each errno printed as one byte (a `|` ends them): a file renamed while open
  * (the descriptor follows it), a rename that is gone, two across /tmp and the drive (EXDEV), a
  * directory's subtree moved, one into itself, rmdirs of a non-empty directory, a file, an empty one
- * (twice), a drive rename and a drive rmdir (non-empty, then emptied), and the /tmp root. Waits,
+ * (twice), a drive rename and a drive rmdir (non-empty, then emptied), the /tmp root, and a drive
+ * directory's rename, which a run without a drive tree cannot stage. Waits,
  * then prints the renamed /tmp file and the renamed drive file.
  */
 const RENAMES = (() => {
@@ -131,6 +132,8 @@ const RENAMES = (() => {
     (data (i32.const 230) "|")
     (data (i32.const 240) "tmp")
     (data (i32.const 250) "mnt/k/x")
+    (data (i32.const 260) "mnt/q")
+    (data (i32.const 270) "mnt/r")
     (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
     (func $print (param $ptr i32) (param $len i32)
       (i32.store (i32.const 8) (local.get $ptr)) (i32.store (i32.const 12) (local.get $len))
@@ -169,6 +172,8 @@ const RENAMES = (() => {
       (call $ok (call $unlink (i32.const 3) (i32.const 250) (i32.const 7)))
       ${code(rmdir(K))}
       ${code(rmdir(TMP))}
+      (call $ok (call $mkdir (i32.const 3) (i32.const 260) (i32.const 5)))
+      ${code(rename([260, 5], [270, 5]))}
       (call $print (i32.const 230) (i32.const 1))
       (loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))
       ${printFile(110, 5)}
@@ -284,8 +289,9 @@ describe('a resident process\'s /tmp', () => {
 })
 
 describe('renames and rmdirs in a resident process', () => {
-  // 0 ok, 2 EACCES, 28 EINVAL, 44 ENOENT, 54 ENOTDIR, 55 ENOTEMPTY, 75 EXDEV
-  const CODES = [0, 44, 75, 75, 0, 44, 0, 28, 55, 54, 0, 44, 0, 44, 55, 0, 2]
+  // 0 ok, 2 EACCES, 28 EINVAL, 44 ENOENT, 52 ENOSYS (a drive directory without a drive tree), 54 ENOTDIR,
+  // 55 ENOTEMPTY, 75 EXDEV
+  const CODES = [0, 44, 75, 75, 0, 44, 0, 28, 55, 54, 0, 44, 0, 44, 55, 0, 2, 52]
 
   it('renames within /tmp and on the drive, never across them, and removes only empty directories', async () => {
     const { run, cold } = await setup(RENAMES)

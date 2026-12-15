@@ -231,14 +231,15 @@ function rememberStep(proc, tx) {
   proc.stepHistory = [...(proc.stepHistory ?? []).slice(1 - STEP_HISTORY_LIMIT), stepRecord(proc, tx)];
 }
 
-/** A drive write a process may stage: within its scope, `writeTree`'s files all below its path. */
+/** A drive write a process may stage: within its scope, `writeTree`'s files all below its path, a `move`'s both ends. */
 function canStageDriveCommand(c, allowed) {
-  const path = c?.arguments?.path;
-  if (!['writeFile', 'writeTree', 'delete', 'mkdir'].includes(c?.command) || typeof path !== 'string' ||
-      !path.startsWith('/') || path.includes('\0') || path.includes('\\') ||
-      path.slice(1).split('/').some(part => !part || part === '.' || part === '..' || part.length > 255)) return false;
-  const mounted = '/mnt' + path;
-  return allowed === undefined || allowed.some(prefix => mounted === prefix || mounted.startsWith(prefix + '/'));
+  const args = c?.arguments;
+  const paths = c?.command === 'move' ? [args?.from, args?.to]
+    : ['writeFile', 'writeTree', 'delete', 'mkdir'].includes(c?.command) ? [args?.path] : null;
+  return paths !== null && paths.every(path => typeof path === 'string' &&
+    path.startsWith('/') && !path.includes('\0') && !path.includes('\\') &&
+    !path.slice(1).split('/').some(part => !part || part === '.' || part === '..' || part.length > 255) &&
+    (allowed === undefined || allowed.some(prefix => '/mnt' + path === prefix || ('/mnt' + path).startsWith(prefix + '/'))));
 }
 
 function stageWrites(cur, ran, tx) {

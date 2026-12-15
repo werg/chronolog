@@ -85,6 +85,61 @@ export function stageDriveFiles(
   return { trees, writes }
 }
 
+/**
+ * A rename a step made on the drive, staged as `move { from, to }` after the commands for what the
+ * step did before it: the paths are where the entry stood, and goes, at that point of the step.
+ */
+export interface DriveMove { readonly from: string; readonly to: string }
+
+/** `path` moved along with `from` to `to` (`from` itself or a path below it), or null. */
+export function movedPath(path: string, from: string, to: string): string | null {
+  return path === from ? to : path.startsWith(from + '/') ? to + path.slice(from.length) : null
+}
+
+/**
+ * Where the entry a step sees at `path` stood in the committed tree, its moves undone: null when no
+ * committed entry is there (a move took it away, or put another in its place).
+ */
+export function committedPathOf(moves: readonly DriveMove[], path: string): string | null {
+  for (let i = moves.length - 1; i >= 0; i--) {
+    const { from, to } = moves[i]!
+    const back = movedPath(path, to, from)
+    if (back !== null) path = back
+    else if (movedPath(path, from, to) !== null) return null
+  }
+  return path
+}
+
+/** The names the step's moves put in its directory `dir`, each where the later moves left it. */
+export function movedInNames(moves: readonly DriveMove[], dir: string): string[] {
+  const names: string[] = []
+  const prefix = dir === '/' ? '/' : dir + '/'
+  for (let i = 0; i < moves.length; i++) {
+    let path: string | null = moves[i]!.to
+    for (let j = i + 1; j < moves.length && path !== null; j++) {
+      const { from, to } = moves[j]!
+      path = movedPath(path, from, to) ?? (path === to ? null : path)
+    }
+    if (path !== null && path.startsWith(prefix) && !path.slice(prefix.length).includes('/')) names.push(path.slice(prefix.length))
+  }
+  return names
+}
+
+/** A rename's effect on a step's paths: what stood at or below `to` goes, what stood at or below `from` moves there. */
+export function moveKeys(paths: Map<string, unknown> | Set<string>, from: string, to: string): void {
+  const moved: [string, unknown][] = []
+  for (const [key, value] of [...paths.entries()] as [string, unknown][]) {
+    const next = movedPath(key, from, to)
+    if (next === null && movedPath(key, to, to) === null) continue
+    paths.delete(key)
+    if (next !== null) moved.push([next, value])
+  }
+  for (const [key, value] of moved) {
+    if (paths instanceof Map) paths.set(key, value)
+    else paths.add(key)
+  }
+}
+
 /** The directories a `writeTree` of `trees` makes: every directory above one of their files. */
 export function driveTreeDirs(trees: readonly DriveTree[]): Set<string> {
   const made = new Set<string>()

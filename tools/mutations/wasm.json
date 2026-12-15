@@ -1805,15 +1805,15 @@
     "find": "      if (driveNames(sub).some(name => stat(prefix + name) !== null)) return ERRNO_NOTEMPTY\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
-    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+    "test": "moves a committed drive file by reference, and removes a directory only once it is empty"
   },
   {
     "id": "wasm-drive-rmdir-unstaged",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      const wasPresent = treeRoot === null ? (init.state.overlayDirs ?? []).includes(sub) : lookup(sub) !== null\n",
-    "replace": "      const wasPresent = false\n",
+    "find": "      if (atPhaseStart(sub)) quantumDeleted.add(sub) // a directory there as the phase began\n",
+    "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
-    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+    "test": "moves a committed drive file by reference, and removes a directory only once it is empty"
   },
   {
     "id": "wasm-drive-rename-keeps-old",
@@ -1821,7 +1821,7 @@
     "find": "      driveRemoveFile(fromSub)\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
-    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+    "test": "renames a linked file, counts linked files as a directory's entries, and links into a directory removed in the step"
   },
   {
     "id": "wasm-drive-rename-unstaged",
@@ -1829,23 +1829,15 @@
     "find": "      quantumWritten.set(toSub, bytes)\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
-    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
-  },
-  {
-    "id": "wasm-drive-rename-directory",
-    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      if (src.kind !== 'file') return 52\n",
-    "replace": "",
-    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
-    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+    "test": "renames a linked file, counts linked files as a directory's entries, and links into a directory removed in the step"
   },
   {
     "id": "wasm-drive-deletes-parent-first",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      for (const p of [...quantumDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {\n",
-    "replace": "      for (const p of [...quantumDeleted].sort()) {\n",
+    "find": "    for (const p of [...quantumDeleted].sort((a, b) => b.length - a.length || (a < b ? -1 : 1))) {\n",
+    "replace": "    for (const p of [...quantumDeleted].sort()) {\n",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
-    "test": "renames a committed drive file as a delete and a write, and removes a directory only once it is empty"
+    "test": "moves a committed drive file by reference, and removes a directory only once it is empty"
   },
   {
     "id": "wasm-drive-rename-outside-scope",
@@ -1902,5 +1894,101 @@
     "replace": "(d.fd === 2 ? childOutput.stderr : childOutput.stdout)",
     "suite": "packages/materializer/src/wasi-proc-v3-terminal.test.ts",
     "test": "takes a child's standard error to its terminal in the order delivered"
+  },
+  {
+    "id": "wasm-drive-move-unsealed",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        seal()\n        sealed.push({ command: 'move'",
+    "replace": "        sealed.push({ command: 'move'",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-drive-move-untranslated",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    const at = committedPathOf(moves, sub)\n    if (at === null) return null\n",
+    "replace": "    const at: string | null = sub\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-drive-moved-in-unlisted",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    const names = new Set<string>(movedInNames(moves, sub))\n",
+    "replace": "    const names = new Set<string>()\n",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-drive-move-no-overwrite",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "...(dst !== null ? { overwrite: true } : {})",
+    "replace": "...({})",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-drive-move-onto-nonempty",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (dst !== null && driveNames(toSub).some(name => stat(`${toSub}/${name}`) !== null)) return ERRNO_NOTEMPTY\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-drive-move-into-itself",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (toSub.startsWith(fromSub + '/')) return 28\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-drive-move-onto-file",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (dst !== null && dst.kind !== 'dir') return 54\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-drive-move-without-tree",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        if (treeRoot === null) return 52\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
+    "test": "renames within /tmp and on the drive, never across them, and removes only empty directories"
+  },
+  {
+    "id": "wasm-drive-sealed-unseen",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    for (const p of [...quantumDirs, ...linkedDirs, ...phaseLinked, ...quantumWritten.keys()]) { sealedPresent.add(p); sealedGone.delete(p) }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
+  },
+  {
+    "id": "wasm-drive-sealed-gone-ignored",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "    for (const p of quantumDeleted) { sealedGone.add(p); sealedPresent.delete(p) }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "moves a committed drive file by reference, and removes a directory only once it is empty"
+  },
+  {
+    "id": "wasm-drive-sealed-links-restaged",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "      if (link.group >= phaseLinks && !quantumWritten.has(p))",
+    "replace": "      if (!quantumWritten.has(p))",
+    "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
+    "test": "renames a linked file, counts linked files as a directory's entries, and links into a directory removed in the step"
+  },
+  {
+    "id": "wasm-drive-move-keys-unmoved",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "        for (const paths of [overlay, deleted, overlayDirs, linked, linkedDirs, flushedPaths, sealedPresent, sealedGone] as (Map<string, unknown> | Set<string>)[]) moveKeys(paths, fromSub, toSub)\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3-drive-moves.test.ts",
+    "test": "stages the commands before each rename, then a move, and sees the moved entries where they went"
   }
 ]
