@@ -248,6 +248,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
 
   return {
     hash: binding.programHash,
+    parallel: derive === undefined,
     binding,
     async reduce(state, command, input, ctx) {
       if (unrunnable !== null) throw unrunnable

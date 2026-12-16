@@ -540,7 +540,12 @@ export class LogService {
         ...(announced?.lockboxes === true ? { lockboxes: true } : {}),
         ...(announced?.statements === true ? { statements: true } : {}),
       }
-      this.#emitSignal(logId, { seq: ring.seq, from: signalKeyId(this.identity.publicKeyHex), to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() }, log)
+      const batch = announced?.publicBatch
+      this.#emitSignal(logId, {
+        seq: ring.seq, from: signalKeyId(this.identity.publicKeyHex), to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now(),
+        ...(batch && batch.facts.length === announced?.entries?.length
+          ? { publicBatch: { domain: batch.domain, facts: batch.facts } } : {}),
+      }, log)
     }
   }
 
@@ -1001,6 +1006,15 @@ export class LogService {
     const genesis = this.#logs.get(logId)?.genesis
     const spec = genesis === undefined ? undefined : genesisRecordOf(genesis, entry.domain)
     if (spec !== undefined && domainLabel(spec) === 'public') {
+      // A bounded, complete group only. Never include authority, ciphertext,
+      // private domains, or partial groups such as a command without its claim.
+      if (announced.publicBatch !== null && (this.signalListener !== null || this.#watchers.size > 0)) {
+        const batch = announced.publicBatch ??= { domain: entry.domain, facts: [], bytes: 0 }
+        if (!entry.publicFact || entry.domain === AUTHORITY_DOMAIN || entry.domain !== batch.domain ||
+          batch.facts.length >= NOTICE_MAX_ENTRIES ||
+          (batch.bytes += utf8(encodeLogWire(entry.publicFact)).length) > 48 * 1024) announced.publicBatch = null
+        else batch.facts.push(entry.publicFact)
+      }
       if (announced.entries !== null) {
         if (announced.entries.length < NOTICE_MAX_ENTRIES) announced.entries.push(tag)
         else announced.entries = null
@@ -3510,7 +3524,11 @@ export class LogService {
     const listeners = [...principals]
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      return Promise.all(listeners.map(key => this.#pushedSignal(log, key, signal).catch(() => null)))
+      const views = await Promise.all(listeners.map(key => this.#pushedSignal(log, key, signal).catch(() => null)))
+      // #signalFor has exactly two non-null views, the original and the
+      // public projection. Preserve object identity for one encoding per view.
+      const guest = views.find(view => view !== null && view !== signal)
+      return guest ? views.map(view => view === null || view === signal ? view : guest) : views
     })
   }
 
@@ -3523,6 +3541,7 @@ export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undef
 
 /** What a log's next change notice names (`LogService.#announced`). */
 interface Announced {
+  publicBatch?: { domain: string; facts: SignedFact[]; bytes: number } | null
   entries: string[] | null
   sealed: Map<string, string[]> | null
   sealedCount: number

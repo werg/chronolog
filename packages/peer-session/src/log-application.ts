@@ -4747,6 +4747,16 @@ export class LogApplicationSession {
         for (const relayed of signals) {
           // The service's notice that the log settled new facts (no participant can send a `$` topic)
           if (relayed.topic === LOG_CHANGED_SIGNAL) {
+            const batch = relayed.publicBatch
+            // Use the ordinary verified peer ingestion path. A lost, damaged or
+            // incomplete hint leaves missing tags and triggers normal catch-up.
+            if (batch && !this.#closed && !this.#paused && this.session.online && !this.#needsBoot &&
+              batch.domain !== AUTHORITY_DOMAIN && (this.#mesh?.list().length ?? 0) === 0 &&
+              Array.isArray(batch.facts) && batch.facts.length > 0 && batch.facts.length <= NOTICE_MAX_ENTRIES) {
+              try {
+                await this.session.ingestPeerFacts(batch.domain, batch.facts)
+              } catch { this.#kick(0) }
+            }
             this.#heardChange(relayed.payload)
             continue
           }

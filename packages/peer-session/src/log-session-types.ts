@@ -394,6 +394,9 @@ export interface PendingEntry {
 
 /** A relayed signal as a reader receives it. */
 export interface RelayedSignal {
+  /** Live delivery only. Signed facts already available by unauthenticated public pull.
+   * Never advances a service cursor or supplies evidence of settlement. */
+  readonly publicBatch?: { readonly domain: string; readonly facts: readonly SignedFact[] }
   readonly seq: number
   /**
    * The sender's key id (`signalKeyId`, 64 hex: its principal id), as the relay read it from the

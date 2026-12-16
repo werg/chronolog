@@ -385,6 +385,31 @@ describe('signals on the mesh and the relay', () => {
     await vi.waitFor(async () => expect(await feed()).toEqual(expect.arrayContaining(['over the link', 'only on the service'])), { timeout: 8_000 })
   }, 120_000)
 
+  it('observes a public command over the service stream during a blocked pull and repairs corrupt deliveries', async () => {
+    const page = await meshPage(2, { mesh: false })
+    const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
+    const gate = page.gates[1]!
+    reader.presence.start()
+    await until(() => (gate.streams ?? 0) > 0, 5000)
+    await reader.caughtUp()
+    const feed = () => reader.query<string[]>('feed', null)
+    gate.paused = true
+    try {
+      await writer.write('feed', 'add', 'first')
+      await writer.sync()
+      await until(async () => (await feed()).length === 1, 2000)
+      expect(await feed()).toEqual(['first'])
+      gate.relay = signals => signals.map(s => s.topic === LOG_CHANGED_SIGNAL
+        ? { ...s, publicBatch: { domain: 'feed', facts: [{}] } } as unknown as RelayedSignal : s)
+      await writer.write('feed', 'add', 'second')
+      await writer.sync()
+      await until(() => gate.refused > 0, 2000)
+      expect(await feed()).toEqual(['first'])
+    } finally { gate.paused = false }
+    await reader.caughtUp()
+    expect(await feed()).toEqual(['first', 'second'])
+  }, 30_000)
+
   it('a change notice names entries by opaque tags: a guest learns no private domain, entry id or private write count, and a member holds the tags of what it took', async () => {
     const page = await meshPage(2, { mesh: false })
     const [owner, writer] = page.apps as [LogApplicationSession, LogApplicationSession]

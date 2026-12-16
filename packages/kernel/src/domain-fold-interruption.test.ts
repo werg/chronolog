@@ -106,6 +106,48 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     expect(faulty.exportState()).toEqual(clean.exportState())
   })
 
+  it('overlaps independent topics, rechecks actual reads and commits only the ordered prefix', async () => {
+    const commands = (command: string) => batch([
+      fact(1, [{ topic: 'a', command: 'add' }]),
+      fact(2, [{ topic: 'b', command }]),
+      fact(3, [{ topic: 'b', command: 'again' }]),
+    ])
+    const make = (parallel: boolean) => {
+      const e = engine()
+      const starts: string[] = []
+      const p: DomainProgram = {
+        hash: PROG_HASH, parallel,
+        async reduce(state, command, input, ctx) {
+          starts.push(command)
+          await Promise.resolve()
+          if (command === 'fail') throw new TypeError('worker interrupted')
+          const value = command === 'read' ? ctx.readTopic('a') :
+            command === 'all' ? ctx.readableTopics().a :
+            command === 'head' ? ctx.foldHeads().topics.get('a') ?? null : input
+          ctx.meter.charge('wasmOps', 1)
+          starts.push('done')
+          return { state: [...(state as unknown[]), value] }
+        },
+      }
+      e.registerProgram(p)
+      return { e, starts }
+    }
+    for (const command of ['independent', 'read', 'all', 'head']) {
+      const actual = make(true), serial = make(false)
+      const request = commands(command)
+      expect(await actual.e.applyBatch(request)).toEqual(await serial.e.applyBatch(request))
+      expect(actual.e.exportState()).toEqual(serial.e.exportState())
+      expect(actual.starts.slice(0, 2)).toEqual(['add', command])
+      expect(actual.starts.filter(x => x === 'again')).toHaveLength(1)
+      if (command === 'independent') expect(actual.starts.filter(x => x === command)).toHaveLength(1)
+    }
+    const interrupted = make(true)
+    await expect(interrupted.e.applyBatch(commands('fail'))).rejects.toMatchObject({ folded: { facts: 1 } })
+    expect(interrupted.e.getTopicState('a')).toEqual([{ n: 1 }])
+    expect(interrupted.e.getTopicState('b')).toEqual([])
+    expect(interrupted.starts).not.toContain('again')
+  })
+
   it('a topic bound to a program this engine lacks interrupts instead of refusing', async () => {
     const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a'], logId: LOG_ID })
     e.bindInitial('a', 'f'.repeat(64), [])

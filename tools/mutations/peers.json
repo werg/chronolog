@@ -1,5 +1,13 @@
 [
   {
+    "id": "peers-ignore-live-public-batch",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "await this.session.ingestPeerFacts(batch.domain, batch.facts)",
+    "replace": "await this.session.ingestPeerFacts(batch.domain, [])",
+    "suite": "packages/peer-session/src/log-signals.test.ts",
+    "test": "observes a public command over the service stream during a blocked pull and repairs corrupt deliveries"
+  },
+  {
     "id": "peers-release-unverified-time",
     "source": "packages/peer-session/src/release-track.ts",
     "find": "params.authorityFinalThroughMs < readyAtMs",

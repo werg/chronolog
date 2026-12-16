@@ -1414,3 +1414,27 @@ Two runs each. Each run seeds its own page: the after runs held 77-83 anchor sta
 their cold opens verified and downloaded more. In the bench's cold open, the private `team` domain's program is
 still fetched by the session and the builtin hints at once. That double fetch predates this change and remains.
 
+
+### Topic concurrency and live public writes
+
+Inside one batch the kernel can run up to four adjacent, single-command facts
+on distinct, already bound topics concurrently. Module bindings without a
+derivation host opt in automatically. Native DomainPrograms can opt in with
+`parallel: true` only when pure and reentrant. Worker availability determines
+whether overlapping promises also use multiple cores. Derivation hosts keep
+evidence during execution, so they stay ordered. An upgrade, import, assumption,
+dynamic topic, repeated target or multi-part transaction ends the window.
+
+Every candidate sees the same immutable prefix. Topic reads, including values
+copied for serialization, and access to history heads invalidate a candidate
+when an earlier accepted change affects its view. The kernel repeats that
+candidate against the committed prefix. Only the canonical result consumes
+statement fuel and contributes outcomes. A host interruption commits just the
+preceding prefix. A single process-tree topic remains one write target.
+
+A live service notice can carry a complete group of public facts from one
+domain, up to 48 KiB of encoded facts. A reader without mesh links checks them
+via the same path as public peer delivery. This is provisional. No cursor or
+settlement advances from the hint. Missing tags, anchors, reconnect and
+oversized groups use ordinary synchronization. Authority and private entries
+never ride along. Count socket traffic separately from HTTP body sizes.

@@ -1,5 +1,13 @@
 [
   {
+    "id": "reducer-fold-use-stale-topic",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "if (stale || statementFuelUsed",
+    "replace": "if (false && stale || statementFuelUsed",
+    "suite": "packages/kernel/src/domain-fold-interruption.test.ts",
+    "test": "overlaps independent topics, rechecks actual reads and commits only the ordered prefix"
+  },
+  {
     "id": "reducer-accept-zero-budget",
     "source": "packages/verify/src/reducer.ts",
     "find": "!Number.isSafeInteger(n) || n < 1",
