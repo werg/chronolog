@@ -196,6 +196,8 @@ const PASS_KEYS = [
 ]
 
 let loaded: Binaryen | undefined
+export function wasmContinuationCompilerLoaded(): boolean { return loaded !== undefined }
+
 /** Load the pinned Binaryen once, for `compileWasmContinuationSync`. */
 export async function loadWasmContinuationCompiler(): Promise<void> {
   loaded ??= (await import('binaryen')).default

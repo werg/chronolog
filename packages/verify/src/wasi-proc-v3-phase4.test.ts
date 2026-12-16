@@ -1,5 +1,7 @@
+import { readFileSync } from 'node:fs'
+import * as compiler from '../../materializer/src/wasm-continuation-compiler.js'
 import binaryen from 'binaryen'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ZERO_USAGE } from '@chronolog/kernel'
 import {
@@ -871,4 +873,30 @@ describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-l
     expect(p2.stdoutDelta).toBe('hi!')
     expect(p2.frame).toEqual({ ops: [{ op: 'rect', w: 120 }] })
   }, 120_000)
+})
+
+// A dynamic main may never call dlopen. A browser without a compiler must still reach its
+// first prompt, with the same output, reads, writes and charges as a compiler-equipped runtime.
+it('executes a prebuilt dynamic main without loading its compiler', async () => {
+  const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024, allowWasi: true }
+  const main = await compileWasmContinuation(new Uint8Array(readFileSync(
+    new URL('../../materializer/src/fixtures/dynamic-linking/main.wasm', import.meta.url),
+  )), limits)
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const descriptor = {
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+    program: await putWasmContinuationProgram(cas, main, 'public'), maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
+  } as const
+  const run = async () => {
+    clearPureWasiProcV3Memo()
+    return executeWasiProcV3({ cas, descriptor, partition: 'public', context: {},
+      inputs: { quantum: { entry: '_start', tty: { raw: true }, stdin: 'q' } } })
+  }
+  const expected = await run()
+  expect(expected.output).toMatchObject({ status: 'exited', stdout: 'start\n' })
+  const unavailable = vi.spyOn(compiler, 'loadWasmContinuationCompiler').mockRejectedValue(new Error('WASM_COMPILER_UNAVAILABLE'))
+  try {
+    expect(await run()).toEqual(expected)
+    expect(unavailable).not.toHaveBeenCalled()
+  } finally { unavailable.mockRestore() }
 })

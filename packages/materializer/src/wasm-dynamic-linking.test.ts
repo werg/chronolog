@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import binaryen from 'binaryen'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
+import * as compiler from './wasm-continuation-compiler.js'
 import { JetRegistry } from '@chronolog/kernel'
 import { decodeCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -408,7 +409,12 @@ describe('dynamic linking', () => {
     // The first device compiles liba and libb and keeps them, by key, as stored programs
     clearSideBuilds()
     const first = device()
-    expect(await run(first.builds)).toMatchObject({ status: 'exited', stdout: done })
+    const coldCompiler = vi.spyOn(compiler, 'wasmContinuationCompilerLoaded').mockReturnValueOnce(false)
+    const load = vi.spyOn(compiler, 'loadWasmContinuationCompiler')
+    try {
+      expect(await run(first.builds)).toMatchObject({ status: 'exited', stdout: done })
+      expect(load).toHaveBeenCalledTimes(1)
+    } finally { load.mockRestore(); coldCompiler.mockRestore() }
     const loaded = LIBRARIES.filter(name => first.compiled.has(keyOf(name)))
     expect(loaded).toContain('liba.so')
     expect(loaded).toContain('libb.so')
@@ -420,7 +426,18 @@ describe('dynamic linking', () => {
     // Another device that finds those builds compiles nothing and runs alike
     clearSideBuilds()
     const second = device(first.compiled)
-    expect(await run(second.builds)).toMatchObject({ status: 'exited', stdout: done })
+    // A browser with the compiled programs ships without Binaryen.
+    const unavailable = vi.spyOn(compiler, 'loadWasmContinuationCompiler').mockRejectedValue(new Error('WASM_COMPILER_UNAVAILABLE'))
+    try {
+      expect(await run(second.builds)).toMatchObject({ status: 'exited', stdout: done })
+      expect(unavailable).not.toHaveBeenCalled()
+      clearSideBuilds()
+      const coldCompiler = vi.spyOn(compiler, 'wasmContinuationCompilerLoaded').mockReturnValue(false)
+      try {
+        await expect(run(device().builds)).rejects.toBeInstanceOf(HostFaultError)
+        expect(unavailable).toHaveBeenCalledTimes(1)
+      } finally { coldCompiler.mockRestore() }
+    } finally { unavailable.mockRestore() }
     expect(second.compiled.size).toBe(0)
 
     // A build under the wrong key (liba's program for libb) is not taken: libb is compiled here

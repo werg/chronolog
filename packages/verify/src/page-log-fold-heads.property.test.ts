@@ -159,6 +159,53 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     expect(one.computeStateRoot()).not.toBe(two.computeStateRoot())
   })
 
+  it('a promoted live prefix matches cold replay and excludes subsequent provisional writes from checkpoints', async () => {
+    let time = Date.now()
+    const now = () => time
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false, now })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    await setup.bootFromHost()
+    const source = 'export default { reduce(state, tx) { return tx.payload < 0 ? { ok: false, reason: "negative" } : { ok: true, state: state + tx.payload } } }'
+    const module = `cas:sha256-${await cas.put(utf8(source), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: 0 })).ok).toBe(true)
+    const open = () => LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), now, syncIntervalMs: 0, checkpoints: { publishEvery: 0, trust: 'none' } })
+    const app = await open()
+    await app.sync()
+    for (const n of [3, -1]) {
+      time += 10
+      await app.write('counter', 'add', n)
+    }
+    await app.sync()
+    expect(app.session.unfinalFacts('app')).toBe(2)
+    const before = app.session.costs().foldedFacts
+    await host.anchor()
+    time += SLACK_MS + 1
+    await host.anchor()
+    await app.sync()
+    expect(app.session.unfinalFacts('app')).toBe(0)
+    expect(app.session.costs().foldedFacts).toBe(before)
+    const cold = await open()
+    await cold.sync()
+    const replay = cold.session.getEngine('app')
+    expect([...replay.listOutcomes()].map(o => o.status).sort()).toEqual(['accepted', 'rejected'])
+    expect(app.session.getEngine('app').listOutcomes()).toEqual(replay.listOutcomes())
+    expect(app.session.getEngine('app').computeStateRoot()).toBe(replay.computeStateRoot())
+    time += 10
+    await app.write('counter', 'add', 5)
+    expect(app.session.getEngine('app').computeStateRoot()).not.toBe(replay.computeStateRoot())
+    const { settledHeight: _height, ...state } = replay.exportState()
+    expect((await app.session.exportCheckpoint('app'))?.header.state).toEqual(state)
+    await cold.close()
+    await app.close()
+  })
+
   it('end to end: SQL and ctx last writes answer alike from a published checkpoint and from the genesis', async () => {
     const PROBE = `import { openDb } from 'chronolog:sqlite';
     const heads = (ctx, who) => {

@@ -336,6 +336,22 @@
     "test": "reopens final facts without folding them again: the same state, outcomes and history as a refold"
   },
   {
+    "id": "peers-live-fold-settlement-replays",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    const promote = startAt < final.length && tip?.items.length === final.length &&",
+    "replace": "    const promote = startAt > final.length && tip?.items.length === final.length &&",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "a replica finalizes an unchanged live tip without replay and skips unchanged snapshot exports"
+  },
+  {
+    "id": "peers-live-fold-reexports-unchanged",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (this.#foldSaved.get(domain) === key) continue",
+    "replace": "      if (this.#foldSaved.get(domain) === key) { held.engine.exportState(); continue }",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "a replica finalizes an unchanged live tip without replay and skips unchanged snapshot exports"
+  },
+  {
     "id": "peers-live-fold-append-rebuilds",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "    if (resumed === null || !resumed.whole) { await this.#rebuildDomainEngineNow(domain); return null }",

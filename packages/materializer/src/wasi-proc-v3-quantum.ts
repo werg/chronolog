@@ -52,9 +52,9 @@ import {
   type WasmContinuationTransform,
 } from './wasm-continuation-prototype.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
 import {
-  compileWasmContinuation, compileWasmContinuationSide, loadWasmContinuationCompiler, sideCompileOptions, type WasmContinuationCompileOptions,
+  compileWasmContinuation, compileWasmContinuationSide, loadWasmContinuationCompiler, wasmContinuationCompilerLoaded, sideCompileOptions, type WasmContinuationCompileOptions,
 } from './wasm-continuation-compiler.js'
 import {
   continuationBuildKey, isContinuationBuildOf, sideBuildKey, WASM_CONTINUATION_BUILD_FORMAT, type ProgramBuilds,
@@ -537,6 +537,15 @@ function buildSide(main: WasmContinuationProgram, side: SideModule, cas: Content
       if (taken !== undefined && isContinuationBuildOf(taken, side.hash, sideCompileOptions(main))) built = taken
     }
     if (built === undefined) {
+      // Browsers can run dynamic programs without shipping Binaryen. Only a genuine build
+      // miss needs it. Restart from the same checkpoint and meter after the async import.
+      if (!wasmContinuationCompilerLoaded()) {
+        throw new PendingWasmCompileError(async () => {
+          try { await loadWasmContinuationCompiler() } catch (cause) {
+            throw new HostFaultError('side module compiler unavailable', { cause })
+          }
+        }, () => { throw new HostFaultError('side module compiler requires asynchronous loading') })
+      }
       built = compileWasmContinuationSide(main, side.bytes)
       unkept.add(key)
     }
@@ -3155,9 +3164,6 @@ async function runQuantum(
 
   let res: Awaited<ReturnType<typeof runWasmContinuationQuantum>>
   try {
-    // A dynamic main builds the side modules it loads while it runs, with the compiler its
-    // profile names.
-    if (wasiHost !== null && program.profile !== undefined && isDynamicMain(program.bytes)) await loadWasmContinuationCompiler()
     res = await runWasmContinuationQuantum(
       program,
       {

@@ -8,7 +8,7 @@ import {
   assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCount,
   equalBytes, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
-import { HostFaultError, MissingDependencyError } from './sandbox-errors.js'
+import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import {
   completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isModuleRefusal,
@@ -732,7 +732,7 @@ export async function runWasmContinuationQuantum(
           if (isModuleRefusal(error)) throw new DynamicLinkError(`refused (${(error as Error).message})`)
           // The compiler failing on this device (out of memory, not loaded, a Binaryen abort, which
           // is a trap of the compiler's own Wasm) is never the guest's outcome: it stops the step.
-          if (error instanceof HostFaultError || error instanceof MissingDependencyError) throw error
+          if (error instanceof HostFaultError || error instanceof MissingDependencyError || error instanceof PendingWasmCompileError) throw error
           throw new HostFaultError(`side module build: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
         }
         return compileSide(sideProgram(side.hash, built))
