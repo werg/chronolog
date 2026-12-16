@@ -44,6 +44,9 @@ describe('arriving content hashed by WebCrypto', () => {
       answers.set(hashes.join(), answer)
       return answer
     }, 'tree', { closure: true })
+    // The host now holds every node. Close the writer before counting the reader's work:
+    // its anchor timer can sign during a slow WebCrypto batch, sharing these process-wide counters.
+    await app.close()
     resetPerfCounters()
     const cold = fresh()
     expect(await fetchBoundedContent(cold, [root], CONTENT_TREE_FETCH_LIMITS, async hashes => answers.get(hashes.join())!, 'tree', { closure: true })).toBe(all.size)
