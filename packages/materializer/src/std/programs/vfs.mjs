@@ -210,13 +210,36 @@ function inputData(input) {
   return null;
 }
 
+// The explicit assertion fails closed. Keep older commands' read-set parsing unchanged.
+function validAssertion(reads) {
+  if (!reads || typeof reads !== 'object' || Array.isArray(reads)) return false;
+  const paths = Object.keys(reads);
+  if (!paths.length) return false;
+  for (const path of paths) {
+    if (normalizePath(path) !== path) return false;
+    const token = reads[path];
+    if (token === null || (typeof token === 'string' && token) || (Number.isSafeInteger(token) && token > 0)) continue;
+    if (!token || typeof token !== 'object' || Array.isArray(token)) return false;
+    const keys = Object.keys(token);
+    if (!keys.length) return false;
+    for (const key of keys) {
+      if (key === 'version' && Number.isSafeInteger(token.version) && token.version > 0) continue;
+      if (key === 'pageRoot' && typeof token.pageRoot === 'string' && TREE_ROOT_REF.test(token.pageRoot)) continue;
+      if (key === 'opId' && typeof token.opId === 'string' && token.opId) continue;
+      return false;
+    }
+  }
+  return true;
+}
+
 function checkReadSet(treeRoot, basedOnReads) {
   if (!basedOnReads || typeof basedOnReads !== 'object') return null;
   for (const rawPath of Object.keys(basedOnReads)) {
     const path = normalizePath(rawPath);
     if (!path) return rawPath;
     const expected = basedOnReads[rawPath];
-    const current = getEntry(treeRoot, path);
+    // Match stat('/') before the first write, without creating the directory tree.
+    const current = treeRoot === null && path === '/' ? { version: 1 } : getEntry(treeRoot, path);
     if (expected === null) {
       if (current !== null) return path;
       continue;
@@ -254,12 +277,19 @@ function checkReadSet(treeRoot, basedOnReads) {
 export const vfsComponent = {
   reduce(state, tx, ctx) {
     if (!canWrite(ctx, tx)) return { ok: false, code: 'writer_required' };
-    const cur = normalizeState(state, false);
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const nowMs = Number(tx.authorTimestampMs || 0);
     const action = typeof input.action === 'string' ? input.action : 'writeRange';
 
+    if (action === 'assertReads') {
+      if (!validAssertion(input.basedOnReads)) return { ok: false, code: 'vfs:invalid_read_set' };
+      const mismatch = checkReadSet(normalizeState(state, true).treeRoot, input.basedOnReads);
+      if (mismatch !== null) return { ok: false, code: 'vfs:stale_read', detail: mismatch };
+      return { ok: true, state };
+    }
+
+    const cur = normalizeState(state, false);
     if (action === 'applyFrom') {
       // The drive writes another topic of this domain produced for this same operation (a machine
       // command's: `{ driveOutput: { opId, commands: [{ command, arguments }] } }`), applied in
@@ -714,6 +744,7 @@ export const vfsComponent = {
     const cur = normalizeState(state, true);
     const q = req && typeof req === 'object' ? req : {};
     const qKind = q.query ?? q.kind;
+    if (qKind === 'describe') return { supportsAssertReads: true };
     if (qKind === 'treeRoot') return cur.treeRoot;
     if (qKind === 'stat') {
       const path = normalizePath(q.path);
@@ -779,6 +810,7 @@ export const vfsComponent = {
     const anyObj = { type: 'object', properties: {}, additionalProperties: true };
     return {
       commands: [
+        { name: 'assertReads', description: 'Check basedOnReads against the named paths without changing the filesystem', input: anyObj },
         { name: 'mkdir', description: 'Create a directory (with parent creation)', input: anyObj },
         { name: 'writeFile', description: 'Write/replace a Merkle-paged file (base64, text or bytes) with concurrency policy and read-set guards', input: anyObj },
         { name: 'writeRange', description: 'Write a sparse byte range (base64, text or bytes) into a Merkle-paged file', input: anyObj },
@@ -793,6 +825,7 @@ export const vfsComponent = {
         { name: 'applyFrom', description: 'Apply the drive writes another topic of this domain staged for this operation (a machine command)', input: anyObj },
       ],
       queries: [
+        { name: 'describe', description: 'Report supported VFS features', input: anyObj },
         { name: 'stat', description: 'Read entry metadata for a path', input: anyObj },
         { name: 'readRange', description: 'Read a byte range: { base64, size, length } (or { text } with encoding: utf8)', input: anyObj },
         { name: 'readdir', description: 'List direct children of a directory (O(k + log N) Prolly prefix scan)', input: anyObj },

@@ -522,8 +522,8 @@
   {
     "id": "lazy-wasi-hot-pages-unclaimed",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      return { output: res.output, reads: reads as JsonValue, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }",
-    "replace": "      return { output: res.output, reads: reads as JsonValue }",
+    "find": "      return { output: res.output, reads: reads as JsonValue, observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }",
+    "replace": "      return { output: res.output, reads: reads as JsonValue, observed }",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "a quantum's claim names the pages it touched; a cold replica that has it fetches them before the run, in one request per tree level, and folds the same output with the same fuel"
   },
@@ -1078,5 +1078,21 @@
     "replace": "          if (!await loadWasiFault(cas, err, partition, hydrated)) return false",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a claim over one drive is checked against another drive by the entries it read, fetched alone: never that drive's closure, and taken where they match"
+  },
+  {
+    "id": "lazy-quantum-reuses-clock",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "observed.time === false || original.timeMs === candidate.timeMs",
+    "replace": "observed.time === false || original.timeMs !== candidate.timeMs",
+    "suite": "packages/materializer/src/wasi-proc-v3-terminal.test.ts",
+    "test": "executes again when a quantum observes a changed clock input"
+  },
+  {
+    "id": "lazy-quantum-reuses-random",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "observed.intent === false || original.intentId === candidate.intentId",
+    "replace": "observed.intent === false || original.intentId !== candidate.intentId",
+    "suite": "packages/materializer/src/wasi-proc-v3-terminal.test.ts",
+    "test": "executes again when a quantum observes a changed random input"
   }
 ]

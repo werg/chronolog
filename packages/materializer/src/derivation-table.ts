@@ -7,7 +7,7 @@ import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDesc
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
   prepareContinuation, type ContinuationOutput } from './continuation-chain.js'
-import { deriveKeys, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
+import { deriveInputsRef, deriveKeys, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
@@ -36,6 +36,21 @@ function isWasiQuantum(inputs: JsonValue): boolean {
   if (inputs === null || typeof inputs !== 'object' || !('quantum' in inputs)) return false
   const quantum = inputs.quantum
   return quantum != null && typeof quantum === 'object' && !Array.isArray(quantum)
+}
+
+// The terminal consumes only the bytes of a stdin delivery. Every other delivery can be
+// retained verbatim in the checkpoint, including its provenance. This local index never
+// replaces the full request keys that identify an execution or a signed claim.
+function quantumCandidate(request: DeriveRequest, keys: DeriveKeys) {
+  const { timeMs, intentId, quantum, ...rest } = request.inputs as Record<string, JsonValue>
+  const q = quantum as Record<string, JsonValue>
+  const deliveries = Array.isArray(q.deliveries) ? q.deliveries.map((item: JsonValue) => {
+    if (item === null || typeof item !== 'object' || !('kind' in item) || item.kind !== 'stdin' || typeof item.data !== 'string') return item
+    const { opId: _id, timestampMs: _time, ...stdin } = item
+    return stdin
+  }) : undefined
+  const hash = deriveInputsRef({ ...rest, quantum: deliveries === undefined ? q : { ...q, deliveries } })
+  return { key: request.fn + ':' + keys.contextHash + ':' + hash, timeMs, intentId }
 }
 
 /**
@@ -615,6 +630,9 @@ export class DerivationTable implements DeriveHost {
     return since === undefined ? defer.forMs > 0 : defer.now() - since < defer.forMs
   }
 
+  // A bounded index into this table's own answers, never another replica's claims.
+  readonly #quanta = new Map<string, { answer: DerivationAnswer; observed: NonNullable<DerivationJobResult['observed']> }>()
+
   async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
@@ -702,7 +720,26 @@ export class DerivationTable implements DeriveHost {
       }
     }
     this.#pending.delete(keys.execKey)
-    this.#learn(await this.#executed(d, request, keys, view, undefined, this.#options.abortFor?.(factId), run))
+    const signal = this.#options.abortFor?.(factId)
+    const candidate = d.profile === WASI_PROC_V3_PROFILE && isWasiQuantum(request.inputs) &&
+      (this.#options.sandbox as { auditMode?: boolean }).auditMode !== true ? quantumCandidate(request, keys) : null
+    if (candidate !== null) {
+      const match = this.#quanta.get(candidate.key)
+      if (match !== undefined && this.#answers.get(match.answer.keys.execKey) === match.answer) {
+        const { answer, observed } = match
+        const original = answer.request.inputs as Record<string, JsonValue>
+        if ((observed.time === false || original.timeMs === candidate.timeMs) &&
+            (observed.intent === false || original.intentId === candidate.intentId)) {
+          signal?.throwIfAborted()
+          this.#learn({ ...answer, request, keys, ...(doesQueryLog(d) ? { view } : {}) })
+          return
+        }
+      }
+    }
+    const answer = await this.#executed(d, request, keys, view, undefined, signal, run)
+    this.#learn(answer)
+    const observed = this.#observed.get(answer)
+    if (candidate !== null && observed !== undefined) remember(this.#quanta, candidate.key, { answer, observed })
   }
 
   /** Whether this replica folded a step it left unexecuted and nobody has claimed (`defer`). */
@@ -786,6 +823,8 @@ export class DerivationTable implements DeriveHost {
     return null
   }
 
+  readonly #observed = new WeakMap<DerivationAnswer, NonNullable<DerivationJobResult['observed']>>()
+
   async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys,
     view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0, signal?: AbortSignal, scheduling?: DeriveScheduling): Promise<DerivationAnswer> {
     // What the run reads at once comes before its first attempt, all of it in parallel
@@ -807,6 +846,7 @@ export class DerivationTable implements DeriveHost {
     }
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
       reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}) }
+    if (run.observed !== undefined) this.#observed.set(answer, run.observed)
     if (d.profile !== CONTINUATION_PROFILE) return answer
     // A reducer can execute without a ContinuationChain. Persist the exact predecessor
     // before making it eligible for a later request, including after a failed write.
@@ -1388,7 +1428,7 @@ export class DerivationTable implements DeriveHost {
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
    */
-  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; workingSets?: readonly MachineWorkingSet[] }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[] }> {
     if (d.profile === CONTINUATION_PROFILE) {
       const runner = this.#continuationRunners.get(request.fn)
       if (runner === undefined) throw new FoldInterruptedError({
@@ -1441,7 +1481,10 @@ export class DerivationTable implements DeriveHost {
       if ('workingSet' in res && res.workingSet !== undefined) {
         for (const r of resume) if (!advised.has(r.root)) this.#options.onBlindResume?.(r.root, r.bytes)
       }
-      return { output: res.output, reads: reads as JsonValue, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
+      // No cross-view reuse for a quantum that queried a log topic.
+      const log = (res.reads as { log?: unknown } | undefined)?.log
+      const observed = 'observed' in res && Array.isArray(log) && log.length === 0 ? res.observed : undefined
+      return { output: res.output, reads: reads as JsonValue, observed, ...('workingSet' in res && res.workingSet !== undefined ? { workingSets: [res.workingSet] } : {}) }
     }
     if (d.profile === WASI_PROCESS_PROFILE) {
       const res = await this.#runJob({ kind: 'wasi-process', descriptor: d, input: request.inputs, partition: this.#options.partition ?? 'public' }, undefined, run)

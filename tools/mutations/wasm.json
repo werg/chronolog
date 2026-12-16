@@ -258,8 +258,8 @@
   {
     "id": "wasm-quantum-monotonic-clock-runs-back",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "const clockMs = init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs",
-    "replace": "const clockMs = init.timeMs",
+    "find": "const clockMs = () => init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs",
+    "replace": "const clockMs = () => init.timeMs",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "advances the monotonic clock with fuel across steps and forks, identically on replay"
   },

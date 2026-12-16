@@ -1534,7 +1534,7 @@ function buildQuantumWasiHost(init: {
   // and a fork continues from its parent's checkpoint. Each value is a function of the operation,
   // the checkpoint and the fuel used so far, so a replay reads the same.
   const startFuel = init.fuel.policy === 'per-transition' ? BigInt(init.fuel.maxFuel) : BigInt(init.fuel.maxFuel) - init.fuel.used
-  const clockMs = init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
+  const clockMs = () => init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
   let clockRead = init.state.clockMs !== undefined
   const cpuNs = (): bigint => {
     const left = (fuel.value as bigint) + fuelFloor
@@ -1544,7 +1544,7 @@ function buildQuantumWasiHost(init: {
     if (id === 0) return BigInt(init.timeMs) * 1_000_000n
     if (id !== 1) return cpuNs()
     clockRead = true
-    return BigInt(clockMs) * 1_000_000n + cpuNs()
+    return BigInt(clockMs()) * 1_000_000n + cpuNs()
   }
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     return new WasiExt(table, {
@@ -2713,7 +2713,7 @@ function buildQuantumWasiHost(init: {
         } } : {}),
         ...(stdinNonblock ? { stdinNonblock: true as const } : {}),
         ...(latestFrame !== null ? { frame: latestFrame } : {}),
-        ...(clockRead ? { clockMs } : {}),
+        ...(clockRead ? { clockMs: clockMs() } : {}),
       }
     },
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
@@ -2749,7 +2749,11 @@ export interface QuantumCommand {
   readonly maxFuel?: number
 }
 
+/** Local execution advice only. Never an output, read set or attestation. */
+export interface QuantumObservations { readonly time: boolean; readonly intent: boolean }
+
 interface ExecuteWasiProcV3QuantumOptions {
+  readonly onQuantumObservations?: (observed: QuantumObservations) => void
   /** A child program; a dynamic main also gets the one-shot compiler of its side modules. */
   readonly resolveChild: (name: string) => QuantumChild | undefined
   /** The child a program file's bytes run as (`posix_spawn` of a path outside `/pkg/<name>`). */
@@ -2934,8 +2938,9 @@ async function runQuantum(
 ): Promise<QuantumResult> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
   const { reads } = vfs
-  const timeMs = options.timeMs ?? 0
-  const intentId = options.intentId ?? '0'.repeat(64)
+  // Observe only reads made by the successful attempt, including the monotonic
+  // clock saved in a suspended checkpoint and generated HTTP request ids.
+  const observed = { time: false, intent: false }
   // A child process of a sliced job runs its command's stoppable build, under the job's descriptor.
   const command = typeof quantum.command === 'string' ? options.commandBuild?.(quantum.command) : undefined
   if (typeof quantum.command === 'string' && command === undefined) return { output: { rejected: 'wasi:command_not_stoppable' }, reads }
@@ -3138,9 +3143,9 @@ async function runQuantum(
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: prevTmp ?? emptyTmp(),
       tmpCap: options.descriptorMaxMemoryBytes,
-      timeMs,
+      get timeMs() { observed.time = true; return options.timeMs ?? 0 },
       fuel: { policy: fuelPolicy, maxFuel, used: prevFuelUsed },
-      intentId,
+      get intentId() { observed.intent = true; return options.intentId ?? '0'.repeat(64) },
       ...(program.profile?.polls === 'io+fuel' && options.commandBuild !== undefined ? { processes: options.commandBuild } : {}),
       childOutput: { stdout: concatBytes(...childOutput.stdout), stderr: concatBytes(...childOutput.stderr) },
       ...await sharedPipeInputs(quantum, prevWasiState === undefined, cas, partition),
@@ -3336,6 +3341,7 @@ async function runQuantum(
       } : {}),
       usage,
     }
+    options.onQuantumObservations?.(observed)
     return {
       output: output as unknown as JsonValue,
       reads,
@@ -3370,6 +3376,7 @@ async function runQuantum(
     } : {}),
     usage,
   }
+  options.onQuantumObservations?.(observed)
   return {
     output: output as unknown as JsonValue,
     reads,

@@ -2,9 +2,10 @@ import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { DerivationTable } from './derivation-table.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
-import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+import { clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
 
 // A resident process with a terminal writes descriptors 1 and 2 to it, in the order of the writes
 // (CPython's banner, prompts and tracebacks go to stderr). Without one, the streams stay apart.
@@ -32,10 +33,10 @@ const PROGRAM = (() => {
 
 interface Output { status?: string; checkpointRoot?: string; stdout?: string; stderr?: string; exitCode?: number; cumulativeFuelUsed?: string }
 
-async function setup() {
+async function setup(bytes = PROGRAM) {
   const store = new MemoryBytesStore()
   const cas = new ContentAddressedStore({ store })
-  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(PROGRAM, {
+  const program = await putWasmContinuationProgram(cas, await compileWasmContinuation(bytes, {
     allowWasi: true, maxMemoryBytes: 256 * 1024, stackMemoryBytes: 64 * 1024,
   }), 'public')
   const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes: 256 * 1024, maxFuel: 100_000 } as const
@@ -44,7 +45,7 @@ async function setup() {
   })).output as Output
   /** A restored replica: the same store through a new handle, with nothing remembered. */
   const cold = () => { clearPureWasiProcV3Memo(); return step(new ContentAddressedStore({ store })) }
-  return { run: step(cas), cold }
+  return { cas, descriptor, run: step(cas), cold }
 }
 const GO = [{ kind: 'message', data: 'go' }]
 
@@ -87,4 +88,55 @@ describe('a resident process\'s standard error', () => {
     const out = await run({ checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'output', fd: 2, data: 'x' }, ...GO] })
     expect(out).toMatchObject({ status: 'exited', stdout: 'ac\nf', stderr: 'BD\nxe' })
   })
+})
+
+async function executions(bytes = PROGRAM) {
+  const { cas, descriptor } = await setup(bytes)
+  const fn = await putWasiProcV3Descriptor(cas, descriptor, 'public')
+  let runs = 0
+  const table = (auditMode: boolean) => {
+    const sandbox = { invoke: () => Promise.reject(new Error('unexpected reducer')), auditMode }
+    return new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' }, onRun: () => { runs++ } })
+  }
+  const warm = table(false)
+  const step = async (id: string, timeMs: number, data = 'a', context: JsonValue = {}, cold = false) => {
+    const delivery = { kind: 'stdin', data, author: 'alice', opId: id, timestampMs: timeMs }
+    const request = { fn, inputs: { intentId: id, timeMs, quantum: { entry: '_start', tty: {}, deliveries: [delivery] } }, context }
+    const t = cold ? table(true) : warm
+    await t.resolve(request)
+    return t.known(request)!
+  }
+  return { step, runs: () => runs }
+}
+
+it('reuses an unobserved operation change but binds each answer to its own claim and replays changed input', async () => {
+  const { step, runs } = await executions()
+  const a = await step('preview', 10)
+  const b = await step('submit', 20)
+  expect(a.output).toMatchObject({ status: 'suspended' })
+  expect(b.keys.drvHash).not.toBe(a.keys.drvHash)
+  expect(b.outputRoot).toBe(a.outputRoot)
+  expect(runs()).toBe(1)
+  expect(await step('submit', 20, 'a', {}, true)).toEqual(b)
+  expect(runs()).toBe(2)
+  await step('edit', 30, 'b')
+  await step('context', 40, 'b', { changed: true })
+  expect(runs()).toBe(4)
+})
+
+it.each(['clock', 'random'] as const)('executes again when a quantum observes a changed %s input', async source => {
+  const m = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "clock_time_get" (func $clock (param i32 i64 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "random_get" (func $random (param i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (func (export "_start") (drop ${source === 'clock' ? '(call $clock (i32.const 0) (i64.const 0) (i32.const 96))' : '(call $random (i32.const 96) (i32.const 32))'})))`)
+  const bytes = m.emitBinary()
+  m.dispose()
+  const { step, runs } = await executions(bytes)
+  const a = await step('first', 10)
+  const b = await step('second', 20)
+  expect(a.output).toMatchObject({ status: 'exited' })
+  expect(runs()).toBe(2)
+  expect(b.outputRoot).not.toBe(a.outputRoot)
+  expect(b).toEqual(await step('second', 20, 'a', {}, true))
 })

@@ -60,3 +60,44 @@ it('public VFS writes agree with a segment-based ACL oracle for members and gues
   ), { seed: 78255183, numRuns: 32 })
   // Each of the 32 writes waits about a second for its window to close
 }, 120_000)
+
+it('a VFS read assertion fences a sibling write across unrelated changes and reopen', async context => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const identity = createLogIdentity()
+  const genesis = await createLog(host, { creator: identity,
+    finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    domains: [{ domain: 'fs', isDefaultDomain: true, topics: ['source', 'out'] }],
+  })
+  const open = async () => {
+    const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    await app.caughtUp()
+    return app
+  }
+  const app = await open()
+  const imports = await seedStandardModules(app.cas)
+  for (const topic of ['source', 'out']) {
+    expect(await app.session.bindTopic({ domain: 'fs', topic, module: imports['chronolog/vfs']!, imports })).toMatchObject({ ok: true })
+  }
+  const write = (topic: string, path: string, text: string) => ({
+    topic, command: 'writeFile', input: { command: 'writeFile', arguments: { path, text } },
+  })
+  const submit = async (operationId: string, updates: Parameters<typeof app.submit>[0]['updates']) =>
+    (await app.submit({ operationId, updates })).finalized()
+  expect(await submit('seed', [write('source', '/in', 'one')])).toMatchObject({ outcome: 'accepted' })
+  const stat = await app.query('source', { query: 'stat', arguments: { path: '/in' } })
+  if (!stat || typeof stat !== 'object' || !('opId' in stat) || typeof stat.opId !== 'string') throw Error('Expected the seeded file operation ID')
+  const assertion = { topic: 'source', command: 'assertReads', input: { command: 'assertReads',
+    arguments: { basedOnReads: { '/in': { opId: stat.opId }, '/absent': null } } } }
+  expect(await submit('other', [write('source', '/other', 'unrelated')])).toMatchObject({ outcome: 'accepted' })
+  const before = await app.query('source', { query: 'treeRoot', arguments: {} })
+  expect(await submit('publish', [assertion, write('out', '/copy', 'one')])).toMatchObject({ outcome: 'accepted' })
+  expect(await app.query('source', { query: 'treeRoot', arguments: {} })).toEqual(before)
+  expect(await submit('change', [write('source', '/in', 'two')])).toMatchObject({ outcome: 'accepted' })
+  expect(await submit('stale', [write('out', '/copy', 'stale'), assertion]))
+    .toMatchObject({ outcome: 'rejected', rejectionCode: 'vfs:stale_read: /in' })
+  for (const replica of [app, await open()]) {
+    expect(await replica.query('out', { query: 'readRange', arguments: { path: '/copy', encoding: 'utf8' } }))
+      .toMatchObject({ text: 'one', version: 1 })
+  }
+}, 90_000)

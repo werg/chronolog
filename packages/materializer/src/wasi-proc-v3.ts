@@ -31,7 +31,7 @@ import {
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
-import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
+import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
@@ -1390,6 +1390,8 @@ function observeReads(observer: WasiProcV3Observer | undefined, vfs: DemandVfs, 
 }
 
 export interface ExecuteWasiProcV3Options {
+  /** Local advice for a successful quantum only. */
+  readonly onQuantumObservations?: (observed: QuantumObservations) => void
   readonly cas: ContentAddressedStore
   readonly descriptor: WasiProcV3Descriptor
   readonly inputs: JsonValue
@@ -2482,6 +2484,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     }
     // A continuation program's exceptions were lowered when it was compiled.
     const qRes = await executeWasiProcV3Quantum({
+      ...(options.onQuantumObservations === undefined ? {} : { onQuantumObservations: options.onQuantumObservations }),
       cas,
       programRef: descriptor.program,
       descriptorMaxFuel: descriptor.maxFuel,

@@ -351,6 +351,51 @@ The authority of a command's starting state is a separate application policy. Pa
 
 This profile supplies the current WASI Preview 1 file/process subset and `chronolog_pages`. It does not supply Linux syscalls, fork, shared-memory threads or arbitrary stack snapshots; processes, pipes, local sockets, terminal modes and signals come from `wasi_ext` below. Empty directories are not persisted as independent objects: directory creation/removal calls currently return success without recording directory objects. A batch `poll_oneoff` answers ready descriptors and lets a lone timeout elapse at once, since nothing else can happen while the process waits; waiting on descriptors that no one can make ready returns `DEADLK` (16). Applications need a compatible WASI port or remain on their existing execution path.
 
+## Reusing a local process preview
+
+A session may reuse a completed `wasi-proc-v3` quantum from its own derivation table
+when a later request differs only in values the guest never observed. The table
+matches the descriptor, context, checkpoint, packages, fuel limits, terminal mode
+and delivery bytes. Only string stdin deliveries discard their operation ID and
+timestamp in this local comparison. Other inbox records can persist in a checkpoint.
+A clock read or stored monotonic clock requires the same operation time. Random
+bytes and generated HTTP request IDs require the same intent. A topic query or
+audit forces a fresh run for a changed request.
+
+The reducer still runs and checks the current state and permissions. Each claim uses
+the complete new request. The output, read set and fuel charge are identical to
+replay. Session counters for guest starts and local CPU work can be lower.
+
+## Sending input to an observed process
+
+For a prompt-sensitive action, first check that the bound `chronolog/proc-tree`
+answers `{ query: 'describe', arguments: {} }` with `supportsExpectedProcess: true`.
+Older reducers can ignore unfamiliar fields. Read the addressed PID with
+`{ query: 'get', arguments: { pid } }`. Keep that observation with the prompt.
+
+```js
+const expectedProcess = { stateRoot: proc.stateRoot, incarnation: proc.incarnation }
+const input = {
+  command: 'deliver',
+  arguments: { pid: proc.pid, kind: 'stdin', data: 'y', step: true,
+    expectedProcess, inputAfter: proc.lastInput ?? null },
+}
+```
+
+The optional `expectedProcess` argument also applies to message deliveries,
+signals and resizes. Both fields must match the addressed process before
+forwarding input, changing its inbox or executing a step. Malformed values
+give `proc:invalid_process_expectation`. A changed version gives
+`proc:state_moved`. Show the current prompt and let the user decide again.
+An unrelated PID can advance without invalidating the action.
+
+The root covers progress such as step, checkpoint, status and inbox length.
+It excludes terminal dimensions and the last input identity. A resize without
+a signal or step can leave it unchanged. For stdin and messages,
+`inputAfter` independently checks the typed input stream, including interrupts.
+Omit both checks for ordinary append-only typing. HTTP responses retain their
+own continuation and receipt checks.
+
 ## Local POSIX imports in wasi-proc-v3
 
 The v3 process host and its WASI continuations provide `wasi_ext` by default. Each call returns an `i32` WASI errno (zero on success). Arguments are `i32` except the `i64` file offset. Pointers address little-endian guest memory. There is no host process, filesystem or network access.

@@ -376,3 +376,42 @@ it('serves chronolog:blob blob@2 with read, and blob-stat@1 with size only', asy
   expect(await reduce({ ...DEFAULT_RUNTIME_MANIFEST.builtins, 'chronolog:blob': 'blob@0' })).toMatchObject({ ok: false })
   sandbox.dispose()
 })
+
+it('asserts only the named VFS paths without initializing or changing the filesystem', async () => {
+  const h = await vfsHarness()
+  try {
+    expect(await h.query('describe')).toMatchObject({ supportsAssertReads: true })
+    const guard = (basedOnReads: Record<string, unknown>) => h.run('assertReads', { basedOnReads })
+    expect(await guard({ '/': 1, '/missing': null })).toMatchObject({ ok: true })
+    expect(h.state()).toBeNull()
+    expect(await guard({ '/': null })).toMatchObject({ ok: false, code: 'vfs:stale_read' })
+    expect((await h.run('writeFile', { path: '/note', text: 'one' })).ok).toBe(true)
+    const { version, pageRoot, opId } = await h.query<{ version: number; pageRoot: string; opId: string }>('stat', { path: '/note' })
+    expect((await h.run('writeFile', { path: '/unrelated', text: 'two' })).ok).toBe(true)
+    const before = h.state()
+    for (const token of [version, pageRoot, opId, { version, pageRoot, opId }]) {
+      expect(await guard({ '/note': token, '/missing': null })).toMatchObject({ ok: true })
+      expect(h.state()).toEqual(before)
+    }
+    for (const token of [null, version + 1, { version, opId: 'other' }]) {
+      expect(await guard({ '/note': token })).toMatchObject({ ok: false, code: 'vfs:stale_read' })
+    }
+    expect(await guard({ '/missing': 1 })).toMatchObject({ ok: false, code: 'vfs:stale_read' })
+    expect(h.state()).toEqual(before)
+    expect((await h.run('delete', { path: '/note' })).ok).toBe(true)
+    expect((await h.run('writeFile', { path: '/note', text: 'one' })).ok).toBe(true)
+    expect(await guard({ '/note': { version, pageRoot, opId } })).toMatchObject({ ok: false, code: 'vfs:stale_read' })
+    expect((await guard({ '/note': version })).ok).toBe(true)
+  } finally { h.sandbox.dispose() }
+})
+
+it('rejects malformed path assertions rather than accepting an empty precondition', async () => {
+  const h = await vfsHarness()
+  try {
+    for (const basedOnReads of [null, {}, [], true, { relative: null }, { '//a': null }, { '/..': null },
+      { '/a': {} }, { '/a': [] }, { '/a': true }, { '/a': 0 }, { '/a': { version: 1, typo: 2 } }, { '/a': { opId: 2 } }]) {
+      expect(await h.run('assertReads', { basedOnReads })).toMatchObject({ ok: false, code: 'vfs:invalid_read_set' })
+    }
+    expect(h.state()).toBeNull()
+  } finally { h.sandbox.dispose() }
+})
