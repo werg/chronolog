@@ -3,7 +3,7 @@ import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
-import { compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
+import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
@@ -4515,7 +4515,7 @@ export class LogSession {
         ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
         ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
       initialPage = undefined
-      if (typeof response.next !== 'string' || typeof response.nextAnchors !== 'string') throw new Error('LOG_PULL_INVALID')
+      checkPullProgress(response, cursor, anchorsAfter)
       if (response.anchors.length > 0) {
         await this.#prewarm(this.#anchorChecks(response.anchors), 'ingest')
         this.#takeAnchors(response.anchors)
@@ -4527,7 +4527,6 @@ export class LogSession {
       perfCount('session.pull.entries', response.entries.length)
       added += page.added
       if (page.locked) break
-      if (response.more && response.next === cursor) throw new Error('LOG_PAGE_STALLED')
       cursor = response.next
       this.#serviceCursors.set(domain, cursor)
       this.#store?.putServiceCursor(domain, { entries: cursor, anchors: anchorsAfter })

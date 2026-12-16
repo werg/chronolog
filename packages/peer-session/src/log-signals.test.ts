@@ -5,7 +5,7 @@ import { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
-import { signHostRequest } from './datalog-authority.js'
+import { authorityEvaluationCounters, signHostRequest } from './datalog-authority.js'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame } from './log-signal-frame.js'
 import { linkDigestOf } from './log-signals.js'
 
@@ -726,4 +726,31 @@ describe('signals on the mesh and the relay', () => {
     expect(outcome).toBe('closed')
     expect(Date.now() - started).toBeLessThan(3_000)
   }, 120_000)
+})
+
+it('pushes one signal with one authority evaluation, isolating listener failures', async () => {
+  let suspend = false
+  const host = new LogService({
+    identity: createLogIdentity(), store: new MemoryBytesStore(),
+    suspendedAccount: (_id, account) => {
+      if (suspend && account === 'owner') throw new Error('Account lookup unavailable')
+      return false
+    },
+  })
+  const owner = createLogIdentity({ accountId: 'owner' })
+  const guest = createLogIdentity()
+  const { logId } = await createLog(host, { creator: owner, grants: [] })
+  const signal: RelayedSignal = { topic: LOG_CHANGED_SIGNAL, from: 'host', to: null, seq: 1, sentAtMs: 1,
+    payload: { mark: 'mark', entries: ['public'], sealed: [['private', ['hidden']]], lockboxes: true } }
+  const filtered = { ...signal, payload: { mark: 'mark', entries: ['public'] } }
+  const listeners = [guest.publicKeyHex, owner.publicKeyHex, guest.publicKeyHex]
+  const before = authorityEvaluationCounters.evaluations
+  const views = await host.signalForMany(logId, listeners, signal)
+  expect(views).toEqual([filtered, signal, filtered])
+  expect(await host.signalForMany(logId, [], signal)).toEqual([])
+  expect(authorityEvaluationCounters.evaluations - before).toBe(1)
+  suspend = true
+  expect(await host.signalForMany(logId, listeners, signal)).toEqual([filtered, null, filtered])
+  suspend = false
+  expect(await host.signalForMany(logId, listeners, signal)).toEqual(views)
 })

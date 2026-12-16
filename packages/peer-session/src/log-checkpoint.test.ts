@@ -804,7 +804,18 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     }
     expect(seen.length).toBe(45)
     expect(new Set(seen).size).toBe(45)
-    const all = await reader.fetchFamilyFacts({}, 1000)
+    const original = host.pullAfter.bind(host)
+    const calls: string[] = []
+    vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
+      if (domain !== 'app') return original(id, domain, cursor, options)
+      calls.push(options?.anchorsAfter ?? '')
+      if (calls.length === 1) return { entries: [], anchors: [], next: cursor, nextAnchors: 'progress', more: true }
+      return original(id, domain, cursor)
+    })
+    const history = reader.fetchFamilyFacts({}, 1000)
+    await expect(history).resolves.toHaveProperty('facts.length', 45)
+    const all = await history
+    expect(calls.slice(0, 2)).toEqual(['', 'progress'])
     expect(all.facts.map(f => f.factId)).toEqual(app.familyFacts({}, 1000).facts.map(f => f.factId))
     await reader.close()
     await app.close()
@@ -1102,4 +1113,24 @@ describe('checkpoints with no service: peers only', () => {
     expect((await a.ingestPeerFacts(AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
     expect(a.bindings().find(x => x.topic === 'counter')?.module).toBe(module)
   }, 120_000)
+})
+
+it('accepts progress on the statement cursor alone and rejects a double stall', async context => {
+  const { host, owner, genesis, now } = await publicPage()
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, now, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  context.onTestFinished(() => app.close())
+  await app.caughtUp()
+  const pull = host.pullAfter.bind(host)
+  const cursors: string[] = []
+  let stall = false
+  vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
+    if (domain !== 'app') return pull(id, domain, cursor, options)
+    cursors.push(options?.anchorsAfter ?? '')
+    if (cursors.length > 3) throw Error('repeated a stalled page')
+    return { entries: [], anchors: [], next: cursor, nextAnchors: 'advanced', more: stall || cursors.length === 1 }
+  })
+  await expect(app.session.syncWithHost()).resolves.toMatchObject({ pulledCount: 0 })
+  expect(cursors).toEqual([expect.any(String), 'advanced'])
+  stall = true
+  await expect(app.session.syncWithHost()).rejects.toThrow('LOG_PAGE_STALLED')
 })

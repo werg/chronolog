@@ -41,7 +41,7 @@ export default {
 };
 `
 
-async function setup(context: TestContext, publish = false) {
+async function setup(context: TestContext, publish: boolean | 'own' = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity({ accountId: 'owner' })
   const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [
@@ -89,6 +89,25 @@ const updates = (stdin: string, reject = false) => [
 ]
 
 describe('application submissions with same-fact derivation claims', () => {
+  it('own attestation signs submissions and leaves replay of unclaimed facts silent', async context => {
+    const fixture = await setup(context, 'own')
+    const { app } = fixture
+    const writer = await coldWriter(context, fixture)
+    const other = await writer.submit({ operationId: 'other', updates: updates('foreign') })
+    await writer.sync()
+    await app.caughtUp()
+    expect(await app.query('process', null)).toMatchObject({ text: 'echo\0foreign' })
+    expect(await app.session.publishAttestations()).toBe(0)
+    const own = await app.submit({ operationId: 'own', updates: updates('local') })
+    const plain = await app.submit({ operationId: 'plain', updates: updates('plain'), attest: false })
+    await app.sync()
+    const claims = async (id: string) => extractClaimAssertions((await app.exportHistory({ factIds: [id] })).facts[0]!.fact)
+    expect(await claims(other.id)).toEqual([])
+    expect(await claims(own.id)).toMatchObject([{ runtime: 'wasi-proc-v2' }])
+    expect(await claims(plain.id)).toEqual([])
+    expect(await app.session.publishAttestations()).toBe(0)
+  })
+
   it('uses the captured session attestation default and honors an explicit opt-out', async context => {
     const { app } = await setup(context, true)
     const first = await app.submit({ operationId: 'defaulted', updates: updates('signed') })

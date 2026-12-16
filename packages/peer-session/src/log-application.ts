@@ -1288,7 +1288,9 @@ export class LogApplicationSession {
       // of its own (the standard verifier jets still answer, from the finality runtime's registry)
       ...(options.jetRegistry !== undefined ? { finalityJets: options.jetRegistry ?? new JetRegistry() } : {}),
     })
-    const app = new LogApplicationSession(session, derive?.attest ?? false, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
+    // Own-only signing affects authoring. Replay keeps its separate publication policy.
+    const attest = derive?.attest === 'own' ? true : derive?.attest ?? false
+    const app = new LogApplicationSession(session, attest, options, cas, sandbox, await importSigningPrivateKey(options.identity.signingSeed, false), {
       ApplicationContent: Content,
       casMirrorContentSource,
     })

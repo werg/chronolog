@@ -6,7 +6,7 @@ import {
   createAuthorityFact, LogApplicationSession, LogService, LogSession, signLogSignalFrame, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
 import {
-  connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
+  admitPrincipal, connectLogService, createLog, createLogIdentity, createLogServiceHandler, openLogServiceHost, signHostRequest,
 } from '@chronolog/peer-session/log-service'
 
 it('public guest signal writes, but not watches, follow policy changes made over HTTP, on the relay and on a cold one, without granting membership; a guest that never signed in stays refused where only signed-in guests write', async () => {
@@ -163,3 +163,30 @@ it('a banned key sends no signals on a page anyone may write: the relay refuses 
   expect(guest.signals.canSend).toBe(true)
   await expect(relay(visitor)).resolves.toHaveProperty('seq')
 }, 60_000)
+
+it.each([false, true])('batched push matches individual checks before and after revocation on warm and cold services (private=%s)', async privateLog => {
+  const options = { identity: createLogIdentity(), store: new MemoryBytesStore() }
+  const host = new LogService(options)
+  const owner = createLogIdentity(), member = createLogIdentity(), guest = createLogIdentity()
+  const { logId } = await createLog(host, { creator: owner, grants: [], domains: [
+    { domain: 'feed', topics: ['feed'], isDefaultDomain: true,
+      ...(privateLog ? { privacy: { content: { group: 'default' } } } : {}) },
+  ] })
+  await admitPrincipal(host, logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'reader' })
+  const listeners = [member.publicKeyHex, guest.publicKeyHex, owner.publicKeyHex, member.publicKeyHex]
+  const signal = { topic: 'ping', from: 'sender', to: null, seq: 1, sentAtMs: 1, payload: 'hello' }
+  for (const revoked of [false, true]) {
+    if (revoked) {
+      const result = await host.submitAuthorityFact(logId, createAuthorityFact({
+        logId, author: owner, authorTimeMs: Date.now(), assertions: [{ relation: 'revoke_device', principalHex: member.publicKeyHex }],
+      }))
+      expect(result.ok).toBe(true)
+    }
+    for (const relay of [host, new LogService(options)]) {
+      const views = await relay.signalForMany(logId, listeners, signal)
+      expect(views).toEqual(await Promise.all(listeners.map(key => relay.signalFor(logId, key, signal))))
+      const forMember = revoked && privateLog ? null : signal
+      expect(views).toEqual([forMember, privateLog ? null : signal, signal, forMember])
+    }
+  }
+})

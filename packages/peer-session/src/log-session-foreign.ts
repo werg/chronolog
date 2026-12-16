@@ -1,5 +1,5 @@
 import { domainLabel } from './domain-records.js'
-import { compareAuthored, isWellFormedObservationCut, signExportedViewCut, verifyExportedViewCutQuorum, validLogEntry } from './log-entries.js'
+import { checkPullProgress, compareAuthored, isWellFormedObservationCut, signExportedViewCut, verifyExportedViewCutQuorum, validLogEntry } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
 import type { ForeignImportCut } from './log-session-types.js'
@@ -301,9 +301,10 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
   if (!spec || domainLabel(spec) !== 'public') throw new Error('FAMILY_IMPORT_PRIVATE_DOMAIN')
   // The service pages in its own order: gather everything behind the checkpoint, then sort
   const behind: { authorTimeMs: number; factId: string; fact: SignedFact }[] = []
-  let cursor = ''
+  let cursor = '', anchorsAfter = ''
   for (let pages = 0; pages < 10_000; pages++) {
-    const page = await session.host.pullAfter(session.logId, domain, cursor)
+    const page = await session.host.pullAfter(session.logId, domain, cursor, { anchorsAfter })
+    checkPullProgress(page, cursor, anchorsAfter)
     for (const e of page.entries) {
       if (!validLogEntry(genesis, spec, e)) throw new Error('FAMILY_HISTORY_INVALID')
       const listed = e.authorTime > base.throughMs || e.publicFact === undefined ? null : familyListing(e.publicFact, e.factId)
@@ -312,7 +313,7 @@ export async function fetchFamilyFacts(session: LogSessionForeignAccess,
       behind.push(listed)
     }
     if (!page.more) break
-    if (page.next === cursor) throw new Error('LOG_PAGE_STALLED')
+    anchorsAfter = page.nextAnchors
     cursor = page.next
   }
   behind.sort((a, b) => compareAuthored({ t: a.authorTimeMs, id: a.factId }, { t: b.authorTimeMs, id: b.factId }))

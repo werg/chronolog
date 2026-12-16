@@ -653,13 +653,15 @@ export interface LogSessionOptions {
       readonly maxContinuationReplaySteps?: number
       /**
        * Attest what this device runs for others:
+       * - `'own'`: application submissions attach inline claims by default. Replaying a peer's
+       *   work does not enqueue a claim. Explicit per-write attestation options still win.
        * - `true`: attach inline execution claims on authored facts (blocking preflight) AND publish
        *   claims for any derivations executed while folding (`publishAttestations`).
        * - `'deferred'`: fast path for shared machines — enqueue authored command intents immediately
        *   without waiting for local execution, then publish execution claims asynchronously via
        *   `publishAttestations()` once settled and folded in global order.
        */
-      readonly attest?: boolean | 'deferred'
+      readonly attest?: boolean | 'deferred' | 'own'
       /**
        * Chronolog's pinned receipt verifier (`assets/sequence-verifier.wasm`, refused
        * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a

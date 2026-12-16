@@ -50,7 +50,7 @@ export interface LogBuiltinHintsOptions {
   readonly builtins: BuiltinRuntime
   readonly cas: ContentAddressedStore
   readonly store: BytesStore
-  readonly derive?: { readonly policy: DerivePolicy; readonly attest?: boolean | 'deferred' } | undefined
+  readonly derive?: { readonly policy: DerivePolicy } | undefined
   /** The application's explicit hint; `false` turns every hint off. */
   readonly prefetch?: readonly string[] | false | undefined
   readonly now: () => number

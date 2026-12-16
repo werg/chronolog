@@ -110,5 +110,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "a new device's first sync does not wait for the checkpoint: it writes while the bundle is still read, and its data still comes from the checkpoint"
+  },
+  {
+    "id": "checkpoint-statement-only-progress",
+    "source": "packages/peer-session/src/log-entries.ts",
+    "find": "page.next === cursor && page.nextAnchors === anchorsAfter",
+    "replace": "page.next === cursor",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "accepts progress on the statement cursor alone and rejects a double stall"
   }
 ]

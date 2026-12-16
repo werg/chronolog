@@ -478,5 +478,13 @@
     "replace": "if (true) { groups.push([]); bytes = 0 }",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
     "test": "bindTopics binds new topics in one authority fact, publishes what they name in one round, rebinds a bound one alone, and a refused fact refuses all it carries"
+  },
+  {
+    "id": "authority-push-first-listener",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "listeners.map(key => this.#pushedSignal(log, key, signal)",
+    "replace": "listeners.map(() => this.#pushedSignal(log, listeners[0]!, signal)",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "batched push matches individual checks before and after revocation on warm and cold services (private=true)"
   }
 ]

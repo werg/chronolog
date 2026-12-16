@@ -83,6 +83,16 @@ interface AnchorDuty {
   readonly windowEndMs?: number
 }
 
+// Do not release the service transaction on the first failure while another
+// read still uses it. Surface failures in argument order, independent of timing.
+async function readTogether<T extends readonly unknown[]>(...reads: { [K in keyof T]: Promise<T[K]> }): Promise<T> {
+  const results = await Promise.allSettled(reads)
+  return results.map(result => {
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+  }) as unknown as T
+}
+
 /** Where entries, their author-time index, anchors and anchoring duties live, beside `LogStoreKeys`. */
 const EntryKeys = {
   /** Entries in storage order (the service's own sequence, an unsigned paging cursor). */
@@ -547,15 +557,16 @@ export class LogService {
     const meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
     // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
     if (meta === null || meta.deleted) return null
-    const [auth, ingress] = await Promise.all([
+    const [auth, ingress, stored, subscriptionRows] = await readTogether(
       this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
       this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
-    ])
+      this.#readRegisterRows(logId),
+      this.#scan(LogStoreKeys.subscriptions(logId)),
+    )
     if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
-    const stored = await this.#readRegisterRows(logId)
     const genesis = meta.genesis
     const subscriptions = new Map<string, NoticeSubscription>()
-    for (const e of await this.#scan(LogStoreKeys.subscriptions(logId))) {
+    for (const e of subscriptionRows) {
       const sub = decodeRecord<NoticeSubscription>(e.value)
       subscriptions.set(sub.subscriptionId, sub)
     }
@@ -2031,8 +2042,10 @@ export class LogService {
       if (typeof cursor !== 'string') throw new Error('PULL_CURSOR_INVALID')
       const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
       const from = anchorsFromOf(options?.anchorsFrom)
-      const page = await this.#entryPage(logId, domain, cursor, limit)
-      const anchors = await this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from)
+      const [page, anchors] = await readTogether(
+        this.#entryPage(logId, domain, cursor, limit),
+        this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from),
+      )
       return { entries: page.entries, anchors: anchors.anchors, more: page.more || anchors.more, next: page.next, nextAnchors: anchors.next }
     })
   }
@@ -3480,9 +3493,24 @@ export class LogService {
    * readers of the log may learn (`noticeForGuest`) when it may not read the log.
    */
   async signalFor(logId: string, principalHex: string, signal: RelayedSignal): Promise<RelayedSignal | null> {
+    return this.#run(async () => this.#pushedSignal(await this.#getLog(logId), principalHex, signal))
+  }
+
+  async #pushedSignal(log: HostLogState, principalHex: string, signal: RelayedSignal): Promise<RelayedSignal | null> {
+    return await this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
+  }
+
+  /**
+   * Operator: the same checks as signalFor for every intended listener, in input order.
+   * One push reads one authority head. Recheck on every push, and fail closed for an
+   * individual listener if its account lookup fails. Hosts still select recipients by key id.
+   */
+  async signalForMany(logId: string, principals: readonly string[], signal: RelayedSignal): Promise<readonly (RelayedSignal | null)[]> {
+    if (!principals.length) return []
+    const listeners = [...principals]
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      return await this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
+      return Promise.all(listeners.map(key => this.#pushedSignal(log, key, signal).catch(() => null)))
     })
   }
 
