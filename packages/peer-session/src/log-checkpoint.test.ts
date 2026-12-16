@@ -142,7 +142,12 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const blobs = await Promise.all(Array.from({ length: 72 }, (_, i) => put(60 * 1024, i)))
     const pages = await Promise.all(Array.from({ length: 32 }, (_, i) => put(8192, i)))
     const index = await put(300, 0, pages)
-    const module = 'cas:sha256-' + await app.cas.put(new TextEncoder().encode(COUNTER), [], 'public')
+    const code = `import { get } from 'chronolog:cas';
+      export default {
+        reduce(state) { return { ok: true, state } },
+        query(state, key) { return key === null ? state : JSON.parse(get(state.roots[key])).bytesHex.slice(0, 2) }
+      }`
+    const module = 'cas:sha256-' + await app.cas.put(new TextEncoder().encode(code), [], 'public')
     const initialState = { roots: [...blobs, index].map(hash => 'cas:sha256-' + hash) }
     expect((await app.session.bindTopic({ domain: 'app', topic: 'tasks', module, initialState })).ok).toBe(true)
     await app.caughtUp()
@@ -158,6 +163,14 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(cold.session.checkpointBaseOf('app')).toBeDefined()
     expect(await cold.query('tasks', null)).toEqual(initialState)
     for (const hash of [index, ...pages, ...blobs]) expect(await cold.cas.get(hash, 'public')).toBeNull()
+    const view = await cold.readView()
+    try {
+      await expect(view.query('tasks', 1)).resolves.toBe('01')
+      expect(await cold.query('tasks', 1)).toBe('01')
+      await expect(view.query('tasks', 1)).resolves.toBe('01')
+      expect(await cold.cas.get(blobs[2]!, 'public')).toBeNull()
+    } finally { view.release() }
+    await expect(view.query('tasks', 2)).rejects.toThrow('READ_VIEW_RELEASED')
     // Reading it fetches it: the index and its 32 pages
     expect(await cold.session.fetchContent([index])).toBe(33)
   })

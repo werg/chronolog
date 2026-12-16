@@ -1094,5 +1094,13 @@
     "replace": "observed.intent === false || original.intentId !== candidate.intentId",
     "suite": "packages/materializer/src/wasi-proc-v3-terminal.test.ts",
     "test": "executes again when a quantum observes a changed random input"
+  },
+  {
+    "id": "lazy-snapshot-cold-query",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "return this.#faultingIn(source, () => program.query(state === undefined",
+    "replace": "return ((_: ReadSource, read: () => Promise<unknown>) => read())(source, () => program.query(state === undefined",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "carries public content by reference: a cold reader fetches none of it until it reads it"
   }
 ]

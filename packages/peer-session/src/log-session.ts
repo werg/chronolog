@@ -63,6 +63,11 @@ const FACT_BASIS_ORDER = ['overturned', 'pending', 'claimed', 'proven', 'verifie
 const STEP_BASES: ReadonlySet<string> = new Set(['executed', 'claimed', 'proven', 'verified', 'overturned', 'pending'])
 
 /** An answer a kept fold's step used (`KeptFactSteps`). */
+interface ReadSource {
+  readonly label: string
+  topicStates(): ReadonlyMap<string, unknown>
+}
+
 interface KeptOutput { readonly drvHash: string; readonly basis: DerivationStep['basis']; readonly readsRoot: string; readonly outputRoot: string }
 
 /** How a kept step's answer is known: run here (also once a contradicted claim was run), from a claim, or from a proof. */
@@ -2233,13 +2238,16 @@ export class LogSession {
     const topicPrograms = new Map<string, string>()
     for (const [t, p] of captured.programs) if (p !== undefined) topicPrograms.set(t, p.hash)
     const state = captured.states.get(topic)
-    return program.query(state === undefined ? undefined : structuredClone(state), input, {
+    // Retry a cold read against the pinned cut. Even read-ahead must use
+    // this cut's roots and label, never the current domain's replacements.
+    const source = { label: captured.label, topicStates: () => captured.states }
+    return this.#faultingIn(source, () => program.query(state === undefined ? undefined : structuredClone(state), input, {
       topics,
       topicPrograms,
       label: captured.label,
       authorityGrants: snapshot.authorityGrants,
       foldHeads: captured.foldHeads,
-    })
+    }))
   }
 
   /** Read a topic through its program's `query(state, input, ctx)`. */
@@ -3227,7 +3235,7 @@ export class LogSession {
   // Read only a window around the fault. The enclosing tree can span a
   // whole filesystem. Its cached bytes and unrelated branches do not count
   // towards the window or make a small scan fall back to serial faults.
-  #readAheadWindow(engine: DomainFoldEngine, cas: ContentAddressedStore, missing: string, limit: number): string[] {
+  #readAheadWindow(engine: ReadSource, cas: ContentAddressedStore, missing: string, limit: number): string[] {
     if (engine.label !== 'public') return []
     const queue = new Set<string>()
     const add = (hash: string) => { if (queue.size < 4096) queue.add(hash) }
@@ -3858,7 +3866,7 @@ export class LogSession {
    * carries content by reference), then reading again: the node it missed, with a window of its
    * siblings, never what they link. A node the log does not hold fails the read.
    */
-  async #faultingIn<T>(engine: DomainFoldEngine, read: () => Promise<T>): Promise<T> {
+  async #faultingIn<T>(engine: ReadSource, read: () => Promise<T>): Promise<T> {
     const tried = new Set<string>()
     for (;;) {
       try { return await read() } catch (err) {

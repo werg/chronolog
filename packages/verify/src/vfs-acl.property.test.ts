@@ -93,7 +93,13 @@ it('a VFS read assertion fences a sibling write across unrelated changes and reo
   const before = await app.query('source', { query: 'treeRoot', arguments: {} })
   expect(await submit('publish', [assertion, write('out', '/copy', 'one')])).toMatchObject({ outcome: 'accepted' })
   expect(await app.query('source', { query: 'treeRoot', arguments: {} })).toEqual(before)
+  const captured = await app.readView()
   expect(await submit('change', [write('source', '/in', 'two')])).toMatchObject({ outcome: 'accepted' })
+  try {
+    const read = { query: 'readRange', arguments: { path: '/in', encoding: 'utf8' } }
+    expect(await captured.query('source', read)).toMatchObject({ text: 'one' })
+    expect(await app.query('source', read)).toMatchObject({ text: 'two' })
+  } finally { captured.release() }
   expect(await submit('stale', [write('out', '/copy', 'stale'), assertion]))
     .toMatchObject({ outcome: 'rejected', rejectionCode: 'vfs:stale_read: /in' })
   for (const replica of [app, await open()]) {
