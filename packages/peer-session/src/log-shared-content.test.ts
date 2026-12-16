@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import {
@@ -170,7 +170,12 @@ describe('an image every page of a host shares', () => {
     const seenS = traffic()
     const s = await device(host, await page(host, owner), owner, seenS)
     const small = await s.cas.put(utf8('note'), [await s.cas.put(utf8('leaf'), [], 'public')], 'public')
+    const transfers = vi.spyOn(s.cas, 'getTransferBodies')
+    transfers.mockResolvedValueOnce([{ ok: false, error: Error('interrupted transfer') }])
+    await expect(s.session.publishContent([small])).rejects.toThrow('interrupted transfer')
+    expect(seenS.putNodes).toEqual([])
     expect(await s.session.publishContent([small])).toBe(2)
+    expect(transfers.mock.calls.map(([hashes]) => hashes.length)).toEqual([2, 2])
     expect(seenS.probes).toEqual([])
   }, 120_000)
 
@@ -479,4 +484,22 @@ describe('a content read the host fails', () => {
       expect(linked.violations).toEqual([])
     } finally { linked.stop() }
   }, 120_000)
+})
+
+it('walks a publication in bounded parallel batches, preserving breadth-first order and draining interrupted reads', async () => {
+  const keys = Array.from({ length: 41 }, (_, i) => i.toString(16).padStart(64, '0'))
+  let active = 0, peak = 0, fail = false
+  const source = { async get(hash: string) {
+    peak = Math.max(peak, ++active)
+    try {
+      if (fail && hash === keys[1]) throw Error('interrupted walk')
+      await Promise.resolve()
+      return { links: hash === keys[0] ? keys.slice(1) : [] }
+    } finally { active-- }
+  } } as unknown as ContentAddressedStore
+  expect(await contentToPublish(source, [keys[0]!], new Set(), null)).toEqual(keys)
+  expect(peak).toBe(16)
+  fail = true
+  await expect(contentToPublish(source, [keys[0]!], new Set(), null)).rejects.toThrow('interrupted walk')
+  expect(active).toBe(0)
 })

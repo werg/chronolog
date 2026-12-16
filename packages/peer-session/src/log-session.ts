@@ -93,7 +93,7 @@ import { PREVIEW_RELATION, previewedWrite, previewsOf, previewsOfWrites, readPre
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import type { SessionBranchEngine } from './log-branch.js'
 import { encodeLogWire } from './log-wire.js'
-import { contentToPublish } from './log-content-probe.js'
+import { contentToPublish, PUBLICATION_READS } from './log-content-probe.js'
 import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent, type ContentFetchLimits } from './content-fetch.js'
 import {
   type LogSessionBranchesAccess,
@@ -1960,11 +1960,16 @@ export class LogSession {
    */
   async #syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number, programs = this.#modulePrograms, restoring = false): Promise<void> {
     if (this.#authorityView === null || programs === null) return
-    for (const b of this.#authorityView.bindings(cutTimeMs).values()) {
-      // A checkpoint restores binding hashes independently of the local
-      // program registry. A matching hash alone does not make it executable.
-      if (b.domain !== domain) continue
-      if (engine.getBinding(b.topic) === b.programHash && engine.hasProgram(b.programHash)) continue
+    const pending = [...this.#authorityView.bindings(cutTimeMs).values()].filter(b =>
+      b.domain === domain && (engine.getBinding(b.topic) !== b.programHash || !engine.hasProgram(b.programHash)))
+    // Coalesce cold module reads. Registration and migrations still run in binding order.
+    // On partial availability let programFor attribute the interruption to the right topic.
+    if (pending.length > 1) {
+      const missing = new Set<string>()
+      for (const binding of pending) for (const hash of await programs.missing(binding)) missing.add(hash)
+      if (missing.size > 0) await this.fetchContent([...missing]).catch(() => undefined)
+    }
+    for (const b of pending) {
       const program = await this.#programFor(b, programs)
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       if (restoring) continue
@@ -2719,16 +2724,21 @@ export class LogSession {
       batch = []
       bytes = 0; plainBytes = 0
     }
-    for (const hash of hashes) {
-      // A node stored compressed goes as its compressed body: a batch is bounded by the bytes
-      // sent and, more loosely, by the plain bytes they stand for (as the service checks).
-      const got = await cas.getTransferBody(hash)
-      if (got === null) throw new Error(`CONTENT_NOT_PUBLIC:${hash}`)
-      if (batch.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
-        plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES || batch.length >= 4096)) await flush(false)
-      batch.push({ hash, encoded: got.body, partition: 'public' })
-      bytes += got.body.byteLength
-      plainBytes += got.plainByteLength
+    // Bounded store reads, preserving traversal order, byte caps and the final root claim.
+    for (let at = 0; at < hashes.length; at += PUBLICATION_READS) {
+      const slice = hashes.slice(at, at + PUBLICATION_READS)
+      const bodies = await cas.getTransferBodies(slice, 'deflate-raw')
+      for (const [index, hash] of slice.entries()) {
+        const outcome = bodies[index]!
+        if (!outcome.ok) throw outcome.error
+        const got = outcome.value
+        if (got === null) throw new Error(`CONTENT_NOT_PUBLIC:${hash}`)
+        if (batch.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
+          plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES || batch.length >= 4096)) await flush(false)
+        batch.push({ hash, encoded: got.body, partition: 'public' })
+        bytes += got.body.byteLength
+        plainBytes += got.plainByteLength
+      }
     }
     await flush(true)
     // Closed under links: each node sent links only to nodes sent with it or held before
@@ -5741,14 +5751,18 @@ export class LogSession {
         && settledItems.every((r, i) => held.items[i]!.id === r.id) && this.#bindingsStand(domain, held.items[held.items.length - 1]!.t)
       if (settledItems.length + (standing ? held.items.length - cached.applied : 0) < FOLD_SNAPSHOT_MIN_FACTS) continue
       const base = this.#checkpointBases.get(domain)
-      const part = (items: readonly FoldItem[], split: number, engine: DomainFoldEngine, count: number): FoldSnapshotPart => {
-        const state = engine.exportState()
-        return { count, digest: foldDigest(this.logId, domain, base, items, split, authority), stateDigest: stateDigest(state), state, outcomes: engine.listOutcomes() }
-      }
-      const settled = part(settledItems, settledItems.length, cached.engine, settledItems.length)
-      const live = standing ? part(held.items, settledItems.length, held.engine, held.items.length - settledItems.length) : undefined
-      const key = `${settled.digest} ${live?.digest ?? ''}`
+      // An empty sync can capture the same fold again. Check its inputs before exporting
+      // and hashing either engine's entire state (including process and filesystem data).
+      const settledDigest = foldDigest(this.logId, domain, base, settledItems, settledItems.length, authority)
+      const liveDigest = standing ? foldDigest(this.logId, domain, base, held.items, settledItems.length, authority) : undefined
+      const key = `${settledDigest} ${liveDigest ?? ''}`
       if (this.#foldSaved.get(domain) === key) continue
+      const part = (digest: string, engine: DomainFoldEngine, count: number): FoldSnapshotPart => {
+        const state = engine.exportState()
+        return { count, digest, stateDigest: stateDigest(state), state, outcomes: engine.listOutcomes() }
+      }
+      const settled = part(settledDigest, cached.engine, settledItems.length)
+      const live = liveDigest === undefined ? undefined : part(liveDigest, held.engine, held.items.length - settledItems.length)
       this.#foldSaved.set(domain, key)
       try {
         this.#store?.putFoldSnapshot(domain, { format: LOG_FOLD_SNAPSHOT_FORMAT, logId: this.logId, domain, settled, ...(live !== undefined ? { live } : {}),
@@ -5946,7 +5960,19 @@ export class LogSession {
     // A first fold since reopening starts from this device's own fold when it still holds
     const kept = startAt === 0 ? await this.#restoreFold(domain, base, final, rows.slice(final.length), fresh) : null
     if (kept !== null) startAt = kept.applied
-    const settled = kept?.settled ?? (startAt ? cached!.engine : await fresh())
+    // When the cut reaches the live tip, that exact fold can become the settled prefix.
+    // Reuse the usual checkpoint, authority, binding and ordered-prefix checks. Custom
+    // DomainPrograms can observe ctx.settled, unlike log modules. Keep the two engines
+    // independent so subsequent provisional writes cannot leak into a checkpoint.
+    const tip = this.#liveFolds.get(domain)
+    const promote = startAt < final.length && tip?.items.length === final.length &&
+      this.#programs.size === 0 && !this.#interrupted.has(domain) &&
+      this.#resumeLive(domain, final, final.length)?.whole === true
+    if (promote) {
+      perfCount('session.live-fold.promoted', final.length - startAt)
+      startAt = final.length
+    }
+    const settled = promote ? tip.engine.clone() : kept?.settled ?? (startAt ? cached!.engine : await fresh())
     const applied = startAt + await apply(settled, final.slice(startAt), true)
     this.#settledEngines.set(domain, { engine: settled, applied })
     this.#settledFactIds.set(domain, new Set(final.slice(0, applied).map(r => r.id)))
@@ -5957,6 +5983,7 @@ export class LogSession {
     // reopen, or a copy of the settled engine. Whether a fact is final does not change what it
     // folds to (no program reads `settled`), so a fact folded live stays folded when it turns final.
     let live: DomainFoldEngine, count: number
+    let unchanged = false
     const kept64: { count: number; engine: DomainFoldEngine }[] = []
     if (interruption) { live = settled.clone(); count = applied }
     else {
@@ -5965,6 +5992,8 @@ export class LogSession {
       const start = [keptLive, resumed].filter(c => c !== null && c.count >= applied).sort((a, b) => b!.count - a!.count)[0] ?? null
       live = start === null ? settled.clone() : start.engine()
       const from = start === null ? applied : start.count
+      unchanged = start === resumed && resumed?.whole === true && from === rows.length &&
+        tip?.authorityVersion === (view?.version ?? -1) && tip.settled.applied === applied && !this.#interrupted.has(domain)
       kept64.push(...(resumed?.kept ?? []).filter(k => k.count <= from))
       count = from + await apply(live, rows.slice(from), false, n => { if ((from + n) % LIVE_KEEP_EVERY === 0) kept64.push({ count: from + n, engine: live.clone() }) })
       if (start === null || from < count) perfCount(start === null || start !== resumed ? 'session.live-fold.refolded' : 'session.live-fold.extended', count - from)
@@ -5988,7 +6017,7 @@ export class LogSession {
     })) this.#scheduleRequeue()
     // A write of this device refused as late goes into the open window again; one refused for good is counted
     if (this.#sweepOwnWrites(domain).length > 0) this.#scheduleRequeue()
-    if (!cached || applied !== startAt || count !== applied || previous.length !== records.length) this.#notifyChange([domain])
+    if (!unchanged || interruption) this.#notifyChange([domain])
   }
 
   // --- Reads of the past: folded lazily, never running a guest step ---

@@ -1162,7 +1162,7 @@ export class LogService {
     const prefix = EntryKeys.entries(logId, domain)
     const after = prefix + seqCursor.slice(1)
     let next = seqCursor
-    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+    for await (const row of this.store.iteratePrefix!(prefix, { after, limit: limit - entries.length + 1 })) {
       if (row.key <= after) continue // A BytesStore may ignore the range hint.
       if (full(row.value.length)) return { entries, more: true, next }
       entries.push(decodeRecord<StoredLogEntry>(row.value))
@@ -1421,8 +1421,7 @@ export class LogService {
       const cursors: Record<string, string> = {}
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
-      const completeAnchorCursors: Record<string, string> = {}
-      let initial = true
+      const completePages: Record<string, NonNullable<BootResponse['completePages']>[string]> = {}
       const seqNow = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
       for (const spec of logRecordsOf(log.genesis)) {
         if (domainLabel(spec) !== 'public' && !authenticated) continue
@@ -1435,27 +1434,28 @@ export class LogService {
         // dated past its cut, then everything stored since this answer; any other replays from the start
         const known = request.cursors?.[domain]
         const cursor = known ?? (best !== null ? `t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
-        const page = await this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES)
-        // Only a new log with no application writes can use the first
-        // pages directly. Retained reads and checkpoint tails go through
-        // the normal catch-up path, including exported views.
-        if (known !== undefined || best !== null || request.anchorsFrom?.[domain] !== undefined ||
-          page.more || (domain !== AUTHORITY_DOMAIN && page.entries.length > 0)) initial = false
+        // Read independent indexes together, draining both before leaving this transaction.
+        // A checkpoint starts from its own signer heads, never the beginning of each chain.
+        const skipAnchors = known === undefined && best !== null
+        const [page, statements] = await readTogether(
+          this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES),
+          skipAnchors || finalityOf(log.authority, domain) === null
+            ? Promise.resolve({ anchors: [], more: false, next: '' })
+            : this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain])),
+        )
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
-        // A device offered a checkpoint reads the statements once it starts from it, from the heads
-        // the checkpoint names (`pullAfter`'s `anchorsFrom`): none here, where it would read every
-        // chain from its start
-        if (known === undefined && best !== null) continue
-        const statements = finalityOf(log.authority, domain) === null
-          ? { anchors: [], more: false, next: '' }
-          : await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain]))
+        if (skipAnchors) continue
         anchors[domain] = statements.anchors
-        if (statements.more) initial = false
-        completeAnchorCursors[domain] = statements.next
+        // Completeness belongs to a domain. A partial sibling must not force another
+        // authority read, or another pull of a complete application history.
+        if (known === undefined && best === null && request.anchorsFrom?.[domain] === undefined &&
+          !page.more && !statements.more) {
+          completePages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length }
+        }
       }
       return { authenticated, principalHex, genesis: log.genesis,
-        ...(initial ? { completeAnchorCursors } : {}),
+        completePages,
         bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes: principalHex ? await this.#lockboxesFor(log, principalHex) : [] }
     })
@@ -2060,7 +2060,7 @@ export class LogService {
     const anchors: AnchorStatement[] = []
     const ids = new Map<string, string>()
     let size = 0, next = cursor
-    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+    for await (const row of this.store.iteratePrefix!(prefix, { after, ...(!from?.size ? { limit: limit + 1 } : {}) })) {
       if (row.key <= after) continue
       if (anchors.length >= limit || (anchors.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) return { anchors, more: true, next }
       const s = decodeRecord<AnchorStatement>(row.value)

@@ -14,6 +14,9 @@ import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 /** New nodes from which a publication first asks the host what it holds: below it, no round trip is added. */
 export const CONTENT_PROBE_MIN_NODES = 64
 
+// Bound outstanding CAS reads and the memory held by a batch of transfer bodies.
+export const PUBLICATION_READS = 16
+
 const HEX32 = /^[0-9a-f]{64}$/u
 
 /** Asks the host which of `hashes` it holds whole (`LogServiceApi.holdsContent`). */
@@ -40,12 +43,19 @@ async function walk(cas: ContentAddressedStore, roots: readonly string[], except
   const missing: string[] = []
   for (const hash of roots) if (HEX32.test(hash) && !except.has(hash) && !seen.has(hash)) { seen.add(hash); order.push(hash) }
   let at = 0
-  for (; at < order.length && at < cap; at++) {
-    const hash = order[at]!
-    const node = await cas.get(hash, 'any', { cache: false })
-    if (node === null) { missing.push(hash); continue }
-    if (node.links.length === 0) leaves.add(hash)
-    for (const link of node.links) if (!except.has(link) && !seen.has(link)) { seen.add(link); order.push(link) }
+  while (at < order.length && at < cap) {
+    // Read a known frontier together. Append links in traversal order even when reads
+    // finish out of order, and drain the batch before propagating the first failure.
+    const frontier = order.slice(at, Math.min(cap, at + PUBLICATION_READS))
+    const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, 'any', { cache: false })))
+    for (const result of results) {
+      if (result.status === 'rejected') throw result.reason
+      const hash = order[at++]!
+      const node = result.value
+      if (node === null) { missing.push(hash); continue }
+      if (node.links.length === 0) leaves.add(hash)
+      for (const link of node.links) if (!except.has(link) && !seen.has(link)) { seen.add(link); order.push(link) }
+    }
   }
   return { order, read: at, leaves, missing, capped: at < order.length }
 }

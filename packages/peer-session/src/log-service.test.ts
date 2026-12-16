@@ -1122,7 +1122,14 @@ it('overlaps independent cold reads and drains a failed pull before the next req
   const page = await host.pullAfter(logId, 'authority', '')
   expect(overlaps).toContain([LogStoreKeys.authorityRows(logId), LogStoreKeys.subscriptions(logId)].sort().join('|'))
   expect(overlaps).toContain([entries, anchors].sort().join('|'))
+  overlaps.clear()
+  const fresh = await host.boot({ logId })
+  expect(overlaps).toContain([entries, anchors].sort().join('|'))
+  expect(fresh.completePages?.authority?.nextAnchors).toEqual(page.nextAnchors)
+  expect((await host.boot({ logId, cursors: { authority: page.next } })).completePages?.authority).toBeUndefined()
   fail = true
+  await expect(host.boot({ logId })).rejects.toThrow('entry read interrupted')
+  expect(active.size).toBe(0)
   await expect(host.pullAfter(logId, 'authority', '')).rejects.toThrow('entry read interrupted')
   expect(active.size).toBe(0)
   fail = false
