@@ -1093,4 +1093,26 @@ theorem page_guided_retries_preserve_replay {State Fact : Type} (step : State �
     simp only [retryPage]
     rw [decided, checkpoint_fold_equivalence, ← split]
 
+/-- Each task runs against the same prefix. Its patch is usable only if the
+entire observed input (including heads and budget when relevant) still agrees.
+A patch updates the current state, never the older snapshot. -/
+def commitTopicTrial {S F R P : Type} [DecidableEq R]
+    (read : S → F → R) (run : F → R → P) (applyPatch : S → F → P → S)
+    (base current : S) (fact : F) : S :=
+  let input := read base fact
+  let patch := if input = read current fact then run fact input else run fact (read current fact)
+  applyPatch current fact patch
+
+theorem topic_window_preserves_ordered_fold {S F R P : Type} [DecidableEq R]
+    (read : S → F → R) (run : F → R → P) (applyPatch : S → F → P → S)
+    (base current : S) (facts : List F) :
+    foldOps (commitTopicTrial read run applyPatch base) current facts =
+      foldOps (fun state f => applyPatch state f (run f (read state f))) current facts := by
+  induction facts generalizing current with
+  | nil => rfl
+  | cons f tail ih =>
+    simp only [foldOps, List.foldl_cons] at *
+    rw [ih]
+    by_cases h : read base f = read current f <;> simp [commitTopicTrial, h]
+
 end Chronolog.Core
