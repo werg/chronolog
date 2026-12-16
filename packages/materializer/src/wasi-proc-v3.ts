@@ -30,7 +30,7 @@ import {
   type CommittedVfsFile, type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
+import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
@@ -1693,6 +1693,35 @@ function runSingleWasmInstance(
     },
   })
 
+  const fdStat = (fd: number, outPtr: number, extended = false) => {
+    chargeHost()
+    if (table.handles.has(fd)) return ext.filestat(fd, outPtr, extended)
+    const entry = fds.get(fd)
+    if (entry === undefined) return ERRNO_BADF
+    if (entry.kind === 'file') {
+      const st = shared.vfs.stat(entry.path)
+      if (extended) writePosixMode(dv(), outPtr, st ?? { kind: 'file', readOnly: !entry.writable })
+      writeFilestat(outPtr, st ?? { kind: 'file', ino: 10, size: fdSize(entry), mode: 0o644, updatedAtMs: shared.timeMs, readOnly: !entry.writable })
+      dv().setBigUint64((outPtr >>> 0) + 32, BigInt(fdSize(entry)), true)
+      return ERRNO_SUCCESS
+    }
+    const st = shared.vfs.stat(entry.path)
+    if (st === null) return ERRNO_NOENT
+    if (extended) writePosixMode(dv(), outPtr, st)
+    writeFilestat(outPtr, st)
+    return ERRNO_SUCCESS
+  }
+  const pathStat = (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
+    chargeHost(pathLen >>> 0)
+    const full = resolveRel(dirFd, pathPtr, pathLen)
+    if (full === null) return ERRNO_INVAL
+    const st = shared.vfs.stat(full)
+    if (st === null) return ERRNO_NOENT
+    if (extended) writePosixMode(dv(), outPtr, st)
+    writeFilestat(outPtr, st)
+    return ERRNO_SUCCESS
+  }
+  const posixStat = posixStatImports(u8, fdStat, pathStat)
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
       chargeHost()
@@ -1804,22 +1833,7 @@ function runSingleWasmInstance(
       resizeFd(entry, Number(end))
       return shared.vfs.writeFile(entry.path, entry.data)
     },
-    fd_filestat_get: (fd: number, outPtr: number) => {
-      chargeHost()
-      if (table.handles.has(fd)) return ext.filestat(fd, outPtr)
-      const entry = fds.get(fd)
-      if (entry === undefined) return ERRNO_BADF
-      if (entry.kind === 'file') {
-        const st = shared.vfs.stat(entry.path)
-        writeFilestat(outPtr, st ?? { kind: 'file', ino: 10, size: fdSize(entry), mode: 0o644, updatedAtMs: shared.timeMs, readOnly: !entry.writable })
-        dv().setBigUint64((outPtr >>> 0) + 32, BigInt(fdSize(entry)), true)
-        return ERRNO_SUCCESS
-      }
-      const st = shared.vfs.stat(entry.path)
-      if (st === null) return ERRNO_NOENT
-      writeFilestat(outPtr, st)
-      return ERRNO_SUCCESS
-    },
+    fd_filestat_get: fdStat,
     fd_filestat_set_size: (fd: number, size: bigint) => {
       chargeHost()
       const entry = fds.get(fd)
@@ -2042,15 +2056,7 @@ function runSingleWasmInstance(
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
     },
-    path_filestat_get: (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number) => {
-      chargeHost(pathLen >>> 0)
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return ERRNO_INVAL
-      const st = shared.vfs.stat(full)
-      if (st === null) return ERRNO_NOENT
-      writeFilestat(outPtr, st)
-      return ERRNO_SUCCESS
-    },
+    path_filestat_get: pathStat,
     path_create_directory: (dirFd: number, pathPtr: number, pathLen: number) => {
       chargeHost(pathLen >>> 0)
       const full = resolveRel(dirFd, pathPtr, pathLen)
@@ -2340,7 +2346,7 @@ function runSingleWasmInstance(
   const imports: WebAssembly.Imports = {
     wasi_snapshot_preview1: wasi,
     chronolog_proc: chronologProc,
-    wasi_ext: ext.imports,
+    wasi_ext: { ...ext.imports, ...posixStat },
     ...(mod.dynamic ? { env: dl.env } : {}),
   }
   // Hash the actual metered module, including the memory cap. Only give the

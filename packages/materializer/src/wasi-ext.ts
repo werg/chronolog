@@ -673,7 +673,7 @@ export class WasiExt<F extends FileDescription> {
   }
 
   /** Preview 1 `filestat` for a pipe or socket: its type and the bytes queued for reading. */
-  filestat(fd: number, ptr: number): number {
+  filestat(fd: number, ptr: number, extended = false): number {
     const ep = this.endpoint(fd)
     if (!ep) return BADF
     if (!this.valid(ptr, 64)) return FAULT
@@ -683,6 +683,7 @@ export class WasiExt<F extends FileDescription> {
     view.setUint8(p + 16, ep.kind !== 'socket' ? FILETYPE_UNKNOWN : ep.type === DGRAM ? FILETYPE_SOCKET_DGRAM : FILETYPE_SOCKET_STREAM)
     view.setBigUint64(p + 24, 1n, true)
     view.setBigUint64(p + 32, BigInt(ep.used), true)
+    if (extended) writePosixMode(view, p, { kind: 'device' })
     return 0
   }
 
@@ -909,4 +910,31 @@ export class WasiExt<F extends FileDescription> {
       return 0
     },
   }
+}
+
+/** A Preview 1 filestat followed by a little-endian permission word. The
+ * extension uses the very same lookup, authorization and charge as Preview 1.
+ * Keep permission metadata distinct from the descriptor's open flags. */
+export function posixStatImports(
+  memory: () => Uint8Array,
+  fdStat: (fd: number, out: number, extended: boolean) => number,
+  pathStat: (fd: number, flags: number, path: number, len: number, out: number, extended: boolean) => number,
+) {
+  const valid = (ptr: number, len: number) => (ptr >>> 0) + (len >>> 0) <= memory().byteLength
+  return {
+    fd_stat: (fd: number, out: number) => valid(out, 68) ? fdStat(fd, out, true) : FAULT,
+    path_stat: (fd: number, flags: number, path: number, len: number, out: number) => {
+      if (!valid(out, 68) || !valid(path, len)) return FAULT
+      if (flags & ~1) return INVAL
+      if (!len) return NOENT
+      return pathStat(fd, flags, path, len, out, true)
+    },
+  }
+}
+
+export function writePosixMode(view: DataView, out: number,
+  entry: { kind: string; mode?: number; readOnly?: boolean }) {
+  const fallback = entry.kind === 'dir' ? 0o755 : entry.kind === 'symlink' ? 0o777
+    : entry.kind === 'device' ? 0o666 : 0o644
+  view.setUint32((out >>> 0) + 64, (entry.mode ?? fallback) & (entry.readOnly ? 0o555 : 0o777), true)
 }

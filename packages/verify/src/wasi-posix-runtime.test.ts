@@ -287,3 +287,34 @@ describe('spawn launch options, pipes and poll_oneoff (batch)', () => {
     expect(output).toMatchObject({ exitCode: 0, stdout: 'A=1\0B=two\0PWD=/tmp\0', stderr: '' })
   })
 })
+
+it('reports matching file modes by path and fd and rejects invalid POSIX stat buffers in both executors', async () => {
+  const wat = `(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_ext" "fd_stat" (func $fd (param i32 i32) (result i32)))
+    (import "wasi_ext" "path_stat" (func $path (param i32 i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 16) "/tmp/a")
+    (func $check (param i32 i32) (if (i32.ne (local.get 0) (local.get 1)) (then unreachable)))
+    (func (export "_start")
+      (call $check (call $open (i32.const 3) (i32.const 0) (i32.const 16) (i32.const 6)
+        (i32.const 1) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)) (i32.const 0))
+      (call $check (call $fd (i32.load (i32.const 0)) (i32.const 64)) (i32.const 0))
+      (call $check (i32.load (i32.const 128)) (i32.const ${0o644}))
+      (call $check (call $path (i32.const 3) (i32.const 1) (i32.const 16) (i32.const 6) (i32.const 256)) (i32.const 0))
+      (call $check (i32.load (i32.const 320)) (i32.const ${0o644}))
+      (call $check (call $path (i32.const 3) (i32.const 1) (i32.const 16) (i32.const 1) (i32.const 64)) (i32.const 0))
+      (call $check (i32.load (i32.const 128)) (i32.const ${0o555}))
+      (call $check (call $fd (i32.const 999) (i32.const 64)) (i32.const 8))
+      (call $check (call $fd (i32.const 3) (i32.const -1)) (i32.const 21))
+      (call $check (call $path (i32.const 3) (i32.const 1) (i32.const -1) (i32.const 1) (i32.const 64)) (i32.const 21))
+      (call $check (i32.load (i32.const 128)) (i32.const ${0o555}))))`
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+    program: casRef(await cas.put(wasm(wat), [], 'public')), maxMemoryBytes: 131072, maxFuel: 10_000_000 } as const
+  const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: {} })
+  expect(output).toMatchObject({ exitCode: 0 })
+  const program = await quantumProgram(cas, wat)
+  const run = await session(cas, program, [], 5_000_000, undefined)
+  expect(run).toMatchObject({ exitCode: 0 })
+})

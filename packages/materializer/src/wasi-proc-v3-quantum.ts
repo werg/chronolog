@@ -1,5 +1,5 @@
 import { moduleRejection } from './wasm-compile-budget.js'
-import { ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
+import { posixStatImports, writePosixMode, ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
@@ -1602,7 +1602,7 @@ function buildQuantumWasiHost(init: {
         const childExt = makeExt(child)
         const dl = deferredDynamicLinkImports()
         const childImports: WebAssembly.Imports = {
-          wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: childExt.imports,
+          wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...childExt.imports, ...posixStat },
           ...(program.compileSide !== undefined ? { env: dl.env } : {}),
         }
         const instance = instantiateWasm(program.module,
@@ -1699,6 +1699,75 @@ function buildQuantumWasiHost(init: {
     return rc
   }
 
+  const fdStat = (fd: number, outPtr: number, extended = false) => {
+    if (ext.table.handles.has(fd)) return ext.filestat(fd, outPtr, extended)
+    if (isStdio(fds.get(fd)) || fds.get(fd)?.kind === 'chronolog') {
+      const p = outPtr >>> 0
+      u8().fill(0, p, p + 64)
+      dv().setUint8(p + 16, 2)
+      if (extended) writePosixMode(dv(), outPtr, { kind: 'device' })
+      return 0
+    }
+    const entry = fds.get(fd)
+    if (entry === undefined) return 8
+    const pkg = pkgSub(entry.path)
+    const node = pkg === null ? null : init.packages.stat(pkg)
+    const inTmp = tmpSub(entry.path)
+    if (extended) {
+      const sub = stripMnt(entry.path)
+      const stored = sub !== null && !entry.detached && allowed(entry.path) ? stat(sub) : null
+      writePosixMode(dv(), outPtr, stored ?? {
+        kind: entry.kind === 'file' ? 'file' : 'dir', readOnly: pkg !== null || entry.path === '/',
+      })
+    }
+    const ino = node?.ino ?? (inTmp !== null && !entry.detached ? tmpStat(inTmp)?.ino : undefined)
+    writeFilestat(outPtr, {
+      kind: entry.kind === 'file' ? 'file' : 'dir',
+      path: entry.path,
+      size: fdSize(entry),
+      ...(ino !== undefined ? { ino } : {}),
+    })
+    return 0
+  }
+  const pathStat = (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
+    const full = resolveRel(dirFd, pathPtr, pathLen)
+    if (full === null) return 28
+    if (full === CHRONOLOG_DEVICE) {
+      u8().fill(0, outPtr >>> 0, (outPtr >>> 0) + 64)
+      dv().setUint8((outPtr >>> 0) + 16, 2)
+      if (extended) writePosixMode(dv(), outPtr, { kind: 'device' })
+      return 0
+    }
+    const pkg = pkgSub(full)
+    if (pkg !== null) {
+      const node = init.packages.stat(pkg)
+      if (node === null) return 44
+      if (extended) writePosixMode(dv(), outPtr, { kind: node.kind, readOnly: true })
+      writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.reader.byteLength : 0 })
+      return 0
+    }
+    if (tmpSub(full) !== null) {
+      const entry = tmpStat(tmpSub(full)!)
+      if (entry === null) return 44
+      if (extended) writePosixMode(dv(), outPtr, entry)
+      writeFilestat(outPtr, entry)
+      return 0
+    }
+    const sub = stripMnt(full)
+    if (sub === null) {
+      if (full !== '/') return 44
+      if (extended) writePosixMode(dv(), outPtr, { kind: 'dir', readOnly: true })
+      writeFilestat(outPtr, ROOT_DIR)
+      return 0
+    }
+    if (!allowed(full)) return ERRNO_NOTCAPABLE
+    const entry = stat(sub)
+    if (entry === null) return 44
+    if (extended) writePosixMode(dv(), outPtr, entry)
+    writeFilestat(outPtr, entry)
+    return 0
+  }
+  const posixStat = posixStatImports(u8, fdStat, pathStat)
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
       dv().setUint32(argcPtr >>> 0, argBytes.length, true)
@@ -2015,28 +2084,7 @@ function buildQuantumWasiHost(init: {
       dv().setBigUint64(outPtr >>> 0, BigInt(entry.offset), true)
       return 0
     },
-    fd_filestat_get: (fd: number, outPtr: number) => {
-      if (ext.table.handles.has(fd)) return ext.filestat(fd, outPtr)
-      if (isStdio(fds.get(fd)) || fds.get(fd)?.kind === 'chronolog') {
-        const p = outPtr >>> 0
-        u8().fill(0, p, p + 64)
-        dv().setUint8(p + 16, 2)
-        return 0
-      }
-      const entry = fds.get(fd)
-      if (entry === undefined) return 8
-      const pkg = pkgSub(entry.path)
-      const node = pkg === null ? null : init.packages.stat(pkg)
-      const inTmp = tmpSub(entry.path)
-      const ino = node?.ino ?? (inTmp !== null && !entry.detached ? tmpStat(inTmp)?.ino : undefined)
-      writeFilestat(outPtr, {
-        kind: entry.kind === 'file' ? 'file' : 'dir',
-        path: entry.path,
-        size: fdSize(entry),
-        ...(ino !== undefined ? { ino } : {}),
-      })
-      return 0
-    },
+    fd_filestat_get: fdStat,
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
@@ -2144,39 +2192,7 @@ function buildQuantumWasiHost(init: {
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     },
-    path_filestat_get: (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number) => {
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return 28
-      if (full === CHRONOLOG_DEVICE) {
-        u8().fill(0, outPtr >>> 0, (outPtr >>> 0) + 64)
-        dv().setUint8((outPtr >>> 0) + 16, 2)
-        return 0
-      }
-      const pkg = pkgSub(full)
-      if (pkg !== null) {
-        const node = init.packages.stat(pkg)
-        if (node === null) return 44
-        writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.reader.byteLength : 0 })
-        return 0
-      }
-      if (tmpSub(full) !== null) {
-        const entry = tmpStat(tmpSub(full)!)
-        if (entry === null) return 44
-        writeFilestat(outPtr, entry)
-        return 0
-      }
-      const sub = stripMnt(full)
-      if (sub === null) {
-        if (full !== '/') return 44
-        writeFilestat(outPtr, ROOT_DIR)
-        return 0
-      }
-      if (!allowed(full)) return ERRNO_NOTCAPABLE
-      const entry = stat(sub)
-      if (entry === null) return 44
-      writeFilestat(outPtr, entry)
-      return 0
-    },
+    path_filestat_get: pathStat,
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
@@ -2622,7 +2638,7 @@ function buildQuantumWasiHost(init: {
   }
 
   return {
-    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: ext.imports },
+    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...ext.imports, ...posixStat } },
     bindMemory: (m, counter, resident) => { memory = m; fuel = counter; residency = resident },
     shouldYield: () => wantInputYield || httpRequest !== null,
     boundarySignal,

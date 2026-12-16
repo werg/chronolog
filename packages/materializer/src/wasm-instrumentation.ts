@@ -39,6 +39,7 @@ const wasiExtParams = new Map<string, number>([
   ['pipe', 1], ['dup2', 2], ['posix_spawn', 7], ['waitpid', 3], ['mmap', 7],
   ['munmap', 2], ['mprotect', 3], ['msync', 3], ['sock_open', 3], ['sock_bind', 3],
   ['sock_listen', 2], ['sock_accept', 2], ['sock_connect', 3], ['sock_poll', 3],
+  ['fd_stat', 2], ['path_stat', 5],
   ['tty_get', 2], ['tty_set', 3], ['sig_next', 1], ['proc_ids', 1],
 ])
 export const PROC_IMPORT_MODULE = 'chronolog_proc'
