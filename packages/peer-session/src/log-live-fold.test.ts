@@ -1,7 +1,7 @@
 import { perfCounters } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { deviceSubjectOf } from './datalog-authority.js'
@@ -120,6 +120,40 @@ async function expectSameFold(app: LogApplicationSession, store: MemoryBytesStor
 }
 
 describe('the live fold goes on from itself', () => {
+  it('a replica finalizes an unchanged live tip without replay and skips unchanged snapshot exports', async () => {
+    const { open, settle, writes, owner } = await page()
+    const store = new MemoryBytesStore()
+    const author = await open(new MemoryBytesStore(), owner)
+    const reader = await open(store)
+    await writes(author, 0, 5)
+    await author.sync()
+    await reader.sync()
+    expect(reader.session.unfinalFacts('app')).toBe(5)
+    await reader.session.flush()
+    const before = foldOf(reader)
+    const changes = vi.fn()
+    const off = reader.session.onChange(changes)
+    const exports = vi.spyOn(reader.session.getEngine('app'), 'exportState')
+    await reader.sync()
+    await reader.session.flush()
+    expect.soft(exports).not.toHaveBeenCalled()
+    off()
+    expect(changes).not.toHaveBeenCalled()
+    exports.mockRestore()
+    const start = reduces()
+    await settle(reader)
+    expect(reader.session.unfinalFacts('app')).toBe(0)
+    expect(reduces() - start).toBe(0)
+    expect(foldOf(reader)).toEqual(before)
+    await reader.session.flush()
+    await expectSameFold(reader, store, open, 5)
+    await reader.close()
+    await author.close()
+    const restored = await open(store)
+    expect(foldOf(restored)).toEqual(before)
+    await restored.close()
+  })
+
   it('folds a write after its tip once, on a long page as on a short one; syncing and finality fold nothing again; incremental, refolded and restored folds are the same, provisional and final', async () => {
     const { open, settle, writes } = await page()
     const store = new MemoryBytesStore()

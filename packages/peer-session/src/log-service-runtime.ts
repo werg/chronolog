@@ -83,6 +83,16 @@ interface AnchorDuty {
   readonly windowEndMs?: number
 }
 
+// Do not release the service transaction on the first failure while another
+// read still uses it. Surface failures in argument order, independent of timing.
+async function readTogether<T extends readonly unknown[]>(...reads: { [K in keyof T]: Promise<T[K]> }): Promise<T> {
+  const results = await Promise.allSettled(reads)
+  return results.map(result => {
+    if (result.status === 'rejected') throw result.reason
+    return result.value
+  }) as unknown as T
+}
+
 /** Where entries, their author-time index, anchors and anchoring duties live, beside `LogStoreKeys`. */
 const EntryKeys = {
   /** Entries in storage order (the service's own sequence, an unsigned paging cursor). */
@@ -530,7 +540,12 @@ export class LogService {
         ...(announced?.lockboxes === true ? { lockboxes: true } : {}),
         ...(announced?.statements === true ? { statements: true } : {}),
       }
-      this.#emitSignal(logId, { seq: ring.seq, from: signalKeyId(this.identity.publicKeyHex), to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now() }, log)
+      const batch = announced?.publicBatch
+      this.#emitSignal(logId, {
+        seq: ring.seq, from: signalKeyId(this.identity.publicKeyHex), to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now(),
+        ...(batch && batch.facts.length === announced?.entries?.length
+          ? { publicBatch: { domain: batch.domain, facts: batch.facts } } : {}),
+      }, log)
     }
   }
 
@@ -547,15 +562,16 @@ export class LogService {
     const meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
     // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
     if (meta === null || meta.deleted) return null
-    const [auth, ingress] = await Promise.all([
+    const [auth, ingress, stored, subscriptionRows] = await readTogether(
       this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
       this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
-    ])
+      this.#readRegisterRows(logId),
+      this.#scan(LogStoreKeys.subscriptions(logId)),
+    )
     if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
-    const stored = await this.#readRegisterRows(logId)
     const genesis = meta.genesis
     const subscriptions = new Map<string, NoticeSubscription>()
-    for (const e of await this.#scan(LogStoreKeys.subscriptions(logId))) {
+    for (const e of subscriptionRows) {
       const sub = decodeRecord<NoticeSubscription>(e.value)
       subscriptions.set(sub.subscriptionId, sub)
     }
@@ -990,6 +1006,15 @@ export class LogService {
     const genesis = this.#logs.get(logId)?.genesis
     const spec = genesis === undefined ? undefined : genesisRecordOf(genesis, entry.domain)
     if (spec !== undefined && domainLabel(spec) === 'public') {
+      // A bounded, complete group only. Never include authority, ciphertext,
+      // private domains, or partial groups such as a command without its claim.
+      if (announced.publicBatch !== null && (this.signalListener !== null || this.#watchers.size > 0)) {
+        const batch = announced.publicBatch ??= { domain: entry.domain, facts: [], bytes: 0 }
+        if (!entry.publicFact || entry.domain === AUTHORITY_DOMAIN || entry.domain !== batch.domain ||
+          batch.facts.length >= NOTICE_MAX_ENTRIES ||
+          (batch.bytes += utf8(encodeLogWire(entry.publicFact)).length) > 48 * 1024) announced.publicBatch = null
+        else batch.facts.push(entry.publicFact)
+      }
       if (announced.entries !== null) {
         if (announced.entries.length < NOTICE_MAX_ENTRIES) announced.entries.push(tag)
         else announced.entries = null
@@ -1151,7 +1176,7 @@ export class LogService {
     const prefix = EntryKeys.entries(logId, domain)
     const after = prefix + seqCursor.slice(1)
     let next = seqCursor
-    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+    for await (const row of this.store.iteratePrefix!(prefix, { after, limit: limit - entries.length + 1 })) {
       if (row.key <= after) continue // A BytesStore may ignore the range hint.
       if (full(row.value.length)) return { entries, more: true, next }
       entries.push(decodeRecord<StoredLogEntry>(row.value))
@@ -1410,8 +1435,7 @@ export class LogService {
       const cursors: Record<string, string> = {}
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
-      const completeAnchorCursors: Record<string, string> = {}
-      let initial = true
+      const completePages: Record<string, NonNullable<BootResponse['completePages']>[string]> = {}
       const seqNow = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
       for (const spec of logRecordsOf(log.genesis)) {
         if (domainLabel(spec) !== 'public' && !authenticated) continue
@@ -1424,27 +1448,28 @@ export class LogService {
         // dated past its cut, then everything stored since this answer; any other replays from the start
         const known = request.cursors?.[domain]
         const cursor = known ?? (best !== null ? `t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
-        const page = await this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES)
-        // Only a new log with no application writes can use the first
-        // pages directly. Retained reads and checkpoint tails go through
-        // the normal catch-up path, including exported views.
-        if (known !== undefined || best !== null || request.anchorsFrom?.[domain] !== undefined ||
-          page.more || (domain !== AUTHORITY_DOMAIN && page.entries.length > 0)) initial = false
+        // Read independent indexes together, draining both before leaving this transaction.
+        // A checkpoint starts from its own signer heads, never the beginning of each chain.
+        const skipAnchors = known === undefined && best !== null
+        const [page, statements] = await readTogether(
+          this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES),
+          skipAnchors || finalityOf(log.authority, domain) === null
+            ? Promise.resolve({ anchors: [], more: false, next: '' })
+            : this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain])),
+        )
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
-        // A device offered a checkpoint reads the statements once it starts from it, from the heads
-        // the checkpoint names (`pullAfter`'s `anchorsFrom`): none here, where it would read every
-        // chain from its start
-        if (known === undefined && best !== null) continue
-        const statements = finalityOf(log.authority, domain) === null
-          ? { anchors: [], more: false, next: '' }
-          : await this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain]))
+        if (skipAnchors) continue
         anchors[domain] = statements.anchors
-        if (statements.more) initial = false
-        completeAnchorCursors[domain] = statements.next
+        // Completeness belongs to a domain. A partial sibling must not force another
+        // authority read, or another pull of a complete application history.
+        if (known === undefined && best === null && request.anchorsFrom?.[domain] === undefined &&
+          !page.more && !statements.more) {
+          completePages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length }
+        }
       }
       return { authenticated, principalHex, genesis: log.genesis,
-        ...(initial ? { completeAnchorCursors } : {}),
+        completePages,
         bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes: principalHex ? await this.#lockboxesFor(log, principalHex) : [] }
     })
@@ -2031,8 +2056,10 @@ export class LogService {
       if (typeof cursor !== 'string') throw new Error('PULL_CURSOR_INVALID')
       const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
       const from = anchorsFromOf(options?.anchorsFrom)
-      const page = await this.#entryPage(logId, domain, cursor, limit)
-      const anchors = await this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from)
+      const [page, anchors] = await readTogether(
+        this.#entryPage(logId, domain, cursor, limit),
+        this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from),
+      )
       return { entries: page.entries, anchors: anchors.anchors, more: page.more || anchors.more, next: page.next, nextAnchors: anchors.next }
     })
   }
@@ -2047,7 +2074,7 @@ export class LogService {
     const anchors: AnchorStatement[] = []
     const ids = new Map<string, string>()
     let size = 0, next = cursor
-    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+    for await (const row of this.store.iteratePrefix!(prefix, { after, ...(!from?.size ? { limit: limit + 1 } : {}) })) {
       if (row.key <= after) continue
       if (anchors.length >= limit || (anchors.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) return { anchors, more: true, next }
       const s = decodeRecord<AnchorStatement>(row.value)
@@ -3480,9 +3507,28 @@ export class LogService {
    * readers of the log may learn (`noticeForGuest`) when it may not read the log.
    */
   async signalFor(logId: string, principalHex: string, signal: RelayedSignal): Promise<RelayedSignal | null> {
+    return this.#run(async () => this.#pushedSignal(await this.#getLog(logId), principalHex, signal))
+  }
+
+  async #pushedSignal(log: HostLogState, principalHex: string, signal: RelayedSignal): Promise<RelayedSignal | null> {
+    return await this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
+  }
+
+  /**
+   * Operator: the same checks as signalFor for every intended listener, in input order.
+   * One push reads one authority head. Recheck on every push, and fail closed for an
+   * individual listener if its account lookup fails. Hosts still select recipients by key id.
+   */
+  async signalForMany(logId: string, principals: readonly string[], signal: RelayedSignal): Promise<readonly (RelayedSignal | null)[]> {
+    if (!principals.length) return []
+    const listeners = [...principals]
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      return await this.#canUseSignals(log, principalHex, 'signal_poll') ? this.#signalFor(log, principalHex, signal) : null
+      const views = await Promise.all(listeners.map(key => this.#pushedSignal(log, key, signal).catch(() => null)))
+      // #signalFor has exactly two non-null views, the original and the
+      // public projection. Preserve object identity for one encoding per view.
+      const guest = views.find(view => view !== null && view !== signal)
+      return guest ? views.map(view => view === null || view === signal ? view : guest) : views
     })
   }
 
@@ -3495,6 +3541,7 @@ export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undef
 
 /** What a log's next change notice names (`LogService.#announced`). */
 interface Announced {
+  publicBatch?: { domain: string; facts: SignedFact[]; bytes: number } | null
   entries: string[] | null
   sealed: Map<string, string[]> | null
   sealedCount: number

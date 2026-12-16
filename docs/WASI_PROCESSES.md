@@ -351,12 +351,58 @@ The authority of a command's starting state is a separate application policy. Pa
 
 This profile supplies the current WASI Preview 1 file/process subset and `chronolog_pages`. It does not supply Linux syscalls, fork, shared-memory threads or arbitrary stack snapshots; processes, pipes, local sockets, terminal modes and signals come from `wasi_ext` below. Empty directories are not persisted as independent objects: directory creation/removal calls currently return success without recording directory objects. A batch `poll_oneoff` answers ready descriptors and lets a lone timeout elapse at once, since nothing else can happen while the process waits; waiting on descriptors that no one can make ready returns `DEADLK` (16). Applications need a compatible WASI port or remain on their existing execution path.
 
+## Reusing a local process preview
+
+A session may reuse a completed `wasi-proc-v3` quantum from its own derivation table
+when a later request differs only in values the guest never observed. The table
+matches the descriptor, context, checkpoint, packages, fuel limits, terminal mode
+and delivery bytes. Only string stdin deliveries discard their operation ID and
+timestamp in this local comparison. Other inbox records can persist in a checkpoint.
+A clock read or stored monotonic clock requires the same operation time. Random
+bytes and generated HTTP request IDs require the same intent. A topic query or
+audit forces a fresh run for a changed request.
+
+The reducer still runs and checks the current state and permissions. Each claim uses
+the complete new request. The output, read set and fuel charge are identical to
+replay. Session counters for guest starts and local CPU work can be lower.
+
+## Sending input to an observed process
+
+For a prompt-sensitive action, first check that the bound `chronolog/proc-tree`
+answers `{ query: 'describe', arguments: {} }` with `supportsExpectedProcess: true`.
+Older reducers can ignore unfamiliar fields. Read the addressed PID with
+`{ query: 'get', arguments: { pid } }`. Keep that observation with the prompt.
+
+```js
+const expectedProcess = { stateRoot: proc.stateRoot, incarnation: proc.incarnation }
+const input = {
+  command: 'deliver',
+  arguments: { pid: proc.pid, kind: 'stdin', data: 'y', step: true,
+    expectedProcess, inputAfter: proc.lastInput ?? null },
+}
+```
+
+The optional `expectedProcess` argument also applies to message deliveries,
+signals and resizes. Both fields must match the addressed process before
+forwarding input, changing its inbox or executing a step. Malformed values
+give `proc:invalid_process_expectation`. A changed version gives
+`proc:state_moved`. Show the current prompt and let the user decide again.
+An unrelated PID can advance without invalidating the action.
+
+The root covers progress such as step, checkpoint, status and inbox length.
+It excludes terminal dimensions and the last input identity. A resize without
+a signal or step can leave it unchanged. For stdin and messages,
+`inputAfter` independently checks the typed input stream, including interrupts.
+Omit both checks for ordinary append-only typing. HTTP responses retain their
+own continuation and receipt checks.
+
 ## Local POSIX imports in wasi-proc-v3
 
 The v3 process host and its WASI continuations provide `wasi_ext` by default. Each call returns an `i32` WASI errno (zero on success). Arguments are `i32` except the `i64` file offset. Pointers address little-endian guest memory. There is no host process, filesystem or network access.
 
 - `pipe(fds)` writes two descriptors, read end first. Use Preview 1 `fd_read`, `fd_write` and `fd_close` for pipes and sockets. `dup2(old, new)` aliases an open description, including its cursor. A full stream or empty live pipe returns `AGAIN`; closing the last writer permits EOF, and closing the last reader makes writes fail with `PIPE`.
 - `posix_spawn(path, pathLen, argv, argvLen, actions, count, pidOut)` runs a program synchronously against the remaining fuel and inherited descriptors. Pass an absolute UTF-8 path (up to 4096 bytes; the caller resolves a relative one against its own directory, and a relative path is `NOENT`) and a NUL-separated argv byte span. `/pkg/<name>` runs the package's command `<name>`; a package name or command is 1 to 64 of `A-Z a-z 0-9 . _ + -`, so `c++` and `clang++` are names. Any other path runs the Wasm file there, such as a program a compiler just linked under `/mnt` or a package file by its path. Starting it needs what reading it needs: the whole drive in a one-shot run, the process's `vfsAllow` in a resident process (else `NOTCAPABLE`). WASI has no execute bit, so none is checked. A missing file is `NOENT`, a directory or link `ACCES`, a file that is not Wasm `NOEXEC`. Reading the file is charged and recorded as a drive read of its content, so a trusting replica refuses the answer on a drive where that path holds another program. A `posix/v1` process proof runs packages only: spawning a file is not provable (`Unsupported`). Each ordered action occupies three words: `[1, old, new]` (dup2), `[2, fd, 0]` (close), `[3, ptr, len]` (replace the environment with NUL-terminated `KEY=VALUE` entries, at most 64 KiB) or `[4, ptr, len]` (start in an absolute working directory); anything else is `INVAL`. `waitpid(pid, statusOut, options)` reaps once and stores `(exitCode & 255) << 8`, or the signal number for a child stopped by one (`SIGXCPU`, 24, for a program that used its fuel budget: see [Program limits](#program-limits)); options are zero or `WNOHANG` (1). In a job compiled with `polls: 'io+fuel'`, a package command with a stoppable build runs as a [child process](#child-processes) instead: `waitpid` then waits for it, and with `WNOHANG` answers `EAGAIN` while it runs. `proc_ids(out)` stores this process's PID and its parent's: the first process of a namespace is PID 1 with parent 0, and children count up from 2. A process with 128 children it has not reaped gets `EAGAIN` from `posix_spawn`.
+- `fd_stat(fd, out)` and `path_stat(dirfd, flags, path, length, out)` return a 64-byte Preview 1 filestat followed by the low nine permission bits in a little-endian u32. Both use the same path rules as the corresponding Preview 1 queries. The path flags accept only the lookup-follow bit. An invalid buffer returns EFAULT. The mode describes the node, independent of how the caller opened it. Read-only mounts remove write bits. This metadata grants no access.
 - `tty_get(fd, record)` and `tty_set(fd, action, record)` read and set the mode of the process's terminal as a 52-byte `chronolog-tty/v1` record: `iflag`, `oflag`, `cflag`, `lflag` (u32), `cc[32]`, then `cols` and `rows` (u16), with Linux flag and `V*` numbering. The size is the terminal's and `tty_set` ignores it. Actions are 0 (now), 1 (after output drains, which it always has) and 2 (also discard unread input). A descriptor that is not the terminal answers `NOTTY` (59), a closed one `BADF`. Only proc-tree processes with a `tty` have a terminal: their standard descriptors and `/dev/tty` (`NXIO` without one). The host applies the mode to input as it arrives: canonical lines with `VERASE`, `VWERASE`, `VKILL` and `VEOF`, `ICRNL`/`INLCR`/`IGNCR`/`ISTRIP`, echo with `ECHOCTL`/`ECHOE`/`ECHOK`/`ECHOKE`, and `ISIG` characters that discard unread input (unless `NOFLSH`) and queue `SIGINT`, `SIGQUIT` or `SIGTSTP`. Output gets `OPOST`/`ONLCR`/`OCRNL`. Descriptors 1 and 2 both write to the terminal, as on a POSIX tty: a process with a `tty` records what it writes to stderr in `stdout`, in the order of the writes, and so does a child's stderr delivered to it (`stderr` stays empty). CPython's banner, prompts and tracebacks therefore show in the terminal. A process without a terminal keeps the two streams apart. `VTIME`, `VLNEXT`, `VREPRINT`, flow control and baud rates have no effect. Terminal descriptors lack the seek and tell rights, which is how Preview 1 libcs recognize a tty. A read with nothing readable answers `AGAIN` and suspends the process at its next poll point (unless `O_NONBLOCK` is set, or raw mode has `VMIN` 0); retrying after the resume makes the read block. A proc-tree process starts in raw mode when spawned with `tty.raw`, otherwise cooked, and its record shows the mode as `tty.raw` (no `ICANON`) and `tty.echo`.
 - `sig_next(out)` takes the oldest pending signal number from the process's inbox (terminal `ISIG` characters and proc-tree `signal`/`resize` deliveries), or stores 0. Taking one cancels the wait of a read or poll that has just answered `AGAIN`, so the guest can run its handler first.
 - In a proc-tree quantum, `poll_oneoff` answers what is ready now; otherwise it answers `AGAIN` and suspends the process until input arrives or its earliest clock deadline (`waitReason` `input` with `waitTimeoutMs`, or `stdin` without a clock). Relative clocks restart on each call, so a libc that retries should convert them to absolute ones. Waiting only on descriptors that no delivery can make ready is `DEADLK`.

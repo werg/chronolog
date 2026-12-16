@@ -48,7 +48,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
     if (result.ok) state = result.state
     return result
   }
-  const proc = (pid: string) => (state as unknown as { procs: Record<string, { step: number; stdout: string; stepHistory: { step: number; stdout: string }[] }> }).procs[pid]!
+  const proc = (pid: string) => (state as unknown as { procs: Record<string, { stateRoot: string; incarnation: number; step: number; stdout: string; stepHistory: { step: number; stdout: string }[] }> }).procs[pid]!
   return { run, proc, executions: () => invocations, request: () => request as { readonly inputs: Record<string, JsonValue> } | undefined, commands(next: JsonValue) { commands = next },
     fuel(cumulative: number, quantum: number) { fuel = { cumulative, quantum } },
     stdout(fn: (stepTime: number) => string) { stdoutFn = fn },
@@ -219,6 +219,35 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     }
     expect(state().procs['term']?.permissions).toMatchObject({ signal: 'owner' })
     expect(await run('signal', { pid: 'term', signal: 'SIGKILL' })).toMatchObject({ ok: true })
+  })
+
+  it('guards process input against its own state and incarnation before any effects', async context => {
+    const { run, proc, executions } = await harness(context)
+    const pid = 'term'
+    const position = () => ({ stateRoot: proc(pid).stateRoot, incarnation: proc(pid).incarnation })
+    expect(await run('spawn', { pid })).toMatchObject({ ok: true })
+    const expectedProcess = position()
+    expect(await run('spawn', { pid: 'other' })).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid: 'other', data: 'elsewhere', step: true })).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid, data: 'a', expectedProcess, inputAfter: null, step: true })).toMatchObject({ ok: true })
+    const after = structuredClone(proc(pid))
+    const steps = executions()
+    for (const [command, args] of [
+      ['deliver', { kind: 'stdin', data: 'yes' }], ['deliver', { kind: 'message', data: 'ok' }],
+      ['resize', { cols: 81, rows: 35 }], ['signal', { signal: 'SIGINT' }], ['signal', { signal: 'SIGKILL' }],
+    ] as const) {
+      expect(await run(command, { pid, ...args, expectedProcess, step: true }), command + ' against a stale state').toMatchObject({ ok: false, code: 'proc:state_moved' })
+      expect(await run(command, { pid, ...args, expectedProcess: { ...position(), incarnation: 2 } }), command + ' against another incarnation').toMatchObject({ ok: false, code: 'proc:state_moved' })
+    }
+    for (const bad of [null, false, 1, [], {}, { incarnation: 1 }, { stateRoot: after.stateRoot }, { ...position(), incarnation: 0 }, { ...position(), stateRoot: 'bad' }] as JsonValue[]) {
+      expect(await run('deliver', { pid, expectedProcess: bad, data: 'x' })).toMatchObject({ ok: false, code: 'proc:invalid_process_expectation' })
+    }
+    expect(await run('deliver', { pid, expectedProcess: position(), inputAfter: null })).toMatchObject({ ok: false, code: 'proc:input_moved' })
+    expect(proc(pid)).toEqual(after)
+    expect(executions()).toBe(steps)
+    expect(await run('resize', { pid, cols: 90, rows: 24, expectedProcess: position() })).toMatchObject({ ok: true })
+    expect(await run('signal', { pid, signal: 'SIGINT', expectedProcess: position() })).toMatchObject({ ok: true })
+    expect(await run('deliver', { pid, kind: 'message', data: 'ok', expectedProcess: position() })).toMatchObject({ ok: true })
   })
 
   it('appends typed input from every tab, and lands input naming the one it follows only right after it; resizes, steps and other processes move nothing', async context => {

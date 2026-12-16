@@ -89,6 +89,36 @@ invocation or changed reads still require normal execution/validation.
 
 ### VFS, process snapshots and scratchpads
 
+Use `assertReads` on a `chronolog/vfs` topic to publish a result only if the paths it
+depended on still match. Submit the assertion and dependent updates together in one
+atomic operation in the same domain. For example, to guard the source of a copy,
+capture `stat` when reading the source and include this update before the destination write.
+
+```js
+const assertion = {
+  topic: 'source',
+  command: 'assertReads',
+  input: {
+    command: 'assertReads',
+    arguments: { basedOnReads: { '/in': { opId: stat.opId, version: stat.version }, '/absent': null } }
+  }
+}
+```
+
+The command requires writer admission and leaves VFS state unchanged. A mismatch
+rejects the whole operation with `vfs:stale_read` and the path. Unrelated paths can
+change freely. Check for `supportsAssertReads: true` in the response to
+`{ query: 'describe', arguments: {} }`. Older bindings may reject that query and
+will reject the new command. Adding extra fields to `applyFrom` alone does not enforce this check.
+
+`basedOnReads` must be a nonempty map of canonical absolute paths. Each value may
+be `null` for absence, a positive integer version, a nonempty string matching the
+page root or operation ID, or a nonempty object containing any combination of
+`version`, `pageRoot` and `opId`. Every supplied field must match. Malformed read
+sets fail with `vfs:invalid_read_set`. Include the operation ID if deletion and
+recreation could reuse a version. A directory token alone cannot establish that
+a listing is unchanged. Use a broader state precondition for dependencies on listings.
+
 A `chronolog/vfs` binding may set `config.policy`:
 
 | Field | Effect |

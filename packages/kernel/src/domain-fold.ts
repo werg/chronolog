@@ -82,7 +82,17 @@ export interface CommandOutcomeRecord {
 /** A value, or a promise of one: sandboxed programs (QuickJS, WASM, SQLite-CAS) answer asynchronously. */
 export type MaybePromise<T> = T | Promise<T>
 
+interface TopicTrial {
+  readonly topic: string
+  readonly reads: Set<string>
+  heads: boolean
+  commit?: () => void
+}
+
 export interface DomainProgram {
+  /** A pure, reentrant reducer whose result can be discarded and retried.
+   * Bindings with effectful hosts or derivation evidence must leave this off. */
+  readonly parallel?: boolean
   readonly hash: string
   reduce(
     state: unknown,
@@ -817,7 +827,26 @@ export class DomainFoldEngine {
     return null
   }
 
-  async #applyBatch(params: ApplyBatchParams): Promise<ApplyBatchResult> {
+  // Only already-bound, independent command targets enter a window. An
+  // assumption, import, upgrade, dynamic binding or multi-command fact is a
+  // barrier. Bound the outstanding snapshots independently of the log length.
+  #window(facts: readonly SignedFact[], at: number, fuel: number): TopicTrial[] {
+    const trials: TopicTrial[] = []
+    for (let i = at; i < facts.length && trials.length < 4; i++) {
+      if (fuel + (trials.length + 1) * this.#costSchedule.perFactMaxFuel > this.#costSchedule.perStatementMaxFuel) break
+      const f = facts[i]!
+      if (f.assumes?.length || f.parts.length !== 1) break
+      const part = f.parts[0]!
+      if (part?.kind !== 'command') break
+      const topic = part.topic
+      const hash = this.#bindings.get(topic)
+      if (!hash || !this.topics.has(topic) || this.#programs.get(hash)?.parallel !== true || trials.some(t => t.topic === topic)) break
+      trials.push({ topic, reads: new Set(), heads: false })
+    }
+    return trials
+  }
+
+  async #applyBatch(params: ApplyBatchParams, trial?: TopicTrial, nested = false): Promise<ApplyBatchResult> {
     const outcomes: CommandOutcomeRecord[] = []
     let statementFuelUsed = params.statementFuelUsed ?? 0
     let lastAuthor: Uint8Array | null = null
@@ -826,6 +855,41 @@ export class DomainFoldEngine {
     const hasPathSeals = this.#pathSeals.length > 0
 
     for (let factIndex = 0; factIndex < params.facts.length; factIndex++) {
+      if (!trial && factIndex + 1 < params.facts.length) {
+        const window = this.#window(params.facts, factIndex, statementFuelUsed)
+        if (window.length > 1) {
+          // No writes while tasks run. Commit in log order, validating reads
+          // even on refusals and faults. Only the canonical attempt is charged.
+          const options = { ...params, statementFuelUsed }
+          const results = await Promise.allSettled(window.map((task, i) =>
+            this.#applyBatch({ ...options, facts: [params.facts[factIndex + i]!] }, task)))
+          const changed = new Set<string>()
+          for (let i = 0; i < window.length; i++) {
+            const task = window[i]!, result = results[i]!, fact = params.facts[factIndex + i]!
+            const stale = changed.size > 0 && (task.heads || [...task.reads].some(t => changed.has(t)))
+            try {
+              if (stale || statementFuelUsed + this.#costSchedule.perFactMaxFuel > this.#costSchedule.perStatementMaxFuel) {
+                const retry = await this.#applyBatch({ ...params, facts: [fact], statementFuelUsed }, undefined, true)
+                statementFuelUsed = retry.statementFuelUsed
+                outcomes.push(...retry.outcomes)
+                if (retry.outcomes.some(o => o.status === 'accepted' || o.status === 'yielded')) changed.add(task.topic)
+              } else {
+                if (result.status === 'rejected') throw result.reason
+                if (task.commit) { task.commit(); changed.add(task.topic) }
+                for (const rec of result.value.outcomes) {
+                  this.#outcomes.set(`${rec.factId}:${rec.partIndex}`, rec)
+                  outcomes.push(rec)
+                }
+                statementFuelUsed += result.value.statementFuelUsed - options.statementFuelUsed
+              }
+            } catch (error) {
+              throw interruptionOf(error, computeFactId(fact), { facts: factIndex + i, outcomes, statementFuelUsed })
+            }
+          }
+          factIndex += window.length - 1
+          continue
+        }
+      }
       const fact = params.facts[factIndex]!
       const factId = computeFactId(fact)
       // An import folds the family command it carries, as its author's, at the import's own place
@@ -884,7 +948,7 @@ export class DomainFoldEngine {
             const part = writing.parts[partIndex]!
             if (part.kind === 'assertion' || part.kind === 'import') continue
             const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 }
-            this.#outcomes.set(`${factId}:${partIndex}`, rec)
+            if (!trial) this.#outcomes.set(`${factId}:${partIndex}`, rec)
             outcomes.push(rec)
           }
           continue
@@ -909,7 +973,7 @@ export class DomainFoldEngine {
             const part = writing.parts[partIndex]!
             if (part.kind === 'assertion' || part.kind === 'import') continue
             const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: failedAssumption, usage: ZERO_USAGE, totalFuel: 0 }
-            this.#outcomes.set(`${factId}:${partIndex}`, rec)
+            if (!trial) this.#outcomes.set(`${factId}:${partIndex}`, rec)
             outcomes.push(rec)
           }
           continue
@@ -1060,7 +1124,15 @@ export class DomainFoldEngine {
               // A key whose write joins an open page holds its role's words from this write on
               return joins === undefined || joins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: joins.words }
             },
-            foldHeads: () => this.foldHeads(),
+            foldHeads: () => {
+              const heads = this.foldHeads()
+              if (!trial) return heads
+              return {
+                known: heads.known,
+                get topics() { trial.heads = true; return heads.topics },
+                get authors() { trial.heads = true; return heads.authors },
+              }
+            },
             topicPrograms: () => {
               if (stagedBindings.size === 0) return this.#bindings
               const merged = new Map(this.#bindings)
@@ -1072,7 +1144,17 @@ export class DomainFoldEngine {
               if (this.isDefaultDomain && params.publicDefaultState && flowRulePermitsRead(this.label, 'public')) {
                 for (const [t, v] of params.publicDefaultState) out[t] = cloneTopicState(v)
               }
-              for (const t of this.topics) out[t] = cloneTopicState(getStagedState(t))
+              for (const t of this.topics) {
+                const value = getStagedState(t)
+                // Capture the immutable version now. Copy it once, only when
+                // accessed. Enumeration for serialization reads every value.
+                Object.defineProperty(out, t, { enumerable: true, configurable: true, get() {
+                  trial?.reads.add(t)
+                  const copy = cloneTopicState(value)
+                  Object.defineProperty(out, t, { value: copy, enumerable: true, configurable: true, writable: true })
+                  return copy
+                } })
+              }
               return out
             },
             can: (action, resource, pHex) =>
@@ -1080,6 +1162,7 @@ export class DomainFoldEngine {
             ...(guest !== undefined ? { guest } : {}),
             ...(account !== undefined ? { account } : {}),
             readTopic: targetTopic => {
+              trial?.reads.add(targetTopic)
               if (this.topics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
               // Flow rule + domain isolation (§3.3, §3.4):
               // Non-default domains read ONLY their own topics; default private domains also read public default.
@@ -1197,14 +1280,18 @@ export class DomainFoldEngine {
         }
 
         if (!factFailed) {
-          // Commit all staged dynamic topics, topic states and bindings atomically
-          for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
-          for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
-          for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
-          let wrote = false
-          for (const part of writing.parts) if (part.kind !== 'assertion' && part.kind !== 'import') { this.#lastOps.set(part.topic, factId); wrote = true }
-          if (wrote) this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
-          if (importedId !== null) this.#imported.add(importedId)
+          const commit = () => {
+            // Commit all staged dynamic topics, topic states and bindings atomically
+            for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
+            for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
+            for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
+            let wrote = false
+            for (const part of writing.parts) if (part.kind !== 'assertion' && part.kind !== 'import') { this.#lastOps.set(part.topic, factId); wrote = true }
+            if (wrote) this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
+            if (importedId !== null) this.#imported.add(importedId)
+          }
+          if (trial) trial.commit = commit
+          else commit()
         }
 
         for (const rec of stagedOutcomes) {
@@ -1219,7 +1306,7 @@ export class DomainFoldEngine {
                 totalFuel: rec.totalFuel,
               }
             : rec
-          this.#outcomes.set(`${factId}:${finalRec.partIndex}`, finalRec)
+          if (!trial) this.#outcomes.set(`${factId}:${finalRec.partIndex}`, finalRec)
           outcomes.push(finalRec)
         }
       } catch (err) {
@@ -1228,7 +1315,7 @@ export class DomainFoldEngine {
       }
     }
 
-    if (params.isSettled && params.height !== undefined) {
+    if (!trial && !nested && params.isSettled && params.height !== undefined) {
       this.#settledHeight = params.height
     }
     return { outcomes, statementFuelUsed }

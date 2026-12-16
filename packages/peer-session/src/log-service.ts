@@ -577,7 +577,8 @@ export interface ConnectLogServiceOptions {
   readonly timeoutMs?: number
   /**
    * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
-   * and short unsigned `getContent` and `getStatement` requests as GETs. Only for a base serving
+   * and short unsigned `getContent` requests as GETs. Only immutable content may use the
+   * browser cache. Tail sharing is handled at the service edge. Only for a base serving
    * these GETs (`createLogServiceHandler` does): a proxy in front
    * of another service may take POSTs only.
    */
@@ -629,9 +630,9 @@ export function connectLogService(
       const headers: Record<string, string> = {}
       if (method === 'getContent') headers.accept = 'application/cbor'
       response = options?.pullByGet === true && (publicPull || publicContent) && encoded.length <= 2048
-        ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', headers, signal: controller.signal })
+        ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: publicContent ? 'default' : 'no-store', headers, signal: controller.signal })
         : await doFetch(`${base}/${method}`, {
-          method: 'POST',
+          method: 'POST', cache: 'no-store',
           headers: { ...headers, 'content-type': 'application/json' },
           body: encoded,
           signal: controller.signal,

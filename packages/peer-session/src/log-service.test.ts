@@ -222,6 +222,7 @@ describe('hosted log service', () => {
     expect((await client.pullAfter(logId,'authority','')).entries).toEqual([])
     expect((await client.pullAfter(logId,'authority','',{reader})).entries).toEqual([])
     expect(requests.map(r => r.method)).toEqual(['GET', 'POST'])
+    expect(requests.map(r => r.cache)).toEqual(['no-store', 'no-store'])
   })
 
   it('answers content in CBOR on GET and POST and refuses a request that does not accept it, LOG_CONTENT_CBOR_REQUIRED', async () => {
@@ -244,6 +245,7 @@ describe('hosted log service', () => {
     for (const pullByGet of [true, false]) {
       const client = connectLogService(base, { pullByGet, fetch: async (input, init) => {
         const request = new Request(input, init)
+        expect(init?.cache).toBe(pullByGet ? 'default' : 'no-store')
         expect(request.headers.get('accept')).toBe('application/cbor')
         const response = (await handler(request))!
         expect(response.headers.get('content-type')).toBe('application/cbor')
@@ -1096,4 +1098,40 @@ describe('hosted log service', () => {
     await expect(pull()).resolves.toBeDefined()
     expect(await host.service.canReadLog(genesis.logId, owner.publicKeyHex)).toBe(true)
   })
+})
+
+it('overlaps independent cold reads and drains a failed pull before the next request', async () => {
+  const store = new MemoryBytesStore(), identity = createLogIdentity()
+  const { logId } = await createLog(openLogServiceHost({ identity, store }), { creator: createLogIdentity() })
+  const domain = LogStoreKeys.domain(logId, 'authority')
+  const entries = domain + '/e/', anchors = domain + '/a/'
+  const active = new Set<string>(), overlaps = new Set<string>()
+  let fail = false
+  const scan = store.iteratePrefix.bind(store)
+  store.iteratePrefix = async function* (prefix, options) {
+    for (const other of active) overlaps.add([other, prefix].sort().join('|'))
+    active.add(prefix)
+    try {
+      await Promise.resolve()
+      if (fail && prefix === entries) throw Error('entry read interrupted')
+      if (fail && prefix === anchors) await new Promise(resolve => setTimeout(resolve, 5))
+      yield* scan(prefix, options)
+    } finally { active.delete(prefix) }
+  }
+  const host = openLogServiceHost({ identity, store })
+  const page = await host.pullAfter(logId, 'authority', '')
+  expect(overlaps).toContain([LogStoreKeys.authorityRows(logId), LogStoreKeys.subscriptions(logId)].sort().join('|'))
+  expect(overlaps).toContain([entries, anchors].sort().join('|'))
+  overlaps.clear()
+  const fresh = await host.boot({ logId })
+  expect(overlaps).toContain([entries, anchors].sort().join('|'))
+  expect(fresh.completePages?.authority?.nextAnchors).toEqual(page.nextAnchors)
+  expect((await host.boot({ logId, cursors: { authority: page.next } })).completePages?.authority).toBeUndefined()
+  fail = true
+  await expect(host.boot({ logId })).rejects.toThrow('entry read interrupted')
+  expect(active.size).toBe(0)
+  await expect(host.pullAfter(logId, 'authority', '')).rejects.toThrow('entry read interrupted')
+  expect(active.size).toBe(0)
+  fail = false
+  expect(await host.pullAfter(logId, 'authority', '')).toEqual(page)
 })

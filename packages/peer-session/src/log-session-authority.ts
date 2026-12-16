@@ -166,8 +166,14 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     // refused or unreadable bundle changes nothing: the bindings then fetch what they lack as before
     // Only a complete first page answers the initial pull. Older services,
     // a retained cursor, partial pages and checkpoint cuts still need a pull.
+    // If a transport truncated the advertised pages, discard the entire optimization.
+    // Never advance a delta cursor past rows we did not receive.
+    const intact = Object.entries(response.completePages ?? {}).every(([domain, page]) =>
+      page?.next === response.cursors?.[domain] && page?.entries === response.deltaEntries[domain]?.length &&
+      page?.anchors === response.anchors?.[domain]?.length && typeof page?.nextAnchors === 'string')
     const firstPage = (domain: string): PullAfterResponse | undefined => {
-      const next = response.cursors?.[domain], nextAnchors = response.completeAnchorCursors?.[domain]
+      if (!intact) return undefined
+      const next = response.cursors?.[domain], nextAnchors = response.completePages?.[domain]?.nextAnchors
       const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain]
       if (cursors[domain] !== undefined || session.serviceCursors.has(domain) || response.bestCheckpoints[domain] !== null ||
         typeof next !== 'string' || typeof nextAnchors !== 'string' || !entries || !anchors) return undefined
@@ -210,7 +216,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       // usable if this device installed that checkpoint (otherwise it replays from the start)
       const from = cursors[domain] !== undefined ? 'cursor' : response.bestCheckpoints[domain] ?? null
       const page = firstPage(domain)
-      if (!page && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
+      if (intact && !page && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
       await session.pullDomain(domain, page)
     }))
     return { response, principalProofVerified: false, unwrappedLockboxCount }

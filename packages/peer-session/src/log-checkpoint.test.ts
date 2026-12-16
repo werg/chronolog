@@ -142,7 +142,12 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const blobs = await Promise.all(Array.from({ length: 72 }, (_, i) => put(60 * 1024, i)))
     const pages = await Promise.all(Array.from({ length: 32 }, (_, i) => put(8192, i)))
     const index = await put(300, 0, pages)
-    const module = 'cas:sha256-' + await app.cas.put(new TextEncoder().encode(COUNTER), [], 'public')
+    const code = `import { get } from 'chronolog:cas';
+      export default {
+        reduce(state) { return { ok: true, state } },
+        query(state, key) { return key === null ? state : JSON.parse(get(state.roots[key])).bytesHex.slice(0, 2) }
+      }`
+    const module = 'cas:sha256-' + await app.cas.put(new TextEncoder().encode(code), [], 'public')
     const initialState = { roots: [...blobs, index].map(hash => 'cas:sha256-' + hash) }
     expect((await app.session.bindTopic({ domain: 'app', topic: 'tasks', module, initialState })).ok).toBe(true)
     await app.caughtUp()
@@ -158,6 +163,14 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(cold.session.checkpointBaseOf('app')).toBeDefined()
     expect(await cold.query('tasks', null)).toEqual(initialState)
     for (const hash of [index, ...pages, ...blobs]) expect(await cold.cas.get(hash, 'public')).toBeNull()
+    const view = await cold.readView()
+    try {
+      await expect(view.query('tasks', 1)).resolves.toBe('01')
+      expect(await cold.query('tasks', 1)).toBe('01')
+      await expect(view.query('tasks', 1)).resolves.toBe('01')
+      expect(await cold.cas.get(blobs[2]!, 'public')).toBeNull()
+    } finally { view.release() }
+    await expect(view.query('tasks', 2)).rejects.toThrow('READ_VIEW_RELEASED')
     // Reading it fetches it: the index and its 32 pages
     expect(await cold.session.fetchContent([index])).toBe(33)
   })
@@ -791,7 +804,18 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     }
     expect(seen.length).toBe(45)
     expect(new Set(seen).size).toBe(45)
-    const all = await reader.fetchFamilyFacts({}, 1000)
+    const original = host.pullAfter.bind(host)
+    const calls: string[] = []
+    vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
+      if (domain !== 'app') return original(id, domain, cursor, options)
+      calls.push(options?.anchorsAfter ?? '')
+      if (calls.length === 1) return { entries: [], anchors: [], next: cursor, nextAnchors: 'progress', more: true }
+      return original(id, domain, cursor)
+    })
+    const history = reader.fetchFamilyFacts({}, 1000)
+    await expect(history).resolves.toHaveProperty('facts.length', 45)
+    const all = await history
+    expect(calls.slice(0, 2)).toEqual(['', 'progress'])
     expect(all.facts.map(f => f.factId)).toEqual(app.familyFacts({}, 1000).facts.map(f => f.factId))
     await reader.close()
     await app.close()
@@ -1089,4 +1113,24 @@ describe('checkpoints with no service: peers only', () => {
     expect((await a.ingestPeerFacts(AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
     expect(a.bindings().find(x => x.topic === 'counter')?.module).toBe(module)
   }, 120_000)
+})
+
+it('accepts progress on the statement cursor alone and rejects a double stall', async context => {
+  const { host, owner, genesis, now } = await publicPage()
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, now, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  context.onTestFinished(() => app.close())
+  await app.caughtUp()
+  const pull = host.pullAfter.bind(host)
+  const cursors: string[] = []
+  let stall = false
+  vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
+    if (domain !== 'app') return pull(id, domain, cursor, options)
+    cursors.push(options?.anchorsAfter ?? '')
+    if (cursors.length > 3) throw Error('repeated a stalled page')
+    return { entries: [], anchors: [], next: cursor, nextAnchors: 'advanced', more: stall || cursors.length === 1 }
+  })
+  await expect(app.session.syncWithHost()).resolves.toMatchObject({ pulledCount: 0 })
+  expect(cursors).toEqual([expect.any(String), 'advanced'])
+  stall = true
+  await expect(app.session.syncWithHost()).rejects.toThrow('LOG_PAGE_STALLED')
 })

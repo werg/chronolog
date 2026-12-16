@@ -3,9 +3,16 @@ import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, verifySignedFact, verifyEnvelopeOuter, type SignedFact } from '@chronolog/kernel'
 import { AuthorityRegisters, AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority } from './datalog-authority.js'
 import { admitsFact, authorityGenesisOf, targetMatchesLog } from './log-session-genesis.js'
-import type { DomainLogGenesis, DomainRecord, StoredLogEntry } from './log-session-types.js'
+import type { DomainLogGenesis, DomainRecord, StoredLogEntry, PullAfterResponse } from './log-session-types.js'
 
 export * from './log-signatures.js'
+
+// Entry and statement pages share one more flag. Either cursor can advance
+// alone, including when a checkpoint filters every statement in the page.
+export function checkPullProgress(page: PullAfterResponse, cursor: string, anchorsAfter: string): void {
+  if (typeof page.next !== 'string' || typeof page.nextAnchors !== 'string') throw new Error('LOG_PULL_INVALID')
+  if (page.more && page.next === cursor && page.nextAnchors === anchorsAfter) throw new Error('LOG_PAGE_STALLED')
+}
 
 /** Authored order: author time, then fact id. */
 export function compareAuthored(a: { readonly t: number; readonly id: string }, b: { readonly t: number; readonly id: string }): number {

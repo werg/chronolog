@@ -94,7 +94,56 @@ async function fixture(context: TestContext) {
   return { app, tree, row, send, spawn, spawnArgs, reopen }
 }
 
+it('reuses speculative work across process intents without changing fuel or trusted and executing replay', async context => {
+  const { app, tree, spawn, reopen } = await fixture(context)
+  const pid = 'speculative'
+  expect(await spawn(pid, 'none')).toMatchObject({ outcome: 'accepted' })
+  const updates = [{ topic: 'procs', input: { command: 'deliver', arguments: { pid, kind: 'stdin', data: 'a', step: true } } }]
+  const before = await tree()
+  const preview = await app.simulate({ operationId: 'draft', updates })
+  expect(preview.outcomes[0]?.outcome).toBe('accepted')
+  expect(await tree()).toEqual(before)
+  const runs = app.costs().instantiations
+  const op = await app.submit({ operationId: 'commit', updates, attest: true })
+  expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
+  expect(app.costs().instantiations).toBe(runs)
+  await app.sync()
+  const result = await tree()
+  expect(result[0]!.step).toBe(before[0]!.step + 1)
+  expect(BigInt(result[0]!.fuelUsed)).toBeGreaterThan(BigInt(before[0]!.fuelUsed))
+  const engine = app.session.getEngine('os')
+  for (const mode of ['execute', 'trust'] as const) {
+    clearPureWasiProcV3Memo()
+    const reader = await reopen(mode)
+    expect(await tree(reader)).toEqual(result)
+    const replay = reader.session.getEngine('os')
+    expect(replay.computeStateRoot()).toBe(engine.computeStateRoot())
+    expect(replay.listOutcomes()).toEqual(engine.listOutcomes())
+    if (mode === 'trust') expect(reader.costs().trustedSteps).toBeGreaterThan(0)
+  }
+})
+
 describe('stopping a runaway job', () => {
+  it('rejects a stale interrupt before a quantum and accepts the current process across unrelated work', async context => {
+    const { app, send, spawn, reopen } = await fixture(context)
+    const pid = 'target'
+    const read = (reader = app) => reader.query<{ stateRoot: string; incarnation: number; step: number; status: string }>('procs', { query: 'get', arguments: { pid } })
+    expect(await app.query('procs', { query: 'describe', arguments: {} })).toMatchObject({ supportsExpectedProcess: true })
+    expect(await spawn(pid, 'none')).toMatchObject({ outcome: 'accepted' })
+    const before = await read()
+    expect(await send('step', { pid })).toMatchObject({ outcome: 'accepted' })
+    const current = await read()
+    const interrupt = ({ stateRoot, incarnation }: typeof current) =>
+      send('signal', { pid, signal: 'SIGINT', step: true, expectedProcess: { stateRoot, incarnation } })
+    expect(await interrupt(before)).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:state_moved' })
+    expect(await read()).toEqual(current)
+    expect(await spawn('unrelated', 'ignore')).toMatchObject({ outcome: 'accepted' })
+    expect(await interrupt(current)).toMatchObject({ outcome: 'accepted' })
+    const ended = await read()
+    expect(ended).toMatchObject({ status: 'exited', step: current.step + 1 })
+    for (const mode of ['execute', 'trust'] as const) expect(await read(await reopen(mode))).toEqual(ended)
+  })
+
   it('lands a SIGINT at the next fuel boundary of a never-waiting job, identically on every replica', async context => {
     const { tree, row, send, spawn, reopen } = await fixture(context)
     // Spawning runs the first slice: the job is still busy, but the step ended.

@@ -499,6 +499,82 @@ describe('lazy against eager replicas', () => {
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
   }, 60_000)
 
+  it('never retries an older offline edit over a newer on-time write on the same topic', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', isDefaultDomain: true, topics: ['windows', 'notes'] },
+    ] })
+    const store = new MemoryBytesStore()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
+    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
+    context.onTestFinished(async () => { await app.close(); await other.close() })
+    await app.sync()
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'windows', module, initialState: [] })).ok).toBe(true)
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    await app.sync()
+    await other.sync()
+    // Written offline, delivered after the owner's other device closed its window
+    app.setOnline(false)
+    const old = await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'old' } }] })
+    const note = await app.submit({ updates: [{ topic: 'notes', command: 'add', input: { text: 'keep' } }] })
+    await new Promise(resolve => setTimeout(resolve, SLACK_MS + 200))
+    const barrier = await other.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'barrier' } }] })
+    expect((await barrier.finalized()).outcome).toBe('accepted')
+    const recent = await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'new' } }] })
+    app.setOnline(true)
+    await app.caughtUp()
+    expect((await recent.finalized()).outcome).toBe('accepted')
+    const result = await old.finalized()
+    expect((await note.finalized()).outcome).toBe('accepted')
+    expect(await app.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'new' }])
+    expect(result).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    await app.close()
+    const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
+    context.onTestFinished(() => reopened.close())
+    await reopened.caughtUp()
+    expect(await reopened.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'new' }])
+    expect(await reopened.query('notes', null)).toEqual([{ text: 'keep' }])
+  }, 60_000)
+
+  it('rewrites late offline commands in author order after reopening a hash-keyed store', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
+    ] })
+    const store = new MemoryBytesStore()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
+    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
+    context.onTestFinished(async () => { await app.close(); await other.close() })
+    await app.sync()
+    const module = `cas:sha256-${await app.cas.put(utf8('export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload] } }, query(s) { return s ?? [] } }'), [], 'public')}`
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'windows', module, initialState: [] })).ok).toBe(true)
+    await app.sync()
+    await other.sync()
+    // Written offline, delivered after the owner's other device closed its window
+    app.setOnline(false)
+    const writes = []
+    for (let title = 0; title < 10; title++) {
+      writes.push(await app.submit({ updates: [{ topic: 'windows', command: 'open', input: { title } }] }))
+    }
+    await app.close()
+    await new Promise(resolve => setTimeout(resolve, SLACK_MS + 200))
+    const barrier = await other.submit({ updates: [{ topic: 'windows', command: 'open', input: { title: 'barrier' } }] })
+    expect((await barrier.finalized()).outcome).toBe('accepted')
+    const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
+    context.onTestFinished(() => reopened.close())
+    for (const write of writes) {
+      const recovered = await reopened.operations.get(write.id)
+      expect((await recovered!.finalized()).outcome).toBe('accepted')
+    }
+    const expected = [{ title: 'barrier' }, ...writes.map((_, title) => ({ title }))]
+    expect(await reopened.query('windows', null)).toEqual(expected)
+    await other.caughtUp()
+    expect(await other.query('windows', null)).toEqual(expected)
+  }, 60_000)
+
   it('a write for the fork family refused as late is written again with its preview: a new companion names the new write', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity({ accountId: 'owner' })

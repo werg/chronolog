@@ -1,5 +1,5 @@
 import { moduleRejection } from './wasm-compile-budget.js'
-import { ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
+import { posixStatImports, writePosixMode, ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
 import { cookedTermios, discipline, ICANON, ECHO, postOutput, rawTermios, validTermios, VEOL, VEOL2, VMIN, type Termios } from './wasi-tty.js'
 import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
@@ -1534,7 +1534,7 @@ function buildQuantumWasiHost(init: {
   // and a fork continues from its parent's checkpoint. Each value is a function of the operation,
   // the checkpoint and the fuel used so far, so a replay reads the same.
   const startFuel = init.fuel.policy === 'per-transition' ? BigInt(init.fuel.maxFuel) : BigInt(init.fuel.maxFuel) - init.fuel.used
-  const clockMs = init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
+  const clockMs = () => init.state.clockMs !== undefined && init.state.clockMs > init.timeMs ? init.state.clockMs : init.timeMs
   let clockRead = init.state.clockMs !== undefined
   const cpuNs = (): bigint => {
     const left = (fuel.value as bigint) + fuelFloor
@@ -1544,7 +1544,7 @@ function buildQuantumWasiHost(init: {
     if (id === 0) return BigInt(init.timeMs) * 1_000_000n
     if (id !== 1) return cpuNs()
     clockRead = true
-    return BigInt(clockMs) * 1_000_000n + cpuNs()
+    return BigInt(clockMs()) * 1_000_000n + cpuNs()
   }
   function makeExt(table: ExtDescriptors<QuantumFd>): WasiExt<QuantumFd> {
     return new WasiExt(table, {
@@ -1602,7 +1602,7 @@ function buildQuantumWasiHost(init: {
         const childExt = makeExt(child)
         const dl = deferredDynamicLinkImports()
         const childImports: WebAssembly.Imports = {
-          wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: childExt.imports,
+          wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...childExt.imports, ...posixStat },
           ...(program.compileSide !== undefined ? { env: dl.env } : {}),
         }
         const instance = instantiateWasm(program.module,
@@ -1699,6 +1699,75 @@ function buildQuantumWasiHost(init: {
     return rc
   }
 
+  const fdStat = (fd: number, outPtr: number, extended = false) => {
+    if (ext.table.handles.has(fd)) return ext.filestat(fd, outPtr, extended)
+    if (isStdio(fds.get(fd)) || fds.get(fd)?.kind === 'chronolog') {
+      const p = outPtr >>> 0
+      u8().fill(0, p, p + 64)
+      dv().setUint8(p + 16, 2)
+      if (extended) writePosixMode(dv(), outPtr, { kind: 'device' })
+      return 0
+    }
+    const entry = fds.get(fd)
+    if (entry === undefined) return 8
+    const pkg = pkgSub(entry.path)
+    const node = pkg === null ? null : init.packages.stat(pkg)
+    const inTmp = tmpSub(entry.path)
+    if (extended) {
+      const sub = stripMnt(entry.path)
+      const stored = sub !== null && !entry.detached && allowed(entry.path) ? stat(sub) : null
+      writePosixMode(dv(), outPtr, stored ?? {
+        kind: entry.kind === 'file' ? 'file' : 'dir', readOnly: pkg !== null || entry.path === '/',
+      })
+    }
+    const ino = node?.ino ?? (inTmp !== null && !entry.detached ? tmpStat(inTmp)?.ino : undefined)
+    writeFilestat(outPtr, {
+      kind: entry.kind === 'file' ? 'file' : 'dir',
+      path: entry.path,
+      size: fdSize(entry),
+      ...(ino !== undefined ? { ino } : {}),
+    })
+    return 0
+  }
+  const pathStat = (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number, extended = false) => {
+    const full = resolveRel(dirFd, pathPtr, pathLen)
+    if (full === null) return 28
+    if (full === CHRONOLOG_DEVICE) {
+      u8().fill(0, outPtr >>> 0, (outPtr >>> 0) + 64)
+      dv().setUint8((outPtr >>> 0) + 16, 2)
+      if (extended) writePosixMode(dv(), outPtr, { kind: 'device' })
+      return 0
+    }
+    const pkg = pkgSub(full)
+    if (pkg !== null) {
+      const node = init.packages.stat(pkg)
+      if (node === null) return 44
+      if (extended) writePosixMode(dv(), outPtr, { kind: node.kind, readOnly: true })
+      writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.reader.byteLength : 0 })
+      return 0
+    }
+    if (tmpSub(full) !== null) {
+      const entry = tmpStat(tmpSub(full)!)
+      if (entry === null) return 44
+      if (extended) writePosixMode(dv(), outPtr, entry)
+      writeFilestat(outPtr, entry)
+      return 0
+    }
+    const sub = stripMnt(full)
+    if (sub === null) {
+      if (full !== '/') return 44
+      if (extended) writePosixMode(dv(), outPtr, { kind: 'dir', readOnly: true })
+      writeFilestat(outPtr, ROOT_DIR)
+      return 0
+    }
+    if (!allowed(full)) return ERRNO_NOTCAPABLE
+    const entry = stat(sub)
+    if (entry === null) return 44
+    if (extended) writePosixMode(dv(), outPtr, entry)
+    writeFilestat(outPtr, entry)
+    return 0
+  }
+  const posixStat = posixStatImports(u8, fdStat, pathStat)
   const wasi: Record<string, (...a: never[]) => unknown> = {
     args_sizes_get: (argcPtr: number, bufSizePtr: number) => {
       dv().setUint32(argcPtr >>> 0, argBytes.length, true)
@@ -2015,28 +2084,7 @@ function buildQuantumWasiHost(init: {
       dv().setBigUint64(outPtr >>> 0, BigInt(entry.offset), true)
       return 0
     },
-    fd_filestat_get: (fd: number, outPtr: number) => {
-      if (ext.table.handles.has(fd)) return ext.filestat(fd, outPtr)
-      if (isStdio(fds.get(fd)) || fds.get(fd)?.kind === 'chronolog') {
-        const p = outPtr >>> 0
-        u8().fill(0, p, p + 64)
-        dv().setUint8(p + 16, 2)
-        return 0
-      }
-      const entry = fds.get(fd)
-      if (entry === undefined) return 8
-      const pkg = pkgSub(entry.path)
-      const node = pkg === null ? null : init.packages.stat(pkg)
-      const inTmp = tmpSub(entry.path)
-      const ino = node?.ino ?? (inTmp !== null && !entry.detached ? tmpStat(inTmp)?.ino : undefined)
-      writeFilestat(outPtr, {
-        kind: entry.kind === 'file' ? 'file' : 'dir',
-        path: entry.path,
-        size: fdSize(entry),
-        ...(ino !== undefined ? { ino } : {}),
-      })
-      return 0
-    },
+    fd_filestat_get: fdStat,
     path_open: (dirFd: number, _dirFlags: number, pathPtr: number, pathLen: number, oflags: number, _rb: bigint, _ri: bigint, fdflags: number, outFdPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
@@ -2144,39 +2192,7 @@ function buildQuantumWasiHost(init: {
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return 0
     },
-    path_filestat_get: (dirFd: number, _flags: number, pathPtr: number, pathLen: number, outPtr: number) => {
-      const full = resolveRel(dirFd, pathPtr, pathLen)
-      if (full === null) return 28
-      if (full === CHRONOLOG_DEVICE) {
-        u8().fill(0, outPtr >>> 0, (outPtr >>> 0) + 64)
-        dv().setUint8((outPtr >>> 0) + 16, 2)
-        return 0
-      }
-      const pkg = pkgSub(full)
-      if (pkg !== null) {
-        const node = init.packages.stat(pkg)
-        if (node === null) return 44
-        writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.kind === 'file' ? node.reader.byteLength : 0 })
-        return 0
-      }
-      if (tmpSub(full) !== null) {
-        const entry = tmpStat(tmpSub(full)!)
-        if (entry === null) return 44
-        writeFilestat(outPtr, entry)
-        return 0
-      }
-      const sub = stripMnt(full)
-      if (sub === null) {
-        if (full !== '/') return 44
-        writeFilestat(outPtr, ROOT_DIR)
-        return 0
-      }
-      if (!allowed(full)) return ERRNO_NOTCAPABLE
-      const entry = stat(sub)
-      if (entry === null) return 44
-      writeFilestat(outPtr, entry)
-      return 0
-    },
+    path_filestat_get: pathStat,
     path_readlink: (dirFd: number, pathPtr: number, pathLen: number, bufPtr: number, bufLen: number, outPtr: number) => {
       const full = resolveRel(dirFd, pathPtr, pathLen)
       if (full === null) return 28
@@ -2622,7 +2638,7 @@ function buildQuantumWasiHost(init: {
   }
 
   return {
-    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: ext.imports },
+    imports: { wasi_snapshot_preview1: wasi, chronolog_proc: chronologProc, wasi_ext: { ...ext.imports, ...posixStat } },
     bindMemory: (m, counter, resident) => { memory = m; fuel = counter; residency = resident },
     shouldYield: () => wantInputYield || httpRequest !== null,
     boundarySignal,
@@ -2697,7 +2713,7 @@ function buildQuantumWasiHost(init: {
         } } : {}),
         ...(stdinNonblock ? { stdinNonblock: true as const } : {}),
         ...(latestFrame !== null ? { frame: latestFrame } : {}),
-        ...(clockRead ? { clockMs } : {}),
+        ...(clockRead ? { clockMs: clockMs() } : {}),
       }
     },
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
@@ -2733,7 +2749,11 @@ export interface QuantumCommand {
   readonly maxFuel?: number
 }
 
+/** Local execution advice only. Never an output, read set or attestation. */
+export interface QuantumObservations { readonly time: boolean; readonly intent: boolean }
+
 interface ExecuteWasiProcV3QuantumOptions {
+  readonly onQuantumObservations?: (observed: QuantumObservations) => void
   /** A child program; a dynamic main also gets the one-shot compiler of its side modules. */
   readonly resolveChild: (name: string) => QuantumChild | undefined
   /** The child a program file's bytes run as (`posix_spawn` of a path outside `/pkg/<name>`). */
@@ -2918,8 +2938,9 @@ async function runQuantum(
 ): Promise<QuantumResult> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
   const { reads } = vfs
-  const timeMs = options.timeMs ?? 0
-  const intentId = options.intentId ?? '0'.repeat(64)
+  // Observe only reads made by the successful attempt, including the monotonic
+  // clock saved in a suspended checkpoint and generated HTTP request ids.
+  const observed = { time: false, intent: false }
   // A child process of a sliced job runs its command's stoppable build, under the job's descriptor.
   const command = typeof quantum.command === 'string' ? options.commandBuild?.(quantum.command) : undefined
   if (typeof quantum.command === 'string' && command === undefined) return { output: { rejected: 'wasi:command_not_stoppable' }, reads }
@@ -3122,9 +3143,9 @@ async function runQuantum(
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: prevTmp ?? emptyTmp(),
       tmpCap: options.descriptorMaxMemoryBytes,
-      timeMs,
+      get timeMs() { observed.time = true; return options.timeMs ?? 0 },
       fuel: { policy: fuelPolicy, maxFuel, used: prevFuelUsed },
-      intentId,
+      get intentId() { observed.intent = true; return options.intentId ?? '0'.repeat(64) },
       ...(program.profile?.polls === 'io+fuel' && options.commandBuild !== undefined ? { processes: options.commandBuild } : {}),
       childOutput: { stdout: concatBytes(...childOutput.stdout), stderr: concatBytes(...childOutput.stderr) },
       ...await sharedPipeInputs(quantum, prevWasiState === undefined, cas, partition),
@@ -3320,6 +3341,7 @@ async function runQuantum(
       } : {}),
       usage,
     }
+    options.onQuantumObservations?.(observed)
     return {
       output: output as unknown as JsonValue,
       reads,
@@ -3354,6 +3376,7 @@ async function runQuantum(
     } : {}),
     usage,
   }
+  options.onQuantumObservations?.(observed)
   return {
     output: output as unknown as JsonValue,
     reads,

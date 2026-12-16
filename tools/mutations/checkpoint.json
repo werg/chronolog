@@ -110,5 +110,29 @@
     "replace": "",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "a new device's first sync does not wait for the checkpoint: it writes while the bundle is still read, and its data still comes from the checkpoint"
+  },
+  {
+    "id": "checkpoint-statement-only-progress",
+    "source": "packages/peer-session/src/log-entries.ts",
+    "find": "page.next === cursor && page.nextAnchors === anchorsAfter",
+    "replace": "page.next === cursor",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "accepts progress on the statement cursor alone and rejects a double stall"
+  },
+  {
+    "id": "checkpoint-truncated-boot",
+    "source": "packages/peer-session/src/log-session-authority.ts",
+    "find": "if (!intact) return undefined",
+    "replace": "if (false) return undefined",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "skips only verified boot tips, pulls incomplete domains together and checks again on the next sync"
+  },
+  {
+    "id": "checkpoint-repeat-live-tip",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "const promote = startAt < final.length",
+    "replace": "const promote = false && startAt < final.length",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "a replica finalizes an unchanged live tip without replay and skips unchanged snapshot exports"
   }
 ]

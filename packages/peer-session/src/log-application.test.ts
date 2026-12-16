@@ -61,8 +61,8 @@ describe('the application session over a log service', () => {
     const link = new Proxy(host, { get(target, key) {
       if (key === 'boot' && variant === 'legacy') return async (request: Parameters<typeof host.boot>[0]) => {
         const response = await host.boot(request)
-        const { completeAnchorCursors, ...legacy } = response
-        expect(completeAnchorCursors).toBeDefined()
+        const { completePages, ...legacy } = response
+        expect(completePages).toBeDefined()
         return legacy
       }
       if (key === 'pullAfter') return pulls
@@ -395,6 +395,7 @@ describe('final outcomes', () => {
     // A device store that can fail its writes (a full disk)
     let failing = false
     class FlakyStore extends MemoryBytesStore {
+      override putMany(...args: Parameters<MemoryBytesStore['putMany']>) { return failing ? Promise.reject(new Error('DISK_FULL')) : super.putMany(...args) }
       override put(key: string, bytes: Uint8Array) { return failing ? Promise.reject(new Error('DISK_FULL')) : super.put(key, bytes) }
       override conditionalBatch(...args: Parameters<MemoryBytesStore['conditionalBatch']>) { return failing ? Promise.reject(new Error('DISK_FULL')) : super.conditionalBatch(...args) }
     }

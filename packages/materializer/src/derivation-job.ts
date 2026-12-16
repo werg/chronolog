@@ -9,7 +9,7 @@ import type { ComputePriority, JetRegistry } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
-import type { QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
+import type { QuantumObservations, QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import type { WasiProcessDescriptor } from './wasi-process-derivation.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import type { ProgramBuilds, WasiProgramBuilds } from './program-builds.js'
@@ -61,6 +61,7 @@ export interface DerivationJobResult {
   readonly reads?: JsonValue
   /** The pages a resident program's quantum touched (advice for a later resume, never output). */
   readonly workingSet?: QuantumWorkingSet
+  readonly observed?: QuantumObservations
 }
 
 /** The `wasi-process` runner, created once per thread (its compiled modules serve every table). */
@@ -75,7 +76,9 @@ export function resetDerivationJobRunners(): void {
 export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult> {
   if (job.kind === 'wasi-proc-v3') {
     const { executeWasiProcV3 } = await import('./wasi-proc-v3.js')
+    let observed: QuantumObservations | undefined
     const res = await executeWasiProcV3({
+      onQuantumObservations: value => { observed = value },
       cas: env.cas,
       descriptor: job.descriptor,
       inputs: job.inputs,
@@ -90,7 +93,7 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
     })
-    return { output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }) }
+    return { ...(observed === undefined ? {} : { observed }), output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }) }
   }
   const load = wasiProcessRunner ??= import('./wasi-process-derive-runner.js').then(m => m.createWasiProcessDescriptorRunner())
   void load.catch(() => { if (wasiProcessRunner === load) wasiProcessRunner = undefined })

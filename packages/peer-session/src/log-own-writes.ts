@@ -1,4 +1,4 @@
-import type { BytesStore } from '@chronolog/records'
+import { writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { utf8 } from '@chronolog/canonical'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 
@@ -144,9 +144,9 @@ export class OwnWrites {
   }
 
   /** Follow a write just stored (durable before `submit` returns). */
-  async track(record: OwnWriteRecord): Promise<void> {
+  async track(record: OwnWriteRecord, indexes: readonly BytesStoreEntry[] = []): Promise<void> {
     const bytes = encode(record)
-    await this.#access.store.put(this.#ownKey(record.operationId), bytes)
+    await writeBytesMany(this.#access.store, [...indexes, { key: this.#ownKey(record.operationId), value: bytes }])
     this.#open.set(record.operationId, { record, bytes })
   }
 

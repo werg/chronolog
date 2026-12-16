@@ -20,6 +20,8 @@ import { componentProgram } from 'chronolog/reducer';
  *   nothing; a `deliver` naming `inputAfter` (that fact, or null for none) lands only right after
  *   it (`proc:input_moved` otherwise), for input whose meaning depends on the prompt it was typed
  *   at. A resize, a step, or any other process's write moves nothing it names.
+ * - A non-HTTP delivery, signal or resize may name `expectedProcess` (the addressed PID's
+ *   stateRoot and incarnation). Check it after permissions, before forwarding or stepping.
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
@@ -286,6 +288,21 @@ function computeProcRoot(p) {
     capabilities: p.capabilities ?? {},
     ...(p.packages ? { packages: p.packages } : {}),
   }));
+}
+
+// The caller chooses whether it needs this exact process state. A plain key
+// still appends, and inputAfter independently constrains the typed stream.
+function checkExpectedProcess(proc, expected) {
+  if (expected === undefined) return null;
+  if (!expected || typeof expected !== 'object' || Array.isArray(expected) ||
+      !Number.isSafeInteger(expected.incarnation) || expected.incarnation < 1 ||
+      typeof expected.stateRoot !== 'string' || !/^[a-f0-9]{64}$/.test(expected.stateRoot)) {
+    return { ok: false, code: 'proc:invalid_process_expectation' };
+  }
+  if (expected.incarnation !== proc.incarnation || expected.stateRoot !== proc.stateRoot) {
+    return { ok: false, code: 'proc:state_moved' };
+  }
+  return null;
 }
 
 function matchesFence(proc, fence) {
@@ -1166,6 +1183,8 @@ export const procTreeComponent = {
       }
       // Input to a job reaches the process in its foreground: the child it waits for, if any.
       if (kind !== 'http') {
+        const refused = checkExpectedProcess(existing, input.expectedProcess);
+        if (refused) return refused;
         const target = foreground(cur, existing).at(-1);
         if (target !== existing) {
           cur.procs[pid] = withInput(existing, tx);
@@ -1202,6 +1221,8 @@ export const procTreeComponent = {
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:terminated' };
       }
+      const refused = checkExpectedProcess(existing, input.expectedProcess);
+      if (refused) return refused;
       if (existing.httpRequest && input.step === true) return { ok: false, code: 'proc:http_pending' };
       const nextTty = parseTty({ ...(existing.tty ?? {}), cols: input.cols, rows: input.rows });
       if (!nextTty) return { ok: false, code: 'proc:invalid_tty' };
@@ -1231,6 +1252,8 @@ export const procTreeComponent = {
       if (existing.status === 'exited' || existing.status === 'killed') {
         return { ok: false, code: 'proc:already_terminated' };
       }
+      const refused = checkExpectedProcess(existing, input.expectedProcess);
+      if (refused) return refused;
       const signo = SIGNAL_NUMBERS[sig];
       if (sig === 'SIGKILL' || input.immediate === true) {
         // Its child processes end with it; a parent waiting for it goes on.
@@ -1392,6 +1415,7 @@ export const procTreeComponent = {
         supportsContinuations: true,
         supportsCowFork: true,
         supportsInterrupts: true,
+        supportsExpectedProcess: true,
         commands: {
           spawn: { description: 'Start an ephemeral or resident process with deterministic halt, tty & permission policies' },
           step: { description: 'Advance a suspended process by one bounded quantum (enforces permissions.compute)' },

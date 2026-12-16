@@ -1,7 +1,7 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { bindingProgramHash } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
@@ -242,6 +242,29 @@ describe('bind on a bound topic', () => {
     expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
     expect(cold.session.bindings().find(x => x.topic === 'board')?.initialState).toEqual({ reset: true })
   }, 120_000)
+
+  it('hydrates a populated first page and its current programs in one batch, then pulls changes normally', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board', 'notes'] }] })
+    const a = await device(host, genesis, owner)
+    const modules = [await put(a.cas, 1), await put(a.cas, 2)]
+    await a.session.bindTopics(['board', 'notes'].map((topic, i) => ({ domain: 'board', topic, module: modules[i]!, initialState: [] })))
+    await post(a.session, 'first')
+    await a.session.syncWithHost()
+    const pulls = vi.spyOn(host, 'pullAfter')
+    const content = vi.spyOn(host, 'getContent')
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const reader = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await reader.bootFromHost()
+    expect(reader.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect([pulls.mock.calls.length, content.mock.calls.length]).toEqual([0, 1])
+    await post(a.session, 'second')
+    await a.session.syncWithHost()
+    await reader.syncWithHost()
+    expect(await reader.query('board', 'board', null)).toEqual({ v: 1, size: 2 })
+    expect(reader.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+  })
 
   it('bindTopics binds new topics in one authority fact, publishes what they name in one round, rebinds a bound one alone, and a refused fact refuses all it carries', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })

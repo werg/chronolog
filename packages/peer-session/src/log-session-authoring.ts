@@ -72,9 +72,9 @@ export interface LogSessionAuthoringAccess {
   /**
    * Note this device's write `factId` of `domain` (a fact of commands), before anything can decide it: its signers'
    * decision is looked for after each fold (one refused as late is written again, unless
-   * `backdated`, dated at a time asked for: that one stays refused).
+   * explicitly dated at a time asked for: that one stays refused).
    */
-  ownWrite(domain: string, factId: string, backdated: boolean): void
+  ownWrite(domain: string, factId: string, origin: number | null): void
   canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean
   attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
@@ -100,7 +100,7 @@ export interface LogSessionAuthoringAccess {
   readonly pendingOutbox: PendingOutboxItem[]
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
-  notifyAuthored(domain: string, factId: string): void
+  notifyAuthored(domain: string, factIds: readonly string[]): void
   readonly privacyAt: LogSession['privacyAt']
   pseudonymFor(group: string, epoch: number): Uint8Array
   readonly modulePrograms: ModulePrograms | null
@@ -309,6 +309,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly onFactId?: (factId: string, fact: SignedFact) => void
   /** Dated at a time the caller asked for (`authorTimeMs`), not the clock's. */
   readonly backdated?: boolean
+  readonly originalTime?: number
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
@@ -319,14 +320,35 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   // Dated already: its window must stay open for it while it is written (a loaded device can take
   // longer than the window to sign it and get the domain's lock)
   const written = session.writing(domain, unsigned.authorTime ?? options.nowMs)
+  const group: PendingOutboxItem[] = []
   try {
-    return await commitAuthoredNow(session, domain, unsigned, options)
+    // A concurrent sync or link must never see a family command while its signed
+    // execution evidence is still being prepared. Keep the whole group private
+    // until the device has persisted every fact and outbox row.
+    let result: Awaited<ReturnType<typeof stageAuthored>>
+    let seqs: number[] | undefined
+    try {
+      const origin = options.backdated ? null : options.originalTime ?? unsigned.authorTime ?? options.nowMs
+      result = await stageAuthored(session, domain, unsigned, { ...options, origin }, group)
+      seqs = session.store?.putAuthored(group, origin)
+      await session.store?.flush()
+    } catch (error) {
+      if (group.length > 0) {
+        for (const item of group) session.knownFacts.get(domain)!.delete(item.factId)
+        await session.rebuildDomainEngine(domain)
+      }
+      throw error
+    }
+    session.pendingOutbox.push(...group.map((item, i) => seqs ? { ...item, seq: seqs[i]! } : item))
+    session.notifyAuthored(domain, group.map(item => item.factId))
+    session.notifyChange([domain])
+    return result
   } finally {
     written()
   }
 }
 
-async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: string, unsigned: UnsignedFact, options: Parameters<typeof commitAuthored>[3]): ReturnType<typeof commitAuthored> {
+async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, unsigned: UnsignedFact, options: Parameters<typeof commitAuthored>[3] & { origin: number | null }, group: PendingOutboxItem[]): ReturnType<typeof commitAuthored> {
   const additionalContent = options.content === undefined ? undefined : [...options.content]
   const declare = (u: UnsignedFact): UnsignedFact => {
     const content = declarations(session, u, additionalContent)
@@ -420,7 +442,7 @@ async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: str
     // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`)
     // A write of commands: a fact of claims or previews alone answers to the write it serves
     options.onFactId?.(factId, fact)
-    if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.backdated === true)
+    if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.origin)
     session.knownFacts.get(domain)!.set(factId, fact)
     session.ingestClaims(fact)
     if (deferExecution) {
@@ -448,23 +470,7 @@ async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: str
   })
 
   const viewToUse = options.authoredView ?? session.activeNotificationView ?? undefined
-  session.store?.putFact(domain, factId, fact)
-  const seq = session.store?.putOutbox({
-    domain: domain,
-    factId,
-    fact,
-    ...(options.currentEpoch !== undefined ? { authoredEpoch: options.currentEpoch } : {}),
-  })
-  // The write is durable before it is acknowledged; a write that could not be stored is undone
-  try {
-    await session.store?.flush()
-  } catch (err) {
-    session.knownFacts.get(domain)!.delete(factId)
-    await session.rebuildDomainEngine(domain)
-    throw err
-  }
-  session.pendingOutbox.push({
-    ...(seq !== undefined ? { seq } : {}),
+  group.push({
     domain: domain,
     fact,
     factId,
@@ -472,15 +478,15 @@ async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: str
     ...(viewToUse !== undefined ? { authoredView: viewToUse } : {}),
     ...(options.overrideNoticeTags !== undefined ? { overrideNoticeTags: options.overrideNoticeTags } : {}),
   })
-  session.notifyAuthored(domain, factId)
 
   if (companion !== null && signedCompanion !== null) {
-    await commitAuthored(session, domain, companion, {
+    await stageAuthored(session, domain, companion, {
+      origin: options.origin,
       nowMs: options.nowMs,
       attest: false,
       ...(options.currentEpoch !== undefined ? { currentEpoch: options.currentEpoch } : {}),
       signed: signedCompanion,
-    })
+    }, group)
   }
 
   if (separateClaims !== null && separateClaims.length > 0) {
@@ -490,7 +496,7 @@ async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: str
       const credential = session.guestCredentialParts(spec)
       const allParts = credential.length > 0 ? [...separateClaims, ...credential] : separateClaims
       if (session.canIAttest({ author: session.identity.publicKey, parts: allParts, target: claimTarget }, options.nowMs)) {
-        await commitAuthored(session, domain, {
+        await stageAuthored(session, domain, {
           v: 1,
           author: session.identity.publicKey,
           authorTime: options.nowMs,
@@ -500,15 +506,15 @@ async function commitAuthoredNow(session: LogSessionAuthoringAccess, domain: str
           parts: allParts,
           nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
         }, {
+          origin: options.origin,
           nowMs: options.nowMs,
           attest: false,
           ...(options.currentEpoch !== undefined ? { currentEpoch: options.currentEpoch } : {}),
-        })
+        }, group)
       }
     }
   }
 
-  session.notifyChange([domain])
   return { fact, factId, provisionalOutcome: outcomes[0], provisionalOutcomes: outcomes }
 }
 

@@ -4,7 +4,7 @@
  * `LogApplicationSession` with a QuickJS module program bound on-log, and the HTTP wire
  * (`createLogServiceHandler` / `connectLogService`) so byte counts are real.
  *
- *   pnpm tsx bench/pagelog.bench.ts [--sizes 1000,5000,20000] [--json bench/results/pagelog.json]
+ *   pnpm tsx bench/pagelog.bench.ts [--sizes 1000,5000,20000] [--peers 16] [--json bench/results/pagelog.json]
  *
  * Sections:
  *   1. crypto: ML-DSA-65 keygen / sign / verify, ML-KEM-768 encapsulate / decapsulate, sizes.
@@ -13,6 +13,8 @@
  *   3. cold reader: a device with no state reads a public domain of N facts (it never joins, as a
  *      signed-out visitor): time to the current state, facts per second, bytes on the wire, and
  *      signature verifications and reducer calls per fact.
+ *   4. --peers: time a new write through independent warm readers with one reader offline.
+ *      Uses explicit sync and loopback HTTP on one event loop, with no network or push delay.
  */
 import { DatabaseSync } from 'node:sqlite'
 import { performance } from 'node:perf_hooks'
@@ -42,6 +44,8 @@ const arg = (name: string): string | undefined => {
   const i = process.argv.indexOf(`--${name}`)
   return i >= 0 ? process.argv[i + 1] : undefined
 }
+const PEERS = Number(arg('peers') ?? 0)
+if (!Number.isSafeInteger(PEERS) || PEERS < 0) throw Error('Expected nonnegative --peers')
 const SIZES = (arg('sizes') ?? '1000,5000,20000').split(',').map(Number)
 const JSON_PATH = arg('json')
 const PROFILE = arg('profile')
@@ -181,11 +185,62 @@ async function benchColdReader(n: number) {
   // Final, then the owner device publishes the checkpoint on its next sync
   await writer.whenFinal('app')
   await writer.sync()
-  await writer.close()
+  try {
+    const modes: Record<string, unknown> = {}
+    for (const mode of ['checkpoint', 'replay'] as const) modes[mode] = await coldRead(host, genesis, n, mode)
+    if (PEERS > 0) modes['tail'] = await warmTail(host, genesis, writer, n)
+    return { facts: n, authorMs: round(authorMs, 0), ...modes }
+  } finally { await writer.close() }
+}
 
-  const modes: Record<string, unknown> = {}
-  for (const mode of ['checkpoint', 'replay'] as const) modes[mode] = await coldRead(host, genesis, n, mode)
-  return { facts: n, authorMs: round(authorMs, 0), ...modes }
+async function warmTail(host: ReturnType<typeof openLogServiceHost>, genesis: Awaited<ReturnType<typeof createLog>>, writer: LogApplicationSession, n: number) {
+  const handler = createLogServiceHandler(host, { prefix: '/log' })
+  let calls = 0, bytes = 0
+  const devices = Array.from({ length: PEERS + 1 }, () => ({
+    identity: createLogIdentity(), store: new MemoryBytesStore(),
+    host: connectLogService('http://page.test/log', { signals: false, fetch: async (url, init) => {
+      const response = (await handler(new Request(url, init)))!
+      const body = await response.arrayBuffer()
+      calls++
+      bytes += body.byteLength
+      return new Response(body, response)
+    } }),
+  }))
+  const open = async (index: number) => LogApplicationSession.open({ ...devices[index]!, genesis, syncIntervalMs: 0 })
+  const check = async (reader: LogApplicationSession, expected: number) => {
+    await reader.caughtUp()
+    const value = await reader.query<{ n: number }>('counter', null)
+    if (value?.n !== expected) throw Error(`expected ${expected}, saw ${value?.n}`)
+  }
+  const readers: LogApplicationSession[] = []
+  try {
+    for (let i = 0; i <= PEERS; i++) {
+      const reader = await open(i)
+      readers.push(reader)
+      await check(reader, n)
+    }
+    await readers.pop()!.close()
+    calls = bytes = 0
+    const start = performance.now(), cpu = process.cpuUsage()
+    await writer.write('counter', 'inc', { i: n })
+    await writer.sync()
+    const writerMs = performance.now() - start
+    const times = await Promise.all(readers.map(async reader => {
+      await check(reader, n + 1)
+      return performance.now() - start
+    }))
+    const used = process.cpuUsage(cpu)
+    times.sort((a, b) => a - b)
+    const result = { peers: PEERS, calls, bytes, writerMs, cpuMs: (used.user + used.system) / 1000,
+      firstMs: times[0], p50Ms: times[Math.ceil(PEERS / 2) - 1], p95Ms: times[Math.ceil(PEERS * 0.95) - 1], lastMs: times.at(-1) }
+    const reopen = performance.now()
+    const late = await open(PEERS)
+    readers.push(late)
+    await check(late, n + 1)
+    const out = { ...result, reopenMs: performance.now() - reopen }
+    console.log('warmTail', n, JSON.stringify(out))
+    return out
+  } finally { await Promise.all(readers.map(reader => reader.close())) }
 }
 
 async function coldRead(host: ReturnType<typeof openLogServiceHost>, genesis: Awaited<ReturnType<typeof createLog>>, n: number, mode: 'checkpoint' | 'replay') {
@@ -211,7 +266,7 @@ async function coldRead(host: ReturnType<typeof openLogServiceHost>, genesis: Aw
     genesis, identity: createLogIdentity({}), host: wire, store: new MemoryBytesStore(), syncIntervalMs: 0,
     checkpoints: { trust: mode === 'replay' ? 'none' : 'admins' },
   })
-  await reader.sync()
+  await reader.caughtUp()
   const readMs = performance.now() - t0
   if (inspector) {
     const { profile } = await inspector.post('Profiler.stop')

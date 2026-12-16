@@ -112,6 +112,22 @@
     "test": "requires a current claim quorum on both warm reuse and cold continuation after an account ban"
   },
   {
+    "id": "guests-split-author-publication",
+    "source": "packages/peer-session/src/log-session-authoring.ts",
+    "find": "session.notifyAuthored(domain, group.map(item => item.factId))",
+    "replace": "for (const item of group) session.notifyAuthored(domain, [item.factId])",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "keeps family-targeted attested writes valid by emitting execution claims as a companion log-targeted fact"
+  },
+  {
+    "id": "guests-publication-blocked-by-read",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "this.#own.schedule()\n    this.#publicationDue()",
+    "replace": "this.#own.schedule()\n    this.#kick(0)",
+    "suite": "packages/peer-session/src/log-application-derive.test.ts",
+    "test": "publishes while an unrelated pull is blocked and keeps the write pending until acknowledgement"
+  },
+  {
     "id": "guests-family-target-inline-claim",
     "source": "packages/peer-session/src/log-session-authoring.ts",
     "find": "if (fact.target.kind === 'log') {",
@@ -218,8 +234,8 @@
   {
     "id": "guests-quota-tip-append-kept",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "if (this.#decide(domain)?.decisions.get(factId) === 'refused' || this.#quotaRefused.has(factId)) void this.#rebuildDomainEngine(domain)",
-    "replace": "if (false && (this.#decide(domain)?.decisions.get(factId) === 'refused' || this.#quotaRefused.has(factId))) void this.#rebuildDomainEngine(domain)",
+    "find": "if (factIds.some(id => decisions?.get(id) === 'refused' || this.#quotaRefused.has(id))) void this.#rebuildDomainEngine(domain)",
+    "replace": "if (false && (factIds.some(id => decisions?.get(id) === 'refused' || this.#quotaRefused.has(id)))) void this.#rebuildDomainEngine(domain)",
     "suite": "packages/peer-session/src/log-guest-writes.test.ts",
     "test": "a guest's third write folded at the tip of the live fold is refused as quota there as on a refold and a reopen"
   },

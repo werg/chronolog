@@ -82,8 +82,58 @@ export interface BytesStore {
   putAllIfEmpty?(entries: readonly BytesStoreEntry[]): Promise<boolean>
 }
 
+// Keep the ordered keys in small sorted blocks. Seeking a tail never enumerates
+// the whole store, and inserting a late key only shifts one block of strings.
+class OrderedKeys {
+  readonly #blocks: string[][] = []
+  #position(key: string): [number, number] {
+    let lo = 0, hi = this.#blocks.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (this.#blocks[mid]![0]! <= key) lo = mid + 1
+      else hi = mid
+    }
+    const index = Math.max(0, lo - 1), block = this.#blocks[index]
+    lo = 0
+    hi = block?.length ?? 0
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (block![mid]! < key) lo = mid + 1
+      else hi = mid
+    }
+    return [index, lo]
+  }
+
+  update(key: string, deleted: boolean): void {
+    const [i, at] = this.#position(key), block = this.#blocks[i]
+    if (!block) {
+      if (!deleted) this.#blocks.push([key])
+    } else if (deleted) {
+      block.splice(at, 1)
+      if (block.length === 0) this.#blocks.splice(i, 1)
+    } else if (block[at] !== key) {
+      block.splice(at, 0, key)
+      if (block.length > 256) this.#blocks.splice(i + 1, 0, block.splice(128))
+    }
+  }
+
+  *range(prefix: string, { after, before, limit = Infinity }: { after?: string; before?: string; limit?: number } = {}): Iterable<string> {
+    let [i, at] = this.#position(after !== undefined && after > prefix ? after : prefix)
+    for (; i < this.#blocks.length; i++, at = 0) {
+      const block = this.#blocks[i]!
+      for (; at < block.length; at++) {
+        const key = block[at]!
+        if (key === after) continue
+        if (!key.startsWith(prefix) || (before !== undefined && key >= before) || limit-- <= 0) return
+        yield key
+      }
+    }
+  }
+}
+
 /** Independent ephemeral storage for disposable peers and tests; not a durability claim. */
 export class MemoryBytesStore implements BytesStore {
+  readonly #ordered = new OrderedKeys()
   readonly #values = new Map<string, Uint8Array>()
   readonly #changelog: BytesStoreChange[] = []
   #seq = 0
@@ -99,6 +149,7 @@ export class MemoryBytesStore implements BytesStore {
     this.#maxValueBytes = options.maxValueBytes ?? Infinity
   }
   #recordChange(key: string, deleted: boolean): void {
+    this.#ordered.update(key, deleted)
     this.#changelog.push({ seq: ++this.#seq, key, deleted })
     if (this.#changelog.length > 16_384) {
       const removed = this.#changelog.splice(0, this.#changelog.length - 8_192)
@@ -187,19 +238,12 @@ export class MemoryBytesStore implements BytesStore {
     this.#usedBytes = bytes
     return true
   }
-  async *iterateEntries(): AsyncIterable<BytesStoreEntry> {
-    const snapshot = [...this.#values].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-    for (const [key, value] of snapshot) yield { key, value: value.slice() }
-  }
-  async keys(prefix = ''): Promise<readonly string[]> {
-    return [...this.#values.keys()].filter(k => k.startsWith(prefix)).sort((a, b) => a < b ? -1 : a > b ? 1 : 0)
-  }
-  async *iteratePrefix(prefix: string, options?: { readonly after?: string }): AsyncIterable<BytesStoreEntry> {
-    const after = options?.after
-    const snapshot = [...this.#values]
-      .filter(([k]) => k.startsWith(prefix) && (after === undefined || k > after))
-      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-    for (const [key, value] of snapshot) yield { key, value: value.slice() }
+  iterateEntries(): AsyncIterable<BytesStoreEntry> { return this.iteratePrefix('') }
+  async keys(prefix = ''): Promise<readonly string[]> { return [...this.#ordered.range(prefix)] }
+  async *iteratePrefix(prefix: string, options?: { readonly after?: string; readonly before?: string; readonly limit?: number }): AsyncIterable<BytesStoreEntry> {
+    // Capture references synchronously. Stored values are replaced, never mutated.
+    const snapshot = Array.from(this.#ordered.range(prefix, options), key => ({ key, value: this.#values.get(key)! }))
+    for (const { key, value } of snapshot) yield { key, value: value.slice() }
   }
   async latestChangeSeq(): Promise<number> { return this.#seq }
   async readChangesSince(afterSeq: number): Promise<{ readonly latestSeq: number; readonly changes: readonly BytesStoreChange[]; readonly reset?: boolean }> {
@@ -231,9 +275,7 @@ export class MemoryBytesStore implements BytesStore {
     return true
   }
   async entries(): Promise<readonly BytesStoreEntry[]> {
-    return [...this.#values.entries()]
-      .sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0)
-      .map(([key, value]) => ({ key, value: value.slice() }))
+    return Array.from(this.#ordered.range(''), key => ({ key, value: this.#values.get(key)!.slice() }))
   }
 }
 

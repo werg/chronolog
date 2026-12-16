@@ -258,8 +258,8 @@
   {
     "id": "operations-own-write-not-durable",
     "source": "packages/peer-session/src/log-own-writes.ts",
-    "find": "    await this.#access.store.put(this.#ownKey(record.operationId), bytes)\n    this.#open.set",
-    "replace": "    this.#open.set",
+    "find": "    await writeBytesMany(this.#access.store, [...indexes, { key: this.#ownKey(record.operationId), value: bytes }])\n    this.#open.set",
+    "replace": "    await writeBytesMany(this.#access.store, indexes)\n    this.#open.set",
     "suite": "packages/peer-session/src/log-late-refusals.test.ts",
     "test": "records a late refusal on the device, lists it after a reopen until acknowledged, and announces it once"
   },

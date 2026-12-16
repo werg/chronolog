@@ -1,5 +1,13 @@
 [
   {
+    "id": "ecosystem-vfs-ignore-read-assertion",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "if (mismatch !== null) return { ok: false, code: 'vfs:stale_read', detail: mismatch };",
+    "replace": "if (false) return { ok: false, code: 'vfs:stale_read', detail: mismatch };",
+    "suite": "packages/materializer/src/vfs-prolly.test.ts",
+    "test": "asserts only the named VFS paths without initializing or changing the filesystem"
+  },
+  {
     "id": "ecosystem-vfs-ignore-home",
     "source": "packages/materializer/src/std-programs.generated.ts",
     "find": "if (policy.home && touches(policy.home)) {",
@@ -414,6 +422,22 @@
     "replace": "return ",
     "suite": "packages/materializer/src/std-history.test.ts",
     "test": "ships a history whose current refs are this build's, which knows the process tree before its interrupt keys"
+  },
+  {
+    "id": "ecosystem-proc-expect-incarnation-unchecked",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "expected.incarnation !== proc.incarnation",
+    "replace": "false",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "guards process input against its own state and incarnation before any effects"
+  },
+  {
+    "id": "ecosystem-proc-expect-root-unchecked",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "expected.stateRoot !== proc.stateRoot",
+    "replace": "false",
+    "suite": "packages/materializer/src/proc-tree-history.test.ts",
+    "test": "guards process input against its own state and incarnation before any effects"
   },
   {
     "id": "ecosystem-proc-input-after-unchecked",
