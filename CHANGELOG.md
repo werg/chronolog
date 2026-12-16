@@ -182,7 +182,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
-- Release owners can delegate staged publication to a CI writer without granting page administration.
+- The release workflow stages verified package manifests through Team Home and confirms the published archives after registry checks.
 
 - Direct page-log peers from a Worker: `connectWorkerLogPeer(app, endpoint, { peer })` (`/webrtc`) is `connectLogPeer` for a session that runs in a browser Worker, which has no RTCPeerConnection: the rendezvous, every signature and the connection's lanes stay in the Worker (the signing key never crosses the endpoint), and the page serving `serveWorkerWebRtcConnections` on the endpoint holds the RTCPeerConnection, its media tracks and `app:*` data channels and lists the connection (`peers()`, `onPeer`) once it is up. It returns `WorkerLogPeerConnection` (`peer`, `live`, `signal`, `getRoute()`, `close()`); the offerer and in-band renegotiation rules are shared with `connectLogPeer`, so either side may run either. Layer 3 property in `@chronolog/verify` (over a relay that drops, duplicates, delays, rewrites, replays and impersonates, signalling yields only an in-order subsequence of this attempt's messages from the named member, and loses nothing over a relay that only duplicates and delays).
 - `createNativeAudioTrack().writeRtp` (`/webrtc-native`) sends serialized RTP given as a plain `Uint8Array`, as its type always allowed: Werift parses only a Node `Buffer`, so such packets were dropped.

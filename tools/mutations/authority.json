@@ -1,5 +1,13 @@
 [
   {
+    "id": "authority-release-publication",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "this.#checkRequest(log, request, 'publish_export', 'bind')\n      if (!checked.ok) throw new Error(checked.reason)\n      const { domain, viewName } = request.body",
+    "replace": "this.#checkRequest(log, request, 'publish_export', 'read')\n      if (!checked.ok) throw new Error(checked.reason)\n      const { domain, viewName } = request.body",
+    "suite": "packages/verify/src/release-publication.test.ts",
+    "test": "a valid release signature still requires publication authority"
+  },
+  {
     "id": "authority-release-rotation-signature",
     "source": "packages/materializer/src/std-programs.generated.ts",
     "find": "!verifyMLDSA65(vote.key, bytes,",
