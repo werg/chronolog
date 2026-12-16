@@ -75,10 +75,14 @@ function checkRefWriteAuth(ctx, tx, ref) {
   const author = tx.author;
   const cfg = ctx && ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
   if (cfg.releaseTopic && typeof ref === 'string' && /^(?:refs\/(?:heads|releases)\/(?:staging|production)$|refs\/tags\/v)/.test(ref)) {
-    const staged = ctx.topic(cfg.releaseTopic)?.staged;
+    const channel = ctx.topic(cfg.releaseTopic);
+    const staged = channel?.staged;
     const planned = staged?.topics?.source;
     if (staged?.opId !== tx.opId || !Array.isArray(planned) || !planned.some(c => c.arguments.ref === ref && c.arguments.newSha === tx.payload.newSha)) {
       return { ok: false, code: 'source:release_approval_required' };
+    }
+    if (channel?.config?.ownerCI && channel.config.maintainers[0] === author && tx.payload.action === 'push' && safeCan(ctx, 'writer', author)) {
+      return { ok: true, releaseMain: true };
     }
   }
   const pub = ref === undefined ? null : ctx.topic('$publications');
@@ -580,6 +584,7 @@ export const sourceRepo = {
     if (action === 'mergeMain' && (input.ref !== MAIN || tx.updates?.length !== 1 || tx.updates[0].input?.action !== 'mergeMain')) {
       return { ok: false, code: 'source:invalid_input' };
     }
+    let releaseMain = false;
     if (action === 'setDefaultBranch' || action === 'protectMain' || action === 'recoverMain') {
       if (!ctx.can('administrator', tx.author)) return { ok: false, code: 'admin_required' };
     } else if (action === 'setMirror') {
@@ -587,6 +592,7 @@ export const sourceRepo = {
     } else {
       const auth = checkRefWriteAuth(ctx, tx, input.ref);
       if (!auth.ok) return auth;
+      releaseMain = auth.releaseMain === true;
     }
     return withDb(rootOf(state), db => {
       ensureSchema(db);
@@ -595,6 +601,7 @@ export const sourceRepo = {
       if ((action === 'push' || action === 'deleteRef') && rootOf(state) !== null && requestOf(db, tx.author, tx.operationId) !== null) {
         return { ok: true, state };
       }
+      if (releaseMain && resolve(db, ctx, MAIN) !== input.newSha) return { ok: false, code: 'source:release_main_required' };
       let events;
       const policy = protection(db);
       if (policy && (action === 'setDefaultBranch' || ((action === 'push' || action === 'deleteRef') && input.ref === MAIN))) {

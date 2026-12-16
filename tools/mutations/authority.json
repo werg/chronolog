@@ -1,5 +1,13 @@
 [
   {
+    "id": "authority-release-main-only",
+    "source": "packages/materializer/src/std-programs.generated.ts",
+    "find": "releaseMain && resolve(db, ctx, MAIN)",
+    "replace": "false && resolve(db, ctx, MAIN)",
+    "suite": "packages/pack/src/release-channel.test.ts",
+    "test": "only explicit owner CI can accept one builder and it requires a distinct executor"
+  },
+  {
     "id": "authority-release-owner-only",
     "source": "packages/materializer/src/std-programs.generated.ts",
     "find": "list[0] === executor",

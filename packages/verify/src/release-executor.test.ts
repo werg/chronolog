@@ -26,6 +26,7 @@ it('a scoped release executor can export only its two channels and cannot admini
     expect(app.can('administrator', ci.publicKeyHex)).toBe(false)
     await publish('channel/staging')
     await publish('channel/production')
+    await expect(publish('channel/production/other')).rejects.toThrow('REQUEST_UNAUTHORIZED')
     await expect(publish('channel/other')).rejects.toThrow('REQUEST_UNAUTHORIZED')
   } finally { await app.close() }
 })
