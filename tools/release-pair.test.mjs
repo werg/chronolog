@@ -10,7 +10,7 @@ const workflow = readFileSync(new URL('../.github/workflows/release.yml', import
 const gate = workflow.split('  release-approval:\n')[1]?.split('  publish-packages:\n')[0] ?? ''
 const publish = workflow.split('  publish-packages:\n')[1]?.split('\n  published')[0] ?? ''
 
-test('the publisher needs a separate read-only paired release check at a fixed verifier commit', () => {
+test('the publisher needs a separate paired release check at a fixed verifier commit', () => {
   assert.match(gate, /repository: werg\/tendriller\s+ref: [a-f0-9]{40}\b/)
   assert.match(gate, /node scripts\/paired-release.mjs npm chronolog.json/)
   assert.doesNotMatch(gate, /id-token: write/)
@@ -36,4 +36,13 @@ test('the npm job rejects even a single changed archive before publishing', t =>
   verify()
   writeFileSync(archive, 'different')
   assert.throws(verify)
+})
+
+test('only the main release environment stages packages before independent verification', () => {
+  assert.match(gate, /environment: release/)
+  assert.match(gate, /vars.RELEASE_MODE == 'owner-ci' && github.ref == 'refs\/heads\/main'/)
+  const stage = gate.indexOf('node scripts/owner-release.mjs stage-chronolog chronolog.json')
+  assert.ok(stage > gate.indexOf('path: chronolog.json') && stage < gate.indexOf('node scripts/paired-release.mjs npm'))
+  assert.equal(workflow.match(/secrets\.CHRONOLOG_RELEASE_EXECUTOR/g)?.length, 1)
+  assert.doesNotMatch(publish, /RELEASE_EXECUTOR/)
 })
