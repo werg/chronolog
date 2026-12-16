@@ -62,8 +62,8 @@ export interface LoadedSessionState {
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
-  /** Writes of this device dated at a time asked for (`authorTimeMs`): one refused as late stays refused. */
-  readonly backdated: readonly string[]
+  /** Original device clock time per locally authored command fact. Null means explicitly dated. */
+  readonly origins: ReadonlyMap<string, number | null>
   readonly disproofs: readonly StoredDisproof[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
   /** Builds this device made: build key (`buildKey`) to stored program. */
@@ -196,7 +196,7 @@ export class LogSessionStore {
    * Add to the outbox, keyed by the fact: several sessions over one store (a browser profile's
    * tabs) each add their own without colliding. `seq` orders the outbox (time-based, increasing).
    */
-  putAuthored(items: readonly Omit<StoredOutboxItem, 'seq'>[]): number[] {
+  putAuthored(items: readonly Omit<StoredOutboxItem, 'seq'>[], origin: number | null): number[] {
     const seqs: number[] = []
     const entries = items.flatMap(({ domain, factId, fact, authoredEpoch }) => {
       const seq = (this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000))
@@ -206,6 +206,7 @@ export class LogSessionStore {
       return [
         { key: this.#prefix + `f/${seg(domain)}/${factId}`, value: encodeKernelCbor(signed) },
         { key: this.#prefix + `o/${factId}`, value: encodeKernelCbor(item) },
+        ...(fact.parts.some(p => p.kind === 'command') ? [{ key: this.#prefix + `origin/${factId}`, value: encodeKernelCbor(origin) }] : []),
       ]
     })
     this.#write(() => writeBytesMany(this.#store, entries))
@@ -215,11 +216,6 @@ export class LogSessionStore {
   /** Record a quota refusal (written before the refused fact leaves the outbox, so a crash keeps the write). */
   putQuotaRefusal(item: StoredQuotaRefusal): void {
     this.#put(`q/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact) })
-  }
-
-  /** Record a write of this device dated at a time asked for (`LoadedSessionState.backdated`). */
-  putBackdated(factId: string): void {
-    this.#put(`bd/${factId}`, 1)
   }
 
   /** Keep a claim this device disproved by running it (`DerivationOverturn.disproof`). */
@@ -258,7 +254,7 @@ export class LogSessionStore {
     const serviceCursors = new Map<string, ServiceCursor>()
     const outbox: StoredOutboxItem[] = []
     const quotaRefusals: StoredQuotaRefusal[] = []
-    const backdated: string[] = []
+    const origins = new Map<string, number | null>()
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const builds = new Map<string, string>()
@@ -287,8 +283,8 @@ export class LogSessionStore {
         case 'q':
           quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
           break
-        case 'bd':
-          if (/^[0-9a-f]{64}$/u.test(parts[1] ?? '')) backdated.push(parts[1]!)
+        case 'origin':
+          if (/^[0-9a-f]{64}$/u.test(parts[1] ?? '') && (value === null || (typeof value === 'number' && Number.isSafeInteger(value)))) origins.set(parts[1]!, value)
           break
         case 'dc':
           disproofs.push(value as StoredDisproof)
@@ -311,7 +307,7 @@ export class LogSessionStore {
       facts,
       outbox,
       quotaRefusals,
-      backdated,
+      origins,
       disproofs,
       groupKeys,
       builds,

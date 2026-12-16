@@ -824,6 +824,14 @@
     "test": "rewrites late offline commands in author order after reopening a hash-keyed store"
   },
   {
+    "id": "lazy-overtake-retry",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (later == null || later <= origin",
+    "replace": "if (later == null || later >= origin",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "never retries an older offline edit over a newer on-time write on the same topic"
+  },
+  {
     "id": "lazy-preview-companion-dropped-on-late-rewrite",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "        const previews = fact.target.kind === 'log' ? [] : this.#companionPreviews(domain, fact)\n",

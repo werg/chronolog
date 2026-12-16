@@ -4969,8 +4969,8 @@ export class LogSession {
     return out.sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : 1))
   }
 
-  /** This device's writes dated at a time asked for (`authorTimeMs`): refused as late, they stay refused. */
-  readonly #backdated = new Set<string>()
+  /** Only this device's command facts. Retries keep the first clock time, explicit dates stay fixed. */
+  readonly #origins = new Map<string, number | null>()
   /**
    * Per domain, this device's writes whose signers have not decided them yet (written here, or read
    * back from this device's store): what `#sweepOwnWrites` looks at after a fold, instead of every
@@ -4978,7 +4978,8 @@ export class LogSession {
    */
   readonly #ownUndecided = new Map<string, Set<string>>()
 
-  #noteOwnWrite(domain: string, factId: string): void {
+  #noteOwnWrite(domain: string, factId: string, origin: number | null): void {
+    this.#origins.set(factId, origin)
     // The authority's facts are not written again; their own paths answer for them
     if (domain === AUTHORITY_DOMAIN) return
     let ids = this.#ownUndecided.get(domain)
@@ -4994,7 +4995,8 @@ export class LogSession {
    * is the user's still: it goes into the open window.
    */
   #lateRewritable(domain: string, factId: string): boolean {
-    if (this.#backdated.has(factId) || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
+    const origin = this.#origins.get(factId)
+    if (origin == null || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
     if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused') return false
     const facts = this.#knownFacts.get(domain)
     const fact = facts?.get(factId)
@@ -5006,7 +5008,19 @@ export class LogSession {
     if (this.revisedWrite(factId) !== undefined) return false
     const command = fact.commandId ?? factId
     let rewrites = 0
-    for (const [id, f] of facts) if (id !== factId && (f.commandId ?? id) === command && bytesToHex(f.author) === me) rewrites++
+    const topics = new Set(fact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : []))
+    for (const [id, f] of facts) {
+      if (id === factId) continue
+      if ((f.commandId ?? id) === command) {
+        if (bytesToHex(f.author) === me) rewrites++
+        continue
+      }
+      // Never move a refused edit past a newer live edit from this device.
+      // Other devices can share the identity, so author equality alone is insufficient.
+      const later = this.#origins.get(id)
+      if (later == null || later <= origin || this.#refusedWrites.has(id) || this.#decisions.get(domain)?.decisions.get(id) === 'refused') continue
+      if (f.parts.some(p => p.kind === 'command' && topics.has(p.topic))) return false
+    }
     return rewrites < MAX_LATE_REWRITES
   }
 
@@ -5113,10 +5127,11 @@ export class LogSession {
     let written = 0
     // A restart enumerates stored facts by hash. Preserve the fold's original
     // order when assigning fresh times, or an older edit can overwrite a later one.
-    const retries = Array.from(todo, ([id, { domain, fact }]) => ({ id, domain, fact, t: fact.authorTime ?? 0 }))
+    const retries = Array.from(todo, ([id, { domain, fact }]) => ({ id, domain, fact, t: this.#origins.get(id) ?? fact.authorTime ?? 0 }))
     retries.sort(compareAuthored)
     for (const { id, domain, fact } of retries) {
       if (late.has(id)) {
+        if (!this.#lateRewritable(domain, id)) continue
         const { signature: _signature, nonce: _nonce, content: _content, epoch: _epoch, ...rest } = fact
         const authorTime = this.#authorNow(domain)
         // A group's write goes out under the group's current epoch
@@ -5132,7 +5147,7 @@ export class LogSession {
           // Claims are made again for the new fact; its previews and sign-in stay with it
           parts: fact.parts.filter(part => !isEvidenceAssertionPart(part) || (part.kind === 'assertion' && (part.relation === 'preview' || part.relation === 'credential' || part.relation === 'guest_name'))),
           nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
-        }, { nowMs: authorTime, attest: false, ...(epoch !== undefined ? { currentEpoch: epoch } : {}), ...(previews.length > 0 ? { previews } : {}) })
+        }, { nowMs: authorTime, originalTime: this.#origins.get(id)!, attest: false, ...(epoch !== undefined ? { currentEpoch: epoch } : {}), ...(previews.length > 0 ? { previews } : {}) })
         perfCount('session.ownWrite.rewritten:late')
         written++
         continue
@@ -7156,10 +7171,7 @@ export class LogSession {
       simulatedNonces: this.#simulatedNonces,
       withDomainLock: (...args) => this.#withDomainLock(...args),
       writing: (domain, authorTime) => this.#startWriting(domain, authorTime),
-      ownWrite: (domain, factId, backdated) => {
-        if (backdated) { this.#backdated.add(factId); this.#store?.putBackdated(factId) }
-        this.#noteOwnWrite(domain, factId)
-      },
+      ownWrite: (domain, factId, origin) => this.#noteOwnWrite(domain, factId, origin),
       canIAttest: (...args) => this.#canIAttest(...args),
       attestDerivations: (...args) => this.#attestDerivations(...args),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
@@ -7274,9 +7286,8 @@ export class LogSession {
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
       restoreQuotaRefusal: (domain, factId, fact, requeued) => this.#restoreQuotaRefusal(domain, factId, fact, requeued),
-      restoreBackdated: factId => { this.#backdated.add(factId) },
-      restoreOwnWrite: (domain, factId, fact) => {
-        if (fact.parts.some(p => p.kind === 'command') && bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId)
+      restoreOwnWrite: (domain, factId, fact, origin) => {
+        if (fact.parts.some(p => p.kind === 'command') && bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId, origin)
       },
       pendingOutbox: this.#pendingOutbox,
       disproved: this.#disproved,

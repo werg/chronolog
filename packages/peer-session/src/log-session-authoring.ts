@@ -72,9 +72,9 @@ export interface LogSessionAuthoringAccess {
   /**
    * Note this device's write `factId` of `domain` (a fact of commands), before anything can decide it: its signers'
    * decision is looked for after each fold (one refused as late is written again, unless
-   * `backdated`, dated at a time asked for: that one stays refused).
+   * explicitly dated at a time asked for: that one stays refused).
    */
-  ownWrite(domain: string, factId: string, backdated: boolean): void
+  ownWrite(domain: string, factId: string, origin: number | null): void
   canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean
   attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
@@ -309,6 +309,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   readonly onFactId?: (factId: string, fact: SignedFact) => void
   /** Dated at a time the caller asked for (`authorTimeMs`), not the clock's. */
   readonly backdated?: boolean
+  readonly originalTime?: number
 }): Promise<{
   readonly fact: SignedFact
   readonly factId: string
@@ -327,8 +328,9 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
     let result: Awaited<ReturnType<typeof stageAuthored>>
     let seqs: number[] | undefined
     try {
-      result = await stageAuthored(session, domain, unsigned, options, group)
-      seqs = session.store?.putAuthored(group)
+      const origin = options.backdated ? null : options.originalTime ?? unsigned.authorTime ?? options.nowMs
+      result = await stageAuthored(session, domain, unsigned, { ...options, origin }, group)
+      seqs = session.store?.putAuthored(group, origin)
       await session.store?.flush()
     } catch (error) {
       if (group.length > 0) {
@@ -346,7 +348,7 @@ export async function commitAuthored(session: LogSessionAuthoringAccess, domain:
   }
 }
 
-async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, unsigned: UnsignedFact, options: Parameters<typeof commitAuthored>[3], group: PendingOutboxItem[]): ReturnType<typeof commitAuthored> {
+async function stageAuthored(session: LogSessionAuthoringAccess, domain: string, unsigned: UnsignedFact, options: Parameters<typeof commitAuthored>[3] & { origin: number | null }, group: PendingOutboxItem[]): ReturnType<typeof commitAuthored> {
   const additionalContent = options.content === undefined ? undefined : [...options.content]
   const declare = (u: UnsignedFact): UnsignedFact => {
     const content = declarations(session, u, additionalContent)
@@ -440,7 +442,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`)
     // A write of commands: a fact of claims or previews alone answers to the write it serves
     options.onFactId?.(factId, fact)
-    if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.backdated === true)
+    if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.origin)
     session.knownFacts.get(domain)!.set(factId, fact)
     session.ingestClaims(fact)
     if (deferExecution) {
@@ -479,6 +481,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
 
   if (companion !== null && signedCompanion !== null) {
     await stageAuthored(session, domain, companion, {
+      origin: options.origin,
       nowMs: options.nowMs,
       attest: false,
       ...(options.currentEpoch !== undefined ? { currentEpoch: options.currentEpoch } : {}),
@@ -503,6 +506,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
           parts: allParts,
           nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
         }, {
+          origin: options.origin,
           nowMs: options.nowMs,
           attest: false,
           ...(options.currentEpoch !== undefined ? { currentEpoch: options.currentEpoch } : {}),
