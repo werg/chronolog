@@ -15,7 +15,9 @@ const fresh = () => new ContentAddressedStore({ store: new MemoryBytesStore(), m
 
 /** A host holding a tree of 1 + 6 + 48 nodes, pages of a few KB that it answers compressed. */
 async function tree(context: { onTestFinished(fn: () => unknown): void }) {
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  // A writer close does not cancel the host’s anchor timer. Its signatures would
+  // count as synchronous hashing during the isolated WebCrypto measurement.
+  const host = new LogService({ autoAnchor: false, identity: createLogIdentity(), store: new MemoryBytesStore() })
   const identity = createLogIdentity()
   const genesis = await createLog(host, { creator: identity })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
