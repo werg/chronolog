@@ -122,7 +122,7 @@ import {
   sampled,
   type DerivationModule,
 } from './log-session-derivations.js'
-import { type LogSessionSyncAccess, syncWithHostOnce } from './log-session-sync.js'
+import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, pullAuthorityNow, bootFromHost, selfAdmit } from './log-session-authority.js'
 import { type LogSessionRecoveryAccess, exportHistory, restoreHost } from './log-session-recovery.js'
 import {
@@ -3957,8 +3957,19 @@ export class LogSession {
   }
 
 
-  #syncWithHostOnce(afterBoot?: BootResponse): Promise<SessionSyncResult> {
-    return syncWithHostOnce(this.#syncAccess, afterBoot)
+  #publishing: Promise<SessionSyncResult> | null = null
+
+  /** Send the current durable outbox without waiting for a history pull. Concurrent callers share the same batch. */
+  publishPending(): Promise<SessionSyncResult> {
+    this.#assertOpen()
+    this.#publishing ??= publishOutbox(this.#syncAccess).finally(() => { this.#publishing = null })
+    return this.#publishing
+  }
+
+  async #syncWithHostOnce(afterBoot?: BootResponse): Promise<SessionSyncResult> {
+    const caughtUp = this.pendingCount === 0 ? afterBoot : undefined
+    const published = await this.publishPending()
+    return syncWithHostOnce(this.#syncAccess, published, caughtUp)
   }
 
   #wrapFactForEpoch(
@@ -7166,14 +7177,17 @@ export class LogSession {
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       pendingOutbox: this.#pendingOutbox,
       notifyChange: (...args) => this.#notifyChange(...args),
-      notifyAuthored: (domain, factId) => {
+      notifyAuthored: (domain, factIds) => {
         // A write dated above every quiet bound needs no verifier call (no statement can list it yet)
-        const t = this.#knownFacts.get(domain)?.get(factId)?.authorTime
-        if (t !== undefined && t !== null) this.#verifiers.noteAuthored(domain, factId, t)
+        for (const factId of factIds) {
+          const t = this.#knownFacts.get(domain)?.get(factId)?.authorTime
+          if (t !== undefined && t !== null) this.#verifiers.noteAuthored(domain, factId, t)
+        }
         // A write dated behind a closed window is refused at once (it never folds), as every replica
         // will; so is one past the guest limits, provisionally while it is past the cut
-        if (this.#decide(domain)?.decisions.get(factId) === 'refused' || this.#quotaRefused.has(factId)) void this.#rebuildDomainEngine(domain)
-        this.#emitPeerFacts({ domain, factIds: [factId], source: 'author' })
+        const decisions = this.#decide(domain)?.decisions
+        if (factIds.some(id => decisions?.get(id) === 'refused' || this.#quotaRefused.has(id))) void this.#rebuildDomainEngine(domain)
+        this.#emitPeerFacts({ domain, factIds, source: 'author' })
       },
       authorNow: domain => this.#authorNow(domain),
       privacyAt: (domain, position) => this.privacyAt(domain, position),

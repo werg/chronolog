@@ -19,7 +19,7 @@ import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSign
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
-import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
@@ -1780,11 +1780,6 @@ export class LogApplicationSession {
     this.#operations.set(id, record)
     // Kept by the caller's operation id, by fact id and by intent id: what a program sees as the
     // write (`tx.opId`: the intent id) finds it again, as do writes made without an operation id
-    const bytes = utf8(JSON.stringify(record))
-    if (operationId !== undefined) await this.#store.put(this.#operationKey(operationId), bytes)
-    await this.#store.put(this.#factOperationKey(authored.factId), bytes)
-    const intentId = computeIntentId(authored.fact)
-    if (intentId !== authored.factId) await this.#store.put(this.#factOperationKey(intentId), bytes)
     // Followed until final: refused later, it is rebased or reported, never lost unseen
     const folded = this.#outcomes(record)
     await this.#own.track({
@@ -1801,9 +1796,9 @@ export class LogApplicationSession {
       first: folded === null ? null : folded.outcome,
       attempts: [authored.factId],
       authorTimeMs,
-    })
+    }, this.#operationIndexes(operationId, record, authored.fact))
     this.#own.schedule()
-    this.#kick(0)
+    this.#publicationDue()
     return this.#operation(id, record)
   }
 
@@ -1903,12 +1898,8 @@ export class LogApplicationSession {
       revisions: [...(known?.revisions ?? []), { factId: refused.factId, code: refused.code }],
     }
     this.#operations.set(own.operationId, record)
-    const bytes = utf8(JSON.stringify(record))
-    await this.#store.put(this.#operationKey(own.operationId), bytes)
-    await this.#store.put(this.#factOperationKey(authored.factId), bytes)
-    const intentId = computeIntentId(authored.fact)
-    if (intentId !== authored.factId) await this.#store.put(this.#factOperationKey(intentId), bytes)
-    this.#kick(0)
+    await writeBytesMany(this.#store, this.#operationIndexes(own.operationId, record, authored.fact))
+    this.#publicationDue()
     return authored.factId
   }
 
@@ -2019,6 +2010,16 @@ export class LogApplicationSession {
       ...(options.authorTimeMs !== undefined ? { authorTimeMs: options.authorTimeMs } : {}),
       ...(options.target !== undefined ? { target: options.target } : {}),
     })
+  }
+
+  #operationIndexes(operationId: string | undefined, record: StoredOperation, fact: SignedFact): BytesStoreEntry[] {
+    const value = utf8(JSON.stringify(record))
+    const rows: BytesStoreEntry[] = []
+    if (operationId !== undefined) rows.push({ key: this.#operationKey(operationId), value })
+    rows.push({ key: this.#factOperationKey(record.factId), value })
+    const intent = computeIntentId(fact)
+    if (intent !== record.factId) rows.push({ key: this.#factOperationKey(intent), value })
+    return rows
   }
 
   #operationKey(operationId: string): string {
@@ -4017,7 +4018,8 @@ export class LogApplicationSession {
     // `STALE_BASE_REBOOT_MS`, until one replaces it
     const boot = this.#needsBoot || this.#checkpointDue() ||
       (this.session.staleCheckpointBases().length > 0 && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)
-    this.#syncing = this.#runSync(boot).finally(() => {
+    this.#syncing = this.#runSync(boot).finally(async () => {
+      while (this.#foregroundPush !== null) await this.#foregroundPush
       this.#syncing = null
       if (this.#closed) return
       this.#scheduleAnchorDue()
@@ -4179,6 +4181,35 @@ export class LogApplicationSession {
   #noteRetryAfter(err: unknown, from = Date.now()): void {
     const ms = (err as { retryAfterMs?: unknown } | null)?.retryAfterMs
     if (typeof ms === 'number' && Number.isFinite(ms) && ms > 0) this.#retryAt = Math.max(this.#retryAt, from + ms)
+  }
+
+  #foregroundPush: Promise<void> | null = null
+  #pushAgain = false
+
+  /** A slow read must not hold up an accepted write. Keep the normal follow-up
+   * cycle for catch-up, key changes and settlement. Only new writes wake a
+   * second batch, so a failed submission cannot spin on its own. */
+  #publicationDue(): void {
+    this.#kick(0)
+    if (this.#syncing === null || this.#closed || this.#paused || !this.#wantOnline || this.#needsBoot || this.#retryAt > Date.now()) return
+    if (this.#foregroundPush !== null) {
+      this.#pushAgain = true
+      return
+    }
+    this.#foregroundPush = this.session.publishPending().then(result => {
+      const first = result.rejected[0]
+      if (first) this.#syncError = first.code
+    }).catch((err: unknown) => {
+      this.#noteRetryAfter(err)
+      this.#syncError = err instanceof Error ? err.message : String(err)
+    }).finally(() => {
+      this.#foregroundPush = null
+      if (this.#pushAgain) {
+        this.#pushAgain = false
+        if (this.session.pendingCount > 0) this.#publicationDue()
+      }
+      if (!this.#closed) this.#emitStatus()
+    })
   }
 
   /** Sync after `delayMs` (sooner if one is already due sooner). */

@@ -1,4 +1,5 @@
 import { describe, expect, it, vi, type TestContext } from 'vitest'
+import { deferred } from './content-test-fixture.js'
 import { isJoined } from './datalog-authority.js'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import {
@@ -89,6 +90,42 @@ const updates = (stdin: string, reject = false) => [
 ]
 
 describe('application submissions with same-fact derivation claims', () => {
+  it('publishes while an unrelated pull is blocked and keeps the write pending until acknowledgement', async context => {
+    const { app, host } = await setup(context, 'own')
+    const gate = deferred<void>(), pulling = deferred<void>()
+    const ack = deferred<void>()
+    const pull = host.pullAfter.bind(host)
+    const send = host.submitEntries.bind(host)
+    const uploads = vi.spyOn(host, 'submitEntries').mockImplementation(async (...args) => {
+      await ack.promise
+      return send(...args)
+    })
+    vi.spyOn(host, 'pullAfter').mockImplementationOnce(async (...args) => {
+      pulling.resolve()
+      await gate.promise
+      return pull(...args)
+    })
+    const sync = app.sync()
+    await pulling.promise
+    try {
+      const op = await app.submit({ operationId: 'foreground', updates: updates('foreground') })
+      expect((await op.materialized()).outcome).toBe('accepted')
+      await expect.poll(() => uploads.mock.calls.length, { timeout: 3000 }).toBe(1)
+      expect(app.status.pendingOperations).toBe(1)
+      await app.submit({ operationId: 'foreground-next', updates: updates('next') })
+      expect(app.status.pendingOperations).toBe(2)
+      expect(uploads).toHaveBeenCalledTimes(1)
+      ack.resolve()
+      await expect.poll(() => app.status.pendingOperations, { timeout: 3000 }).toBe(0)
+    } finally {
+      ack.resolve()
+      gate.resolve()
+      await sync
+    }
+    expect(uploads).toHaveBeenCalledTimes(2)
+    expect(await app.query('process', null)).toMatchObject({ count: 2, text: 'echo\0next' })
+  })
+
   it('own attestation signs submissions and leaves replay of unclaimed facts silent', async context => {
     const fixture = await setup(context, 'own')
     const { app } = fixture
@@ -689,17 +726,23 @@ describe('who decides derivations: the decide capability', () => {
     const { genesis, host, owner, descriptor, programHash } = await setup(context, true)
 
     // Public pages default to writeTarget: 'family' so commands follow across forks.
+    const device = new MemoryBytesStore()
     const familyApp = await LogApplicationSession.open({
       genesis,
       identity: owner,
       host,
-      store: new MemoryBytesStore(),
+      store: device,
       syncIntervalMs: 0,
       writeTarget: 'family',
       derive: { policy: { mode: 'execute' }, attest: true },
     })
     context.onTestFinished(() => familyApp.close())
     await familyApp.sync()
+    const observed: number[][] = []
+    const batches = vi.spyOn(device, 'putMany')
+    const stop = familyApp.session.onPeerFacts(event => {
+      if (event.source === 'author' && event.domain === 'os') observed.push([event.factIds.length, familyApp.session.pendingCount])
+    })
 
     // Inline assertions on a family-targeted fact would fail CODEC_ASSERTION_NON_LOG_TARGET.
     // The session must keep the command fact cleanly family-targeted and queue its claims
@@ -718,6 +761,10 @@ describe('who decides derivations: the decide capability', () => {
     expect(submitError).toBeNull()
     // The companion claim is queued with the command, not left to the fold's later publication:
     // a sync pushes both at once, so no reader sees the command without its claim
+    stop()
+    expect(observed).toEqual([[2, 2]])
+    expect(batches.mock.calls.some(([rows]) => rows.some(r => r.key.includes('/own/')) && rows.some(r => r.key.includes('/fact-op/')) && rows.some(r => r.key.includes('/op/')))).toBe(true)
+    expect(batches.mock.calls.map(([rows]) => rows.filter(row => row.key.includes('/o/')).length)).toContain(2)
     expect(familyApp.session.pendingCount).toBe(2)
     await familyApp.sync()
     expect((await op!.finalized()).outcome).toBe('accepted')

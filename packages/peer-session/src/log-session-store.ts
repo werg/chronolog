@@ -5,7 +5,7 @@ import type { AnchorStatement } from './log-anchors.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
 import type { SignedFact } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
-import type { BytesStore } from '@chronolog/records'
+import { writeBytesMany, type BytesStore } from '@chronolog/records'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
@@ -196,10 +196,20 @@ export class LogSessionStore {
    * Add to the outbox, keyed by the fact: several sessions over one store (a browser profile's
    * tabs) each add their own without colliding. `seq` orders the outbox (time-based, increasing).
    */
-  putOutbox(item: Omit<StoredOutboxItem, 'seq'>): number {
-    const seq = (this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000))
-    this.#put(`o/${item.factId}`, { ...item, fact: encodeSignedFact(item.fact), seq })
-    return seq
+  putAuthored(items: readonly Omit<StoredOutboxItem, 'seq'>[]): number[] {
+    const seqs: number[] = []
+    const entries = items.flatMap(({ domain, factId, fact, authoredEpoch }) => {
+      const seq = (this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000))
+      seqs.push(seq)
+      const signed = encodeSignedFact(fact)
+      const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}) }
+      return [
+        { key: this.#prefix + `f/${seg(domain)}/${factId}`, value: encodeKernelCbor(signed) },
+        { key: this.#prefix + `o/${factId}`, value: encodeKernelCbor(item) },
+      ]
+    })
+    this.#write(() => writeBytesMany(this.#store, entries))
+    return seqs
   }
 
   /** Record a quota refusal (written before the refused fact leaves the outbox, so a crash keeps the write). */

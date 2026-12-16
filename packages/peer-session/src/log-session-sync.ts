@@ -47,7 +47,7 @@ export interface LogSessionSyncAccess {
   rewrappedTotal: number
   rebuildDomainEngine(domain: string): Promise<void>
 }
-export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?: BootResponse): Promise<SessionSyncResult> {
+export async function publishOutbox(session: LogSessionSyncAccess): Promise<SessionSyncResult> {
   if (!session.host || !session.online) {
     return { pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
   }
@@ -60,7 +60,7 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
   // Each domain's items go in order, a storage batch at a time
   // An item leaves the outbox once it settled or the service refused it for good; anything else
   // (no key yet, a failed request, an error part-way) stays for the next sync, in order
-  const taken = session.pendingOutbox.splice(0)
+  const taken = session.pendingOutbox.slice()
   const done = new Set<PendingOutboxItem>()
   const byDomain = new Map<string, PendingOutboxItem[]>()
   for (const item of taken) {
@@ -182,12 +182,26 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, afterBoot?
       }
     }
   } finally {
-    session.pendingOutbox.unshift(...taken.filter(item => !done.has(item)))
+    // Keep in-flight submissions visible as pending. Compact without spreading
+    // an unbounded offline backlog, preserving appends made during the request.
+    let keep = 0
+    for (const item of session.pendingOutbox) {
+      if (!done.has(item)) session.pendingOutbox[keep++] = item
+    }
+    session.pendingOutbox.length = keep
     for (const item of done) session.store?.deleteOutbox(item.factId)
   }
   for (const domain of refusedDomains) await session.rebuildDomainEngine(domain)
 
-    if (afterBoot && !taken.length) {
+  if (done.size) await session.store?.flush()
+  return { pulledCount: 0, pushedCount, rewrappedCount, rejected }
+}
+
+export async function syncWithHostOnce(session: LogSessionSyncAccess, published: SessionSyncResult, afterBoot?: BootResponse): Promise<SessionSyncResult> {
+    if (!session.host || !session.online) return published
+    const { pushedCount, rewrappedCount } = published
+    const rejected = [...published.rejected]
+    if (afterBoot) {
       await pushAnchors(session)
       await session.store?.flush()
       return {pulledCount:0, pushedCount, rewrappedCount, rejected}
