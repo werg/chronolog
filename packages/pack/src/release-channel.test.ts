@@ -329,3 +329,24 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
     expect(JSON.parse(stdout).transport).toBe('local')
   })
 })
+
+it('only explicit owner CI can accept one builder and it requires a distinct executor', async () => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const creator = createLogIdentity()
+  const executor = createLogIdentity().publicKeyHex
+  const genesis = await createReleaseChannelLog(host, { creator })
+  const session = await LogApplicationSession.open({ genesis, identity: creator, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  try {
+    const client = await ReleaseChannelClient.bind(session)
+    const source = 'a'.repeat(40)
+    expect((await client.candidateStatus(source)).minBuilders).toBe(2)
+    const config = { ownerCI: creator.publicKeyHex, maintainers: [executor], quorumThreshold: 1,
+      builders: [executor], requiredStagingVerifiers: [executor], minBuilders: 1 }
+    await expect(client.configure({ ...config, builders: [creator.publicKeyHex] })).rejects.toThrow('owner_ci_policy')
+    await client.configure(config)
+    const status = await client.candidateStatus(source)
+    expect(status.minBuilders).toBe(1)
+    expect(status.buildersMet).toBe(false)
+    expect(status.promotionEligible).toBe(false)
+  } finally { await session.close() }
+})

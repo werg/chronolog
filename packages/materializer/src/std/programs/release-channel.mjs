@@ -96,7 +96,7 @@ function evaluateCandidate(state, commitSha, targetStream) {
   const quorumMet = validApprovers.length >= (cfg.quorumThreshold || 1);
   const auditsMet = failedAuditors.length === 0 && missingVerifiers.length === 0;
   const buildKeys = Object.keys(builderParityByKey);
-  const minBuilders = Math.max(2, cfg.minBuilders || 2);
+  const minBuilders = cfg.ownerCI ? 1 : Math.max(2, cfg.minBuilders || 2);
   const buildersMet = buildKeys.length > 0 && buildKeys.every(k =>
     /^[0-9a-f]{64}$/.test(builderParityByKey[k].agreedHash) && builderParityByKey[k].matchingBuilders >= minBuilders);
 
@@ -239,12 +239,22 @@ export const releaseChannel = {
     if (!p) return { ok: false, code: 'release:invalid_payload' };
     const action = KNOWN_ACTIONS.has(tx.intent) ? tx.intent : (typeof p.action === 'string' ? p.action : tx.intent);
 
+    if (action === 'rotate' && s.config.ownerCI) return { ok: false, code: 'release:owner_pinned' };
     if (action === 'rotate') return rotate(s, p, tx, ctx);
     if (action === 'configure') {
       if (s.config.maintainers.length) return { ok: false, code: 'release:rotation_required' };
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'release:admin_required' };
+      if (p.ownerCI !== undefined) {
+        const executor = p.maintainers?.[0];
+        if (p.ownerCI !== tx.author || !Array.isArray(p.maintainers) || p.maintainers.length !== 1 ||
+            typeof executor !== 'string' || !/^[a-f0-9]{3904}$/.test(executor) || executor === tx.author ||
+            p.quorumThreshold !== 1 || p.minBuilders !== 1 ||
+            ![p.builders, p.requiredStagingVerifiers].every(list => Array.isArray(list) && list.length === 1 && list[0] === executor))
+          return { ok: false, code: 'release:owner_ci_policy' };
+      }
       const cfg = {
         ...s.config,
+        ...(p.ownerCI ? { ownerCI: p.ownerCI } : {}),
         ...(Array.isArray(p.maintainers) ? { maintainers: [...new Set(p.maintainers.filter(x => typeof x === 'string'))].sort() } : {}),
         ...(typeof p.quorumThreshold === 'number' && Number.isSafeInteger(p.quorumThreshold) && p.quorumThreshold >= 1 ? { quorumThreshold: p.quorumThreshold } : {}),
         ...(typeof p.minBuilders === 'number' && Number.isSafeInteger(p.minBuilders) && p.minBuilders >= 1 ? { minBuilders: p.minBuilders } : {}),
@@ -312,7 +322,7 @@ export const releaseChannel = {
     }
 
     if (action === 'stage') {
-      if (!isPublisher(ctx, tx.author)) return { ok: false, code: 'release:publisher_required' };
+      if (s.config.ownerCI ? tx.author !== s.config.maintainers[0] || !ctx.can('writer', tx.author) : !isPublisher(ctx, tx.author)) return { ok: false, code: 'release:publisher_required' };
       const stream = typeof p.stream === 'string' ? p.stream : 'channel/staging';
       if (!STREAM_RE.test(stream)) return { ok: false, code: 'release:invalid_stream' };
       if (stream === 'channel/production') {
@@ -358,7 +368,7 @@ export const releaseChannel = {
     }
 
     if (action === 'approve') {
-      if (!isPublisher(ctx, tx.author)) return { ok: false, code: 'release:publisher_required' };
+      if (s.config.ownerCI ? tx.author !== s.config.maintainers[0] || !ctx.can('writer', tx.author) : !isPublisher(ctx, tx.author)) return { ok: false, code: 'release:publisher_required' };
       const commitSha = p.commitSha;
       const fromStream = typeof p.fromStream === 'string' ? p.fromStream : 'channel/staging';
       const toStream = typeof p.toStream === 'string' ? p.toStream : 'channel/production';

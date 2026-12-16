@@ -2626,9 +2626,19 @@ export class LogService {
   ): Promise<PublishedExportView> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
-      const checked = await this.#checkRequest(log, request, 'publish_export', 'bind')
+      const { domain, viewName, cut } = request.body
+      // An owner can delegate exactly the two release exports. No generic bind,
+      // draft, other view, rotation or observation rights travel with this grant.
+      const delegated = domain === 'release' && (viewName === 'channel/staging' || viewName === 'channel/production') &&
+        cut?.v === 2 && cut.auth?.kind === 'quorum' && cut.auth.authoritySeq === 0 && !cut.auth.rotationChain?.length
+      const checked = await this.#checkRequest(log, request, 'publish_export', delegated ? null : 'bind')
       if (!checked.ok) throw new Error(checked.reason)
-      const { domain, viewName } = request.body
+      if (delegated && !this.#allows(log, checked.signerHex, 'bind', logId)) {
+        const initial = deriveInitialQuorumFromGenesis(log.genesis, viewName)
+        if (initial.signers.length !== 1 || initial.signers[0] !== checked.signerHex ||
+            !this.#allows(log, checked.signerHex, 'write', logId) ||
+            !this.#allows(log, checked.signerHex, 'bind', 'topic:release-export')) throw new Error('REQUEST_UNAUTHORIZED:release-export')
+      }
       const dom = logRecordsOf(log.genesis).find(d=>d.domain===domain)
       if (!dom || domain === AUTHORITY_DOMAIN) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
       const keyMode: ProllyKeyMode = request.body.keyMode ?? 'hash-keyed'

@@ -58,6 +58,16 @@ settled outcome before initiating dependent work.
 
 ## What operators must provision
 
+In owner-managed mode the creator configures `ownerCI` with its own public
+key. A distinct writer is the sole builder, staging verifier and release
+signer. The owner grants `bind` on `topic:release-export` only. This permits
+that genesis signer to publish verified unrotated quorum cuts for staging and
+production in the release domain. It grants no page administration. A fresh
+log and independently distributed pins are required to replace that delegation.
+This mode trusts CI to sign correct builds. It provides no independent second
+build or human staging review. The default multi-party policy still requires
+at least two builders.
+
 The [release workflow](../.github/workflows/release.yml) packages the eleven
 npm distributions and uploads a review manifest. The Tendriller team uses
 separate Chronolog source logs for each product. Each publishes signed staging
