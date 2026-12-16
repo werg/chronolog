@@ -2,6 +2,7 @@ import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_TREE_FETCH_LIMITS, fetchBoundedContent } from './content-fetch.js'
+import { verifierProgramsSettled } from './finality-runtime.js'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 
@@ -49,6 +50,8 @@ describe('arriving content hashed by WebCrypto', () => {
     // The host now holds every node. Close the writer before counting the reader's work:
     // its anchor timer can sign during a slow WebCrypto batch, sharing these process-wide counters.
     await app.close()
+    // Loading the session’s verifier also hashes its program on a background task.
+    await verifierProgramsSettled()
     resetPerfCounters()
     const cold = fresh()
     expect(await fetchBoundedContent(cold, [root], CONTENT_TREE_FETCH_LIMITS, async hashes => answers.get(hashes.join())!, 'tree', { closure: true })).toBe(all.size)
