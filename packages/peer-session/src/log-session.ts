@@ -5111,7 +5111,11 @@ export class LogSession {
     const late = new Map([...this.#ownUndecided.keys()].flatMap(d => this.#sweepOwnWrites(d)).map(w => [w.id, w] as const))
     for (const [id, w] of late) todo.set(id, { domain: w.domain, fact: w.fact })
     let written = 0
-    for (const [id, { domain, fact }] of todo) {
+    // A restart enumerates stored facts by hash. Preserve the fold's original
+    // order when assigning fresh times, or an older edit can overwrite a later one.
+    const retries = Array.from(todo, ([id, { domain, fact }]) => ({ id, domain, fact, t: fact.authorTime ?? 0 }))
+    retries.sort(compareAuthored)
+    for (const { id, domain, fact } of retries) {
       if (late.has(id)) {
         const { signature: _signature, nonce: _nonce, content: _content, epoch: _epoch, ...rest } = fact
         const authorTime = this.#authorNow(domain)

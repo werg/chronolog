@@ -816,6 +816,14 @@
     "test": "a node the host sends tampered is refused and taken from a linked peer that holds it; without one the read fails"
   },
   {
+    "id": "lazy-reverse-retry-order",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    retries.sort(compareAuthored)",
+    "replace": "    retries.sort(compareAuthored).reverse()",
+    "suite": "packages/peer-session/src/lazy-replicas.test.ts",
+    "test": "rewrites late offline commands in author order after reopening a hash-keyed store"
+  },
+  {
     "id": "lazy-preview-companion-dropped-on-late-rewrite",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "        const previews = fact.target.kind === 'log' ? [] : this.#companionPreviews(domain, fact)\n",
