@@ -3,7 +3,6 @@ name: Release and publish
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
     inputs:
       publish:
@@ -66,7 +65,7 @@ jobs:
 
   portable-evidence:
     needs: release-plan
-    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch' || startsWith(github.ref, 'refs/tags/')
+    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
@@ -112,7 +111,7 @@ jobs:
       - name: Package all external npm distributions
         shell: bash
         env:
-          RELEASE: ${{ needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+          RELEASE: ${{ needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
         run: |
           flags=()
           if [[ "$RELEASE" == true ]]; then flags+=(--release); fi
@@ -149,18 +148,20 @@ jobs:
   release-approval:
     environment: release
     needs: [release-plan, portable-evidence]
-    if: (needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog'
+    if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-24.04
     permissions:
       contents: read
+      id-token: write
     outputs:
+      candidate: chronolog-candidate-${{ github.sha }}-${{ github.run_attempt }}
       archives: ${{ steps.bind.outputs.archives }}
     steps:
       # Review verifier changes independently of the packages being authorized.
       - uses: actions/checkout@v6
         with:
           repository: werg/tendriller
-          ref: 4c74a13d0d771082020585d85c07f4f96aa6d9c4
+          ref: be6107db5c1b91b2784d5f722e8254e85b1c70d3
           persist-credentials: false
       - uses: ./.github/actions/node-modules
         with:
@@ -181,25 +182,14 @@ jobs:
           name: chronolog-candidate-${{ github.sha }}-${{ github.run_attempt }}
           path: chronolog.json
           if-no-files-found: error
-      - name: Stage qualified packages with the delegated Chronolog writer
-        if: vars.RELEASE_MODE == 'owner-ci' && github.ref == 'refs/heads/main'
+      - name: Stage packages and wait for the matching host to pass staging
         env:
-          CHRONOLOG_RELEASE_CHANNEL_LOG_ID: ${{ vars.CHRONOLOG_RELEASE_CHANNEL_LOG_ID }}
-          CHRONOLOG_RELEASE_CHANNEL_URL: ${{ vars.CHRONOLOG_RELEASE_CHANNEL_URL }}
-          CHRONOLOG_RELEASE_EXECUTOR: ${{ secrets.CHRONOLOG_RELEASE_EXECUTOR }}
-        run: node scripts/owner-release.mjs stage-chronolog chronolog.json
-      - name: Verify the staged service and both signed release streams
-        env:
-          RELEASE_MODE: ${{ vars.RELEASE_MODE }}
-          TENDRIL_RELEASE_CHANNEL_LOG_ID: ${{ vars.TENDRIL_RELEASE_CHANNEL_LOG_ID }}
-          TENDRIL_RELEASE_CHANNEL_URL: ${{ vars.TENDRIL_RELEASE_CHANNEL_URL }}
-          CHRONOLOG_RELEASE_CHANNEL_LOG_ID: ${{ vars.CHRONOLOG_RELEASE_CHANNEL_LOG_ID }}
-          CHRONOLOG_RELEASE_CHANNEL_URL: ${{ vars.CHRONOLOG_RELEASE_CHANNEL_URL }}
-        run: node scripts/paired-release.mjs npm chronolog.json
+          RELEASE_CHANNELS: ${{ vars.RELEASE_CHANNELS }}
+        run: node scripts/hosted-release.mjs stage-chronolog chronolog.json
 
   publish-packages:
     needs: [release-plan, portable-evidence, release-approval]
-    if: (needs.release-plan.outputs.publish == 'true' || startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog'
+    if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog' && github.ref == 'refs/heads/main'
     outputs:
       peer_session_version: ${{ steps.publish.outputs.peer_session_version }}
       peer_session_integrity: ${{ steps.publish.outputs.peer_session_integrity }}
@@ -368,3 +358,29 @@ jobs:
             assert.equal(evaluateProgram(analyzeProgram(parseProgram("ok(\"yes\")."))).query("ok").length, 1)
             assert.ok((await createSqliteCasDriver()).builtinId.startsWith("sqlite-cas@"))
           '
+
+  record-chronolog:
+    needs: [release-approval, publish-packages, verify-registry]
+    runs-on: ubuntu-24.04
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      # Review verifier changes independently of the packages being authorized.
+      - uses: actions/checkout@v6
+        with:
+          repository: werg/tendriller
+          ref: be6107db5c1b91b2784d5f722e8254e85b1c70d3
+          persist-credentials: false
+      - uses: ./.github/actions/node-modules
+        with:
+          node-version: 24
+          ignore-scripts: 'true'
+      - uses: actions/download-artifact@v6
+        with:
+          name: ${{ needs.release-approval.outputs.candidate }}
+      - name: Confirm registry verification for the exact authorized package set
+        env:
+          RELEASE_CHANNELS: ${{ vars.RELEASE_CHANNELS }}
+        run: node scripts/hosted-release.mjs record-chronolog chronolog.json

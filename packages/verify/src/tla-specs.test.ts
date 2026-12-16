@@ -129,11 +129,6 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['grants that never expire', 'Live(v, h, t) == (t <= h + MaxStale /\\ (v # "admin1" \\/ t <= 1)) = TRUE', 'Live(v, h, t) == TRUE', 'RoleMatchesCut'],
     ['a non-member advancing the cut', 'RelayAuthorized(d, t) == MemberIn(d, pageGrants, t)', 'RelayAuthorized(d, t) == TRUE', 'NoOutsiderAdvance'],
   ],
-  ReleaseExecutor: [
-    ['letting CI change policy', 'Reconfigure == /\\ FALSE', 'Reconfigure == /\\ TRUE', 'OwnerControl'],
-    ['omitting the scoped grant', 'CanExecute == ownerMode /\\ scoped', 'CanExecute == ownerMode', 'ScopedOnly'],
-    ['promoting without review', 'Promote == /\\ staged /\\ reviewed', 'Promote == /\\ staged', 'ReviewedOnly'],
-  ],
   ReleaseChannelTrack: [
     ['folding despite a failed migration', 'MigrationPassed == activeSeq # FailedMigrationSeq', 'MigrationPassed == TRUE', 'NoFailedMigration'],
     ['relaying an older channel cut', 'CutForward(c) == c >= pageCut', 'CutForward(c) == TRUE', 'CutMonotone'],

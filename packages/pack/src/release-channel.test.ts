@@ -124,6 +124,8 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
       const pkg2Hash = await sM1.cas.put(utf8('export default { reduce(s) { return { ok: true, state: s } } } // v1.1.0'), [], 'public')
       await sM1.session.publishContent([pkg1Hash, pkg2Hash])
 
+      await sB1.sync()
+      await expect(cB1.stage(RELEASE_STREAMS.staging, [{ key: 'std/notes', version: '1.0.0', commitSha }])).rejects.toThrow('release:publisher_required')
       await expect(cM1.stage(RELEASE_STREAMS.production, [{ key: 'std/notes', version: '1.0.0', commitSha }])).rejects.toThrow('release:production_requires_quorum_promote')
 
       await cM1.stage(RELEASE_STREAMS.staging, [
@@ -328,60 +330,4 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
     expect(await runCli(['git-remote', 'parse-url', `chronolog://${id}`], { stdout: t => { stdout += t } })).toBe(0)
     expect(JSON.parse(stdout).transport).toBe('local')
   })
-})
-
-it('only explicit owner CI can accept one builder and it requires a distinct executor', async () => {
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const creator = createLogIdentity()
-  const ci = createLogIdentity(), executor = ci.publicKeyHex
-  const genesis = await createReleaseChannelLog(host, { creator })
-  await admitPrincipal(host, genesis.logId, { admitter: creator, principalHex: executor, role: 'writer' })
-  const session = await LogApplicationSession.open({ genesis, identity: creator, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-  try {
-    const client = await ReleaseChannelClient.bind(session)
-    const source = 'a'.repeat(40)
-    expect((await client.candidateStatus(source)).minBuilders).toBe(2)
-    const config = { ownerCI: creator.publicKeyHex, maintainers: [executor], quorumThreshold: 1,
-      builders: [executor], requiredStagingVerifiers: [executor], minBuilders: 1 }
-    await expect(client.configure({ ...config, builders: [creator.publicKeyHex] })).rejects.toThrow('owner_ci_policy')
-    await client.configure(config)
-    const status = await client.candidateStatus(source)
-    expect(status.minBuilders).toBe(1)
-    expect(status.buildersMet).toBe(false)
-    expect(status.promotionEligible).toBe(false)
-    const treeBlob = await session.cas.put(utf8('tree:v1'), [], 'public')
-    await session.session.publishContent([treeBlob])
-    const who = { name: 'Maintainer', email: 'm@chronolog.dev', timestampSec: 1_760_000_000, tzOffset: '+0000' }
-    const rawCommit = encodeGitCommitPayload({ treeSha: sha1Hex(utf8('tree:v1')), parents: [], author: who, committer: who, message: 'Release 1.0.0\n' })
-    const commitSha = sha1Hex(new Uint8Array([...utf8(`commit ${rawCommit.byteLength}\0`), ...rawCommit]))
-    const item = {
-      sha: commitSha,
-      raw: b64(rawCommit),
-      treeHash: '1'.repeat(64),
-      files: 1,
-      bytes: 7,
-      treeRef: { profile: 'chronolog-blob-v2', visibility: 'public', hash: treeBlob, bytes: 7, mediaType: 'application/vnd.chronolog.source-tree+json' },
-    }
-    for (const ref of ['refs/heads/main']) {
-      const pushRes = await (await session.submit({
-        updates: [{ topic: 'source', input: { action: 'push', ref, expectedOldSha: null, newSha: commitSha, commits: [item] } }],
-      })).materialized()
-      expect(pushRes.outcome).toBe('accepted')
-    }
-    await session.sync()
-
-    const runner = await LogApplicationSession.open({ genesis, identity: ci, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    try {
-      await runner.sync()
-      const job = new ReleaseChannelClient(runner)
-      const key = 'shell/tendril-cli/linux-x64', artifactHash = '2'.repeat(64)
-      const entry = { key, version: '1.0.0', commitSha, sha256: artifactHash, urls: ['https://mirror.example/cli.tgz'] }
-      await expect(job.stage(RELEASE_STREAMS.staging, [{ ...entry, commitSha: source }])).rejects.toThrow('source:release_main_required')
-      await job.stage(RELEASE_STREAMS.staging, [entry])
-      await job.recordBuild({ commitSha, key, artifactHash })
-      await job.recordAudit({ commitSha, verdict: 'pass' })
-      expect((await job.approve({ commitSha })).promotionEligible).toBe(true)
-      expect((await job.streamEntries(RELEASE_STREAMS.production))[0]?.[1].commitSha).toBe(commitSha)
-    } finally { await runner.close() }
-  } finally { await session.close() }
 })

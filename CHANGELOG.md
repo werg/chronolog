@@ -244,7 +244,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
-- The release and source programs support explicit owner delegation. Delegated releases must reference current main. Existing logs retain their pinned programs.
+- Hosted release automation uses the team service. The native source and release programs retain their ordinary publisher and maintainer checks.
 
 - `chronolog:derive` is version 2 (`chronolog:derive@2:`): a request may ask for its read set (`reads: true`), and the answer is metered by its bytes, read set included. A request without it is answered as before.
 - `chronolog:sqlite` imports no ambient host functions: no clock (`emscripten_date_now`, `emscripten_get_now`), time zone (`_tzset_js`, `_gmtime_js`), environment (`environ_get`), file system, stdio or syscalls (`__syscall_*`, `fd_*`, `_mmap_js`), and no `__assert_fail`. SQLite is built with `SQLITE_OS_OTHER` (the CAS VFS, whose clock is `op_time()`, is the only VFS) and `-sFILESYSTEM=0`, and `gmtime`/`localtime` (UTC) are computed in the module. It imports only the Chronolog host functions it declares and `emscripten_resize_heap`. `pnpm check:sqlite-cas` and the build fail on any other import (`ALLOWED_IMPORTS`). `datetime('now')` and `localtime` answer exactly as before. New build and builtin id (`sqlite-cas@1#sha256-972cd7a3…4e63`).

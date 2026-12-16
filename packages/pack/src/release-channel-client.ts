@@ -177,7 +177,6 @@ export class ReleaseChannelClient {
   }
 
   async configure(config: {
-    readonly ownerCI?: string
     readonly maintainers?: readonly string[]
     readonly quorumThreshold?: number
     readonly builders?: readonly string[]

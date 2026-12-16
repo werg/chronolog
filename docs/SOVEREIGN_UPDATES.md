@@ -56,38 +56,19 @@ the source change only. Page publication, authority changes, build attestations
 and release promotion have separate policies. An agent should wait for the
 settled outcome before initiating dependent work.
 
-## What operators must provision
+## Hosted package releases
 
-In owner-managed mode the creator configures `ownerCI` with its own public
-key. A distinct writer is the sole builder, staging verifier and release
-signer. The owner grants `bind` on `topic:release-export` only. This permits
-that genesis signer to publish verified unrotated quorum cuts for staging and
-production in the release domain. It grants no page administration. A fresh
-log and independently distributed pins are required to replace that delegation.
-This mode trusts CI to sign correct builds. It provides no independent second
-build or human staging review. The default multi-party policy still requires
-at least two builders.
+The [release workflow](../.github/workflows/release.yml) submits the eleven
+npm archive hashes to the team authority from protected main. The matching
+Tendriller build must pass staging before publication. The registry check
+reports the same candidate back to the server. Retries reuse identical
+archive bytes. Configure the public `RELEASE_CHANNELS` value in the main-only
+`release` environment as described in
+[release administration](https://github.com/werg/tendriller/blob/main/docs/RELEASE_ADMINISTRATION.md).
+Review the pinned Tendriller verifier in both package workflows together.
+The hosted service signs Chronolog exports directly and keeps source on GitHub.
 
-The [release workflow](../.github/workflows/release.yml) packages the eleven
-npm distributions and uploads a review manifest. The Tendriller team uses
-separate Chronolog source logs for each product. Each publishes signed staging
-and production views. In the protected `release` environment, selecting
-`RELEASE_MODE=owner-ci` lets the pinned verifier stage the package manifest
-on main with `CHRONOLOG_RELEASE_EXECUTOR`. Only the approved main commit may
-advance delegated release refs. Tendriller CI verifies the combination on
-staging and promotes the signed pair. The approval job checks both views against the
-live staging service, its sealed Tendriller manifest and the exact local npm
-archives. The publisher checks the archive digest before using npm OIDC.
-Only byte-identical versions can be reused after a partial publish.
-
-Follow [release administration](https://github.com/werg/tendriller/blob/main/docs/RELEASE_ADMINISTRATION.md#choose-the-release-policy)
-to enroll both logs and review candidates in Team Home. Pin their public IDs
-and RPC URLs in both repositories. Review the verifier checkout SHA separately
-when upgrading release logic. Each release log needs an independently
-distributed genesis ID and a reachable log service. Without delegation,
-enroll maintainers with distinct signing devices, independent builders and
-staging reviewers. Application subscriptions remain a separate step. The deployment operator should record the source log ID,
-stream, cut time and view root alongside the exact artifact hashes.
+## Application-managed release logs
 
 The `@chronolog/pack` API creates a log with co-located source, builder,
 package and release topics. Its release client stages entries, records build
