@@ -1,6 +1,7 @@
 import { isSigningPublicKeyHex, isSignatureHex } from '@chronolog/protocol'
 import {
   ContentAddressedStore,
+  CasMissingNodeError,
   casRetentionOwner,
   blobDagIndex,
   computeBlobDagHash,
@@ -854,8 +855,9 @@ export class ApplicationContent {
     try {
       const data = await readBlobDag(this.#cas, hash, 'public', { maxBytes: MAX_BLOB_BYTES })
       return data !== null
-    } catch {
-      return false
+    } catch (error) {
+      if (error instanceof CasMissingNodeError) return false
+      throw error
     }
   }
   /** Retrieve a CAS chronolog-blob/v1 locally, falling back to connected peers and verifying the CAS root hash. */
@@ -875,7 +877,11 @@ export class ApplicationContent {
         if (options.expectedBytes !== undefined) check(localInfo.bytes === options.expectedBytes, 'CONTENT_BLOB_INVALID')
         check(localInfo.bytes <= maxBytes, 'CONTENT_READ_LIMIT_EXCEEDED')
         // CAS nodes are addressed by hash and verified when loaded from the store: no whole-blob rehash.
-        const assembled = await awaitOwnedTask(scope.signal, () => readBlobDag(this.#cas, hash, 'public', { maxBytes }))
+        const assembled = await awaitOwnedTask(scope.signal, () => readBlobDag(this.#cas, hash, 'public', { maxBytes })).catch(error => {
+          scope.signal.throwIfAborted()
+          if (error instanceof CasMissingNodeError) return null
+          throw error
+        })
         if (assembled !== null) {
           scope.signal.throwIfAborted()
           if (lease !== undefined) await this.#commitCache(lease, () => this.#cacheWrites(lease, assembled.length))

@@ -202,7 +202,10 @@ export class IdlePrefetcher {
     if (this.#closed || this.#current !== null) return
     if (!this.#ceilingRead) {
       this.#ceilingRead = true
-      const free = await (this.#options.storageFree ?? storageFree)().catch(() => undefined)
+      const free = await (this.#options.storageFree ?? storageFree)().catch(error => {
+        this.#report(error)
+        return undefined
+      })
       if (free !== undefined) this.#ceiling = Math.min(this.#ceiling, free)
       if (this.#closed || this.#current !== null) return
     }
@@ -285,7 +288,7 @@ export function deviceSavesData(): boolean {
 export async function storageFree(): Promise<number | undefined> {
   const storage = (globalThis as { navigator?: { storage?: { estimate?: () => Promise<{ quota?: number; usage?: number }> } } }).navigator?.storage
   if (typeof storage?.estimate !== 'function') return undefined
-  const { quota, usage } = await storage.estimate().catch(() => ({ quota: undefined, usage: undefined }))
+  const { quota, usage } = await storage.estimate()
   return typeof quota === 'number' ? Math.max(0, quota - (usage ?? 0)) : undefined
 }
 
