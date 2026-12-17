@@ -158,8 +158,35 @@ describe('warm run lane lifetime', () => {
     lane.close()
   })
 
+  it('keeps structured query errors across both worker messages', async () => {
+    const lane = createWasiRunLane(() => {
+      let receive!: (message: unknown) => void
+      return {
+        onMessage(listener) { receive = listener; receive({ t: 'ready' }) },
+        onError() {},
+        postMessage(message) {
+          const reply = message as { t: string; error?: unknown }
+          if (reply.t === 'run') receive({ t: 'query', topic: 'db', query: null, rid: 1 })
+          else receive({ t: 'done', writes: [], error: reply.error })
+        },
+        terminate() {},
+      }
+    })
+    const fields = { code: 'OFFLINE', phase: 'readback', operationId: 'original' }
+    try {
+      await expect(lane.run({
+        cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
+        partition: 'public', inputs: {}, context: null,
+        queryTopic: async () => { throw Object.assign(Error('offline'), fields) },
+        descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+          program: casRef('a'.repeat(64)), maxMemoryBytes: 65536, maxFuel: 100 },
+      }, new AbortController().signal)).rejects.toMatchObject(fields)
+    } finally { lane.close() }
+  })
+
   it('scopes cache reuse to one store and retires a busy worker after close', async () => {
     const owners: number[] = []
+    const epochs: bigint[] = []
     let terminated = 0
     const lane = createWasiRunLane(() => {
       let receive!: (message: unknown) => void
@@ -168,6 +195,7 @@ describe('warm run lane lifetime', () => {
         onError() {},
         postMessage(message) {
           owners.push((message as { storeId: number }).storeId)
+          epochs.push((message as { sweepEpoch: bigint }).sweepEpoch)
           receive({ t: 'done', writes: [], value: { output: null, reads: {} } })
         },
         terminate() { terminated++ },
@@ -193,13 +221,18 @@ describe('warm run lane lifetime', () => {
     first.putSync(new Uint8Array([2]), [], 'public')
     await first.flushBatch(filtered, { keepHashes: new Set<string>() })
     await run(first)
+    const collected = await first.put(new Uint8Array([3]), [], 'public')
+    expect(await first.deleteNodes([collected], 'public')).toBe(1)
+    await run(first)
     const pending = run(second)
     lane.close()
     await pending
     expect(owners[0]).toBe(owners[1])
     expect(owners[2]).not.toBe(owners[1])
     expect(owners[3]).not.toBe(owners[2])
-    expect(owners[4]).not.toBe(owners[3])
+    expect(epochs[4]).toBeGreaterThan(epochs[3]!)
+    expect(owners[5]).not.toBe(owners[4])
+    expect(owners).toHaveLength(6)
     expect(terminated).toBe(1)
   })
 })

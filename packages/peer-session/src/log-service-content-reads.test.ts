@@ -159,3 +159,17 @@ describe('a content answer from a store a round trip away', () => {
     for (const n of answer.nodes) expect(shared.reads.get(`cas/pub/${n.hash}`)).toBe(1)
   })
 })
+
+it('shares a pending transfer across clients without sharing their buffers', async () => {
+  const inner = new MemoryBytesStore()
+  const image = new ContentAddressedStore({ store: inner })
+  const hash = await image.put(utf8('shared image'), [], 'public')
+  const shared = remote(inner)
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(),
+    sharedContent: { store: shared.store, holdsWhole: async h => h === hash } })
+  const { logId } = await createLog(host, { creator: createLogIdentity() })
+  const [a, b] = await Promise.all([host.getContent(logId, [hash]), host.getContent(logId, [hash])])
+  expect(shared.reads.get('cas/pub/' + hash)).toBe(1)
+  expect(a.nodes[0]!.encoded).toEqual(b.nodes[0]!.encoded)
+  expect(a.nodes[0]!.encoded.buffer).not.toBe(b.nodes[0]!.encoded.buffer)
+})

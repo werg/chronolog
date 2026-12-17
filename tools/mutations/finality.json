@@ -122,8 +122,8 @@
   {
     "id": "finality-provisional-waits-for-final",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "      materialized: () => this.#folded(operationId, first).catch(error => { throw operationError(error, operationId, 'materialized') }),",
-    "replace": "      materialized: () => this.#settled(operationId, first).catch(error => { throw operationError(error, operationId, 'materialized') }),",
+    "find": "      materialized: options => this.#folded(operationId, first, options?.signal).catch(error => { throw operationError(error, operationId, 'materialized') }),",
+    "replace": "      materialized: options => this.#settled(operationId, first, options?.signal).catch(error => { throw operationError(error, operationId, 'materialized') }),",
     "suite": "packages/verify/src/proc-tree-http.test.ts",
     "test": "fences HTTP deliveries across a fork, preserves queued inputs and resumes with only the recorded bytes"
   },

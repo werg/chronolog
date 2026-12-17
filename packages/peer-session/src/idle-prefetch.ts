@@ -52,6 +52,8 @@ export interface IdleJob {
 }
 
 export interface IdleHandle {
+  /** Owner-side cleanup when a queued request no longer owns cancellation. */
+  onRelease?(listener: () => void): void
   /** Drop the job (stopping it if it runs). */
   cancel(): void
 }
@@ -85,6 +87,7 @@ class IdleStop extends Error {
 }
 
 interface Queued {
+  release?: () => void
   readonly job: IdleJob
   readonly rank: number
   readonly order: number
@@ -136,12 +139,15 @@ export class IdlePrefetcher {
   }
 
   enqueue(job: IdleJob, options: { readonly replace?: boolean } = {}): IdleHandle {
-    if (this.#closed) return { cancel: () => {} }
+    if (this.#closed) return { cancel: () => {}, onRelease: listener => listener() }
     const rank = IDLE_PRIORITIES.indexOf(job.priority)
     if (rank < 0) throw new Error('IDLE_PREFETCH_PRIORITY_INVALID')
     const known = this.#queue.get(job.key)
     // A duplicate is only a hint. It owns neither the existing job nor its cancellation.
-    if (known && !options.replace && rank >= known.rank) return { cancel: () => {} }
+    if (known && !options.replace && rank >= known.rank) {
+      this.poke()
+      return { cancel: () => {}, onRelease: listener => listener() }
+    }
     if (options.replace && this.#current?.key === job.key) this.#current.controller.abort(new IdleStop('cancelled'))
     const promoting = known !== undefined && !options.replace
     if (promoting && this.#current?.key === job.key && !this.#current.controller.signal.aborted) {
@@ -149,15 +155,20 @@ export class IdlePrefetcher {
     } else if (this.#current && rank < this.#current.rank && this.#allowed(job)) {
       this.preempt()
     }
-    const owner = { job: promoting ? known.job : job, rank, order: promoting ? known.order : this.#order++ }
+    known?.release?.()
+    const owner: Queued = { job: promoting ? known.job : job, rank, order: promoting ? known.order : this.#order++ }
     this.#queue.set(job.key, owner)
     const cancel = (): void => {
       if (this.#queue.get(job.key) !== owner) return
       this.#queue.delete(job.key)
+      owner.release?.()
       if (this.#current?.key === job.key) this.#current.controller.abort(new IdleStop('cancelled'))
     }
     this.poke()
-    return { cancel }
+    return { cancel, onRelease: listener => {
+      if (this.#queue.get(job.key) === owner) owner.release = listener
+      else listener()
+    } }
   }
 
   /** Something else needs the network or the fold: stop the job in flight before its next request. */
@@ -180,6 +191,7 @@ export class IdlePrefetcher {
 
   close(): void {
     this.#closed = true
+    for (const q of this.#queue.values()) q.release?.()
     this.#queue.clear()
     this.#current?.controller.abort(new IdleStop('closed'))
   }
@@ -220,7 +232,7 @@ export class IdlePrefetcher {
       if (this.#closed || this.#current !== null) return
     }
     // Past a limit for good: dropped. Held back by data saver: kept for when it is off
-    for (const [key, q] of this.#queue) if (!this.#within(q.job)) this.#queue.delete(key)
+    for (const [key, q] of this.#queue) if (!this.#within(q.job)) { this.#queue.delete(key); q.release?.() }
     if (this.#options.busy()) { if (this.#queue.size > 0) this.#later(() => this.poke(), BUSY_RETRY_MS); return }
     let next: Queued | undefined
     for (const q of this.#queue.values()) {
@@ -254,12 +266,18 @@ export class IdlePrefetcher {
       await job.run(fetch)
     } catch (error) {
       if (!signal.aborted || !(signal.reason instanceof IdleStop)) this.#report(error)
+      // A rejected parallel task can leave siblings issuing requests.
+      if (!signal.aborted) controller.abort(error)
     } finally {
       this.#current = null
     }
     // Stopped, even by a job that swallowed the stop: it runs again later, from the start
     const stop = signal.aborted && signal.reason instanceof IdleStop ? signal.reason.reason : null
-    if (stop !== 'preempted' && stop !== 'limit' && this.#queue.get(job.key)?.job === job) this.#queue.delete(job.key)
+    const queued = this.#queue.get(job.key)
+    if (stop === null && queued?.job === job) {
+      this.#queue.delete(job.key)
+      queued.release?.()
+    }
     if (stop === 'preempted') {
       if (this.#options.busy()) this.#later(() => this.poke(), BUSY_RETRY_MS)
       else this.poke()

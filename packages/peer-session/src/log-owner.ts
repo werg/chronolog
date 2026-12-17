@@ -221,6 +221,12 @@ export function serveLogApplication(
   const leases = new Map<number, DemandLease>()
   // Idle prefetches a client asked for: cancelled when it closes or detaches
   const prefetches = new Map<number, IdleHandle>()
+  const registerPrefetch = (handle: IdleHandle): number => {
+    const id = nextPrefetchId++
+    prefetches.set(id, handle)
+    handle.onRelease?.(() => { prefetches.delete(id) })
+    return id
+  }
   let nextPrefetchId = 1
   let stopProgress: (() => void) | undefined
   let nextLeaseId = 1
@@ -385,8 +391,10 @@ export function serveLogApplication(
     'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
-    'operation.materialized': async (operationId: string): Promise<LogMaterialized> => (await op(operationId)).materialized(),
-    'operation.finalized': async (operationId: string): Promise<LogMaterialized> => (await op(operationId)).finalized(),
+    'operation.materialized': (operationId: string, _options?: unknown, token?: number) =>
+      withAbort(token, async options => (await op(operationId)).materialized(options)),
+    'operation.finalized': (operationId: string, _options?: unknown, token?: number) =>
+      withAbort(token, async options => (await op(operationId)).finalized(options)),
     members: () => session.members(),
     invites: () => session.invites(),
     createInvite: (params: { role: string; maxUses?: number; expiresAtMs?: number }) => session.createInvite(params),
@@ -502,14 +510,10 @@ export function serveLogApplication(
       leases.delete(id)
     },
     prefetch: (target: readonly string[] | { readonly topic: string }, prefetchOptions?: { readonly priority?: 'idle' }) => {
-      const id = nextPrefetchId++
-      prefetches.set(id, session.prefetch(target, prefetchOptions))
-      return id
+      return registerPrefetch(session.prefetch(target, prefetchOptions))
     },
     'prefetch.wasi': (target: Parameters<LogApplicationSession['prefetchWasiDescriptor']>[0]) => {
-      const id = nextPrefetchId++
-      prefetches.set(id, session.prefetchWasiDescriptor(target))
-      return id
+      return registerPrefetch(session.prefetchWasiDescriptor(target))
     },
     'prefetch.cancel': (id: number) => {
       prefetches.get(id)?.cancel()
@@ -530,7 +534,8 @@ export function serveLogApplication(
     void (async () => {
       try {
         const value = await (fn as (...a: readonly unknown[]) => unknown)(...(Array.isArray(req.args) ? (req.args as readonly unknown[]) : []))
-        post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value })
+        // A result that cannot be cloned must reject the call, not leave it pending.
+        port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value } satisfies OwnerMessage)
       } catch (err) {
         post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: codeOf(err), details: errorDetails(err), message: err instanceof Error ? err.message : String(err) })
       }
@@ -556,6 +561,8 @@ export function serveLogApplication(
     joins.clear()
     for (const [topic, count] of interestJoins) for (let i = 0; i < count; i++) session.interests.leave(topic)
     interestJoins.clear()
+    for (const controller of aborts.values()) controller.abort()
+    aborts.clear()
     for (const stop of subscriptions.values()) stop.abort()
     subscriptions.clear()
     for (const view of openViews.values()) view.release()
@@ -591,9 +598,9 @@ export interface RemoteLogOperation {
   readonly operationId: string
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
-  materialized(): Promise<LogMaterialized>
+  materialized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
   retained(): Promise<readonly never[]>
-  finalized(): Promise<LogMaterialized>
+  finalized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
 }
 
 /** A live branch served by the owner over a message port. */
@@ -917,7 +924,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   const remotePrefetch = (method: string, ...args: unknown[]): IdleHandle => {
     const id = call<number>(method, ...args)
     const report = (error: unknown): void => {
-      if (!lifetime.signal.aborted) console.warn('Owner prefetch failed', error)
+      if (lifetime.signal.aborted) return
+      status = { ...status, lastPrefetchError: String(error instanceof Error ? error.message : error).slice(0, 2048) }
+      each(statusListeners, status)
+      console.warn('Owner prefetch failed', error)
     }
     void id.catch(report)
     let cancelled = false
@@ -938,10 +948,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
           id: w.id,
           operationId: w.operationId,
           stored: true,
-          inspect: () => call('operation.inspect', w.operationId),
-          materialized: () => call<LogMaterialized>('operation.materialized', w.operationId).catch(error => { throw operationError(error, w.operationId, 'materialized') }),
+          inspect: () => call<LogOperationInspection>('operation.inspect', w.operationId).catch(error => { throw operationError(error, w.operationId, 'inspect') }),
+          materialized: options => abortableCall<LogMaterialized>('operation.materialized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'materialized') }),
           retained: () => Promise.resolve([]),
-          finalized: () => call<LogMaterialized>('operation.finalized', w.operationId).catch(error => { throw operationError(error, w.operationId, 'finalized') }),
+          finalized: options => abortableCall<LogMaterialized>('operation.finalized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'finalized') }),
         }
   const can = (capability: string, principalHex: string = first.publicKeyHex) => (grants[principalHex] ?? []).includes(capability)
   const onChange = (listener: (change: LogChange) => void) => {
@@ -1126,7 +1136,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     refusals: () => call<readonly LogRefusal[]>('refusals'),
     acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
     write: async (topic, command, input, writeOptions) =>
-      submit({ updates: [{ topic, command, input }], ...writeOptions }),
+      submit({ updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }),
     operations: {
       get: async operationId => operation(await call('operation.get', operationId)),
       retry: async operationId => operation(await call('operation.retry', operationId)),

@@ -46,8 +46,8 @@ export interface WasiRunLane {
 type ToRunWorker =
   | { readonly t: 'run'; readonly job: Omit<WasiRunJob, 'cas' | 'queryTopic' | 'zkVerifier'>; readonly queries: boolean; readonly hasZkVerifier: boolean; readonly verifierId: number; readonly storeId: number; readonly sweepEpoch: bigint }
   | { readonly t: 'cas'; readonly rid: number; readonly values: readonly (Uint8Array | null)[] }
-  | { readonly t: 'answer'; readonly rid: number; readonly answer?: unknown; readonly error?: string }
-  | { readonly t: 'zk-verifier'; readonly rid: number; readonly source?: WasiProcessVerifierSource; readonly error?: string }
+  | { readonly t: 'answer'; readonly rid: number; readonly answer?: unknown; readonly error?: WireError }
+  | { readonly t: 'zk-verifier'; readonly rid: number; readonly source?: WasiProcessVerifierSource; readonly error?: WireError }
 
 type FromRunWorker =
   | { readonly t: 'ready' }
@@ -167,9 +167,9 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
   const loadZkVerifier = (): Promise<WasiProcessVerifierSource> => {
     if (cachedZkVerifier !== undefined) return cachedZkVerifier
     const req = cachedZkVerifier = ask({ t: 'zk-verifier', rid: ++nextRid }).then(reply => {
-      if (reply.t !== 'zk-verifier' || reply.source === undefined) {
-        throw new Error(reply.t === 'zk-verifier' && reply.error !== undefined ? reply.error : 'WASI_RUN_LANE_ZK_VERIFIER')
-      }
+      if (reply.t !== 'zk-verifier') throw new Error('WASI_RUN_LANE_ZK_VERIFIER')
+      if (reply.error !== undefined) throw fromWireError(reply.error)
+      if (reply.source === undefined) throw new Error('WASI_RUN_LANE_ZK_VERIFIER')
       return reply.source
     })
     req.catch(() => { if (cachedZkVerifier === req) cachedZkVerifier = undefined })
@@ -190,7 +190,8 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
     const cas = new ContentAddressedStore({ store })
     const queryTopic: ProcTopicQueryFn | undefined = message.queries ? async (topic, query) => {
       const reply = await ask({ t: 'query', rid: ++nextRid, topic, query })
-      if (reply.t !== 'answer' || reply.error !== undefined) throw new Error(reply.t === 'answer' ? reply.error : 'WASI_RUN_LANE_QUERY')
+      if (reply.t !== 'answer') throw new Error('WASI_RUN_LANE_QUERY')
+      if (reply.error !== undefined) throw fromWireError(reply.error)
       return reply.answer as Awaited<ReturnType<ProcTopicQueryFn>>
     } : undefined
     const batch = cas.beginBatch()
@@ -329,7 +330,7 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
               try {
                 reply = { t: 'answer', rid: message.rid, answer: await queryTopic!(message.topic, message.query) }
               } catch (error) {
-                reply = { t: 'answer', rid: message.rid, error: error instanceof Error ? error.message : String(error) }
+                reply = { t: 'answer', rid: message.rid, error: toWireError(error) }
               }
               if (!finished) worker.endpoint.postMessage(reply)
             })().catch(fail)
@@ -340,9 +341,9 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
                 const source = typeof zkVerifier === 'function' ? await zkVerifier() : zkVerifier
                 reply = source !== undefined
                   ? { t: 'zk-verifier', rid: message.rid, source }
-                  : { t: 'zk-verifier', rid: message.rid, error: 'WASI_RUN_LANE_ZK_VERIFIER_UNAVAILABLE' }
+                  : { t: 'zk-verifier', rid: message.rid, error: toWireError(new Error('WASI_RUN_LANE_ZK_VERIFIER_UNAVAILABLE')) }
               } catch (error) {
-                reply = { t: 'zk-verifier', rid: message.rid, error: error instanceof Error ? error.message : String(error) }
+                reply = { t: 'zk-verifier', rid: message.rid, error: toWireError(error) }
               }
               if (!finished) worker.endpoint.postMessage(reply)
             })().catch(fail)

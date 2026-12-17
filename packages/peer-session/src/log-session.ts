@@ -2376,7 +2376,7 @@ export class LogSession {
     this.#assertOpen()
     if (options.priority !== undefined && options.priority !== 'idle') throw new Error('PREFETCH_PRIORITY_INVALID')
     const idle = this.#idle
-    if (idle === null) return { cancel: () => {} }
+    if (idle === null) return { cancel: () => {}, onRelease: listener => listener() }
     let hashes: string[]
     let advice: { readonly hotPages: string; readonly table: DerivationTable } | undefined
     if (Array.isArray(target)) {
@@ -2444,7 +2444,7 @@ export class LogSession {
     const idle = this.#idle
     const cas = this.#modulePrograms?.options.cas
     const h = CAS_REF_HEX.exec(target.descriptorRef)?.[1]
-    if (idle === null || cas === undefined || h === undefined) return { cancel: () => {} }
+    if (idle === null || cas === undefined || h === undefined) return { cancel: () => {}, onRelease: listener => listener() }
     const driveHash = typeof target.driveRoot === 'string'
       ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.driveRoot)?.[1] ?? null)
       : null

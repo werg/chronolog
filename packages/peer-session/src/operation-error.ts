@@ -14,9 +14,14 @@ export function errorDetails(error: unknown): Partial<Record<'operationId' | 're
 export function operationError(error: unknown, operationId: string | undefined, phase: string): unknown {
   if (!operationId) return error
   const cause = error instanceof Error ? error : new Error(String(error), { cause: error })
-  const fields = { operationId, phase, ...errorDetails(cause) }
+  const details = errorDetails(cause)
+  const shared = details.operationId !== undefined && details.operationId !== operationId
+  const fields = { ...details, operationId, phase: shared ? phase : details.phase ?? phase }
+  const wrap = () => Object.assign(new Error(cause.message, { cause }), fields, {
+    name: cause.name, code: (cause as Error & { code?: unknown }).code,
+  })
+  // One transport failure can reject several pending calls at once.
+  if (shared) return wrap()
   try { return Object.assign(cause, fields) }
-  catch {
-    return Object.assign(new Error(cause.message, { cause }), fields, { name: cause.name, code: (cause as Error & { code?: unknown }).code })
-  }
+  catch { return wrap() }
 }

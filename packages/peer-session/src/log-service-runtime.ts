@@ -340,17 +340,23 @@ export class LogService {
     return next
   }
 
+  // Odd while external grants may still roll back with their metadata transaction.
+  #grantRevision = 0
+
   // Commit external markers and swept nodes only after validation. If either backing store
   // rejects the commit, restore the CAS records (immutable uploaded bodies can be collected).
   async #commitWithCas(tx: Map<string, Uint8Array | null>): Promise<void> {
     const before = new Map<string, Uint8Array | null>()
     for (const key of this.#casTx.keys()) before.set(key, await this.#casStore.get(key))
+    this.#grantRevision++
     try {
       await this.#commit(this.#casTx, this.#casStore)
       await this.#commit(tx, this.store)
     } catch (error) {
       await this.#commit(before, this.#casStore)
       throw error
+    } finally {
+      this.#grantRevision++
     }
   }
 
@@ -1152,6 +1158,15 @@ export class LogService {
   /** Bounded LRU cache of immutable public CAS transfer bodies (deflated/plain + links) served by `getContent`. */
   readonly #transferCache = new Map<string, { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] }>()
   #transferCacheBytes = 0
+  #transferGeneration = 0
+  #transferIdentity: object | undefined
+  #transferEpoch = -1n
+  readonly #pendingTransfers = new Map<string, Promise<TransferOutcome>>()
+  #invalidateTransfers(): void {
+    this.#transferGeneration++
+    this.#transferCache.clear()
+    this.#transferCacheBytes = 0
+  }
   static readonly #TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
 
   #transferCacheGet(key: string): { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] } | undefined {
@@ -2117,10 +2132,8 @@ export class LogService {
       return (async () => {
         await this.#awaitCommitted()
         let log = this.#logs.get(logId)
-        if (log === undefined) log = await this.#run(() => this.#getLog(logId))
-        const spec = logRecordsOf(log.genesis).find(d => d.domain === domain)
-        if (spec === undefined) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
-        if (domainLabel(spec) !== 'public') throw new Error('DOMAIN_READ_AUTH_REQUIRED')
+        if (log === undefined || log.deleted) log = await this.#run(() => this.#getLog(logId))
+        await this.#checkDomainRead(log, domain, undefined)
         return this.#pullAfterPage(logId, domain, cursor, options, true)
       })()
     }
@@ -3080,6 +3093,7 @@ export class LogService {
       if (reachable.has(hash)) retainedNodes += 1
       else toDelete.push(key)
     }
+    if (toDelete.length) this.#invalidateTransfers()
     for (const k of toDelete) this.#del(k, this.#casStore)
     return { sweptNodes: toDelete.length, retainedNodes }
   }
@@ -3259,7 +3273,8 @@ export class LogService {
     return (async () => {
       await this.#awaitCommitted()
       options?.signal?.throwIfAborted()
-      if (!this.#logs.has(logId)) await this.#run(() => this.#getLog(logId))
+      const loaded = this.#logs.get(logId)
+      if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
       if (!Array.isArray(hashes) || hashes.length > 4096) throw new Error('CONTENT_INVALID')
       const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'
       const nodes: TransferredCasNode[] = []
@@ -3275,28 +3290,45 @@ export class LogService {
       const outcome = (o: TransferOutcome): Got => { if (!o.ok) throw o.error; return withLinks(o.value) }
       const wantsLinks = options?.closure === true
       const transferOptions = wantsLinks ? { links: true } : {}
-      const cacheKey = (hash: string) => `${hash}:${compression}:${wantsLinks ? 1 : 0}`
+      // The external image store has no revision signal. Share pending reads there,
+      // but never use a log's private grant as evidence that the image contains a hash.
       const readTransfer = async (cas: ContentAddressedStore, batch: readonly string[]): Promise<readonly TransferOutcome[]> => {
         if (batch.length === 0) return []
-        const out = new Array<TransferOutcome>(batch.length)
-        const uncached: string[] = []
-        const uncachedIdx: number[] = []
-        for (let i = 0; i < batch.length; i++) {
-          const hit = this.#transferCacheGet(cacheKey(batch[i]!))
-          if (hit !== undefined) out[i] = { ok: true, value: hit }
-          else { uncached.push(batch[i]!); uncachedIdx.push(i) }
+        const local = cas === this.cas
+        if (local && (cas.readCacheIdentity !== this.#transferIdentity || cas.sweepEpoch !== this.#transferEpoch)) {
+          this.#invalidateTransfers()
+          this.#transferIdentity = cas.readCacheIdentity
+          this.#transferEpoch = cas.sweepEpoch
         }
-        if (uncached.length > 0) {
-          const fresh = await cas.getTransferBodies(uncached, compression, transferOptions)
-          for (let j = 0; j < uncached.length; j++) {
-            const res = fresh[j]!
-            out[uncachedIdx[j]!] = res
-            if (res.ok && res.value !== null) {
-              this.#transferCacheSet(cacheKey(uncached[j]!), withLinks(res.value)!)
-            }
+        const generation = this.#transferGeneration
+        const prefix = `${local ? generation : 'shared'}:${compression}:${wantsLinks ? 1 : 0}:`
+        const out = new Array<TransferOutcome | Promise<TransferOutcome>>(batch.length)
+        const missing: string[] = []
+        const indices: number[] = []
+        for (const [i, hash] of batch.entries()) {
+          const key = prefix + hash
+          const hit = local ? this.#transferCacheGet(key) : undefined
+          const pending = this.#pendingTransfers.get(key)
+          if (hit !== undefined) out[i] = { ok: true, value: hit }
+          else if (pending) out[i] = pending
+          else { missing.push(hash); indices.push(i) }
+        }
+        if (missing.length) {
+          const fresh = cas.getTransferBodies(missing, compression, transferOptions)
+          for (const [j, hash] of missing.entries()) {
+            const key = prefix + hash
+            const read = fresh.then(results => {
+              const result = results[j]!
+              if (local && generation === this.#transferGeneration && result.ok && result.value !== null) {
+                this.#transferCacheSet(key, withLinks(result.value)!)
+              }
+              return result
+            }).finally(() => { this.#pendingTransfers.delete(key) })
+            this.#pendingTransfers.set(key, read)
+            out[indices[j]!] = read
           }
         }
-        return out
+        return Promise.all(out)
       }
       /**
        * Read `batch` in one go: which of them the log holds, then the log's in one batch from its
@@ -3304,21 +3336,33 @@ export class LogService {
        * reads). Each hash has its own outcome.
        */
       const lookupMany = (batch: readonly string[]): Map<string, Promise<Got>> => {
-        const held = Promise.all(batch.map(hash => this.#getCommitted<number>(LogStoreKeys.content(logId, hash), this.#casStore)))
-        const own = held.then(flags => readTransfer(this.cas, batch.filter((_, i) => flags[i] !== null)))
-        const shared = Promise.all([held, own]).then(([flags, mine]) => {
-          const ownHashes = batch.filter((_, i) => flags[i] !== null)
-          const missing = batch.filter(hash => { const at = ownHashes.indexOf(hash); return at < 0 || (mine[at]!.ok && mine[at]!.value === null) })
-          return { ownHashes, mine, missing, theirs: this.#shared === null || missing.length === 0 ? [] : readTransfer(this.#shared.cas, missing) }
+        const grants = () => Promise.all(batch.map(hash => this.#getCommitted<number>(LogStoreKeys.content(logId, hash), this.#casStore)))
+        const revision = this.#grantRevision
+        // Only a read overlapping a two-store commit must queue behind it.
+        const held = revision % 2 ? this.#run(grants) : grants().then(flags =>
+          revision === this.#grantRevision ? flags : this.#run(grants))
+        const shared = held.then(async flags => {
+          options?.signal?.throwIfAborted()
+          const own = new Map<string, TransferOutcome>()
+          const owned = batch.filter((_, i) => flags[i] !== null)
+          const mine = await readTransfer(this.cas, owned)
+          owned.forEach((hash, i) => own.set(hash, mine[i]!))
+          options?.signal?.throwIfAborted()
+          const missing = new Map<string, number>()
+          if (this.#shared !== null) for (const hash of batch) {
+            const item = own.get(hash)
+            if (item === undefined || (item.ok && item.value === null)) missing.set(hash, missing.size)
+          }
+          const theirs = this.#shared === null || !missing.size ? [] : readTransfer(this.#shared.cas, [...missing.keys()])
+          return { own, missing, theirs }
         })
         const out = new Map<string, Promise<Got>>()
         for (const hash of batch) {
-          const got = shared.then(async ({ ownHashes, mine, missing, theirs }) => {
-            const at = ownHashes.indexOf(hash)
-            const first = at < 0 ? null : outcome(mine[at]!)
-            if (first !== null) return first
-            const other = missing.indexOf(hash)
-            return other < 0 || this.#shared === null ? null : outcome((await theirs)[other]!)
+          const got = shared.then(async ({ own, missing, theirs }) => {
+            const other = missing.get(hash)
+            if (other !== undefined) return outcome((await theirs)[other]!)
+            const item = own.get(hash)
+            return item === undefined ? null : outcome(item)
           })
           got.catch(() => {})
           out.set(hash, got)
@@ -3351,10 +3395,12 @@ export class LogService {
       const add = async (hash: string): Promise<'added' | 'absent' | 'full'> => {
         if (!reads.has(hash)) for (const [h, got] of lookupMany([hash])) reads.set(h, got)
         const got = await reads.get(hash)!
+        options?.signal?.throwIfAborted()
         if (got === null) return 'absent'
         if (nodes.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
           plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES)) return 'full'
-        nodes.push({ hash, encoded: got.body, partition: 'public' })
+        // The transport may mutate or transfer the returned buffer.
+        nodes.push({ hash, encoded: new Uint8Array(got.body), partition: 'public' })
         sent.add(hash)
         bytes += got.body.byteLength
         plainBytes += got.plainByteLength

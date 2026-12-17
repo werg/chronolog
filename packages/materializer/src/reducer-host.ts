@@ -71,7 +71,17 @@ export type WireError =
   | { readonly kind: 'unsupported-runtime'; readonly reason: string; readonly required: RuntimeManifest; readonly supported: RuntimeManifest }
   | { readonly kind: 'stuck' }
   | { readonly kind: 'timeout'; readonly message: string }
-  | { readonly kind: 'error'; readonly name: string; readonly message: string; readonly code?: string }
+  | { readonly kind: 'error'; readonly name: string; readonly message: string; readonly code?: string
+      readonly phase?: string; readonly operationId?: string; readonly reason?: string; readonly outcome?: string }
+
+function operationFields(value: object): Record<string, string> {
+  const fields: Record<string, string> = {}
+  for (const key of ['phase', 'operationId', 'reason', 'outcome']) {
+    const field = (value as Record<string, unknown>)[key]
+    if (typeof field === 'string') fields[key] = field
+  }
+  return fields
+}
 
 export function toWireError(error: unknown): WireError {
   if (error instanceof MissingContentTreeError) return { kind: 'missing', hash: error.hash, dep: 'cas', tree: error.treeRoot }
@@ -83,7 +93,7 @@ export function toWireError(error: unknown): WireError {
   if (error instanceof OperationalTimeoutError) return { kind: 'timeout', message: error.message }
   if (error instanceof Error) {
     const code = (error as { readonly code?: unknown }).code
-    return { kind: 'error', name: error.name, message: error.message, ...(typeof code === 'string' ? { code } : {}) }
+    return { kind: 'error', name: error.name, message: error.message, ...operationFields(error), ...(typeof code === 'string' ? { code } : {}) }
   }
   return { kind: 'error', name: 'Error', message: String(error) }
 }
@@ -100,6 +110,7 @@ export function fromWireError(wire: WireError): Error {
     case 'error': {
       const error = new Error(wire.message)
       error.name = wire.name
+      Object.assign(error, operationFields(wire))
       if (wire.code !== undefined) Object.assign(error, { code: wire.code })
       return error
     }

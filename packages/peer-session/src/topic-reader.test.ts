@@ -275,3 +275,30 @@ describe('createTopicReader', () => {
     expect(s4.procs).toContainEqual(['proc:proc/b', { pid: 'b', step: 99 }])
   })
 })
+
+it('retains the write identity and failure phase through the owner port', async () => {
+  const { session } = await openMessages()
+  const channel = new MessageChannel()
+  const stop = serveLogApplication(session, channel.port1, {
+    extensions: { methods: { uncloneable: () => () => null, fail() {
+      throw Object.assign(Error('lost reply'), { operationId: 'op1', phase: 'materialized', code: 'LOST', input: 'private' })
+    } } },
+  })
+  const remote = await connectLogApplication(channel.port2)
+  try {
+    await expect(remote.extensions.call('uncloneable', [])).rejects.toMatchObject({ code: 'LOG_OWNER_ERROR' })
+    const write = await remote.write('messages', 'say', { text: 'once' }, { operationId: 'wait' })
+    const signal = AbortSignal.abort(Error('interrupted'))
+    await expect(write.materialized({ signal })).rejects.toMatchObject({ operationId: 'wait', phase: 'materialized' })
+    await expect(write.materialized()).resolves.toMatchObject({ outcome: 'accepted' })
+    await expect(remote.extensions.call('fail', [])).rejects.toMatchObject({ operationId: 'op1', phase: 'materialized', code: 'LOST' })
+    await expect(remote.submit({ operationId: 'op2', updates: [] })).rejects.toMatchObject({ operationId: 'op2', phase: 'submit' })
+    await expect(session.submit({ operationId: 'op3', updates: [] })).rejects.toMatchObject({ operationId: 'op3', phase: 'submit' })
+  } finally {
+    remote.close()
+    stop()
+    channel.port1.close()
+    channel.port2.close()
+    await session.close()
+  }
+})

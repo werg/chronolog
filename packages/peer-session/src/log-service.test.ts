@@ -10,6 +10,7 @@ import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
 import {
   LogSession,
+  LogService,
   admitPrincipal,
   createLog,
   createBootAuthProof,
@@ -414,6 +415,7 @@ describe('hosted log service', () => {
     expect((await memberSession.syncWithHost()).pushedCount).toBe(2)
 
     const before = await first.boot({ logId: genesis.logId })
+    await expect(first.service.pullAfter(genesis.logId, 'team', '')).rejects.toThrow('PULL_UNAUTHORIZED')
     await expect(first.service.getEntriesByFactIds(genesis.logId, 'team', [])).rejects.toThrow('PULL_UNAUTHORIZED')
     expect(
       await first.service.getEntriesByFactIds(genesis.logId, 'team', [], {
@@ -622,6 +624,23 @@ describe('hosted log service', () => {
     } finally { db.close() }
   })
 
+  it('a warm transfer cannot grant another log access or expose mutable cache bytes', async () => {
+    const owner = createLogIdentity()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(),
+      sharedContent: { store: new MemoryBytesStore(), holdsWhole: async () => false } })
+    const { logId } = await createLog(host, { creator: owner })
+    const other = await createLog(host, { creator: createLogIdentity() })
+    const bytes = Uint8Array.of(17)
+    const hash = computeCasHash(bytes)
+    const node = { hash, encoded: encodeCasNode(bytes), partition: 'public' as const }
+    await host.putContent(signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(),
+      body: { nodes: [node], roots: [hash] } }))
+    const first = await host.getContent(logId, [hash])
+    first.nodes[0]!.encoded.fill(0)
+    expect(await host.getContent(logId, [hash])).toEqual({ nodes: [node], absent: [] })
+    expect(await host.getContent(other.logId, [hash])).toEqual({ nodes: [], absent: [hash] })
+  })
+
   it('rolls back external content grants when the metadata commit fails', async () => {
     const store = new MemoryBytesStore(), casStore = new MemoryBytesStore(), owner = createLogIdentity()
     const host = openLogServiceHost({ identity: createLogIdentity(), store, casStore })
@@ -633,9 +652,32 @@ describe('hosted log service', () => {
     const keep = node(1), fresh = node(2)
     const put = (nodes: typeof keep[]) => signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(), body: { nodes, roots: nodes.map(n => n.hash) } })
     await host.putContent(put([keep]))
-    vi.spyOn(store, 'putMany').mockRejectedValueOnce(new Error('metadata unavailable'))
+    // Start the read before publication. Let its storage reply observe the
+    // external grant while the metadata commit can still fail.
+    const marker = LogStoreKeys.content(logId, fresh.hash)
+    const original = casStore.get.bind(casStore)
+    let started!: () => void
+    const reading = new Promise<void>(resolve => { started = resolve })
+    let release!: (value: Uint8Array | null) => void
+    const pending = new Promise<Uint8Array | null>(resolve => { release = resolve })
+    let pause = true
+    casStore.get = async key => {
+      if (!pause || key !== marker) return original(key)
+      pause = false
+      started()
+      return pending
+    }
+    const overlapping = host.getContent(logId, [fresh.hash])
+    await reading
+    vi.spyOn(store, 'putMany').mockImplementationOnce(async () => {
+      const transient = await original(marker)
+      expect(transient).not.toBeNull()
+      release(transient)
+      throw new Error('metadata unavailable')
+    })
     const retry = put([keep, fresh])
     await expect(host.putContent(retry)).rejects.toThrow('metadata unavailable')
+    expect(await overlapping).toEqual({ nodes: [], absent: [fresh.hash] })
     expect(await host.getContent(logId, [keep.hash, fresh.hash])).toMatchObject({ nodes: [keep], absent: [fresh.hash] })
     await host.putContent(retry)
     expect((await host.getContent(logId, [fresh.hash])).absent).toEqual([])

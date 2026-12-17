@@ -68,3 +68,14 @@ describe('SQLite runtime availability is not application meaning', () => {
     expect(received).toMatchObject({ hash: missing.hash, kind: 'op', source: missing.source })
   })
 })
+
+it('worker diagnostics preserve scalar operation metadata without serializing inputs', () => {
+  const original = Object.assign(Error('worker failed'), {
+    code: 'WRITE_FAILED', operationId: 'op1', phase: 'submit', reason: 'vfs:stale_read', outcome: 'rejected', input: 'private',
+  })
+  const wire = structuredClone(toWireError(original))
+  expect(wire).not.toHaveProperty('input')
+  expect(fromWireError(wire)).toMatchObject({
+    code: 'WRITE_FAILED', operationId: 'op1', phase: 'submit', reason: 'vfs:stale_read', outcome: 'rejected',
+  })
+})

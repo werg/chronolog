@@ -1934,6 +1934,7 @@ export class LogApplicationSession {
       attempts: [authored.factId],
       authorTimeMs,
     }, this.#operationIndexes(operationId, record, authored.fact))
+      .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
     this.#publicationDue()
     return this.#operation(id, record)
@@ -2383,7 +2384,7 @@ export class LogApplicationSession {
       operationId,
       stored: true,
       inspect: () => Promise.resolve(inspect()),
-      materialized: () => this.#folded(operationId, first).catch(error => { throw operationError(error, operationId, 'materialized') }),
+      materialized: options => this.#folded(operationId, first, options?.signal).catch(error => { throw operationError(error, operationId, 'materialized') }),
       retained: () => Promise.resolve([]),
       finalized: options => this.#settled(operationId, first, options?.signal).catch(error => { throw operationError(error, operationId, 'finalized') }),
     }
@@ -2426,8 +2427,8 @@ export class LogApplicationSession {
    * way, a fold interrupted before it) answers on the change that brings it. A write refused past
    * the guest limits and written again in a later window (`quota`) answers for its current revision.
    */
-  #folded(operationId: string, first: StoredOperation): Promise<LogMaterialized> {
-    return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.#outcomes(record))
+  #folded(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
+    return this.#whenOutcome(operationId, first, this.#foldWaiters, record => this.#outcomes(record), signal)
   }
 
   #settled(operationId: string, first: StoredOperation, signal?: AbortSignal): Promise<LogMaterialized> {
@@ -2453,17 +2454,23 @@ export class LogApplicationSession {
       if (refused !== undefined) return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: refused.code }
       return outcome(record)
     }
+    if (signal?.aborted) return Promise.reject(new Error('ABORTED'))
     const now = read()
     if (now !== null) return Promise.resolve(now)
+    if (this.#closed || this.session.closed) return Promise.reject(new Error('SESSION_CLOSED'))
     return new Promise((resolve, reject) => {
+      const remove = () => {
+        waiters.delete(check)
+        signal?.removeEventListener('abort', check)
+      }
       const check = () => {
         // A closed log session answers no read: a waiter its abort wakes after `close` ends here
         const got = this.session.closed ? null : read()
         if (got !== null) {
-          waiters.delete(check)
+          remove()
           resolve(got)
         } else if (this.#closed || this.session.closed || signal?.aborted === true) {
-          waiters.delete(check)
+          remove()
           reject(new Error(this.#closed || this.session.closed ? 'SESSION_CLOSED' : 'ABORTED'))
         }
       }
