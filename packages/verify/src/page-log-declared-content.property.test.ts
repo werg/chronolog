@@ -1,12 +1,13 @@
+import { packResults, takeResults } from '../../peer-session/src/log-result-nodes.js'
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
-import { FoldInterruptedError } from '@chronolog/kernel'
+import { FoldInterruptedError, signFact } from '@chronolog/kernel'
 import {
   DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor, QuickJsSandbox,
   type DerivationClaim, type ReducerInvocationInput,
 } from '@chronolog/materializer'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, contentResourceHashes, MemoryBytesStore } from '@chronolog/records'
 import { createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -290,4 +291,45 @@ export default {
     })
     sandbox.dispose()
   }, 600_000)
+})
+
+it('direct result hints admit only named public bytes and immediate links, within the sender budget', async () => {
+  const author = createLogIdentity()
+  const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const leaf = await source.put(utf8('text'), [], 'public')
+  const root = await source.put(utf8('answer'), [leaf], 'public')
+  const other = await source.put(utf8('unrelated'), [], 'public')
+  const hidden = await source.put(utf8('private'), [], 'private')
+  const fact = signFact({
+    v: 1, author: author.publicKey, authorTime: 1, label: 'public',
+    target: { kind: 'log', logId: 'aa'.repeat(32) }, nonce: utf8('evidence'),
+    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'aa'.repeat(32), casRef(root), null, null, null, null, { reads: casRef(hidden) }] }],
+  }, author.signingSeed)
+  const nodes = packResults(source, [fact], 65536)
+  expect(nodes.map(n => n.hash)).toEqual([root, leaf])
+  expect(packResults(source, [fact], 0)).toEqual([])
+  const dest = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await takeResults(dest, [fact], [
+    { hash: other, bytes: (await source.getRaw(other, 'public'))! },
+    { hash: root, bytes: nodes[1]!.bytes }, nodes[1]!,
+  ])
+  for (const h of [other, root, leaf]) expect(await dest.getRaw(h, 'public')).toBeNull()
+  await takeResults(dest, [fact], nodes)
+  for (const h of [root, leaf]) expect(await dest.getRaw(h, 'public')).toEqual(await source.getRaw(h, 'public'))
+})
+
+it('a public command with a declared input can travel directly before an execution claim exists', async () => {
+  const author = createLogIdentity()
+  const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const hash = await source.put(utf8('edited file'), [], 'public')
+  const fact = signFact({
+    v: 1, author: author.publicKey, authorTime: 1, label: 'public',
+    target: { kind: 'log', logId: 'aa'.repeat(32) }, nonce: utf8('input'),
+    parts: [{ kind: 'command', topic: 'editor', command: 'save', input: { file: casRef(hash) } }],
+  }, author.signingSeed)
+  const nodes = packResults(source, [fact], 1024)
+  expect(nodes.map(n => n.hash)).toEqual([hash])
+  const dest = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await takeResults(dest, [fact], nodes)
+  expect(await dest.getRaw(hash, 'public')).toEqual(await source.getRaw(hash, 'public'))
 })

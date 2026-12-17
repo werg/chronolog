@@ -19,7 +19,7 @@ import {
 import { AUTHORITY_DOMAIN, authorityPrincipals, genesisLogId, groupAdmits, prepareAuthorityHooks, type BindRegister } from './datalog-authority.js'
 import { compareAuthored } from './log-entries.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import { bindingDerivations, ModulePrograms } from './log-programs.js'
+import { bindingDerivations, ModulePrograms, queryTopics } from './log-programs.js'
 import { admitsFact, authorityGenesisOf, authorityRecordOf, familyRootOf, genesisRecordOf, genesisRegistersOf, targetMatchesLog } from './log-session-genesis.js'
 import type { RegistrySegment } from './program-registry.js'
 import { proofVerifierAt } from './page-observation-registry.js'
@@ -377,6 +377,7 @@ function checkFacts(genesis: DomainLogGenesis, spec: DomainRecord, facts: readon
 
 function oracleOf(view: LogAuthorityView, spec: DomainRecord): AuthorityOracle {
   return {
+    reservedTopic: (name, position) => view.reservedTopic(name, position),
     can: (principalHex, action, resource, position) => view.can(principalHex, action, resource, position),
     isSealed: (capability, resource, position) => view.isSealed(capability, resource, position),
     grants: position => view.grants(position),
@@ -486,11 +487,9 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
   const hash = engine.getBinding(p.topic)
   const program = hash === undefined ? undefined : folded.programs.get(hash, engine.domain)
   if (program === undefined) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
-  const topics: Record<string, unknown> = {}
-  for (const [t, v] of engine.topicStates()) topics[t] = v === undefined ? undefined : structuredClone(v)
-  const state = engine.getTopicState(p.topic)
-  const value = await program.query(state === undefined ? undefined : structuredClone(state), p.input, {
-    topics, topicPrograms: new Map(engine.topicPrograms()), label: engine.label,
+  const states = engine.topicStates(true)
+  const value = await program.query(states.get(p.topic), p.input, {
+    topics: queryTopics(states), topicPrograms: new Map(engine.topicPrograms()), label: engine.label,
     authorityGrants: view.grants(Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(),
   })
   return { present: true, value: normalizeJsonValue(value ?? null) }

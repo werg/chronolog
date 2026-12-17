@@ -503,3 +503,43 @@ it('walks a publication in bounded parallel batches, preserving breadth-first or
   await expect(contentToPublish(source, [keys[0]!], new Set(), null)).rejects.toThrow('interrupted walk')
   expect(active).toBe(0)
 })
+
+it('stages immutable batches concurrently and claims roots only after every upload succeeds', async () => {
+  const owner = createLogIdentity()
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const genesis = await page(host, owner)
+  const { session, cas } = await device(host, genesis, owner, traffic())
+  const leaves = []
+  for (let i = 0; i < 80; i++) {
+    const bytes = new Uint8Array(65_536)
+    globalThis.crypto.getRandomValues(bytes)
+    leaves.push(await cas.put(bytes, [], 'public'))
+  }
+  const root = await cas.put(utf8('bundle'), leaves, 'public')
+  const put = host.putContent.bind(host)
+  let active = 0, peak = 0, claims = 0, fail = true
+  let release!: () => void
+  const second = new Promise<void>(resolve => { release = resolve })
+  vi.spyOn(host, 'putContent').mockImplementation(async req => {
+    if (req.body.roots.length) { claims++; expect(active).toBe(0) }
+    peak = Math.max(peak, ++active)
+    try {
+      if (fail) {
+        fail = false
+        await second
+        throw Error('disconnected')
+      }
+      release()
+      return await put(req)
+    } finally { active-- }
+  })
+  await expect(session.publishContent([root])).rejects.toThrow('disconnected')
+  expect(active).toBe(0)
+  expect(claims).toBe(0)
+  expect(peak).toBeGreaterThan(1)
+  await session.publishContent([root])
+  expect(claims).toBe(1)
+  const fresh = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const copy = await device(host, genesis, owner, traffic(), fresh)
+  expect(await copy.session.fetchContent([root])).toBe(leaves.length + 1)
+}, 30000)

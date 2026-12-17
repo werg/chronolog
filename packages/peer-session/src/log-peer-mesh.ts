@@ -224,6 +224,11 @@ export class LogPeerMesh {
     this.#unsubscribe.push(host.session.onPeerKeys(() => {
       for (const link of this.#links.values()) link.facts.reconcileShared()
     }))
+    // Focusing or leaving a topic updates presence discovery and prioritizes shared-topic peers
+    this.#unsubscribe.push(host.session.interests.onChange(() => {
+      host.signals.presence.changed()
+      this.#reconcileSoon()
+    }))
     this.#listenForDials()
     host.signals.presence.start()
     this.#reconcileSoon()
@@ -398,15 +403,36 @@ export class LogPeerMesh {
       for (const e of online) if (key === peer ? e.device === peer : id(e) === key) add(id(e), 'requested')
     }
     for (const member of wantedNeighbours(me, online.map(id), this.#maxNeighbours)) add(member, 'neighbour')
-    for (const topic of this.#host.signals.joined()) {
+    const groupTopics = new Set([...this.#host.signals.joined(), ...this.#host.session.interests.joined()])
+    for (const topic of groupTopics) {
       if (topic === LOG_ALL_TOPICS) continue
       const members = online.filter(e => e.topics.includes(topic)).map(id)
       if (members.length === 0) continue
       for (const member of wantedNeighbours(me, members, this.#maxGroupNeighbours)) add(member, `group:${topic}`)
     }
-    // At most maxLinks: requested first, then neighbours, then groups
-    const rank = (reasons: string[]) => reasons.includes('requested') ? 0 : reasons.includes('neighbour') ? 1 : 2
-    const kept = [...wanted].sort((a, b) => rank(a[1]) - rank(b[1]) || (a[0] < b[0] ? -1 : 1)).slice(0, this.#maxLinks)
+    // At most maxLinks: requested (0), then shared topic/signal groups (1), then background ring neighbours (2).
+    // Reserve a small floor of ring neighbours so global mesh connectivity stays intact under heavy group focus.
+    const isGroup = (reasons: string[]) => reasons.some(r => r.startsWith('group:'))
+    const rank = (reasons: string[]) => reasons.includes('requested') ? 0 : isGroup(reasons) ? 1 : 2
+    const sorted = [...wanted].sort((a, b) => rank(a[1]) - rank(b[1]) || (a[0] < b[0] ? -1 : 1))
+    if (sorted.length <= this.#maxLinks) return new Map(sorted)
+    const ringFloor = Math.min(2, this.#maxNeighbours, this.#maxLinks)
+    const kept = sorted.slice(0, this.#maxLinks)
+    const ringCount = kept.filter(([, r]) => r.includes('neighbour')).length
+    if (ringCount < ringFloor) {
+      const need = ringFloor - ringCount
+      const extraRings = sorted.slice(this.#maxLinks).filter(([, r]) => r.includes('neighbour')).slice(0, need)
+      if (extraRings.length > 0) {
+        let replace = extraRings.length
+        for (let i = kept.length - 1; i >= 0 && replace > 0; i--) {
+          if (!kept[i]![1].includes('requested') && !kept[i]![1].includes('neighbour')) {
+            kept.splice(i, 1)
+            replace -= 1
+          }
+        }
+        kept.push(...extraRings.slice(0, this.#maxLinks - kept.length))
+      }
+    }
     return new Map(kept)
   }
 

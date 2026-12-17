@@ -5,7 +5,7 @@
  */
 import { assertWasmCompileBudget } from './wasm-compile-budget.js'
 import {
-  assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCount,
+  assertCanonicalCbor, bytesToHex, canonicalCborSize, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCount,
   equalBytes, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
@@ -274,18 +274,23 @@ interface QuantumObservations {
    */
   readonly absent?: Uint8Array
 }
-export type WasmContinuationQuantumResult = QuantumObservations & (
-  | {
-    readonly status: 'suspended'; readonly checkpoint: Uint8Array; readonly checkpointHash: string
+type QuantumResult<CheckpointFields> = QuantumObservations & (
+  | (CheckpointFields & {
+    readonly status: 'suspended'
     /** A dynamic process's side module programs, in load order, which its checkpoint needs. */
     readonly libraries?: readonly WasmContinuationProgram[]
-  }
+  })
   | {
     readonly status: 'returned'; readonly value: number | bigint | readonly (number | bigint)[] | undefined
     /** The signal that ended it at a boundary (`boundarySignal`); `value` is `128 + signal`. */
     readonly signal?: number
   }
 )
+
+export type WasmContinuationQuantumResult = QuantumResult<{
+  readonly checkpoint: Uint8Array
+  readonly checkpointHash: string
+}>
 
 const PAGE = 65_536
 const scalarBytes = (type: ContinuationNumericType): number => type === 'i32' || type === 'f32' ? 4 : 8
@@ -456,16 +461,10 @@ function decodeLinkRow(bytes: Uint8Array): { state: DynamicLinkState; commitment
   const error = top[4] === null ? null : text(top[4])
   return { state: { modules, slots, tableSize: int(top[2]), errorBuffer: int(top[3]), error }, commitments, globals }
 }
-function readCheckpoint(
-  encoded: Uint8Array, program: WasmContinuationProgram, commitment: string,
+function validateCheckpointRow(
+  row: CborValue, program: WasmContinuationProgram, commitment: string,
   entry: string, args: Uint8Array, fuelPolicy: WasmContinuationQuantumOptions['fuelPolicy'], maxFuel: number, dynamic: boolean,
 ): Checkpoint {
-  const maxBytes = program.maxMemoryBytes + program.stackMemoryBytes +
-    program.globals.reduce((n, global) => n + scalarBytes(global.type), 0) + args.length + 65_536 + (dynamic ? MAX_LINK_BYTES : 0)
-  if (encoded.length > maxBytes) return fail('CHECKPOINT_LIMIT')
-  const row = assertCanonicalCbor(encoded, {
-    ...DEFAULT_DECODE_LIMITS, maxBytes, maxBlobBytes: maxBytes, maxBignumBytes: program.maxCounterBytes,
-  })
   const counterLimit = 1n << BigInt(program.maxCounterBytes * 8)
   if (!Array.isArray(row) || row.length !== (dynamic ? 13 : 12) || row[0] !== WASM_CONTINUATION_CHECKPOINT ||
       row[1] !== commitment || row[2] !== entry || !(row[3] instanceof Uint8Array) || !equalBytes(row[3], args) ||
@@ -483,6 +482,22 @@ function readCheckpoint(
   const used = stackView.getUint32(0, true), end = stackView.getUint32(4, true)
   if (used < 8 || used > stack.length || (used & 3) !== 0 || end !== stack.length) return fail('CHECKPOINT_STACK')
   return { index: row[7], cumulativeFuelUsed: row[8], memory, stack, globals, ...(dynamic ? { link: row[12] as Uint8Array } : {}) }
+}
+function readCheckpoint(
+  encoded: Uint8Array | readonly CborValue[], program: WasmContinuationProgram, commitment: string,
+  entry: string, args: Uint8Array, fuelPolicy: WasmContinuationQuantumOptions['fuelPolicy'], maxFuel: number, dynamic: boolean,
+): Checkpoint {
+  const maxBytes = program.maxMemoryBytes + program.stackMemoryBytes +
+    program.globals.reduce((n, global) => n + scalarBytes(global.type), 0) + args.length + 65_536 + (dynamic ? MAX_LINK_BYTES : 0)
+  if (Array.isArray(encoded)) {
+    if (canonicalCborSize(encoded) > maxBytes) return fail('CHECKPOINT_LIMIT')
+    return validateCheckpointRow(encoded, program, commitment, entry, args, fuelPolicy, maxFuel, dynamic)
+  }
+  if ((encoded as Uint8Array).length > maxBytes) return fail('CHECKPOINT_LIMIT')
+  const row = assertCanonicalCbor(encoded as Uint8Array, {
+    ...DEFAULT_DECODE_LIMITS, maxBytes, maxBlobBytes: maxBytes, maxBignumBytes: program.maxCounterBytes,
+  })
+  return validateCheckpointRow(row, program, commitment, entry, args, fuelPolicy, maxFuel, dynamic)
 }
 
 const compiled = new Map<string, Promise<WebAssembly.Module>>()
@@ -539,9 +554,24 @@ export async function runWasmContinuationQuantum(
   options: WasmContinuationQuantumOptions,
   checkpoint?: Uint8Array,
 ): Promise<WasmContinuationQuantumResult> {
+  const result = await runContinuationParts(suppliedProgram, options, checkpoint)
+  if (result.status === 'returned') return result
+  const { row, ...observations } = result
+  const encoded = encodeCanonicalCbor(row)
+  return { ...observations, checkpoint: encoded, checkpointHash: digest(encoded) }
+}
+
+/** Internal. Paged storage consumes the freshly produced fields directly. */
+export async function runContinuationParts(
+  suppliedProgram: WasmContinuationProgram,
+  options: WasmContinuationQuantumOptions,
+  checkpoint?: Uint8Array | readonly CborValue[],
+): Promise<QuantumResult<{ readonly row: readonly CborValue[] }>> {
   // Capture all mutable caller inputs before compilation or any other await.
+  // An internal cached buffer already owned by `verifiedPrograms` is immutable and needs no copy.
+  const ownedBytes = verifiedPrograms.get(suppliedProgram.moduleHash) === suppliedProgram.bytes
   const program: WasmContinuationProgram = {
-    ...suppliedProgram, bytes: new Uint8Array(suppliedProgram.bytes),
+    ...suppliedProgram, bytes: ownedBytes ? suppliedProgram.bytes : new Uint8Array(suppliedProgram.bytes),
     globals: suppliedProgram.globals.map(global => ({ ...global })),
     entries: suppliedProgram.entries.map(entry => ({ ...entry, params: [...entry.params], results: [...entry.results] })),
   }
@@ -569,7 +599,7 @@ export async function runWasmContinuationQuantum(
   const linking = WebAssembly.Module.imports(module).some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name))
     ? options.linking : undefined
   const previous = checkpoint === undefined ? undefined
-    : readCheckpoint(new Uint8Array(checkpoint), program, commitment, entryName, argsImage, fuelPolicy, maxFuel, linking !== undefined)
+    : readCheckpoint(Array.isArray(checkpoint) ? checkpoint : new Uint8Array(checkpoint as Uint8Array), program, commitment, entryName, argsImage, fuelPolicy, maxFuel, linking !== undefined)
   let threshold = 0n
   let suspended = false
   /** Guest code the host runs inside a host call (a constructor in `dlopen`) cannot stop. */
@@ -822,9 +852,8 @@ export async function runWasmContinuationQuantum(
       linker.instances.map((side, i) => readGlobals(side, loaded(linker.state.modules[i]!.hash).globals)),
     )]),
   ]
-  const encoded = encodeCanonicalCbor(row)
   return {
-    status: 'suspended', checkpoint: encoded, checkpointHash: digest(encoded), ...observations,
+    status: 'suspended', row, ...observations,
     ...(linker === undefined ? {} : { libraries: linker.state.modules.map(m => loaded(m.hash)) }),
   }
 }

@@ -30,7 +30,7 @@ import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedPartContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewOfPart, previewPart, type PreviewAttachment } from './log-previews.js'
-import type { DerivationAnswer } from '@chronolog/materializer/derivation-table'
+import type { AttestedFold, PreparedFold } from './log-session-derivations.js'
 import { buildClaimPart } from '@chronolog/derivations'
 import { claimContext } from './log-session-derivations.js'
 import { encodeLogWire } from './log-wire.js'
@@ -76,7 +76,7 @@ export interface LogSessionAuthoringAccess {
    */
   ownWrite(domain: string, factId: string, origin: number | null): void
   canIAttest(fact: Pick<SignedFact, 'author' | 'parts' | 'target'>, timeMs: number): boolean
-  attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>>
+  attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
   /** Run the steps left pending that the domain's fold waits on (this device acts on it), folding on. */
@@ -96,10 +96,11 @@ export interface LogSessionAuthoringAccess {
   /** Refold a domain from what it holds; under its lock. */
   rebuildDomainEngineNow(domain: string): Promise<void>
   /** Fold an authored fact onto the live fold when it sorts after it, else rebuild (null). */
-  appendLive(domain: string, fact: SignedFact, factId: string): Promise<ApplyBatchResult | null>
+  appendLive(domain: string, fact: SignedFact, factId: string, prepared?: PreparedFold): Promise<ApplyBatchResult | null>
   readonly pendingOutbox: PendingOutboxItem[]
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
+  hintOperation(domain: string, fact: SignedFact): void
   notifyAuthored(domain: string, factIds: readonly string[]): void
   readonly privacyAt: LogSession['privacyAt']
   pseudonymFor(group: string, epoch: number): Uint8Array
@@ -391,16 +392,25 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     companion === null ? null : signAuthored(session, companion),
   ])
   let fact = decodeSignedFact(encodeSignedFact(signedWrite))
+  // Never send a replayable unclaimed signature. Cancellable writes promise
+  // no disclosure before commit and private operations travel as envelopes.
+  if (options.attest === true && !options.signal && fact.label === 'public' &&
+      (fact.target.kind === 'log' || fact.target.kind === 'family')) {
+    session.hintOperation(domain, fact)
+  }
   const { outcomes, factId, separateClaims } = await session.withDomainLock(domain, async () => {
     // A command folds on the state every replica reaches: the steps this replica left pending
     // before it run now (the user acts on the domain). Claims and other assertions act on nothing.
     if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)
+    let prepared: PreparedFold | undefined
     let separateClaims: FactPart[] | null = null
     // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted
     // command): whether this device may decide is asked of that target, never the command's own
     const claimSource = fact.target.kind === 'log' ? fact : { author: fact.author, parts: fact.parts, target: { kind: 'log' as const, logId: session.logId } }
     if (options.attest === true && session.canIAttest(claimSource, options.nowMs)) {
-      const executions = await attest(fact)
+      const initial = await attest(fact)
+      const executions = initial.answers
+      prepared = initial.prepared
       if (executions.size > 0) {
         const intentId = computeIntentId(fact)
         const claims = [...executions.values()].map(a => buildClaimPart({
@@ -411,7 +421,9 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
           fact = decodeSignedFact(encodeSignedFact(signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), session.identity.signingSeed)))
           // tx.factId changes when evidence is signed. Recheck the exact fact before admitting
           // it to the index, live fold or outbox. Stable requests reuse their executed answers.
-          const confirmed = await attest(fact)
+          const final = await attest(fact)
+          const confirmed = final.answers
+          prepared = final.prepared
           if (executions.size !== confirmed.size || [...executions].some(([key, a]) => {
             const b = confirmed.get(key)
             return b?.outputRoot !== a.outputRoot || b.readsRoot !== a.readsRoot
@@ -462,7 +474,7 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     // After everything the live fold holds, it folds onto it as a rebuild would fold it there. Behind
     // a fact the fold holds (an explicit `authorTimeMs`) it goes in at its authored place, as every
     // replica folds it: the fold goes again from the furthest kept engine before that place
-    const applied = await session.appendLive(domain, fact, factId)
+    const applied = await session.appendLive(domain, fact, factId, prepared)
     if (applied !== null) return { ...applied, factId, separateClaims }
     const refolded = session.engines.get(domain)!
     const outcomes = fact.parts.flatMap((_, i) => { const o = refolded.getOutcome(factId, i); return o === undefined ? [] : [o] })

@@ -169,6 +169,8 @@ export interface LogSignalsHost {
   relay(topic: string, frame: Uint8Array, to: string | null): Promise<void>
   /** The relay loop must run (someone listens). */
   wakeRelay(): void
+  /** Optional actively focused data topics (`session.interests.joined()`), merged into presence for peer group discovery. */
+  affinityTopics?(): readonly string[]
 }
 
 /**
@@ -1087,7 +1089,9 @@ export class LogPresence {
   }
 
   #payload(online: boolean): unknown {
-    return { v: 1, online, state: this.#state, topics: this.#signals.joined(), links: this.#signals.linkDigests() }
+    const extra = this.#host.affinityTopics?.() ?? []
+    const topics = extra.length === 0 ? this.#signals.joined() : [...new Set([...this.#signals.joined(), ...extra])].sort()
+    return { v: 1, online, state: this.#state, topics, links: this.#signals.linkDigests() }
   }
 
   #schedule(): void {

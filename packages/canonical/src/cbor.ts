@@ -45,7 +45,13 @@ class CborWriter {
   #len = 0
   #view: DataView | null = null
 
-  constructor(initialCapacity = 256) {
+  #skipped = 0
+  readonly #measure: boolean
+
+  get size(): number { return this.#len + this.#skipped }
+
+  constructor(initialCapacity = 256, measure = false) {
+    this.#measure = measure
     this.#buf = new Uint8Array(initialCapacity)
   }
 
@@ -177,7 +183,8 @@ class CborWriter {
     }
     if (value instanceof Uint8Array) {
       this.writeLengthHead(2, value.length)
-      this.writeBytes(value)
+      if (this.#measure) this.#skipped += value.length
+      else this.writeBytes(value)
       return
     }
     if (Array.isArray(value)) {
@@ -323,4 +330,12 @@ export function assertCanonicalCbor(input: Uint8Array, limits: DecodeLimits): Cb
   const value = decodeCanonicalCbor(input, limits)
   canonicalInvariant(equalBytes(encodeCanonicalCbor(value), input), 'CBOR_NON_CANONICAL', 'CBOR bytes are not canonical')
   return value
+}
+
+
+/** Compute the exact canonical length without copying blob payloads. */
+export function canonicalCborSize(value: CborValue): number {
+  const writer = new CborWriter(256, true)
+  writer.writeValue(value, 0)
+  return writer.size
 }

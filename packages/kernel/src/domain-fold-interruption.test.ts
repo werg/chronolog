@@ -63,6 +63,23 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     fact(4, [{ topic: 'b', command: 'add' }]),
   ]
 
+  it('pins topic values across writes, branches and restore with the same commitment', async () => {
+    const e = engine()
+    for (let i = 0; i < 128; i++) e.bindInitial('tree/' + i, PROG_HASH, [i])
+    const pinned = e.topicStates()
+    const before = e.computeStateRoot()
+    const sibling = e.clone()
+    await e.applyBatch(batch([facts[0]!]))
+    expect(pinned.get('a')).toEqual([])
+    expect(e.getTopicState('a')).toEqual([1])
+    expect(e.getTopicState('tree/99')).toBe(pinned.get('tree/99'))
+    expect(sibling.computeStateRoot()).toBe(before)
+    expect(e.computeStateRoot()).not.toBe(before)
+    sibling.importState(e.exportState())
+    expect(sibling.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(pinned.get('a')).toEqual([])
+  })
+
   it.each([
     ['a thrown host error', 'crash', 'host-fault', [], [], []],
     ['a missing content node (sandbox code)', 'missing', 'missing-content', [NODE], [], []],

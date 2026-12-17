@@ -351,7 +351,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | `peer-session/src/log-builtin-hints.ts:142-160` `afterSync` | Treats `attest` as "runs machines" and prefetches images for others' tail commands (U7) | fixed: only `execute` fetches images for others' tail commands |
 | Machine checkpoints (`materializer/src/machine-bridge.ts`) | Name no working set, so a lazy resume cannot prefetch the right pages (U8) | fixed: a run records the pages it touched and its claim names them as advice (`context.hotPages`); a run here prefetches them first, one request per tree level (option D in [lazy memory](LAZY_MEMORY.md#machines-recorded-working-sets)) |
 | Shared feeds (U12) | A chat or agent feed that shares a topic with other traffic reads its whole history on every change | fixed: `finalCommands` bisects to its place, `history` has `tail` and a cursor, so a change costs only what is new |
-| `peer-session/src/log-application.ts` `onChange` | `changedTopics` names every topic of a changed domain, not only those whose state changed | later: per-topic change from the fold |
+| `peer-session/src/log-application.ts` `onChange` | `changedTopics` names every topic of a changed domain, not only those whose state changed | fixed: compare immutable values, bindings and last accepted writes per topic |
 | `defaultSaveData` | Ignores `2g` and `slow-2g` (U11) | fixed |
 | `peer-session/src/log-application.ts:3202-3215` `#startFromCheckpointsNow` | Downloads the checkpoint of every empty domain at boot | later: per domain on first observation |
 | `peer-session/src/log-session.ts:911-945` `#applyNewBindings` | Fetches every bound program as soon as the binding is known | later: on the first fold that runs the topic |
@@ -364,7 +364,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
 | Site | What happens | Status |
 |---|---|---|
 | `peer-session/src/log-application.ts:958-972` `onChange` | Computes the state root of every domain on every change, with or without listeners | fixed: `change.revision` is computed when a listener reads it |
-| `peer-session/src/log-application.ts:1159` `readView` | Clones every topic of every domain | later: views read through leases |
+| `peer-session/src/log-application.ts:1159` `readView` | Clones every topic of every domain | fixed: shared snapshot pages and copy on access |
 | `peer-session/src/live-view.ts:104` | A live view re-derives on every change and cannot pause (U12) | fixed: `pause()`/`resume()` re-derive once on resume, `onChange(listener, { topics })`, and `history({ topics, tail: true })` with a cursor for only what is new (U12) |
 | `peer-session/src/log-session-persistence.ts:79,92` | Reopen checks every fold snapshot and rebuilds every domain | later: restore the observed domains first |
 | `peer-session/src/log-application.ts:3311` `#checkpointIfDue` | An admin device exports a checkpoint every 256 final facts per domain, verifying every claimed answer | duty, kept; its verification follows the policy (DX14j U3) |

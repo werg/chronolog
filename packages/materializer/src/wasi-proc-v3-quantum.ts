@@ -5,7 +5,7 @@ import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
 } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { assertCanonicalCbor, base64ToBytes, perfCount, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -36,7 +36,7 @@ import {
 import {
   residentBytes,
   residentDataView,
-  runWasmContinuationQuantum,
+  runContinuationParts,
   MAX_LINK_BYTES,
   WASM_CONTINUATION_CHECKPOINT,
   WASM_CONTINUATION_RESIDENT_TRANSFORM,
@@ -591,6 +591,34 @@ async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string,
   }
 }
 
+// Bounded per-CAS cache of recently produced eager memory images so multi-step
+// `interact` bursts avoid re-reading 1000+ Merkle CAS pages between consecutive steps.
+// Scoped to the exact CAS instance so missing nodes on another CAS still fault normally.
+const MEMORY_CACHE_MAX_BYTES = 32 * 1024 * 1024
+const memoryImageCaches = new WeakMap<ContentAddressedStore, { map: Map<string, Uint8Array>; bytes: number }>()
+function getCachedMemoryImage(cas: ContentAddressedStore, key: string): Uint8Array | undefined {
+  const entry = memoryImageCaches.get(cas)
+  const hit = entry?.map.get(key)
+  if (hit === undefined) return undefined
+  entry!.map.delete(key)
+  entry!.map.set(key, hit)
+  return hit
+}
+function keepCachedMemoryImage(cas: ContentAddressedStore, key: string, bytes: Uint8Array): void {
+  if (bytes.byteLength === 0 || bytes.byteLength > MEMORY_CACHE_MAX_BYTES) return
+  let entry = memoryImageCaches.get(cas)
+  if (entry === undefined) memoryImageCaches.set(cas, entry = { map: new Map(), bytes: 0 })
+  const prev = entry.map.get(key)
+  if (prev !== undefined) { entry.bytes -= prev.byteLength; entry.map.delete(key) }
+  while (entry.bytes + bytes.byteLength > MEMORY_CACHE_MAX_BYTES && entry.map.size > 0) {
+    const [oldestKey, oldest] = entry.map.entries().next().value!
+    entry.map.delete(oldestKey)
+    entry.bytes -= oldest.byteLength
+  }
+  entry.map.set(key, bytes)
+  entry.bytes += bytes.byteLength
+}
+
 async function readMerkleMemory(
   cas: ContentAddressedStore,
   memoryRootRef: string,
@@ -598,6 +626,10 @@ async function readMerkleMemory(
   partition: CasPartition,
 ): Promise<Uint8Array> {
   const rootHash = parseCasRef(memoryRootRef)
+  if (memoryBytes === 0) return new Uint8Array(0)
+  const cacheKey = `${partition}:${rootHash}:${memoryBytes}`
+  const cached = getCachedMemoryImage(cas, cacheKey)
+  if (cached !== undefined && (await cas.get(rootHash, partition)) !== null) return cached
   const release = cas.retainReads()
   try {
     // The previous image is also the base the next checkpoint is written over: while the run
@@ -612,7 +644,9 @@ async function readMerkleMemory(
           pageSize: CHECKPOINT_PAGE_SIZE,
           onMissingCas: h => { throw new MissingDependencyError(h, 'cas') },
         })
-        return pf.readRange(0, memoryBytes)
+        const image = pf.readRange(0, memoryBytes)
+        keepCachedMemoryImage(cas, cacheKey, image)
+        return image
       } catch (err) {
         if (err instanceof MissingDependencyError) {
           const loaded = await cas.ensureLoaded(err.hash, partition)
@@ -631,11 +665,8 @@ async function readMerkleMemory(
 /** A checkpoint's memory image as a quantum resumed from it: whole, or filled page by page. */
 interface PreviousMemory {
   readonly byteLength: number
-  /**
-   * The image's bytes at `[offset, end)`, within one page, or `undefined` for a page the run never
-   * touched, which is therefore unchanged. Throws `MissingDependencyError` for a node not held.
-   */
-  readonly bytes: (offset: number, end: number) => Uint8Array | undefined
+  /** An untouched lazy page still holds its original bytes. */
+  readonly unchanged: (offset: number, page: Uint8Array) => boolean
 }
 
 /**
@@ -648,6 +679,7 @@ function lazyMerkleMemory(
   fetchNodes: ((hashes: readonly string[]) => Promise<unknown>) | undefined,
 ): LazyContinuationMemory & {
   readonly fetch: (indices: readonly number[]) => Promise<void>
+  readonly matches: (index: number, page: Uint8Array) => boolean
   readonly page: (index: number) => Uint8Array
 } {
   const rootHash = parseCasRef(memoryRootRef)
@@ -678,6 +710,7 @@ function lazyMerkleMemory(
         },
       })
     },
+    matches: (index, page) => open().matchesPage(index, page),
     page: index => open().readRange(index * CHECKPOINT_PAGE_SIZE, CHECKPOINT_PAGE_SIZE),
   }
 }
@@ -721,12 +754,7 @@ async function writeDirtyMerkleMemory(
           for (let off = 0; off < nextMemory.byteLength; off += CHECKPOINT_PAGE_SIZE) {
             const end = Math.min(off + CHECKPOINT_PAGE_SIZE, nextMemory.byteLength)
             const nextPage = nextMemory.subarray(off, end)
-            const prevPage = off < prevMemory.byteLength
-              ? prevMemory.bytes(off, Math.min(end, prevMemory.byteLength))
-              : null
-            // A page a lazily resumed run never touched still holds the image's bytes
-            if (prevPage === undefined) continue
-            if (prevPage === null || prevPage.byteLength !== nextPage.byteLength || !equalBytes(prevPage, nextPage)) {
+            if (off >= prevMemory.byteLength || !prevMemory.unchanged(off, nextPage)) {
               pf.writeFrom(off, nextPage)
               dirty.push(off / CHECKPOINT_PAGE_SIZE)
             }
@@ -2973,7 +3001,7 @@ async function runQuantum(
   const args = coerceQuantumArgs(entryDef, rawArgs)
   const useWasi = quantum.wasi === true || entryName === '_start'
 
-  let prevCheckpointCbor: Uint8Array | undefined
+  let prevCheckpointRow: readonly CborValue[] | undefined
   let prevCheckpointMemory: Uint8Array | undefined
   /** After a lazy resume: the pages the run never touched (`absent` of the runtime's result). */
   const untouched: { pages?: Uint8Array | undefined } = {}
@@ -3003,10 +3031,10 @@ async function runQuantum(
     if (resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {
       lazyMemory = lazyMerkleMemory(cas, ckpt.memoryRoot, memoryBytes, partition, options.fetchNodes)
       const lazy = lazyMemory
-      prevMemory = { byteLength: memoryBytes, bytes: (offset, end) => untouched.pages?.[offset / CHECKPOINT_PAGE_SIZE] !== 0 ? undefined : lazy.page(offset / CHECKPOINT_PAGE_SIZE).subarray(0, end - offset) }
+      prevMemory = { byteLength: memoryBytes, unchanged: (offset, page) => untouched.pages?.[offset / CHECKPOINT_PAGE_SIZE] !== 0 || lazy.matches(offset / CHECKPOINT_PAGE_SIZE, page) }
     } else {
       const image = await readMerkleMemory(cas, ckpt.memoryRoot, memoryBytes, partition)
-      prevMemory = { byteLength: image.byteLength, bytes: (offset, end) => image.subarray(offset, end) }
+      prevMemory = { byteLength: image.byteLength, unchanged: (offset, page) => equalBytes(image.subarray(offset, offset + page.length), page) }
       prevCheckpointMemory = image
     }
     const stackHash = parseCasRef(ckpt.stackRoot)
@@ -3069,7 +3097,7 @@ async function runQuantum(
         storedLibraries.set(side.sourceHash, side)
       }
     }
-    const row: readonly CborValue[] = [
+    prevCheckpointRow = [
       WASM_CONTINUATION_CHECKPOINT,
       ckpt.commitment!,
       ckpt.entry!,
@@ -3085,7 +3113,6 @@ async function runQuantum(
       base64ToBytes(ckpt.globalsBase64!),
       ...(link !== undefined ? [link] : []),
     ]
-    prevCheckpointCbor = encodeCanonicalCbor(row)
   }
 
   // Build WASI + chronolog_proc host state if enabled, applying any newly delivered inbox events!
@@ -3162,9 +3189,9 @@ async function runQuantum(
     })
   }
 
-  let res: Awaited<ReturnType<typeof runWasmContinuationQuantum>>
+  let res: Awaited<ReturnType<typeof runContinuationParts>>
   try {
-    res = await runWasmContinuationQuantum(
+    res = await runContinuationParts(
       program,
       {
         entry: entryName,
@@ -3187,7 +3214,7 @@ async function runQuantum(
           },
         } : {}),
       },
-      prevCheckpointCbor,
+      prevCheckpointRow,
     )
   } catch (err) {
     if (err instanceof WasmContinuationPagesMissingError && lazyMemory !== undefined) {
@@ -3239,6 +3266,9 @@ async function runQuantum(
   untouched.pages = lazyAbsent
   if (lazyMemory !== undefined && lazyAbsent === undefined) throw new Error('WASI_PROC_V3_LAZY_MEMORY_RESULT')
   const { rootRef: memoryRoot, dirty } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemory, res.memory, partition)
+  if (!resident && res.memory.byteLength > 0) {
+    keepCachedMemoryImage(cas, `${partition}:${parseCasRef(memoryRoot)}:${res.memory.byteLength}`, res.memory)
+  }
   const dirtyPages = dirty.length
   // What it compiled outlives the run: the next dlopen of the same build, here or elsewhere, takes it
   if (options.builds !== undefined) {
@@ -3274,12 +3304,8 @@ async function runQuantum(
   }
   if (res.status === 'suspended') {
     const maxBytes = program.maxMemoryBytes + program.stackMemoryBytes + 65_536 + (1 << 22)
-    const decoded = assertCanonicalCbor(res.checkpoint, {
-      ...DEFAULT_DECODE_LIMITS,
-      maxBytes,
-      maxBlobBytes: maxBytes,
-      maxBignumBytes: program.maxCounterBytes,
-    }) as readonly CborValue[]
+    const decoded = res.row
+    canonicalInvariant(canonicalCborSize(decoded) <= maxBytes, 'CBOR_LIMIT_EXCEEDED', 'CBOR input exceeds byte limit')
     const stackHash = await cas.put(decoded[10] as Uint8Array, [], partition)
     // The loaded set and the side module programs it runs, which the checkpoint links.
     let linkHash: string | undefined

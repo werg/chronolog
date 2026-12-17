@@ -1,3 +1,5 @@
+import { bytesToBase64 } from '@chronolog/canonical'
+
 /**
  * The log service's wire codec: JSON with tagged bytes (`$b`, base64), maps (`$m`), sets (`$s`),
  * bigints (`$n`) and undefined (`$u`). Requests, answers and the service's stored records use it.
@@ -10,14 +12,6 @@ const TAGS = new Set(['$b', '$m', '$s', '$n', '$u', '$o', '$B', '$r'])
 /** Byte strings at least this long are sent once per message (`$B` / `$r`). */
 const SHARED_BYTES_MIN = 512
 const SKIPPED_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
-
-function bytesToBase64(bytes: Uint8Array): string {
-  let out = ''
-  for (let i = 0; i < bytes.length; i += 0x8000) {
-    out += String.fromCharCode(...bytes.subarray(i, i + 0x8000))
-  }
-  return btoa(out)
-}
 
 function base64ToBytes(text: string): Uint8Array {
   const raw = atob(text)

@@ -22,6 +22,18 @@ import {
 
 /** Chronolog's process-wide work counters (QuickJS, SQLite, CBOR, hashing), for diagnostics. */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
+export {
+  createTopicGroup,
+  createOrderedSignalLane,
+  topicPresenceViewers,
+  type CreateTopicGroupOptions,
+  type OrderedSignalLane,
+  type OrderedSignalLaneOptions,
+  type TopicGroup,
+  type TopicGroupSession,
+  type TopicGroupSignals,
+} from './log-topic-group.js'
+export type { LogTopicInterestsApi, TopicAffinityMode, TopicAffinityOptions } from './log-topic-affinity.js'
 
 export type { LogServiceOptions }
 export {

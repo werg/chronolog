@@ -1,4 +1,4 @@
-import { computeCasHash, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
+import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { decodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
 import { perfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
@@ -1134,4 +1134,34 @@ it('overlaps independent cold reads and drains a failed pull before the next req
   expect(active.size).toBe(0)
   fail = false
   expect(await host.pullAfter(logId, 'authority', '')).toEqual(page)
+})
+
+it('marks complete explicitly retained roots in putContent so holdsContent reports them immediately, and omits incomplete roots', async () => {
+  const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const { logId } = await createLog(host, { creator: owner })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const leafHash = await cas.put(new TextEncoder().encode('leaf'), [], 'public')
+  const rootHash = await cas.put(new TextEncoder().encode('root'), [leafHash], 'public')
+  const brokenHash = await cas.put(new TextEncoder().encode('broken'), ['a'.repeat(64)], 'public')
+  const leafWire = (await cas.getTransferBody(leafHash))!.body
+  const rootWire = (await cas.getTransferBody(rootHash))!.body
+  const brokenWire = (await cas.getTransferBody(brokenHash))!.body
+
+  // Upload leaf in batch 1, then root + broken root in batch 2
+  await host.putContent(signHostRequest({
+    logId, signer: owner, action: 'put_content', issuedAtMs: Date.now(),
+    body: { nodes: [{ hash: leafHash, encoded: leafWire, partition: 'public' }], roots: [] },
+  }))
+  await host.putContent(signHostRequest({
+    logId, signer: owner, action: 'put_content', issuedAtMs: Date.now(),
+    body: {
+      nodes: [
+        { hash: rootHash, encoded: rootWire, partition: 'public' },
+        { hash: brokenHash, encoded: brokenWire, partition: 'public' },
+      ],
+      roots: [brokenHash, rootHash],
+    },
+  }))
+  expect(await host.holdsContent(logId, [rootHash, brokenHash])).toEqual({ held: [rootHash] })
 })

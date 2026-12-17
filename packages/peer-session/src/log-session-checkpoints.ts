@@ -67,6 +67,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if (rows.length !== base.applied) return null
       const previous = session.checkpointBases.get(domain)
       if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
+      await base.engine.hydrateTopics()
       const { settledHeight: _kernelHeight, ...state } = base.engine.exportState()
       const isPublic = domainLabel(spec) === 'public'
       // A public checkpoint carries its domain's working set too: the modules, imports and

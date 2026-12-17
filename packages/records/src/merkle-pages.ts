@@ -1,4 +1,4 @@
-import { bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
+import { equalBytes, bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
 import type { CasNode, CasPartition, ContentAddressedStore } from './cas.js'
 import { CasMissingNodeError } from './cas-errors.js'
 
@@ -354,6 +354,15 @@ export class MerklePageFile {
       return this.#dirtyPages.get(pageIndex) ?? new Uint8Array(this.#pageSize)
     }
     return this.#readCleanPage(pageIndex)
+  }
+
+  /** Compare in place without exposing the cached page or allocating a read buffer. */
+  matchesPage(index: number, bytes: Uint8Array): boolean {
+    assertNonNegativeSafeInt(index, 'MERKLE_PAGE_INVALID_OFFSET')
+    const left = this.#byteLength - index * this.#pageSize
+    if (left <= 0 || bytes.length !== Math.min(left, this.#pageSize)) return false
+    const page = this.#getPage(index)
+    return equalBytes(bytes, bytes.length === page.length ? page : page.subarray(0, bytes.length))
   }
 
   readInto(offset: number, dest: Uint8Array): boolean {

@@ -1438,3 +1438,91 @@ via the same path as public peer delivery. This is provisional. No cursor or
 settlement advances from the hint. Missing tags, anchors, reconnect and
 oversized groups use ordinary synchronization. Authority and private entries
 never ride along. Count socket traffic separately from HTTP body sizes.
+
+### Live content on peer links
+
+A linked member sends its locally stored public fact over the reliable facts
+lane independently of service publication. A fact can carry up to 64 cached
+public content nodes totaling 64 KiB before wire encoding. The sender includes
+declared roots and then immediate links within the link's existing byte budget.
+There is no disk or network lookup to prepare this attachment. Private envelopes
+carry no plaintext attachment. The bytes are an optimization and change neither
+the signed operation nor the derivation policy.
+
+The receiver checks the fact first. Only new admitted facts can name nodes.
+The receiver validates node hashes and reachability before folding. A warm
+reader with all its dependencies in that message makes no content request.
+For missing evidence, the first demand read can include the other execution
+claims of the same public fact. It does not recursively fetch a memory image.
+An unrelated missing result cannot prevent a required read. Service notices
+to unlinked guests carry facts alone. Measure that route separately.
+
+An author using inline attestation executes before signing. Deferred
+attestation can send an intent ahead of its evidence and currently depends on
+online settlement for deferred execution. Neither a live fact nor attached
+bytes advance settlement. Historical publication overlaps up to three
+independent immutable uploads and waits for them before claiming roots.
+
+### Topic snapshots, commitments and local storage
+
+A domain keeps topic values in insertion order. Snapshots share the key index and
+64-slot pages. Updating a captured page copies its slots once, retaining the
+other values by reference. A pinned query obtains private copies on access.
+A worker sends changed values to its client and reuses the captured client
+mirror for a read view only when the complete state root matches. A past view
+or a race gets its own values. The last write alone cannot identify a value
+after a replay with different preceding operations.
+
+The domain commitment is the root of an order-keyed Prolly tree with domain
+`chronolog/domain-state/v1`. Its keys are kernel CBOR pairs of kind and name.
+Values are SHA-256 digests of kernel CBOR. A topic commits the tuple of binding
+(or empty string), digest of state (or null) and last accepted write (or null). An author
+commits the last operation ID and effective time. An imported fact ID commits
+true. A transaction marks dirty keys only on commit. Restore constructs the
+same tree from scratch. This changes domain roots and requires a coordinated
+upgrade across readers and writers. The tree reuses unchanged chunks, though
+its in-memory index can still copy arrays of pointers.
+
+Device fold snapshots use `chronolog/fold-snapshot/v2`. A manifest under
+`ls/<log>/fs/<domain>` references content-addressed topic values and groups
+of up to 64 outcomes under `fold-pages/<log>/<domain>/`. The store writes
+pages before replacing the manifest and retires superseded pages afterwards.
+A pre-publication crash can leave unreferenced pages. Startup checks the fold
+inputs before loading a part. Missing or damaged pages found during restore force
+replay. A bad page discovered later fails its demand read before any transition
+can commit. Published checkpoint bundles materialize the full cut.
+
+Use `residentTopics: []` when an application uses `query` and `readView().query`.
+The worker sends topic names and heads, and only the topic values explicitly
+listed for synchronous access. Omission requests a complete synchronous
+mirror. Synchronous raw reads outside the list can throw `TOPIC_NOT_RESIDENT`.
+Outcome history is restored in batches even on a query-only device. A cold
+topic retains its content digest so root computation, view creation and a
+later save can all skip reading its body. A reducer worker requests a cold
+value on access through the invocation's own host read channel. Concurrent
+accesses to the same page share one checked read. Retiring a page that a
+pinned cut still references first brings that page into memory.
+
+A binding can reserve one level of children by setting `config.instanceCommands`
+to a list of creation commands. The first accepted command binds that child
+in the same atomic fact. Existing binding and domain reservations take
+precedence. Ordinary write permissions apply to the child. These topic
+boundaries do not change the domain's encryption policy.
+
+An attesting public writer can send a bounded intent to directly connected
+peers before it starts a derivation. An intent carries commands and assumptions.
+It can warm the recipient's own working set. It cannot change durable state,
+supply a replayable signature or authorize guest execution. Cancellable and
+private writes stay off this path. When the evidence is ready, the writer
+checks the final signed fact on an isolated engine. A matching live prefix,
+authority version, fact ID and locally executed answers let the writer promote
+that engine under the same domain lock. A reordered write goes through replay.
+
+Idle working-set advice supersedes older advice for the same topic. Foreground
+reads preempt it. The idle scheduler also enforces visibility, data saver and
+byte limits. Advisory reads never authorize a transition.
+
+A relay forwards admitted signed facts before its own fold finishes. Local
+materialization notifications still follow the fold. A suspended WASI process
+passes its freshly captured fields directly to paged storage. The standalone
+continuation API still encodes and hashes its portable checkpoint.

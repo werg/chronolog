@@ -1,3 +1,4 @@
+import { queryTopics } from './log-programs.js'
 import { syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForeignImportCut, ForkBase } from './log-session-types.js'
@@ -330,11 +331,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     }
     return { fact: signFact(declared(unsigned(nonce)), session.identity.signingSeed), nowMs, keep }
   }
-  const snapshotStates = (engine: DomainFoldEngine): Record<string, unknown> => {
-    const states: Record<string, unknown> = {}
-    for (const t of engine.topics) states[t] = engine.getTopicState(t)
-    return states
-  }
+  const snapshotStates = (engine: DomainFoldEngine) => queryTopics(engine.topicStates(true))
   const foldOn = async (
     engine: DomainFoldEngine,
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],

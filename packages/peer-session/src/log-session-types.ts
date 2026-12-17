@@ -21,6 +21,7 @@ import type {
 import type { GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { IdlePrefetchBudget } from './idle-prefetch.js'
+import type { TopicAffinityOptions } from './log-topic-affinity.js'
 
 /** One authority fact a service took, as `LogService.authorityListener` sees it. */
 export interface AuthorityChange {
@@ -719,6 +720,10 @@ export interface LogSessionOptions {
    * holds. `false` turns it off. Default on.
    */
   readonly idlePrefetch?: false | IdlePrefetchOptions
+  /** Only these topics require synchronous raw state on reopen. [] uses async demand paging throughout. */
+  readonly residentTopics?: readonly string[]
+  /** Per-topic interest group & sparing background update configuration (`session.interests`). */
+  readonly topicAffinity?: TopicAffinityOptions
   /**
    * Other places that may hold the log's public content (another host's shared store of an image,
    * a mirror), asked after this log's host and linked peers, in order, for the nodes a content read

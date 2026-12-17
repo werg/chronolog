@@ -50,12 +50,11 @@ export interface LogSessionDerivationsAccess {
   derivations: DerivationModule | null
   readonly engines: Map<string, DomainFoldEngine>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
-  readonly derivationUses: Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>
+  readonly derivationUses: Map<string, { factId: string; answers: Map<string, DerivationAnswer>; tables: Map<string, DerivationTable> }>
   /** The writes this device prepares that an abort may stop, by fact id (`DerivationTableOptions.abortFor`). */
   readonly abortable: Map<string, AbortSignal>
   fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
   makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
-  readonly latestForeignCut: Map<string, ForeignImportCut>
   readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>
   /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
   readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
@@ -129,30 +128,53 @@ export async function ensureDerivations(session: LogSessionDerivationsAccess): P
   session.derivationClaims = index
 }
 
+export interface PreparedFold {
+  readonly factId: string
+  readonly base: DomainFoldEngine
+  readonly engine: DomainFoldEngine
+  readonly authorityVersion: number
+  readonly result: ApplyBatchResult
+  readonly tables: Map<string, DerivationTable>
+}
+
+export interface AttestedFold {
+  readonly answers: Map<string, DerivationAnswer>
+  readonly prepared?: PreparedFold
+}
+
 /**
  * Under the caller's domain lock, fold `fact` on a copy of live state, recording only
  * requests actually executed here. An answer taken from another writer is theirs.
  */
-export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>> {
+export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold> {
   const used = new Map<string, DerivationAnswer>()
   // A fold that waits on a step left pending here is not the state the fact folds on everywhere:
   // what it would compute on top of it is not this device's to claim
-  if (session.interrupted.get(domain)?.reason === 'derivation-pending') return used
+  if (session.interrupted.get(domain)?.reason === 'derivation-pending') return { answers: used }
   const live = session.engines.get(domain)!
-  await session.syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
+  const view = session.authorityView
+  const authorityVersion = view?.version ?? -1
+  // Use exactly the live fold's authority position, including expiring grants.
+  // A backdated write must still be inserted in order by a rebuild.
+  const at = fact.authorTime ?? nowMs
+  const current = at >= (view?.latestTimeMs ?? 0)
+  const position = current ? at : Number.MAX_SAFE_INTEGER
+  await session.syncBindings(live, domain, position)
   const engine = live.clone()
   const factId = computeFactId(fact)
-  session.derivationUses.set(domain, { factId, answers: used })
+  const tables = new Map<string, DerivationTable>()
+  let result: ApplyBatchResult
+  session.derivationUses.set(domain, { factId, answers: used, tables })
   if (signal !== undefined) session.abortable.set(factId, signal)
   try {
     // The isolated preflight demand-pages the same content as ordinary folding. A cold
     // author may know a descriptor before its code; unavailable content still interrupts
     // before any fact is authored, and advisory prefetch never determines correctness.
-    await session.fold(engine, {
+    result = await session.fold(engine, {
       facts: [fact],
-      authorityPosition: Number.MAX_SAFE_INTEGER,
-      authority: session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries())),
-      statementTimeMs: nowMs,
+      authorityPosition: position,
+      authority: session.makeAuthorityOracle(view ? Object.fromEntries(view.atTime(position).registers.imports) : undefined),
+      statementTimeMs: at,
       isSettled: false,
     })
   } finally {
@@ -160,7 +182,11 @@ export async function attestDerivations(session: LogSessionDerivationsAccess, do
     if (signal !== undefined) session.abortable.delete(factId)
   }
   for (const [key, answer] of used) if (answer.basis !== 'executed') used.delete(key)
-  return used
+  // Claim ingestion may change a trusted answer. Only executed answers
+  // are stable across admission of this very fact.
+  return { answers: used, ...(current && tables.size === used.size && {
+    prepared: { factId, base: live, engine, result, tables, authorityVersion },
+  }) }
 }
 
 /** Steps left pending that one write of this device runs in a row before it folds (each pass folds the domain on). */

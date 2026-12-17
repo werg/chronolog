@@ -3,6 +3,7 @@ import { describe, expect, it } from 'vitest'
 import {
   assertCanonicalCbor,
   encodeCanonicalCbor,
+  canonicalCborSize,
   type CborValue,
   type DecodeLimits,
 } from './cbor.js'
@@ -22,6 +23,7 @@ describe('canonical CBOR deterministic fuzz corpus', () => {
     for (let index = 0; index < 2_000; index += 1) {
       const value = generatedValue(random, 0)
       const encoded = encodeCanonicalCbor(value)
+      expect(canonicalCborSize(value)).toBe(encoded.length)
       expect(assertCanonicalCbor(encoded, limits)).toEqual(value)
     }
   })

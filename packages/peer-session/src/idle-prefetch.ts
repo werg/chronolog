@@ -31,7 +31,7 @@ export const DEFAULT_IDLE_PREFETCH_BUDGET: IdlePrefetchBudget = Object.freeze({ 
  * resumed without advice, the programs and packages of followed processes, and the content recent
  * facts name.
  */
-export const IDLE_PRIORITIES = ['explicit', 'advice', 'image', 'programs', 'content'] as const
+export const IDLE_PRIORITIES = ['active', 'explicit', 'advice', 'image', 'programs', 'content'] as const
 export type IdlePriority = typeof IDLE_PRIORITIES[number]
 
 /** How a job fetches: nodes by hash, with what they link unless `links` is false. Throws once preempted. */
@@ -110,7 +110,7 @@ export class IdlePrefetcher {
   #spent = 0
   /** Bytes each image fill fetched, by key. */
   readonly #ownSpent = new Map<string, number>()
-  #current: { readonly key: string; readonly controller: AbortController } | null = null
+  #current: { readonly rank: number; readonly key: string; readonly controller: AbortController } | null = null
   #pending = false
   #closed = false
 
@@ -133,16 +133,22 @@ export class IdlePrefetcher {
     return [...this.#queue.keys()]
   }
 
-  enqueue(job: IdleJob): IdleHandle {
-    const cancel = (): void => {
-      this.#queue.delete(job.key)
-      if (this.#current?.key === job.key) this.#current.controller.abort(new IdleStop('cancelled'))
-    }
+  enqueue(job: IdleJob, options: { readonly replace?: boolean } = {}): IdleHandle {
     if (this.#closed) return { cancel: () => {} }
     const rank = IDLE_PRIORITIES.indexOf(job.priority)
     if (rank < 0) throw new Error('IDLE_PREFETCH_PRIORITY_INVALID')
     const known = this.#queue.get(job.key)
-    if (known === undefined || rank < known.rank) this.#queue.set(job.key, { job, rank, order: known?.order ?? this.#order++ })
+    if (options.replace && this.#current?.key === job.key) this.#current.controller.abort(new IdleStop('cancelled'))
+    if (this.#current && rank < this.#current.rank && this.#allowed(job)) this.preempt()
+    if (known === undefined || options.replace || rank < known.rank) {
+      this.#queue.set(job.key, { job, rank, order: options.replace ? this.#order++ : known?.order ?? this.#order++ })
+    }
+    const owner = this.#queue.get(job.key)
+    const cancel = (): void => {
+      if (this.#queue.get(job.key) !== owner) return
+      this.#queue.delete(job.key)
+      if (this.#current?.key === job.key) this.#current.controller.abort(new IdleStop('cancelled'))
+    }
     this.poke()
     return { cancel }
   }
@@ -201,7 +207,7 @@ export class IdlePrefetcher {
     if (next === undefined) return
     const job = next.job
     const controller = new AbortController()
-    this.#current = { key: job.key, controller }
+    this.#current = { key: job.key, controller, rank: next.rank }
     const signal = controller.signal
     const fetch: IdleFetch = async (hashes, options = {}) => {
       if (signal.aborted) throw signal.reason
@@ -231,7 +237,8 @@ export class IdlePrefetcher {
     const stop = signal.aborted && signal.reason instanceof IdleStop ? signal.reason.reason : null
     if (stop !== 'preempted' && stop !== 'limit' && this.#queue.get(job.key)?.job === job) this.#queue.delete(job.key)
     if (stop === 'preempted') {
-      this.#later(() => this.poke(), BUSY_RETRY_MS)
+      if (this.#options.busy()) this.#later(() => this.poke(), BUSY_RETRY_MS)
+      else this.poke()
       return
     }
     this.poke()

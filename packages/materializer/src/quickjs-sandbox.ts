@@ -67,7 +67,7 @@ import {
   WasmSandbox,
 } from './wasm-sandbox.js'
 import type { ComputePriority, CostSchedule, DomainFoldHeads, JetRegistry, UsageCounterKind, UsageVector } from '@chronolog/kernel'
-import { authorHeadKey } from '@chronolog/kernel'
+import { TopicPageMiss, authorHeadKey } from '@chronolog/kernel'
 import { JsonBridge, VIEW_PRELUDE } from './vm-json-bridge.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { meteredCasOf, PAGES_MODULE_SHIM, PROLLY_MODULE_SHIM, type CasNodeMeter } from './pages-bridge.js'
@@ -1446,7 +1446,8 @@ export class QuickJsSandbox {
      * cannot catch it.
      */
     const latchInterruption = (error: unknown): void => {
-      if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError || error instanceof PendingWasmCompileError) interruption ??= error
+      if (error instanceof TopicPageMiss) interruption ??= new HostReadPendingError('topicState', () => error.page.hydrate())
+      else if (error instanceof MissingDependencyError || error instanceof UnsupportedReducerRuntimeError || error instanceof DerivationPendingError || error instanceof HostReadPendingError || error instanceof MachineReplayDivergedError || error instanceof PendingWasmCompileError) interruption ??= error
       else {
         const fault = hostFaultOf(error)
         if (fault !== null) stack.hostFault ??= fault

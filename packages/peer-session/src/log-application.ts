@@ -1,4 +1,5 @@
 import { domainLabel } from './domain-records.js'
+import type { LogTopicInterestsApi, TopicAffinityOptions } from './log-topic-affinity.js'
 import { observeOperation } from './operation-observer.js'
 /**
  * The application session over a log service: what apps and pages call (`topic`, `query`,
@@ -744,7 +745,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch',
+  'genesis', 'identity', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'peers', 'presence',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
@@ -807,7 +808,10 @@ export interface OpenLogApplicationOptions {
    * and the service's); loads a program needs still happen.
    */
   readonly prefetch?: readonly string[] | false
-  /** Idle prefetch (`LogSessionOptions.idlePrefetch`): its budget and data saver. `prefetch: false` turns it off too. */
+  /** Idle prefetch (`LogSessionOptions.idlePrefetch`): its budget and data saver. `prefetch: false` turns it off. */
+  readonly residentTopics?: readonly string[]
+  /** Per-topic interest group & sparing background update configuration (`app.interests`). */
+  readonly topicAffinity?: TopicAffinityOptions
   readonly idlePrefetch?: LogSessionOptions['idlePrefetch']
   /** Who this device believes about derivations (`chronolog:derive`) and whether it attests what it runs (`LogSessionOptions.modules.derive`). */
   readonly derive?: NonNullable<LogSessionOptions['modules']>['derive']
@@ -1195,9 +1199,34 @@ export class LogApplicationSession {
       state: record => this.#ownState(record),
       rebase: (record, refused) => this.#rebase(record, refused),
     })
+    // A replay can change a topic under the same last operation. Compare
+    // immutable values as well as bindings and last writes, without hashing
+    // a domain for listeners that only need invalidations.
+    type ObservedTopic = { value: unknown; binding: string | undefined; op: string | null }
+    const observed = new Map<string, Map<string, ObservedTopic>>()
+    const observe = (domain: string, changed?: Set<string>) => {
+      const engine = session.getEngine(domain)
+      let previous = observed.get(domain)
+      if (!previous) observed.set(domain, previous = new Map<string, ObservedTopic>())
+      for (const name of previous.keys()) {
+        if (engine.topics.has(name)) continue
+        previous.delete(name)
+        changed?.add(name)
+      }
+      for (const name of engine.topics) {
+        const value = engine.topicIdentity(name)
+        const binding = engine.getBinding(name)
+        const op = engine.getTopicLastOp(name)
+        const last = previous.get(name)
+        if (last && Object.is(last.value, value) && last.binding === binding && last.op === op) continue
+        previous.set(name, { value, binding, op })
+        changed?.add(name)
+      }
+    }
+    for (const { domain } of options.genesis.domains) observe(domain)
     this.#unsubscribe = session.onChange((domains, source) => {
       const topics = new Set<string>()
-      for (const d of domains) for (const t of session.getEngine(d).topics) topics.add(t)
+      for (const d of domains) observe(d, topics)
       this.#idleStreak = 0
       this.#revision += 1
       // The revision hashes the whole state: only a listener that reads it pays for it
@@ -1280,7 +1309,9 @@ export class LogApplicationSession {
       domains: options.genesis.domains,
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
-      // `prefetch: false` turns idle prefetch off as well as the builtins' hints
+      // Working sets can be enabled independently of speculative builtin downloads.
+      ...(options.residentTopics && { residentTopics: options.residentTopics }),
+      ...(options.topicAffinity !== undefined ? { topicAffinity: options.topicAffinity } : {}),
       ...(options.prefetch === false ? { idlePrefetch: false } : options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : {}),
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(computePool !== null ? { computePool } : {}),
@@ -1465,13 +1496,14 @@ export class LogApplicationSession {
   }
 
   /** One coherent, immutable snapshot: topic states, queries, and capability checks stay pinned to this cut. */
-  readView(): Promise<LogReadView> {
+  async readView(): Promise<LogReadView> {
+    await this.session.flushDeferredFolds()
     const snapshot = this.session.captureSnapshot()
-    return Promise.resolve(this.#viewOf(snapshot, {
+    return this.#viewOf(snapshot, {
       digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:${this.#revision}`,
       stateRoot: snapshot.stateRoot,
       basis: { state: snapshot.pendingCount > 0 ? 'provisional' : 'settled' },
-    }))
+    })
   }
 
   /**
@@ -1511,8 +1543,7 @@ export class LogApplicationSession {
         if (released) throw new Error('READ_VIEW_RELEASED')
         const domain = snapshot.topicToDomain.get(name)
         if (domain === undefined) return undefined
-        const value = snapshot.domains.get(domain)?.states.get(name)
-        return (value === undefined ? undefined : structuredClone(value)) as T | undefined
+        return snapshot.domains.get(domain)?.states.get(name) as T | undefined
       },
       query: async <T = unknown>(topic: string, input: unknown = null): Promise<T> => {
         if (released) throw new Error('READ_VIEW_RELEASED')
@@ -1563,7 +1594,7 @@ export class LogApplicationSession {
   /** A topic's current state (settled order, then this device's and peers' pending writes). */
   topic<T = unknown>(name: string): T | undefined {
     const domain = this.session.domainOfTopic(name)
-    return domain === undefined ? undefined : (this.session.getEngine(domain).getTopicState(name) as T | undefined)
+    return domain === undefined ? undefined : structuredClone(this.session.getEngine(domain).getTopicState(name)) as T | undefined
   }
 
   /** The fact id of `topic`'s last accepted write in the current state (`null`: none yet), for `LogSubmission.assumes`. */
@@ -1634,6 +1665,11 @@ export class LogApplicationSession {
    */
   get demand(): LogSession['demand'] {
     return this.session.demand
+  }
+
+  /** Per-topic interest groups for fast peer exchange and sparing background sync. */
+  get interests(): LogTopicInterestsApi {
+    return this.session.interests
   }
 
   async query<T = unknown>(topic: string, input: unknown): Promise<T> {
@@ -3983,6 +4019,7 @@ export class LogApplicationSession {
    * in the background, and its data arrives from it (`caughtUp` waits for that too).
    */
   async sync(): Promise<void> {
+    await this.session.flushDeferredFolds()
     await this.#cycle()
     while (this.#syncing !== null) await this.#syncing
   }
@@ -4213,7 +4250,7 @@ export class LogApplicationSession {
   }
 
   /** Sync after `delayMs` (sooner if one is already due sooner). */
-  #kick(delayMs: number): void {
+  #kick(delayMs: number, deferredAt?: number): void {
     if (this.#closed) return
     if (delayMs === 0) this.#idleStreak = 0
     if (this.#syncing !== null) {
@@ -4226,6 +4263,12 @@ export class LogApplicationSession {
     }
     this.#timer = setTimeout(() => {
       this.#timer = null
+      // Only a routine poll may yield. Pushes, reconnects, unsent writes,
+      // explicit sync and settlement deadlines must keep making progress.
+      if (delayMs > 0 && this.session.foregroundBusy && !this.#waiting() && !this.#settleWaiters.size) {
+        const since = deferredAt ?? Date.now()
+        if (Date.now() - since < 250) { this.#kick(25, since); return }
+      }
       void this.#cycle()
     }, Math.min(2_147_483_647, Math.max(delayMs, this.#retryAt - Date.now())))
   }
@@ -4551,6 +4594,7 @@ export class LogApplicationSession {
         return sent.then(() => undefined)
       },
       wakeRelay: () => app.#startSignalLoop(),
+      affinityTopics: () => app.session.interests.joined(),
     }, {
       ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
       ...(this.#openOptions.presence?.siblings !== undefined ? { siblings: this.#openOptions.presence.siblings } : {}),

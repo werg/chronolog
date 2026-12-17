@@ -13,7 +13,7 @@ import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
  * it; any difference discards it and the domain is folded again from the start. Each fact is
  * checked once, when it arrives; the snapshot spares the fold, not a check.
  */
-export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v1'
+export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v2'
 
 /**
  * A domain with at least this many folded facts is kept. Every domain that folded a fact is: a
@@ -23,24 +23,30 @@ export const LOG_FOLD_SNAPSHOT_FORMAT = 'chronolog/fold-snapshot/v1'
 export const FOLD_SNAPSHOT_MIN_FACTS = 1
 
 /** One engine's fold: the state after `count` facts, and the outcomes of those facts. */
-export interface FoldSnapshotPart {
+export interface FoldWrite {
   readonly count: number
   /** `foldDigest` of what went into the fold. */
   readonly digest: string
   readonly state: DomainFoldState
-  /** SHA-256 of the state's encoding, checked before the state is used (a damaged record is discarded). */
-  readonly stateDigest: string
   readonly outcomes: readonly CommandOutcomeRecord[]
 }
 
-export interface LogFoldSnapshot {
+export interface FoldSnapshotPart extends Pick<FoldWrite, 'count' | 'digest'> {
+  readonly state: Omit<DomainFoldState, 'topics'> & {
+    readonly topics: readonly (readonly [string, string | null, string])[]
+  }
+  readonly outcomes: readonly string[]
+  readonly stateDigest: string
+}
+
+export interface LogFoldSnapshot<Part = FoldSnapshotPart> {
   readonly format: string
   readonly logId: string
   readonly domain: string
   /** The settled engine: the first `count` final facts, folded as settled. */
-  readonly settled: FoldSnapshotPart
+  readonly settled: Part
   /** The live engine, when it held provisional facts: every final fact, then the first `count` provisional ones. */
-  readonly live?: FoldSnapshotPart
+  readonly live?: Part
   /**
    * How each folded fact's derivation steps were obtained when it was kept (`factAttestation` after
    * a reopen): per fact id, its steps, each naming its claimers by index into `claimers`.
@@ -85,17 +91,22 @@ export function foldDigest(logId: string, domain: string, base: LogCheckpointBas
   ])))
 }
 
-export function stateDigest(state: DomainFoldState): string {
-  return bytesToHex(sha256Sync(encodeKernelCbor(state)))
+export function stateDigest({ state, outcomes, count, digest }: Omit<FoldSnapshotPart, 'stateDigest'>): string {
+  return bytesToHex(sha256Sync(encodeKernelCbor([state, outcomes, count, digest])))
 }
+
+const arrays = (...values: unknown[]): boolean => values.every(Array.isArray)
 
 /** Whether a stored snapshot is one this version reads, for this log and domain, and undamaged. */
 export function readableFoldSnapshot(snapshot: LogFoldSnapshot, logId: string, domain: string): boolean {
   try {
     if (snapshot.format !== LOG_FOLD_SNAPSHOT_FORMAT || snapshot.logId !== logId || snapshot.domain !== domain) return false
     for (const part of [snapshot.settled, ...(snapshot.live === undefined ? [] : [snapshot.live])]) {
-      if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part.state) !== part.stateDigest) return false
-      if (!Array.isArray(part.outcomes)) return false
+      if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part) !== part.stateDigest) return false
+      if (!arrays(part.outcomes, part.state.topics)) return false
+      for (const hash of [...part.outcomes, ...part.state.topics.map(row => row[2])]) {
+        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) return false
+      }
     }
     return true
   } catch { return false }

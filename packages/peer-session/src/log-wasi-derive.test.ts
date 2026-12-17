@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { bytesToHex } from '@chronolog/canonical'
+import { describe, expect, it, vi } from 'vitest'
+import { bytesToHex, perfCounters } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import {
   QuickJsSandbox, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE,
@@ -8,6 +8,7 @@ import {
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 
 const REDUCER = `
 import { derive } from 'chronolog:derive';
@@ -15,6 +16,9 @@ import { put, get } from 'chronolog:cas';
 export default {
   reduce(state, tx, ctx) {
     const stdin = 'cas:sha256-' + put(tx.payload.stdin);
+    derive({ fn: ctx.config.derive.descriptors[0], inputs: {
+      inputs: { stdin: 'cas:sha256-' + put('first') }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
+    }, context: null });
     const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: {
       inputs: { stdin }, params: { args: ['echo'], env: {}, intentId: tx.opId, authorTimestampMs: tx.authorTimestampMs, pageRoots: [] },
     }, context: null });
@@ -49,12 +53,94 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
       await writer.bootFromHost()
       expect((await writer.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
+      await writer.syncWithHost()
+      const warmReader = async () => {
+        const session = new LogSession({
+          logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
+          modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
+            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } } },
+        })
+        await session.bootFromHost()
+        await session.fetchContent([descriptor.slice('cas:sha256-'.length)])
+        return session
+      }
+      // A branching tree forces forwarding through readers with independent stores.
+      // No new result or input has been uploaded to the service.
+      const linked = await Promise.all(Array.from({ length: 20 }, warmReader))
+      const follower = await warmReader()
+      const reads = vi.spyOn(host, 'getContent')
+      const uploads = vi.spyOn(host, 'putContent')
+      const submissions = vi.spyOn(host, 'submitEntries')
+      const violations: Error[] = []
+      const foldsBeforeForward: number[] = []
+      const links = linked.map((session, i) => {
+        const parent = i < 4 ? writer : linked[Math.floor(i / 4) - 1]!
+        const [a, b] = memoryFrameLanePair()
+        const controller = new AbortController()
+        const options = { onViolation: (e: Error) => violations.push(e), peerMayRead: () => true, selfReads: () => true, initiator: false, signal: controller.signal }
+        const send = new PeerFactLink({ ...options, session: parent, lane: a })
+        const receive = new PeerFactLink({ ...options, session, lane: b })
+        send.start()
+        receive.start()
+        const before = parent.costs().foldedFacts
+        const unsubscribe = parent.onPeerFacts(event => {
+          if (parent !== writer) foldsBeforeForward.push(parent.costs().foldedFacts - before)
+          send.push(event.domain, event.factIds)
+        })
+        return { receive, stop: () => { unsubscribe(); controller.abort() } }
+      })
+      const intents: unknown[] = []
+      const order: string[] = []
+      const early: number[] = []
+      writer.onOperationHint(() => order.push('hint'))
+      writer.onPeerFacts(() => order.push('fact'))
+      linked[0]!.onOperationHint(hint => {
+        intents.push(hint)
+        early.push(linked[0]!.peerItems('os').length)
+      })
+      const promotions = () => perfCounters()['session.live-fold.promoted'] ?? 0
+      const beforeWrite = promotions()
       const written = await writer.authorCommand({ domain: 'os', topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' }, attest: true })
-      expect(written.provisionalOutcome?.status).toBe('accepted')
-      expect(extractClaimAssertions(written.fact)).toMatchObject([{ kind: 'execution', runtime: 'wasi-proc-v2' }])
+      expect(promotions() - beforeWrite).toBe(1)
+      try {
+        expect(written.provisionalOutcome?.status).toBe('accepted')
+        expect(extractClaimAssertions(written.fact)).toMatchObject(Array(2).fill({ kind: 'execution', runtime: 'wasi-proc-v2' }))
+        await vi.waitFor(() => expect(links.every(link => link.receive.stats.factsReceived === 1)).toBe(true), { timeout: 5000 })
+        expect(order.slice(0, 2)).toEqual(['hint', 'fact'])
+        expect(intents).toMatchObject([{ source: 'peer', domain: 'os', commands: [
+          { topic: 'process', command: 'run', input: { stdin: 'hello from inside the reducer' } },
+        ] }])
+        expect(early).toEqual([0])
+        expect(intents[0]).not.toHaveProperty('signature')
+        linked[0]!.receiveOperationHint({ domain: 'os', intentId: '0'.repeat(64),
+          commands: [{ topic: 'process', command: 'run', input: null }], assumes: [{ topic: 'process', lastOpId: null }] })
+        expect(intents).toHaveLength(1)
+        expect(violations).toEqual([])
+        expect(foldsBeforeForward).toEqual(Array(16).fill(0))
+        const state = await writer.query('os', 'process', null)
+        for (const session of linked) {
+          expect(session.interruptedFolds.size).toBe(0)
+          expect(await session.query('os', 'process', null)).toEqual(state)
+        }
+        expect(reads).not.toHaveBeenCalled()
+        expect(uploads).not.toHaveBeenCalled()
+        expect(submissions).not.toHaveBeenCalled()
+      } finally {
+        for (const link of links) link.stop()
+        reads.mockRestore()
+        uploads.mockRestore()
+        submissions.mockRestore()
+      }
       await writer.syncWithHost()
       const expected = await writer.query('os', 'process', null)
       expect(expected).toMatchObject({ count: 1, text: 'echo\0hello from inside the reducer', out: { exitCode: 0 } })
+
+      const fetches = vi.spyOn(host, 'getContent')
+      await follower.ingestPeerFacts('os', [written.fact])
+      expect(await follower.query('os', 'process', null)).toEqual(expected)
+      // One batch of claim evidence, then the stdout node the reducer actually reads.
+      expect(fetches.mock.calls.length).toBeLessThanOrEqual(2)
+      fetches.mockRestore()
 
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
       const reader = new LogSession({

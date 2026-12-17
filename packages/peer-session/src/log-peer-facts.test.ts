@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PeerFactLink } from './log-peer-facts.js'
 import { programRef } from './program-bodies.js'
@@ -198,3 +198,31 @@ describe('program bodies on a link', () => {
   }, 120_000)
 })
 
+
+it('a fold can receive a missing node on the very link delivering the fact', async () => {
+  const page = await meshPage(2, { mesh: false })
+  const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+  const [left, right] = memoryFrameLanePair()
+  const stop = new AbortController()
+  const opts = { peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal }
+  const sender = new PeerFactLink({ ...opts, session: a.session, lane: left })
+  const reader = new PeerFactLink({ ...opts, session: b.session, lane: right })
+  const { encodeCasNode, hashCasNode } = await import('@chronolog/records')
+  const encoded = encodeCasNode(new Uint8Array([19, 23]))
+  const hash = hashCasNode(encoded)
+  vi.spyOn(a.session, 'peerContentNode').mockImplementation(async id => id === hash ? encoded : null)
+  const ingest = b.session.ingestPeerFacts.bind(b.session)
+  let response
+  vi.spyOn(b.session, 'ingestPeerFacts').mockImplementation(async (...args) => {
+    response = await reader.fetchNodes([hash], { timeoutMs: 500 })
+    return ingest(...args)
+  })
+  sender.start()
+  reader.start()
+  try {
+    await a.write('feed', 'add', 'data')
+    sender.push('feed', a.session.peerItems('feed').map(i => i.id))
+    await expect.poll(() => reader.stats.factsReceived, { timeout: 5000 }).toBe(1)
+    expect(response).toEqual([{ hash, encoded }])
+  } finally { stop.abort() }
+})

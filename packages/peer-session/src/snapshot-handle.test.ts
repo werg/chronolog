@@ -9,12 +9,12 @@ import { connectLogApplication, serveLogApplication, type LogOwnerPort } from '.
 const COUNTER_MODULE = `
 export default {
   reduce(state, tx) {
-    const cur = state && typeof state === 'object' ? state : { count: 0, log: [] };
+    const cur = state && Array.isArray(state.log) ? state : { count: 0, log: [] };
     const by = Number(tx.payload?.by ?? 1);
     return { ok: true, state: { count: cur.count + by, log: [...cur.log, by] } };
   },
   query(state, req) {
-    const cur = state && typeof state === 'object' ? state : { count: 0, log: [] };
+    const cur = state && Array.isArray(state.log) ? state : { count: 0, log: [] };
     if (req?.kind === 'sum') return { count: cur.count, len: cur.log.length };
     return cur;
   },
@@ -53,7 +53,7 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
     const owner = createLogIdentity({ accountId: 'alice' })
     const genesis = await createLog(host, {
       creator: owner,
-      domains: [{ domain: 'counter', isDefaultDomain: true, topics: ['counter'] }],
+      domains: [{ domain: 'counter', isDefaultDomain: true, topics: ['counter', 'other'] }],
     })
 
     const setupStore = new MemoryBytesStore()
@@ -69,12 +69,13 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
       modules: { cas: setupCas, sandbox },
     })
     await setup.bootFromHost()
-    expect((await setup.bindTopic({
+    for (const topic of ['counter', 'other']) expect((await setup.bindTopic({
       domain: 'counter',
-      topic: 'counter',
+      topic,
       module: modRef,
       imports: { 'app/counter': modRef },
       initialState: { count: 0, log: [] },
+      ...(topic === 'other' ? { config: { instanceCommands: ['add'] } } : {}),
     })).ok).toBe(true)
 
     const app = await LogApplicationSession.open({
@@ -87,17 +88,29 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
     await app.sync()
 
     const [serverPort, clientPort] = makePortPair()
+    const sent: unknown[] = []
+    const send = serverPort.postMessage.bind(serverPort)
+    serverPort.postMessage = data => { sent.push(data); send(data) }
     const stopServing = serveLogApplication(app, serverPort)
     const remote = await connectLogApplication(clientPort)
 
     try {
+      const unrelated: string[][] = []
+      const stopOther = app.onChange(change => unrelated.push([...change.changedTopics]), { topics: ['other'] })
       const op1 = await app.write('counter', 'add', { by: 10 })
       expect((await op1.materialized()).outcome).toBe('accepted')
 
       // Capture immutable views on BOTH direct session and remote port client at count = 10
       const localView = await app.readView()
       const remoteView = await remote.readView()
+      const frames = sent as { event?: string; topics?: Record<string, unknown>; value?: { states?: Record<string, unknown> } }[]
+      expect(frames.filter(f => f.event === 'change').flatMap(f => Object.keys(f.topics!))).not.toContain('other')
+      expect(frames.find(f => f.value?.states)?.value?.states).toEqual({})
+      remote.topic<{ count: number }>('counter')!.count = 999
+      expect(remoteView.topic<{ count: number }>('counter')?.count).toBe(10)
 
+      stopOther()
+      expect(unrelated).toEqual([])
       expect(localView.stateRoot).toMatch(/^[0-9a-f]{64}$/u)
       expect(localView.revision.stateRoot).toBe(localView.stateRoot)
       expect(remoteView.stateRoot).toBe(localView.stateRoot)
@@ -117,6 +130,34 @@ describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession 
       expect(await localView.query('counter', { kind: 'sum' })).toEqual({ count: 10, len: 1 })
       expect(remoteView.topic<{ count: number }>('counter')?.count).toBe(10)
       expect(await remoteView.query('counter', { kind: 'sum' })).toEqual({ count: 10, len: 1 })
+
+      // An explicitly provisioned family creates one child as part of the
+      // user's write. No stand-alone bind, no inheritance from a sibling.
+      const spawn = await app.write('other/one', 'add', { by: 3 })
+      expect((await spawn.materialized()).outcome).toBe('accepted')
+      expect(await app.query('other/one', { kind: 'sum' })).toEqual({ count: 3, len: 1 })
+      expect(localView.topic('other/one')).toBeUndefined()
+      expect(app.topic('other')).toEqual({ count: 0, log: [] })
+      const bad = await app.write('other/two', 'bad', { by: 2 })
+      expect((await bad.materialized()).outcome).toBe('rejected')
+      expect(app.topic('other/two')).toBeUndefined()
+      const atomic = await app.submit({ operationId: 'atomic.spawn', updates: [
+        { topic: 'other/three', command: 'add', input: { by: 1 } },
+        { topic: 'other/four', command: 'bad', input: {} },
+      ] })
+      expect((await atomic.materialized()).outcome).toBe('rejected')
+      expect(app.topic('other/three')).toBeUndefined()
+      expect(app.session.domainOfTopic('other/one/nested')).toBeUndefined()
+      expect(app.session.domainOfTopic('counter/one')).toBeUndefined()
+
+      const privateBranch = await app.branch({ domain: 'counter', scratchpad: true, follow: false })
+      try {
+        expect((await privateBranch.write('other/private', 'add', { by: 4 })).accepted).toBe(true)
+        expect(await privateBranch.query('other/private', { kind: 'sum' })).toEqual({ count: 4, len: 1 })
+        expect(app.topic('other/private')).toBeUndefined()
+      } finally {
+        await privateBranch.close()
+      }
 
       // Releasing blocks further access
       localView.release()

@@ -13,7 +13,7 @@
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'
 import { assertKnownOptions, optionKeys, perfCount } from '@chronolog/canonical'
-import { applyWorkerJetReport, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type WireJetReport, type WireJets } from '@chronolog/kernel'
+import { TopicPage, TopicPageMiss, topicMirror, applyWorkerJetReport, COMPUTE_PRIORITIES, computePoolCap, ComputeSkippedError, jetRunsOnWorkers, jetsForWorker, UnavailableJets, type ChronologJet, type ComputeBatchOptions, type ComputePriority, type ComputeRunner, type ComputeRunOptions, type JetRegistry, type WireJetReport, type WireJets } from '@chronolog/kernel'
 import type { JsonValue, RuntimeManifest } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { DeriveRequest, DeriveView } from './derive-bridge.js'
@@ -215,6 +215,7 @@ export type FromWorker =
  */
 export interface HostReadPayloads {
   readonly derive: { readonly request: DeriveRequest }
+  readonly topicState: { readonly name: string }
   readonly localView: { readonly domain: string; readonly view: string; readonly key: string }
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string; readonly programRef?: string }
@@ -268,6 +269,17 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
       // The asking call waits on the runs it starts: its priority, and never queued behind other work
       await host.resolve(request, view, input.tx?.factId, { priority: invocationPriority(input), nested: true })
       return host.answer(request, view, input.tx?.factId)
+    },
+  },
+  topicState: {
+    offered: (context: HostReadContext): boolean => context.input !== undefined,
+    async serve({ input }: HostReadContext, { name }: HostReadPayloads['topicState']): Promise<unknown> {
+      if (!input || !Object.hasOwn(input.topics, name)) throw Error('UNKNOWN_TOPIC:' + name)
+      try { return input.topics[name] } catch (error) {
+        if (!(error instanceof TopicPageMiss)) throw error
+        await error.page.hydrate()
+        return input.topics[name]
+      }
     },
   },
   localView: {
@@ -424,15 +436,19 @@ function sameKeys(a: readonly string[], b: readonly string[]): boolean {
 function topicDelta(mirror: Map<string, JsonValue>, lastKeys: readonly string[], topics: Readonly<Record<string, JsonValue>>): { readonly wire: WireTopics; readonly keys: readonly string[] } {
   const keys = Object.keys(topics)
   const set: (readonly [string, JsonValue])[] = []
+  const raw = topicMirror(topics)
+  const del: string[] = []
   for (const key of keys) {
-    const value = topics[key]!
+    const entry = raw?.has(key) ? raw.get(key) : topics[key]
+    if (entry instanceof TopicPage && !entry.resident) {
+      if (mirror.delete(key)) del.push(key)
+      continue
+    }
+    const value = (entry instanceof TopicPage ? entry.read() : entry) as JsonValue
     if (!mirror.has(key) || mirror.get(key) !== value) { set.push([key, value]); mirror.set(key, value) }
   }
-  const del: string[] = []
-  if (mirror.size !== keys.length) {
-    for (const key of mirror.keys()) if (!Object.hasOwn(topics, key)) del.push(key)
-    for (const key of del) mirror.delete(key)
-  }
+  for (const key of mirror.keys()) if (!Object.hasOwn(topics, key)) del.push(key)
+  for (const key of del) mirror.delete(key)
   const same = sameKeys(keys, lastKeys)
   return { wire: same ? { set, del } : { set, del, keys }, keys: same ? lastKeys : keys }
 }
@@ -881,7 +897,7 @@ function encodeInvocation(input: ReducerInvocationInput, mirror: SandboxMirror, 
   mirror.keys = delta.keys
   let stateRef: WireInvocation['state'] = { value: state }
   if (state !== null && typeof state === 'object') {
-    for (const key of delta.keys) if (topics[key] === state) { stateRef = { topic: key }; break }
+    for (const key of delta.keys) if (mirror.topics.get(key) === state) { stateRef = { topic: key }; break }
   }
   const out: { -readonly [K in keyof WireInvocation]: WireInvocation[K] } = {
     rest: wireRest,

@@ -46,6 +46,7 @@ import type { DerivationEvidence } from './log-session-types.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
 import type { IdleHandle } from './idle-prefetch.js'
+import type { TopicAffinityMode } from './log-topic-affinity.js'
 import type { LogPreview, PreviewAttachment } from './log-previews.js'
 import type { ContentProgress } from './log-content-progress.js'
 import type { LogRefusal } from './log-own-writes.js'
@@ -126,7 +127,7 @@ const READ_METHODS = new Set([
   'snapshot', 'query', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
-  'signals.join', 'signals.leave', 'presence.set', 'presence.list', 'presence.members', 'peers.list',
+  'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.list', 'presence.members', 'peers.list',
   'releases', 'routes', 'history', 'exportHistory', 'simulate', 'call.abort',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
@@ -140,16 +141,12 @@ const READ_METHODS = new Set([
 ])
 const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge'])
 
-function topicsOf(session: LogApplicationSession, names?: readonly string[]): Record<string, unknown> {
-  const out: Record<string, unknown> = {}
-  const all = names ?? [...session.session.captureSnapshot().topicToDomain.keys()]
-  for (const t of all) out[t] = session.topic(t) ?? null
-  return out
-}
-
 function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
   const out: Record<string, string | null> = {}
-  for (const t of names) out[t] = session.session.topicLastOp(t)
+  for (const t of names) {
+    const domain = session.session.domainOfTopic(t)
+    if (domain && session.session.getEngine(domain).topics.has(t)) out[t] = session.session.topicLastOp(t)
+  }
   return out
 }
 
@@ -186,6 +183,13 @@ export function serveLogApplication(
   const subscriptions = new Map<number, AbortController>()
   /** Topics this attachment joined (released when it detaches). */
   const joins = new Map<string, number>()
+  /** Topic affinity leases this attachment joined (released when it detaches). */
+  const interestJoins = new Map<string, number>()
+  // postMessage copies these immutable values once across the port.
+  const topicValues = (names: readonly string[]) => Object.fromEntries(names.filter(name => session.session.mirrorsTopic(name)).map(name => {
+    const domain = session.session.domainOfTopic(name)
+    return [name, domain === undefined ? undefined : session.session.getEngine(domain).getTopicState(name) ?? null]
+  }))
   const openViews = new Map<number, LogReadView>()
   let nextViewId = 1
   const branches = new Map<number, LogSqlBranch<LogOperation>>()
@@ -242,12 +246,13 @@ export function serveLogApplication(
   }
   const methods: Record<string, (...args: never[]) => unknown> = {
     snapshot: (): Snapshot => {
-      const topics = topicsOf(session)
+      const names = session.session.topicNames()
+      const topics = topicValues(names)
       return {
       logId: session.logId,
       publicKeyHex: session.publicKeyHex,
       topics,
-      lastOps: lastOpsOf(session, Object.keys(topics)),
+      lastOps: lastOpsOf(session, names),
       grants: grantsOf(session),
       revision: session.revision,
       status: session.status,
@@ -258,14 +263,17 @@ export function serveLogApplication(
     // Starting points for reads of the past: kept on this device only, the newest few per domain
     'pastCheckpoints.keep': (checkpoints: readonly BootCheckpoint[]) => session.keepPastCheckpoints(checkpoints),
     // A past moment (`readViewAt`) when `target` names one
-    'readView.open': async (target?: LogMomentTarget) => {
+    'readView.open': async (target?: LogMomentTarget, mirrorRoot?: string) => {
       const view: LogReadView & Partial<Pick<LogMomentView, 'at' | 'cost' | 'grants'>> = target === undefined ? await session.readView() : await session.readViewAt(target)
       const id = nextViewId++
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
       const lastOps: Record<string, string | null> = {}
+      // Reuse only the exact immutable cut requested. Historical and racing
+      // reads still receive their own state, independent of later events.
+      const reuse = target === undefined && mirrorRoot === view.stateRoot
       for (const t of view.topics) {
-        states[t] = view.topic(t) ?? null
+        if (!reuse && session.session.mirrorsTopic(t)) states[t] = view.topic(t) ?? null
         lastOps[t] = view.topicLastOpId(t)
       }
       return {
@@ -279,6 +287,7 @@ export function serveLogApplication(
         importedViewRoots: view.importedViewRoots,
         topics: view.topics,
         states,
+        reuse,
         // A past view's capability checks answer as of its moment
         grants: view.grants ?? grantsOf(session),
         ...(view.at !== undefined ? { at: view.at, cost: view.cost } : {}),
@@ -442,6 +451,23 @@ export function serveLogApplication(
       else joins.set(topic, count - 1)
       return true
     },
+    'interests.join': (topic: string) => {
+      session.interests.join(topic)
+      interestJoins.set(topic, (interestJoins.get(topic) ?? 0) + 1)
+      return true
+    },
+    'interests.leave': (topic: string) => {
+      const count = interestJoins.get(topic) ?? 0
+      if (count === 0) return false
+      session.interests.leave(topic)
+      if (count === 1) interestJoins.delete(topic)
+      else interestJoins.set(topic, count - 1)
+      return true
+    },
+    'interests.active': () => session.interests.active(),
+    'interests.mode': () => session.interests.mode,
+    'interests.setMode': (mode: TopicAffinityMode) => { session.interests.setMode(mode); return true },
+    'interests.setAlways': (topics: readonly string[]) => { session.interests.setAlways(topics); return true },
     'presence.set': (state: unknown) => session.presence.set(state),
     'presence.list': () => session.presence.list(),
     'presence.members': () => session.presence.members(),
@@ -500,7 +526,7 @@ export function serveLogApplication(
   port.addEventListener('message', onMessage)
   port.start?.()
   const stopChange = session.onChange(change =>
-    post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicsOf(session, change.changedTopics), lastOps: lastOpsOf(session, change.changedTopics), grants: grantsOf(session) }))
+    post({ protocol: LOG_OWNER_PROTOCOL, event: 'change', change, topics: topicValues(change.changedTopics), lastOps: lastOpsOf(session, change.changedTopics), grants: grantsOf(session) }))
   const stopStatus = session.onStatus(status => post({ protocol: LOG_OWNER_PROTOCOL, event: 'status', status, grants: grantsOf(session) }))
   const stopExtension = extensions?.subscribe?.(message => post({ protocol: LOG_OWNER_PROTOCOL, event: 'extension', message }))
   const stopPresence = session.presence.onChange(entries => post({ protocol: LOG_OWNER_PROTOCOL, event: 'presence', entries, members: session.presence.members() }))
@@ -515,6 +541,8 @@ export function serveLogApplication(
     stopPeers()
     for (const [topic, count] of joins) for (let i = 0; i < count; i++) session.signals.leave(topic)
     joins.clear()
+    for (const [topic, count] of interestJoins) for (let i = 0; i < count; i++) session.interests.leave(topic)
+    interestJoins.clear()
     for (const stop of subscriptions.values()) stop.abort()
     subscriptions.clear()
     for (const view of openViews.values()) view.release()
@@ -654,6 +682,14 @@ export interface RemoteLogApplication {
     /** Join a topic's group through the owner's session; returns the leave. */
     join(topic: string): Promise<() => void>
   }
+  /** Per-topic interest groups through the owner's session (`LogApplicationSession.interests`). */
+  readonly interests: {
+    join(topic: string): Promise<() => void>
+    active(): Promise<readonly string[]>
+    mode(): Promise<TopicAffinityMode>
+    setMode(mode: TopicAffinityMode): Promise<void>
+    setAlways(topics: readonly string[]): Promise<void>
+  }
   /** The owner's presence (`LogApplicationSession.presence`), kept current here. */
   readonly presence: {
     set(state: unknown): Promise<void>
@@ -775,6 +811,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       if (m.event === 'change') {
         topics = { ...topics, ...m.topics }
         lastOps = { ...lastOps, ...m.lastOps }
+        for (const name of m.change.changedTopics) {
+          if (!Object.hasOwn(m.lastOps, name)) { delete topics[name]; delete lastOps[name] }
+        }
         grants = m.grants
         revision = m.change.revision
         each(changeListeners, m.change)
@@ -942,7 +981,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   }
 
   const openView = async (target?: LogMomentTarget): Promise<LogReadView | LogMomentView> => {
+    const mirror = topics
     const opened = await call<{
+      readonly reuse: boolean
       readonly id: number
       readonly applicationId: string
       readonly lastOps: Readonly<Record<string, string | null>>
@@ -956,7 +997,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly grants: Readonly<Record<string, readonly string[]>>
       readonly at?: LogMomentView['at']
       readonly cost?: LogMomentView['cost']
-    }>('readView.open', ...(target === undefined ? [] : [target]))
+    }>('readView.open', target, revision.stateRoot)
     let released = false
     const capturedTopics = Object.freeze([...opened.topics])
     return {
@@ -969,7 +1010,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       topics: capturedTopics,
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const value = opened.states[name]
+        if (!Object.hasOwn(opened.lastOps, name)) return undefined
+        const source = opened.reuse ? mirror : opened.states
+        if (!Object.hasOwn(source, name)) throw Error('TOPIC_NOT_RESIDENT:' + name)
+        const value = source[name]
         return (value === undefined ? undefined : structuredClone(value)) as T | undefined
       },
       query: <T>(topic: string, input: unknown = null) =>
@@ -1027,9 +1071,13 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     get revision() {
       return revision
     },
-    topic: <T>(name: string) => topics[name] as T | undefined,
+    topic: <T>(name: string) => {
+      if (!Object.hasOwn(lastOps, name)) return undefined
+      if (!Object.hasOwn(topics, name)) throw Error('TOPIC_NOT_RESIDENT:' + name)
+      return structuredClone(topics[name]) as T
+    },
     topicLastOpId: (name: string) => {
-      if (!Object.hasOwn(topics, name)) throw new Error(`UNKNOWN_TOPIC:${name}`)
+      if (!Object.hasOwn(lastOps, name)) throw new Error(`UNKNOWN_TOPIC:${name}`)
       return lastOps[name] ?? null
     },
     query,
@@ -1268,6 +1316,21 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       act: async target => remoteLease(await call<WireLease>('demand.act', target)),
       verify: target => call('demand.verify', target),
       checkProof: target => call('demand.checkProof', target),
+    },
+    interests: {
+      join: async topic => {
+        await call('interests.join', topic)
+        let left = false
+        return () => {
+          if (left) return
+          left = true
+          void call('interests.leave', topic).catch(() => {})
+        }
+      },
+      active: () => call<readonly string[]>('interests.active'),
+      mode: () => call<TopicAffinityMode>('interests.mode'),
+      setMode: async mode => { await call('interests.setMode', mode) },
+      setAlways: async topics => { await call('interests.setAlways', topics) },
     },
     sync: () => call('sync'),
     setOnline: online => call('setOnline', online),

@@ -543,3 +543,12 @@ export default { reduce(state, tx) { return { ok: true, state: invoke(tx.payload
     expect(tight.state).toEqual([0, 0])
   }, 120_000)
 })
+
+it('encodes only the visible slice of a binary field, using identical tagged base64 on every platform', () => {
+  for (const n of [0, 1, 2, 3, 511, 512, 32768, 65537]) {
+    const data = Uint8Array.from({ length:n+9 }, (_,i) => i % 251).subarray(3,n+3)
+    const wire = encodeLogWire(data)
+    expect(wire).toBe(JSON.stringify({ [n < 512 ? '$b' : '$B']: Buffer.from(data).toString('base64') }))
+    expect(decodeLogWire(wire)).toEqual(data)
+  }
+})

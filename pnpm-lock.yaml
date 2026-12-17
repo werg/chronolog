@@ -161,6 +161,9 @@ importers:
       '@chronolog/crypto':
         specifier: workspace:*
         version: link:../crypto
+      '@chronolog/prolly':
+        specifier: workspace:*
+        version: link:../prolly
 
   packages/materializer:
     dependencies:

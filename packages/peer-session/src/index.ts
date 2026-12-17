@@ -129,6 +129,34 @@ export * from './log-application.js'
 export { DEFAULT_REBASE_ON, MAX_REBASES, type LogRefusal } from './log-own-writes.js'
 export { overBudget, type SessionCostName, type SessionCostSnapshot, type SessionCosts } from './log-costs.js'
 export { DEFAULT_IDLE_PREFETCH_BUDGET, IDLE_PRIORITIES, MAX_IDLE_ALLOWANCE, type IdleHandle, type IdlePrefetchBudget, type IdlePriority } from './idle-prefetch.js'
+export {
+  TopicAffinityController,
+  factCommandTopics,
+  isAssertionOnlyFact,
+  peerInterestsMatch,
+  DEFAULT_BACKGROUND_FLUSH_MS,
+  DEFAULT_BACKGROUND_FOLD_MS,
+  MAX_INTEREST_TOPICS,
+  MAX_INTEREST_TOPIC_CHARS,
+  type TopicAffinityMode,
+  type TopicAffinityOptions,
+  type LogTopicInterestsApi,
+} from './log-topic-affinity.js'
+export {
+  createTopicGroup,
+  createOrderedSignalLane,
+  topicPresenceViewers,
+  type CreateTopicGroupOptions,
+  type OrderedSignalLane,
+  type OrderedSignalLaneOptions,
+  type TopicGroup,
+  type TopicGroupInterestsSurface,
+  type TopicGroupPresenceSurface,
+  type TopicGroupSession,
+  type TopicGroupSignalFrame,
+  type TopicGroupSignals,
+  type TopicGroupSignalsSurface,
+} from './log-topic-group.js'
 export { LogDemand, type DemandHooks, type DemandLease, type DemandTarget, type VerifyResult } from './log-demand.js'
 export { PREVIEW_MAX_BYTES, previewsOf, type LogPreview, type PreviewAttachment } from './log-previews.js'
 export { CONTENT_PROGRESS_INTERVAL_MS, type ContentProgress } from './log-content-progress.js'

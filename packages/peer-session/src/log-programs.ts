@@ -1,3 +1,4 @@
+import { TopicState, registerTopicMirror } from '@chronolog/kernel'
 /**
  * Pinned programs for the domain fold: a topic's on-log `bind` register names a content-addressed
  * ES module (QuickJS, with `chronolog:sqlite`, `chronolog:wasm`, `chronolog:cas` builtins and the
@@ -246,7 +247,9 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     }
   }
 
+  const instances = (binding.config as { instanceCommands?: unknown } | null)?.instanceCommands
   return {
+    ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
     hash: binding.programHash,
     parallel: derive === undefined,
     binding,
@@ -380,4 +383,20 @@ export class ModulePrograms {
 /** A stable id for a bound program used outside the fold (tests, diagnostics). */
 export function programLabel(binding: Pick<BindRegister, 'topic' | 'programHash'>): string {
   return `${binding.topic}@${bytesToHex(sha256Sync(new TextEncoder().encode(binding.programHash))).slice(0, 12)}`
+}
+
+
+/** A pinned query gets private copies on first access, including nested reads.
+ * Enumerating names alone does not materialize any topic payloads. */
+export function queryTopics(states: ReadonlyMap<string, unknown>): Record<string, unknown> {
+  const topics: Record<string, unknown> = {}
+  for (const name of states.keys()) {
+    if (states instanceof TopicState) registerTopicMirror(topics, name, states.raw(name))
+    Object.defineProperty(topics, name, { enumerable: true, configurable: true, get() {
+      const value = states.get(name)
+      Object.defineProperty(topics, name, { enumerable: true, configurable: true, writable: true, value })
+      return value
+    } })
+  }
+  return topics
 }

@@ -1,9 +1,9 @@
 import binaryen from 'binaryen'
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCounters, resetPerfCounters, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, perfCounters, resetPerfCounters, type CborValue } from '@chronolog/canonical'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
-import { runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
+import { runContinuationParts, runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
 import {
   instrumentWasmModule, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT,
 } from '../../materializer/src/wasm-sandbox.js'
@@ -189,6 +189,16 @@ describe('Layer 3 — portable continuation prototype', () => {
         entry: 'run', fuelPolicy: 'per-transition', maxFuel: 64, quantumFuel: schedule[quantum % schedule.length]!,
       }, checkpoint)
       if (outcome.status !== 'suspended') throw new Error('infinite counter returned')
+      if (quantum < 3) {
+        const parts = await runContinuationParts(program, {
+          entry: 'run', fuelPolicy: 'per-transition', maxFuel: 64, quantumFuel: schedule[quantum % schedule.length]!,
+        }, checkpoint)
+        if (parts.status !== 'suspended') throw Error('missing checkpoint parts')
+        expect(parts.row[9]).toBe(parts.memory)
+        expect(equalBytes(encodeCanonicalCbor(parts.row), outcome.checkpoint)).toBe(true)
+        expect(parts.quantumFuelUsed).toBe(outcome.quantumFuelUsed)
+        expect(parts.cumulativeFuelUsed).toBe(outcome.cumulativeFuelUsed)
+      }
       expect(outcome.quantumFuelUsed).toBeGreaterThan(0)
       expect(outcome.quantumFuelUsed).toBeLessThanOrEqual(64)
       expect(outcome.fuelUsed).toBe(outcome.quantumFuelUsed)

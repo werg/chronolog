@@ -1,3 +1,6 @@
+import { TopicPageMiss } from '@chronolog/kernel'
+import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
+import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { syncTrackedBinding } from './release-migration.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
@@ -38,7 +41,7 @@ import type { ContentAddressedStore } from '@chronolog/records'
 import { casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
-import { bindingDerivations, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
+import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type {
   DerivationAttestation,
@@ -109,7 +112,7 @@ import {
   copyFoldHeads,
 } from './log-session-branches.js'
 import {
-  type LogSessionDerivationsAccess,
+  type LogSessionDerivationsAccess, type PreparedFold, type AttestedFold,
   ingestClaims,
   claimAllowed,
   canIAttest,
@@ -150,7 +153,7 @@ import {
 import { type LogSessionNoticesAccess, subscribeNotices, unsubscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
 import { type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
-import { FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, stateDigest, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
+import { FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, type FoldWrite, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import {
   type LogPrincipalIdentity,
   type GroupLockbox,
@@ -434,7 +437,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
@@ -531,6 +534,15 @@ function bindAssertion(params: BindTopicParams): AuthorityAssertion {
   }
 }
 
+/** Uncommitted public commands. A scheduling hint only, never a proof or a fact. */
+export interface OperationHint {
+  readonly domain: string
+  readonly intentId: string
+  readonly commands: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
+  readonly assumes: readonly FactAssumption[]
+  readonly source: 'author' | 'peer'
+}
+
 export class LogSession {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
@@ -546,6 +558,17 @@ export class LogSession {
   readonly #idle: IdlePrefetcher | null = null
   /** Content requests in flight that someone waits on (not idle prefetch's own). */
   #demandReads = 0
+  #foreground = 0
+
+  get foregroundBusy(): boolean {
+    return this.#foreground > 0 || this.#demandReads > 0 || this.#folding.size > 0
+  }
+
+  async #requested<T>(work: () => Promise<T>): Promise<T> {
+    this.#foreground++
+    this.#idle?.preempt()
+    try { return await work() } finally { if (--this.#foreground === 0) this.#idle?.poke() }
+  }
   /** The request options of idle prefetch's own content requests. */
   readonly #idleRequests = new WeakSet<object>()
   /** Content the latest facts of each public topic name, newest last (`prefetch({ topic })`). */
@@ -647,9 +670,30 @@ export class LogSession {
   #claimBacklog: SignedFact[] | null = null
   #derivations: DerivationModule | null = null
 
+  // The first missing execution result can bring its siblings with it. Bound this
+  // index to recent public evidence and never traverse machine-memory trees.
+  readonly #claimGroups = new Map<string, readonly string[]>()
+
+  async #fetchClaimNodes(hashes: readonly string[]): Promise<void> {
+    const group = hashes.length > 0 && hashes.length < 24 ? this.#claimGroups.get(hashes[0]!) : undefined
+    if (group && hashes.every(h => group.includes(h))) {
+      const batch = [...new Set([...hashes, ...group])].slice(0, 24)
+      if (batch.length > hashes.length) {
+        try { await this.fetchContent(batch, undefined, { links: false }); return }
+        catch { /* An absent sibling must not block a required node. */ }
+      }
+    }
+    await this.fetchContent(hashes, undefined, { links: false })
+  }
+
   /** Index a fact's execution claims (kept until the derivation module loads). */
   #ingestClaims(fact: SignedFact, timeMs?: number): void {
     ingestClaims(this.#derivationAccess, fact, timeMs)
+    const group = resultRoots([fact])
+    if (group.length > 2) {
+      for (const hash of group) this.#claimGroups.set(hash, group)
+      while (this.#claimGroups.size > 1024) this.#claimGroups.delete(this.#claimGroups.keys().next().value!)
+    }
     // A claim for a step left pending here: the domain folds again from the fact that waits on it
     let drvHashes: string[] | null = null
     for (const [domain, tables] of this.#derivationTables) {
@@ -866,7 +910,7 @@ export class LogSession {
   /** The latest of `#derivationAnswers` for each descriptor (`#latestAnswer`). */
   readonly #latestAnswers = new Map<string, DerivationAnswer>()
   /** Only the exact preflight fact may contribute evidence. Simulations share the binding and its table. */
-  readonly #derivationUses = new Map<string, { factId: string; answers: Map<string, DerivationAnswer> }>()
+  readonly #derivationUses = new Map<string, { factId: string; answers: Map<string, DerivationAnswer>; tables: Map<string, DerivationTable> }>()
   /** Writes this device prepares that an abort may stop, by fact id (`attestDerivations`, `simulate`). */
   readonly #abortable = new Map<string, AbortSignal>()
   readonly #overturnedDomains = new Set<string>()
@@ -1215,6 +1259,10 @@ export class LogSession {
   #authorityView: LogAuthorityView | null = null
   readonly #modulePrograms: ModulePrograms | null
   readonly #deriveOptions: NonNullable<LogSessionOptions['modules']>['derive']
+  readonly #residentTopics?: ReadonlySet<string>
+  readonly interests: TopicAffinityController
+  readonly #deferredFoldDomains = new Set<string>()
+  #deferredFoldTimer: ReturnType<typeof setTimeout> | null = null
   readonly #store: LogSessionStore | null
   readonly #onBindings: (() => void) | undefined
 
@@ -1222,6 +1270,11 @@ export class LogSession {
     assertLogSessionOptions(options)
     this.logId = options.logId
     this.identity = options.identity
+    this.interests = new TopicAffinityController(options.topicAffinity)
+    this.interests.onChange(() => {
+      if (this.#closing !== null) return
+      if (this.#deferredFoldDomains.size > 0) void this.flushDeferredFolds().catch(() => undefined)
+    })
     this.#contentSources = options.contentSources ?? []
     this.#host = options.host === undefined ? null : meteredHost(options.host, this.#costs, request => {
       if (request !== undefined && this.#idleRequests.has(request)) return undefined
@@ -1239,6 +1292,7 @@ export class LogSession {
     this.#now = options.now ?? Date.now
     this.#computePool = options.computePool ?? null
     this.#finalityJets = options.finalityJets
+    if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
     if (this.#genesis !== null) {
       this.#store?.putGenesis(this.#genesis)
@@ -1278,7 +1332,7 @@ export class LogSession {
             applies: (factId: string | undefined): boolean => factId !== undefined && this.#othersFact(binding.domain, factId) &&
               !this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain)),
           } }),
-          fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
+          fetchClaimNodes: hashes => this.#fetchClaimNodes(hashes),
           builds: this.#buildsFor(binding.domain, binding.topic),
           fetchProgram: async ref => {
             const node = await modules.cas.get(ref.slice('cas:sha256-'.length), 'public')
@@ -1318,7 +1372,10 @@ export class LogSession {
               steps.set(a.keys.execKey, table)
             }
             const collector = this.#derivationUses.get(binding.domain)
-            if (collector !== undefined && collector.factId === factId) collector.answers.set(a.keys.execKey, a)
+            if (collector !== undefined && collector.factId === factId) {
+              collector.answers.set(a.keys.execKey, a)
+              collector.tables.set(a.keys.execKey, table)
+            }
             if (a.basis === 'executed' && this.#suppressPendingAttestations === 0 && factId !== undefined) {
               const key = JSON.stringify([binding.domain, a.keys.execKey])
               const shouldQueue = derive?.attest === true || derive?.attest === 'deferred' || this.#deferredAttestFacts.has(factId)
@@ -1415,12 +1472,21 @@ export class LogSession {
     }
   }
 
+  /** Enumerate active bindings without allocating or pinning a snapshot. */
+  topicNames(): string[] {
+    return [...this.#engines.values()].flatMap(engine => [...engine.topics])
+  }
+
+  /** State promised to synchronous raw readers and worker mirrors. */
+  mirrorsTopic(name: string): boolean { return this.#residentTopics?.has(name) ?? true }
+
   /** The domain a topic folds in: its on-log binding's, else the domain that lists it. */
   domainOfTopic(topic: string): string | undefined {
     const bound = this.#authorityView?.latest().registers.bindings.get(topic)
     if (bound !== undefined && this.#domainSpecs.has(bound.domain)) return bound.domain
     for (const [name, spec] of this.#domainSpecs) if (spec.topics.includes(topic)) return name
     for (const [name, engine] of this.#engines) if (engine.topics.has(topic)) return name
+    for (const [name, engine] of this.#engines) if (engine.instanceTemplate(topic)) return name
     return undefined
   }
 
@@ -1712,6 +1778,7 @@ export class LogSession {
         : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
       if (program === undefined) return { kind: 'pending', reason: 'topic-not-bound' } as const
       const read = this.#programReadContext(base.engine, throughMs)
+      await base.engine.hydrateTopics([topic])
       const state = hash !== undefined ? base.engine.getTopicState(topic) : structuredClone(latest!.initialState)
       if (hash === undefined) {
         read.topics[topic] = state
@@ -1759,6 +1826,11 @@ export class LogSession {
   close(): Promise<void> {
     if (this.#closing !== null) return this.#closing
     this.#idle?.close()
+    if (this.#deferredFoldTimer !== null) {
+      clearTimeout(this.#deferredFoldTimer)
+      this.#deferredFoldTimer = null
+    }
+    this.#deferredFoldDomains.clear()
     this.#closing = (async () => {
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
@@ -1780,6 +1852,7 @@ export class LogSession {
       this.#changeListeners.clear()
       this.#anchorListeners.clear()
       this.#peerFactListeners.clear()
+      this.#hintListeners.clear()
       this.#foreignSubscriptions.clear()
       this.#subscriptionsByGroup.clear()
       this.#derivationTables.clear()
@@ -2193,10 +2266,9 @@ export class LogSession {
     const domains = new Map<string, LogSessionSnapshot['domains'] extends ReadonlyMap<string, infer D> ? D : never>()
     const topicToDomain = new Map<string, string>()
     for (const [domain, engine] of [...this.#engines.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
-      const states = new Map<string, unknown>()
+      const states = engine.topicStates(true)
       const programs = new Map<string, ModuleProgram | undefined>()
-      for (const [topic, value] of engine.topicStates()) {
-        states.set(topic, value === undefined ? undefined : structuredClone(value))
+      for (const topic of states.keys()) {
         programs.set(topic, this.programOf(domain, topic))
         topicToDomain.set(topic, domain)
       }
@@ -2237,30 +2309,29 @@ export class LogSession {
     if (!captured) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     const program = captured.programs.get(topic)
     if (program === undefined) throw new Error(`SESSION_TOPIC_NOT_QUERYABLE:${topic}`)
-    const topics: Record<string, unknown> = {}
-    for (const [t, v] of captured.states) topics[t] = v === undefined ? undefined : structuredClone(v)
+    const topics = queryTopics(captured.states)
     // The programs the snapshot captured, so nested reads run the programs bound at the capture
     const topicPrograms = new Map<string, string>()
     for (const [t, p] of captured.programs) if (p !== undefined) topicPrograms.set(t, p.hash)
-    const state = captured.states.get(topic)
     // Retry a cold read against the pinned cut. Even read-ahead must use
     // this cut's roots and label, never the current domain's replacements.
     const source = { label: captured.label, topicStates: () => captured.states }
-    return this.#faultingIn(source, () => program.query(state === undefined ? undefined : structuredClone(state), input, {
+    return this.#requested(() => this.#faultingIn(source, () => program.query(captured.states.get(topic), input, {
       topics,
       topicPrograms,
       label: captured.label,
       authorityGrants: snapshot.authorityGrants,
       foldHeads: captured.foldHeads,
-    }))
+    })))
   }
 
   /** Read a topic through its program's `query(state, input, ctx)`. */
   async query(domain: string, topic: string, input: unknown): Promise<unknown> {
     this.#assertOpen()
+    if (this.#deferredFoldDomains.has(domain)) await this.flushDeferredFolds(domain)
     const engine = this.#engines.get(domain)
     if (!engine) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-    return this.#queryEngine(engine, topic, input)
+    return this.#requested(() => this.#queryEngine(engine, topic, input))
   }
 
   // ── Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch) ──
@@ -2283,7 +2354,7 @@ export class LogSession {
         if (host === null || this.#closing !== null) return
         await this.#fetchNodesInto(cas, host, hashes, null, { ...request, idle: true })
       },
-      busy: () => this.#demandReads > 0 || this.#folding.size > 0 || !visible(),
+      busy: () => this.foregroundBusy || !visible(),
       saveData: typeof saveData === 'function' ? saveData : saveData !== undefined ? () => saveData : deviceSavesData,
       ...(idle?.budget !== undefined ? { budget: idle.budget } : {}),
       ...(schedule !== undefined ? { schedule } : {}),
@@ -2333,8 +2404,17 @@ export class LogSession {
   /** A claimed answer of `topic` came with its claimers' working set: the pages its next resume reads may come while idle. */
   #idleAdvice(topic: string, table: DerivationTable, hotPages: string): void {
     if (this.#idle === null) return
+    if (this.#closing !== null) return
+    const prior = this.#recentAdvice.get(topic)
+    if (prior?.hotPages === hotPages && prior.table === table) return
+    this.#recentAdvice.delete(topic)
     this.#recentAdvice.set(topic, { hotPages, table })
-    this.#idleEnqueue({ key: `advice:${hotPages}`, priority: 'advice', run: fetch => table.prefetchAdvised(hotPages, h => fetch(h, { links: false })) })
+    while (this.#recentAdvice.size > IDLE_TOPICS) this.#recentAdvice.delete(this.#recentAdvice.keys().next().value!)
+    const domain = this.domainOfTopic(topic)
+    const active = (domain !== undefined && this.demand.observes(domain, topic)) ||
+      (this.interests.mode === 'focused' && this.interests.isInterested(topic))
+    const priority = active ? 'active' : 'advice'
+    this.#idle.enqueue({ key: `advice:${topic}`, priority, run: fetch => table.prefetchAdvised(hotPages, h => fetch(h, { links: false })) }, { replace: true })
   }
 
   /**
@@ -2713,34 +2793,47 @@ export class LogSession {
     const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
       ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
       : undefined
+    // Independent immutable uploads overlap. Only the last request names roots,
+    // after all prior batches have succeeded. Drain started work even on a CAS fault.
+    const pending: Promise<void>[] = []
+    const drain = async () => {
+      const results = await Promise.allSettled(pending.splice(0))
+      for (const r of results) if (r.status === 'rejected') throw r.reason
+    }
     const flush = async (last: boolean) => {
-      if (batch.length === 0 && !last) return
-      await this.#withHostClock(() => this.host!.putContent(this.#request('put_content', this.logId, {
-        nodes: batch,
-        roots: last ? [...roots] : [],
-        ...(guestCred !== undefined ? { credential: guestCred } : {}),
-      })))
-      sent += batch.length
+      if (last || pending.length === 3) await drain()
+      const nodes = batch
       batch = []
       bytes = 0; plainBytes = 0
-    }
-    // Bounded store reads, preserving traversal order, byte caps and the final root claim.
-    for (let at = 0; at < hashes.length; at += PUBLICATION_READS) {
-      const slice = hashes.slice(at, at + PUBLICATION_READS)
-      const bodies = await cas.getTransferBodies(slice, 'deflate-raw')
-      for (const [index, hash] of slice.entries()) {
-        const outcome = bodies[index]!
-        if (!outcome.ok) throw outcome.error
-        const got = outcome.value
-        if (got === null) throw new Error(`CONTENT_NOT_PUBLIC:${hash}`)
-        if (batch.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
-          plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES || batch.length >= 4096)) await flush(false)
-        batch.push({ hash, encoded: got.body, partition: 'public' })
-        bytes += got.body.byteLength
-        plainBytes += got.plainByteLength
+      const sentBatch = this.#withHostClock(() => host.putContent(this.#request('put_content', this.logId, {
+        nodes, roots: last ? [...roots] : [],
+        ...(guestCred !== undefined ? { credential: guestCred } : {}),
+      }))).then(() => { sent += nodes.length })
+      if (last) await sentBatch
+      else {
+        void sentBatch.catch(() => {}) // observed by drain, even if a read is slow
+        pending.push(sentBatch)
       }
     }
-    await flush(true)
+    try {
+      // Bounded store reads, preserving traversal order, byte caps and the final root claim.
+      for (let at = 0; at < hashes.length; at += PUBLICATION_READS) {
+        const slice = hashes.slice(at, at + PUBLICATION_READS)
+        const bodies = await cas.getTransferBodies(slice, 'deflate-raw')
+        for (const [index, hash] of slice.entries()) {
+          const outcome = bodies[index]!
+          if (!outcome.ok) throw outcome.error
+          const got = outcome.value
+          if (got === null) throw new Error(`CONTENT_NOT_PUBLIC:${hash}`)
+          if (batch.length > 0 && (bytes + got.body.byteLength > LOG_SERVICE_CONTENT_BATCH_BYTES ||
+            plainBytes + got.plainByteLength > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES || batch.length >= 4096)) await flush(false)
+          batch.push({ hash, encoded: got.body, partition: 'public' })
+          bytes += got.body.byteLength
+          plainBytes += got.plainByteLength
+        }
+      }
+      await flush(true)
+    } finally { await Promise.allSettled(pending) }
     // Closed under links: each node sent links only to nodes sent with it or held before
     for (const hash of hashes) this.#hostHolds.add(hash)
     return sent
@@ -3249,7 +3342,15 @@ export class LogSession {
     if (engine.label !== 'public') return []
     const queue = new Set<string>()
     const add = (hash: string) => { if (queue.size < 4096) queue.add(hash) }
-    for (const hash of contentResourceHashes([...engine.topicStates().values()])) add(hash)
+    // Lookahead must never fault unrelated fold pages into memory.
+    const states = engine.topicStates()
+    const known: unknown[] = []
+    for (const name of states.keys()) {
+      try { known.push(states.get(name)) } catch (error) {
+        if (!(error instanceof TopicPageMiss)) throw error
+      }
+    }
+    for (const hash of contentResourceHashes(known)) add(hash)
     for (const hash of queue) {
       const node = cas.getSyncView(hash, 'public')
       if (!node) continue
@@ -3686,6 +3787,7 @@ export class LogSession {
 
   #makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle {
     return {
+      reservedTopic: (name, position) => this.#authorityView?.reservedTopic(name, position) ?? false,
       can: (principalHex, action, resource, position) => {
         if (this.#authorityChecker) {
           return this.#authorityChecker(principalHex, action, resource, foreignImports)
@@ -3772,7 +3874,7 @@ export class LogSession {
     /** Every part's outcome, in order. */
     readonly provisionalOutcomes: readonly CommandOutcomeRecord[]
   }> {
-    return this.#whileOpen(() => authorCommand(this.#authoringAccess, { ...params, ...(params.target !== undefined ? { target: this.#homeTarget(params.target) } : {}) }))
+    return this.#whileOpen(() => this.#requested(() => authorCommand(this.#authoringAccess, { ...params, ...(params.target !== undefined ? { target: this.#homeTarget(params.target) } : {}) })))
   }
 
   /**
@@ -3811,7 +3913,7 @@ export class LogSession {
    * Under the caller's domain lock, fold `fact` on a copy of live state, recording only
    * requests actually executed here. An answer taken from another writer is theirs.
    */
-  #attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<Map<string, DerivationAnswer>> {
+  #attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold> {
     return attestDerivations(this.#derivationAccess, domain, fact, nowMs, signal)
   }
 
@@ -3880,6 +3982,7 @@ export class LogSession {
     const tried = new Set<string>()
     for (;;) {
       try { return await read() } catch (err) {
+        if (err instanceof TopicPageMiss) { await err.page.hydrate(); continue }
         const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly nodes?: unknown } : {}
         const hash = (rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE') && typeof rec.hash === 'string' ? rec.hash : null
         const cas = this.#modulePrograms?.options.cas
@@ -3910,8 +4013,7 @@ export class LogSession {
    * (`ProgramReadContext`), so nested reads and SQL `chronolog_*` functions answer alike.
    */
   #programReadContext(engine: DomainFoldEngine, authorityTimeMs = Number.MAX_SAFE_INTEGER): { label: string; topics: Record<string, unknown>; topicPrograms: Map<string, string>; authorityGrants: Readonly<Record<string, readonly string[]>> | undefined; foldHeads: DomainFoldHeads } {
-    const topics: Record<string, unknown> = {}
-    for (const [t, v] of engine.topicStates()) topics[t] = v
+    const topics = queryTopics(engine.topicStates())
     return {
       label: engine.label,
       topics,
@@ -4361,8 +4463,8 @@ export class LogSession {
 
   /** The domain record holding `topic`, if any. */
   #domainOfTopic(topic: string): DomainRecord | undefined {
-    for (const spec of this.#domainSpecs.values()) if (spec.topics.includes(topic)) return spec
-    return undefined
+    const domain = this.domainOfTopic(topic)
+    return domain === undefined ? undefined : this.#domainSpecs.get(domain)
   }
 
   #specOf(domain: string): DomainRecord | undefined {
@@ -5731,17 +5833,27 @@ export class LogSession {
       if (part.count === 0 && items.length === 0) return fresh()
       const engine = this.#freshEngine(domain)
       await this.#syncBindings(engine, domain, items[items.length - 1]?.t ?? base?.throughMs ?? 0, this.#modulePrograms, true)
-      engine.importState(part.state)
-      engine.restoreHistory(part)
+      const restored = await this.#store?.readFoldPart(domain, part, this.#residentTopics)
+      if (!restored) return null
+      engine.importState(restored.state)
+      engine.restoreHistory(restored)
       return engine
     }
     const settled = await engineAt(s, final.slice(0, s.count))
+    if (!settled) {
+      perfCount('session.fold-snapshot.discarded')
+      this.#store?.dropFoldSnapshot(domain)
+      return null
+    }
     let live: { engine: DomainFoldEngine; count: number } | undefined
     const l = snapshot.live
     // (Its digest names how many of its facts were final: a fact settled since then discards it too)
     if (l !== undefined && s.count === final.length && l.count <= provisional.length) {
       const items = [...final, ...provisional.slice(0, l.count)]
-      if (foldDigest(this.logId, domain, base, items, final.length, authority) === l.digest) live = { engine: await engineAt(l, items), count: l.count }
+      if (foldDigest(this.logId, domain, base, items, final.length, authority) === l.digest) {
+        const engine = await engineAt(l, items)
+        if (engine) live = { engine, count: l.count }
+      }
     }
     perfCount('session.fold-snapshot.restored')
     this.#restoreSteps(snapshot.steps)
@@ -5787,9 +5899,9 @@ export class LogSession {
       const liveDigest = standing ? foldDigest(this.logId, domain, base, held.items, settledItems.length, authority) : undefined
       const key = `${settledDigest} ${liveDigest ?? ''}`
       if (this.#foldSaved.get(domain) === key) continue
-      const part = (digest: string, engine: DomainFoldEngine, count: number): FoldSnapshotPart => {
-        const state = engine.exportState()
-        return { count, digest, stateDigest: stateDigest(state), state, outcomes: engine.listOutcomes() }
+      const part = (digest: string, engine: DomainFoldEngine, count: number): FoldWrite => {
+        const state = engine.exportState(true)
+        return { count, digest, state, outcomes: engine.listOutcomes() }
       }
       const settled = part(settledDigest, cached.engine, settledItems.length)
       const live = liveDigest === undefined ? undefined : part(liveDigest, held.engine, held.items.length - settledItems.length)
@@ -5915,18 +6027,57 @@ export class LogSession {
    * fold holds and that fold still stands: the same as a rebuild would fold it, without one.
    * Otherwise rebuild (from the furthest kept engine), returning null.
    */
-  async #appendLive(domain: string, fact: SignedFact, factId: string): Promise<ApplyBatchResult | null> {
+  async #appendLive(domain: string, fact: SignedFact, factId: string, prepared?: PreparedFold): Promise<ApplyBatchResult | null> {
+    if (this.#deferredFoldDomains.has(domain)) {
+      this.#deferredFoldDomains.delete(domain)
+      await this.#rebuildDomainEngineNow(domain)
+    }
     const held = this.#liveFolds.get(domain)
     const t = fact.authorTime ?? 0
     const last = held?.items[held.items.length - 1]
     const after = held !== undefined && (last === undefined || compareAuthored({ t, id: factId }, last) > 0)
+    // A pure assertion-only fact (e.g. a companion execution claim at the same authorTime as its
+    // family command) alters zero reducer state, outcomes, or topic heads. Inserting it directly
+    // at its canonical provisional position avoids a 50%-chance full domain rebuild on the writer.
+    if (!after && held !== undefined && !this.#interrupted.has(domain) && isAssertionOnlyFact(fact) &&
+        this.#liveStanding(domain, held) === held.items.length) {
+      let insertAt = held.items.length
+      while (insertAt > 0 && compareAuthored({ t, id: factId }, held.items[insertAt - 1]!) < 0) insertAt--
+      if (insertAt >= held.settled.applied) {
+        const items = [...held.items.slice(0, insertAt), { id: factId, t }, ...held.items.slice(insertAt)]
+        const kept = held.kept.filter(k => k.count <= insertAt)
+        this.#foldedHere.add(factId)
+        this.#keepLive(domain, held.engine, items, kept, held.settled)
+        this.#captureFold(domain)
+        const liveFold = this.#liveFold.get(domain) ?? { settled: [], settledCount: held.settled.applied, provisional: [] }
+        const provAt = Math.max(0, insertAt - held.settled.applied)
+        const provisional = [...liveFold.provisional.slice(0, provAt), fact, ...liveFold.provisional.slice(provAt)]
+        this.#liveFold.set(domain, { ...liveFold, provisional })
+        perfCount('session.live-fold.appended')
+        return { outcomes: [], statementFuelUsed: 0 }
+      }
+    }
     const resumed = after && !this.#interrupted.has(domain) ? this.#resumeLive(domain, [...held.items, { id: factId, t }], held.items.length) : null
     if (resumed === null || !resumed.whole) { await this.#rebuildDomainEngineNow(domain); return null }
-    const engine = held!.engine
+    let engine = held!.engine
     let result: ApplyBatchResult
     this.#folding.add(domain)
     this.#idle?.preempt()
-    try { result = await this.#foldRow(engine, domain, { id: factId, fact, t }, false, new Set()) }
+    try {
+      // The domain lock spans preparation and append. Only the exact final
+      // signed fact on the same live prefix can promote its isolated fold.
+      if (prepared && prepared.factId === factId && prepared.base === engine &&
+          prepared.authorityVersion === (this.#authorityView?.version ?? -1)) {
+        engine = prepared.engine
+        this.#engines.set(domain, engine)
+        this.#keptSteps.delete(factId)
+        this.#keptOutputs.delete(factId)
+        this.#foldedHere.add(factId)
+        this.#factSteps.set(factId, prepared.tables)
+        result = prepared.result
+        perfCount('session.live-fold.promoted')
+      } else result = await this.#foldRow(engine, domain, { id: factId, fact, t }, false, new Set())
+    }
     catch (err) {
       if (!(err instanceof FoldInterruptedError)) { this.#liveFolds.delete(domain); throw err }
       this.#setInterruption(domain, err)
@@ -6089,7 +6240,7 @@ export class LogSession {
           policy: { mode: 'claims-only', ...trusted },
           ...(derive?.processProofs !== undefined ? { processProofs: derive.processProofs } : {}),
           claims: hash => claims.claims(hash).filter(c => this.#claimAllowed(c)),
-          fetchClaimNodes: async hashes => { await this.fetchContent(hashes, undefined, { links: false }) },
+          fetchClaimNodes: hashes => this.#fetchClaimNodes(hashes),
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           recorded: execKey => this.#derivationAnswers.get(execKey),
@@ -6300,11 +6451,10 @@ export class LogSession {
       const tail = at.pending !== null ? { t: this.#knownFacts.get(domain)!.get(at.pending.factId)!.authorTime ?? 0, id: at.pending.factId } : rows[rows.length - 1]
       if (tail !== undefined && (last === null || compareAuthored(tail, last) > 0)) last = tail
       const engine = at.engine
-      const states = new Map<string, unknown>()
+      const states = engine.topicStates(true)
       const programs = new Map<string, ModuleProgram | undefined>()
       const lastOps = new Map<string, string>()
-      for (const [topic, value] of engine.topicStates()) {
-        states.set(topic, value === undefined ? undefined : structuredClone(value))
+      for (const topic of states.keys()) {
         const hash = engine.getBinding(topic)
         // The past program for the topic's binding (created by the fold, or now for a binding it reused)
         const binding = hash === undefined ? undefined : (past?.get(hash, domain) ?? this.#modulePrograms?.get(hash, domain))?.binding
@@ -6399,6 +6549,40 @@ export class LogSession {
   readonly #receivedEnvelopes = new Map<string, Map<string, StoredLogEntry>>()
   /** Envelopes peers sent, by inner fact id, so they can be passed on as received. */
   readonly #peerEnvelopes = new Map<string, Map<string, EncryptedFactEnvelope>>()
+  readonly #hintListeners = new Set<(hint: OperationHint) => void>()
+
+  onOperationHint(listener: (hint: OperationHint) => void): () => void {
+    this.#assertOpen()
+    this.#hintListeners.add(listener)
+    return () => this.#hintListeners.delete(listener)
+  }
+
+  receiveOperationHint(hint: Omit<OperationHint, 'source'>): void {
+    if (this.closed || !this.#domainSpecs.has(hint.domain) || domainLabel(this.#specOf(hint.domain)) !== 'public') return
+    const engine = this.getEngine(hint.domain)
+    const targets = new Set<string>()
+    for (const { topic } of hint.commands) {
+      // A launch may precede the child binding. Only use the known
+      // template's working set until the actual launch has folded.
+      const target = engine.topics.has(topic) ? topic : engine.instanceTemplate(topic)
+      if (!target || this.domainOfTopic(topic) !== hint.domain) return
+      targets.add(target)
+    }
+    if (hint.assumes.some(a => !engine.topics.has(a.topic) || engine.getTopicLastOp(a.topic) !== a.lastOpId)) return
+    // Only warm this replica's known working sets. No caller-supplied content
+    // reference, command, credential or result is executed or persisted.
+    if (this.#idle) for (const topic of targets) {
+      if (this.#recentAdvice.has(topic) || this.#recentContent.has(topic)) this.prefetch({ topic })
+    }
+    this.#emitHint({ ...hint, source: 'peer' })
+  }
+
+  #emitHint(hint: OperationHint): void {
+    for (const listener of this.#hintListeners) {
+      try { listener(hint) } catch { /* Speculation cannot affect the write. */ }
+    }
+  }
+
   readonly #peerFactListeners = new Set<(event: PeerFactEvent) => void>()
 
   /**
@@ -6552,6 +6736,11 @@ export class LogSession {
     return fact !== undefined && bytesToHex(fact.author) === this.identity.publicKeyHex
   }
 
+  peerResults(facts: readonly SignedFact[], budget: number): ResultNode[] {
+    const cas = this.#modulePrograms?.options.cas
+    return cas && budget > 0 ? packResults(cas, facts, budget) : []
+  }
+
   /**
    * The facts this device holds for `factIds` in `domain`: the signed facts of a public domain, the
    * envelopes of a private one (as received, else its own writes sealed under the newest epoch key
@@ -6599,8 +6788,8 @@ export class LogSession {
    * pass on each new fact. `from` names the link they came by (`PeerFactEvent.from`): the facts
    * are not sent back over it. A close called meanwhile waits for it.
    */
-  ingestPeerFacts(domain: string, facts: readonly SignedFact[], from?: object): Promise<PeerIngestResult> {
-    return this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerFactsNow(domain, facts, from)))
+  ingestPeerFacts(domain: string, facts: readonly SignedFact[], from?: object, results?: readonly ResultNode[]): Promise<PeerIngestResult> {
+    return this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerFactsNow(domain, facts, from, results)))
   }
 
   /** Run `run`, counted as running (`#startRunning`) from this call until it settles. */
@@ -6613,7 +6802,63 @@ export class LogSession {
     }
   }
 
-  async #ingestPeerFactsNow(domain: string, facts: readonly SignedFact[], from: object | undefined): Promise<PeerIngestResult> {
+  /** Command topics touched by stored fact `factId` in `domain` (`null` for encrypted envelopes or unknown facts). */
+  peerFactTopics(domain: string, factId: string): readonly string[] | null {
+    const spec = this.peerDomain(domain)
+    if (spec === undefined || domain === AUTHORITY_DOMAIN || domainLabel(spec) !== 'public') return null
+    const fact = this.#knownFacts.get(domain)?.get(factId)
+    if (fact === undefined) return null
+    return factCommandTopics(fact)
+  }
+
+  /** Schedule a coalesced sparing background fold for a domain whose new peer facts are outside active topic interests. */
+  #scheduleDeferredFold(domain: string): void {
+    this.#deferredFoldDomains.add(domain)
+    if (this.#deferredFoldTimer !== null || this.#closing !== null) return
+    const delay = this.interests.backgroundFoldMs
+    this.#deferredFoldTimer = setTimeout(() => {
+      this.#deferredFoldTimer = null
+      void this.flushDeferredFolds().catch(() => undefined)
+    }, delay)
+    ;(this.#deferredFoldTimer as { unref?: () => void }).unref?.()
+  }
+
+  /** Fold any peer facts deferred under focused topic affinity (immediately before queries, views, sync, or focus changes). */
+  async flushDeferredFolds(domain?: string): Promise<void> {
+    if (this.#closing !== null || this.#deferredFoldDomains.size === 0) return
+    const targets = domain !== undefined
+      ? (this.#deferredFoldDomains.has(domain) ? [domain] : [])
+      : [...this.#deferredFoldDomains]
+    if (targets.length === 0) return
+    for (const d of targets) this.#deferredFoldDomains.delete(d)
+    if (this.#deferredFoldDomains.size === 0 && this.#deferredFoldTimer !== null) {
+      clearTimeout(this.#deferredFoldTimer)
+      this.#deferredFoldTimer = null
+    }
+    for (const d of targets) {
+      if (this.#domainSpecs.has(d)) await this.#rebuildDomainEngine(d)
+    }
+  }
+
+  /** Whether a peer batch in `domain` only touches non-interested topics and can wait for the sparing background fold. */
+  #shouldDeferPeerFold(domain: string, added: readonly string[]): boolean {
+    if (this.interests.mode !== 'focused' || domain === AUTHORITY_DOMAIN || added.length === 0) return false
+    if (this.#pendingOutbox.some(item => item.domain === domain)) return false
+    const known = this.#knownFacts.get(domain)
+    if (known === undefined) return false
+    let sawCommand = false
+    for (const id of added) {
+      const fact = known.get(id)
+      if (fact === undefined) return false
+      const topics = factCommandTopics(fact)
+      if (topics.length === 0) continue
+      sawCommand = true
+      if (this.interests.matchesTopics(topics)) return false
+    }
+    return sawCommand
+  }
+
+  async #ingestPeerFactsNow(domain: string, facts: readonly SignedFact[], from: object | undefined, results?: readonly ResultNode[]): Promise<PeerIngestResult> {
     const spec = this.peerDomain(domain)
     if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
     if (this.#heldForCheckpoint.has(domain)) return { accepted: [], added: [], rejected: 0 }
@@ -6670,8 +6915,17 @@ export class LogSession {
       // A lockbox a link brought before the epoch it keys was on this device's authority
       await this.#openHeldPeerLockboxes()
     } else if (added.length > 0) {
-      await this.#rebuildDomainEngine(domain)
+      const cas = this.#modulePrograms?.options.cas
+      if (cas && results?.length) await takeResults(cas, added.map(id => known!.get(id)!), results)
+      // A link forwards verified facts independently of its local materialization.
+      // Only application change notifications wait for the fold.
       this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
+      if (this.#shouldDeferPeerFold(domain, added)) {
+        this.#scheduleDeferredFold(domain)
+      } else {
+        this.#deferredFoldDomains.delete(domain)
+        await this.#rebuildDomainEngine(domain)
+      }
     }
     return { accepted, added, rejected }
   }
@@ -6740,8 +6994,10 @@ export class LogSession {
       added.push(id)
     }
     if (added.length > 0) {
-      await this.#rebuildDomainEngine(domain)
+      // A link forwards verified facts independently of its local materialization.
+      // Only application change notifications wait for the fold.
       this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
+      await this.#rebuildDomainEngine(domain)
     }
     return { accepted, added, rejected }
   }
@@ -6759,7 +7015,10 @@ export class LogSession {
   reconcileWithHost(
     domain: string,
   ): Promise<{ readonly rounds: number; readonly downloaded: number; readonly hostMissingIds: readonly string[]; readonly complete: boolean }> {
-    return this.#whileOpen(() => reconcileWithHost(this.#reconcileAccess, domain))
+    return this.#whileOpen(async () => {
+      await this.flushDeferredFolds(domain)
+      return reconcileWithHost(this.#reconcileAccess, domain)
+    })
   }
 
   // --- Notifications: Subscribe, Epoch-Rotation Re-Register, View-Pinned Verification (§9) ---
@@ -6969,7 +7228,6 @@ export class LogSession {
       abortable: this.#abortable,
       fold: (...args) => this.#fold(...args),
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),
-      latestForeignCut: this.#latestForeignCut,
       pendingAttestations: this.#pendingAttestations,
       pendingBuildClaims: this.#pendingBuildClaims,
       domainSpecs: this.#domainSpecs,
@@ -7175,7 +7433,7 @@ export class LogSession {
       canIAttest: (...args) => this.#canIAttest(...args),
       attestDerivations: (...args) => this.#attestDerivations(...args),
       rebuildDomainEngineNow: domain => this.#rebuildDomainEngineNow(domain),
-      appendLive: (domain, fact, factId) => this.#appendLive(domain, fact, factId),
+      appendLive: (...args) => this.#appendLive(...args),
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
       actOnPending: domain => this.#actOnPending(domain),
@@ -7193,6 +7451,13 @@ export class LogSession {
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       pendingOutbox: this.#pendingOutbox,
       notifyChange: (...args) => this.#notifyChange(...args),
+      hintOperation: (domain, fact) => {
+        if (!this.#hintListeners.size || domainLabel(this.#specOf(domain)) !== 'public') return
+        const commands = fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
+        if (commands.length === 0 || commands.length > 16) return
+        this.#emitHint({ domain, intentId: computeIntentId(fact), commands: structuredClone(commands),
+          assumes: structuredClone(fact.assumes ?? []), source: 'author' })
+      },
       notifyAuthored: (domain, factIds) => {
         // A write dated above every quiet bound needs no verifier call (no statement can list it yet)
         for (const factId of factIds) {

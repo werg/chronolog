@@ -324,6 +324,10 @@ export class LogAuthorityView {
     return this.atTime(cutTimeMs).registers.isSealed(action, resource)
   }
 
+  reservedTopic(name: string, cutTimeMs: number): boolean {
+    return this.bindings(cutTimeMs).has(name) || this.#genesis.domains.some(d => d.topics.includes(name))
+  }
+
   bindings(cutTimeMs: number): ReadonlyMap<string, BindRegister> {
     return this.atTime(cutTimeMs).registers.bindings
   }

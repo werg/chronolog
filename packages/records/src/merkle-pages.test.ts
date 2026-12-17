@@ -248,3 +248,17 @@ describe('MerklePageFile (Phase 1 storage foundation)', () => {
     expect(reopened.readRange(70_000, 9)).toEqual(utf8('big pages'))
   })
 })
+
+it('compares a resident page without copying it, including dirty bytes and the EOF boundary', () => {
+  const file = new MerklePageFile({ dbRoot: null, cas: makeCas(), partition: 'public', onMissingCas: throwMissing })
+  const data = new Uint8Array(MERKLE_PAGE_SIZE).fill(42)
+  file.writeFrom(0, data)
+  file.writeFrom(data.length, data.subarray(0, 3))
+  const root = file.commit()
+  expect(file.matchesPage(0, data)).toBe(true)
+  expect(file.matchesPage(1, data.subarray(0, 3))).toBe(true)
+  expect(file.matchesPage(1, data)).toBe(false)
+  expect(file.commit()).toBe(root)
+  file.writeFrom(1, new Uint8Array([9]))
+  expect(file.matchesPage(0, data)).toBe(false)
+})

@@ -47,6 +47,30 @@ function harness(options: Partial<IdlePrefetcherOptions> & { bytesPerRequest?: n
 }
 
 describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
+  it('replaces stale advice for one topic without losing another topic or a newer request', async () => {
+    const h = harness()
+    const old = h.prefetcher.enqueue(h.job('tree/a', 'advice', 3))
+    h.prefetcher.enqueue(h.job('tree/b', 'advice'))
+    h.state.onRequest = () => {
+      h.state.onRequest = null
+      h.prefetcher.enqueue({ key: 'tree/a', priority: 'advice', run: fetch => fetch(['new']) }, { replace: true })
+      old.cancel()
+    }
+    await h.settle()
+    expect(h.requests).toEqual([['tree/a:0'], ['tree/b:0'], ['new']])
+  })
+
+  it('yields ongoing lookahead to an active working set between requests', async () => {
+    const h = harness()
+    h.prefetcher.enqueue(h.job('cold', 'content', 2))
+    h.state.onRequest = () => {
+      h.state.onRequest = null
+      h.prefetcher.enqueue(h.job('active', 'active'))
+    }
+    await h.settle(5000)
+    expect(h.requests.map(r => r[0])).toEqual(['cold:0', 'active:0', 'cold:0', 'cold:1'])
+  })
+
   it('runs what a page asked for first, then working sets, images, programs and recent content', async () => {
     const h = harness()
     for (const [key, priority] of [['c', 'content'], ['p', 'programs'], ['a', 'advice'], ['i', 'image'], ['e', 'explicit']] as const) {

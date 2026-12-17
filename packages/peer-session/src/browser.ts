@@ -30,5 +30,21 @@ export {
 } from '@chronolog/protocol/primitives'
 // A page's anchor-quorum finality policies, as `createLog`'s `finality` takes them (docs/FINALITY.md)
 export { DEFAULT_SETTLEMENT, resolveSettlement, notaryPolicy, committeePolicy, type SettlementPolicy, type ResolvedSettlement } from './log-anchors.js'
+export {
+  createTopicGroup,
+  createOrderedSignalLane,
+  topicPresenceViewers,
+  type CreateTopicGroupOptions,
+  type OrderedSignalLane,
+  type OrderedSignalLaneOptions,
+  type TopicGroup,
+  type TopicGroupInterestsSurface,
+  type TopicGroupPresenceSurface,
+  type TopicGroupSession,
+  type TopicGroupSignalFrame,
+  type TopicGroupSignals,
+  type TopicGroupSignalsSurface,
+} from './log-topic-group.js'
+export type { LogTopicInterestsApi, TopicAffinityMode, TopicAffinityOptions } from './log-topic-affinity.js'
 export * from './application-binding.js'
 

@@ -1,3 +1,4 @@
+import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
 import { bytesToHex, encodeCanonicalCbor, hashDomainSync, hexToBytes, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
@@ -90,6 +91,9 @@ interface TopicTrial {
 }
 
 export interface DomainProgram {
+  /** Commands the on-log binding permits to create a direct child using
+   * this same pinned reducer. The command still needs normal write standing. */
+  readonly instanceCommands?: readonly string[]
   /** A pure, reentrant reducer whose result can be discarded and retried.
    * Bindings with effectful hosts or derivation evidence must leave this off. */
   readonly parallel?: boolean
@@ -213,6 +217,8 @@ export interface ApplyBatchResult {
 }
 
 export interface AuthorityOracle {
+  /** An exact binding or genesis reservation in any domain outranks a template. */
+  reservedTopic?(name: string, position: number): boolean
   can(principalHex: string, action: string, resource: string, position: number): boolean
   isSealed(capability: string, resource: string, position: number): boolean
   fuelBudget(
@@ -566,7 +572,8 @@ export class DomainFoldEngine {
    */
   readonly #boundSince = new Map<string, number>()
   readonly #prefixBindings = new Map<string, string>() // topicPrefix -> default programHash for dynamic topics
-  readonly #state = new Map<string, unknown>()   // topic -> current topic state
+  #state = new TopicState()
+  #commitment = new FoldCommitment()
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
   readonly #authorLastOps = new Map<string, DomainAuthorHead>() // principal id hex -> its last accepted write
@@ -603,6 +610,7 @@ export class DomainFoldEngine {
 
   bindInitial(topic: string, programHash: string, initialState: unknown = {}): void {
     if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+    this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
     this.#state.set(topic, structuredClone(initialState))
   }
@@ -634,6 +642,17 @@ export class DomainFoldEngine {
     return bestProgram
   }
 
+  /** A root template owns exactly one level. A child cannot become a
+   * template itself, and an exact binding always takes precedence. */
+  instanceTemplate(topic: string): string | undefined {
+    const slash = topic.indexOf('/')
+    if (slash < 1 || this.topics.has(topic) || !/^[A-Za-z0-9._-]{1,64}$/u.test(topic.slice(slash + 1)) ||
+      ['.', '..'].includes(topic.slice(slash + 1))) return undefined
+    const name = topic.slice(0, slash)
+    const hash = this.#bindings.get(name)
+    return hash && this.#programs.get(hash)?.instanceCommands?.length ? name : undefined
+  }
+
   addPathSeal(seal: PathSealRule): void {
     this.#pathSeals.push(seal)
   }
@@ -648,6 +667,7 @@ export class DomainFoldEngine {
    */
   rebind(topic: string, programHash: string, initialState: unknown = {}): void {
     if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+    this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
     if (!this.#state.has(topic)) this.#state.set(topic, structuredClone(initialState))
   }
@@ -665,8 +685,8 @@ export class DomainFoldEngine {
   }
 
   /** Every topic's state, by name (shared values: callers must not change them). */
-  topicStates(): ReadonlyMap<string, unknown> {
-    return this.#state
+  topicStates(copyValues = false): ReadonlyMap<string, unknown> {
+    return this.#state.snapshot(copyValues)
   }
 
   getBinding(topic: string): string | undefined {
@@ -689,6 +709,18 @@ export class DomainFoldEngine {
   /** The program hash each bound topic runs (shared map: callers must not change it), as a write's `ctx.topicPrograms()` sees it. */
   topicPrograms(): ReadonlyMap<string, string> {
     return this.#bindings
+  }
+
+  /** A change token for subscribers. Comparing it never reads the page. */
+  topicIdentity(topic: string): unknown { return this.#state.raw(topic) }
+
+  async hydrateTopics(names: Iterable<string> = this.topics): Promise<void> {
+    const pending = new Set<TopicPage>()
+    for (const name of names) {
+      const value = this.#state.raw(name)
+      if (value instanceof TopicPage && !value.resident) pending.add(value)
+    }
+    await Promise.all([...pending].map(page => page.hydrate()))
   }
 
   getTopicState(topic: string): unknown {
@@ -721,9 +753,9 @@ export class DomainFoldEngine {
    * A checkpoint carries it (`importState` puts it into a fresh engine); outcomes of
    * the facts before it are history, not state, and stay out.
    */
-  exportState(): DomainFoldState {
+  exportState(localPages = false): DomainFoldState {
     const topics: Array<readonly [string, string | null, unknown]> = []
-    for (const topic of [...this.topics].sort()) topics.push([topic, this.#bindings.get(topic) ?? null, this.#state.get(topic) ?? null])
+    for (const topic of [...this.topics].sort()) topics.push([topic, this.#bindings.get(topic) ?? null, (localPages ? this.#state.raw(topic) : this.#state.get(topic)) ?? null])
     const byKey = ([a]: readonly [string, string], [b]: readonly [string, string]) => (a < b ? -1 : a > b ? 1 : 0)
     return {
       topics,
@@ -757,7 +789,8 @@ export class DomainFoldEngine {
 
   /** Put an exported state into this engine (its programs must be registered by the caller). */
   importState(state: DomainFoldState): void {
-    this.#state.clear()
+    this.#state = new TopicState()
+    this.#commitment = new FoldCommitment()
     this.#outcomes.clear()
     this.#lastOps.clear()
     this.#authorLastOps.clear()
@@ -774,25 +807,16 @@ export class DomainFoldEngine {
     for (const [topic, binding, value] of state.topics) {
       if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
       if (binding !== null) this.#bindings.set(topic, binding)
-      this.#state.set(topic, structuredClone(value))
+      this.#state.set(topic, value instanceof TopicPage ? value : structuredClone(value))
     }
     for (const [prefix, hash] of state.prefixBindings) this.#prefixBindings.set(prefix, hash)
     this.#settledHeight = state.settledHeight
   }
 
   computeStateRoot(): string {
-    const entries: Array<[string, string, unknown] | [string, string, unknown, string]> = []
-    for (const topic of [...this.topics].sort()) {
-      // A written topic commits its last write too: an assumption on it decides outcomes
-      const lastOp = this.#lastOps.get(topic)
-      const entry: [string, string, unknown] = [topic, this.#bindings.get(topic) ?? '', this.#state.get(topic) ?? null]
-      entries.push(lastOp === undefined ? entry : [...entry, lastOp])
-    }
-    // Author heads decide outcomes too (`ctx.authorLastOpId`): committed once any author wrote
-    const authors = this.#authorHeadEntries()
-    // So do the family facts folded as imports: each folds once (committed once any was)
-    const imported = [...this.#imported].sort()
-    return bytesToHex(sha256Sync(encodeKernelCbor(imported.length > 0 ? [entries, authors, imported] : authors.length === 0 ? entries : [entries, authors])))
+    return this.#commitment.root(this.topics, topic => [
+      this.#bindings.get(topic) ?? '', topicDigest(this.#state.raw(topic) ?? null), this.#lastOps.get(topic) ?? null,
+    ], this.#authorLastOps, this.#imported)
   }
 
   /**
@@ -1013,9 +1037,15 @@ export class DomainFoldEngine {
           }
 
           if (!this.topics.has(part.topic) && !stagedDynamicTopics.has(part.topic)) {
-            const matchedProgram = this.resolvePrefixBinding(part.topic)
+            const template = this.instanceTemplate(part.topic)
+            const matchedProgram = template === undefined ? this.resolvePrefixBinding(part.topic) : this.#bindings.get(template)
             if (matchedProgram !== undefined) {
-              if (!params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)) {
+              const allowed = template === undefined
+                ? params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)
+                : part.kind === 'command' && !params.authority.reservedTopic?.(part.topic, params.authorityPosition) &&
+                  effectiveTimeMs >= (this.#boundSince.get(template) ?? 0) &&
+                  this.#programs.get(matchedProgram)?.instanceCommands?.includes(part.command)
+              if (!allowed) {
                 stagedOutcomes.push({
                   factId,
                   partIndex,
@@ -1144,13 +1174,14 @@ export class DomainFoldEngine {
               if (this.isDefaultDomain && params.publicDefaultState && flowRulePermitsRead(this.label, 'public')) {
                 for (const [t, v] of params.publicDefaultState) out[t] = cloneTopicState(v)
               }
-              for (const t of this.topics) {
-                const value = getStagedState(t)
+              for (const t of stagedDynamicTopics.size ? [...this.topics, ...stagedDynamicTopics] : this.topics) {
+                const raw = stagedState.has(t) ? stagedState.get(t) : this.#state.raw(t)
+                if (!trial) registerTopicMirror(out, t, raw)
                 // Capture the immutable version now. Copy it once, only when
                 // accessed. Enumeration for serialization reads every value.
                 Object.defineProperty(out, t, { enumerable: true, configurable: true, get() {
                   trial?.reads.add(t)
-                  const copy = cloneTopicState(value)
+                  const copy = cloneTopicState(raw instanceof TopicPage ? raw.read() : raw)
                   Object.defineProperty(out, t, { value: copy, enumerable: true, configurable: true, writable: true })
                   return copy
                 } })
@@ -1163,7 +1194,7 @@ export class DomainFoldEngine {
             ...(account !== undefined ? { account } : {}),
             readTopic: targetTopic => {
               trial?.reads.add(targetTopic)
-              if (this.topics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
+              if (this.topics.has(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
               // Flow rule + domain isolation (§3.3, §3.4):
               // Non-default domains read ONLY their own topics; default private domains also read public default.
               if (this.isDefaultDomain && params.publicDefaultState?.has(targetTopic)) {
@@ -1286,9 +1317,20 @@ export class DomainFoldEngine {
             for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
             for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
             let wrote = false
-            for (const part of writing.parts) if (part.kind !== 'assertion' && part.kind !== 'import') { this.#lastOps.set(part.topic, factId); wrote = true }
-            if (wrote) this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
-            if (importedId !== null) this.#imported.add(importedId)
+            for (const part of writing.parts) {
+              if (part.kind === 'assertion' || part.kind === 'import') continue
+              this.#lastOps.set(part.topic, factId)
+              this.#commitment.topic(part.topic)
+              wrote = true
+            }
+            if (wrote) {
+              this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
+              this.#commitment.author(authorPrincipalIdHex)
+            }
+            if (importedId !== null) {
+              this.#imported.add(importedId)
+              this.#commitment.imported(importedId)
+            }
           }
           if (trial) trial.commit = commit
           else commit()
@@ -1311,6 +1353,19 @@ export class DomainFoldEngine {
         }
       } catch (err) {
         // Nothing of this fact was committed (its parts commit together, after the last one)
+        if (err instanceof TopicPageMiss) {
+          // No part has committed. A storage miss consumes no statement
+          // fuel and never becomes a deterministic rejection.
+          try {
+            await err.page.hydrate()
+            statementFuelUsed = fuelBefore
+            outcomes.length = outcomesBefore
+            factIndex--
+            continue
+          } catch (failure) {
+            throw interruptionOf(failure, factId, { facts: factIndex, outcomes: outcomes.slice(0, outcomesBefore), statementFuelUsed: fuelBefore })
+          }
+        }
         throw interruptionOf(err, factId, { facts: factIndex, outcomes: outcomes.slice(0, outcomesBefore), statementFuelUsed: fuelBefore })
       }
     }
@@ -1347,7 +1402,8 @@ export class DomainFoldEngine {
     for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
     for (const [topic, ms] of this.#boundSince) copy.#boundSince.set(topic, ms)
     for (const [prefix, hash] of this.#prefixBindings) copy.#prefixBindings.set(prefix, hash)
-    for (const [topic, state] of this.#state) copy.#state.set(topic, state)
+    copy.#state = this.#state.snapshot()
+    copy.#commitment = this.#commitment.clone()
     for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
     for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
     for (const [author, head] of this.#authorLastOps) copy.#authorLastOps.set(author, head)

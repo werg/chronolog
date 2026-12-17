@@ -169,12 +169,18 @@ interface Mirror {
   topicBindings: ReducerInvocationInput['topicBindings'] | undefined
 }
 
-function applyTopics(map: Map<string, JsonValue>, keys: readonly string[], wire: WireTopics): { readonly record: Record<string, JsonValue>; readonly keys: readonly string[] } {
+function applyTopics(map: Map<string, JsonValue>, keys: readonly string[], wire: WireTopics, host: HostReads): { readonly record: Record<string, JsonValue>; readonly keys: readonly string[] } {
   for (const name of wire.del) map.delete(name)
   for (const [name, value] of wire.set) map.set(name, value)
   const order = wire.keys ?? keys
   const record: Record<string, JsonValue> = {}
-  for (const name of order) record[name] = map.get(name)!
+  for (const name of order) {
+    // Bind this invocation to its own cut, even while another call updates
+    // the worker mirror. A cold key exists but is read only on demand.
+    Object.defineProperty(record, name, map.has(name)
+      ? { enumerable: true, value: map.get(name) }
+      : { enumerable: true, get: () => host.read({ kind: 'topicState', payload: { name } }) })
+  }
   return { record, keys: order }
 }
 
@@ -280,13 +286,13 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     if (wire.imports !== undefined) mirror.imports = wire.imports
     if (wire.builtins !== undefined) mirror.builtins = wire.builtins
     if (wire.topicBindings !== undefined) mirror.topicBindings = wire.topicBindings ?? undefined
-    const topics = applyTopics(mirror.topics, mirror.keys, wire.topics)
+    const hostReads = new HostReads(ask(id))
+    const topics = applyTopics(mirror.topics, mirror.keys, wire.topics, hostReads)
     mirror.keys = topics.keys
     const state = 'topic' in wire.state ? topics.record[wire.state.topic]! : wire.state.value
     // Proxies for the session callbacks the invocation offers; their answers last the whole call
     let hosted: Partial<ReducerInvocationInput> = {}
     if (wire.hostReads.length > 0) {
-      const hostReads = new HostReads(ask(id))
       for (const kind of wire.hostReads) {
         const proxy = (HOST_READ_PROXIES as Partial<Record<HostReadKind, (reads: HostReads) => Partial<ReducerInvocationInput>>>)[kind]
         if (proxy !== undefined) hosted = { ...hosted, ...proxy(hostReads) }

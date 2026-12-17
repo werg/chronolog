@@ -1,8 +1,10 @@
 import { perfCounters } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { DomainFoldEngine, decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { FoldPages } from './log-fold-pages.js'
+import { LOG_FOLD_SNAPSHOT_FORMAT, type LogFoldSnapshot, type FoldWrite } from './log-session-fold-snapshot.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
@@ -10,14 +12,14 @@ import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } 
 // A device keeps its own fold of each domain across reopen (log-session-fold-snapshot.ts): a reopen
 // folds only the facts after it, and a kept fold that no longer matches what is held is discarded.
 
-const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state) { return state } }'
+const COUNTER = 'export default { reduce(state, tx) { const n = (state && state.n) || 0; return { ok: true, state: { n: n + 1, last: tx.payload } } }, query(state, input, ctx) { return input?.topic ? ctx.topic(input.topic) : state } }'
 const SLACK = 1_000
 const FACTS = 40
 
 const reduces = () => perfCounters()['vm.reduce'] ?? 0
 const counter = (name: string) => perfCounters()[`session.fold-snapshot.${name}`] ?? 0
 
-async function page() {
+async function page(sibling = false) {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => Date.now() + clock.offsetMs
@@ -27,7 +29,7 @@ async function page() {
   const genesis = await createLog(host, {
     creator: owner,
     finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
-    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: sibling ? ['counter', 'other'] : ['counter'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -35,6 +37,7 @@ async function page() {
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 0 } })).ok).toBe(true)
+  if (sibling) expect((await setup.bindTopic({ domain: 'app', topic: 'other', module, initialState: { n: 9 } })).ok).toBe(true)
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
     await host.anchor()
@@ -42,7 +45,7 @@ async function page() {
     await host.anchor()
     for (const app of apps) { await app.sync(); await app.sync() }
   }
-  const open = (store: MemoryBytesStore, who = writer) => LogApplicationSession.open({ genesis, identity: who, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+  const open = (store: MemoryBytesStore, who = writer, residentTopics?: string[]) => LogApplicationSession.open({ ...(residentTopics && { residentTopics }), genesis, identity: who, host, store, syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
   return { open, settle, owner }
 }
 
@@ -61,6 +64,40 @@ function foldOf(app: LogApplicationSession) {
 }
 
 describe('a device keeps its own fold across reopen', () => {
+  it('reopens a live domain by digest, shares the first demand read and preserves a pinned cut across a write', async () => {
+    const { open } = await page(true)
+    const store = new MemoryBytesStore()
+    const first = await open(store)
+    await first.sync()
+    await first.write('counter', 'inc', { i: 1 })
+    await first.write('other', 'inc', { i: 2 })
+    await first.sync()
+    const root = first.session.computeStateRoot()
+    await first.close()
+    const reads: string[] = []
+    const get = store.get.bind(store)
+    store.get = async key => {
+      const bytes = await get(key)
+      if (key.startsWith('fold-pages/') && bytes && !Array.isArray(decodeKernelCbor(bytes))) reads.push(key)
+      return bytes
+    }
+    const app = await open(store, undefined, [])
+    try {
+      const cut = await app.readView()
+      expect(app.session.computeStateRoot()).toBe(root)
+      expect(reads).toEqual([])
+      const pair = await Promise.all([cut.query('counter'), app.query('counter', null)])
+      expect(pair).toEqual([{ n: 1, last: { i: 1 } }, { n: 1, last: { i: 1 } }])
+      expect(reads).toHaveLength(1)
+      expect(await cut.query('counter', {topic:'other'})).toMatchObject({ n: 10 })
+      expect(reads).toHaveLength(2)
+      await app.write('other', 'inc', { i: 3 })
+      expect(await cut.query('other')).toMatchObject({ n: 10 })
+      expect(await app.query('other', null)).toMatchObject({ n: 11 })
+      cut.release()
+    } finally { await app.close() }
+  }, 60_000)
+
   for (const settled of [true, false]) {
     it(`reopens ${settled ? 'final' : 'provisional'} facts without folding them again: the same state, outcomes and history as a refold`, async () => {
       const { open, settle } = await page()
@@ -110,6 +147,15 @@ describe('a device keeps its own fold across reopen', () => {
     const keptKey = keys.find(k => k.endsWith('/fs/app'))!
     expect(keptKey).toBeDefined()
 
+    const pages = keys.filter(k => k.startsWith('fold-pages/'))
+    expect(pages.length).toBeGreaterThan(0)
+    const pageReads: string[] = []
+    const get = store.get.bind(store)
+    store.get = key => {
+      if (key.startsWith('fold-pages/')) pageReads.push(key)
+      return get(key)
+    }
+
     // One stored fact goes missing (a torn write, a cleared record): the kept fold covers a fact not held
     const factKeys = keys.filter(k => /\/f\/app\//u.test(k))
     expect(factKeys.length).toBe(FACTS)
@@ -122,6 +168,7 @@ describe('a device keeps its own fold across reopen', () => {
     const discardedBefore = counter('discarded'), reducesBefore = reduces()
     const short = await open(store)
     expect(counter('discarded') - discardedBefore).toBe(1)
+    expect(pageReads).toEqual([])
     expect(reduces() - reducesBefore).toBe(FACTS - 1)
     expect((await short.query<{ n: number }>('counter', null)).n).toBe(FACTS - 1)
     await short.close()
@@ -144,6 +191,47 @@ describe('a device keeps its own fold across reopen', () => {
     expect(foldOf(repaired)).toEqual(foldOf(refolded))
     for (const s of [repaired, refolded]) await s.close()
   }, 120_000)
+
+  it('writes only new topic pages, preserves the last published cut on interruption and detects page corruption', async () => {
+    const store = new MemoryBytesStore()
+    const pages = new FoldPages('log', 'app')
+    const untouched = { data: 'untouched' }
+    const cut = (n: number): LogFoldSnapshot<FoldWrite> => ({
+      format: LOG_FOLD_SNAPSHOT_FORMAT, logId: 'log', domain: 'app',
+      settled: { count: n, digest: String(n), outcomes: [], state: {
+        topics: [['a', null, { n }], ['b', null, untouched]], prefixBindings: [], settledHeight: n,
+        lastOps: [], authorLastOps: [],
+      } },
+    })
+    const writes: number[] = []
+    const put = store.put.bind(store)
+    store.put = (key, bytes) => {
+      if (key.startsWith('fold-pages/')) writes.push(1)
+      return put(key, bytes)
+    }
+    const putMany = store.putMany.bind(store)
+    store.putMany = entries => { writes.push(entries.length); return putMany(entries) }
+    await pages.stage(cut(1))(store, 'head')
+    await pages.stage(cut(2))(store, 'head')
+    expect(writes).toEqual([2, 1])
+    expect(await store.keys('fold-pages/')).toHaveLength(2)
+    const previous = (await store.get('head'))!
+    store.put = (key, bytes) => key === 'head' ? Promise.reject(new Error('interrupted')) : put(key, bytes)
+    await expect(pages.stage(cut(3))(store, 'head')).rejects.toThrow('interrupted')
+    expect(await store.get('head')).toEqual(previous)
+    const manifest = decodeKernelCbor(previous) as LogFoldSnapshot
+    const reopened = new FoldPages('log', 'app')
+    expect(await reopened.read(store, manifest.settled)).toEqual(cut(2).settled)
+    const key = 'fold-pages/log/app/' + manifest.settled.state.topics[0]![2]
+    const cold = await reopened.read(store, manifest.settled, new Set())
+    const engine = new DomainFoldEngine({ domain:'app', label:'public', isDefaultDomain:true, topics:['a','b'], logId:'log' })
+    engine.importState(cold!.state)
+    await put(key, encodeKernelCbor({ n: 99 }))
+    await expect(engine.hydrateTopics(['a'])).rejects.toThrow('FOLD_PAGE_CORRUPT')
+    await engine.hydrateTopics(['b'])
+    expect(engine.getTopicState('b')).toEqual(untouched)
+    expect(await reopened.read(store, manifest.settled)).toBeNull()
+  })
 
   it('keeps the fold of a short history too: a reopen of an unchanged 5-fact domain runs no reducer', async () => {
     const { open } = await page()

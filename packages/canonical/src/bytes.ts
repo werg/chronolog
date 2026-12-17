@@ -134,7 +134,14 @@ for (let i = 0; i < 64; i++) base64Values[BASE64_ALPHABET.charCodeAt(i)] = i
 for (const [alias, i] of [['-', 62], ['_', 63]] as const) base64Values[alias.charCodeAt(0)] = i
 
 /** Standard padded base64 (RFC 4648 §4), identical on every platform (no `Buffer`/`btoa`). */
+const encode64 = (Uint8Array.prototype as Uint8Array & { toBase64?: (this: Uint8Array) => string }).toBase64
+const nativeBuffer = (globalThis as { Buffer?: {
+  from(buffer: ArrayBufferLike, offset: number, length: number): { toString(encoding: 'base64'): string }
+} }).Buffer
+
 export function bytesToBase64(value: Uint8Array): string {
+  if (encode64) return encode64.call(value)
+  if (nativeBuffer) return nativeBuffer.from(value.buffer, value.byteOffset, value.byteLength).toString('base64')
   const parts: string[] = []
   let chunk = ''
   const len = value.length

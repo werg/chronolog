@@ -1,5 +1,6 @@
 import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
-import type { LogFoldSnapshot } from './log-session-fold-snapshot.js'
+import { FoldPages } from './log-fold-pages.js'
+import type { FoldSnapshotPart, FoldWrite, LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
@@ -73,6 +74,8 @@ export interface LoadedSessionState {
 export class LogSessionStore {
   readonly #store: BytesStore
   readonly #prefix: string
+  readonly #logId: string
+  readonly #pages = new Map<string, FoldPages>()
   #chain: Promise<void> = Promise.resolve()
   #failure: unknown = null
   #outboxSeq = 0
@@ -80,6 +83,7 @@ export class LogSessionStore {
   constructor(store: BytesStore, logId: string) {
     if (store.iteratePrefix === undefined) throw new Error('LOG_SESSION_STORE: the store must iterate prefixes')
     this.#store = store
+    this.#logId = logId
     this.#prefix = `ls/${logId}/`
   }
 
@@ -175,9 +179,26 @@ export class LogSessionStore {
   /** The checkpoint this device offers peers for `domain`, replacing the one before. */
   putPeerCheckpoint(domain: string, checkpoint: LogCheckpoint): void { this.#put(`po/${seg(domain)}`, checkpoint) }
 
-  /** This device's own fold of a domain, replacing the one before. */
-  putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot): void { this.#put(`fs/${seg(domain)}`, snapshot) }
-  dropFoldSnapshot(domain: string): void { this.#del(`fs/${seg(domain)}`) }
+  #foldPages(domain: string): FoldPages {
+    let pages = this.#pages.get(domain)
+    if (!pages) this.#pages.set(domain, pages = new FoldPages(this.#logId, domain))
+    return pages
+  }
+
+  putFoldSnapshot(domain: string, snapshot: LogFoldSnapshot<FoldWrite>): void {
+    const publish = this.#foldPages(domain).stage(snapshot)
+    this.#write(() => publish(this.#store, this.#prefix + `fs/${seg(domain)}`))
+  }
+
+  readFoldPart(domain: string, part: FoldSnapshotPart, resident?: ReadonlySet<string>): Promise<FoldWrite | null> {
+    return this.#foldPages(domain).read(this.#store, part, resident)
+  }
+
+  dropFoldSnapshot(domain: string): void {
+    this.#del(`fs/${seg(domain)}`)
+    const retired = this.#foldPages(domain).drop()
+    this.#write(() => this.#foldPages(domain).retire(this.#store, retired))
+  }
 
   /** An entry as received (a private domain's envelope, an authority fact), keyed by its id. */
   putReceived(entry: StoredLogEntry): void {

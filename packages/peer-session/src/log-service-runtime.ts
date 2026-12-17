@@ -3117,6 +3117,9 @@ export class LogService {
       if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
       for (const n of nodes) this.#put(LogStoreKeys.content(request.logId, n.hash), 1, this.#casStore)
       await this.#retain(request.logId, rootHashes)
+      // Check whether each explicitly retained root already has its full graph stored; if so,
+      // record `contentComplete` immediately so `holdsContent` reports it without waiting for a fact.
+      for (const r of rootHashes) await this.#absentContent(request.logId, [r])
       return { stored: nodes.length }
     })
   }
