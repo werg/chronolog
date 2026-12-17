@@ -26,8 +26,8 @@ export interface WasiRunJob {
   readonly partition: CasPartition
   readonly drvHash?: string
   readonly auditMode?: boolean
-  /** The process-proof verifier for `chronolog_proc.zk_verify` (its bytes and modules are copied to the worker). */
-  readonly zkVerifier?: WasiProcessVerifierSource
+  /** The process-proof verifier for `chronolog_proc.zk_verify` (loaded lazily on first `zk_verify`). */
+  readonly zkVerifier?: WasiProcessVerifierSource | (() => Promise<WasiProcessVerifierSource>)
   readonly queryTopic?: ProcTopicQueryFn
 }
 
@@ -38,20 +38,22 @@ export interface WasiRunLane {
   /** Run `job` where `signal` stops it: it rejects with the signal's reason, at once, on abort. */
   run(job: WasiRunJob, signal: AbortSignal): Promise<WasiRunResult>
   /** Pre-spawn the idle worker so the first run does not pay worker boot/module-load latency. */
-  warm?(): void
+  warm?(): void | Promise<void>
   /** Terminate the idle worker (runs in progress go on; their workers end with them). */
   close(): void
 }
 
 type ToRunWorker =
-  | { readonly t: 'run'; readonly job: Omit<WasiRunJob, 'cas' | 'queryTopic'>; readonly queries: boolean; readonly sweepEpoch: bigint }
+  | { readonly t: 'run'; readonly job: Omit<WasiRunJob, 'cas' | 'queryTopic' | 'zkVerifier'>; readonly queries: boolean; readonly hasZkVerifier: boolean; readonly verifierId: number; readonly storeId: number; readonly sweepEpoch: bigint }
   | { readonly t: 'cas'; readonly rid: number; readonly values: readonly (Uint8Array | null)[] }
   | { readonly t: 'answer'; readonly rid: number; readonly answer?: unknown; readonly error?: string }
+  | { readonly t: 'zk-verifier'; readonly rid: number; readonly source?: WasiProcessVerifierSource; readonly error?: string }
 
 type FromRunWorker =
   | { readonly t: 'ready' }
   | { readonly t: 'get'; readonly rid: number; readonly keys: readonly string[] }
   | { readonly t: 'query'; readonly rid: number; readonly topic: string; readonly query: JsonValue }
+  | { readonly t: 'zk-verifier'; readonly rid: number }
   | { readonly t: 'done'; readonly writes: readonly BytesStoreEntry[]; readonly value?: WasiRunResult; readonly error?: WireError }
 
 const MAX_LANE_CAS_CACHE_BYTES = 32 * 1024 * 1024
@@ -66,10 +68,12 @@ const PUBLIC_CAS_KEY = /^cas\/pub\/[0-9a-f]{64}$/u
 class LaneCasCache {
   readonly #map = new Map<string, Uint8Array>()
   #bytes = 0
+  #storeId = -1
   #sweepEpoch = -1n
 
-  syncEpoch(epoch: bigint): void {
-    if (epoch !== this.#sweepEpoch) {
+  syncEpoch(storeId: number, epoch: bigint): void {
+    if (storeId !== this.#storeId || epoch !== this.#sweepEpoch) {
+      this.#storeId = storeId
       this.#map.clear()
       this.#bytes = 0
       this.#sweepEpoch = epoch
@@ -151,11 +155,28 @@ class LaneStore implements BytesStore {
 export function serveWasiRunWorker(port: ReducerWorkerPort): void {
   const pending = new Map<number, (message: ToRunWorker) => void>()
   const casCache = new LaneCasCache()
+  let verifierId = 0
+  let cachedZkVerifier: Promise<WasiProcessVerifierSource> | undefined
   let nextRid = 0
   const ask = (message: FromRunWorker & { readonly rid: number }): Promise<ToRunWorker> =>
     new Promise(resolve => { pending.set(message.rid, resolve); port.postMessage(message) })
+  const loadZkVerifier = (): Promise<WasiProcessVerifierSource> => {
+    if (cachedZkVerifier !== undefined) return cachedZkVerifier
+    const req = cachedZkVerifier = ask({ t: 'zk-verifier', rid: ++nextRid }).then(reply => {
+      if (reply.t !== 'zk-verifier' || reply.source === undefined) {
+        throw new Error(reply.t === 'zk-verifier' && reply.error !== undefined ? reply.error : 'WASI_RUN_LANE_ZK_VERIFIER')
+      }
+      return reply.source
+    })
+    req.catch(() => { if (cachedZkVerifier === req) cachedZkVerifier = undefined })
+    return req
+  }
   const run = async (message: Extract<ToRunWorker, { t: 'run' }>): Promise<FromRunWorker> => {
-    casCache.syncEpoch(message.sweepEpoch)
+    casCache.syncEpoch(message.storeId, message.sweepEpoch)
+    if (verifierId !== message.verifierId) {
+      cachedZkVerifier = undefined
+      verifierId = message.verifierId
+    }
     const store = new LaneStore(async keys => {
       const reply = await ask({ t: 'get', rid: ++nextRid, keys })
       return reply.t === 'cas' ? reply.values : keys.map(() => null)
@@ -169,7 +190,12 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
     } : undefined
     const batch = cas.beginBatch()
     try {
-      const value = await executeWasiProcV3({ ...message.job, cas, ...(queryTopic !== undefined ? { queryTopic } : {}) })
+      const value = await executeWasiProcV3({
+        ...message.job,
+        cas,
+        ...(queryTopic !== undefined ? { queryTopic } : {}),
+        ...(message.hasZkVerifier ? { zkVerifier: loadZkVerifier } : {}),
+      })
       await cas.flushBatch(batch)
       await cas.looseSettled
       for (const entry of store.writes) casCache.set(entry.key, entry.value)
@@ -197,6 +223,7 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
 interface LaneWorker {
   readonly endpoint: ReducerWorkerEndpoint
   readonly ready: Promise<void>
+  readonly rejectStartup: (error: Error) => void
   /** Where the current run's messages go (none while idle). */
   serve: ((message: FromRunWorker) => void) | null
   /** Fails the current run when the worker dies. */
@@ -211,14 +238,31 @@ interface LaneWorker {
  */
 export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLane {
   let idle: LaneWorker | null = null
+  let generation = 0
+  // Sweep epochs are local to a store. A shared lane must not make a public
+  // body available in a different store that never received it.
+  const identities = new WeakMap<object, number>()
+  let nextId = 0
+  const identity = (source: object): number => {
+    const known = identities.get(source)
+    if (known !== undefined) return known
+    const id = ++nextId
+    identities.set(source, id)
+    return id
+  }
   const start = (): LaneWorker => {
     const endpoint = spawn()
     let ready!: () => void
-    const worker: LaneWorker = { endpoint, ready: new Promise(resolve => { ready = resolve }), serve: null, fail: null, dead: false }
+    let rejectStartup!: (error: Error) => void
+    const startup = new Promise<void>((resolve, reject) => { ready = resolve; rejectStartup = reject })
+    const worker: LaneWorker = { endpoint, ready: startup, rejectStartup, serve: null, fail: null, dead: false }
     endpoint.onError?.(error => {
+      if (worker.dead) return
       worker.dead = true
       if (idle === worker) idle = null
-      worker.fail?.(new Error(`WASI_RUN_LANE_FAILED: ${error.message}`))
+      const failure = new Error(`WASI_RUN_LANE_FAILED: ${error.message}`, { cause: error })
+      worker.rejectStartup(failure)
+      worker.fail?.(failure)
     })
     endpoint.onMessage(raw => {
       const message = raw as FromRunWorker
@@ -229,6 +273,7 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
   }
   const end = (worker: LaneWorker): void => {
     worker.dead = true
+    worker.rejectStartup(new DOMException('Run worker stopped', 'AbortError'))
     worker.endpoint.setBusy?.(false)
     try { void Promise.resolve(worker.endpoint.terminate()).catch(() => undefined) } catch { /* already gone */ }
   }
@@ -243,7 +288,8 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
   return {
     run(job, signal) {
       signal.throwIfAborted()
-      const { cas, queryTopic, ...rest } = job
+      const { cas, queryTopic, zkVerifier, ...rest } = job
+      const startedIn = generation
       const worker = idle ?? start()
       idle = null
       worker.endpoint.setBusy?.(true)
@@ -253,25 +299,25 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
           if (finished) return
           finished = true
           signal.removeEventListener('abort', onAbort)
-          if (keep) release(worker)
+          if (keep && startedIn === generation) release(worker)
           else end(worker)
           outcome()
         }
         // The run stops where it is: its worker ends, and with it all the run computed.
         const onAbort = (): void => { settle(() => { reject(signal.reason) }, false) }
         signal.addEventListener('abort', onAbort, { once: true })
-        worker.fail = error => { settle(() => { reject(error) }, false) }
-        if (worker.dead) { worker.fail(new Error('WASI_RUN_LANE_FAILED: worker gone')); return }
+        const fail = (error: unknown): void => { settle(() => { reject(error) }, false) }
+        worker.fail = fail
         worker.serve = message => {
           if (finished) return
           if (message.t === 'get') {
             void (async () => {
               const values = await Promise.all(message.keys.map(key => {
                 const parsed = parseCasStoreKey(key)
-                return parsed === null ? Promise.resolve(null) : cas.getRaw(parsed.hash, parsed.partition).catch(() => null)
+                return parsed === null ? Promise.resolve(null) : cas.getRaw(parsed.hash, parsed.partition)
               }))
               if (!finished) worker.endpoint.postMessage({ t: 'cas', rid: message.rid, values } satisfies ToRunWorker)
-            })()
+            })().catch(fail)
           } else if (message.t === 'query') {
             void (async () => {
               let reply: ToRunWorker
@@ -281,7 +327,20 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
                 reply = { t: 'answer', rid: message.rid, error: error instanceof Error ? error.message : String(error) }
               }
               if (!finished) worker.endpoint.postMessage(reply)
-            })()
+            })().catch(fail)
+          } else if (message.t === 'zk-verifier') {
+            void (async () => {
+              let reply: ToRunWorker
+              try {
+                const source = typeof zkVerifier === 'function' ? await zkVerifier() : zkVerifier
+                reply = source !== undefined
+                  ? { t: 'zk-verifier', rid: message.rid, source }
+                  : { t: 'zk-verifier', rid: message.rid, error: 'WASI_RUN_LANE_ZK_VERIFIER_UNAVAILABLE' }
+              } catch (error) {
+                reply = { t: 'zk-verifier', rid: message.rid, error: error instanceof Error ? error.message : String(error) }
+              }
+              if (!finished) worker.endpoint.postMessage(reply)
+            })().catch(fail)
           } else if (message.t === 'done') {
             void (async () => {
               // What the run wrote reaches the session's store in one batched transaction before its answer.
@@ -295,18 +354,26 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
                 if (message.value !== undefined) resolve(message.value)
                 else reject(fromWireError(message.error ?? { kind: 'error', name: 'Error', message: 'WASI_RUN_LANE_FAILED' }))
               }, true)
-            })().catch((error: unknown) => { settle(() => { reject(error) }, false) })
+            })().catch(fail)
           }
         }
         void worker.ready.then(() => {
-          if (!finished) worker.endpoint.postMessage({ t: 'run', job: rest, queries: queryTopic !== undefined, sweepEpoch: cas.sweepEpoch } satisfies ToRunWorker)
-        })
+          if (!finished) worker.endpoint.postMessage({ t: 'run', job: rest, queries: queryTopic !== undefined, hasZkVerifier: zkVerifier !== undefined,
+            verifierId: zkVerifier === undefined ? 0 : identity(zkVerifier), storeId: identity(cas), sweepEpoch: cas.sweepEpoch } satisfies ToRunWorker)
+        }).catch(fail)
       })
     },
     warm() {
-      if (idle === null) idle = start()
+      if (idle !== null) return idle.ready
+      const worker = start()
+      if (!worker.dead) {
+        worker.endpoint.setBusy?.(false)
+        idle = worker
+      }
+      return worker.ready
     },
     close() {
+      generation++
       const worker = idle
       idle = null
       if (worker !== null) end(worker)

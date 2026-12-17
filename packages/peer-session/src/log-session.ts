@@ -1,4 +1,4 @@
-import { TopicPageMiss } from '@chronolog/kernel'
+import { TopicPage, TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { syncTrackedBinding } from './release-migration.js'
@@ -8,7 +8,7 @@ import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenA
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
-import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
+import { registerCheckpointTopicPage, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
@@ -43,16 +43,19 @@ import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingPro
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
-import type {
-  DerivationAttestation,
-  DerivationClaimIndex,
-  DerivationTable,
-  DerivationAnswer,
-  ProgramBuilds,
-  ProgramBuildClaim,
-  WasmContinuationCompileOptions,
-  DerivationStep,
-  VerifyTally,
+import {
+  prefetchVfsDrive,
+  readWasiProcV3Descriptor,
+  wasiProcV3Packages,
+  type DerivationAttestation,
+  type DerivationClaimIndex,
+  type DerivationTable,
+  type DerivationAnswer,
+  type ProgramBuilds,
+  type ProgramBuildClaim,
+  type WasmContinuationCompileOptions,
+  type DerivationStep,
+  type VerifyTally,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
 import { IdlePrefetcher, contentRefsIn, deviceSavesData, pageVisible, type IdleHandle, type IdleJob } from './idle-prefetch.js'
@@ -1356,7 +1359,7 @@ export class LogSession {
           onAnswer: a => {
             this.#costs.add(a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps')
             // A process this replica follows by claims: its program may come while idle
-            if (a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(a.request.fn)
+            if (a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(binding.topic, a.request.fn)
             this.#derivationAnswers.set(a.keys.execKey, a)
             this.#latestAnswers.set(a.request.fn, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
@@ -2360,6 +2363,7 @@ export class LogSession {
       ...(schedule !== undefined ? { schedule } : {}),
       ...(idle?.storageFree !== undefined ? { storageFree: idle.storageFree } : {}),
       onBytes: bytes => this.#costs.add('idleFetchedBytes', bytes),
+      ...(idle?.onError !== undefined ? { onError: idle.onError } : {}),
       onPreempt: () => this.#costs.add('idlePreempted'),
     })
   }
@@ -2427,13 +2431,82 @@ export class LogSession {
     this.#idleEnqueue({ key: `image:${root}`, priority: 'image', allowance: memoryBytes + Math.ceil(memoryBytes / 64), run: fetch => fetch([root]) })
   }
 
-  /** A process this replica follows: its descriptor, then its program and packages in closure answers (never node by node). */
-  #idleProgram(descriptorRef: string): void {
+  /**
+   * Prefetch a WASI derivation's minimal cold-start working set while idle: its descriptor alone,
+   * its `program` closure (e.g. `chronolog-shell.wasm`), its `image` node + `/pkg/*` root
+   * manifests alone (never unused package bodies), and optionally a mounted VFS drive's Prolly
+   * index + direct directory dentries (never file bodies).
+   */
+  prefetchWasiDescriptor(target: {
+    readonly descriptorRef: string
+    readonly driveRoot?: string | null
+    readonly driveDirs?: readonly string[]
+    readonly priority?: 'idle' | 'explicit'
+  }): IdleHandle {
+    this.#assertOpen()
+    const idle = this.#idle
+    const cas = this.#modulePrograms?.options.cas
+    const h = CAS_REF_HEX.exec(target.descriptorRef)?.[1]
+    if (idle === null || cas === undefined || h === undefined) return { cancel: () => {} }
+    const driveHash = typeof target.driveRoot === 'string'
+      ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.driveRoot)?.[1] ?? null)
+      : null
+    const driveDirs = target.driveDirs ?? ['/']
+    const priority = target.priority === 'idle' ? 'programs' : 'explicit'
+    return idle.enqueue({
+      key: `wasi-desc:${h}:${driveHash ?? ''}`,
+      priority,
+      run: async fetch => {
+        if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
+        let desc: Awaited<ReturnType<typeof readWasiProcV3Descriptor>> | null
+        try { desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public') } catch { desc = null }
+        const tasks: Promise<unknown>[] = []
+        if (desc !== null) {
+          const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
+          if (progHash !== undefined && await cas.get(progHash, 'public') === null) {
+            tasks.push(fetch([progHash]))
+          }
+          if (desc.image !== undefined) {
+            const d = desc
+            const imgRef = desc.image
+            tasks.push((async () => {
+              const imgHash = CAS_REF_HEX.exec(imgRef)?.[1]
+              if (imgHash !== undefined && await cas.get(imgHash, 'public') === null) {
+                await fetch([imgHash], { links: false })
+              }
+              const pkgs = await wasiProcV3Packages(cas, d, 'public')
+              const pkgRoots: string[] = []
+              for (const ref of Object.values(pkgs)) {
+                const ph = typeof ref === 'string' ? CAS_REF_HEX.exec(ref)?.[1] : undefined
+                if (ph !== undefined && await cas.get(ph, 'public') === null) pkgRoots.push(ph)
+              }
+              if (pkgRoots.length > 0) await fetch(pkgRoots, { links: false })
+            })())
+          }
+        }
+        if (driveHash !== null) {
+          tasks.push(prefetchVfsDrive(cas, driveHash, driveDirs, (hashes, opts) => fetch(hashes, opts), 'public'))
+        }
+        await Promise.all(tasks)
+      },
+    })
+  }
+
+  /** A process this replica follows: its descriptor, then its program and package roots (never unused image bodies). */
+  #idleProgram(topic: string, descriptorRef: string): void {
+    if (this.interests.mode === 'focused' && !this.interests.isInterested(topic)) return
     const cas = this.#modulePrograms?.options.cas
     const h = CAS_REF_HEX.exec(descriptorRef)?.[1]
     if (cas === undefined || h === undefined) return
     this.#idleEnqueue({ key: `program:${h}`, priority: 'programs', run: async fetch => {
       if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
+      let desc: Awaited<ReturnType<typeof readWasiProcV3Descriptor>> | null
+      try { desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public') } catch { desc = null }
+      if (desc !== null) {
+        const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
+        if (progHash !== undefined && await cas.get(progHash, 'public') === null) await fetch([progHash])
+        return
+      }
       const node = await cas.get(h, 'public')
       if (node !== null && node.links.length > 0) await fetch(node.links)
     } })
@@ -2442,6 +2515,7 @@ export class LogSession {
   /** The content the latest public facts name, kept per topic (`prefetch({ topic })`) and fetched while idle. */
   #idleRecent(facts: readonly SignedFact[]): void {
     if (this.#idle === null) return
+    const focused = this.interests.mode === 'focused'
     for (const fact of facts.slice(-IDLE_RECENT_FACTS)) {
       const declared = (fact.content ?? []).slice(0, IDLE_REFS_PER_FACT)
       for (const part of fact.parts) {
@@ -2453,6 +2527,7 @@ export class LogSession {
         this.#recentContent.delete(part.topic)
         this.#recentContent.set(part.topic, kept.slice(-IDLE_REFS_PER_TOPIC))
         while (this.#recentContent.size > IDLE_TOPICS) this.#recentContent.delete(this.#recentContent.keys().next().value!)
+        if (focused && !this.interests.isInterested(part.topic)) continue
         for (const h of refs) this.#idleEnqueue({ key: `content:${h}`, priority: 'content', run: fetch => fetch([h]) })
       }
     }
@@ -2549,26 +2624,12 @@ export class LogSession {
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
       const closure = progress?.links !== false
-      const workers = Array.from({ length: Math.min(FETCH_CONCURRENCY, slices.length) }, async () => {
-        while (cursor < slices.length) {
-          progress?.signal?.throwIfAborted()
-          const index = cursor++
-          try {
-            results[index] = await this.#getContentOnce(slices[index]!, closure, isIdle, progress?.signal)
-          } catch (error) {
-            if (!fallback || progress?.signal?.aborted === true) throw error
-            hostError ??= error instanceof Error ? error : new Error("CONTENT_HOST_FAILED", { cause: error })
-            results[index] = { nodes: [], absent: slices[index]! }
-          }
-        }
-      })
-      await Promise.all(workers)
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
       // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
       const missing = new Set<string>()
-      let refused: string | null = null
-      for (const [index, got] of results.entries()) {
+      const state: { refused: string | null } = { refused: null }
+      const ingestSlice = async (index: number, got: Awaited<ReturnType<typeof host.getContent>>, flushImmediately: boolean): Promise<void> => {
         for (const h of got.absent) missing.add(h)
         const inflate = { inflated: 0 }
         // An answer carries only what it was asked for and what a node before it in the answer links.
@@ -2577,6 +2638,7 @@ export class LogSession {
         // Every node of the answer inflated, then hashed in one batch (WebCrypto in a browser): the
         // checks below compare with what was hashed
         const plain = await plainCasTransferBodies(got.nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536, inflate)
+        const sliceNodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
         for (const [at, n] of got.nodes.entries()) {
           if (!allowed.has(n.hash)) {
             // A node linked only by a refused one is left for the next round
@@ -2585,7 +2647,7 @@ export class LogSession {
           }
           const bytes = plain[at]!
           if (!casNodeNamed(n.hash, bytes)) {
-            refused ??= n.hash
+            state.refused ??= n.hash
             dropped = true
             if (slices[index]!.includes(n.hash)) missing.add(n.hash)
             continue
@@ -2594,7 +2656,44 @@ export class LogSession {
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
           seen.add(n.hash)
-          nodes.push({ hash: n.hash, bytes, partition: 'public' as const })
+          const item = { hash: n.hash, bytes, partition: 'public' as const }
+          sliceNodes.push(item)
+          if (!flushImmediately) nodes.push(item)
+        }
+        if (flushImmediately && sliceNodes.length > 0) {
+          await cas.putManyVerified(sliceNodes)
+          progress?.onBytes?.(sliceNodes.reduce((n, node) => n + node.bytes.byteLength, 0))
+          fetched += sliceNodes.length
+          if (progress?.links !== false) {
+            for (const n of sliceNodes) for (const link of decodeCasNode(n.bytes).links) if (!seen.has(link)) want.push(link)
+          }
+        }
+      }
+      const workers = Array.from({ length: Math.min(FETCH_CONCURRENCY, slices.length) }, async () => {
+        while (cursor < slices.length) {
+          progress?.signal?.throwIfAborted()
+          const index = cursor++
+          let got: Awaited<ReturnType<typeof host.getContent>>
+          try {
+            got = await this.#getContentOnce(slices[index]!, closure, isIdle, progress?.signal)
+          } catch (error) {
+            if (!fallback || progress?.signal?.aborted === true) throw error
+            hostError ??= error instanceof Error ? error : new Error("CONTENT_HOST_FAILED", { cause: error })
+            got = { nodes: [], absent: slices[index]! }
+          }
+          if (isIdle) {
+            // Flush each completed idle slice to CAS immediately so foreground preemption never
+            // discards already-downloaded nodes or forces O(N^2) re-downloads from slice 0.
+            await ingestSlice(index, got, true)
+          } else {
+            results[index] = got
+          }
+        }
+      })
+      await Promise.all(workers)
+      if (!isIdle) {
+        for (const [index, got] of results.entries()) {
+          await ingestSlice(index, got, false)
         }
       }
       if (missing.size > 0) {
@@ -2612,7 +2711,7 @@ export class LogSession {
           const failure = hostError as Error | null
           if (failure !== null) throw failure
           const first = [...missing].sort()[0]!
-          if (first === refused) throw new Error(`CAS_NODE_HASH_MISMATCH:${first}`)
+          if (first === state.refused) throw new Error(`CAS_NODE_HASH_MISMATCH:${first}`)
           throw new Error(`CONTENT_MISSING:${first}`)
         }
       }
@@ -2703,7 +2802,7 @@ export class LogSession {
    * 16 MiB file costs its root, one branch per level and one chunk. Past the end it returns fewer
    * bytes. Throws `CONTENT_MISSING:<hash>` when the log does not hold a node it needs.
    */
-  async readContentRange(ref: string, offset: number, length: number): Promise<Uint8Array> {
+  async readContentRange(ref: string, offset: number, length: number, localOnly = false): Promise<Uint8Array> {
     if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(length) || length < 0) throw new Error('CONTENT_RANGE_INVALID')
     const root = ref.startsWith('cas:sha256-') ? ref.slice('cas:sha256-'.length) : ref
     if (!/^[0-9a-f]{64}$/u.test(root)) throw new Error('CONTENT_REF_INVALID')
@@ -2724,7 +2823,9 @@ export class LogSession {
       const hash: string = missing
       if (tried.has(hash)) throw new Error(`CONTENT_MISSING:${hash}`)
       tried.add(hash)
-      await this.fetchContent([hash], undefined, { links: false })
+      if (localOnly) {
+        if (await cas.get(hash, 'public') === null) throw new Error(`CONTENT_MISSING:${hash}`)
+      } else await this.fetchContent([hash], undefined, { links: false })
     }
   }
 
@@ -4803,6 +4904,38 @@ export class LogSession {
     return more === undefined ? [id] : [id, ...more]
   }
 
+  /** Build a lazy CAS-backed `TopicPage` for an externalized public checkpoint topic. */
+  #checkpointTopicPage(casHash: string, digest: string): TopicPage {
+    const page = new TopicPage(digest, async () => {
+      const cas = this.#modulePrograms?.options.cas
+      if (cas === undefined) throw new Error(`CHECKPOINT_TOPIC_PAGE_UNAVAILABLE:${casHash}`)
+      let node = await cas.get(casHash, 'public')
+      if (node === null) {
+        await this.fetchContent([casHash], undefined, { links: false })
+        node = await cas.get(casHash, 'public')
+      }
+      if (node === null) throw new Error(`CHECKPOINT_TOPIC_PAGE_MISSING:${casHash}`)
+      return decodeKernelCbor(node.bytes)
+    })
+    return registerCheckpointTopicPage(page, casHash)
+  }
+
+  /** Import a checkpoint base's state, turning segmented `topicPages` into lazy CAS-backed `TopicPage`s. */
+  #importCheckpointState(engine: DomainFoldEngine, cp: LogCheckpointBase): void {
+    const pages = cp.topicPages
+    if (pages === undefined) {
+      engine.importState({ ...cp.state, settledHeight: -1 })
+      return
+    }
+    const topics = cp.state.topics.map(([name, binding, value]) => {
+      const page = pages[name]
+      if (page === undefined) return [name, binding, value] as const
+      const hash = parseCasRef(page.ref)
+      return [name, binding, this.#checkpointTopicPage(hash, page.digest)] as const
+    })
+    engine.importState({ ...cp.state, topics, settledHeight: -1 })
+  }
+
   /**
    * The engine a domain's settled fold starts from: its checkpoint's state when it booted from
    * one (with the programs its bindings name), else the genesis bindings.
@@ -4818,7 +4951,7 @@ export class LogSession {
         if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       }
     }
-    perfTime('checkpoint.import', () => engine.importState({ ...cp.state, settledHeight: -1 }))
+    perfTime('checkpoint.import', () => this.#importCheckpointState(engine, cp))
     return engine
   }
 
@@ -5863,7 +5996,7 @@ export class LogSession {
       if (part.count === 0 && items.length === 0) return fresh()
       const engine = this.#freshEngine(domain)
       await this.#syncBindings(engine, domain, items[items.length - 1]?.t ?? base?.throughMs ?? 0, this.#modulePrograms, true)
-      const restored = await this.#store?.readFoldPart(domain, part, this.#residentTopics)
+      const restored = await this.#store?.readFoldPart(domain, part, this.#residentTopics, (casHash, digest) => this.#checkpointTopicPage(casHash, digest))
       if (!restored) return null
       engine.importState(restored.state)
       engine.restoreHistory(restored)
@@ -6151,7 +6284,7 @@ export class LogSession {
     const final = through === null ? [] : rows.filter(r => r.t <= through)
     const fresh = async () => {
       const engine = this.#freshEngine(domain)
-      if (base) { await this.#syncBindings(engine, domain, base.throughMs, this.#modulePrograms, true); engine.importState({ ...base.state, settledHeight: -1 }) }
+      if (base) { await this.#syncBindings(engine, domain, base.throughMs, this.#modulePrograms, true); this.#importCheckpointState(engine, base) }
       return engine
     }
     const tried = new Set<string>()
@@ -6343,7 +6476,7 @@ export class LogSession {
     const covered = start === undefined ? 0 : after < 0 ? rows.length : after
     const from: { readonly count: number; readonly engine: DomainFoldEngine } = best.start !== null && best.start.count >= covered ? best.start : { count: covered, engine: await (async () => {
       const engine = this.#freshEngine(domain)
-      if (start) { await this.#syncBindings(engine, domain, start.throughMs, past, true); engine.importState({ ...start.state, settledHeight: -1 }) }
+      if (start) { await this.#syncBindings(engine, domain, start.throughMs, past, true); this.#importCheckpointState(engine, start) }
       return engine
     })() }
     const engine = from.engine

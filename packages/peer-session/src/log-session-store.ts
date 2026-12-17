@@ -4,7 +4,7 @@ import type { FoldSnapshotPart, FoldWrite, LogFoldSnapshot } from './log-session
 import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
-import type { SignedFact } from '@chronolog/kernel'
+import type { SignedFact, TopicPage } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
 import { writeBytesMany, type BytesStore } from '@chronolog/records'
 
@@ -190,8 +190,13 @@ export class LogSessionStore {
     this.#write(() => publish(this.#store, this.#prefix + `fs/${seg(domain)}`))
   }
 
-  readFoldPart(domain: string, part: FoldSnapshotPart, resident?: ReadonlySet<string>): Promise<FoldWrite | null> {
-    return this.#foldPages(domain).read(this.#store, part, resident)
+  readFoldPart(
+    domain: string,
+    part: FoldSnapshotPart,
+    resident?: ReadonlySet<string>,
+    externalPage?: (casHash: string, digest: string) => TopicPage,
+  ): Promise<FoldWrite | null> {
+    return this.#foldPages(domain).read(this.#store, part, resident, externalPage)
   }
 
   dropFoldSnapshot(domain: string): void {

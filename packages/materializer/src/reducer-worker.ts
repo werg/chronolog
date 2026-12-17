@@ -14,6 +14,7 @@ import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasP
 import { BuiltinRuntime, type BuiltinProvider, type MachineBuiltinDriver } from './builtin-runtime.js'
 import type { DeriveHost } from './derive-bridge.js'
 import type { DerivationJobEnv } from './derivation-job.js'
+import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MACHINE_BUILTIN_ID } from './machine-bridge.js'
 import { HostReadPendingError, QuickJsSandbox, type QuickJsSandboxOptions, type ReducerInvocationInput, type SqliteBuiltinDriver } from './quickjs-sandbox.js'
 import {
@@ -101,7 +102,7 @@ export const HOST_READ_PROXIES: { readonly [K in 'derive' | 'localView']: (reads
 })
 
 /** The job-side proxy of each job host-read kind: the `DerivationJobEnv` field it stands in for. */
-export const JOB_READ_PROXIES: { readonly [K in 'topicQuery' | 'programBuild']: (reads: HostReads) => Partial<DerivationJobEnv> } = Object.freeze({
+export const JOB_READ_PROXIES: { readonly [K in 'topicQuery' | 'programBuild' | 'zkVerifier']: (reads: HostReads) => Partial<DerivationJobEnv> } = Object.freeze({
   topicQuery: (reads: HostReads): Partial<DerivationJobEnv> => ({
     queryTopic: async (topic: string, query: JsonValue) => {
       const reply = await reads.load({ kind: 'topicQuery', payload: { topic, query } })
@@ -120,6 +121,13 @@ export const JOB_READ_PROXIES: { readonly [K in 'topicQuery' | 'programBuild']: 
         const reply = await reads.load({ kind: 'programBuild', payload: { key, programRef } })
         if ('error' in reply) throw fromWireError(reply.error)
       },
+    },
+  }),
+  zkVerifier: (reads: HostReads): Partial<DerivationJobEnv> => ({
+    zkVerifier: async () => {
+      const reply = await reads.load({ kind: 'zkVerifier', payload: {} })
+      if ('error' in reply) throw fromWireError(reply.error)
+      return reply.value as WasiProcessVerifierSource
     },
   }),
 })

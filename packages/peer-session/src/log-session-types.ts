@@ -741,6 +741,8 @@ export interface ContentFallback {
 
 /** How a session prefetches while idle (`LogSessionOptions.idlePrefetch`). */
 export interface IdlePrefetchOptions {
+  /** Failed speculative jobs. Budget limits, cancellation and preemption are normal stops. */
+  readonly onError?: (error: unknown) => void
   /** The storage ceiling (default `DEFAULT_IDLE_PREFETCH_BUDGET`: 1 GiB, or the store's free space if less). */
   readonly budget?: Partial<IdlePrefetchBudget>
   /**

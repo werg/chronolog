@@ -47,6 +47,20 @@ function harness(options: Partial<IdlePrefetcherOptions> & { bytesPerRequest?: n
 }
 
 describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
+  it('reports failed jobs, keeps the queue moving and ignores deliberate stops', async () => {
+    const onError = vi.fn()
+    const h = harness({ onError })
+    const failure = new Error('CAS read failed')
+    h.prefetcher.enqueue({ ...h.job('bad', 'explicit'), run: async () => { throw failure } })
+    const cancel = h.prefetcher.enqueue(h.job('cancel', 'explicit'))
+    h.state.onRequest = () => { h.state.onRequest = null; cancel.cancel() }
+    h.prefetcher.enqueue(h.job('after', 'explicit'))
+    await h.settle()
+    expect(onError).toHaveBeenCalledTimes(1)
+    expect(onError).toHaveBeenCalledWith(failure)
+    expect(h.requests).toEqual([['cancel:0'], ['after:0']])
+  })
+
   it('replaces stale advice for one topic without losing another topic or a newer request', async () => {
     const h = harness()
     const old = h.prefetcher.enqueue(h.job('tree/a', 'advice', 3))

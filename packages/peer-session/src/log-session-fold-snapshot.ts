@@ -35,6 +35,8 @@ export interface FoldSnapshotPart extends Pick<FoldWrite, 'count' | 'digest'> {
   readonly state: Omit<DomainFoldState, 'topics'> & {
     readonly topics: readonly (readonly [string, string | null, string])[]
   }
+  /** Optional map of topic digest -> public CAS hash for unhydrated segmented checkpoint pages. */
+  readonly external?: Readonly<Record<string, string>>
   readonly outcomes: readonly string[]
   readonly stateDigest: string
 }

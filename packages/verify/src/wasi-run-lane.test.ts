@@ -10,7 +10,7 @@ import {
 import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
 import { nodeReducerEndpoint } from '@chronolog/peer-session/native'
 import type { JsonValue } from '@chronolog/protocol'
-import { casRef, MemoryBytesStore } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
 // A one-shot program this device runs to prepare its own write stops at once when the write is
 // aborted, without a build compiled to stop (docs/WASI_PROCESSES.md#stopping-a-runaway-program):
@@ -115,6 +115,84 @@ async function fixture(context: TestContext, onStart?: () => void) {
   }
   return { app, store, run, reopen, lanes: () => ({ started, ended }), workers: () => ({ spawned, terminated }) }
 }
+
+describe('warm run lane lifetime', () => {
+  it('reports startup failures and retries with a new worker', async () => {
+    let count = 0
+    const lane = createWasiRunLane(() => {
+      count++
+      return {
+        onError(listener) { if (count === 1) queueMicrotask(() => listener(new Error('boot failed'))) },
+        onMessage(listener) { if (count === 2) listener({ t: 'ready' }) },
+        postMessage() {},
+        terminate() {},
+      }
+    })
+    await expect(lane.warm?.()).rejects.toThrow('boot failed')
+    await lane.warm?.()
+    expect(count).toBe(2)
+    lane.close()
+  })
+
+  it('propagates a storage failure instead of reporting a missing node', async () => {
+    const failure = new Error('CAS storage offline')
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    cas.getRaw = async () => { throw failure }
+    const lane = createWasiRunLane(() => {
+      let receive!: (message: unknown) => void
+      return {
+        onMessage(listener) { receive = listener; receive({ t: 'ready' }) },
+        onError() {},
+        postMessage(message) {
+          if ((message as { t: string }).t === 'run') receive({ t: 'get', rid: 1, keys: ['cas/pub/' + 'a'.repeat(64)] })
+          else receive({ t: 'done', writes: [], value: { output: null, reads: {} } })
+        },
+        terminate() {},
+      }
+    })
+    await expect(lane.run({
+      cas, partition: 'public', inputs: {}, context: null,
+      descriptor: { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+        program: casRef('a'.repeat(64)), maxMemoryBytes: 65536, maxFuel: 100 },
+    }, new AbortController().signal)).rejects.toBe(failure)
+    lane.close()
+  })
+
+  it('scopes cache reuse to one store and retires a busy worker after close', async () => {
+    const owners: number[] = []
+    let terminated = 0
+    const lane = createWasiRunLane(() => {
+      let receive!: (message: unknown) => void
+      return {
+        onMessage(listener) { receive = listener; receive({ t: 'ready' }) },
+        onError() {},
+        postMessage(message) {
+          owners.push((message as { storeId: number }).storeId)
+          receive({ t: 'done', writes: [], value: { output: null, reads: {} } })
+        },
+        terminate() { terminated++ },
+      }
+    })
+    const run = (cas: ContentAddressedStore) => lane.run({
+      cas, partition: 'public', inputs: {}, context: null,
+      descriptor: {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+        program: casRef('a'.repeat(64)), maxMemoryBytes: 65536, maxFuel: 100,
+      },
+    }, new AbortController().signal)
+    const first = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const second = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await lane.warm?.()
+    await run(first)
+    await run(first)
+    const pending = run(second)
+    lane.close()
+    await pending
+    expect(owners[0]).toBe(owners[1])
+    expect(owners[2]).not.toBe(owners[0])
+    expect(terminated).toBe(1)
+  })
+})
 
 describe('aborting a one-shot run on a run lane', () => {
   it('stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread', async context => {

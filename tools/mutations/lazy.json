@@ -690,8 +690,8 @@
   {
     "id": "lazy-idle-prefetch-false-ignored",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "      ...(options.prefetch === false ? { idlePrefetch: false } : options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : {}),\n",
-    "replace": "      ...(options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : {}),\n",
+    "find": "    const idlePrefetch = options.prefetch === false || idle === false ? false : {\n",
+    "replace": "    const idlePrefetch = idle === false ? false : {\n",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing"
   },
@@ -786,8 +786,8 @@
   {
     "id": "lazy-host-node-taken-unchecked",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "          if (!casNodeNamed(n.hash, bytes)) {\n            refused ??= n.hash",
-    "replace": "          if (false) {\n            refused ??= n.hash",
+    "find": "          if (!casNodeNamed(n.hash, bytes)) {\n            state.refused ??= n.hash",
+    "replace": "          if (false) {\n            state.refused ??= n.hash",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a node the host sends tampered is refused and taken from a linked peer that holds it; without one the read fails"
   },
@@ -1026,8 +1026,8 @@
   {
     "id": "lazy-run-prefetch-files-unasked",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      if (want.length > 0) await fetch(want)\n    }\n    await Promise.all([program()",
-    "replace": "    }\n    await Promise.all([program()",
+    "find": "      if (want.length > 0) await fetch(want)\n    }\n    const drive = async",
+    "replace": "    }\n    const drive = async",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
   },
@@ -1042,8 +1042,8 @@
   {
     "id": "lazy-run-prefetch-failure-thrown",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "    await Promise.all([program(), roots(), files()].map(p => p.catch(() => {})))",
-    "replace": "    await Promise.all([program(), roots(), files()])",
+    "find": "    await Promise.all([program(), roots(), drive(), files()].map(p => p.catch(() => {})))",
+    "replace": "    await Promise.all([program(), roots(), drive(), files()])",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a run whose drive file the host lacks faults on it as without the prefetch, and gives the same answer once the host has it"
   },

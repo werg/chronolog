@@ -1,6 +1,7 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { TopicPage, decodeKernelCbor, encodeKernelCbor, type CommandOutcomeRecord } from '@chronolog/kernel'
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore } from '@chronolog/records'
+import { checkpointTopicPageHash } from './log-session-checkpoint-format.js'
 import { stateDigest, type FoldSnapshotPart, type FoldWrite, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 
 const hashOf = (bytes: Uint8Array) => bytesToHex(sha256Sync(bytes))
@@ -40,10 +41,26 @@ export class FoldPages {
       return hash
     }
     const pack = ({ state, outcomes, count, digest }: FoldWrite): FoldSnapshotPart => {
-      const topics = state.topics.map(([name, binding, value]) => [name, binding, page(value)] as const)
+      const external: Record<string, string> = {}
+      const topics = state.topics.map(([name, binding, value]) => {
+        if (value instanceof TopicPage && !value.resident) {
+          const casHash = checkpointTopicPageHash(value)
+          if (casHash !== undefined) {
+            external[value.digest] = casHash
+            return [name, binding, value.digest] as const
+          }
+        }
+        return [name, binding, page(value)] as const
+      })
       const chunks: string[] = []
       for (let i = 0; i < outcomes.length; i += BATCH) chunks.push(page(outcomes.slice(i, i + BATCH)))
-      const part = { count, digest, state: { ...state, topics }, outcomes: chunks }
+      const part = {
+        count,
+        digest,
+        state: { ...state, topics },
+        ...(Object.keys(external).length > 0 ? { external } : {}),
+        outcomes: chunks,
+      }
       return { ...part, stateDigest: stateDigest(part) }
     }
     const manifest = encodeKernelCbor({ ...snapshot, settled: pack(snapshot.settled),
@@ -78,11 +95,22 @@ export class FoldPages {
 
   drop(): string[] { return this.#replace(new Set()) }
 
-  async read(store: BytesStore, part: FoldSnapshotPart, resident?: ReadonlySet<string>): Promise<FoldWrite | null> {
-    const hashes = [...new Set([...part.state.topics.filter(([name]) => !resident || resident.has(name)).map(row => row[2]), ...part.outcomes])]
+  async read(
+    store: BytesStore,
+    part: FoldSnapshotPart,
+    resident?: ReadonlySet<string>,
+    externalPage?: (casHash: string, digest: string) => TopicPage,
+  ): Promise<FoldWrite | null> {
+    const ext = part.external ?? {}
+    const localHashes = [...new Set([
+      ...part.state.topics
+        .filter(([name, , hash]) => (!resident || resident.has(name)) && !Object.hasOwn(ext, hash))
+        .map(row => row[2]),
+      ...part.outcomes,
+    ])]
     const values = new Map<string, unknown>()
-    for (let i = 0; i < hashes.length; i += BATCH) {
-      const batch = hashes.slice(i, i + BATCH)
+    for (let i = 0; i < localHashes.length; i += BATCH) {
+      const batch = localHashes.slice(i, i + BATCH)
       const bytes = await readBytesMany(store, batch.map(hash => this.#prefix + hash))
       for (const [j, hash] of batch.entries()) {
         const data = bytes[j]
@@ -92,6 +120,10 @@ export class FoldPages {
     }
     const pageFor = (hash: string) => {
       if (values.has(hash)) return values.get(hash)
+      if (Object.hasOwn(ext, hash)) {
+        if (externalPage === undefined) return null
+        return externalPage(ext[hash]!, hash)
+      }
       const held = this.#pinned.get(hash)?.deref()
       if (held) return held
       const page = new TopicPage(hash, async () => {
@@ -102,15 +134,20 @@ export class FoldPages {
       this.#pinned.set(hash, new WeakRef(page))
       return page
     }
-    const topics = part.state.topics.map(([name, binding, hash]) => [name, binding, pageFor(hash)] as const)
+    const topics: (readonly [string, string | null, unknown])[] = []
+    for (const [name, binding, hash] of part.state.topics) {
+      const resolved = pageFor(hash)
+      if (resolved === null && Object.hasOwn(ext, hash)) return null
+      topics.push([name, binding, resolved] as const)
+    }
     const outcomes: CommandOutcomeRecord[] = []
     for (const hash of part.outcomes) {
       const chunk = values.get(hash)
       if (!Array.isArray(chunk) || chunk.length > BATCH) return null
       outcomes.push(...chunk as CommandOutcomeRecord[])
     }
-    for (const [, , hash] of part.state.topics) this.#held.add(hash)
-    for (const hash of hashes) this.#held.add(hash)
+    for (const [, , hash] of part.state.topics) if (!Object.hasOwn(ext, hash)) this.#held.add(hash)
+    for (const hash of localHashes) this.#held.add(hash)
     return { count: part.count, digest: part.digest, state: { ...part.state, topics }, outcomes }
   }
 }

@@ -109,6 +109,58 @@ describe('createTopicReader', () => {
     }
   }
 
+  it('re-queries when the same output key selects a different topic or input', async () => {
+    let name = 'left'
+    let pid = 'first'
+    const reader = createTopicReader({
+      localKey: () => name + '/' + pid,
+      queries: () => [{ key: 'selected', topic: name, input: { arguments: { pid } } }],
+      assemble: (_, values) => values.get('selected'),
+    })
+    const view = mockView({ stateRoot: 'root', topics: {
+      left: { lastOp: 'same', value: 'first' }, right: { lastOp: 'same', value: 'right' },
+    } })
+    const selected = { ...view, queryMany: async (requests: readonly LogReadViewQuery[]) =>
+      requests.map(r => ({ ok: true as const, value: [r.topic, r.input] })) }
+    await reader.derive(selected)
+    pid = 'second'
+    expect(await reader.derive(selected)).toEqual(['left', { arguments: { pid } }])
+    name = 'right'
+    expect(await reader.derive(selected)).toEqual(['right', { arguments: { pid } }])
+    await reader.derive({ ...selected, stateRoot: 'unrelated' })
+    expect(reader.stats.misses).toBe(3)
+  })
+
+  it('bounds large batches and preserves spec order across mixed hits and misses', async () => {
+    const batches: number[] = []
+    const names = Array.from({ length: MAX_READ_VIEW_QUERY_MANY + 1 }, (_, i) => 'tree/' + i)
+    const topics = Object.fromEntries(names.map(name => [name, { lastOp: 'spawn', value: name }]))
+    const view = (stateRoot: string) => mockView({
+      stateRoot, topics, onQueryMany: requests => batches.push(requests.length),
+    })
+    const reader = createTopicReader({
+      queries: v => v.topics.map(topic => ({ topic })),
+      assemble: (_, values) => [...values.values()],
+    })
+    expect(await reader.derive(view('first'))).toEqual(names)
+    expect(batches).toEqual([MAX_READ_VIEW_QUERY_MANY, 1])
+    topics['tree/0'] = { lastOp: 'step', value: 'updated' }
+    expect(await reader.derive(view('next'))).toEqual(['updated', ...names.slice(1)])
+    expect(batches).toEqual([MAX_READ_VIEW_QUERY_MANY, 1, 1])
+  })
+
+  it('does not repopulate a cleared cache from an outstanding read', async () => {
+    const reader = createTopicReader({
+      queries: () => [{ topic: 'wm' }],
+      assemble: (_, values) => values.get('wm'),
+    })
+    const view = (value: string) => mockView({ stateRoot: 'root', topics: { wm: { lastOp: null, value } } })
+    const pending = reader.derive(view('before'))
+    reader.clear()
+    expect(await pending).toBe('before')
+    expect(await reader.derive(view('after'))).toBe('after')
+  })
+
   it('short-circuits unchanged stateRoot, batches only changed topics, projects once, and prunes closed keys', async () => {
     const batches: string[][] = []
     let projectCalls = 0

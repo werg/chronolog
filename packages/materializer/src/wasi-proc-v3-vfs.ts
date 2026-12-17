@@ -1,5 +1,5 @@
 import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
-import { getProllyEntrySync, rangeProllyKeysSync } from '@chronolog/prolly'
+import { decodeProllyNodeCached, getProllyEntrySync, rangeProllyKeysSync } from '@chronolog/prolly'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef, computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, tryDecodePackageNode,
@@ -264,6 +264,83 @@ export function getCommittedVfsChildren(
     names.add(slash < 0 ? rest : rest.slice(0, slash))
   }
   return [...names].sort()
+}
+
+/**
+ * Prefetch a mounted VFS Prolly index and the direct dentry metadata nodes for `dirs` (never file
+ * bodies) in batched `links: false` fetches. Replaces serial per-level / per-leaf Wasm restarts
+ * during cold `ls` / `stat` with at most one fetch per Prolly level plus one batched dentry fetch.
+ */
+export async function prefetchVfsDrive(
+  cas: ContentAddressedStore,
+  treeRoot: string,
+  dirs: readonly string[],
+  fetch: (hashes: readonly string[], options?: { readonly links?: false }) => Promise<unknown>,
+  partition: CasPartition = 'public',
+  limits: { readonly maxIndexNodes?: number; readonly maxDentries?: number } = {},
+): Promise<void> {
+  const maxIndexNodes = limits.maxIndexNodes ?? 64
+  const maxDentries = limits.maxDentries ?? 256
+  const unheld = async (hashes: Iterable<string>): Promise<string[]> => {
+    const out: string[] = []
+    for (const h of new Set(hashes)) if ((await cas.get(h, partition)) === null) out.push(h)
+    return out
+  }
+  const normalizedDirs = [...new Set(dirs.map(d => (d === '' || d === '/' ? '/' : d.endsWith('/') ? d.slice(0, -1) : d)))]
+  const prefixes = normalizedDirs.map(d => (d === '/' ? '/' : `${d}/`))
+  const matchesDir = (p: string): boolean => {
+    if (normalizedDirs.includes(p)) return true
+    for (const prefix of prefixes) {
+      if (p.startsWith(prefix) && !p.slice(prefix.length).includes('/')) return true
+    }
+    return false
+  }
+  const missingRoot = await unheld([treeRoot])
+  if (missingRoot.length > 0) await fetch(missingRoot, { links: false })
+  const rootCas = await cas.get(treeRoot, partition)
+  if (rootCas === null) return
+  let rootDecoded
+  try { rootDecoded = decodeProllyNodeCached(cas, treeRoot, rootCas.bytes) } catch { return }
+  if (rootDecoded.kind !== 'root' || rootDecoded.count === 0) return
+
+  let frontier: string[] = [rootDecoded.nodeCasHash]
+  const leaves: string[] = []
+  let indexSeen = 0
+  while (frontier.length > 0 && indexSeen < maxIndexNodes) {
+    const batch = frontier.slice(0, maxIndexNodes - indexSeen)
+    indexSeen += batch.length
+    const need = await unheld(batch)
+    if (need.length > 0) await fetch(need, { links: false })
+    const next: string[] = []
+    for (const h of batch) {
+      const node = await cas.get(h, partition)
+      if (node === null) continue
+      let decoded
+      try { decoded = decodeProllyNodeCached(cas, h, node.bytes) } catch { continue }
+      if (decoded.kind === 'leaf') leaves.push(h)
+      else if (decoded.kind === 'branch') {
+        for (const child of decoded.children) next.push(child.casHash)
+      }
+    }
+    frontier = next
+  }
+
+  const dentryHashes: string[] = []
+  for (const h of leaves) {
+    const node = await cas.get(h, partition)
+    if (node === null) continue
+    let decoded
+    try { decoded = decodeProllyNodeCached(cas, h, node.bytes) } catch { continue }
+    if (decoded.kind !== 'leaf') continue
+    for (const entry of decoded.entries) {
+      if (dentryHashes.length >= maxDentries) break
+      const path = decodeUtf8(entry.storageKey)
+      if (matchesDir(path)) dentryHashes.push(entry.valueHash)
+    }
+    if (dentryHashes.length >= maxDentries) break
+  }
+  const missingDentries = await unheld(dentryHashes)
+  if (missingDentries.length > 0) await fetch(missingDentries, { links: false })
 }
 
 /** A committed file's content: its pages, or the blob it is stored by. */

@@ -122,8 +122,8 @@
   {
     "id": "wasm-derivation-zk-verifier-not-forwarded",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),\n      ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),\n",
-    "replace": "      ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),\n",
+    "find": "      ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),\n      ...(this.#options.builds === undefined ? {} : { programBuilds: wasiProgramBuilds(this.#options.builds, this.#options.prefetchRun) }) }",
+    "replace": "      ...(this.#options.builds === undefined ? {} : { programBuilds: wasiProgramBuilds(this.#options.builds, this.#options.prefetchRun) }) }",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "answers a derivation that verifies a proof in-process with the same verdict on every replica"
   },

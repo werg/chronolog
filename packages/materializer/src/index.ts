@@ -13,6 +13,7 @@ export {
   putWasiProcessDescriptor, readWasiProcessDescriptor, validateWasiProcessDescriptor,
   type WasiProcessDescriptor, type WasiProcessDerivationOutput,
 } from './wasi-process-derivation.js'
+export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export * from './wasi-proc-v3.js'
 export * from './wasi-proc-v3-quantum.js'
 export * from './wasi-process-proof.js'

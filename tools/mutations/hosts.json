@@ -66,7 +66,7 @@
   {
     "id": "hosts-wasi-job-on-session-thread",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(await this.#forWorker(job), env)\n",
+    "find": "    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)\n",
     "replace": "",
     "suite": "packages/verify/src/page-log-reducer-pool.test.ts",
     "test": "a long wasi-proc-v3 derivation runs as a job on the pool: a peer fact, a query and writes complete meanwhile; in process they wait for it"
@@ -90,8 +90,8 @@
   {
     "id": "hosts-jetted-job-sent-to-worker",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(await this.#forWorker(job), env)",
-    "replace": "if (sb.runJob !== undefined) return sb.runJob(await this.#forWorker(job), env)",
+    "find": "if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)",
+    "replace": "if (sb.runJob !== undefined) return sb.runJob(job, env)",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a wasi-proc-v3 jet that is not worker-safe runs its job here; once quarantined the job goes to a worker"
   },

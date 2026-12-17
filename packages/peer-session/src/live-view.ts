@@ -1,3 +1,4 @@
+import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision } from './log-application.js'
 import { createIndexedDbSnapshotStorage, type LiveViewSnapshotStorage } from './browser-profile.js'
 
@@ -207,9 +208,9 @@ export interface TopicReaderView extends ReactiveReadView {
 export interface TopicQuerySpec<Value = unknown> {
   /** Topic name to query on the pinned read view. */
   readonly topic: string
-  /** Query input passed to `view.query(topic, input)` / `view.queryMany`. */
+  /** Immutable query input passed to `view.query(topic, input)` / `view.queryMany`. */
   readonly input?: unknown
-  /** Cache and output map key; defaults to `topic`. */
+  /** Unique cache and output map key. Change it when projection semantics change. Defaults to `topic`. */
   readonly key?: string
   /** Optional projection applied once on cache miss before storing and returning the value. */
   readonly project?: (raw: unknown) => Value
@@ -236,13 +237,36 @@ export interface TopicReader<Snapshot, View extends TopicReaderView = LogReadVie
   readonly stats: TopicReaderStats
 }
 
+// Query inputs are immutable. Rebuilt JSON literals should hit just like a shared
+// reference. For other objects or unusually deep inputs, conservatively re-query.
+function sameQueryInput(a: unknown, b: unknown, depth = 0): boolean {
+  if (Object.is(a, b)) return true
+  if (depth >= 16 || !a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  if (Array.isArray(a)) {
+    if (!Array.isArray(b) || a.length !== b.length) return false
+    for (let i = 0; i < a.length; i++) {
+      if (!sameQueryInput(a[i], b[i], depth + 1)) return false
+    }
+    return true
+  }
+  if (Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) return false
+  const keys = Object.keys(a)
+  if (keys.length !== Object.keys(b).length) return false
+  for (const key of keys) {
+    if (!Object.hasOwn(b, key) ||
+        !sameQueryInput((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1)) return false
+  }
+  return true
+}
+
 /**
  * Incremental, topic-scoped snapshot reader for multi-topic `createLiveView` derivations.
  *
  * - Short-circuits immediately (`0` queries) when `(stateRoot, authorityRoot, bindingsRoot, localKey)`
  *   matches the previous cut.
- * - Caches each query spec by `(bindingsRoot, authorityRoot, topicLastOpId(topic))`.
- * - Executes all cache misses in ONE batched `view.queryMany(...)` round trip (falling back to
+ * - Caches topic-local queries by topic, input, bindings, authority and last operation.
+ *   Include local selector changes in `localKey` so they bypass the root shortcut.
+ * - Executes all cache misses in bounded `view.queryMany(...)` batches (falling back to
  *   parallel `view.query(...)` on custom/mock views without `queryMany`).
  * - Prunes entries whose keys are no longer requested so closed windows/topics never leak.
  */
@@ -251,7 +275,8 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
   readonly assemble: (view: View, values: ReadonlyMap<string, unknown>) => Snapshot | Promise<Snapshot>
   readonly localKey?: () => string
 }): TopicReader<Snapshot, View> {
-  const cache = new Map<string, { rev: string; value: unknown }>()
+  const cache = new Map<string, { rev: string; input: unknown; value: unknown }>()
+  let generation = 0
   let lastRootKey: string | null = null
   let lastSnapshot: Snapshot | undefined
   let hasLastSnapshot = false
@@ -270,47 +295,53 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
       return lastSnapshot as Snapshot
     }
 
+    const current = ++generation
     const specs = options.queries(view)
     const topicSet = new Set(view.topics)
-    const activeKeys = new Set<string>()
     const values = new Map<string, unknown>()
     const misses: Array<{ readonly key: string; readonly rev: string; readonly spec: TopicQuerySpec }> = []
 
     for (const spec of specs) {
       const key = spec.key ?? spec.topic
-      activeKeys.add(key)
       const present = topicSet.has(spec.topic)
+      const revision = `${view.bindingsRoot}\0${view.authorityRoot ?? ''}\0${spec.topic}`
       if (!present && spec.optional === true) {
-        const rev = `missing\0${view.bindingsRoot}\0${view.authorityRoot ?? ''}`
+        const rev = `missing\0${revision}`
         const cached = cache.get(key)
-        if (cached !== undefined && cached.rev === rev) {
+        if (cached !== undefined && cached.rev === rev && sameQueryInput(cached.input, spec.input)) {
           stats.hits++
           values.set(key, cached.value)
         } else {
           const val = Object.hasOwn(spec, 'fallback') ? resolveFallback(spec, new Error(`UNKNOWN_TOPIC:${spec.topic}`)) : undefined
-          cache.set(key, { rev, value: val })
+          if (current === generation) cache.set(key, { rev, input: spec.input, value: val })
           values.set(key, val)
         }
         continue
       }
       const lastOp = present ? (view.topicLastOpId(spec.topic) ?? '') : 'missing'
-      const rev = `${view.bindingsRoot}\0${view.authorityRoot ?? ''}\0${lastOp}`
+      const rev = `${revision}\0${lastOp}`
       const cached = cache.get(key)
-      if (cached !== undefined && cached.rev === rev) {
+      if (cached !== undefined && cached.rev === rev && sameQueryInput(cached.input, spec.input)) {
         stats.hits++
         values.set(key, cached.value)
       } else {
+        // Reserve insertion order even when later specs hit the cache.
+        values.set(key, undefined)
         misses.push({ key, rev, spec })
       }
     }
 
-    if (misses.length > 0) {
-      stats.misses += misses.length
+    // Project each bounded batch before fetching the next. Large raw responses
+    // (for example process histories) can then be collected as we go.
+    for (let offset = 0; offset < misses.length; offset += MAX_READ_VIEW_QUERY_MANY) {
+      const batch = misses.length <= MAX_READ_VIEW_QUERY_MANY
+        ? misses : misses.slice(offset, offset + MAX_READ_VIEW_QUERY_MANY)
+      stats.misses += batch.length
       let results: readonly LogReadViewQueryResult[]
       if (typeof view.queryMany === 'function') {
-        results = await view.queryMany(misses.map(m => ({ topic: m.spec.topic, input: m.spec.input })))
+        results = await view.queryMany(batch.map(m => ({ topic: m.spec.topic, input: m.spec.input })))
       } else {
-        results = await Promise.all(misses.map(async (m): Promise<LogReadViewQueryResult> => {
+        results = await Promise.all(batch.map(async (m): Promise<LogReadViewQueryResult> => {
           try {
             return { ok: true, value: await view.query(m.spec.topic, m.spec.input) }
           } catch (err) {
@@ -321,8 +352,9 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
           }
         }))
       }
-      for (let i = 0; i < misses.length; i++) {
-        const { key, rev, spec } = misses[i]!
+      if (results.length !== batch.length) throw new Error('READ_VIEW_QUERY_COUNT_MISMATCH')
+      for (let i = 0; i < batch.length; i++) {
+        const { key, rev, spec } = batch[i]!
         const res = results[i]!
         let val: unknown
         if (res.ok) {
@@ -332,16 +364,17 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
         } else {
           throw Object.assign(new Error(res.message), { code: res.code })
         }
-        cache.set(key, { rev, value: val })
+        if (current === generation) cache.set(key, { rev, input: spec.input, value: val })
         values.set(key, val)
       }
     }
 
-    for (const key of cache.keys()) {
-      if (!activeKeys.has(key)) cache.delete(key)
+    if (current === generation) {
+      for (const key of cache.keys()) if (!values.has(key)) cache.delete(key)
     }
 
     const assembled = await options.assemble(view, values)
+    if (current !== generation) return assembled
     lastRootKey = rootKey
     lastSnapshot = assembled
     hasLastSnapshot = true
@@ -351,6 +384,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
   return {
     derive,
     clear(): void {
+      generation++
       cache.clear()
       lastRootKey = null
       lastSnapshot = undefined

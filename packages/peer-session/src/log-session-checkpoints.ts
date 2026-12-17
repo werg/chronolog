@@ -1,16 +1,24 @@
 import { domainLabel } from './domain-records.js'
-import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
+import { bytesToHex, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
-import type { GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
-import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
+import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
+import { encodeKernelCbor, TopicPage, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { BootCheckpoint, DomainRecord, DomainLogGenesis, TransferredCasNode } from './log-session-types.js'
-import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBundle, checkpointBaseRecord, checkpointStateRoot, decodeCheckpointBundle } from './log-session-checkpoint-format.js'
+import {
+  CHECKPOINT_TOPIC_PAGE_INLINE_BYTES,
+  LOG_CHECKPOINT_FORMAT,
+  type LogCheckpointBundle,
+  checkpointBaseRecord,
+  checkpointStateRoot,
+  checkpointTopicPageHash,
+  decodeCheckpointBundle,
+} from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionCheckpointsAccess {
@@ -67,9 +75,48 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if (rows.length !== base.applied) return null
       const previous = session.checkpointBases.get(domain)
       if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
-      await base.engine.hydrateTopics()
-      const { settledHeight: _kernelHeight, ...state } = base.engine.exportState()
       const isPublic = domainLabel(spec) === 'public'
+      const cas = session.modulePrograms?.options.cas
+      let state: LogCheckpointHeader['state']
+      let topicPages: Record<string, CheckpointTopicPage> | undefined
+      const segmentedRoots: string[] = []
+      if (isPublic && cas !== undefined) {
+        // Segment large/cold public topics into independent CAS nodes so checkpoint headers stay
+        // compact and cold readers never download historical topics they do not query.
+        const rawExport = base.engine.exportState(true)
+        const { settledHeight: _kernelHeight, ...rest } = rawExport
+        const packedTopics: [string, string | null, unknown][] = []
+        const pages: Record<string, CheckpointTopicPage> = {}
+        for (const [topic, binding, rawValue] of rest.topics) {
+          if (rawValue instanceof TopicPage) {
+            const existingHash = checkpointTopicPageHash(rawValue)
+            if (existingHash !== undefined && await cas.get(existingHash, 'public') !== null) {
+              pages[topic] = { ref: `cas:sha256-${existingHash}`, digest: rawValue.digest }
+              segmentedRoots.push(existingHash)
+              packedTopics.push([topic, binding, null])
+              continue
+            }
+            await rawValue.hydrate()
+          }
+          const value = rawValue instanceof TopicPage ? rawValue.read() : rawValue
+          const encoded = encodeKernelCbor(value)
+          if (encoded.byteLength >= CHECKPOINT_TOPIC_PAGE_INLINE_BYTES) {
+            const links = contentResourceHashes([value])
+            const hash = await cas.put(encoded, links, 'public')
+            pages[topic] = { ref: `cas:sha256-${hash}`, digest: bytesToHex(sha256Sync(encoded)) }
+            segmentedRoots.push(hash)
+            packedTopics.push([topic, binding, null])
+          } else {
+            packedTopics.push([topic, binding, value])
+          }
+        }
+        state = { ...rest, topics: packedTopics }
+        if (Object.keys(pages).length > 0) topicPages = pages
+      } else {
+        await base.engine.hydrateTopics()
+        const { settledHeight: _kernelHeight, ...exported } = base.engine.exportState()
+        state = exported
+      }
       // A public checkpoint carries its domain's working set too: the modules, imports and
       // configuration its bindings name at the cut, so a reader runs the domain from the bundle alone
       const bindings = isPublic ? [...session.authorityView!.bindings(throughMs).values()].filter(b => b.domain === domain) : []
@@ -83,12 +130,15 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const settled = session.settledTail(domain, throughMs, heads)
       if (settled === null) return null
       const { nodes, externalPublicRoots } = await contentClosure(session, state, isPublic, workingSet, descriptors)
+      const allExternalRoots = segmentedRoots.length > 0
+        ? [...new Set([...externalPublicRoots, ...segmentedRoots])].sort()
+        : externalPublicRoots
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
-        state, nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
+        state, ...(topicPages !== undefined ? { topicPages } : {}), nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size,
         ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)),
         ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}) }
-      return { header, nodes, externalPublicRoots, stateRoot: checkpointStateRoot(header) }
+      return { header, nodes, externalPublicRoots: allExternalRoots, stateRoot: checkpointStateRoot(header) }
   })
 }
 
@@ -183,6 +233,18 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
   if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
   if (header.settled !== undefined && !validSettledTail(header.settled)) throw new Error('CHECKPOINT_HEADS_INVALID')
+  if (header.topicPages !== undefined) {
+    if (header.topicPages === null || typeof header.topicPages !== 'object' || Array.isArray(header.topicPages)) {
+      throw new Error('CHECKPOINT_TOPIC_PAGES_INVALID')
+    }
+    const topicNames = new Set(header.state.topics.map(([name]) => name))
+    for (const [name, page] of Object.entries(header.topicPages)) {
+      if (!topicNames.has(name) || !page || typeof page !== 'object' ||
+          !/^cas:sha256-[0-9a-f]{64}$/u.test(page.ref) || !/^[0-9a-f]{64}$/u.test(page.digest)) {
+        throw new Error('CHECKPOINT_TOPIC_PAGES_INVALID')
+      }
+    }
+  }
   return { domain, header, nodes, headerText, claim }
 }
 

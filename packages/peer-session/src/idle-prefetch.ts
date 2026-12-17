@@ -57,6 +57,7 @@ export interface IdleHandle {
 }
 
 export interface IdlePrefetcherOptions {
+  readonly onError?: (error: unknown) => void
   /** The underlying fetch: stops between requests once `signal` aborts; reports the plain bytes of what it stored. */
   readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly signal: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
   /** Whether anything else is going on (a demand read, a fold, a hidden page): no job starts then. */
@@ -167,7 +168,7 @@ export class IdlePrefetcher {
     this.#pending = true
     this.#schedule(() => {
       this.#pending = false
-      void this.#step()
+      void this.#step().catch(error => this.#report(error))
     })
   }
 
@@ -186,6 +187,15 @@ export class IdlePrefetcher {
   /** Whether `job` may fetch now: within its limits, and speculative work only without data saver. */
   #allowed(job: IdleJob): boolean {
     return this.#within(job) && (job.allowance !== undefined || !this.#options.saveData())
+  }
+
+  #report(error: unknown): void {
+    try {
+      if (this.#options.onError) this.#options.onError(error)
+      else console.warn('Idle prefetch failed', error)
+    } catch (observerError) {
+      console.warn('Idle prefetch error handler failed', observerError, error)
+    }
   }
 
   async #step(): Promise<void> {
@@ -228,8 +238,8 @@ export class IdlePrefetcher {
     }
     try {
       await job.run(fetch)
-    } catch {
-      // Failed (dropped: content nobody holds is not retried) or stopped, as the signal says
+    } catch (error) {
+      if (!signal.aborted || !(signal.reason instanceof IdleStop)) this.#report(error)
     } finally {
       this.#current = null
     }

@@ -90,6 +90,10 @@ describe('content progress', () => {
     await reader.sync()
     const events: ContentProgress[] = []
     const stop = reader.onContentProgress(p => events.push(p))
+    expect(await reader.content.get(ref, { localOnly: true })).toBeNull()
+    expect(await reader.content.get(ref, { offset: 0, length: 10, localOnly: true })).toBeNull()
+    await expect(reader.content.get(ref, { maxBytes: 1 })).rejects.toThrow('CONTENT_READ_LIMIT_EXCEEDED')
+    expect(events).toEqual([])
     expect(Buffer.from((await reader.content.get(ref))!).equals(file)).toBe(true)
     checkReads(events, `cas:sha256-${ref.hash}`, file.length)
     // Held now: a second read shows nothing; a range or a lone node never does

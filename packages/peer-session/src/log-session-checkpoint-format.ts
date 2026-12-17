@@ -1,8 +1,34 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState, type TopicPage } from '@chronolog/kernel'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { TransferredCasNode } from './log-session-types.js'
 import type { AnchorChainHead } from './log-anchors.js'
+
+/**
+ * Public topic states at or above this CBOR byte length are segmented into independent public CAS
+ * nodes (`LogCheckpointHeader.topicPages`) so cold readers fetch only the topics they actually touch
+ * and long histories with hundreds of historical topics keep checkpoint headers O(topic count).
+ */
+export const CHECKPOINT_TOPIC_PAGE_INLINE_BYTES = 8192
+
+/** Externalized CAS-backed topic page inside a public checkpoint header. */
+export interface CheckpointTopicPage {
+  readonly ref: string
+  readonly digest: string
+}
+
+const checkpointTopicPageHashes = new WeakMap<TopicPage, string>()
+
+/** Remember which public CAS node backs a lazy checkpoint `TopicPage` for O(1) re-export and snapshot staging. */
+export function registerCheckpointTopicPage(page: TopicPage, casHash: string): TopicPage {
+  checkpointTopicPageHashes.set(page, casHash)
+  return page
+}
+
+/** Return the public CAS hash backing `page` if it came from a segmented checkpoint. */
+export function checkpointTopicPageHash(page: TopicPage): string | undefined {
+  return checkpointTopicPageHashes.get(page)
+}
 
 /**
  * The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`) and of the base a
@@ -20,6 +46,8 @@ export interface LogCheckpointHeader {
   /** Facts the fold applied (those of an earlier checkpoint included). */
   readonly entryCount: number
   readonly state: Omit<DomainFoldState, 'settledHeight'>
+  /** Per-topic externalized public CAS topic pages (keyed by topic name); inline value slot in `state.topics` is `null`. */
+  readonly topicPages?: Readonly<Record<string, CheckpointTopicPage>>
   readonly nodes: readonly string[]
   readonly withdrawn?: number
   /**

@@ -650,13 +650,14 @@ export class ApplicationContent {
     return bytes
   }
   /** In-order chunk reader: local chunks directly, remote ones through one windowed multi-source puller. */
-  #chunkReader(reference: ContentReference, manifest: ContentManifest, signal: AbortSignal, lease: CacheLease, eager = false): ChunkReader {
+  #chunkReader(reference: ContentReference, manifest: ContentManifest, signal: AbortSignal, lease: CacheLease, eager = false, localOnly = false): ChunkReader {
     let puller: ChunkPuller | undefined
     return {
       next: async index => {
         if (puller === undefined) {
           const local = await this.#localChunk(reference, manifest, index, signal)
           if (local !== null) return local
+          if (localOnly) throw new Error('CONTENT_CHUNK_MISSING')
           const sources = [...this.#sources.values()].map(source => rangeOf(
             source.chunks === undefined ? undefined : (start, count, sink, s) => source.chunks!(reference, start, count, sink, { signal: s }),
             (i, s) => source.chunk(reference, i, { signal: s })))
@@ -675,15 +676,15 @@ export class ApplicationContent {
       close: () => puller?.close(),
     }
   }
-  async *#read(input: ContentReference, options: ContentOptions = {}): AsyncIterable<Uint8Array> {
+  async *#read(input: ContentReference, options: ContentOptions = {}, localOnly = false): AsyncIterable<Uint8Array> {
     const reference = this.#reference(input), scope = await this.#readScope(reference, options)
     let chunks: ChunkReader | undefined
     try {
       const lease = await this.#cacheLease('private', reference.id)
-      const manifest = await this.#manifest(reference, scope.signal, false, lease); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
+      const manifest = await this.#manifest(reference, scope.signal, localOnly, lease); check(manifest !== null, 'CONTENT_MANIFEST_MISSING')
       const key = await this.#readEpochKey(reference); check(key !== null, 'CONTENT_KEY_MISSING')
       await this.#commitCache(lease, () => this.#cacheWrites(lease, reference.bytes, reference))
-      chunks = this.#chunkReader(reference, manifest, scope.signal, lease)
+      chunks = this.#chunkReader(reference, manifest, scope.signal, lease, false, localOnly)
       for (let index = 0; index < manifest.chunks.length; index++) {
         const bytes = await chunks.next(index)
         const plaintext = await decryptEpochPayload(key, envelope(bytes, reference.epoch, plainBytesAt(reference, index)), encodeRecord([`content/${reference.applicationId}`, manifest.stageId, index]))
@@ -995,8 +996,8 @@ export class ApplicationContent {
     }
   }
   #putBytes(bytes: Uint8Array, options?: ContentPutBytesOptions): Promise<ContentReference> { return putContentBytes(this, bytes, options) }
-  #readBytes(reference: ContentReference, options: ContentReadBytesOptions): Promise<Uint8Array> {
-    return readContentBytes({ read: (ref, opts) => this.#read(ref, opts) }, reference, options)
+  #readBytes(reference: ContentReference, options: ContentReadBytesOptions, localOnly = false): Promise<Uint8Array> {
+    return readContentBytes({ read: (ref, opts) => this.#read(ref, opts, localOnly) }, reference, options)
   }
   /**
    * Keyed-convergent deterministic encryption under the current epoch key:
@@ -1091,7 +1092,7 @@ export class ApplicationContent {
     if (isPrivateContentReference(target)) {
       const ref = this.#reference(target)
       if (options.maxBytes !== undefined) check(ref.bytes <= options.maxBytes, 'CONTENT_READ_LIMIT_EXCEEDED')
-      for await (const chunk of this.#read(ref, options.signal === undefined ? {} : { signal: options.signal })) {
+      for await (const chunk of this.#read(ref, options.signal === undefined ? {} : { signal: options.signal }, options.localOnly)) {
         yield chunk
       }
       return
@@ -1258,7 +1259,7 @@ export class ApplicationContent {
         return await this.#readBytes(target, {
           maxBytes: options.maxBytes ?? target.bytes,
           ...(options.signal === undefined ? {} : { signal: options.signal }),
-        })
+        }, options.localOnly)
       } catch (error) {
         if (error instanceof Error && (error.message === 'CONTENT_MANIFEST_MISSING' || error.message === 'CONTENT_CHUNK_MISSING')) {
           return null

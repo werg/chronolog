@@ -31,10 +31,12 @@ describe('content that waited for the service', () => {
       offline = true
       for (let i = 0; i < 5; i++) await app.content.put(new TextEncoder().encode(`note ${i} written offline`), { visibility: 'public' })
       expect(app.content.unpublished).toBe(5)
+      expect(app.status.contentPublishError).toBe('LOG_SERVICE_UNREACHABLE: offline')
       offline = false
       const before = puts
       await app.sync()
       expect(app.content.unpublished).toBe(0)
+      expect(app.status.contentPublishError).toBeUndefined()
       expect(puts - before).toBe(1)
       expect(rootsSent).toBe(5)
     } finally { await app.close() }

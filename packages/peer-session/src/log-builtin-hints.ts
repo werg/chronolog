@@ -72,6 +72,7 @@ export class LogBuiltinHints {
   #scanning: Promise<void> | null = null
   #rescan = false
   #stopUse: () => void = () => {}
+  #stopInterests: () => void = () => {}
   #closed = false
 
   constructor(options: LogBuiltinHintsOptions) {
@@ -97,6 +98,7 @@ export class LogBuiltinHints {
       this.#memory.used[builtin] = this.#o.now()
       void this.#save()
     })
+    this.#stopInterests = this.#o.session.interests?.onChange(() => { this.bindingsChanged() }) ?? (() => {})
     if (this.#off) return
     if (Array.isArray(this.#o.prefetch)) this.#o.builtins.prefetch(this.#o.prefetch, 'explicit')
     const since = this.#o.now() - RECENT_USE_MS
@@ -173,6 +175,7 @@ export class LogBuiltinHints {
     this.#closed = true
     this.#lifetime.abort()
     this.#stopUse()
+    this.#stopInterests()
   }
 
   /** Ends this session's content prefetches when it closes (the runtime may serve other sessions). */
@@ -219,6 +222,9 @@ export class LogBuiltinHints {
     for (const b of this.#o.session.bindings()) {
       if (this.#closed) return
       if (this.#scanned.has(b.programHash)) continue
+      // In focused topic-affinity mode, skip declaring/prefetching heavy builtins (e.g. SQLite-CAS
+      // or machine emulators) for unfocused topics until the user expresses interest in them.
+      if (this.#o.session.interests?.mode === 'focused' && !this.#o.session.interests.isInterested(b.topic)) continue
       // The checkpoint being installed carries this program: read it from there once it binds
       if (this.#o.session.bindingsAwaitCheckpoint(b.domain)) continue
       const descriptors = bindingDerivations(b)

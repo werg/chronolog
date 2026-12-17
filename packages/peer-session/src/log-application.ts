@@ -1,3 +1,4 @@
+import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
 import { domainLabel } from './domain-records.js'
 import type { LogTopicInterestsApi, TopicAffinityOptions } from './log-topic-affinity.js'
 import { observeOperation } from './operation-observer.js'
@@ -425,8 +426,7 @@ export type LogReadViewQueryResult<T = unknown> =
   | { readonly ok: true; readonly value: T }
   | { readonly ok: false; readonly code: string; readonly message: string }
 
-/** Maximum number of queries accepted in a single `LogReadView.queryMany` call. */
-export const MAX_READ_VIEW_QUERY_MANY = 128
+export { MAX_READ_VIEW_QUERY_MANY }
 
 /** One coherent read of the application at a revision. */
 export interface LogReadView {
@@ -725,6 +725,10 @@ export interface LogApplicationStatus {
   readonly pendingOperations: number
   readonly lastSyncAtMs: number | null
   readonly syncError: string | null
+  /** Last failed content upload while local roots are still waiting for publication. */
+  readonly contentPublishError?: string
+  /** Last failed idle job. A demand read can retry the same content. */
+  readonly lastPrefetchError?: string
   readonly canAuthor: boolean
   /**
    * This device waits for a group key (`missingKeys` is not empty): it stopped reading at a fact it
@@ -1071,6 +1075,8 @@ export class LogApplicationSession {
   #syncAgain = false
   #lastSyncAtMs: number | null = null
   #syncError: string | null = null
+  #contentPublishError: string | null = null
+  #lastPrefetchError: string | null = null
   #closed = false
   readonly #visibilityDocument = typeof globalThis.document?.addEventListener === 'function' ? globalThis.document : null
   #idleStreak = 0
@@ -1153,8 +1159,19 @@ export class LogApplicationSession {
       try {
         await this.session.publishContent([root])
         this.#unpublished.delete(root)
-      } catch {
-        // Offline or refused for now: the next sync tries again
+      } catch (error) {
+        // Keep the durable local write and retry on sync. A concurrent sync
+        // may already have published this root while the upload was pending.
+        if (this.#closed || !this.#unpublished.has(root)) return
+        const message = error instanceof Error ? error.message : String(error)
+        if (this.#contentPublishError === message) return
+        this.#contentPublishError = message
+        this.#emitStatus()
+        return
+      }
+      if (!this.#closed && !this.#unpublished.size && this.#contentPublishError !== null) {
+        this.#contentPublishError = null
+        this.#emitStatus()
       }
     }
     this.content = {
@@ -1173,20 +1190,38 @@ export class LogApplicationSession {
           const offset = getOptions.offset ?? 0
           // Without `length`, to the end (at most `maxBytes`)
           const length = getOptions.length ?? getOptions.maxBytes ?? Number.MAX_SAFE_INTEGER
-          return this.session.readContentRange(rootOf(target), offset, length)
+          try {
+            return await this.session.readContentRange(rootOf(target), offset, length, getOptions.localOnly)
+          } catch (error) {
+            if (getOptions.localOnly && error instanceof Error && error.message.startsWith('CONTENT_MISSING:')) return null
+            throw error
+          }
         }
-        const local = await store.get(target, { ...(getOptions ?? {}), localOnly: true }).catch(() => null)
-        if (local !== null) return local
+        const local = await store.get(target, { ...(getOptions ?? {}), localOnly: true })
+        if (local !== null || getOptions?.localOnly) return local
         // Fetch the content's nodes (and everything they link) from the log service, then read here;
         // a public blob's reference declares its size, so its progress has a total
         const total = typeof target === 'object' && target.profile === 'chronolog-blob-v2' ? target.bytes : undefined
-        await this.session.fetchContent([rootOf(target)], undefined, total !== undefined ? { total } : undefined).catch(() => 0)
+        try {
+          await this.session.fetchContent([rootOf(target)], undefined, total !== undefined ? { total } : undefined)
+        } catch (error) {
+          getOptions?.signal?.throwIfAborted()
+          // The content store can have another source. A transport failure
+          // is not evidence that the object is absent.
+          const recovered = await store.get(target, getOptions ?? {})
+          if (recovered !== null || (error instanceof Error && error.message.startsWith('CONTENT_MISSING:'))) return recovered
+          throw error
+        }
         return store.get(target, getOptions ?? {})
       },
       // Whether the log holds it: its root node alone answers, never what the root links
       has: async target => {
         if (await store.has(target)) return true
-        await this.session.fetchContent([rootOf(target)], undefined, { links: false }).catch(() => 0)
+        try {
+          await this.session.fetchContent([rootOf(target)], undefined, { links: false })
+        } catch (error) {
+          if (!(error instanceof Error && error.message.startsWith('CONTENT_MISSING:'))) throw error
+        }
         // A private manifest is read here to answer; a public blob's root is enough
         return isPrivateContentReference(target) ? store.has(target) : (await cas.get(rootOf(target), 'public')) !== null
       },
@@ -1318,6 +1353,15 @@ export class LogApplicationSession {
       ...(options.auditMode !== undefined ? { auditMode: options.auditMode } : {}),
     })
     let hints: LogBuiltinHints | null = null
+    const prefetchReporter: { report?: (error: unknown) => void } = {}
+    const idle = options.idlePrefetch
+    const idlePrefetch = options.prefetch === false || idle === false ? false : {
+      ...idle,
+      onError(error: unknown) {
+        prefetchReporter.report?.(error)
+        idle?.onError?.(error)
+      },
+    }
     const session = await LogSession.open({
       onBindings: () => hints?.bindingsChanged(),
       logId: options.genesis.logId,
@@ -1332,7 +1376,7 @@ export class LogApplicationSession {
       // Working sets can be enabled independently of speculative builtin downloads.
       ...(options.residentTopics && { residentTopics: options.residentTopics }),
       ...(options.topicAffinity !== undefined ? { topicAffinity: options.topicAffinity } : {}),
-      ...(options.prefetch === false ? { idlePrefetch: false } : options.idlePrefetch !== undefined ? { idlePrefetch: options.idlePrefetch } : {}),
+      idlePrefetch,
       ...(options.now !== undefined ? { now: options.now } : {}),
       ...(computePool !== null ? { computePool } : {}),
       // Finality asks the session's registry first; opted out of the process default, an empty one
@@ -1345,6 +1389,12 @@ export class LogApplicationSession {
       ApplicationContent: Content,
       casMirrorContentSource,
     })
+    prefetchReporter.report = error => {
+      const message = error instanceof Error ? error.message : String(error)
+      if (app.#closed || app.#lastPrefetchError === message) return
+      app.#lastPrefetchError = message
+      app.#emitStatus()
+    }
     app.builtins = builtins
     hints = app.#hints = new LogBuiltinHints({
       logId: options.genesis.logId, session, builtins, cas, store: options.store, now: options.now ?? Date.now,
@@ -1656,6 +1706,14 @@ export class LogApplicationSession {
    */
   prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' }): IdleHandle {
     return this.session.prefetch(target, options)
+  }
+
+  /**
+   * Prefetch a WASI derivation descriptor's minimal cold-start set (program closure + image root
+   * + `/pkg/*` root manifests + optional VFS drive directory index) while idle.
+   */
+  prefetchWasiDescriptor(target: Parameters<LogSession['prefetchWasiDescriptor']>[0]): IdleHandle {
+    return this.session.prefetchWasiDescriptor(target)
   }
 
   /**
@@ -3886,6 +3944,8 @@ export class LogApplicationSession {
       pendingOperations: this.session.pendingCount,
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
+      ...(this.#contentPublishError !== null && { contentPublishError: this.#contentPublishError }),
+      ...(this.#lastPrefetchError !== null && { lastPrefetchError: this.#lastPrefetchError }),
       canAuthor: this.session.authority === null || this.isWriter(),
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
@@ -4360,6 +4420,7 @@ export class LogApplicationSession {
         await this.session.publishContent(roots)
         for (const root of roots) this.#unpublished.delete(root)
       }
+      if (!this.#unpublished.size) this.#contentPublishError = null
       // Keys that arrived let the next pass read and send what waited for them. A device that is no
       // member yet has none sealed to it, and one joining gets its first keys in the join's answer:
       // neither asks for any (the join's own sync asks for what the answer did not bring)

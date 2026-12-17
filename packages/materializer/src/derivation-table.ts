@@ -19,12 +19,14 @@ import {
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
-import { wasiDriveRoot } from './wasi-proc-v3-vfs.js'
+import { prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
 import { wasiProgramBuilds, type ProgramBuilds } from './program-builds.js'
 import type { WasiRunLane } from './wasi-run-lane.js'
 export {
   BUILD_FORMAT_PREFIX, buildKey, continuationBuildKey, isContinuationBuildOf, WASM_CONTINUATION_BUILD_FORMAT, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim,
 } from './program-builds.js'
+export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
+export { readWasiProcV3Descriptor, wasiProcV3Packages } from './wasi-proc-v3.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
 import { WASM_LINKED_HOST_CHECKPOINT_FORMAT, WASM_MERKLE_CHECKPOINT_FORMAT } from './wasi-proc-v3-quantum.js'
@@ -919,7 +921,19 @@ export class DerivationTable implements DeriveHost {
       const want = await unheld(refs.filter(ref => CAS_REF.test(ref)).map(parseCasRef))
       if (want.length > 0) await fetch(want)
     }
-    await Promise.all([program(), roots(), files()].map(p => p.catch(() => {})))
+    const drive = async (): Promise<void> => {
+      const treeRoot = wasiDriveRoot(request.context)
+      if (treeRoot === null) return
+      const inputRec = request.inputs !== null && typeof request.inputs === 'object' && !Array.isArray(request.inputs)
+        ? request.inputs as Readonly<Record<string, JsonValue>> : {}
+      const dirs: string[] = ['/']
+      if (typeof inputRec.cwd === 'string') {
+        const mapped = inputRec.cwd === '/mnt' ? '/' : inputRec.cwd.startsWith('/mnt/') ? inputRec.cwd.slice('/mnt'.length) : inputRec.cwd
+        if (mapped.startsWith('/')) dirs.push(mapped)
+      }
+      await prefetchVfsDrive(cas, treeRoot, dirs, fetch, partition)
+    }
+    await Promise.all([program(), roots(), drive(), files()].map(p => p.catch(() => {})))
   }
 
   /** Whether this replica runs derivations (every policy but `claims-only`). */
@@ -1403,24 +1417,15 @@ export class DerivationTable implements DeriveHost {
     const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
     // One-shot builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
+      ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
       ...(this.#options.builds === undefined ? {} : { programBuilds: wasiProgramBuilds(this.#options.builds, this.#options.prefetchRun) }) }
-    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(await this.#forWorker(job), env)
+    if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
     return runDerivationJob(job, {
       ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
-      ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
       ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),
       // A lazy resume brings the pages it misses without ending the run
       ...(this.#options.fetchClaimNodes === undefined ? {} : { fetchNodes: this.#options.fetchClaimNodes }),
     })
-  }
-
-  /**
-   * `job` as a worker takes it: with the verifier itself, not its loader (loaded here first). A
-   * worker keeps no side module builds: it compiles a side module itself, to the same result. It
-   * asks the session for one-shot builds (`programBuild` host reads).
-   */
-  async #forWorker(job: DerivationJob): Promise<DerivationJob> {
-    return job.kind === 'wasi-proc-v3' && this.#zkVerifier !== undefined ? { ...job, zkVerifier: await this.#zkVerifier() } : job
   }
 
   /**
@@ -1461,8 +1466,8 @@ export class DerivationTable implements DeriveHost {
         cas: this.#options.cas, descriptor: d, inputs: request.inputs, context: request.context,
         partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(queryTopic !== undefined ? { queryTopic } : {}),
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
-        // A worker takes the verifier itself, not its loader: loaded before the run goes there
-        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: await this.#zkVerifier() }),
+        // Loaded lazily over the run-lane channel only if the guest invokes `chronolog_proc.zk_verify`.
+        ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
       }, signal!) : await this.#runJob({
         kind: 'wasi-proc-v3',
         descriptor: d,
