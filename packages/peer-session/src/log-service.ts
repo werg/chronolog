@@ -630,13 +630,28 @@ export function connectLogService(
     const options3 = args[3] as { reader?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
+    let callerSignal: AbortSignal | undefined
+    const wireArgs = args.slice(0, trimmed)
+    if (method === 'getContent' && wireArgs.length >= 3 && wireArgs[2] !== null && typeof wireArgs[2] === 'object') {
+      const rawOpts = wireArgs[2] as { readonly signal?: AbortSignal; readonly encodings?: readonly string[]; readonly closure?: boolean }
+      if (rawOpts.signal !== undefined) {
+        callerSignal = rawOpts.signal
+        const { signal: _omit, ...rest } = rawOpts
+        if (Object.keys(rest).length === 0) wireArgs.splice(2, 1)
+        else wireArgs[2] = rest
+      }
+    }
+    if (callerSignal?.aborted) {
+      throw callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+    }
     const controller = new AbortController()
+    const onCallerAbort = (): void => { controller.abort(callerSignal?.reason) }
+    callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
     let timer = setTimeout(() => controller.abort(), timeoutMs)
     const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
     let response: Response
     let payload: string | Uint8Array
     try {
-      const wireArgs = args.slice(0, trimmed)
       const encoded = encodeLogWire(wireArgs)
       const publicContent = method === 'getContent' && publicContentArgs(wireArgs)
       const headers: Record<string, string> = {}
@@ -653,10 +668,12 @@ export function connectLogService(
       const bytes = await readBody(response, alive)
       payload = response.headers.get('content-type')?.startsWith('application/cbor') ? bytes : new TextDecoder().decode(bytes)
     } catch (err) {
+      if (callerSignal?.aborted) throw callerSignal.reason ?? err
       if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} was silent for over ${timeoutMs} ms`, { cause: err })
       throw err
     } finally {
       clearTimeout(timer)
+      callerSignal?.removeEventListener('abort', onCallerAbort)
     }
     if (response.status === 429) {
       // Capped: the wait holds every sync and signal of the session (`#retryAt`)

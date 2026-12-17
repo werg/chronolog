@@ -628,7 +628,7 @@ const PUBLISH_ROOTS_PER_REQUEST = 1_024
  * aside): a writer outside the mesh, or a fact no link passed on, is fetched at once. When its links carried the change it syncs at most every
  * `CHANGE_SYNC_LINKED_MS` (finality comes with the statements its links pass on).
  */
-const CHANGE_LINK_GRACE_MS = 2_000
+const CHANGE_LINK_GRACE_MS = 400
 const CHANGE_SYNC_LINKED_MS = 10 * 60_000
 
 const isRecordLike = (value: unknown): value is Record<string, unknown> => value !== null && typeof value === 'object' && !Array.isArray(value)

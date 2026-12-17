@@ -37,6 +37,8 @@ export interface WasiRunResult { readonly output: JsonValue; readonly reads: Was
 export interface WasiRunLane {
   /** Run `job` where `signal` stops it: it rejects with the signal's reason, at once, on abort. */
   run(job: WasiRunJob, signal: AbortSignal): Promise<WasiRunResult>
+  /** Pre-spawn the idle worker so the first run does not pay worker boot/module-load latency. */
+  warm?(): void
   /** Terminate the idle worker (runs in progress go on; their workers end with them). */
   close(): void
 }
@@ -300,6 +302,9 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
           if (!finished) worker.endpoint.postMessage({ t: 'run', job: rest, queries: queryTopic !== undefined, sweepEpoch: cas.sweepEpoch } satisfies ToRunWorker)
         })
       })
+    },
+    warm() {
+      if (idle === null) idle = start()
     },
     close() {
       const worker = idle

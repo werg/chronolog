@@ -2530,12 +2530,15 @@ export class LogSession {
         }
       }
       if (todo.length === 0) continue
-      // Split large missing-hash sets into deterministic 24-hash slices (~1.7 KiB wire JSON,
-      // well under the 2048-byte GET /getContent limit) and fetch up to 6 slices in parallel
-      // so every chunk hits edge/CDN immutable caches with zero Durable Object reads.
+      // Split large missing-hash sets into deterministic slices and fetch in parallel
+      // for demand reads so every chunk hits edge/CDN immutable caches with zero Durable Object reads.
+      // Idle prefetch runs strictly serial (concurrency 1, smaller 8-hash slices) and forwards its
+      // AbortSignal to the HTTP client so any foreground read/write/sync preempts and cancels it
+      // immediately instead of fighting 6 background streams for WAN bandwidth.
       todo.sort()
-      const FETCH_SLICE_HASHES = 24
-      const FETCH_CONCURRENCY = 6
+      const isIdle = progress?.idle === true
+      const FETCH_SLICE_HASHES = isIdle ? 8 : 24
+      const FETCH_CONCURRENCY = isIdle ? 1 : 6
       const slices: string[][] = []
       for (let i = 0; i < todo.length; i += FETCH_SLICE_HASHES) slices.push(todo.slice(i, i + FETCH_SLICE_HASHES))
       const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)
@@ -2551,7 +2554,7 @@ export class LogSession {
           progress?.signal?.throwIfAborted()
           const index = cursor++
           try {
-            results[index] = await this.#getContentOnce(slices[index]!, closure, progress?.idle === true)
+            results[index] = await this.#getContentOnce(slices[index]!, closure, isIdle, progress?.signal)
           } catch (error) {
             if (!fallback || progress?.signal?.aborted === true) throw error
             hostError ??= error instanceof Error ? error : new Error("CONTENT_HOST_FAILED", { cause: error })
@@ -2745,9 +2748,10 @@ export class LogSession {
    * and, from requests it joined, only the nodes it asked for: a reader admits a node only when it
    * asked for it or a node before it links it, and what a joined answer linked is fetched next.
    */
-  #getContentOnce(hashes: readonly string[], closure = false, idle = false): Promise<ContentAnswer> {
+  #getContentOnce(hashes: readonly string[], closure = false, idle = false, signal?: AbortSignal): Promise<ContentAnswer> {
     const host = this.host
     if (host === null) return Promise.reject(new Error('SESSION_NO_HOST'))
+    if (signal?.aborted) return Promise.reject(signal.reason ?? new DOMException('The operation was aborted.', 'AbortError'))
     const joined = new Set<Promise<ContentAnswer>>()
     const fresh: string[] = []
     for (const h of hashes) {
@@ -2757,13 +2761,18 @@ export class LogSession {
     }
     let own: Promise<ContentAnswer> | null = null
     if (fresh.length > 0) {
-      const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}) }
+      const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(signal !== undefined ? { signal } : {}) }
       if (idle) this.#idleRequests.add(options)
       const request = host.getContent(this.logId, fresh, options)
       own = request
-      for (const h of fresh) this.#contentInFlight.set(h, request)
-      const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
-      request.then(done, done)
+      // Only register non-abortable demand requests in `#contentInFlight`: idle requests still
+      // join in-flight demand reads (never duplicating them), while aborting an idle fetch on
+      // preemption can never abort a demand read.
+      if (!idle && signal === undefined) {
+        for (const h of fresh) this.#contentInFlight.set(h, request)
+        const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
+        request.then(done, done)
+      }
     }
     if (joined.size === 0) return own!
     return Promise.all([own ?? Promise.resolve(null), ...joined]).then(([mine, ...others]) => {
@@ -2785,12 +2794,13 @@ export class LogSession {
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     if (!this.host) throw new Error('SESSION_NO_HOST')
     // Coalesce concurrent uploads of the exact same root (e.g. background content.put + fact push)
-    // so neither waits for a duplicate putContent round trip.
+    // so neither waits for a duplicate putContent round trip. Preempt idle prefetch so uploads
+    // never fight background downloads for WAN bandwidth.
     if (roots.length === 1) {
       const only = roots[0]!
       const existing = this.#publishingRoots.get(only)
       if (existing !== undefined) return existing
-      const run = this.#publishContentNow(cas, this.host, roots)
+      const run = this.#requested(() => this.#publishContentNow(cas, this.host!, roots))
       this.#publishingRoots.set(only, run)
       try { return await run } finally {
         if (this.#publishingRoots.get(only) === run) this.#publishingRoots.delete(only)
@@ -2798,7 +2808,7 @@ export class LogSession {
     }
     const inFlight = roots.map(r => this.#publishingRoots.get(r)).filter((p): p is Promise<number> => p !== undefined)
     if (inFlight.length > 0) await Promise.allSettled(inFlight)
-    return this.#publishContentNow(cas, this.host, roots)
+    return this.#requested(() => this.#publishContentNow(cas, this.host!, roots))
   }
 
   async #publishContentNow(cas: ContentAddressedStore, host: LogServiceApi, roots: readonly string[]): Promise<number> {
@@ -4057,15 +4067,17 @@ export class LogSession {
    */
   async syncWithHost(afterBoot?: BootResponse): Promise<SessionSyncResult> {
     this.#assertOpen()
-    const first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
-    // Steps left pending past `deferUnclaimedMs` run here now
-    await this.#resolveDuePending()
-    // What the fold ran for others, attested and sent in the same sync
-    if ((this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0) && (await this.publishAttestations()) > 0) {
-      const next = await this.#syncWithHostOnce()
-      return { ...next, pulledCount: first.pulledCount + next.pulledCount, pushedCount: first.pushedCount + next.pushedCount, rewrappedCount: first.rewrappedCount + next.rewrappedCount, rejected: [...first.rejected, ...next.rejected] }
-    }
-    return first
+    return this.#requested(async () => {
+      const first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
+      // Steps left pending past `deferUnclaimedMs` run here now
+      await this.#resolveDuePending()
+      // What the fold ran for others, attested and sent in the same sync
+      if ((this.#pendingAttestations.size > 0 || this.#pendingBuildClaims.size > 0) && (await this.publishAttestations()) > 0) {
+        const next = await this.#syncWithHostOnce()
+        return { ...next, pulledCount: first.pulledCount + next.pulledCount, pushedCount: first.pushedCount + next.pushedCount, rewrappedCount: first.rewrappedCount + next.rewrappedCount, rejected: [...first.rejected, ...next.rejected] }
+      }
+      return first
+    })
   }
 
   /**
@@ -4083,7 +4095,7 @@ export class LogSession {
   /** Send the current durable outbox without waiting for a history pull. Concurrent callers share the same batch. */
   publishPending(): Promise<SessionSyncResult> {
     this.#assertOpen()
-    this.#publishing ??= publishOutbox(this.#syncAccess).finally(() => { this.#publishing = null })
+    this.#publishing ??= this.#requested(() => publishOutbox(this.#syncAccess)).finally(() => { this.#publishing = null })
     return this.#publishing
   }
 

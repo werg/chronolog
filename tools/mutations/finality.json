@@ -290,8 +290,8 @@
   {
     "id": "finality-family-import-unremembered",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "          if (importedId !== null) this.#imported.add(importedId)",
-    "replace": "          void importedId",
+    "find": "              this.#imported.add(importedId)",
+    "replace": "              void importedId",
     "suite": "packages/peer-session/src/family-imports.test.ts",
     "test": "an import folds once on every replica: warm, from a checkpoint, replaying the log and reopened"
   },

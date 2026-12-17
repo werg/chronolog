@@ -774,4 +774,57 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
       handle.cancel()
     }
   }, 60_000)
+
+  it('idle prefetch runs serial (concurrency 1), forwards AbortSignal, and yields immediately to syncWithHost/publishPending', async context => {
+    const { genesis, host, programHash } = await processLog(context)
+    const tasks: (() => void)[] = []
+    let armed = false
+    let activeIdle = 0
+    let maxActiveIdle = 0
+    let idleSignalAborted = false
+    let releaseIdleGate: (() => void) | null = null
+    const wrappedHost = new Proxy(host, {
+      get(target, prop) {
+        if (prop === 'getContent') {
+          return async (...args: Parameters<LogService['getContent']>) => {
+            const signal = args[2]?.signal
+            if (armed && signal !== undefined) {
+              activeIdle++
+              maxActiveIdle = Math.max(maxActiveIdle, activeIdle)
+              try {
+                await new Promise<void>((resolve, reject) => {
+                  releaseIdleGate = resolve
+                  const onAbort = () => { idleSignalAborted = true; reject(signal.reason ?? new Error('ABORTED')) }
+                  if (signal.aborted) onAbort()
+                  else signal.addEventListener('abort', onAbort, { once: true })
+                })
+                return await target.getContent(...args)
+              } finally {
+                activeIdle--
+              }
+            }
+            return target.getContent(...args)
+          }
+        }
+        const value = Reflect.get(target, prop, target)
+        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      },
+    })
+    const replica = await LogApplicationSession.open({
+      genesis, identity: createLogIdentity(), host: wrappedHost, store: new MemoryBytesStore(),
+      syncIntervalMs: 0, derive: TRUST, idlePrefetch: { schedule: work => { tasks.push(work) }, saveData: false },
+    })
+    context.onTestFinished(() => replica.close())
+    await replica.sync()
+    // Arm AFTER initial sync & hint scan so we specifically gate IdlePrefetcher's own fetch
+    armed = true
+    for (const task of tasks.splice(0)) task()
+    await vi.waitFor(() => expect(releaseIdleGate).not.toBeNull())
+    expect(maxActiveIdle).toBe(1)
+    // A foreground sync immediately preempts and aborts the in-flight idle getContent
+    await replica.sync()
+    expect(idleSignalAborted).toBe(true)
+    expect(replica.costs().idlePreempted).toBeGreaterThanOrEqual(1)
+    expect(await replica.cas.get(programHash, 'public')).toBeNull()
+  }, 60_000)
 })

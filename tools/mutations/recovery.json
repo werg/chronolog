@@ -90,8 +90,8 @@
   {
     "id": "recovery-close-drops-running-ingests",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerFactsNow(domain, facts, from)))",
-    "replace": "this.#whileOpen(() => this.#ingestPeerFactsNow(domain, facts, from))",
+    "find": "this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerFactsNow(domain, facts, from, results)))",
+    "replace": "this.#whileOpen(() => this.#ingestPeerFactsNow(domain, facts, from, results))",
     "suite": "packages/peer-session/src/log-session-robustness.test.ts",
     "test": "close lets a peer ingest already running finish: the store keeps what it took and its fold, so a reopen folds nothing again"
   },
@@ -186,8 +186,8 @@
   {
     "id": "recovery-read-cache-stale-seq",
     "source": "packages/records/src/indexeddb-bytes-store.ts",
-    "find": "      if (seq !== this.#cacheSeq) this.#clearCache()",
-    "replace": "      if (seq < 0) this.#clearCache()",
+    "find": "      if (casGen !== this.#cacheGen) this.#clearCache()",
+    "replace": "      if (casGen < 0) this.#clearCache()",
     "suite": "packages/records/src/indexeddb-bytes-store.test.ts",
     "test": "serves cached content bodies without a transaction and empties the cache on any write, from any handle, or an abort"
   },

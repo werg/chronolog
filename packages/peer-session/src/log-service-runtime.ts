@@ -3186,9 +3186,11 @@ export class LogService {
   getContent(
     logId: string,
     hashes: readonly string[],
-    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean },
+    options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
+    options?.signal?.throwIfAborted()
     return this.#run(async () => {
+      options?.signal?.throwIfAborted()
       await this.#getLog(logId)
       if (!Array.isArray(hashes) || hashes.length > 4096) throw new Error('CONTENT_INVALID')
       const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'

@@ -1570,8 +1570,8 @@
   {
     "id": "wasm-lazy-untouched-page-written",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "            if (prevPage === undefined) continue\n",
-    "replace": "            if (prevPage === undefined) { pf.writeFrom(off, nextPage); dirty.push(off / CHECKPOINT_PAGE_SIZE); continue }\n",
+    "find": "untouched.pages?.[offset / CHECKPOINT_PAGE_SIZE] !== 0 || lazy.matches(offset / CHECKPOINT_PAGE_SIZE, page)",
+    "replace": "false && untouched.pages?.[offset / CHECKPOINT_PAGE_SIZE] !== 0 && lazy.matches(offset / CHECKPOINT_PAGE_SIZE, page)",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "a cold lazy resume (polls: fuel) loads only the pages it touches and reaches the same outputs, roots and fuel as an eager and a warm one"
   },

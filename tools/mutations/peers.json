@@ -298,7 +298,7 @@
   {
     "id": "peers-fold-snapshot-state-unchecked",
     "source": "packages/peer-session/src/log-session-fold-snapshot.ts",
-    "find": "      if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part.state) !== part.stateDigest) return false",
+    "find": "      if (!Number.isSafeInteger(part.count) || part.count < 0 || stateDigest(part) !== part.stateDigest) return false",
     "replace": "      if (!Number.isSafeInteger(part.count) || part.count < 0) return false",
     "suite": "packages/peer-session/src/log-fold-snapshot.test.ts",
     "test": "discards a kept fold that no longer matches the facts held, and one damaged in storage: the domain folds again"
@@ -978,7 +978,7 @@
   {
     "id": "peers-body-budget-unchecked",
     "source": "packages/peer-session/src/log-peer-facts.ts",
-    "find": " || this.#budgetUsed + bytes.byteLength > (this.#o.bodyBudgetBytes ?? PEER_BODY_BUDGET_BYTES)",
+    "find": " || bytes.byteLength > this.#remainingBudget()",
     "replace": "",
     "suite": "packages/peer-session/src/log-peer-facts.test.ts",
     "test": "a peer serves a body its registry names, checked against the ref, within the budget only"
@@ -1650,7 +1650,7 @@
   {
     "id": "peers-node-past-budget",
     "source": "packages/peer-session/src/log-peer-facts.ts",
-    "find": "encoded.byteLength > PEER_NODE_MAX_BYTES || this.#budgetUsed + encoded.byteLength > budget) { none.push(hash); continue }",
+    "find": "encoded.byteLength > PEER_NODE_MAX_BYTES || encoded.byteLength > this.#remainingBudget()) { none.push(hash); continue }",
     "replace": "encoded.byteLength > PEER_NODE_MAX_BYTES) { none.push(hash); continue }",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a peer serves only nodes it holds, within its link's byte budget, and names the rest at once"

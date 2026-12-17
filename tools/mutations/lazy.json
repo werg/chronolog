@@ -682,8 +682,8 @@
   {
     "id": "lazy-idle-hidden-page",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "      busy: () => this.#demandReads > 0 || this.#folding.size > 0 || !visible(),\n",
-    "replace": "      busy: () => this.#demandReads > 0 || this.#folding.size > 0,\n",
+    "find": "      busy: () => this.foregroundBusy || !visible(),\n",
+    "replace": "      busy: () => this.foregroundBusy,\n",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing"
   },
@@ -1114,8 +1114,8 @@
   {
     "id": "lazy-snapshot-cold-query",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "return this.#faultingIn(source, () => program.query(state === undefined",
-    "replace": "return ((_: ReadSource, read: () => Promise<unknown>) => read())(source, () => program.query(state === undefined",
+    "find": "return this.#requested(() => this.#faultingIn(source, () => program.query(captured.states.get(topic)",
+    "replace": "return this.#requested(() => ((_: ReadSource, read: () => Promise<unknown>) => read())(source, () => program.query(captured.states.get(topic)",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "carries public content by reference: a cold reader fetches none of it until it reads it"
   }

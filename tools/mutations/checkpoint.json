@@ -10,8 +10,8 @@
   {
     "id": "checkpoint-head-kept-by-public-key",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "if (wrote) this.#authorLastOps.set(authorPrincipalIdHex,",
-    "replace": "if (wrote) this.#authorLastOps.set(authorHex,",
+    "find": "              this.#authorLastOps.set(authorPrincipalIdHex,",
+    "replace": "              this.#authorLastOps.set(authorHex,",
     "suite": "packages/kernel/src/domain-commitments.test.ts",
     "test": "keeps one head per principal through commit, export, import, clone and fork"
   },

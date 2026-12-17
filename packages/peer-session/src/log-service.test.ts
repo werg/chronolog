@@ -314,6 +314,29 @@ describe('hosted log service', () => {
     expect(requests[3]!.url).toBe(`${base}/getContent`)
   })
 
+  it('aborts in-flight getContent HTTP requests when options.signal aborts without putting signal on the wire', async () => {
+    let seenUrl = ''
+    let seenAborted = false
+    const fetch = (url: string, init: RequestInit) => new Promise<Response>((_resolve, reject) => {
+      seenUrl = url
+      init.signal?.addEventListener('abort', () => {
+        seenAborted = true
+        reject(init.signal?.reason ?? new DOMException('Aborted', 'AbortError'))
+      }, { once: true })
+    })
+    const base = 'https://service.test/log'
+    const client = connectLogService(base, { fetch, pullByGet: true })
+    const hash = 'b'.repeat(64)
+    const ac = new AbortController()
+    const pending = client.getContent('log', [hash], { encodings: ['deflate-raw'], signal: ac.signal })
+    await Promise.resolve()
+    expect(seenUrl).toBe(`${base}/getContent?a=${encodeURIComponent(encodeLogWire(['log', [hash], { encodings: ['deflate-raw'] }]))}`)
+    const reason = new Error('PREEMPTED_FOR_TEST')
+    ac.abort(reason)
+    await expect(pending).rejects.toThrow('PREEMPTED_FOR_TEST')
+    expect(seenAborted).toBe(true)
+  })
+
   it('transports one full-sized artifact intact, keeps the batch cap and honors explicit HTTP limits', async () => {
     const service = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { client } = overHttp(service)
