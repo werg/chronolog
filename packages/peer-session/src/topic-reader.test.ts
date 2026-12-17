@@ -149,6 +149,23 @@ describe('createTopicReader', () => {
     expect(batches).toEqual([MAX_READ_VIEW_QUERY_MANY, 1, 1])
   })
 
+  it('retries transient fallbacks at the same root without rereading successful topics', async () => {
+    const batches: string[][] = []
+    const reader = createTopicReader({
+      queries: () => [{ topic: 'wm' }, { topic: 'jobs', fallback: null, cacheFallback: false }],
+      assemble: (_, values) => values.get('jobs'),
+    })
+    const view = (fail: boolean) => mockView({
+      stateRoot: 'root',
+      topics: { wm: { lastOp: null, value: {} }, jobs: { lastOp: null, value: 'ready', fail } },
+      onQueryMany: requests => batches.push(requests.map(r => r.topic)),
+    })
+    expect(await reader.derive(view(true))).toBeNull()
+    expect(await reader.derive(view(false))).toBe('ready')
+    expect(await reader.derive(view(false))).toBe('ready')
+    expect(batches).toEqual([['wm', 'jobs'], ['jobs']])
+  })
+
   it('does not repopulate a cleared cache from an outstanding read', async () => {
     const reader = createTopicReader({
       queries: () => [{ topic: 'wm' }],

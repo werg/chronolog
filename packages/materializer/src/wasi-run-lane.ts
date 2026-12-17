@@ -159,7 +159,11 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
   let cachedZkVerifier: Promise<WasiProcessVerifierSource> | undefined
   let nextRid = 0
   const ask = (message: FromRunWorker & { readonly rid: number }): Promise<ToRunWorker> =>
-    new Promise(resolve => { pending.set(message.rid, resolve); port.postMessage(message) })
+    new Promise(resolve => {
+      pending.set(message.rid, resolve)
+      try { port.postMessage(message) }
+      catch (error) { pending.delete(message.rid); throw error }
+    })
   const loadZkVerifier = (): Promise<WasiProcessVerifierSource> => {
     if (cachedZkVerifier !== undefined) return cachedZkVerifier
     const req = cachedZkVerifier = ask({ t: 'zk-verifier', rid: ++nextRid }).then(reply => {
@@ -179,7 +183,8 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
     }
     const store = new LaneStore(async keys => {
       const reply = await ask({ t: 'get', rid: ++nextRid, keys })
-      return reply.t === 'cas' ? reply.values : keys.map(() => null)
+      if (reply.t !== 'cas' || reply.values.length !== keys.length) throw new Error('WASI_RUN_LANE_INVALID_CAS_REPLY')
+      return reply.values
     }, casCache)
     // Not partial: a node is absent exactly when the session's store lacks it, as on its thread.
     const cas = new ContentAddressedStore({ store })
@@ -359,7 +364,7 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
         }
         void worker.ready.then(() => {
           if (!finished) worker.endpoint.postMessage({ t: 'run', job: rest, queries: queryTopic !== undefined, hasZkVerifier: zkVerifier !== undefined,
-            verifierId: zkVerifier === undefined ? 0 : identity(zkVerifier), storeId: identity(cas), sweepEpoch: cas.sweepEpoch } satisfies ToRunWorker)
+            verifierId: zkVerifier === undefined ? 0 : identity(zkVerifier), storeId: identity(cas.readCacheIdentity ?? cas), sweepEpoch: cas.sweepEpoch } satisfies ToRunWorker)
         }).catch(fail)
       })
     },

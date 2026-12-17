@@ -2448,10 +2448,10 @@ export class LogSession {
     const driveHash = typeof target.driveRoot === 'string'
       ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.driveRoot)?.[1] ?? null)
       : null
-    const driveDirs = target.driveDirs ?? ['/']
+    const driveDirs = driveHash === null ? [] : [...new Set(target.driveDirs ?? ['/'])].sort()
     const priority = target.priority === 'idle' ? 'programs' : 'explicit'
     return idle.enqueue({
-      key: `wasi-desc:${h}:${driveHash ?? ''}`,
+      key: `wasi-desc:${h}:${driveHash ?? ''}:${JSON.stringify(driveDirs)}`,
       priority,
       run: async fetch => {
         if (await cas.get(h, 'public') === null) await fetch([h], { links: false })

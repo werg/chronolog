@@ -6,7 +6,7 @@ import { PAGES_BUILTIN_ID, PROLLY_BUILTIN_ID } from './pages-bridge.js'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
 import { contentResourceHashes } from '@chronolog/records'
 import { STANDARD_MODULE_SOURCES } from './std-modules.js'
-import { driveFileList } from './wasi-proc-v3-vfs.js'
+import { driveFileList, prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 
 const LOG = 'a'.repeat(64)
 
@@ -71,6 +71,32 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
 }
 
 describe('chronolog/vfs over chronolog:prolly + chronolog:pages', () => {
+  it('prefetches only index and direct directory metadata and reuses warm index reads', async () => {
+    const source = await vfsHarness()
+    expect((await source.run('writeFile', { path: '/dir/file', text: 'data' })).ok).toBe(true)
+    const root = (source.state() as { treeRoot: string }).treeRoot.slice('cas:sha256-'.length)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const requests: string[][] = []
+    const fetch = async (hashes: readonly string[], options?: { readonly links?: false }) => {
+      expect(options?.links).toBe(false)
+      requests.push([...hashes])
+      for (const hash of hashes) {
+        const node = await source.cas.get(hash, 'public')
+        expect(await cas.put(node!.bytes, node!.links, 'public')).toBe(hash)
+      }
+    }
+    await prefetchVfsDrive(cas, root, ['/'], fetch)
+    expect(requests[0]).toEqual([root])
+    const count = requests.length
+    await prefetchVfsDrive(cas, root, ['/dir'], fetch)
+    expect(requests).toHaveLength(count + 1)
+    expect(requests[count]).toHaveLength(1)
+    await prefetchVfsDrive(cas, root, ['/dir'], fetch)
+    expect(requests).toHaveLength(count + 1)
+    const invalid = await cas.put(utf8('invalid index'), [], 'public')
+    await expect(prefetchVfsDrive(cas, invalid, ['/'], fetch)).rejects.toThrow()
+  })
+
   it('pins pages@1 and prolly@1 by descriptor hash', () => {
     expect(DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:pages']).toBe(PAGES_BUILTIN_ID)
     expect(DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:prolly']).toBe(PROLLY_BUILTIN_ID)

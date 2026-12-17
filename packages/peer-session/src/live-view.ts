@@ -216,6 +216,9 @@ export interface TopicQuerySpec<Value = unknown> {
   readonly project?: (raw: unknown) => Value
   /** Optional fallback value or handler when the topic is missing or the query rejects. */
   readonly fallback?: Value | ((error: unknown) => Value)
+  /** Set false to retry rejected queries on the next derive, even at the same root.
+   * Known absence of an optional topic remains cacheable. */
+  readonly cacheFallback?: boolean
   /** When `true`, skip querying if the topic is absent from `view.topics` and return `fallback`. */
   readonly optional?: boolean
 }
@@ -239,22 +242,24 @@ export interface TopicReader<Snapshot, View extends TopicReaderView = LogReadVie
 
 // Query inputs are immutable. Rebuilt JSON literals should hit just like a shared
 // reference. For other objects or unusually deep inputs, conservatively re-query.
-function sameQueryInput(a: unknown, b: unknown, depth = 0): boolean {
+function sameQueryInput(a: unknown, b: unknown, depth = 0, budget?: { left: number }): boolean {
   if (Object.is(a, b)) return true
   if (depth >= 16 || !a || !b || typeof a !== 'object' || typeof b !== 'object') return false
+  // Bound work even for shared subtrees or cyclic non-JSON inputs.
+  budget ??= { left: 256 }
   if (Array.isArray(a)) {
-    if (!Array.isArray(b) || a.length !== b.length) return false
+    if (!Array.isArray(b) || a.length !== b.length || (budget.left -= a.length) < 0) return false
     for (let i = 0; i < a.length; i++) {
-      if (!sameQueryInput(a[i], b[i], depth + 1)) return false
+      if (!sameQueryInput(a[i], b[i], depth + 1, budget)) return false
     }
     return true
   }
   if (Object.getPrototypeOf(a) !== Object.prototype || Object.getPrototypeOf(b) !== Object.prototype) return false
   const keys = Object.keys(a)
-  if (keys.length !== Object.keys(b).length) return false
+  if ((budget.left -= keys.length) < 0 || keys.length !== Object.keys(b).length) return false
   for (const key of keys) {
     if (!Object.hasOwn(b, key) ||
-        !sameQueryInput((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1)) return false
+        !sameQueryInput((a as Record<string, unknown>)[key], (b as Record<string, unknown>)[key], depth + 1, budget)) return false
   }
   return true
 }
@@ -331,6 +336,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
       }
     }
 
+    let retry = false
     // Project each bounded batch before fetching the next. Large raw responses
     // (for example process histories) can then be collected as we go.
     for (let offset = 0; offset < misses.length; offset += MAX_READ_VIEW_QUERY_MANY) {
@@ -364,7 +370,8 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
         } else {
           throw Object.assign(new Error(res.message), { code: res.code })
         }
-        if (current === generation) cache.set(key, { rev, input: spec.input, value: val })
+        if (!res.ok && spec.cacheFallback === false) retry = true
+        else if (current === generation) cache.set(key, { rev, input: spec.input, value: val })
         values.set(key, val)
       }
     }
@@ -374,7 +381,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
     }
 
     const assembled = await options.assemble(view, values)
-    if (current !== generation) return assembled
+    if (current !== generation || retry) return assembled
     lastRootKey = rootKey
     lastSnapshot = assembled
     hasLastSnapshot = true

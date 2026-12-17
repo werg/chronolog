@@ -281,10 +281,28 @@ export async function prefetchVfsDrive(
 ): Promise<void> {
   const maxIndexNodes = limits.maxIndexNodes ?? 64
   const maxDentries = limits.maxDentries ?? 256
-  const unheld = async (hashes: Iterable<string>): Promise<string[]> => {
-    const out: string[] = []
-    for (const h of new Set(hashes)) if ((await cas.get(h, partition)) === null) out.push(h)
-    return out
+  // Read each held index node once. Bound concurrent cold store reads and keep
+  // the traversal in index order even if storage replies arrive out of order.
+  const read = async (hashes: readonly string[]) => {
+    const nodes: Awaited<ReturnType<typeof cas.get>>[] = []
+    for (let i = 0; i < hashes.length; i += 16) {
+      nodes.push(...await Promise.all(hashes.slice(i, i + 16).map(h => cas.get(h, partition))))
+    }
+    return nodes
+  }
+  const loadIndex = async (hashes: readonly string[]) => {
+    const nodes = await read(hashes)
+    const missing = hashes.filter((_, i) => nodes[i] === null)
+    if (missing.length) {
+      await fetch(missing, { links: false })
+      const loaded = await read(missing)
+      let at = 0
+      for (let i = 0; i < nodes.length; i++) if (nodes[i] === null) nodes[i] = loaded[at++]!
+    }
+    return nodes.map((node, i) => {
+      if (node === null) throw new Error(`CONTENT_MISSING:${hashes[i]}`)
+      return decodeProllyNodeCached(cas, hashes[i]!, node.bytes)
+    })
   }
   const normalizedDirs = [...new Set(dirs.map(d => (d === '' || d === '/' ? '/' : d.endsWith('/') ? d.slice(0, -1) : d)))]
   const prefixes = normalizedDirs.map(d => (d === '/' ? '/' : `${d}/`))
@@ -295,52 +313,41 @@ export async function prefetchVfsDrive(
     }
     return false
   }
-  const missingRoot = await unheld([treeRoot])
-  if (missingRoot.length > 0) await fetch(missingRoot, { links: false })
-  const rootCas = await cas.get(treeRoot, partition)
-  if (rootCas === null) return
-  let rootDecoded
-  try { rootDecoded = decodeProllyNodeCached(cas, treeRoot, rootCas.bytes) } catch { return }
-  if (rootDecoded.kind !== 'root' || rootDecoded.count === 0) return
+  const root = (await loadIndex([treeRoot]))[0]!
+  if (root.kind !== 'root') throw new Error('WASI_PROC_V3_INVALID_DRIVE_ROOT')
+  if (root.count === 0) return
 
-  let frontier: string[] = [rootDecoded.nodeCasHash]
-  const leaves: string[] = []
+  let frontier: string[] = [root.nodeCasHash]
+  const dentries = new Set<string>()
   let indexSeen = 0
   while (frontier.length > 0 && indexSeen < maxIndexNodes) {
     const batch = frontier.slice(0, maxIndexNodes - indexSeen)
     indexSeen += batch.length
-    const need = await unheld(batch)
-    if (need.length > 0) await fetch(need, { links: false })
     const next: string[] = []
-    for (const h of batch) {
-      const node = await cas.get(h, partition)
-      if (node === null) continue
-      let decoded
-      try { decoded = decodeProllyNodeCached(cas, h, node.bytes) } catch { continue }
-      if (decoded.kind === 'leaf') leaves.push(h)
-      else if (decoded.kind === 'branch') {
-        for (const child of decoded.children) next.push(child.casHash)
-      }
+    for (const node of await loadIndex(batch)) {
+      if (node.kind === 'branch') {
+        for (const child of node.children) {
+          if (next.length >= maxIndexNodes - indexSeen) break
+          next.push(child.casHash)
+        }
+      } else if (node.kind === 'leaf') {
+        for (const entry of node.entries) {
+          if (dentries.size >= maxDentries) break
+          if (matchesDir(decodeUtf8(entry.storageKey))) dentries.add(entry.valueHash)
+        }
+      } else throw new Error('WASI_PROC_V3_INVALID_DRIVE_INDEX')
     }
     frontier = next
   }
 
-  const dentryHashes: string[] = []
-  for (const h of leaves) {
-    const node = await cas.get(h, partition)
-    if (node === null) continue
-    let decoded
-    try { decoded = decodeProllyNodeCached(cas, h, node.bytes) } catch { continue }
-    if (decoded.kind !== 'leaf') continue
-    for (const entry of decoded.entries) {
-      if (dentryHashes.length >= maxDentries) break
-      const path = decodeUtf8(entry.storageKey)
-      if (matchesDir(path)) dentryHashes.push(entry.valueHash)
-    }
-    if (dentryHashes.length >= maxDentries) break
+  const hashes = [...dentries]
+  const missing: string[] = []
+  for (let i = 0; i < hashes.length; i += 16) {
+    const batch = hashes.slice(i, i + 16)
+    const nodes = await read(batch)
+    for (let j = 0; j < batch.length; j++) if (nodes[j] === null) missing.push(batch[j]!)
   }
-  const missingDentries = await unheld(dentryHashes)
-  if (missingDentries.length > 0) await fetch(missingDentries, { links: false })
+  if (missing.length) await fetch(missing, { links: false })
 }
 
 /** A committed file's content: its pages, or the blob it is stored by. */

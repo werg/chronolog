@@ -388,6 +388,10 @@ export class ContentAddressedStore {
   readonly #pinned = new Set<string>()
   readonly #pinOwners = new Map<string, Promise<string | null>>()
   #sweepEpoch = 0n
+  #readCacheIdentity: object = {}
+  /** A worker can read staged nodes through getRaw. Retire that cache when a
+   * batch discards bytes, independently of the durable store's sweep epoch. */
+  get readCacheIdentity(): object { return this.#readCacheIdentity }
   #writeTail: Promise<void> = Promise.resolve()
   /**
    * Nodes demand-paged in (`ensureLoaded`, its read-ahead) while a reader holds `retainReads()`:
@@ -843,9 +847,11 @@ export class ContentAddressedStore {
 
   /** Identity-specific and idempotent: closing an old handle never closes another replay. */
   rollbackBatch(batch: CasBatch): void {
-    if (!this.#batches.has(batch)) return
-    if (this.#batches.get(batch)!.flushing) throw new Error('CAS_BATCH_FLUSH_IN_PROGRESS')
-    const publication = this.#batches.get(batch)!.publication
+    const data = this.#batches.get(batch)
+    if (data === undefined) return
+    if (data.flushing) throw new Error('CAS_BATCH_FLUSH_IN_PROGRESS')
+    if (data.items.size > 0) this.#readCacheIdentity = {}
+    const publication = data.publication
     if (publication !== undefined) publication.pending--
     this.#batches.delete(batch)
     this.#rebuildStaged()
@@ -857,7 +863,12 @@ export class ContentAddressedStore {
     if (data.flushing) throw new Error('CAS_BATCH_FLUSH_IN_PROGRESS')
     data.flushing = true
     const items: WriteNode[] = []
-    for (const [hash, item] of data.items) if (options.keepHashes === undefined || options.keepHashes.has(hash)) {
+    let discarded = false
+    for (const [hash, item] of data.items) {
+      if (options.keepHashes !== undefined && !options.keepHashes.has(hash)) {
+        discarded = true
+        continue
+      }
       for (const partition of item.partitions) items.push({ hash, ...item, partition })
     }
     // A local hold spans all chunks. A surrounding publication additionally owns the result.
@@ -876,6 +887,7 @@ export class ContentAddressedStore {
       await publication.finish({ owners })
       for (const item of items) this.#touchCache(item.hash, item.encoded, item.node, item.partition, true)
       if (data.publication !== undefined) data.publication.pending--
+      if (discarded) this.#readCacheIdentity = {}
       this.#batches.delete(batch)
       this.#rebuildStaged()
     } catch (error) {
