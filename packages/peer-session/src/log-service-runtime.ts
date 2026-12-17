@@ -3232,25 +3232,43 @@ export class LogService {
 
   /**
    * The first node under `roots` the log does not hold as content (`putContent`), or null when it
-   * holds them all. A root found whole is remembered (`contentComplete`): content is immutable and
-   * retained for the log, so each root is walked once.
+   * holds them all. Verified roots and their internal (non-leaf) subtrees are recorded in
+   * `contentComplete`, so incremental CoW updates (e.g. a few dirty 4 KiB pages of a Merkle RAM
+   * tree) stop at already-complete subtrees and `holdsContent` recognizes shared branches in O(1).
    */
   async #absentContent(logId: string, roots: readonly string[]): Promise<string | null> {
+    const BATCH = 32
     for (const root of roots) {
       if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, root), this.#casStore)) !== null) continue
       const seen = new Set<string>([root])
-      const todo = [root]
-      while (todo.length > 0) {
-        const hash = todo.pop()!
-        const encoded = (await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)) === null ? null : await this.cas.getRaw(hash, 'public')
-        if (encoded === null) {
-          // Under a shared root (an admitted image): held whole, so its graph is not walked
-          if (await this.#sharedWhole(hash)) continue
-          return hash
+      const todo: string[] = [root]
+      const internalNodes: string[] = []
+      let at = 0
+      while (at < todo.length) {
+        const frontier = todo.slice(at, at + BATCH)
+        at += frontier.length
+        const checks = await Promise.all(frontier.map(async hash => {
+          if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) {
+            return { hash, status: 'complete' as const }
+          }
+          const held = await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)
+          const encoded = held === null ? null : await this.cas.getRaw(hash, 'public')
+          if (encoded === null) {
+            return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }
+          }
+          return { hash, status: 'node' as const, links: decodeCasNode(encoded).links }
+        }))
+        for (const item of checks) {
+          if (item.status === 'missing') return item.hash
+          if (item.status !== 'node') continue
+          if (item.links.length > 0) {
+            if (item.hash !== root) internalNodes.push(item.hash)
+            for (const link of item.links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
+          }
         }
-        for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
       }
       this.#put(LogStoreKeys.contentComplete(logId, root), 1, this.#casStore)
+      for (const node of internalNodes) this.#put(LogStoreKeys.contentComplete(logId, node), 1, this.#casStore)
     }
     return null
   }
@@ -3261,23 +3279,31 @@ export class LogService {
   }
 
   /**
-   * Of `hashes`, the ones whose whole graph the log holds as content: a root whose graph the log
-   * was found to hold (`contentComplete`), or one shared content holds whole. A writer asks before
-   * it publishes (`LogSession.publishContent`) and sends nothing under a held node. The answer
-   * comes from records, never a walk, so a node held but never checked whole is not reported.
+   * Of `hashes`, the ones whose whole graph the log holds as content: a root or internal subtree
+   * whose graph the log was found to hold (`contentComplete`), or one shared content holds whole.
+   * A writer asks before it publishes (`LogSession.publishContent`) and sends nothing under a held
+   * node. Read-only: runs concurrently outside `#queue` with parallel lookups.
    */
   holdsContent(logId: string, hashes: readonly string[]): Promise<{ readonly held: readonly string[] }> {
-    return this.#run(async () => {
-      await this.#getLog(logId)
-      if (!Array.isArray(hashes) || hashes.length > LOG_SERVICE_HOLDS_CONTENT_HASHES) throw new Error('CONTENT_INVALID')
-      const held: string[] = []
-      for (const hash of hashes) {
-        if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) throw new Error('CONTENT_INVALID')
-        if (held.includes(hash)) continue
-        if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null || await this.#sharedWhole(hash)) held.push(hash)
-      }
+    if (!Array.isArray(hashes) || hashes.length > LOG_SERVICE_HOLDS_CONTENT_HASHES) {
+      return Promise.reject(new Error('CONTENT_INVALID'))
+    }
+    const unique: string[] = []
+    const seen = new Set<string>()
+    for (const hash of hashes) {
+      if (typeof hash !== 'string' || !/^[0-9a-f]{64}$/u.test(hash)) return Promise.reject(new Error('CONTENT_INVALID'))
+      if (!seen.has(hash)) { seen.add(hash); unique.push(hash) }
+    }
+    return (async () => {
+      await this.#awaitCommitted()
+      const loaded = this.#logs.get(logId)
+      if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
+      const results = await Promise.all(unique.map(async hash =>
+        ((await this.#getCommitted<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null || await this.#sharedWhole(hash)) ? hash : null,
+      ))
+      const held = results.filter((h): h is string => h !== null)
       return { held }
-    })
+    })()
   }
 
   /**

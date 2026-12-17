@@ -103,10 +103,16 @@ export async function contentToPublish(
   // The nodes read that link others (or that this device lacks): the frontier is unknown, leaves never pay
   const first = top.order.slice(0, top.read).filter(hash => !top.leaves.has(hash))
   for (const hash of first.slice(0, LOG_SERVICE_HOLDS_CONTENT_HASHES)) asked.add(hash)
-  await ask(cas, probe, first, held)
+  const firstHeld = await ask(cas, probe, first, held)
   const all = await walk(cas, roots, held)
-  // Nodes this device lacks below the top: the host may hold them (else publishing them fails)
-  const unasked = all.missing.filter(hash => !asked.has(hash))
-  if (unasked.length === 0 || (await ask(cas, probe, unasked, held)) === 0) return [...all.order]
+  // Second probe (at most 2 total): check either nodes this device lacks below the top, or deeper
+  // internal subtrees revealed after the first probe pruned upper branches (e.g. CoW RAM trees).
+  const unaskedMissing = all.missing.filter(hash => !asked.has(hash))
+  const second = unaskedMissing.length > 0
+    ? unaskedMissing
+    : (firstHeld > 0 && all.order.length >= CONTENT_PROBE_MIN_NODES
+      ? all.order.filter(hash => !all.leaves.has(hash) && !asked.has(hash))
+      : [])
+  if (second.length === 0 || (await ask(cas, probe, second, held)) === 0) return [...all.order]
   return [...(await walk(cas, roots, held)).order]
 }

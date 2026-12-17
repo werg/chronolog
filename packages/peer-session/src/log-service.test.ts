@@ -1280,3 +1280,58 @@ it('runs concurrent public and authenticated boot reads without serializing behi
   const badProof = { ...proof2, signature: new Uint8Array(proof2.signature.length) }
   await expect(host.boot({ logId, authProof: badProof })).rejects.toThrow('BOOT_AUTH_PROOF_INVALID')
 })
+
+it('marks internal Merkle subtrees complete so a cold CoW writer only uploads dirty branches and holdsContent checks in parallel', async () => {
+  const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const { logId } = await createLog(host, { creator: owner })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+  // Build a 3-level CoW Merkle tree: 16 branches × 8 leaves = 128 leaves (> CONTENT_PROBE_MIN_NODES = 64)
+  const branches: string[] = []
+  const allHashes: string[] = []
+  for (let b = 0; b < 16; b++) {
+    const leaves: string[] = []
+    for (let l = 0; l < 8; l++) {
+      const h = await cas.put(new TextEncoder().encode(`page-${b}-${l}`), [], 'public')
+      leaves.push(h); allHashes.push(h)
+    }
+    const bh = await cas.put(new TextEncoder().encode(`branch-${b}`), leaves, 'public')
+    branches.push(bh); allHashes.push(bh)
+  }
+  const root1 = await cas.put(new TextEncoder().encode('root-v1'), branches, 'public')
+  allHashes.push(root1)
+
+  const nodes = await Promise.all(allHashes.map(async hash => ({
+    hash,
+    encoded: (await cas.getTransferBody(hash))!.body,
+    partition: 'public' as const,
+  })))
+  await host.putContent(signHostRequest({
+    logId, signer: owner, action: 'put_content', issuedAtMs: Date.now(),
+    body: { nodes, roots: [root1] },
+  }))
+
+  // All 16 internal branches (and root1) must immediately be reported held by holdsContent!
+  const heldRes = await host.holdsContent(logId, [root1, ...branches])
+  expect(heldRes.held).toEqual([root1, ...branches])
+
+  // Now simulate a COLD second writer modifying only 1 leaf inside branch 15
+  const dirtyLeaf = await cas.put(new TextEncoder().encode('page-15-dirty'), [], 'public')
+  const branch15Leaves = (await cas.get(branches[15]!, 'public'))!.links.slice()
+  branch15Leaves[0] = dirtyLeaf
+  const dirtyBranch15 = await cas.put(new TextEncoder().encode('branch-15-v2'), branch15Leaves, 'public')
+  const branches2 = [...branches.slice(0, 15), dirtyBranch15]
+  const root2 = await cas.put(new TextEncoder().encode('root-v2'), branches2, 'public')
+
+  const { contentToPublish } = await import('./log-content-probe.js')
+  const coldHostHolds = new Set<string>()
+  const toSend = await contentToPublish(cas, [root2], coldHostHolds, async asked => (await host.holdsContent(logId, asked)).held)
+  // Must skip all 15 unchanged branches (120 leaves + 15 branch nodes = 135 nodes skipped!)
+  // Only root2, dirtyBranch15, and the 8 leaves of branch 15 (10 nodes total) should be sent!
+  expect(toSend.length).toBeLessThanOrEqual(10)
+  expect(toSend).toContain(root2)
+  expect(toSend).toContain(dirtyBranch15)
+  expect(toSend).toContain(dirtyLeaf)
+  for (let b = 0; b < 15; b++) expect(toSend).not.toContain(branches[b])
+})

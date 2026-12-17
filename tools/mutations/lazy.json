@@ -722,16 +722,16 @@
   {
     "id": "lazy-shared-root-not-held",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null || await this.#sharedWhole(hash)) held.push(hash)",
-    "replace": "if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) held.push(hash)",
+    "find": "((await this.#getCommitted<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null || await this.#sharedWhole(hash)) ? hash : null,",
+    "replace": "((await this.#getCommitted<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) ? hash : null,",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },
   {
     "id": "lazy-shared-declared-walked",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "          if (await this.#sharedWhole(hash)) continue\n",
-    "replace": "",
+    "find": "            return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }",
+    "replace": "            return { hash, status: 'missing' as const }",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },
