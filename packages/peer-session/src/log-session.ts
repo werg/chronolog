@@ -43,19 +43,16 @@ import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingPro
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
-import {
-  prefetchVfsDrive,
-  readWasiProcV3Descriptor,
-  wasiProcV3Packages,
-  type DerivationAttestation,
-  type DerivationClaimIndex,
-  type DerivationTable,
-  type DerivationAnswer,
-  type ProgramBuilds,
-  type ProgramBuildClaim,
-  type WasmContinuationCompileOptions,
-  type DerivationStep,
-  type VerifyTally,
+import type {
+  DerivationAttestation,
+  DerivationClaimIndex,
+  DerivationTable,
+  DerivationAnswer,
+  ProgramBuilds,
+  ProgramBuildClaim,
+  WasmContinuationCompileOptions,
+  DerivationStep,
+  VerifyTally,
 } from '@chronolog/materializer/derivation-table'
 import { CostMeter, meteredHost, meteredSandbox, type SessionCostSnapshot } from './log-costs.js'
 import { IdlePrefetcher, contentRefsIn, deviceSavesData, pageVisible, type IdleHandle, type IdleJob } from './idle-prefetch.js'
@@ -2458,31 +2455,27 @@ export class LogSession {
       priority,
       run: async fetch => {
         if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
-        let desc: Awaited<ReturnType<typeof readWasiProcV3Descriptor>> | null
-        try { desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public') } catch { desc = null }
+        const { prefetchVfsDrive, readWasiProcV3Descriptor, wasiProcV3Packages } = await import('@chronolog/materializer/derivation-table')
+        const desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public')
         const tasks: Promise<unknown>[] = []
-        if (desc !== null) {
-          const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
-          if (progHash !== undefined && await cas.get(progHash, 'public') === null) {
-            tasks.push(fetch([progHash]))
-          }
-          if (desc.image !== undefined) {
-            const d = desc
-            const imgRef = desc.image
-            tasks.push((async () => {
-              const imgHash = CAS_REF_HEX.exec(imgRef)?.[1]
-              if (imgHash !== undefined && await cas.get(imgHash, 'public') === null) {
-                await fetch([imgHash], { links: false })
-              }
-              const pkgs = await wasiProcV3Packages(cas, d, 'public')
-              const pkgRoots: string[] = []
-              for (const ref of Object.values(pkgs)) {
-                const ph = typeof ref === 'string' ? CAS_REF_HEX.exec(ref)?.[1] : undefined
-                if (ph !== undefined && await cas.get(ph, 'public') === null) pkgRoots.push(ph)
-              }
-              if (pkgRoots.length > 0) await fetch(pkgRoots, { links: false })
-            })())
-          }
+        const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
+        if (progHash !== undefined && await cas.get(progHash, 'public') === null) {
+          tasks.push(fetch([progHash]))
+        }
+        if (desc.image !== undefined || desc.packages !== undefined) {
+          tasks.push((async () => {
+            const imgHash = desc.image === undefined ? undefined : CAS_REF_HEX.exec(desc.image)?.[1]
+            if (imgHash !== undefined && await cas.get(imgHash, 'public') === null) {
+              await fetch([imgHash], { links: false })
+            }
+            const pkgs = await wasiProcV3Packages(cas, desc, 'public')
+            const pkgRoots: string[] = []
+            for (const ref of new Set(Object.values(pkgs))) {
+              const ph = typeof ref === 'string' ? CAS_REF_HEX.exec(ref)?.[1] : undefined
+              if (ph !== undefined && await cas.get(ph, 'public') === null) pkgRoots.push(ph)
+            }
+            if (pkgRoots.length > 0) await fetch(pkgRoots, { links: false })
+          })())
         }
         if (driveHash !== null) {
           tasks.push(prefetchVfsDrive(cas, driveHash, driveDirs, (hashes, opts) => fetch(hashes, opts), 'public'))
@@ -2500,6 +2493,7 @@ export class LogSession {
     if (cas === undefined || h === undefined) return
     this.#idleEnqueue({ key: `program:${h}`, priority: 'programs', run: async fetch => {
       if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
+      const { readWasiProcV3Descriptor } = await import('@chronolog/materializer/derivation-table')
       let desc: Awaited<ReturnType<typeof readWasiProcV3Descriptor>> | null
       try { desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public') } catch { desc = null }
       if (desc !== null) {
@@ -2824,7 +2818,7 @@ export class LogSession {
       if (tried.has(hash)) throw new Error(`CONTENT_MISSING:${hash}`)
       tried.add(hash)
       if (localOnly) {
-        if (await cas.get(hash, 'public') === null) throw new Error(`CONTENT_MISSING:${hash}`)
+        if (!await cas.ensureLoaded(hash, 'public', { prefetch: false })) throw new Error(`CONTENT_MISSING:${hash}`)
       } else await this.fetchContent([hash], undefined, { links: false })
     }
   }
