@@ -2119,4 +2119,88 @@ describe('evaluation work', () => {
     // newcomer's, and the standard roles' 23 capabilities), diffed in O(input) probes before the step
     expect([small.baseTuples, large.baseTuples]).toEqual([1_025, 10_025])
   })
+
+  it('replayAuthority folds mixed admissions, grants, revocations, binds, and rejected ungovernable facts identically to step-by-step applyAuthorityFact in O(A) base tuples', () => {
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const logId = 'c'.repeat(64)
+    const genesis: AuthorityGenesis = {
+      logId,
+      creatorPublicKeyHex: owner.publicKeyHex,
+      creatorAccountId: 'owner',
+      authorityRules: STANDARD_AUTHORITY_RULES_REF,
+      roles: STANDARD_ROLES_REF,
+      grants: [],
+      trustedIssuers: [],
+      maxAttestationSkewMs: 300_000,
+    }
+    const members = Array.from({ length: 40 }, () => createLogIdentity())
+    const facts: { readonly fact: ReturnType<typeof createAuthorityFact>; readonly timeMs: number }[] = []
+    let t = 1_000
+    for (let i = 0; i < members.length; i++) {
+      const m = members[i]!
+      facts.push({
+        timeMs: ++t,
+        fact: createAuthorityFact({
+          logId, author: owner, authorTimeMs: t,
+          assertions: admitAs(m.publicKeyHex, i % 2 === 0 ? 'writer' : 'reader'),
+        }),
+      })
+    }
+    // Non-Datalog facts (`display_name`) must cost 0 Datalog evaluations
+    const nonDatalogStart = facts.length
+    for (let i = 0; i < 15; i++) {
+      facts.push({
+        timeMs: ++t,
+        fact: createAuthorityFact({
+          logId, author: members[i]!, authorTimeMs: t,
+          assertions: [{ relation: 'display_name', displayName: `Peer ${i}` }],
+        }),
+      })
+    }
+    // Revoke a grant + add group membership + attempt a rejected self-revoke of creator's owner grant (ungovernable)
+    facts.push({
+      timeMs: ++t,
+      fact: createAuthorityFact({
+        logId, author: owner, authorTimeMs: t,
+        assertions: [
+          { relation: 'revoke_grant', subject: deviceSubjectOf(members[0]!.publicKeyHex), role: 'writer', target: PAGE },
+          { relation: 'group_member', group: 'grp:core', member: deviceSubjectOf(members[1]!.publicKeyHex) },
+        ],
+      }),
+    })
+    facts.push({
+      timeMs: ++t,
+      fact: createAuthorityFact({
+        logId, author: owner, authorTimeMs: t,
+        assertions: [{ relation: 'revoke_grant', subject: 'acct:owner', role: 'owner', target: PAGE }],
+      }),
+    })
+
+    // Fold via replayAuthority (incremental AuthorityFoldSession)
+    resetAuthorityEvaluationCounters()
+    const fast = replayAuthority(genesis, facts)
+    const fastEvals = authorityEvaluationCounters.evaluations
+    const fastTuples = authorityEvaluationCounters.baseTuples
+
+    // Oracle: step-by-step standalone applyAuthorityFact
+    let oracleRegs = AuthorityRegisters.initial(genesis)
+    let oracleEval = evaluationOf(genesis, oracleRegs)
+    let oracleRejected = 0
+    for (const { fact, timeMs } of facts) {
+      const res = applyAuthorityFact(genesis, oracleRegs, oracleEval, fact, timeMs)
+      if (!res.ok) { oracleRejected++; continue }
+      oracleRegs = res.registers
+      oracleEval = res.evaluation
+    }
+
+    expect(fast.rejected).toBe(1)
+    expect(fast.rejected).toBe(oracleRejected)
+    expect(fast.registers.toRecord()).toEqual(oracleRegs.toRecord())
+    expect(fast.registers.displayNames.size).toBe(15)
+    expect(fast.evaluation.query('subject_cap')).toEqual(oracleEval.query('subject_cap'))
+    expect(fast.evaluation.query('group_closure')).toEqual(oracleEval.query('group_closure'))
+    // 15 display_name facts triggered 0 Datalog evaluations; baseTuples stayed linear O(A) (<< O(A^2))
+    expect(fastEvals).toBeLessThanOrEqual(nonDatalogStart + 3)
+    expect(fastTuples).toBeLessThan(200)
+  })
 })

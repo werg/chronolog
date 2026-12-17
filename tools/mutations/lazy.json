@@ -738,8 +738,8 @@
   {
     "id": "lazy-shared-not-read-through",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "            return other < 0 || this.#shared === null ? null : outcome((await theirs)[other]!)",
-    "replace": "            return other < 0 || this.#shared !== null ? null : outcome((await theirs)[other]!)",
+    "find": "            if (other !== undefined) return outcome((await theirs)[other]!)",
+    "replace": "            if (other !== undefined) return null",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },

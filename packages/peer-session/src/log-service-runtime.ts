@@ -1458,33 +1458,48 @@ export class LogService {
    * members, their epoch lockboxes.
    */
   boot(request: BootRequest): Promise<BootResponse> {
-    return this.#run(async () => {
-      const log = await this.#getLog(request.logId)
-      const prefetch = this.#prefetch?.(request.logId)
+    const authProof = request.authProof
+    // Verify ML-DSA-65 boot proof signature outside the write queue (pure CPU, no mutable state).
+    if (authProof !== undefined && !verifyBootAuthProof(request.logId, authProof)) {
+      return Promise.reject(new Error('BOOT_AUTH_PROOF_INVALID'))
+    }
+    return (async () => {
+      let log: HostLogState
+      let authenticated = false
+      let principalHex: string | null = null
+      let seqNow: number
 
+      if (authProof === undefined) {
+        // Unauthenticated public boot is strictly read-only: await committed writes and read concurrently.
+        await this.#awaitCommitted()
+        const cached = this.#logs.get(request.logId)
+        log = cached !== undefined && !cached.deleted ? cached : await this.#run(() => this.#getLog(request.logId))
+        seqNow = this.#seq ?? (await this.#getCommitted<number>(LogStoreKeys.seq)) ?? 0
+      } else {
+        // Authenticated boot only needs the write queue for the atomic single-use nonce check/record.
+        const auth = await this.#run(async () => {
+          const loaded = await this.#getLog(request.logId)
+          // A boot proof is single-use and fresh: a captured one cannot be replayed
+          const nonceKey = `boot:${request.logId}:${bytesToHex(authProof.principal)}:${authProof.nonce}`
+          const fresh = await this.#checkFresh(nonceKey, authProof.issuedAtMs, true)
+          if (fresh !== null) throw new Error(`BOOT_AUTH_PROOF_${fresh}`)
+          this.#useNonce(nonceKey, authProof.issuedAtMs, true)
+          const candidateHex = bytesToHex(authProof.principal)
+          if (this.#isSuspended(loaded, candidateHex)) throw new Error('PRINCIPAL_SUSPENDED')
+          const canRead = this.#allows(loaded, candidateHex, 'read', request.logId)
+          const seq = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
+          return { log: loaded, authenticated: canRead, principalHex: canRead ? candidateHex : null, seqNow: seq }
+        })
+        log = auth.log
+        authenticated = auth.authenticated
+        principalHex = auth.principalHex
+        seqNow = auth.seqNow
+      }
+
+      const prefetch = this.#prefetch?.(request.logId)
       const groupEpochs: Record<string, { readonly currentEpoch: number; readonly minWriteEpoch: number }> = {}
       for (const [gName, gState] of log.authority.groups.entries()) {
         groupEpochs[gName] = { currentEpoch: gState.currentEpoch, minWriteEpoch: gState.minWriteEpoch }
-      }
-
-      let authenticated = false
-      let principalHex: string | null = null
-
-      if (request.authProof !== undefined) {
-        if (!verifyBootAuthProof(request.logId, request.authProof)) {
-          throw new Error('BOOT_AUTH_PROOF_INVALID')
-        }
-        // A boot proof is single-use and fresh: a captured one cannot be replayed
-        const nonceKey = `boot:${request.logId}:${bytesToHex(request.authProof.principal)}:${request.authProof.nonce}`
-        const fresh = await this.#checkFresh(nonceKey, request.authProof.issuedAtMs, true)
-        if (fresh !== null) throw new Error(`BOOT_AUTH_PROOF_${fresh}`)
-        this.#useNonce(nonceKey, request.authProof.issuedAtMs, true)
-        const candidateHex = bytesToHex(request.authProof.principal)
-        if (this.#isSuspended(log, candidateHex)) throw new Error('PRINCIPAL_SUSPENDED')
-        if (this.#allows(log, candidateHex, 'read', request.logId)) {
-          authenticated = true
-          principalHex = candidateHex
-        }
       }
 
       const bestCheckpoints: Record<string, LogCheckpoint | null> = {}
@@ -1493,23 +1508,22 @@ export class LogService {
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
       const completePages: Record<string, NonNullable<BootResponse['completePages']>[string]> = {}
-      const seqNow = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
       for (const spec of logRecordsOf(log.genesis)) {
         if (domainLabel(spec) !== 'public' && !authenticated) continue
         const domain = spec.domain
         const cp = request.checkpoints === false || domain === AUTHORITY_DOMAIN || log.authority.approvalScope === 'every'
-          ? null : await this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+          ? null : await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
         const best = cp && (!request.trustedClaimers || request.trustedClaimers.has(bytesToHex(cp.claim.signer))) ? cp : null
         bestCheckpoints[domain] = best
         // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
         // dated past its cut, then everything stored since this answer; any other replays from the start
         const known = request.cursors?.[domain]
         const cursor = known ?? (best !== null ? `t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
-        // Read independent indexes together, draining both before leaving this transaction.
+        // Read independent indexes together from committed storage without holding the write queue.
         // A checkpoint starts from its own signer heads, never the beginning of each chain.
         const skipAnchors = known === undefined && best !== null
         const [page, statements] = await readTogether(
-          this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES),
+          this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES, true),
           skipAnchors || finalityOf(log.authority, domain) === null
             ? Promise.resolve({ anchors: [], more: false, next: '' })
             : this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain])),
@@ -1525,15 +1539,26 @@ export class LogService {
           completePages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length }
         }
       }
-      return { authenticated, principalHex, genesis: log.genesis,
+      return {
+        authenticated, principalHex, genesis: log.genesis,
         completePages,
         bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
-        lockboxes: principalHex ? await this.#lockboxesFor(log, principalHex) : [] }
-    })
+        lockboxes: principalHex ? await this.#lockboxesForCommitted(log, principalHex) : [],
+      }
+    })()
   }
 
   async #lockboxesFor(log: HostLogState, principalHex: string): Promise<GroupLockbox[]> {
     return (await this.#scan(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))).map(e => decodeRecord<GroupLockbox>(e.value))
+  }
+
+  async #lockboxesForCommitted(log: HostLogState, principalHex: string): Promise<GroupLockbox[]> {
+    const out: GroupLockbox[] = []
+    if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
+    for await (const e of this.store.iteratePrefix(LogStoreKeys.recipientLockboxes(log.genesis.logId, principalHex))) {
+      out.push(decodeRecord<GroupLockbox>(e.value))
+    }
+    return out
   }
 
   // --- Entries ---
@@ -3302,14 +3327,14 @@ export class LogService {
         }
         const generation = this.#transferGeneration
         const prefix = `${local ? generation : 'shared'}:${compression}:${wantsLinks ? 1 : 0}:`
-        const out = new Array<TransferOutcome | Promise<TransferOutcome>>(batch.length)
+        const out = new Array<Promise<TransferOutcome>>(batch.length)
         const missing: string[] = []
         const indices: number[] = []
         for (const [i, hash] of batch.entries()) {
           const key = prefix + hash
           const hit = local ? this.#transferCacheGet(key) : undefined
           const pending = this.#pendingTransfers.get(key)
-          if (hit !== undefined) out[i] = { ok: true, value: hit }
+          if (hit !== undefined) out[i] = Promise.resolve({ ok: true, value: hit })
           else if (pending) out[i] = pending
           else { missing.push(hash); indices.push(i) }
         }

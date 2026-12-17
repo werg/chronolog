@@ -1,6 +1,6 @@
 import { perfTime } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
-import { compareAuthored, evaluateLogAuthority } from './log-entries.js'
+import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 import type { SettlementSignerRole, SignerSegment } from './log-anchors.js'
 /** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
@@ -25,6 +25,7 @@ import {
   opensGuestWrites,
   partToAssertion,
   signsAs,
+  type AuthorityFoldSession,
   type BindRegister,
 } from './datalog-authority.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
@@ -75,7 +76,8 @@ export class LogAuthorityView {
   readonly #facts = new Map<string, SignedFact>()
   /** Facts refused as late (`decideDomain`): never folded. */
   #excluded: ReadonlySet<string> = new Set()
-  #timeline: ReturnType<typeof evaluateLogAuthority> | undefined
+  #timeline: ReturnType<typeof foldLogAuthority> | undefined
+  #fold: AuthorityFoldSession | undefined
   readonly #times = new Map<number, AuthorityAt>()
   #version = 0
   /** Program bodies authority facts carried inline (registry entries, rule sets, hooks), checked against their refs. */
@@ -124,15 +126,19 @@ export class LogAuthorityView {
     if (rows.length > 0 && rows[0]!.t <= timeline.latestTimeMs) return false
     const rules = authorityGenesisOf(this.#genesis)
     let { registers, evaluation, latestTimeMs } = timeline
+    const fold = this.#fold
     const snapshots = new Map(timeline.snapshots)
     for (const { fact, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      // As `evaluateLogAuthority`: each result carries the evaluation the next fact is judged by
-      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true)
-      if (result.ok) ({ registers, evaluation } = result)
+      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold)
+      if (result.ok) {
+        registers = result.registers
+        if (fold === undefined) evaluation = result.evaluation
+      }
       snapshots.set(t, registers)
     }
-    this.#timeline = { registers, evaluation, latestTimeMs, snapshots }
+    if (fold !== undefined) evaluation = fold.snapshot()
+    this.#timeline = { registers, evaluation, latestTimeMs, snapshots, fold: fold! }
     this.#times.clear()
     this.#version++
     return true
@@ -188,7 +194,9 @@ export class LogAuthorityView {
   }
 
   #refold(): void {
-    this.#timeline = perfTime('fold.authority', () => evaluateLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f), undefined, true))
+    const folded = perfTime('fold.authority', () => foldLogAuthority(this.#genesis, [...this.#facts].filter(([id]) => !this.#excluded.has(id)).map(([, f]) => f), undefined, true))
+    this.#timeline = folded
+    this.#fold = folded.fold
     this.#times.clear()
     this.#version++
   }

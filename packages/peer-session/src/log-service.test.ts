@@ -1230,3 +1230,53 @@ it('marks complete explicitly retained roots in putContent so holdsContent repor
   }))
   expect(await host.holdsContent(logId, [rootHash, brokenHash])).toEqual({ held: [rootHash] })
 })
+
+it('runs concurrent public and authenticated boot reads without serializing behind the write queue while rejecting invalid or replayed boot proofs', async () => {
+  const base = new MemoryBytesStore()
+  const active = new Set<string>()
+  let peakConcurrent = 0
+  let releaseReads: (() => void) | null = null
+  let barrierPromise: Promise<void> | null = null
+  const store: BytesStore = {
+    get: k => base.get(k),
+    put: (k, v) => base.put(k, v),
+    delete: k => base.delete(k),
+    iteratePrefix: async function* (prefix, options) {
+      if (barrierPromise !== null && prefix.includes('app')) {
+        active.add(prefix + Math.random())
+        if (active.size > peakConcurrent) peakConcurrent = active.size
+        if (active.size >= 2) releaseReads?.()
+        await barrierPromise
+      }
+      yield* base.iteratePrefix(prefix, options)
+    },
+  }
+  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const owner = createLogIdentity()
+  const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['app'] }] })
+
+  // Two concurrent public boots overlap storage reads concurrently
+  barrierPromise = new Promise(resolve => { releaseReads = resolve })
+  const [b1, b2] = await Promise.all([host.boot({ logId }), host.boot({ logId })])
+  expect(b1.genesis.logId).toBe(logId)
+  expect(b2.genesis.logId).toBe(logId)
+  expect(peakConcurrent).toBeGreaterThanOrEqual(2)
+
+  // Two concurrent authenticated boots also overlap storage reads while preserving single-use nonce enforcement
+  active.clear()
+  peakConcurrent = 0
+  barrierPromise = new Promise(resolve => { releaseReads = resolve })
+  const proof1 = createBootAuthProof(owner, logId, 'boot-n1', Date.now())
+  const proof2 = createBootAuthProof(owner, logId, 'boot-n2', Date.now())
+  const [a1, a2] = await Promise.all([host.boot({ logId, authProof: proof1 }), host.boot({ logId, authProof: proof2 })])
+  expect(a1.authenticated).toBe(true)
+  expect(a2.authenticated).toBe(true)
+  expect(peakConcurrent).toBeGreaterThanOrEqual(2)
+
+  // Replaying proof1 must still be rejected
+  barrierPromise = null
+  await expect(host.boot({ logId, authProof: proof1 })).rejects.toThrow('BOOT_AUTH_PROOF_REPLAY')
+  // Corrupted signature rejected immediately
+  const badProof = { ...proof2, signature: new Uint8Array(proof2.signature.length) }
+  await expect(host.boot({ logId, authProof: badProof })).rejects.toThrow('BOOT_AUTH_PROOF_INVALID')
+})

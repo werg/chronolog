@@ -51,6 +51,7 @@ import {
   STANDARD_ROLES_REF,
   subjectKind,
   subjectsOf,
+  sv,
   targetKind,
   undominated,
   type AuthorityInputData,
@@ -59,7 +60,7 @@ import {
   type RoleDefinition,
   type Until,
 } from '@chronolog/authority'
-import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
+import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, decodeKernelCbor, encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
 import type { FactPart, SignedFact } from '@chronolog/kernel'
@@ -2665,19 +2666,15 @@ export function evaluationOf(genesis: AuthorityGenesis, regs: AuthorityRegisters
   return e
 }
 
-/**
- * The authority state the evaluator reads for `regs`: the rule set's derived relations plus the
- * registers' accounts, removals, bans, topic domains, cuts and role definitions. One per register
- * snapshot (registers are never changed in place: a fact clones them).
- */
-export function authorityStateOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, evaluation?: ReferenceResult): AuthorityState {
-  let state = STATES.get(regs)
-  if (state !== undefined) return state
-  if (evaluation !== undefined) EVALUATIONS.set(regs, evaluation)
-  const derived = derivedFromResult(evaluationOf(genesis, regs))
+function buildAuthorityState(
+  genesis: AuthorityGenesis,
+  regs: AuthorityRegisters,
+  lookupSource: Pick<ReferenceResult, 'lookup'>,
+): AuthorityState {
+  const derived = derivedFromResult(lookupSource)
   const domainOfTopic = topicDomainsOf(genesis)
   const hexOf = (device: string): string | undefined => regs.devices.get(device) ?? indexesOf(regs).otherKeys.get(device)
-  state = {
+  return {
     ...derived,
     accountOf: device => {
       const hex = hexOf(device)
@@ -2710,6 +2707,18 @@ export function authorityStateOf(genesis: AuthorityGenesis, regs: AuthorityRegis
     grantsOf: (subject, target) => indexesOf(regs).grantsBySubjectTarget.get(`${subject}\u0000${target}`) ?? [],
     accountKind: account => (AGENT_ACCOUNT.test(account) ? 'agent' : 'person'),
   }
+}
+
+/**
+ * The authority state the evaluator reads for `regs`: the rule set's derived relations plus the
+ * registers' accounts, removals, bans, topic domains, cuts and role definitions. One per register
+ * snapshot (registers are never changed in place: a fact clones them).
+ */
+export function authorityStateOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, evaluation?: ReferenceResult): AuthorityState {
+  let state = STATES.get(regs)
+  if (state !== undefined) return state
+  if (evaluation !== undefined) EVALUATIONS.set(regs, evaluation)
+  state = buildAuthorityState(genesis, regs, evaluationOf(genesis, regs))
   STATES.set(regs, state)
   return state
 }
@@ -2919,24 +2928,24 @@ export function inviteAccountDigest(logId: string, accountId: string): string {
 
 export class AuthorityRegisters {
   /** Every device key the page knows, by subject (`pid:<principal id>`), as hex. */
-  readonly devices = new Map<string, string>()
+  readonly devices: Map<string, string>
   /** The account each admitted device acts for (`admit` with an account, the creator's). */
-  readonly accounts = new Map<string, string>()
+  readonly accounts: Map<string, string>
   /** Devices that joined with an attestation (or were let in from a join request), with their account. */
-  readonly settledJoins = new Map<string, string>()
+  readonly settledJoins: Map<string, string>
   /** Each admitted keyring's scope (`admit` with `keyringScope`): a label, not an account. */
-  readonly keyringScopes = new Map<string, string>()
-  readonly revoked = new Set<string>()
+  readonly keyringScopes: Map<string, string>
+  readonly revoked: Set<string>
   /** Grants by `grantKey` (the genesis's, then `grant`/`revoke_grant`). */
-  readonly grants = new Map<string, GrantRegister>()
+  readonly grants: Map<string, GrantRegister>
   /** Role definitions by name. */
-  readonly roleDefs = new Map<string, RoleDefinition>()
+  readonly roleDefs: Map<string, RoleDefinition>
   /** Declared program capabilities by name. */
-  readonly capabilities = new Map<string, CapabilityRegister>()
+  readonly capabilities: Map<string, CapabilityRegister>
   /** Group memberships by `groupMemberKey`. */
-  readonly groupMembers = new Map<string, GroupMemberRegister>()
+  readonly groupMembers: Map<string, GroupMemberRegister>
   /** Targets below which inheritance is cut. */
-  readonly cuts = new Set<string>()
+  readonly cuts: Set<string>
   /** The role an approval grants when it names none (`default_role`); null: an approval must name one. */
   defaultRole: string | null = null
   /** Intake limits for keys that write without joining (`guest_limits`); null: the defaults. */
@@ -2944,71 +2953,173 @@ export class AuthorityRegisters {
   /** The authority time of the last fact applied (expiry is judged against it). */
   timeMs = 0
   /** Key groups: current epoch, the oldest epoch still writable, and each epoch's key commitment. */
-  readonly groups = new Map<string, GroupEpochRegister>()
+  readonly groups: Map<string, GroupEpochRegister>
   /** Active imports by alias. */
-  readonly imports = new Map<string, ImportRegister>()
+  readonly imports: Map<string, ImportRegister>
   /** Bad-notice evidence, keyed `${group}|${sender}|${factHash}|${reporter}`. */
-  readonly badNotices = new Map<string, BadNoticeRecord>()
-  readonly badNoticeConfirms = new Map<string, BadNoticeRecord>()
+  readonly badNotices: Map<string, BadNoticeRecord>
+  readonly badNoticeConfirms: Map<string, BadNoticeRecord>
   /** On-log program bindings by topic. */
-  readonly bindings = new Map<string, BindRegister>()
+  readonly bindings: Map<string, BindRegister>
   /** Seals, as `${action}:${resource}`; never removed. */
-  readonly seals = new Set<string>()
+  readonly seals: Set<string>
   /** Each device's published ML-KEM wrap public key (hex). */
-  readonly wrapKeys = new Map<string, string>()
+  readonly wrapKeys: Map<string, string>
   /** Invitations by id (sha256 of the invite key). */
-  readonly invites = new Map<string, InviteRegister>()
+  readonly invites: Map<string, InviteRegister>
   /** Each branch's current release. */
-  readonly releases = new Map<string, ReleaseRegister>()
+  readonly releases: Map<string, ReleaseRegister>
   /** Participant routes: key (`account:…`, `pk:…`, `invite:…`, `link:…`, `default`) to branch. */
-  readonly routes = new Map<string, string>()
+  readonly routes: Map<string, string>
   /** How signed-in devices join (`admission_mode`). */
   admissionMode: AdmissionMode = 'attested'
   /** Whom approval mode holds back (`approval_scope`). */
   approvalScope: ApprovalScope = 'unnamed'
   /** Attested devices waiting for approval while `admissionMode` is `approval`, by device. */
-  readonly joinRequests = new Map<string, JoinRequest>()
+  readonly joinRequests: Map<string, JoinRequest>
   /** Who may read each published branch (`branch_policy`); a branch without one is everyone's. */
-  readonly branchPolicies = new Map<string, BranchPolicy>()
+  readonly branchPolicies: Map<string, BranchPolicy>
   /**
    * Key groups whose current epoch a member no longer entitled to it may hold (a device was
    * removed, or read on the group narrowed) until a new epoch starts: an entitled member rotates them.
    */
-  readonly staleGroups = new Set<string>()
+  readonly staleGroups: Set<string>
   /** The organization groups each self-admitted device's attestation named when it joined. */
-  readonly joinGroups = new Map<string, readonly string[]>()
+  readonly joinGroups: Map<string, readonly string[]>
   /** The page's governance quorum (`quorum`); null: holders act alone. */
   quorum: QuorumConfig | null = null
   /** Pending governance proposals by id, oldest first. */
-  readonly proposals = new Map<string, ProposalRegister>()
+  readonly proposals: Map<string, ProposalRegister>
   /** Delegation rules (`delegate`) by import alias. */
-  readonly delegations = new Map<string, DelegationRegister>()
+  readonly delegations: Map<string, DelegationRegister>
   /** Governed release-channel tracking rules (`track`) by track id. */
-  readonly tracks = new Map<string, TrackRegister>()
+  readonly tracks: Map<string, TrackRegister>
   /** The log's recovery guardians (`guardians`); null: none. */
   guardians: LogGuardiansRegister | null = null
   /** Pending recovery requests by requesting device, oldest first. */
-  readonly recoveryRequests = new Map<string, RecoveryRequestRegister>()
+  readonly recoveryRequests: Map<string, RecoveryRequestRegister>
   /** How much history the service keeps (`history_retention`); null: the default (`historyRetentionOf`). */
   historyRetention: HistoryRetention | null = null
   /** Banned guest keys and accounts (`ban`: a key's hex, or `account:<id>`). */
-  readonly banned = new Set<string>()
+  readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by fact id. */
-  readonly withdrawn = new Set<string>()
+  readonly withdrawn: Set<string>
   /** Members' display names (`display_name`), by `displayNameKey`. */
-  readonly displayNames = new Map<string, string>()
+  readonly displayNames: Map<string, string>
   /** Each domain's lane segments, oldest first (`domain_lane`; the genesis seeds the first). */
-  readonly domainLane = new Map<string, readonly LaneSegment[]>()
+  readonly domainLane: Map<string, readonly LaneSegment[]>
   /** Each domain's finality segments, oldest first (`domain_finality`). */
-  readonly domainFinality = new Map<string, readonly FinalitySegment[]>()
+  readonly domainFinality: Map<string, readonly FinalitySegment[]>
   /** Each domain's privacy segments, oldest first (`domain_privacy`). */
-  readonly domainPrivacy = new Map<string, readonly PrivacySegment[]>()
+  readonly domainPrivacy: Map<string, readonly PrivacySegment[]>
   /** Each domain's declared registry names, oldest first (`domain_uses`). */
-  readonly domainUses = new Map<string, readonly UsesSegment[]>()
+  readonly domainUses: Map<string, readonly UsesSegment[]>
   /** Registry entries' segments by name, oldest first (`registry_entry`). */
-  readonly registry = new Map<string, readonly RegistrySegment[]>()
+  readonly registry: Map<string, readonly RegistrySegment[]>
   /** The authority rule set's segments, oldest first (`authority_rules`; the genesis seeds the first). */
   authorityRules: readonly AuthorityRulesSegment[] = []
+
+  constructor(src?: AuthorityRegisters) {
+    if (src === undefined) {
+      this.devices = new Map()
+      this.accounts = new Map()
+      this.settledJoins = new Map()
+      this.keyringScopes = new Map()
+      this.revoked = new Set()
+      this.grants = new Map()
+      this.roleDefs = new Map()
+      this.capabilities = new Map()
+      this.groupMembers = new Map()
+      this.cuts = new Set()
+      this.groups = new Map()
+      this.imports = new Map()
+      this.badNotices = new Map()
+      this.badNoticeConfirms = new Map()
+      this.bindings = new Map()
+      this.seals = new Set()
+      this.wrapKeys = new Map()
+      this.invites = new Map()
+      this.releases = new Map()
+      this.routes = new Map()
+      this.joinRequests = new Map()
+      this.branchPolicies = new Map()
+      this.staleGroups = new Set()
+      this.joinGroups = new Map()
+      this.proposals = new Map()
+      this.delegations = new Map()
+      this.tracks = new Map()
+      this.recoveryRequests = new Map()
+      this.banned = new Set()
+      this.withdrawn = new Set()
+      this.displayNames = new Map()
+      this.domainLane = new Map()
+      this.domainFinality = new Map()
+      this.domainPrivacy = new Map()
+      this.domainUses = new Map()
+      this.registry = new Map()
+      return
+    }
+    const cloneMap = <K, V>(m: Map<K, V>): Map<K, V> => (m.size > 0 ? new Map<K, V>(m) : new Map<K, V>())
+    const cloneSet = <T>(s: Set<T>): Set<T> => (s.size > 0 ? new Set<T>(s) : new Set<T>())
+    this.devices = cloneMap(src.devices)
+    this.accounts = cloneMap(src.accounts)
+    this.settledJoins = cloneMap(src.settledJoins)
+    this.keyringScopes = cloneMap(src.keyringScopes)
+    this.revoked = cloneSet(src.revoked)
+    this.grants = cloneMap(src.grants)
+    this.roleDefs = cloneMap(src.roleDefs)
+    this.capabilities = cloneMap(src.capabilities)
+    this.groupMembers = cloneMap(src.groupMembers)
+    this.cuts = cloneSet(src.cuts)
+    this.defaultRole = src.defaultRole
+    this.guestLimits = src.guestLimits
+    this.timeMs = src.timeMs
+    this.groups = new Map()
+    for (const [k, v] of src.groups) {
+      this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
+    }
+    this.imports = cloneMap(src.imports)
+    this.badNotices = cloneMap(src.badNotices)
+    this.badNoticeConfirms = cloneMap(src.badNoticeConfirms)
+    this.bindings = cloneMap(src.bindings)
+    this.seals = cloneSet(src.seals)
+    this.wrapKeys = cloneMap(src.wrapKeys)
+    this.invites = cloneMap(src.invites)
+    this.releases = cloneMap(src.releases)
+    this.routes = cloneMap(src.routes)
+    this.admissionMode = src.admissionMode
+    this.approvalScope = src.approvalScope
+    this.joinRequests = cloneMap(src.joinRequests)
+    this.branchPolicies = cloneMap(src.branchPolicies)
+    this.staleGroups = cloneSet(src.staleGroups)
+    this.joinGroups = cloneMap(src.joinGroups)
+    this.quorum = src.quorum
+    this.proposals = cloneMap(src.proposals)
+    this.delegations = cloneMap(src.delegations)
+    this.tracks = new Map()
+    for (const [k, v] of src.tracks) {
+      this.tracks.set(k, {
+        id: v.id,
+        rule: v.rule,
+        activeEntries: new Map(v.activeEntries),
+        activeSeqs: new Map(v.activeSeqs),
+        soaking: new Map(v.soaking),
+        detachedTargets: new Set(v.detachedTargets),
+      })
+    }
+    this.guardians = src.guardians
+    this.recoveryRequests = cloneMap(src.recoveryRequests)
+    this.historyRetention = src.historyRetention
+    this.banned = cloneSet(src.banned)
+    this.withdrawn = cloneSet(src.withdrawn)
+    this.displayNames = cloneMap(src.displayNames)
+    this.domainLane = cloneMap(src.domainLane)
+    this.domainFinality = cloneMap(src.domainFinality)
+    this.domainPrivacy = cloneMap(src.domainPrivacy)
+    this.domainUses = cloneMap(src.domainUses)
+    this.registry = cloneMap(src.registry)
+    this.authorityRules = src.authorityRules
+  }
 
   isSealed(action: string, resource: string): boolean {
     return this.seals.has(`${action}:${resource}`)
@@ -3037,64 +3148,7 @@ export class AuthorityRegisters {
   }
 
   clone(): AuthorityRegisters {
-    const r = new AuthorityRegisters()
-    for (const [k, v] of this.devices) r.devices.set(k, v)
-    for (const [k, v] of this.accounts) r.accounts.set(k, v)
-    for (const [k, v] of this.settledJoins) r.settledJoins.set(k, v)
-    for (const [k, v] of this.keyringScopes) r.keyringScopes.set(k, v)
-    for (const v of this.revoked) r.revoked.add(v)
-    for (const [k, v] of this.grants) r.grants.set(k, v)
-    for (const [k, v] of this.roleDefs) r.roleDefs.set(k, v)
-    for (const [k, v] of this.capabilities) r.capabilities.set(k, v)
-    for (const [k, v] of this.groupMembers) r.groupMembers.set(k, v)
-    for (const v of this.cuts) r.cuts.add(v)
-    r.defaultRole = this.defaultRole
-    r.guestLimits = this.guestLimits
-    r.timeMs = this.timeMs
-    for (const [k, v] of this.groups) {
-      r.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
-    }
-    for (const [k, v] of this.imports) r.imports.set(k, v)
-    for (const [k, v] of this.badNotices) r.badNotices.set(k, v)
-    for (const [k, v] of this.badNoticeConfirms) r.badNoticeConfirms.set(k, v)
-    for (const [k, v] of this.bindings) r.bindings.set(k, v)
-    for (const v of this.seals) r.seals.add(v)
-    for (const [k, v] of this.wrapKeys) r.wrapKeys.set(k, v)
-    for (const [k, v] of this.invites) r.invites.set(k, v)
-    for (const [k, v] of this.releases) r.releases.set(k, v)
-    for (const [k, v] of this.routes) r.routes.set(k, v)
-    r.admissionMode = this.admissionMode
-    r.approvalScope = this.approvalScope
-    for (const [k, v] of this.joinRequests) r.joinRequests.set(k, v)
-    for (const [k, v] of this.branchPolicies) r.branchPolicies.set(k, v)
-    for (const v of this.staleGroups) r.staleGroups.add(v)
-    for (const [k, v] of this.joinGroups) r.joinGroups.set(k, v)
-    r.quorum = this.quorum
-    for (const [k, v] of this.proposals) r.proposals.set(k, v)
-    for (const [k, v] of this.delegations) r.delegations.set(k, v)
-    for (const [k, v] of this.tracks) {
-      r.tracks.set(k, {
-        id: v.id,
-        rule: v.rule,
-        activeEntries: new Map(v.activeEntries),
-        activeSeqs: new Map(v.activeSeqs),
-        soaking: new Map(v.soaking),
-        detachedTargets: new Set(v.detachedTargets),
-      })
-    }
-    r.guardians = this.guardians
-    for (const [k, v] of this.recoveryRequests) r.recoveryRequests.set(k, v)
-    r.historyRetention = this.historyRetention
-    for (const v of this.banned) r.banned.add(v)
-    for (const v of this.withdrawn) r.withdrawn.add(v)
-    for (const [k, v] of this.displayNames) r.displayNames.set(k, v)
-    for (const [k, v] of this.domainLane) r.domainLane.set(k, v)
-    for (const [k, v] of this.domainFinality) r.domainFinality.set(k, v)
-    for (const [k, v] of this.domainPrivacy) r.domainPrivacy.set(k, v)
-    for (const [k, v] of this.domainUses) r.domainUses.set(k, v)
-    for (const [k, v] of this.registry) r.registry.set(k, v)
-    r.authorityRules = this.authorityRules
-    return r
+    return new AuthorityRegisters(this)
   }
 
   /**
@@ -3272,6 +3326,151 @@ export function evaluateAuthority(genesis: AuthorityGenesis, regs: AuthorityRegi
     if (!(err instanceof DatalogEnginePoisonedError)) throw err
     authorityEngines.delete(`${rules.ref}:${genesis.logId}`)
     return engineFor(rules, genesis.logId).syncBaseFactsSync(input.facts, {})
+  }
+}
+
+interface AuthorityTouchedInputs {
+  readonly grants: ReadonlySet<string>
+  readonly groupMembers: ReadonlySet<string>
+  readonly rolesChanged: boolean
+  readonly fullSync: boolean
+}
+
+/**
+ * Per-fold incremental Datalog session for `evaluateLogAuthority` / `replayAuthority`:
+ * - Owns a dedicated `IncrementalDatalogViews` (no cross-peer thrash on the global cache).
+ * - Applies exact O(delta) `grant` / `group_member` / `role_cap` deltas under the standard rule set
+ *   (zero Datalog work on non-Datalog facts such as `bind`, `display_name`, `domain_*`, etc.).
+ * - Serves O(1) live indexed lookups via `liveLookup` without cloning `TupleSet`s or rebuilding
+ *   hash-trie indexes on every intermediate fact; snapshots `ReferenceResult` once at the end.
+ */
+export class AuthorityFoldSession {
+  readonly #genesis: AuthorityGenesis
+  #rules: AuthorityRuleSet
+  #engine: IncrementalDatalogViews
+  readonly liveLookup: Pick<ReferenceResult, 'lookup'>
+
+  constructor(genesis: AuthorityGenesis, initial: AuthorityRegisters) {
+    this.#genesis = genesis
+    this.#rules = authorityRulesOf(initial)
+    this.#engine = new IncrementalDatalogViews(this.#rules.analyzed, {})
+    const input = authorityEvaluationInput(genesis, initial, this.#rules)
+    authorityEvaluationCounters.evaluations++
+    for (const tuples of Object.values(input.facts)) authorityEvaluationCounters.baseTuples += tuples.length
+    this.#engine.syncBaseFactsSync(input.facts, {})
+    this.liveLookup = {
+      lookup: (relation, arity, columns, values) => this.#engine.liveLookup(relation, arity, columns, values),
+    }
+  }
+
+  #rebuild(regs: AuthorityRegisters): void {
+    this.#rules = authorityRulesOf(regs)
+    this.#engine = new IncrementalDatalogViews(this.#rules.analyzed, {})
+    const input = authorityEvaluationInput(this.#genesis, regs, this.#rules)
+    this.#engine.syncBaseFactsSync(input.facts, {})
+  }
+
+  advance(prev: AuthorityRegisters, next: AuthorityRegisters, touched: AuthorityTouchedInputs): () => void {
+    const nextRules = authorityRulesOf(next)
+    const standardFastPath =
+      !touched.fullSync &&
+      nextRules.ref === STANDARD_AUTHORITY_RULES_REF &&
+      this.#rules.ref === STANDARD_AUTHORITY_RULES_REF &&
+      prev.delegations.size === 0 &&
+      next.delegations.size === 0
+
+    if (standardFastPath) {
+      if (touched.grants.size === 0 && touched.groupMembers.size === 0 && !touched.rolesChanged) {
+        return () => undefined
+      }
+      const grantInserts: DatalogTuple[] = []
+      const grantRetractions: DatalogTuple[] = []
+      for (const k of touched.grants) {
+        const b = prev.grants.get(k)
+        const a = next.grants.get(k)
+        if (b !== undefined && a !== undefined && (b.untilMs ?? NEVER) === (a.untilMs ?? NEVER)) continue
+        if (b !== undefined) grantRetractions.push([sv(b.subject), sv(b.role), sv(b.target), vInt(b.untilMs ?? NEVER)])
+        if (a !== undefined) grantInserts.push([sv(a.subject), sv(a.role), sv(a.target), vInt(a.untilMs ?? NEVER)])
+      }
+      const memberInserts: DatalogTuple[] = []
+      const memberRetractions: DatalogTuple[] = []
+      for (const k of touched.groupMembers) {
+        const b = prev.groupMembers.get(k)
+        const a = next.groupMembers.get(k)
+        if (b !== undefined && a !== undefined && (b.untilMs ?? NEVER) === (a.untilMs ?? NEVER)) continue
+        if (b !== undefined) memberRetractions.push([sv(b.group), sv(b.member), vInt(b.untilMs ?? NEVER)])
+        if (a !== undefined) memberInserts.push([sv(a.group), sv(a.member), vInt(a.untilMs ?? NEVER)])
+      }
+      const roleInserts: DatalogTuple[] = []
+      const roleRetractions: DatalogTuple[] = []
+      if (touched.rolesChanged) {
+        const roleNames = new Set([...prev.roleDefs.keys(), ...next.roleDefs.keys()])
+        for (const name of roleNames) {
+          const bCaps = new Set(prev.roleDefs.get(name)?.caps ?? [])
+          const aCaps = new Set(next.roleDefs.get(name)?.caps ?? [])
+          for (const c of bCaps) if (!aCaps.has(c)) roleRetractions.push([sv(name), sv(c)])
+          for (const c of aCaps) if (!bCaps.has(c)) roleInserts.push([sv(name), sv(c)])
+        }
+      }
+      const inserts: Record<string, DatalogTuple[]> = {}
+      const retractions: Record<string, DatalogTuple[]> = {}
+      let deltaCount = 0
+      if (grantInserts.length > 0) { inserts['grant'] = grantInserts; deltaCount += grantInserts.length }
+      if (grantRetractions.length > 0) { retractions['grant'] = grantRetractions; deltaCount += grantRetractions.length }
+      if (memberInserts.length > 0) { inserts['group_member'] = memberInserts; deltaCount += memberInserts.length }
+      if (memberRetractions.length > 0) { retractions['group_member'] = memberRetractions; deltaCount += memberRetractions.length }
+      if (roleInserts.length > 0) { inserts['role_cap'] = roleInserts; deltaCount += roleInserts.length }
+      if (roleRetractions.length > 0) { retractions['role_cap'] = roleRetractions; deltaCount += roleRetractions.length }
+      if (deltaCount === 0) return () => undefined
+      authorityEvaluationCounters.evaluations++
+      authorityEvaluationCounters.baseTuples += deltaCount
+      try {
+        this.#engine.applyDeltaSync({ inserts, retractions }, {})
+      } catch (err) {
+        if (!(err instanceof DatalogEnginePoisonedError)) throw err
+        this.#rebuild(next)
+      }
+      return () => {
+        try {
+          this.#engine.applyDeltaSync({ inserts: retractions, retractions: inserts }, {})
+        } catch {
+          this.#rebuild(prev)
+        }
+      }
+    }
+
+    const prevRules = this.#rules
+    const prevEngine = this.#engine
+    const input = authorityEvaluationInput(this.#genesis, next, nextRules)
+    authorityEvaluationCounters.evaluations++
+    for (const tuples of Object.values(input.facts)) authorityEvaluationCounters.baseTuples += tuples.length
+    if (nextRules.ref !== this.#rules.ref) {
+      this.#rules = nextRules
+      this.#engine = new IncrementalDatalogViews(nextRules.analyzed, {})
+      this.#engine.syncBaseFactsSync(input.facts, {})
+      return () => {
+        this.#rules = prevRules
+        this.#engine = prevEngine
+      }
+    }
+    try {
+      this.#engine.syncBaseFactsSync(input.facts, {})
+    } catch (err) {
+      if (!(err instanceof DatalogEnginePoisonedError)) throw err
+      this.#rebuild(next)
+    }
+    return () => {
+      try {
+        const back = authorityEvaluationInput(this.#genesis, prev, prevRules)
+        this.#engine.syncBaseFactsSync(back.facts, {})
+      } catch {
+        this.#rebuild(prev)
+      }
+    }
+  }
+
+  snapshot(): ReferenceResult {
+    return this.#engine.toReferenceResult()
   }
 }
 
@@ -3604,6 +3803,8 @@ export function applyAuthorityFact(
   nowMs: number,
   /** The caller verified the fact's signature when it took the fact (a replica folding the facts it holds again). */
   signatureChecked = false,
+  /** Optional per-fold incremental session (used by `evaluateLogAuthority` / `replayAuthority` for O(A) folds). */
+  fold?: AuthorityFoldSession,
 ): AuthorityApplyResult {
   if (!signatureChecked && !verifySignedFact(fact)) return reject('AUTHORITY_INVALID_SIGNATURE', 'fact signature does not verify')
   if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId || fact.label !== 'public') {
@@ -3645,13 +3846,17 @@ export function applyAuthorityFact(
   if (regs.guardians !== null && author === regs.guardians.keyringHex && assertions.some(a => a.relation !== 'recover')) {
     return reject('AUTHORITY_RECOVERY_KEYRING', 'the recovery keyring only completes recoveries')
   }
-  const before = authorityStateOf(genesis, regs, current)
+  const before = fold !== undefined ? buildAuthorityState(genesis, regs, fold.liveLookup) : authorityStateOf(genesis, regs, current)
   const next = regs.clone()
   next.timeMs = nowMs
   const creator = deviceSubjectOf(genesis.creatorPublicKeyHex)
   const creatorSubjects = new Set([creator, ...(genesis.creatorAccountId !== undefined ? [`acct:${genesis.creatorAccountId}`] : [])])
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
   const rotated = new Set<string>()
+  const touchedGrants = new Set<string>()
+  const touchedMembers = new Set<string>()
+  let rolesChanged = false
+  let fullSync = false
   let pendingJoin: PendingJoin | undefined
   let boundInvite: { readonly inviteId: string; readonly role: string } | undefined
   // Whether this fact applied a proposal (then the quorum consented to what it changes)
@@ -3670,8 +3875,8 @@ export function applyAuthorityFact(
     next.recoveryRequests.delete(device)
     next.displayNames.delete(displayNameKey(device, undefined))
     // A removed key keeps no grant and no membership: re-admitting it starts from nothing
-    for (const [k, g] of next.grants) if (g.subject === subject) next.grants.delete(k)
-    for (const [k, m] of next.groupMembers) if (m.member === subject) next.groupMembers.delete(k)
+    for (const [k, g] of next.grants) if (g.subject === subject) { next.grants.delete(k); touchedGrants.add(k) }
+    for (const [k, m] of next.groupMembers) if (m.member === subject) { next.groupMembers.delete(k); touchedMembers.add(k) }
   }
   const isKeyring = (device: string): boolean => next.guardians?.keyringHex === device
   const sealedGrants = (target: string): boolean => next.isSealed('grants', target)
@@ -3683,7 +3888,9 @@ export function applyAuthorityFact(
     next.displayNames.set(displayNameKey(device, request.accountId), request.displayName)
   }
   const putGrant = (subject: string, role: string, target: string, untilMs?: number): void => {
-    next.grants.set(grantKey(subject, role, target), { subject, role, target, ...(untilMs !== undefined ? { untilMs } : {}) })
+    const k = grantKey(subject, role, target)
+    next.grants.set(k, { subject, role, target, ...(untilMs !== undefined ? { untilMs } : {}) })
+    touchedGrants.add(k)
   }
 
   /** How one run checks: the state it judges by, and the capability check (quorum-gated for a fact's own assertions). */
@@ -3790,7 +3997,7 @@ export function applyAuthorityFact(
           if (!revoke && subjectKind(a.subject) === 'device' && !next.devices.has(a.subject) && !/^pid:[0-9a-f]{64}$/u.test(a.subject)) {
             return reject('AUTHORITY_MALFORMED', `not a device key: ${a.subject}`)
           }
-          if (revoke) next.grants.delete(key)
+          if (revoke) { next.grants.delete(key); touchedGrants.add(key) }
           else putGrant(a.subject, a.role, a.target, a.relation === 'grant' ? a.untilMs : undefined)
           break
         }
@@ -3802,6 +4009,7 @@ export function applyAuthorityFact(
           if (a.caps === null) {
             if ([...next.grants.values()].some(g => g.role === a.name)) return reject('AUTHORITY_MALFORMED', `grants still name ${a.name}: revoke them first`)
             next.roleDefs.delete(a.name)
+            rolesChanged = true
             break
           }
           // Whoever defines a role holds what it gives: a definition is a grant to everyone who holds it
@@ -3810,6 +4018,7 @@ export function applyAuthorityFact(
             if (missing !== null) return missing
           }
           next.roleDefs.set(a.name, { name: a.name, label: a.label, caps: [...a.caps].sort() })
+          rolesChanged = true
           break
         }
         case 'capability': {
@@ -3819,7 +4028,10 @@ export function applyAuthorityFact(
             const def = next.roleDefs.get(r)
             if (def === undefined) return reject('AUTHORITY_MALFORMED', `no role ${r}`)
             if (next.isSealed('role', r)) return reject('AUTHORITY_SEALED', `role ${r} is sealed`)
-            if (!def.caps.includes(a.name)) next.roleDefs.set(r, { ...def, caps: [...def.caps, a.name].sort() })
+            if (!def.caps.includes(a.name)) {
+              next.roleDefs.set(r, { ...def, caps: [...def.caps, a.name].sort() })
+              rolesChanged = true
+            }
           }
           next.capabilities.set(a.name, { label: a.label, ...(a.description !== undefined ? { description: a.description } : {}) })
           break
@@ -3832,11 +4044,13 @@ export function applyAuthorityFact(
           if (a.remove === true) {
             if (!next.groupMembers.has(key)) return reject('AUTHORITY_MALFORMED', `${a.member} is not in ${a.group}`)
             next.groupMembers.delete(key)
+            touchedMembers.add(key)
             break
           }
           const problem = groupNestingProblem(next.groupMembers, a.group, a.member)
           if (problem !== null) return reject('AUTHORITY_MALFORMED', problem)
           next.groupMembers.set(key, { group: a.group, member: a.member, ...(a.untilMs !== undefined ? { untilMs: a.untilMs } : {}) })
+          touchedMembers.add(key)
           break
         }
         case 'target_policy': {
@@ -4235,6 +4449,7 @@ export function applyAuthorityFact(
           if (refused !== null) return refused
           if (a.delegation === null) {
             next.delegations.delete(a.alias)
+            fullSync = true
             break
           }
           if (next.imports.get(a.alias)?.grants === undefined) {
@@ -4251,6 +4466,7 @@ export function applyAuthorityFact(
             if (missing !== null) return missing
           }
           next.delegations.set(a.alias, a.delegation)
+          fullSync = true
           break
         }
         case 'bind': {
@@ -4731,6 +4947,7 @@ export function applyAuthorityFact(
           next.authorityRules = withSegment(next.authorityRules, {
             from: nowMs + 1, rules: a.rules, ...(standard ? {} : { source: a.source! }), ...(hooks !== undefined ? { hooks } : {}),
           })
+          fullSync = true
           break
         }
       }
@@ -4792,12 +5009,45 @@ export function applyAuthorityFact(
     }
   }
 
-  const evaluation = evaluateAuthority(genesis, next)
-  const after = authorityStateOf(genesis, next, evaluation)
+  // Precompute pre-advance `before` queries while `fold.liveLookup` still reflects `regs`.
+  const wasGovernable = !governSealed() && governable(before)
+  for (const group of rotated) next.staleGroups.delete(group)
+  const checkNarrowingGroups = ruled.some(a => NARROWING.has(a.relation)) && next.groups.size > 0
+  let priorGroupReaders: Map<string, string[]> | undefined
+  if (checkNarrowingGroups && fold !== undefined) {
+    priorGroupReaders = new Map()
+    const principals = authorityPrincipals(regs)
+    for (const group of next.groups.keys()) {
+      if (rotated.has(group) || next.staleGroups.has(group)) continue
+      const target = `keys:${group}`
+      const readers: string[] = []
+      for (const hex of principals) {
+        const subject = deviceSubjectOf(hex)
+        if (canOn(before, subject, 'read', target, at)) readers.push(subject)
+      }
+      if (readers.length > 0) priorGroupReaders.set(group, readers)
+    }
+  }
+
+  let evaluation: ReferenceResult
+  let after: AuthorityState
+  let rollback: (() => void) | undefined
+  if (fold !== undefined) {
+    rollback = fold.advance(regs, next, { grants: touchedGrants, groupMembers: touchedMembers, rolesChanged, fullSync })
+    evaluation = current
+    after = buildAuthorityState(genesis, next, fold.liveLookup)
+  } else {
+    evaluation = evaluateAuthority(genesis, next)
+    after = authorityStateOf(genesis, next, evaluation)
+  }
+  const refuseAfter = (code: AuthorityRejection, reason: string): AuthorityRejected => {
+    rollback?.()
+    return reject(code, reason)
+  }
   // The non-bricking probe: a fact that leaves no one governing for good is refused (unless the
   // authority is sealed: then nothing changes it anyway)
-  if (!governSealed() && governable(before) && !governable(after)) {
-    return reject('AUTHORITY_UNGOVERNABLE', 'this would leave no one governing the page')
+  if (wasGovernable && !governable(after)) {
+    return refuseAfter('AUTHORITY_UNGOVERNABLE', 'this would leave no one governing the page')
   }
   // The name a join carried: the member's now, else its request's (names are not authority inputs)
   if (joinName !== undefined) {
@@ -4814,7 +5064,7 @@ export function applyAuthorityFact(
   if (next.quorum !== null) {
     const approvers = quorumApproverAccounts(genesis, next).size
     if (approvers < next.quorum.threshold && (regs.quorum !== next.quorum || approvers < sourcedApprovers(genesis, regs, next))) {
-      return reject('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${next.quorum.threshold} approvers' accounts and this would leave ${approvers}`)
+      return refuseAfter('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${next.quorum.threshold} approvers' accounts and this would leave ${approvers}`)
     }
   }
   // Making a device an approver is governance too (see QuorumConfig): outside a proposal, a device
@@ -4829,22 +5079,33 @@ export function applyAuthorityFact(
       if (counts(regs, d, key) || counts(relayed, d, key) || recovered.has(d)) continue
       const attested = next.settledJoins.get(d) ?? regs.joinRequests.get(d)?.accountId
       if (attested !== undefined && key === `account:${attested}`) continue
-      return reject('AUTHORITY_QUORUM_REQUIRED', `this would make device ${d.slice(0, 16)} an approver of the page's quorum (${key}): propose it`)
+      return refuseAfter('AUTHORITY_QUORUM_REQUIRED', `this would make device ${d.slice(0, 16)} an approver of the page's quorum (${key}): propose it`)
     }
   }
   // A group whose current key a member held before this fact and does not now (removed, a grant
   // revoked, a group left) needs a new epoch, unless this fact started one. Only a fact that can
   // narrow read looks: a write never pays for the roster.
-  for (const group of rotated) next.staleGroups.delete(group)
-  if (ruled.some(a => NARROWING.has(a.relation))) {
-    for (const group of next.groups.keys()) {
-      if (rotated.has(group) || next.staleGroups.has(group)) continue
-      const target = `keys:${group}`
-      for (const hex of authorityPrincipals(regs)) {
-        const subject = deviceSubjectOf(hex)
-        if (canOn(before, subject, 'read', target, at) && !canOn(after, subject, 'read', target, at)) {
-          next.staleGroups.add(group)
-          break
+  if (checkNarrowingGroups) {
+    if (priorGroupReaders !== undefined) {
+      for (const [group, readers] of priorGroupReaders) {
+        const target = `keys:${group}`
+        for (const subject of readers) {
+          if (!canOn(after, subject, 'read', target, at)) {
+            next.staleGroups.add(group)
+            break
+          }
+        }
+      }
+    } else {
+      for (const group of next.groups.keys()) {
+        if (rotated.has(group) || next.staleGroups.has(group)) continue
+        const target = `keys:${group}`
+        for (const hex of authorityPrincipals(regs)) {
+          const subject = deviceSubjectOf(hex)
+          if (canOn(before, subject, 'read', target, at) && !canOn(after, subject, 'read', target, at)) {
+            next.staleGroups.add(group)
+            break
+          }
         }
       }
     }
@@ -4856,12 +5117,12 @@ export function applyAuthorityFact(
   if (hooks !== undefined) {
     if (hooks.authorize !== undefined) {
       if (!hookAuthorizes(authorityHook('authorize', hooks.authorize), genesis.logId, regs, fact, nowMs)) {
-        return reject('AUTHORITY_HOOK_REFUSED', 'the authority rules\' authorize hook refused this fact')
+        return refuseAfter('AUTHORITY_HOOK_REFUSED', 'the authority rules\' authorize hook refused this fact')
       }
     }
     if (hooks.post !== undefined) {
       if (!hookAcceptsPost(authorityHook('post', hooks.post), genesis.logId, regs, next, fact, nowMs)) {
-        return reject('AUTHORITY_HOOK_REFUSED', 'the authority rules\' post hook refused the registers this fact leaves')
+        return refuseAfter('AUTHORITY_HOOK_REFUSED', 'the authority rules\' post hook refused the registers this fact leaves')
       }
     }
   }
@@ -4968,18 +5229,18 @@ export function replayAuthority(
   facts: readonly { readonly fact: SignedFact; readonly timeMs: number }[],
 ): { readonly registers: AuthorityRegisters; readonly evaluation: ReferenceResult; readonly rejected: number } {
   let regs = AuthorityRegisters.initial(genesis)
-  let evaluation = evaluateAuthority(genesis, regs)
+  const fold = new AuthorityFoldSession(genesis, regs)
+  const placeholder = undefined as unknown as ReferenceResult
   let rejected = 0
   for (const { fact, timeMs } of facts) {
-    const res = applyAuthorityFact(genesis, regs, evaluation, fact, timeMs)
+    const res = applyAuthorityFact(genesis, regs, placeholder, fact, timeMs, false, fold)
     if (!res.ok) {
       rejected += 1
       continue
     }
     regs = res.registers
-    evaluation = res.evaluation
   }
-  return { registers: regs, evaluation, rejected }
+  return { registers: regs, evaluation: fold.snapshot(), rejected }
 }
 
 // ---------------------------------------------------------------------------

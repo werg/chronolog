@@ -1220,6 +1220,20 @@ export class IncrementalDatalogViews {
     return this.toReferenceResult()
   }
 
+  /**
+   * Direct indexed lookup over the engine's live relations (O(1) hash-trie probe, maintaining
+   * indexes incrementally across deltas without cloning any `TupleSet`). Valid until the next delta.
+   */
+  liveLookup(
+    relation: string,
+    arity: number,
+    columns: readonly number[],
+    values: readonly DatalogValue[],
+  ): readonly DatalogTuple[] {
+    this.#assertUsable()
+    return this.#relations.get(relation)?.lookup(arity, columns, values).map(e => e[1]) ?? []
+  }
+
   /** Snapshot current incremental relations, check results and last-apply usage as a `ReferenceResult`. */
   toReferenceResult(): ReferenceResult {
     this.#assertUsable()

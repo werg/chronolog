@@ -1,7 +1,8 @@
 import { domainLabel } from './domain-records.js'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, verifySignedFact, verifyEnvelopeOuter, type SignedFact } from '@chronolog/kernel'
-import { AuthorityRegisters, AUTHORITY_DOMAIN, applyAuthorityFact, evaluateAuthority } from './datalog-authority.js'
+import { AuthorityFoldSession, AuthorityRegisters, AUTHORITY_DOMAIN, applyAuthorityFact } from './datalog-authority.js'
+import type { ReferenceResult } from '@chronolog/datalog'
 import { admitsFact, authorityGenesisOf, targetMatchesLog } from './log-session-genesis.js'
 import type { DomainLogGenesis, DomainRecord, StoredLogEntry, PullAfterResponse } from './log-session-types.js'
 
@@ -25,11 +26,13 @@ export function compareAuthored(a: { readonly t: number; readonly id: string }, 
  * (the state after every fact at that millisecond). `signaturesChecked`: every fact's signature was
  * verified when it was taken (a replica's own authority view), so the fold does not check them again.
  */
-export function evaluateLogAuthority(genesis: DomainLogGenesis, facts: readonly SignedFact[], atTimeMs?: number, signaturesChecked = false) {
+/** Internal helper returning the live `AuthorityFoldSession` so `LogAuthorityView.#extend` reuses it. */
+export function foldLogAuthority(genesis: DomainLogGenesis, facts: readonly SignedFact[], atTimeMs?: number, signaturesChecked = false) {
   const rules = authorityGenesisOf(genesis)
   let registers = AuthorityRegisters.initial(rules)
-  // Each fact's result carries the evaluation the next fact is judged by: one evaluation per fact
-  let evaluation = evaluateAuthority(rules, registers)
+  // Per-fold incremental engine: O(delta) base updates and O(1) live indexed lookups, snapshot once at the end.
+  const fold = new AuthorityFoldSession(rules, registers)
+  const placeholder = undefined as unknown as ReferenceResult
   let latestTimeMs = 0
   const snapshots = new Map<number, AuthorityRegisters>()
   const seen = new Set<string>()
@@ -39,10 +42,15 @@ export function evaluateLogAuthority(genesis: DomainLogGenesis, facts: readonly 
     if (seen.has(id)) continue
     seen.add(id)
     latestTimeMs = Math.max(latestTimeMs, t)
-    const result = applyAuthorityFact(rules, registers, evaluation, fact, t, signaturesChecked)
-    if (result.ok) ({ registers, evaluation } = result)
+    const result = applyAuthorityFact(rules, registers, placeholder, fact, t, signaturesChecked, fold)
+    if (result.ok) registers = result.registers
     snapshots.set(t, registers)
   }
+  return { registers, evaluation: fold.snapshot(), latestTimeMs, snapshots, fold }
+}
+
+export function evaluateLogAuthority(genesis: DomainLogGenesis, facts: readonly SignedFact[], atTimeMs?: number, signaturesChecked = false) {
+  const { registers, evaluation, latestTimeMs, snapshots } = foldLogAuthority(genesis, facts, atTimeMs, signaturesChecked)
   return { registers, evaluation, latestTimeMs, snapshots }
 }
 
