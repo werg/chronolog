@@ -347,7 +347,11 @@ export class LogService {
   // rejects the commit, restore the CAS records (immutable uploaded bodies can be collected).
   async #commitWithCas(tx: Map<string, Uint8Array | null>): Promise<void> {
     const before = new Map<string, Uint8Array | null>()
-    for (const key of this.#casTx.keys()) before.set(key, await this.#casStore.get(key))
+    const keys = [...this.#casTx.keys()]
+    const existing = this.#casStore.getMany
+      ? await this.#casStore.getMany(keys)
+      : await Promise.all(keys.map(key => this.#casStore.get(key)))
+    for (let i = 0; i < keys.length; i++) before.set(keys[i]!, existing[i] ?? null)
     this.#grantRevision++
     try {
       await this.#commit(this.#casTx, this.#casStore)
@@ -3209,10 +3213,17 @@ export class LogService {
       if (bytes > limit) throw new Error('CONTENT_BATCH_TOO_LARGE')
       const known = new Set(nodes.map(n => n.hash))
       const rootHashes: string[] = []
+      const toVerify: string[] = []
       for (const r of roots) {
         if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
-        if (!known.has(r) && (await this.#get<number>(LogStoreKeys.content(request.logId, r), this.#casStore)) === null && !(await this.#sharedWhole(r))) throw new Error('CONTENT_ROOT_UNKNOWN')
         rootHashes.push(r)
+        if (!known.has(r)) toVerify.push(r)
+      }
+      if (toVerify.length > 0) {
+        const missing = await Promise.all(toVerify.map(async r =>
+          (await this.#get<number>(LogStoreKeys.content(request.logId, r), this.#casStore)) === null && !(await this.#sharedWhole(r)) ? r : null,
+        ))
+        if (missing.some(r => r !== null)) throw new Error('CONTENT_ROOT_UNKNOWN')
       }
       // A guest's upload counts against the log's guest limits like a guest's fact: without it,
       // anyone a log lets write as a guest could store and retain content without bound

@@ -1770,8 +1770,8 @@
   {
     "id": "peers-session-fetch-unbatched",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "        const plain = await plainCasTransferBodies(got.nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536, inflate)",
-    "replace": "        const plain = got.nodes.map(n => plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate))",
+    "find": "          ? await plainCasTransferBodies(uncached.map(u => ({ hash: u.hash, body: u.body })), cas.maxChunkBytes + 65_536, inflate)",
+    "replace": "          ? uncached.map(u => plainCasTransferBody(u.hash, u.body, cas.maxChunkBytes + 65_536, inflate))",
     "suite": "packages/peer-session/src/content-fetch-webcrypto.test.ts",
     "test": "a bounded closure fetch and the session's own store the same nodes, hashing each once in a batch and never one at a time"
   },

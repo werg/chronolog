@@ -2557,6 +2557,7 @@ export class LogSession {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
+    readonly closure?: false
     readonly total?: number
   }): Promise<number> {
     const host = this.host
@@ -2578,12 +2579,14 @@ export class LogSession {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
+    readonly closure?: false
     /** Idle prefetch's own: no demand read, so it does not preempt idle prefetch. */
     readonly idle?: true
   }): Promise<number> {
     const want = [...new Set(hashes)]
     const seen = new Set<string>()
     let fetched = 0
+    let localHits = 0
     while (want.length > 0) {
       progress?.signal?.throwIfAborted()
       const todo: string[] = []
@@ -2594,6 +2597,7 @@ export class LogSession {
         progress?.signal?.throwIfAborted()
         if (node === null) todo.push(h)
         else {
+          localHits++
           shown?.node(h, node.bytes.byteLength, node.links, false)
           if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
         }
@@ -2617,7 +2621,9 @@ export class LogSession {
       const fallback = this.#hasContentFallback()
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
-      const closure = progress?.links !== false
+      // Once localHits > 0 (e.g. a CoW checkpoint delta over an existing tree), drop closure so we
+      // never re-download multi-MiB subtrees already held in local CAS.
+      const closure = progress?.links !== false && progress?.closure !== false && localHits === 0
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
       // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
@@ -2628,10 +2634,27 @@ export class LogSession {
         const inflate = { inflated: 0 }
         // An answer carries only what it was asked for and what a node before it in the answer links.
         const allowed = new Set(slices[index])
+        const requested = new Set(slices[index])
         let dropped = false
-        // Every node of the answer inflated, then hashed in one batch (WebCrypto in a browser): the
-        // checks below compare with what was hashed
-        const plain = await plainCasTransferBodies(got.nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536, inflate)
+        const uncached: { readonly index: number; readonly hash: string; readonly body: Uint8Array }[] = []
+        const cachedNodes = new Map<number, { readonly links: readonly string[] }>()
+        for (const [at, n] of got.nodes.entries()) {
+          if (!requested.has(n.hash)) {
+            const held = await cas.get(n.hash, 'public')
+            if (held !== null) {
+              localHits++
+              cachedNodes.set(at, held)
+              continue
+            }
+          }
+          uncached.push({ index: at, hash: n.hash, body: n.encoded })
+        }
+        // Every uncached node of the answer inflated, then hashed in one batch (WebCrypto in a browser)
+        const plainList = uncached.length > 0
+          ? await plainCasTransferBodies(uncached.map(u => ({ hash: u.hash, body: u.body })), cas.maxChunkBytes + 65_536, inflate)
+          : []
+        const plainByIndex = new Map<number, Uint8Array>()
+        for (let i = 0; i < uncached.length; i++) plainByIndex.set(uncached[i]!.index, plainList[i]!)
         const sliceNodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
         for (const [at, n] of got.nodes.entries()) {
           if (!allowed.has(n.hash)) {
@@ -2639,11 +2662,19 @@ export class LogSession {
             if (dropped) continue
             throw new Error('CONTENT_FETCH_RESPONSE_INVALID')
           }
-          const bytes = plain[at]!
+          const cachedNode = cachedNodes.get(at)
+          if (cachedNode !== undefined) {
+            if (closure) for (const link of cachedNode.links) allowed.add(link)
+            answered.add(n.hash)
+            seen.add(n.hash)
+            if (progress?.links !== false) for (const link of cachedNode.links) if (!seen.has(link)) want.push(link)
+            continue
+          }
+          const bytes = plainByIndex.get(at)!
           if (!casNodeNamed(n.hash, bytes)) {
             state.refused ??= n.hash
             dropped = true
-            if (slices[index]!.includes(n.hash)) missing.add(n.hash)
+            if (requested.has(n.hash)) missing.add(n.hash)
             continue
           }
           if (closure) for (const link of decodeCasNode(bytes).links) allowed.add(link)
@@ -3505,8 +3536,8 @@ export class LogSession {
     // own disposable overlay; closing it cancels the requests still out.
     const cas = scratch?.cas ?? this.#modulePrograms?.options.cas
     const fetch = (hashes: readonly string[]) => scratch
-      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal })
-      : this.fetchContent(hashes)
+      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal, closure: false })
+      : cas ? this.#fetchContentInto(cas, hashes, { closure: false }) : Promise.resolve(0)
     let windows = engine.label === 'public' ? READ_AHEAD_WINDOWS : 0
     const outcomes: CommandOutcomeRecord[] = []
     let done = 0

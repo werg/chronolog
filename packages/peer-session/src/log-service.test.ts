@@ -1335,3 +1335,40 @@ it('marks internal Merkle subtrees complete so a cold CoW writer only uploads di
   expect(toSend).toContain(dirtyLeaf)
   for (let b = 0; b < 15; b++) expect(toSend).not.toContain(branches[b])
 })
+
+it('reads prior CAS keys in parallel via getMany during #commitWithCas instead of sequential get calls', async () => {
+  const owner = createLogIdentity({ accountId: 'owner' })
+  const store = new MemoryBytesStore()
+  const rawCas = new MemoryBytesStore()
+  let getManyCalls = 0
+  let getManyMaxBatch = 0
+  ;(rawCas as { getMany?: (ks: readonly string[]) => Promise<(Uint8Array | null)[]> }).getMany = ks => {
+    getManyCalls++
+    getManyMaxBatch = Math.max(getManyMaxBatch, ks.length)
+    return Promise.all(ks.map(k => rawCas.get(k)))
+  }
+  const host = new LogService({ identity: createLogIdentity(), store, casStore: rawCas })
+  const { logId } = await createLog(host, {
+    creator: owner,
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }],
+  })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const leaves: string[] = []
+  for (let i = 0; i < 40; i++) leaves.push(await cas.put(new TextEncoder().encode(`leaf-${i}`), [], 'public'))
+  const root = await cas.put(new TextEncoder().encode('root'), leaves, 'public')
+  const subgraph = await cas.collectSubgraph([root], { allowedPartition: 'public' })
+  getManyCalls = 0
+  getManyMaxBatch = 0
+  await host.putContent(signHostRequest({
+    logId,
+    action: 'put_content',
+    body: {
+      nodes: subgraph.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })),
+      roots: [root],
+    },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+  expect(getManyCalls).toBeGreaterThanOrEqual(1)
+  expect(getManyMaxBatch).toBeGreaterThanOrEqual(41)
+})
