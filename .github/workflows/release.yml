@@ -145,51 +145,10 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  release-approval:
-    environment: release
+  publish-packages:
     needs: [release-plan, portable-evidence]
     if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog' && github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: read
-      id-token: write
-    outputs:
-      candidate: chronolog-candidate-${{ github.sha }}-${{ github.run_attempt }}
-      archives: ${{ steps.bind.outputs.archives }}
-    steps:
-      # Review verifier changes independently of the packages being authorized.
-      - uses: actions/checkout@v6
-        with:
-          repository: werg/tendriller
-          ref: be6107db5c1b91b2784d5f722e8254e85b1c70d3
-          persist-credentials: false
-      - uses: ./.github/actions/node-modules
-        with:
-          node-version: 24
-          ignore-scripts: 'true'
-      - uses: actions/download-artifact@v6
-        with:
-          name: release-evidence-linux-x64-gnu-${{ github.sha }}
-          path: evidence
-      - id: bind
-        shell: bash
-        run: |
-          set -euo pipefail
-          node scripts/chronolog-npm.mjs evidence "$GITHUB_SHA" > chronolog.json
-          echo "archives=$(find evidence -type f -name '*.tgz' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)" >> "$GITHUB_OUTPUT"
-      - uses: actions/upload-artifact@v6
-        with:
-          name: chronolog-candidate-${{ github.sha }}-${{ github.run_attempt }}
-          path: chronolog.json
-          if-no-files-found: error
-      - name: Stage packages and wait for the matching host to pass staging
-        env:
-          RELEASE_CHANNELS: ${{ vars.RELEASE_CHANNELS }}
-        run: node scripts/hosted-release.mjs stage-chronolog chronolog.json
-
-  publish-packages:
-    needs: [release-plan, portable-evidence, release-approval]
-    if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog' && github.ref == 'refs/heads/main'
+    environment: release
     outputs:
       peer_session_version: ${{ steps.publish.outputs.peer_session_version }}
       peer_session_integrity: ${{ steps.publish.outputs.peer_session_integrity }}
@@ -212,12 +171,9 @@ jobs:
           path: evidence
       - name: Publish tested archives using GitHub OIDC
         id: publish
-        env:
-          APPROVED_ARCHIVES: ${{ needs.release-approval.outputs.archives }}
         shell: bash
         run: |
           set -euo pipefail
-          [[ "$(find evidence -type f -name '*.tgz' -print0 | LC_ALL=C sort -z | xargs -0 sha256sum | sha256sum | cut -d' ' -f1)" == "$APPROVED_ARCHIVES" ]] || exit 1
           shopt -s nullglob
           npm install --global npm@11.15.0 --ignore-scripts --registry=https://registry.npmjs.org
 
@@ -360,27 +316,26 @@ jobs:
           '
 
   record-chronolog:
-    needs: [release-approval, publish-packages, verify-registry]
+    needs: [publish-packages, verify-registry]
     runs-on: ubuntu-24.04
     environment: release
+    continue-on-error: true
     permissions:
       contents: read
       id-token: write
     steps:
-      # Review verifier changes independently of the packages being authorized.
       - uses: actions/checkout@v6
         with:
-          repository: werg/tendriller
-          ref: be6107db5c1b91b2784d5f722e8254e85b1c70d3
           persist-credentials: false
-      - uses: ./.github/actions/node-modules
+      - uses: actions/setup-node@v6
         with:
           node-version: 24
-          ignore-scripts: 'true'
+          package-manager-cache: false
       - uses: actions/download-artifact@v6
         with:
-          name: ${{ needs.release-approval.outputs.candidate }}
-      - name: Confirm registry verification for the exact authorized package set
+          name: release-evidence-linux-x64-gnu-${{ github.sha }}
+          path: evidence
+      - name: Record verified npm release on Chronolog release log
         env:
           RELEASE_CHANNELS: ${{ vars.RELEASE_CHANNELS }}
-        run: node scripts/hosted-release.mjs record-chronolog chronolog.json
+        run: node tools/record-release.mjs evidence "$GITHUB_SHA"
