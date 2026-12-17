@@ -2761,18 +2761,17 @@ export class LogSession {
     }
     let own: Promise<ContentAnswer> | null = null
     if (fresh.length > 0) {
-      const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(signal !== undefined ? { signal } : {}) }
+      // Idle fetches stay registered in `#contentInFlight` without mid-flight HTTP abort so a
+      // foreground fold/run that needs the same hash joins the in-flight request instead of
+      // fetching it twice; serial concurrency=1 and 8-hash slices ensure at most one small
+      // request is ever in flight when preempted.
+      const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(!idle && signal !== undefined ? { signal } : {}) }
       if (idle) this.#idleRequests.add(options)
       const request = host.getContent(this.logId, fresh, options)
       own = request
-      // Only register non-abortable demand requests in `#contentInFlight`: idle requests still
-      // join in-flight demand reads (never duplicating them), while aborting an idle fetch on
-      // preemption can never abort a demand read.
-      if (!idle && signal === undefined) {
-        for (const h of fresh) this.#contentInFlight.set(h, request)
-        const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
-        request.then(done, done)
-      }
+      for (const h of fresh) this.#contentInFlight.set(h, request)
+      const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
+      request.then(done, done)
     }
     if (joined.size === 0) return own!
     return Promise.all([own ?? Promise.resolve(null), ...joined]).then(([mine, ...others]) => {

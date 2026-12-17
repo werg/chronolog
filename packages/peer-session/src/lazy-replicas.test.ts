@@ -775,29 +775,24 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     }
   }, 60_000)
 
-  it('idle prefetch runs serial (concurrency 1), forwards AbortSignal, and yields immediately to syncWithHost/publishPending', async context => {
-    const { genesis, host, programHash } = await processLog(context)
+  it('idle prefetch runs serial (concurrency 1) and yields to syncWithHost/publishPending before starting its next request', async context => {
+    const { genesis, host } = await processLog(context)
     const tasks: (() => void)[] = []
     let armed = false
     let activeIdle = 0
     let maxActiveIdle = 0
-    let idleSignalAborted = false
+    let idleCalls = 0
     let releaseIdleGate: (() => void) | null = null
     const wrappedHost = new Proxy(host, {
       get(target, prop) {
         if (prop === 'getContent') {
           return async (...args: Parameters<LogService['getContent']>) => {
-            const signal = args[2]?.signal
-            if (armed && signal !== undefined) {
+            if (armed) {
+              idleCalls++
               activeIdle++
               maxActiveIdle = Math.max(maxActiveIdle, activeIdle)
               try {
-                await new Promise<void>((resolve, reject) => {
-                  releaseIdleGate = resolve
-                  const onAbort = () => { idleSignalAborted = true; reject(signal.reason ?? new Error('ABORTED')) }
-                  if (signal.aborted) onAbort()
-                  else signal.addEventListener('abort', onAbort, { once: true })
-                })
+                await new Promise<void>(resolve => { releaseIdleGate = resolve })
                 return await target.getContent(...args)
               } finally {
                 activeIdle--
@@ -821,10 +816,12 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     for (const task of tasks.splice(0)) task()
     await vi.waitFor(() => expect(releaseIdleGate).not.toBeNull())
     expect(maxActiveIdle).toBe(1)
-    // A foreground sync immediately preempts and aborts the in-flight idle getContent
+    // A foreground sync immediately preempts idle prefetch so it stops after the one in-flight request
     await replica.sync()
-    expect(idleSignalAborted).toBe(true)
     expect(replica.costs().idlePreempted).toBeGreaterThanOrEqual(1)
-    expect(await replica.cas.get(programHash, 'public')).toBeNull()
+    const beforeRelease = idleCalls
+    releaseIdleGate!()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(idleCalls).toBe(beforeRelease)
   }, 60_000)
 })
