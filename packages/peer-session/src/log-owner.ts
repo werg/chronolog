@@ -6,6 +6,7 @@
  * trip. The client offers the session's own application API (reads, read views, writes,
  * operations by id, members, invitations, content).
  */
+import { errorDetails, operationError } from './operation-error.js'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions, ContentPutOptions } from './content.js'
@@ -91,7 +92,7 @@ interface WireOperation {
 
 type OwnerMessage =
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly id: number; readonly ok: true; readonly value: unknown }
-  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly id: number; readonly ok: false; readonly code: string; readonly message: string }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly id: number; readonly ok: false; readonly code: string; readonly message: string; readonly details?: ReturnType<typeof errorDetails> }
   | {
       readonly protocol: typeof LOG_OWNER_PROTOCOL
       readonly event: 'change'
@@ -137,7 +138,7 @@ const READ_METHODS = new Set([
   // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
   'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
-  'prefetch', 'prefetch.cancel',
+  'prefetch', 'prefetch.cancel', 'prefetch.wasi',
   // The owner device's refused writes (`LogApplicationSession.refusals`)
   'refusals',
 ])
@@ -505,6 +506,11 @@ export function serveLogApplication(
       prefetches.set(id, session.prefetch(target, prefetchOptions))
       return id
     },
+    'prefetch.wasi': (target: Parameters<LogApplicationSession['prefetchWasiDescriptor']>[0]) => {
+      const id = nextPrefetchId++
+      prefetches.set(id, session.prefetchWasiDescriptor(target))
+      return id
+    },
     'prefetch.cancel': (id: number) => {
       prefetches.get(id)?.cancel()
       prefetches.delete(id)
@@ -526,7 +532,7 @@ export function serveLogApplication(
         const value = await (fn as (...a: readonly unknown[]) => unknown)(...(Array.isArray(req.args) ? (req.args as readonly unknown[]) : []))
         post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: true, value })
       } catch (err) {
-        post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: codeOf(err), message: err instanceof Error ? err.message : String(err) })
+        post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: codeOf(err), details: errorDetails(err), message: err instanceof Error ? err.message : String(err) })
       }
     })()
   }
@@ -738,6 +744,7 @@ export interface RemoteLogApplication {
    * this client holds are released when it closes or detaches.
    */
   /** Fetch while the owner's session is idle (`LogApplicationSession.prefetch`); cancelled with the client. */
+  prefetchWasiDescriptor(target: Parameters<LogApplicationSession['prefetchWasiDescriptor']>[0]): IdleHandle
   prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' }): IdleHandle
   readonly demand: {
     observe(target: DemandTarget): Promise<RemoteDemandLease>
@@ -850,7 +857,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     if (p === undefined) return
     pending.delete(m.id)
     if (m.ok) p.resolve(m.value)
-    else p.reject(Object.assign(new Error(m.message), { code: m.code }))
+    else p.reject(Object.assign(new Error(m.message), { code: m.code }, errorDetails(m.details)))
   }
   port.addEventListener('message', onMessage)
   port.start?.()
@@ -860,7 +867,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     const id = nextId++
     return new Promise<T>((resolve, reject) => {
       pending.set(id, { resolve: resolve as (v: unknown) => void, reject })
-      port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args } satisfies Request)
+      try { port.postMessage({ protocol: LOG_OWNER_PROTOCOL, id, method, args } satisfies Request) }
+      catch (error) { pending.delete(id); reject(error) }
     })
   }
 
@@ -906,6 +914,23 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   peersEnabled = peersNow.enabled
   peerList = peersNow.peers
 
+  const remotePrefetch = (method: string, ...args: unknown[]): IdleHandle => {
+    const id = call<number>(method, ...args)
+    const report = (error: unknown): void => {
+      if (!lifetime.signal.aborted) console.warn('Owner prefetch failed', error)
+    }
+    void id.catch(report)
+    let cancelled = false
+    return { cancel() {
+      if (cancelled) return
+      cancelled = true
+      void id.then(n => call('prefetch.cancel', n).catch(report), () => undefined)
+    } }
+  }
+  const submit = async (submission: LogSubmission): Promise<RemoteLogOperation> => {
+    try { return operation(await abortableCall<WireOperation>('submit', submission))! }
+    catch (error) { throw operationError(error, submission.operationId, 'submit') }
+  }
   const operation = (w: WireOperation | null): RemoteLogOperation | null =>
     w === null
       ? null
@@ -914,9 +939,9 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
           operationId: w.operationId,
           stored: true,
           inspect: () => call('operation.inspect', w.operationId),
-          materialized: () => call('operation.materialized', w.operationId),
+          materialized: () => call<LogMaterialized>('operation.materialized', w.operationId).catch(error => { throw operationError(error, w.operationId, 'materialized') }),
           retained: () => Promise.resolve([]),
-          finalized: () => call('operation.finalized', w.operationId),
+          finalized: () => call<LogMaterialized>('operation.finalized', w.operationId).catch(error => { throw operationError(error, w.operationId, 'finalized') }),
         }
   const can = (capability: string, principalHex: string = first.publicKeyHex) => (grants[principalHex] ?? []).includes(capability)
   const onChange = (listener: (change: LogChange) => void) => {
@@ -1097,11 +1122,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     readViewAt: target => openView(target) as Promise<LogMomentView>,
     keepPastCheckpoints: checkpoints => call<Awaited<ReturnType<LogApplicationSession['keepPastCheckpoints']>>>('pastCheckpoints.keep', checkpoints),
     onChange,
-    submit: async submission => operation(await abortableCall<WireOperation>('submit', submission))!,
+    submit,
     refusals: () => call<readonly LogRefusal[]>('refusals'),
     acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
     write: async (topic, command, input, writeOptions) =>
-      operation(await call('submit', { updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }))!,
+      submit({ updates: [{ topic, command, input }], ...writeOptions }),
     operations: {
       get: async operationId => operation(await call('operation.get', operationId)),
       retry: async operationId => operation(await call('operation.retry', operationId)),
@@ -1312,16 +1337,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       latest: async (topic, previewOptions) => (await call<readonly LogPreview[]>('previews.list', topic, previewOptions)).at(-1) ?? null,
       read: preview => call('previews.read', preview),
     },
-    prefetch: (target, prefetchOptions) => {
-      const id = call<number>('prefetch', target, prefetchOptions)
-      id.catch(() => {})
-      let cancelled = false
-      return { cancel: () => {
-        if (cancelled) return
-        cancelled = true
-        void id.then(n => call('prefetch.cancel', n)).catch(() => {})
-      } }
-    },
+    prefetch: (target, prefetchOptions) => remotePrefetch('prefetch', target, prefetchOptions),
+    prefetchWasiDescriptor: target => remotePrefetch('prefetch.wasi', target),
     demand: {
       observe: async target => remoteLease(await call<WireLease>('demand.observe', target)),
       act: async target => remoteLease(await call<WireLease>('demand.act', target)),

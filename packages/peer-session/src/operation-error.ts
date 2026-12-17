@@ -1,0 +1,22 @@
+/** Only scalar diagnostic fields cross an owner port. No inputs, stack or nested causes. */
+export function errorDetails(error: unknown): Partial<Record<'operationId' | 'reason' | 'outcome' | 'phase', string>> {
+  const details: ReturnType<typeof errorDetails> = {}
+  if (error !== null && typeof error === 'object') {
+    for (const key of ['operationId', 'reason', 'outcome', 'phase'] as const) {
+      const field = (error as Record<string, unknown>)[key]
+      if (typeof field === 'string') details[key] = field
+    }
+  }
+  return details
+}
+
+/** Preserve the original exception type and cancellation identity whenever possible. */
+export function operationError(error: unknown, operationId: string | undefined, phase: string): unknown {
+  if (!operationId) return error
+  const cause = error instanceof Error ? error : new Error(String(error), { cause: error })
+  const fields = { operationId, phase, ...errorDetails(cause) }
+  try { return Object.assign(cause, fields) }
+  catch {
+    return Object.assign(new Error(cause.message, { cause }), fields, { name: cause.name, code: (cause as Error & { code?: unknown }).code })
+  }
+}

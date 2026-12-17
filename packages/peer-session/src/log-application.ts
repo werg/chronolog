@@ -1,4 +1,5 @@
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
+import { operationError } from './operation-error.js'
 import { domainLabel } from './domain-records.js'
 import type { LogTopicInterestsApi, TopicAffinityOptions } from './log-topic-affinity.js'
 import { observeOperation } from './operation-observer.js'
@@ -1805,7 +1806,9 @@ export class LogApplicationSession {
     if (operationId === undefined) return this.#submit(submission, datedByClock)
     const inFlight = this.#submitting.get(operationId)
     if (inFlight !== undefined) return inFlight
-    const run = this.#submit(submission, datedByClock).finally(() => this.#submitting.delete(operationId))
+    const run = this.#submit(submission, datedByClock)
+      .catch(error => { throw operationError(error, operationId, 'submit') })
+      .finally(() => this.#submitting.delete(operationId))
     this.#submitting.set(operationId, run)
     return run
   }
@@ -2380,9 +2383,9 @@ export class LogApplicationSession {
       operationId,
       stored: true,
       inspect: () => Promise.resolve(inspect()),
-      materialized: () => this.#folded(operationId, first),
+      materialized: () => this.#folded(operationId, first).catch(error => { throw operationError(error, operationId, 'materialized') }),
       retained: () => Promise.resolve([]),
-      finalized: options => this.#settled(operationId, first, options?.signal),
+      finalized: options => this.#settled(operationId, first, options?.signal).catch(error => { throw operationError(error, operationId, 'finalized') }),
     }
   }
 

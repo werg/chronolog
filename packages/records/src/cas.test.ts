@@ -212,3 +212,56 @@ describe('ContentAddressedStore', () => {
     expect(await cas.get(root, 'public')).toBeNull()
   })
 })
+
+describe('immutable CAS read budgets and visibility', () => {
+  it('uses one store read for concurrent cold callers and returns isolated bytes', async () => {
+    const store = new MemoryBytesStore()
+    const hash = await new ContentAddressedStore({ store }).put(new Uint8Array([9]), [], 'public')
+    const get = store.get.bind(store)
+    let reads = 0
+    store.get = async key => { reads++; return get(key) }
+    const reopened = new ContentAddressedStore({ store })
+    const [first, second, raw] = await Promise.all([reopened.get(hash, 'public'), reopened.get(hash, 'public'), reopened.getRaw(hash, 'public')])
+    expect(reads).toBe(1)
+    first!.bytes[0] = 4
+    raw!.fill(0)
+    expect(second!.bytes[0]).toBe(9)
+    expect(reopened.getSync(hash, 'public')!.bytes[0]).toBe(9)
+    expect(await reopened.get(hash, 'private')).toBeNull()
+  })
+
+  it('shares failures only while pending and retries after a storage fault', async () => {
+    const store = new MemoryBytesStore()
+    const hash = await new ContentAddressedStore({ store }).put(new Uint8Array([1]), [], 'public')
+    const cas = new ContentAddressedStore({ store })
+    const get = store.get.bind(store)
+    let reads = 0
+    store.get = async key => { if (++reads === 1) throw Error('offline'); return get(key) }
+    const results = await Promise.allSettled([cas.get(hash, 'public'), cas.getRaw(hash, 'public')])
+    expect(results.map(r => r.status)).toEqual(['rejected', 'rejected'])
+    expect((await cas.get(hash, 'public'))?.bytes[0]).toBe(1)
+    expect(reads).toBe(2)
+  })
+
+  it('agrees with a reopened reader after rollback, filtered publication and collection', async () => {
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const rollback = cas.beginBatch()
+    const gone = cas.putSync(new Uint8Array([1]), [], 'public')
+    expect(await cas.getRaw(gone, 'public')).not.toBeNull()
+    cas.rollbackBatch(rollback)
+    const batch = cas.beginBatch()
+    const keep = cas.putSync(new Uint8Array([2]), [], 'public')
+    const skip = cas.putSync(new Uint8Array([3]), [], 'public')
+    expect(await cas.getRaw(skip, 'public')).not.toBeNull()
+    await cas.flushBatch(batch, { keepHashes: new Set([keep]) })
+    const compare = async (expected: (number | null)[]) => {
+      for (const reader of [cas, new ContentAddressedStore({ store })]) {
+        expect(await Promise.all([gone, keep, skip].map(async h => (await reader.get(h, 'public'))?.bytes[0] ?? null))).toEqual(expected)
+      }
+    }
+    await compare([null, 2, null])
+    await cas.collectGarbage([])
+    await compare([null, null, null])
+  })
+})

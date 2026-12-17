@@ -194,3 +194,25 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     expect(contentRefsIn([`cas:sha256-${a}`, `cas:sha256-${b}`], 1)).toEqual([a])
   })
 })
+
+it('promotes the running key without restarting it or letting its old handle cancel it', async () => {
+  const h = harness()
+  const old = h.prefetcher.enqueue(h.job('same', 'programs', 2))
+  h.state.onRequest = () => {
+    h.state.onRequest = null
+    h.prefetcher.enqueue(h.job('same', 'explicit', 2))
+    old.cancel()
+    h.prefetcher.enqueue(h.job('other', 'advice'))
+  }
+  await h.settle()
+  expect(h.state.preempted).toBe(0)
+  expect(h.requests).toEqual([['same:0'], ['same:1'], ['other:0']])
+})
+
+it('a lower priority duplicate cannot cancel a foreground hint', async () => {
+  const h = harness()
+  h.prefetcher.enqueue(h.job('same', 'explicit'))
+  h.prefetcher.enqueue(h.job('same', 'content')).cancel()
+  await h.settle()
+  expect(h.requests).toEqual([['same:0']])
+})

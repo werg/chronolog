@@ -50,16 +50,16 @@
   {
     "id": "lazy-has-fetches-closure",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "        await this.session.fetchContent([rootOf(target)], undefined, { links: false }).catch(() => 0)",
-    "replace": "        await this.session.fetchContent([rootOf(target)]).catch(() => 0)",
+    "find": "          await this.session.fetchContent([rootOf(target)], undefined, { links: false })",
+    "replace": "          await this.session.fetchContent([rootOf(target)])",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read"
   },
   {
     "id": "lazy-range-fetches-closure",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "      await this.fetchContent([hash], undefined, { links: false })\n    }\n  }",
-    "replace": "      await this.fetchContent([hash])\n    }\n  }",
+    "find": "      } else await this.fetchContent([hash], undefined, { links: false })\n    }\n  }",
+    "replace": "      } else await this.fetchContent([hash])\n    }\n  }",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read"
   },

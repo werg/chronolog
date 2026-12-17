@@ -672,6 +672,7 @@ export class ContentAddressedStore {
       // Another store instance may have swept a formerly known node. Cached computation is
       // still valid, but it is no longer evidence of durable presence in either partition.
       this.#known.clear()
+      this.#reading.clear()
       this.#privateGrants.clear()
       this.#cache.clear()
       this.#cacheBytes = 0
@@ -687,7 +688,10 @@ export class ContentAddressedStore {
     if (publication !== undefined) publication.pending++
     const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication))
     this.#writeTail = task.then(() => {}, () => {})
-    try { return await task } finally { if (publication !== undefined) publication.pending-- }
+    try { return await task } finally {
+      if (this.#reading.size) for (const item of input) this.#reading.delete(this.#key(item.partition, item.hash))
+      if (publication !== undefined) publication.pending--
+    }
   }
 
   async #persistNodesInLane(input: readonly WriteNode[], publication?: PublicationData): Promise<number> {
@@ -1339,13 +1343,31 @@ export class ContentAddressedStore {
     return view === null ? null : { bytes: copyBytes(view.bytes), links: [...view.links] }
   }
 
+  // Share physical reads, never decoded buffers. Scope checks, verification
+  // and defensive copies in #readBody still run separately for each caller.
+  readonly #reading = new Map<string, Promise<Uint8Array | null>>()
+  #readStored(partition: CasPartition, hash: string): Promise<Uint8Array | null> {
+    const key = this.#key(partition, hash)
+    const pending = this.#reading.get(key)
+    if (pending !== undefined) return pending
+    const read = this.#store.get(key)
+    this.#reading.set(key, read)
+    const release = (): void => {
+      if (this.#reading.get(key) === read) this.#reading.delete(key)
+    }
+    void read.then(release, release)
+    return read
+  }
+
   /** Async read checking RAM cache first, then BytesStore (respecting partition visibility). */
   async get(hash: string, allowedPartition: CasPartition | 'any' = 'any', options: { readonly cache?: boolean } = {}): Promise<CasNode | null> {
     const sync = this.getSync(hash, allowedPartition)
     if (sync !== null) return sync
     const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
     for (const partition of partitions) {
-      const stored = await this.#store.get(this.#key(partition, hash))
+      const epoch = this.#sweepEpoch
+      const stored = await this.#readStored(partition, hash)
+      if (epoch !== this.#sweepEpoch) return this.get(hash, allowedPartition, options)
       if (stored === null) continue
       const raw = this.#readBody(stored, partition, hash)
       if (raw === null) continue
@@ -1376,7 +1398,9 @@ export class ContentAddressedStore {
     }
     const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
     for (const partition of partitions) {
-      const stored = await this.#store.get(this.#key(partition, hash))
+      const epoch = this.#sweepEpoch
+      const stored = await this.#readStored(partition, hash)
+      if (epoch !== this.#sweepEpoch) return this.getRaw(hash, allowedPartition)
       if (stored === null) continue
       const raw = this.#storedRaw(hash, partition, stored)
       if (raw !== null) return raw
@@ -1695,9 +1719,10 @@ export class ContentAddressedStore {
           const chunk = candidates.slice(offset, offset + 127)
           const next = await this.retention.sweep(revision, chunk, { durability: 'relaxed' })
           if (next === null) { retry = true; break }
+          this.#reading.clear()
           this.#sweepEpoch = next.sweep
           this.#forgetCollected(chunk)
-          if (physical !== this) { physical.#sweepEpoch = next.sweep; physical.#forgetCollected(chunk) }
+          if (physical !== this) { physical.#reading.clear(); physical.#sweepEpoch = next.sweep; physical.#forgetCollected(chunk) }
           deleted += chunk.length
           revision = next
         }

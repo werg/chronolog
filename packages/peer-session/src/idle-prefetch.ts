@@ -108,10 +108,11 @@ export class IdlePrefetcher {
   /** The ceiling: `totalBytes`, or the store's free space if less (known before the first job). */
   #ceiling: number
   #ceilingRead = false
+  #estimating = false
   #spent = 0
   /** Bytes each image fill fetched, by key. */
   readonly #ownSpent = new Map<string, number>()
-  #current: { readonly rank: number; readonly key: string; readonly controller: AbortController } | null = null
+  #current: { rank: number; readonly key: string; readonly controller: AbortController } | null = null
   #pending = false
   #closed = false
 
@@ -139,12 +140,17 @@ export class IdlePrefetcher {
     const rank = IDLE_PRIORITIES.indexOf(job.priority)
     if (rank < 0) throw new Error('IDLE_PREFETCH_PRIORITY_INVALID')
     const known = this.#queue.get(job.key)
+    // A duplicate is only a hint. It owns neither the existing job nor its cancellation.
+    if (known && !options.replace && rank >= known.rank) return { cancel: () => {} }
     if (options.replace && this.#current?.key === job.key) this.#current.controller.abort(new IdleStop('cancelled'))
-    if (this.#current && rank < this.#current.rank && this.#allowed(job)) this.preempt()
-    if (known === undefined || options.replace || rank < known.rank) {
-      this.#queue.set(job.key, { job, rank, order: options.replace ? this.#order++ : known?.order ?? this.#order++ })
+    const promoting = known !== undefined && !options.replace
+    if (promoting && this.#current?.key === job.key && !this.#current.controller.signal.aborted) {
+      this.#current.rank = rank
+    } else if (this.#current && rank < this.#current.rank && this.#allowed(job)) {
+      this.preempt()
     }
-    const owner = this.#queue.get(job.key)
+    const owner = { job: promoting ? known.job : job, rank, order: promoting ? known.order : this.#order++ }
+    this.#queue.set(job.key, owner)
     const cancel = (): void => {
       if (this.#queue.get(job.key) !== owner) return
       this.#queue.delete(job.key)
@@ -164,7 +170,7 @@ export class IdlePrefetcher {
 
   /** Look again soon (the session went idle, or a job came). */
   poke(): void {
-    if (this.#pending || this.#current !== null || this.#closed || this.#queue.size === 0) return
+    if (this.#pending || this.#estimating || this.#current !== null || this.#closed || this.#queue.size === 0) return
     this.#pending = true
     this.#schedule(() => {
       this.#pending = false
@@ -201,12 +207,16 @@ export class IdlePrefetcher {
   async #step(): Promise<void> {
     if (this.#closed || this.#current !== null) return
     if (!this.#ceilingRead) {
-      this.#ceilingRead = true
-      const free = await (this.#options.storageFree ?? storageFree)().catch(error => {
+      this.#estimating = true
+      try {
+        const free = await (this.#options.storageFree ?? storageFree)()
+        if (free !== undefined) this.#ceiling = Math.min(this.#ceiling, free)
+      } catch (error) {
         this.#report(error)
-        return undefined
-      })
-      if (free !== undefined) this.#ceiling = Math.min(this.#ceiling, free)
+      } finally {
+        this.#estimating = false
+        this.#ceilingRead = true
+      }
       if (this.#closed || this.#current !== null) return
     }
     // Past a limit for good: dropped. Held back by data saver: kept for when it is off
@@ -225,6 +235,7 @@ export class IdlePrefetcher {
     const fetch: IdleFetch = async (hashes, options = {}) => {
       if (signal.aborted) throw signal.reason
       // Before each request: the session is still idle (limits stop a job as its bytes come)
+      if (!this.#allowed(job)) { controller.abort(new IdleStop('limit')); throw signal.reason }
       if (this.#options.busy()) { controller.abort(new IdleStop('preempted')); this.#options.onPreempt?.(); throw signal.reason }
       await this.#options.fetch(hashes, {
         ...(options.links === false ? { links: false } : {}),

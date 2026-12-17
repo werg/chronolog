@@ -1149,7 +1149,48 @@ export class LogService {
    * a boot after a checkpoint, author-time order past its cut (`t<seq>.<time>`) and then storage
    * order from where the service stood when that boot answered (entries repeat, never go missing).
    */
-  async #entryPage(logId: string, domain: string, cursor: string, limit: number): Promise<{ entries: StoredLogEntry[]; more: boolean; next: string }> {
+  /** Bounded LRU cache of immutable public CAS transfer bodies (deflated/plain + links) served by `getContent`. */
+  readonly #transferCache = new Map<string, { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] }>()
+  #transferCacheBytes = 0
+  static readonly #TRANSFER_CACHE_MAX_BYTES = 16 * 1024 * 1024
+
+  #transferCacheGet(key: string): { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] } | undefined {
+    const hit = this.#transferCache.get(key)
+    if (hit === undefined) return undefined
+    this.#transferCache.delete(key)
+    this.#transferCache.set(key, hit)
+    return hit
+  }
+
+  #transferCacheSet(key: string, entry: { readonly body: Uint8Array; readonly plainByteLength: number; readonly links: readonly string[] }): void {
+    const size = entry.body.byteLength + 128 + entry.links.length * 64
+    if (size > LogService.#TRANSFER_CACHE_MAX_BYTES / 2) return
+    const existing = this.#transferCache.get(key)
+    if (existing !== undefined) {
+      this.#transferCacheBytes -= existing.body.byteLength + 128 + existing.links.length * 64
+      this.#transferCache.delete(key)
+    }
+    while (this.#transferCacheBytes + size > LogService.#TRANSFER_CACHE_MAX_BYTES && this.#transferCache.size > 0) {
+      const oldestKey = this.#transferCache.keys().next().value!
+      const oldest = this.#transferCache.get(oldestKey)!
+      this.#transferCacheBytes -= oldest.body.byteLength + 128 + oldest.links.length * 64
+      this.#transferCache.delete(oldestKey)
+    }
+    this.#transferCache.set(key, entry)
+    this.#transferCacheBytes += size
+  }
+
+  /** Wait for any in-flight write to commit so read-only calls stay linearizable without serializing against each other. */
+  async #awaitCommitted(): Promise<void> {
+    await this.#queue
+  }
+
+  async #getCommitted<T>(key: string, store = this.store): Promise<T | null> {
+    const bytes = await store.get(key)
+    return bytes === null ? null : decodeRecord<T>(bytes)
+  }
+
+  async #entryPage(logId: string, domain: string, cursor: string, limit: number, committedOnly = false): Promise<{ entries: StoredLogEntry[]; more: boolean; next: string }> {
     const entries: StoredLogEntry[] = []
     let size = 0
     const full = (bytes: number) => entries.length >= limit || (entries.length > 0 && size + bytes > LOG_BATCH_BYTES)
@@ -1161,7 +1202,8 @@ export class LogService {
       let last = time[2]!
       for await (const row of this.store.iteratePrefix!(prefix, { after })) {
         if (row.key <= after) continue
-        const entry = await this.#get<StoredLogEntry>(decodeRecord<string>(row.value))
+        const key = decodeRecord<string>(row.value)
+        const entry = committedOnly ? await this.#getCommitted<StoredLogEntry>(key) : await this.#get<StoredLogEntry>(key)
         if (entry === null) continue
         const bytes = encodeRecord(entry).length
         if (full(bytes)) return { entries, more: true, next: `t${time[1]}.${last}` }
@@ -2032,6 +2074,27 @@ export class LogService {
    * `boot`), with the anchor statements held after `anchorsAfter`. Cursors are the service's own:
    * they page, they order nothing.
    */
+  async #pullAfterPage(
+    logId: string,
+    domain: string,
+    cursor: string,
+    options: {
+      readonly anchorsAfter?: string
+      readonly anchorsFrom?: readonly (readonly [string, number])[]
+      readonly limit?: number
+    } | undefined,
+    committedOnly: boolean,
+  ): Promise<PullAfterResponse> {
+    if (typeof cursor !== 'string') throw new Error('PULL_CURSOR_INVALID')
+    const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
+    const from = anchorsFromOf(options?.anchorsFrom)
+    const [page, anchors] = await readTogether(
+      this.#entryPage(logId, domain, cursor, limit, committedOnly),
+      this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from),
+    )
+    return { entries: page.entries, anchors: anchors.anchors, more: page.more || anchors.more, next: page.next, nextAnchors: anchors.next }
+  }
+
   pullAfter(
     logId: string,
     domain: string,
@@ -2050,17 +2113,21 @@ export class LogService {
       readonly limit?: number
     },
   ): Promise<PullAfterResponse> {
+    if (options?.reader === undefined) {
+      return (async () => {
+        await this.#awaitCommitted()
+        let log = this.#logs.get(logId)
+        if (log === undefined) log = await this.#run(() => this.#getLog(logId))
+        const spec = logRecordsOf(log.genesis).find(d => d.domain === domain)
+        if (spec === undefined) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+        if (domainLabel(spec) !== 'public') throw new Error('DOMAIN_READ_AUTH_REQUIRED')
+        return this.#pullAfterPage(logId, domain, cursor, options, true)
+      })()
+    }
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       await this.#checkDomainRead(log, domain, options?.reader)
-      if (typeof cursor !== 'string') throw new Error('PULL_CURSOR_INVALID')
-      const limit = Math.max(1, Math.min(PULL_PAGE_ENTRIES, Math.floor(options?.limit ?? PULL_PAGE_ENTRIES)))
-      const from = anchorsFromOf(options?.anchorsFrom)
-      const [page, anchors] = await readTogether(
-        this.#entryPage(logId, domain, cursor, limit),
-        this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from),
-      )
-      return { entries: page.entries, anchors: anchors.anchors, more: page.more || anchors.more, next: page.next, nextAnchors: anchors.next }
+      return this.#pullAfterPage(logId, domain, cursor, options, false)
     })
   }
 
@@ -3189,9 +3256,10 @@ export class LogService {
     options?: { readonly encodings?: readonly string[]; readonly closure?: boolean; readonly signal?: AbortSignal },
   ): Promise<{ readonly nodes: readonly TransferredCasNode[]; readonly absent: readonly string[] }> {
     options?.signal?.throwIfAborted()
-    return this.#run(async () => {
+    return (async () => {
+      await this.#awaitCommitted()
       options?.signal?.throwIfAborted()
-      await this.#getLog(logId)
+      if (!this.#logs.has(logId)) await this.#run(() => this.#getLog(logId))
       if (!Array.isArray(hashes) || hashes.length > 4096) throw new Error('CONTENT_INVALID')
       const compression = acceptsDeflate(options) ? 'deflate-raw' : 'none'
       const nodes: TransferredCasNode[] = []
@@ -3205,19 +3273,43 @@ export class LogService {
       const withLinks = (value: { readonly body: Uint8Array; readonly plainByteLength: number; readonly links?: readonly string[] } | null): Got =>
         value === null ? null : { body: value.body, plainByteLength: value.plainByteLength, links: value.links ?? [] }
       const outcome = (o: TransferOutcome): Got => { if (!o.ok) throw o.error; return withLinks(o.value) }
-      const transferOptions = options?.closure === true ? { links: true } : {}
+      const wantsLinks = options?.closure === true
+      const transferOptions = wantsLinks ? { links: true } : {}
+      const cacheKey = (hash: string) => `${hash}:${compression}:${wantsLinks ? 1 : 0}`
+      const readTransfer = async (cas: ContentAddressedStore, batch: readonly string[]): Promise<readonly TransferOutcome[]> => {
+        if (batch.length === 0) return []
+        const out = new Array<TransferOutcome>(batch.length)
+        const uncached: string[] = []
+        const uncachedIdx: number[] = []
+        for (let i = 0; i < batch.length; i++) {
+          const hit = this.#transferCacheGet(cacheKey(batch[i]!))
+          if (hit !== undefined) out[i] = { ok: true, value: hit }
+          else { uncached.push(batch[i]!); uncachedIdx.push(i) }
+        }
+        if (uncached.length > 0) {
+          const fresh = await cas.getTransferBodies(uncached, compression, transferOptions)
+          for (let j = 0; j < uncached.length; j++) {
+            const res = fresh[j]!
+            out[uncachedIdx[j]!] = res
+            if (res.ok && res.value !== null) {
+              this.#transferCacheSet(cacheKey(uncached[j]!), withLinks(res.value)!)
+            }
+          }
+        }
+        return out
+      }
       /**
        * Read `batch` in one go: which of them the log holds, then the log's in one batch from its
        * store and the rest in one batch from shared content (a host serves a batch in a few ranged
        * reads). Each hash has its own outcome.
        */
       const lookupMany = (batch: readonly string[]): Map<string, Promise<Got>> => {
-        const held = Promise.all(batch.map(hash => this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)))
-        const own = held.then(flags => this.cas.getTransferBodies(batch.filter((_, i) => flags[i] !== null), compression, transferOptions))
+        const held = Promise.all(batch.map(hash => this.#getCommitted<number>(LogStoreKeys.content(logId, hash), this.#casStore)))
+        const own = held.then(flags => readTransfer(this.cas, batch.filter((_, i) => flags[i] !== null)))
         const shared = Promise.all([held, own]).then(([flags, mine]) => {
           const ownHashes = batch.filter((_, i) => flags[i] !== null)
           const missing = batch.filter(hash => { const at = ownHashes.indexOf(hash); return at < 0 || (mine[at]!.ok && mine[at]!.value === null) })
-          return { ownHashes, mine, missing, theirs: this.#shared === null || missing.length === 0 ? [] : this.#shared.cas.getTransferBodies(missing, compression, transferOptions) }
+          return { ownHashes, mine, missing, theirs: this.#shared === null || missing.length === 0 ? [] : readTransfer(this.#shared.cas, missing) }
         })
         const out = new Map<string, Promise<Got>>()
         for (const hash of batch) {
@@ -3285,7 +3377,7 @@ export class LogService {
         if (await add(hash) === 'full') break
       }
       return { nodes, absent }
-    })
+    })()
   }
 
   hasCasNode(hash: string): Promise<boolean> {
