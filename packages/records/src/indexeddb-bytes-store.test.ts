@@ -523,6 +523,24 @@ describe('IndexedDbBytesStore', () => {
     await store.close()
   })
 
+  it('preserves cached CAS bodies across non-CAS writes and serves them from getMany', async () => {
+    vi.stubGlobal('navigator', { locks: fakeLocks() })
+    const store = await IndexedDbBytesStore.open('cas-survives-non-cas')
+    const key = casKey('c')
+    try {
+      await store.put(key, bytes(42))
+      expect(await store.get(key)).toEqual(bytes(42))
+      // Non-CAS writes (e.g. facts, outbox, cursors) must not evict the immutable CAS body cache.
+      await store.put('ls/log1/f/os/fact1', bytes(7))
+      await store.putMany([{ key: 'la/log1/own/op1', value: bytes(8) }])
+      const reads = vi.spyOn(FakeObjectStore.prototype, 'get')
+      expect(await store.get(key)).toEqual(bytes(42))
+      expect(await store.getMany([key, 'ls/log1/f/os/fact1'])).toEqual([bytes(42), bytes(7)])
+      const tableKeys = reads.mock.calls.map(([k]) => k).filter(k => k !== 'floor')
+      expect(tableKeys).toEqual(['ls/log1/f/os/fact1'])
+    } finally { await store.close() }
+  })
+
   it('holds compressed CAS bodies and reads them back, also synchronously after a fault', async () => {
     const store = await IndexedDbBytesStore.open('cas-compressed')
     const page = new Uint8Array(4096); page[17] = 1; page[4000] = 2

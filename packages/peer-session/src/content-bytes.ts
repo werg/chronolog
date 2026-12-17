@@ -44,6 +44,13 @@ export interface ContentPutOptions {
    * the default group). Requires `deduplicate: true`; readers need that group's epoch key.
    */
   readonly group?: string
+  /**
+   * When to upload the stored content to the log service:
+   * - `'sync'` (default): wait for `publishContent` before `content.put` resolves.
+   * - `'background'`: store locally and start uploading asynchronously so local UI & `submit`
+   *   proceed immediately (with in-flight deduplication and automatic retry on sync/push).
+   */
+  readonly publish?: 'sync' | 'background'
   readonly signal?: AbortSignal
 }
 export interface ContentGetOptions {

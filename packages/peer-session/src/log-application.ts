@@ -414,6 +414,20 @@ export interface LogChange {
   readonly revision: LogRevision
 }
 
+/** One entry of a batched read-view query (`LogReadView.queryMany`). */
+export interface LogReadViewQuery {
+  readonly topic: string
+  readonly input?: unknown
+}
+
+/** One outcome of a batched read-view query (`LogReadView.queryMany`). */
+export type LogReadViewQueryResult<T = unknown> =
+  | { readonly ok: true; readonly value: T }
+  | { readonly ok: false; readonly code: string; readonly message: string }
+
+/** Maximum number of queries accepted in a single `LogReadView.queryMany` call. */
+export const MAX_READ_VIEW_QUERY_MANY = 128
+
 /** One coherent read of the application at a revision. */
 export interface LogReadView {
   readonly applicationId: string
@@ -430,6 +444,8 @@ export interface LogReadView {
   readonly topics: readonly string[]
   topic<T = unknown>(name: string): T | undefined
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  /** Execute multiple topic queries against this pinned snapshot in one round trip. */
+  queryMany(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
   /** The fact id of `topic`'s last accepted write at this revision (`null`: none yet): what `LogSubmission.assumes` names. */
   topicLastOpId(topic: string): string | null
   /** The writes this revision folded, in fold order, a page at a time (`LogEvents`). */
@@ -1144,7 +1160,11 @@ export class LogApplicationSession {
     this.content = {
       put: async (input, putOptions) => {
         const ref = await store.put(input, putOptions)
-        await publish(rootOf(ref))
+        if (putOptions?.publish === 'background') {
+          void publish(rootOf(ref))
+        } else {
+          await publish(rootOf(ref))
+        }
         return ref
       },
       get: async (target, getOptions) => {
@@ -1550,6 +1570,26 @@ export class LogApplicationSession {
         const domain = snapshot.topicToDomain.get(topic)
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return (await this.session.queryAtSnapshot(snapshot, domain, topic, input)) as T
+      },
+      queryMany: async (requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]> => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (requests.length > MAX_READ_VIEW_QUERY_MANY) {
+          throw Object.assign(new Error('QUERY_MANY_LIMIT'), { code: 'QUERY_MANY_LIMIT' })
+        }
+        return Promise.all(requests.map(async ({ topic, input = null }): Promise<LogReadViewQueryResult> => {
+          try {
+            const domain = snapshot.topicToDomain.get(topic)
+            if (domain === undefined) throw Object.assign(new Error(`UNKNOWN_TOPIC:${topic}`), { code: 'UNKNOWN_TOPIC' })
+            const value = await this.session.queryAtSnapshot(snapshot, domain, topic, input)
+            return { ok: true, value }
+          } catch (err) {
+            const code = typeof (err as { code?: unknown } | null)?.code === 'string'
+              ? (err as { code: string }).code
+              : 'READ_VIEW_QUERY_ERROR'
+            const message = err instanceof Error ? err.message : String(err)
+            return { ok: false, code, message }
+          }
+        }))
       },
       topicLastOpId: (topic: string): string | null => {
         if (released) throw new Error('READ_VIEW_RELEASED')

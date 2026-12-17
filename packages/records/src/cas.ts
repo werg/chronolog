@@ -426,6 +426,11 @@ export class ContentAddressedStore {
     this.#compressWrites = options.compressWrites ?? true
   }
 
+  /** Monotonic sweep epoch incremented whenever nodes are deleted by GC or `deleteNodes`. */
+  get sweepEpoch(): bigint {
+    return this.#sweepEpoch
+  }
+
   /** `createOverlay({ readThrough: true })`: the store whose in-memory nodes synchronous reads fall back to. */
   #syncParent: ContentAddressedStore | null = null
 

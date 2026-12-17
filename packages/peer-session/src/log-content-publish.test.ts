@@ -39,6 +39,47 @@ describe('content that waited for the service', () => {
       expect(rootsSent).toBe(5)
     } finally { await app.close() }
   })
+
+  it('publish: background returns immediately, deduplicates concurrent publishContent, and finishes upload', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    let puts = 0
+    let releasePut!: () => void
+    const putGate = new Promise<void>(resolve => { releasePut = resolve })
+    const host = new Proxy(service, {
+      get(target, key) {
+        if (key === 'putContent') {
+          return async (request: Parameters<LogService['putContent']>[0]) => {
+            puts += 1
+            await putGate
+            return service.putContent(request)
+          }
+        }
+        const value = Reflect.get(target, key, target) as unknown
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+      },
+    }) as unknown as LogServiceApi
+    const owner = createLogIdentity()
+    const genesis = await createLog(service, { finality: 'none', creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    try {
+      await app.sync()
+      const ref = await app.content.put(new TextEncoder().encode('fast-local-blob'), { visibility: 'public', publish: 'background' })
+      expect(ref.profile).toBe('chronolog-blob-v2')
+      if (ref.profile !== 'chronolog-blob-v2') throw new Error('expected public blob')
+      // Local CAS already holds the bytes even while putContent is blocked on the network.
+      expect(await app.content.get(ref, { localOnly: true })).toEqual(new TextEncoder().encode('fast-local-blob'))
+      // A concurrent publishContent for the same root coalesces onto the already-in-flight upload.
+      const concurrent = app.session.publishContent([ref.hash])
+      releasePut()
+      await concurrent
+      await app.sync()
+      expect(app.content.unpublished).toBe(0)
+      expect(puts).toBe(1)
+    } finally {
+      releasePut()
+      await app.close()
+    }
+  })
 })
 
 it('publishes the roots a write declares in one request and still sends available siblings of an incomplete tree', async () => {

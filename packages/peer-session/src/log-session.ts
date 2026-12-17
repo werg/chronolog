@@ -2776,16 +2776,35 @@ export class LogSession {
     })
   }
 
+  readonly #publishingRoots = new Map<string, Promise<number>>()
+
   /** Put public content (each root and everything it links) on the host for the log. */
   async publishContent(roots: readonly string[]): Promise<number> {
     this.#assertOpen()
     const cas = this.#modulePrograms?.options.cas
     if (cas === undefined) throw new Error('SESSION_NO_MODULE_STORE')
     if (!this.host) throw new Error('SESSION_NO_HOST')
+    // Coalesce concurrent uploads of the exact same root (e.g. background content.put + fact push)
+    // so neither waits for a duplicate putContent round trip.
+    if (roots.length === 1) {
+      const only = roots[0]!
+      const existing = this.#publishingRoots.get(only)
+      if (existing !== undefined) return existing
+      const run = this.#publishContentNow(cas, this.host, roots)
+      this.#publishingRoots.set(only, run)
+      try { return await run } finally {
+        if (this.#publishingRoots.get(only) === run) this.#publishingRoots.delete(only)
+      }
+    }
+    const inFlight = roots.map(r => this.#publishingRoots.get(r)).filter((p): p is Promise<number> => p !== undefined)
+    if (inFlight.length > 0) await Promise.allSettled(inFlight)
+    return this.#publishContentNow(cas, this.host, roots)
+  }
+
+  async #publishContentNow(cas: ContentAddressedStore, host: LogServiceApi, roots: readonly string[]): Promise<number> {
     // Only what the host does not hold yet: a machine's next state shares all but a few pages
     // with the one it already took, so the walk stops at every subtree it took before. A large new
     // graph first asks the host what it holds whole (an image shared by its pages): none of that is sent
-    const host = this.host
     const hashes = await contentToPublish(cas, roots, this.#hostHolds, async asked => (await host.holdsContent(this.logId, asked)).held)
     let batch: TransferredCasNode[] = []
     let bytes = 0, plainBytes = 0

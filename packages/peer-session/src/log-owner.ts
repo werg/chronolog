@@ -23,6 +23,8 @@ import type {
   LogMember,
   LogOperationInspection,
   LogReadView,
+  LogReadViewQuery,
+  LogReadViewQueryResult,
   LogMomentView,
   LogRevision,
   LogPeerInfo,
@@ -124,7 +126,7 @@ export interface LogOwnerExtensions {
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
 const READ_METHODS = new Set([
-  'snapshot', 'query', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.readEvents', 'readView.release', 'members', 'invites',
+  'snapshot', 'query', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.list', 'presence.members', 'peers.list',
@@ -297,6 +299,11 @@ export function serveLogApplication(
       const view = openViews.get(viewId)
       if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
       return view.query(topic, input)
+    },
+    'readView.queryMany': async (viewId: number, requests: readonly LogReadViewQuery[]) => {
+      const view = openViews.get(viewId)
+      if (view === undefined) throw Object.assign(new Error('READ_VIEW_RELEASED'), { code: 'READ_VIEW_RELEASED' })
+      return view.queryMany(requests)
     },
     'readView.readEvents': async (viewId: number, readOptions?: LogReadEventsOptions) => {
       const view = openViews.get(viewId)
@@ -1020,6 +1027,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         released
           ? Promise.reject(new Error('READ_VIEW_RELEASED'))
           : call<T>('readView.query', opened.id, topic, input),
+      queryMany: (requests: readonly LogReadViewQuery[]) =>
+        released
+          ? Promise.reject(new Error('READ_VIEW_RELEASED'))
+          : call<readonly LogReadViewQueryResult[]>('readView.queryMany', opened.id, requests),
       topicLastOpId: (topic: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
         if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)

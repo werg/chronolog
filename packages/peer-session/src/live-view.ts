@@ -1,4 +1,4 @@
-import type { LogApplicationStatus, LogReadView, LogRevision } from './log-application.js'
+import type { LogApplicationStatus, LogReadView, LogReadViewQuery, LogReadViewQueryResult, LogRevision } from './log-application.js'
 import { createIndexedDbSnapshotStorage, type LiveViewSnapshotStorage } from './browser-profile.js'
 
 export interface ReactiveRevision {
@@ -190,4 +190,172 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   const pause = (): void => { paused = true }
   const resume = (): void => { if (!paused) return; paused = false; if (missed) invalidate() }
   return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return paused }, pause, resume, ready, refresh() { refreshGeneration++; snapshot = null; return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
+}
+
+/** Minimal read-view surface needed by `createTopicReader`. */
+export interface TopicReaderView extends ReactiveReadView {
+  readonly stateRoot: string
+  readonly authorityRoot: string | null
+  readonly bindingsRoot: string
+  readonly topics: readonly string[]
+  topicLastOpId(topic: string): string | null
+  query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  queryMany?(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
+}
+
+/** One declarative topic query entry for `createTopicReader`. */
+export interface TopicQuerySpec<Value = unknown> {
+  /** Topic name to query on the pinned read view. */
+  readonly topic: string
+  /** Query input passed to `view.query(topic, input)` / `view.queryMany`. */
+  readonly input?: unknown
+  /** Cache and output map key; defaults to `topic`. */
+  readonly key?: string
+  /** Optional projection applied once on cache miss before storing and returning the value. */
+  readonly project?: (raw: unknown) => Value
+  /** Optional fallback value or handler when the topic is missing or the query rejects. */
+  readonly fallback?: Value | ((error: unknown) => Value)
+  /** When `true`, skip querying if the topic is absent from `view.topics` and return `fallback`. */
+  readonly optional?: boolean
+}
+
+export interface TopicReaderStats {
+  /** Number of times `derive` short-circuited on an unchanged `stateRoot` + `localKey`. */
+  rootHits: number
+  /** Number of per-topic query specs satisfied from the cache without calling the Worker/engine. */
+  hits: number
+  /** Number of per-topic query specs executed via `queryMany` / `query`. */
+  misses: number
+}
+
+export interface TopicReader<Snapshot, View extends TopicReaderView = LogReadView> {
+  /** Derive a coherent snapshot from `view`, querying only topics whose revision moved. */
+  derive(view: View): Promise<Snapshot>
+  /** Drop all cached topic projections and the last snapshot. */
+  clear(): void
+  readonly stats: TopicReaderStats
+}
+
+/**
+ * Incremental, topic-scoped snapshot reader for multi-topic `createLiveView` derivations.
+ *
+ * - Short-circuits immediately (`0` queries) when `(stateRoot, authorityRoot, bindingsRoot, localKey)`
+ *   matches the previous cut.
+ * - Caches each query spec by `(bindingsRoot, authorityRoot, topicLastOpId(topic))`.
+ * - Executes all cache misses in ONE batched `view.queryMany(...)` round trip (falling back to
+ *   parallel `view.query(...)` on custom/mock views without `queryMany`).
+ * - Prunes entries whose keys are no longer requested so closed windows/topics never leak.
+ */
+export function createTopicReader<Snapshot, View extends TopicReaderView = TopicReaderView>(options: {
+  readonly queries: (view: View) => readonly TopicQuerySpec[]
+  readonly assemble: (view: View, values: ReadonlyMap<string, unknown>) => Snapshot | Promise<Snapshot>
+  readonly localKey?: () => string
+}): TopicReader<Snapshot, View> {
+  const cache = new Map<string, { rev: string; value: unknown }>()
+  let lastRootKey: string | null = null
+  let lastSnapshot: Snapshot | undefined
+  let hasLastSnapshot = false
+  const stats: TopicReaderStats = { rootHits: 0, hits: 0, misses: 0 }
+
+  const resolveFallback = (spec: TopicQuerySpec, error: unknown): unknown => {
+    if (typeof spec.fallback === 'function') return (spec.fallback as (err: unknown) => unknown)(error)
+    return spec.fallback
+  }
+
+  const derive = async (view: View): Promise<Snapshot> => {
+    const local = options.localKey ? options.localKey() : ''
+    const rootKey = `${view.stateRoot}\0${view.authorityRoot ?? ''}\0${view.bindingsRoot}\0${local}`
+    if (hasLastSnapshot && rootKey === lastRootKey) {
+      stats.rootHits++
+      return lastSnapshot as Snapshot
+    }
+
+    const specs = options.queries(view)
+    const topicSet = new Set(view.topics)
+    const activeKeys = new Set<string>()
+    const values = new Map<string, unknown>()
+    const misses: Array<{ readonly key: string; readonly rev: string; readonly spec: TopicQuerySpec }> = []
+
+    for (const spec of specs) {
+      const key = spec.key ?? spec.topic
+      activeKeys.add(key)
+      const present = topicSet.has(spec.topic)
+      if (!present && spec.optional === true) {
+        const rev = `missing\0${view.bindingsRoot}\0${view.authorityRoot ?? ''}`
+        const cached = cache.get(key)
+        if (cached !== undefined && cached.rev === rev) {
+          stats.hits++
+          values.set(key, cached.value)
+        } else {
+          const val = Object.hasOwn(spec, 'fallback') ? resolveFallback(spec, new Error(`UNKNOWN_TOPIC:${spec.topic}`)) : undefined
+          cache.set(key, { rev, value: val })
+          values.set(key, val)
+        }
+        continue
+      }
+      const lastOp = present ? (view.topicLastOpId(spec.topic) ?? '') : 'missing'
+      const rev = `${view.bindingsRoot}\0${view.authorityRoot ?? ''}\0${lastOp}`
+      const cached = cache.get(key)
+      if (cached !== undefined && cached.rev === rev) {
+        stats.hits++
+        values.set(key, cached.value)
+      } else {
+        misses.push({ key, rev, spec })
+      }
+    }
+
+    if (misses.length > 0) {
+      stats.misses += misses.length
+      let results: readonly LogReadViewQueryResult[]
+      if (typeof view.queryMany === 'function') {
+        results = await view.queryMany(misses.map(m => ({ topic: m.spec.topic, input: m.spec.input })))
+      } else {
+        results = await Promise.all(misses.map(async (m): Promise<LogReadViewQueryResult> => {
+          try {
+            return { ok: true, value: await view.query(m.spec.topic, m.spec.input) }
+          } catch (err) {
+            const code = typeof (err as { code?: unknown } | null)?.code === 'string'
+              ? (err as { code: string }).code
+              : 'READ_VIEW_QUERY_ERROR'
+            return { ok: false, code, message: err instanceof Error ? err.message : String(err) }
+          }
+        }))
+      }
+      for (let i = 0; i < misses.length; i++) {
+        const { key, rev, spec } = misses[i]!
+        const res = results[i]!
+        let val: unknown
+        if (res.ok) {
+          val = spec.project ? spec.project(res.value) : res.value
+        } else if (Object.hasOwn(spec, 'fallback')) {
+          val = resolveFallback(spec, Object.assign(new Error(res.message), { code: res.code }))
+        } else {
+          throw Object.assign(new Error(res.message), { code: res.code })
+        }
+        cache.set(key, { rev, value: val })
+        values.set(key, val)
+      }
+    }
+
+    for (const key of cache.keys()) {
+      if (!activeKeys.has(key)) cache.delete(key)
+    }
+
+    const assembled = await options.assemble(view, values)
+    lastRootKey = rootKey
+    lastSnapshot = assembled
+    hasLastSnapshot = true
+    return assembled
+  }
+
+  return {
+    derive,
+    clear(): void {
+      cache.clear()
+      lastRootKey = null
+      lastSnapshot = undefined
+      hasLastSnapshot = false
+    },
+    stats,
+  }
 }
