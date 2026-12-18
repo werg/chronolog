@@ -3504,10 +3504,15 @@ export class LogService {
       if (!known.has(r)) toVerify.push(r)
     }
     if (toVerify.length > 0) {
-      const missing = await Promise.all(toVerify.map(async r =>
-        (await this.#get<number>(LogStoreKeys.content(request.logId, r), this.#casStore)) === null && !(await this.#sharedWhole(r)) ? r : null,
-      ))
-      if (missing.some(r => r !== null)) throw new Error('CONTENT_ROOT_UNKNOWN')
+      const sharedHits = await this.#sharedManyWhole(toVerify)
+      const checkLocal: string[] = []
+      for (let i = 0; i < toVerify.length; i++) {
+        if (!sharedHits[i]) checkLocal.push(toVerify[i]!)
+      }
+      if (checkLocal.length > 0) {
+        const states = await this.#getMany<number>(checkLocal.map(r => LogStoreKeys.content(request.logId, r)), this.#casStore)
+        if (states.some(s => s === null)) throw new Error('CONTENT_ROOT_UNKNOWN')
+      }
     }
     // A guest's upload counts against the log's guest limits like a guest's fact: without it,
     // anyone a log lets write as a guest could store and retain content without bound
@@ -3527,7 +3532,18 @@ export class LogService {
     await this.#retain(request.logId, rootHashes)
     // Check whether each explicitly retained root already has its full graph stored; if so,
     // upgrade `content` to 2 immediately so `holdsContent` and future CoW deltas recognize it in O(1).
-    for (const r of rootHashes) await this.#absentContent(request.logId, [r], uploadedLinks)
+    if (rootHashes.length > 0) {
+      const checkRoots = rootHashes.filter(r => !uploadedLinks?.has(r))
+      const sharedSet = new Set<string>()
+      if (checkRoots.length > 0) {
+        const flags = await this.#sharedManyWhole(checkRoots)
+        for (let i = 0; i < checkRoots.length; i++) if (flags[i]) sharedSet.add(checkRoots[i]!)
+      }
+      for (const r of rootHashes) {
+        if (sharedSet.has(r)) continue
+        await this.#absentContent(request.logId, [r], uploadedLinks)
+      }
+    }
     return { stored: nodes.length, plainNodes }
   }
 
@@ -3536,15 +3552,35 @@ export class LogService {
    * holds them all. Leaf nodes (0 links) are marked complete (`2`) on upload, and verified roots
    * and their internal subtrees are upgraded to `2` in `LogStoreKeys.content`, so incremental CoW
    * updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read unchanged leaves or
-   * already-complete subtrees.
+   * already-complete subtrees. Shared content (`sharedContent`) is checked in batch before per-log
+   * CAS storage so OS images, kits, and public parent lineage nodes skip per-key miss I/O.
    */
   async #absentContent(logId: string, roots: readonly string[], uploadedLinks?: ReadonlyMap<string, readonly string[]>): Promise<string | null> {
-    const BATCH = 32
-    for (const root of roots) {
-      if (!uploadedLinks?.has(root)) {
-        const rootState = await this.#get<number>(LogStoreKeys.content(logId, root), this.#casStore)
-        if (rootState === 2) continue
+    if (roots.length === 0) return null
+    const uniqueRoots: string[] = []
+    const rootSeen = new Set<string>()
+    for (const r of roots) {
+      if (!rootSeen.has(r)) { rootSeen.add(r); uniqueRoots.push(r) }
+    }
+    const nonUploaded = uniqueRoots.filter(r => !uploadedLinks?.has(r))
+    const completeRoots = new Set<string>()
+    if (nonUploaded.length > 0) {
+      const sharedHits = await this.#sharedManyWhole(nonUploaded)
+      const checkLocal: string[] = []
+      for (let i = 0; i < nonUploaded.length; i++) {
+        if (sharedHits[i]) completeRoots.add(nonUploaded[i]!)
+        else checkLocal.push(nonUploaded[i]!)
       }
+      if (checkLocal.length > 0) {
+        const localStates = await this.#getMany<number>(checkLocal.map(h => LogStoreKeys.content(logId, h)), this.#casStore)
+        for (let i = 0; i < checkLocal.length; i++) {
+          if (localStates[i] === 2) completeRoots.add(checkLocal[i]!)
+        }
+      }
+    }
+    const BATCH = 32
+    for (const root of uniqueRoots) {
+      if (completeRoots.has(root)) continue
       const seen = new Set<string>([root])
       const todo: string[] = [root]
       const toMarkComplete: string[] = []
@@ -3553,26 +3589,38 @@ export class LogService {
         const frontier = todo.slice(at, at + BATCH)
         at += frontier.length
         const toLookup = frontier.filter(hash => !uploadedLinks?.has(hash))
+        const sharedComplete = new Set<string>()
         const stateByHash = new Map<string, number | null>()
         if (toLookup.length > 0) {
-          const states = await this.#getMany<number>(toLookup.map(hash => LogStoreKeys.content(logId, hash)), this.#casStore)
-          for (let i = 0; i < toLookup.length; i++) stateByHash.set(toLookup[i]!, states[i] ?? null)
+          const sharedFlags = await this.#sharedManyWhole(toLookup)
+          const localLookup: string[] = []
+          for (let i = 0; i < toLookup.length; i++) {
+            if (sharedFlags[i]) sharedComplete.add(toLookup[i]!)
+            else localLookup.push(toLookup[i]!)
+          }
+          if (localLookup.length > 0) {
+            const states = await this.#getMany<number>(localLookup.map(hash => LogStoreKeys.content(logId, hash)), this.#casStore)
+            for (let i = 0; i < localLookup.length; i++) stateByHash.set(localLookup[i]!, states[i] ?? null)
+          }
         }
         const checks = await Promise.all(frontier.map(async hash => {
           const fresh = uploadedLinks?.get(hash)
           if (fresh !== undefined) {
             return { hash, status: 'node' as const, links: fresh, alreadyComplete: fresh.length === 0 }
           }
+          if (sharedComplete.has(hash)) {
+            return { hash, status: 'complete' as const }
+          }
           const held = stateByHash.get(hash) ?? null
           if (held === 2) {
             return { hash, status: 'complete' as const }
           }
           if (held === null) {
-            return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }
+            return { hash, status: 'missing' as const }
           }
           const encoded = await this.cas.getRaw(hash, 'public')
           if (encoded === null) {
-            return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }
+            return { hash, status: 'missing' as const }
           }
           return { hash, status: 'node' as const, links: decodeCasNode(encoded).links, alreadyComplete: false }
         }))
@@ -3588,9 +3636,12 @@ export class LogService {
     return null
   }
 
-  /** Whether shared content (`LogServiceOptions.sharedContent`) holds the whole graph under `hash`. */
-  async #sharedWhole(hash: string): Promise<boolean> {
-    return this.#shared !== null && await this.#shared.holdsWhole(hash)
+  /** Batched shared-content whole-graph check (`sharedContent.holdsManyWhole` when available). */
+  async #sharedManyWhole(hashes: readonly string[]): Promise<readonly boolean[]> {
+    if (this.#shared === null || hashes.length === 0) return new Array<boolean>(hashes.length).fill(false)
+    return this.#shared.holdsManyWhole !== undefined
+      ? this.#shared.holdsManyWhole(hashes)
+      : Promise.all(hashes.map(hash => this.#shared!.holdsWhole(hash)))
   }
 
   /**
@@ -3598,6 +3649,8 @@ export class LogService {
    * whose graph the log was found to hold (`contentComplete`), or one shared content holds whole.
    * A writer asks before it publishes (`LogSession.publishContent`) and sends nothing under a held
    * node. Read-only: runs concurrently outside `#queue` with parallel lookups.
+   * Checks `sharedContent` first so OS images, kits, and public parent lineage nodes resolve in
+   * batch before querying per-log CAS storage for remaining hashes.
    */
   holdsContent(logId: string, hashes: readonly string[]): Promise<{ readonly held: readonly string[] }> {
     if (!Array.isArray(hashes) || hashes.length > LOG_SERVICE_HOLDS_CONTENT_HASHES) {
@@ -3613,26 +3666,31 @@ export class LogService {
       await this.#awaitCommitted()
       const loaded = this.#logs.get(logId)
       if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
-      const keys = unique.map(hash => LogStoreKeys.content(logId, hash))
-      const rawStates = this.#casStore.getMany
-        ? await this.#casStore.getMany(keys)
-        : await Promise.all(keys.map(k => this.#casStore.get(k)))
-      const held: string[] = []
-      const unheld: string[] = []
-      for (let i = 0; i < unique.length; i++) {
-        const hash = unique[i]!
-        const raw = rawStates[i] ?? null
-        const state = raw === null ? null : decodeRecord<number>(raw)
-        if (state === 2) held.push(hash)
-        else unheld.push(hash)
-      }
-      if (this.#shared !== null && unheld.length > 0) {
-        const sharedFlags = this.#shared.holdsManyWhole !== undefined
-          ? await this.#shared.holdsManyWhole(unheld)
-          : await Promise.all(unheld.map(hash => this.#shared!.holdsWhole(hash)))
-        for (let i = 0; i < unheld.length; i++) {
-          if (sharedFlags[i]) held.push(unheld[i]!)
+      const isHeld = new Array<boolean>(unique.length).fill(false)
+      const remainingIndices: number[] = []
+      if (this.#shared !== null && unique.length > 0) {
+        const sharedFlags = await this.#sharedManyWhole(unique)
+        for (let i = 0; i < unique.length; i++) {
+          if (sharedFlags[i]) isHeld[i] = true
+          else remainingIndices.push(i)
         }
+      } else {
+        for (let i = 0; i < unique.length; i++) remainingIndices.push(i)
+      }
+      if (remainingIndices.length > 0) {
+        const keys = remainingIndices.map(i => LogStoreKeys.content(logId, unique[i]!))
+        const rawStates = this.#casStore.getMany
+          ? await this.#casStore.getMany(keys)
+          : await Promise.all(keys.map(k => this.#casStore.get(k)))
+        for (let j = 0; j < remainingIndices.length; j++) {
+          const raw = rawStates[j] ?? null
+          const state = raw === null ? null : decodeRecord<number>(raw)
+          if (state === 2) isHeld[remainingIndices[j]!] = true
+        }
+      }
+      const held: string[] = []
+      for (let i = 0; i < unique.length; i++) {
+        if (isHeld[i]) held.push(unique[i]!)
       }
       return { held }
     })()

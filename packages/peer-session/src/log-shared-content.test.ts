@@ -1,7 +1,7 @@
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
@@ -628,4 +628,36 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   expect(got.nodes.map(n => n.hash).sort()).toEqual([ckpt, leaf].sort())
   // Non-public keys are never exposed through parentLogSharedContentSource
   expect(await childSource.store.get(`log/${parentGenesis.logId}/meta`)).toBeNull()
+
+  // Child can bind a topic whose initialState references parent-only CAS with zero child putContent
+  const childWriter = await device(childHost, childGenesis, owner, traffic())
+  const mod = await childWriter.cas.put(utf8('export default { reduce(s) { return { ok: true, state: s }; }, query(s) { return s; } }'), [], 'public')
+  await childWriter.session.publishContent([mod])
+  const bound = await childWriter.session.bindTopic({
+    domain: 'os',
+    topic: 'warm-tpl',
+    module: `cas:sha256-${mod}`,
+    initialState: { ckpt: `cas:sha256-${ckpt}` },
+  })
+  expect(bound.ok).toBe(true)
+})
+
+it('holdsContent checks sharedContent before casStore to avoid per-key R2 miss I/O', async () => {
+  const shared = await sharedImage()
+  const { img } = shared
+  const casReads: string[] = []
+  const baseCas = new MemoryBytesStore()
+  const spyCas: BytesStore = {
+    get: async k => { casReads.push(k); return baseCas.get(k) },
+    getMany: async ks => { casReads.push(...ks); return Promise.all(ks.map(k => baseCas.get(k))) },
+    put: (k, v) => baseCas.put(k, v),
+    delete: k => baseCas.delete(k),
+  }
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), casStore: spyCas, sharedContent: shared.source })
+  const owner = createLogIdentity()
+  const genesis = await page(host, owner)
+  casReads.length = 0
+  const res = await host.holdsContent(genesis.logId, [img.root, img.nano])
+  expect(res.held).toEqual([img.root, img.nano])
+  expect(casReads).toEqual([])
 })

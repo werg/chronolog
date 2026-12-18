@@ -3923,8 +3923,21 @@ export class LogSession {
       // Its programs, from the checkpoint the boot waited for (`bootFromHost`), or else from the service
       if (this.#bindingsAfterCheckpoint.delete(domain)) { this.#onBindings?.(); await this.#applyNewBindings() }
       const cursor = response.cursors?.[domain]
-      if (cursor !== undefined && !this.#serviceCursors.has(domain)) await this.#takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, response.bestCheckpoints[domain] ?? null)
-      await this.#pullDomain(domain)
+      const intact = Object.entries(response.completePages ?? {}).every(([d, p]) =>
+        p?.next === response.cursors?.[d] && p?.entries === response.deltaEntries[d]?.length &&
+        p?.anchors === response.anchors?.[d]?.length && typeof p?.nextAnchors === 'string')
+      const complete = intact ? response.completePages?.[domain] : undefined
+      const entries = response.deltaEntries[domain]
+      const anchors = response.anchors?.[domain]
+      const page: PullAfterResponse | undefined = complete !== undefined &&
+        !this.#serviceCursors.has(domain) && response.bestCheckpoints[domain] === null &&
+        typeof cursor === 'string' && entries !== undefined && anchors !== undefined
+        ? { entries, anchors, next: cursor, nextAnchors: complete.nextAnchors, more: false }
+        : undefined
+      if (!page && cursor !== undefined && !this.#serviceCursors.has(domain)) {
+        await this.#takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, response.bestCheckpoints[domain] ?? null)
+      }
+      await this.#pullDomain(domain, page)
     })
   }
 

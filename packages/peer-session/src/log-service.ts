@@ -32,6 +32,7 @@ export {
   openObjectLogSnapshot,
   transactObjectLogStore,
   createObjectLogStore,
+  createReadOnlyObjectLogStore,
   sweepObjectLogGarbage,
   type ObjectStorageObject,
   type ObjectStorageListedObject,

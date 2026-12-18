@@ -221,4 +221,24 @@ describe('object-bytes-store', () => {
     expect(manifestGets).toBeLessThanOrEqual(1)
     expect(mem.counts().getCount).toBeLessThanOrEqual(2)
   })
+
+  it('createReadOnlyObjectLogStore lazily opens one snapshot across calls and rejects writes', async () => {
+    const { createReadOnlyObjectLogStore } = await import('./object-bytes-store.js')
+    clearObjectStoreCaches()
+    const mem = createMemoryBucket()
+    const prefix = 'logs/ro-snap/'
+    await transactObjectLogStore(mem.bucket, prefix, async s => {
+      await s.casStore.put('cas/pub/a', utf8('alpha'))
+      await s.casStore.put('cas/pub/b', utf8('beta'))
+    })
+    clearObjectStoreCaches()
+    mem.resetCounts()
+    const ro = createReadOnlyObjectLogStore(mem.bucket, prefix, 'casStore')
+    expect(await ro.get('cas/pub/a')).toEqual(utf8('alpha'))
+    expect(await ro.getMany!(['cas/pub/a', 'cas/pub/b'])).toEqual([utf8('alpha'), utf8('beta')])
+    // Manifest opened at most once across both calls
+    const manifestGets = mem.counts().getKeys.filter(k => k === `${prefix}log-store/manifest`).length
+    expect(manifestGets).toBeLessThanOrEqual(1)
+    await expect(ro.put('cas/pub/c', utf8('gamma'))).rejects.toThrow('OBJECT_LOG_STORE_READ_ONLY')
+  })
 })

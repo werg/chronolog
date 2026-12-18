@@ -377,7 +377,7 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
         if (!leaves[idx]) return Promise.resolve([])
         const hit = prefetched.get(idx)
         if (hit) return hit
-        if (before !== undefined && endLeaf > first) {
+        if ((before !== undefined || limit > 4) && endLeaf > first) {
           const upto = Math.min(endLeaf, idx + OBJECT_STORE_PAGE_READ_PARALLEL - 1)
           for (let j = idx; j <= upto; j++) {
             if (j > first && !leaves[j]![0].startsWith(p)) break
@@ -983,6 +983,35 @@ export function createObjectLogStore(
     keys: p => run(s => s.keys!(p)),
     async *iteratePrefix(p, o) {
       yield* (await openObjectLogSnapshot(bucket, prefix, options))[part].iteratePrefix!(p, o)
+    },
+  }
+}
+
+/**
+ * Request-scoped read-only `BytesStore` over `bucket` + `prefix`: lazily opens one
+ * `ObjectLogSnapshot` on first read and reuses it across all `get`/`getMany`/`keys`/`iteratePrefix`
+ * calls without transaction commit overhead or repeated manifest loads (ideal for public parent
+ * lineage CAS read-through).
+ */
+export function createReadOnlyObjectLogStore(
+  bucket: ObjectStorageBucket,
+  prefix: string,
+  part: 'store' | 'casStore' = 'casStore',
+  options: ObjectLogStoreOptions = {},
+): BytesStore {
+  let snapPromise: Promise<ObjectLogSnapshot> | null = null
+  const snap = (): Promise<ObjectLogSnapshot> => (snapPromise ??= openObjectLogSnapshot(bucket, prefix, options))
+  const readOnly = (): Promise<never> => Promise.reject(new Error('OBJECT_LOG_STORE_READ_ONLY'))
+  return {
+    get: async k => (await snap())[part].get(k),
+    getMany: async ks => (await snap())[part].getMany!(ks),
+    put: readOnly,
+    putMany: readOnly,
+    delete: readOnly,
+    deleteMany: readOnly,
+    keys: async p => (await snap())[part].keys!(p),
+    async *iteratePrefix(p, o) {
+      yield* (await snap())[part].iteratePrefix!(p, o)
     },
   }
 }

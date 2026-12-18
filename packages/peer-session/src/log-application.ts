@@ -4533,14 +4533,17 @@ export class LogApplicationSession {
     // One read at a time: a held domain it leaves readable is due again once it ends
     if (this.#checkpointRun !== null) return { installing: this.#checkpointRun }
     const held = this.session.peerDomains().map(spec => spec.domain).filter(domain => this.session.heldForCheckpoint(domain))
+    let caughtUpCleanly = true
     const run = (async () => {
       try {
         await this.#startFromCheckpoints(response)
-        for (const domain of held) {
+        await Promise.all(held.map(async domain => {
           if (this.#closed) return
           if (!this.session.heldForCheckpoint(domain)) await this.session.catchUpFromBoot(response, domain)
-        }
+          else caughtUpCleanly = false
+        }))
       } catch (err) {
+        caughtUpCleanly = false
         if (this.#closed) return
         this.#noteRetryAfter(err)
         this.#syncError = err instanceof Error ? err.message : String(err)
@@ -4550,8 +4553,18 @@ export class LogApplicationSession {
       this.#checkpointRun = null
       if (this.#closed) return
       this.#emitStatus()
-      // A domain that became readable meanwhile is tried now; otherwise the next sync goes on from here
-      void this.#cycle()
+      // Only trigger a follow-up sync cycle when a checkpoint install failed, another held domain
+      // became readable, local writes are queued, or a notice arrived while installing; otherwise
+      // `catchUpFromBoot` already brought every newly released domain up to date.
+      if (!caughtUpCleanly || this.#checkpointDue() || this.session.pendingCount > 0 || this.#syncAgain) {
+        void this.#cycle()
+      } else {
+        this.#scheduleAnchorDue()
+        this.#scheduleCheckpointDue()
+        if (this.#intervalMs > 0 && !this.#pushed && this.#syncing === null && this.#timer === null) {
+          this.#kick(this.#fallbackDelay())
+        }
+      }
     })
     return { installing: this.#checkpointRun }
   }
