@@ -87,14 +87,14 @@ type Leaf = [string, Value][]
 type Garbage = { readonly name: string; readonly key?: string }
 type Part = [pack: string, offset: number]
 type Boundary = [first: string, pack: string, offset: number, additions?: Part]
-type Manifest = { readonly leaves: Boundary[]; readonly bytes: number; readonly bloom?: string }
+type Manifest = { readonly leaves: Boundary[]; readonly bytes: number; readonly bloom?: string; readonly packedOnly?: boolean }
 
 /** Pack small records (including 4 KiB WASI RAM pages and ML-DSA-65 signed facts) inline in index packs. */
 export const OBJECT_STORE_INLINE_BYTES = 12288
 export const OBJECT_STORE_STAGE_WRITE_PARALLEL = 12
 export const OBJECT_STORE_PAGE_READ_PARALLEL = 12
 export const OBJECT_STORE_CAS_IO_PARALLEL = 16
-export const OBJECT_STORE_CAS_PACK_THRESHOLD = 8
+export const OBJECT_STORE_CAS_PACK_THRESHOLD = 0
 export const OBJECT_STORE_CAS_BLOOM_BYTES = 4096
 
 const LEAF_PAYLOAD = 48 * 1024
@@ -266,6 +266,7 @@ interface BtreeOptions {
   readonly stats?: ObjectStoreTransactStats | undefined
   readonly isCas?: boolean
   readonly useManifestCache?: boolean
+  readonly packedOnly?: boolean
 }
 
 async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
@@ -588,9 +589,13 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
         nextBloom = encodeBase64(nextBloomBytes)
       }
     }
-    const nextManifest: Manifest = nextBloom !== undefined
-      ? { bytes: total, leaves: next, bloom: nextBloom }
-      : { bytes: total, leaves: next }
+  const nextPackedOnly = isCas && (manifest?.packedOnly === true || (!exists && opts.packedOnly === true))
+    const nextManifest: Manifest = {
+      bytes: total,
+      leaves: next,
+      ...(nextBloom !== undefined ? { bloom: nextBloom } : {}),
+      ...(nextPackedOnly ? { packedOnly: true } : {}),
+    }
     const tMput = performance.now()
     const won = await bucket.put(head, JSON.stringify(nextManifest), {
       onlyIf: object ? (object.etag !== undefined ? { etagMatches: object.etag } : {}) : { etagDoesNotMatch: '*' },
@@ -614,6 +619,7 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
   return {
     exists,
     fromCache: cachedManifest !== undefined,
+    packedOnly: manifest?.packedOnly === true,
     mayContain: (key: string) => bloomBytes === null || bloomMayContain(bloomBytes, key),
     leaves,
     bytes,
@@ -661,6 +667,7 @@ async function commitPackedCasBatch(
       onStorageLimit: options.onStorageLimit,
       stats,
       isCas: true,
+      packedOnly: (options.casPackThreshold ?? OBJECT_STORE_CAS_PACK_THRESHOLD) === 0,
     })
     const view = packed.view('c:')
     if (puts.length) await view.putMany!(puts)
@@ -759,16 +766,18 @@ export async function openObjectLogSnapshot(
         return fromPack
       }
     }
-    const obj = await limitCasIo(async () => {
-      const t0 = performance.now()
-      const got = await bucket.get(casBase + k)
-      if (stats) { stats.cgetN += 1; stats.cgetMs += performance.now() - t0 }
-      return got
-    })
-    if (obj) {
-      const value = new Uint8Array(await obj.arrayBuffer())
-      if (value.length <= MAX_CACHED_BODY) casValues.set(casBase + k, value, bucket)
-      return value.slice()
+    if (casPackThreshold > 0 || !packed.packedOnly) {
+      const obj = await limitCasIo(async () => {
+        const t0 = performance.now()
+        const got = await bucket.get(casBase + k)
+        if (stats) { stats.cgetN += 1; stats.cgetMs += performance.now() - t0 }
+        return got
+      })
+      if (obj) {
+        const value = new Uint8Array(await obj.arrayBuffer())
+        if (value.length <= MAX_CACHED_BODY) casValues.set(casBase + k, value, bucket)
+        return value.slice()
+      }
     }
     if (packed.fromCache) {
       const freshPacked = await loadPacked(true)
@@ -793,19 +802,21 @@ export async function openObjectLogSnapshot(
   }
   async function casKeys(keyPrefix = '', after?: string, before?: string, limit = Infinity): Promise<string[]> {
     const found = new Set<string>()
-    const fullPrefix = casBase + keyPrefix
-    let cursor: string | undefined
-    do {
-      const page = await bucket.list({ prefix: fullPrefix, ...(cursor !== undefined ? { cursor } : {}) })
-      for (const obj of page.objects) {
-        const name = obj.key.slice(casBase.length)
-        if (after !== undefined && name <= after) continue
-        if (before !== undefined && name >= before) continue
-        if (casDirty.get(name) === null) continue
-        found.add(name)
-      }
-      cursor = page.truncated ? page.cursor : undefined
-    } while (cursor)
+    if (casPackThreshold > 0) {
+      const fullPrefix = casBase + keyPrefix
+      let cursor: string | undefined
+      do {
+        const page = await bucket.list({ prefix: fullPrefix, ...(cursor !== undefined ? { cursor } : {}) })
+        for (const obj of page.objects) {
+          const name = obj.key.slice(casBase.length)
+          if (after !== undefined && name <= after) continue
+          if (before !== undefined && name >= before) continue
+          if (casDirty.get(name) === null) continue
+          found.add(name)
+        }
+        cursor = page.truncated ? page.cursor : undefined
+      } while (cursor)
+    }
     const packed = await loadPacked()
     if (packed.exists) {
       for (const name of await packed.view('c:').keys!(keyPrefix)) {
@@ -894,7 +905,7 @@ export async function openObjectLogSnapshot(
             writtenCas?.add(key)
             if (value.length <= MAX_CACHED_BODY) casValues.set(casBase + key, value.slice(), bucket)
           }
-        } else {
+        } else if (puts.length > 0) {
           for (let i = 0; i < puts.length; i += OBJECT_STORE_CAS_IO_PARALLEL) {
             const batch = puts.slice(i, i + OBJECT_STORE_CAS_IO_PARALLEL)
             const t0 = performance.now()
@@ -909,8 +920,10 @@ export async function openObjectLogSnapshot(
           }
         }
         if (deletes.length > 0) {
-          for (let i = 0; i < deletes.length; i += 1000) {
-            await bucket.delete(deletes.slice(i, i + 1000).map(k => casBase + k))
+          if (casPackThreshold > 0) {
+            for (let i = 0; i < deletes.length; i += 1000) {
+              await bucket.delete(deletes.slice(i, i + 1000).map(k => casBase + k))
+            }
           }
           if (puts.length <= casPackThreshold && packedManifests.peek(casPackBase + 'manifest', bucket)?.exists !== false) {
             await commitPackedCasBatch(bucket, rootPrefix, [], deletes, main.bytes, options, stats)

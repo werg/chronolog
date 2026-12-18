@@ -95,7 +95,7 @@ describe('object-bytes-store', () => {
     // Cold isolate reads: Bloom filter skips packed index packs for direct keys and avoids 404 probes for packed keys
     clearObjectStoreCaches()
     mem.resetCounts()
-    const snap = await openObjectLogSnapshot(mem.bucket, prefix)
+    const snap = await openObjectLogSnapshot(mem.bucket, prefix, { casPackThreshold: 4 })
     expect(await snap.casStore.get('bulk-7')).toEqual(utf8('payload-7'))
     expect(mem.counts().getKeys.some(k => k.includes('log-cas-kv/bulk-7'))).toBe(false)
 
@@ -209,13 +209,16 @@ describe('object-bytes-store', () => {
     expect(got.every(v => v !== null)).toBe(true)
     expect(mem.counts().getCount).toBeLessThanOrEqual(4)
 
-    // Warm isolate: 20 concurrent absent-key misses trigger at most 1 packed-manifest refresh GET (deduplicated)
+    // Warm isolate: 20 concurrent absent-key misses trigger ZERO direct log-cas-kv 404 probes
+    // and at most 1 packed-manifest refresh GET (deduplicated)
     mem.resetCounts()
     const warmSnap = await openObjectLogSnapshot(mem.bucket, prefix)
     const missingKeys = Array.from({ length: 20 }, (_, i) => `log/l1/c/${String(900 + i).padStart(64, '0')}`)
     const misses = await warmSnap.casStore.getMany!(missingKeys)
     expect(misses.every(v => v === null)).toBe(true)
+    expect(mem.counts().getKeys.filter(k => k.includes('log-cas-kv/')).length).toBe(0)
     const manifestGets = mem.counts().getKeys.filter(k => k === `${prefix}log-cas-store/manifest`).length
     expect(manifestGets).toBeLessThanOrEqual(1)
+    expect(mem.counts().getCount).toBeLessThanOrEqual(2)
   })
 })
