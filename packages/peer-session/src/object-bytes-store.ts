@@ -701,8 +701,6 @@ export async function openObjectLogSnapshot(
     onStorageLimit: options.onStorageLimit,
     stats,
   })
-  const hasLegacyCas = main.leaves.length > 0 && main.leaves[0]![0].startsWith('c:')
-  const legacyCas = hasLegacyCas ? main.view('c:') : null
   const casDirty = new Map<string, Uint8Array | null>()
 
   let packedPromise: Promise<Awaited<ReturnType<typeof openBtree>>> | null = null
@@ -775,7 +773,6 @@ export async function openObjectLogSnapshot(
         }
       }
     }
-    if (legacyCas !== null) return legacyCas.get(k)
     return null
   }
   async function casGetMany(ks: readonly string[]): Promise<(Uint8Array | null)[]> {
@@ -811,14 +808,6 @@ export async function openObjectLogSnapshot(
         found.add(name)
       }
     }
-    if (legacyCas !== null) {
-      for (const name of await legacyCas.keys!(keyPrefix)) {
-        if (after !== undefined && name <= after) continue
-        if (before !== undefined && name >= before) continue
-        if (casDirty.get(name) === null) continue
-        found.add(name)
-      }
-    }
     for (const [name, val] of casDirty) {
       if (!name.startsWith(keyPrefix)) continue
       if (after !== undefined && name <= after) continue
@@ -837,12 +826,10 @@ export async function openObjectLogSnapshot(
     async putMany(es) { for (const e of es) casDirty.set(e.key, e.value.slice()) },
     async delete(k) {
       casDirty.set(k, null)
-      if (legacyCas !== null) main.dirty.set('c:' + k, null)
     },
     async deleteMany(ks) {
       for (const k of ks) {
         casDirty.set(k, null)
-        if (legacyCas !== null) main.dirty.set('c:' + k, null)
       }
     },
     async compareAndSwap(k, expected, v) {
@@ -857,7 +844,6 @@ export async function openObjectLogSnapshot(
       if (!bytesEqual(await casGet(cond.key), cond.expected)) return false
       for (const c of changes) {
         casDirty.set(c.key, c.value?.slice() ?? null)
-        if (c.value === null && legacyCas !== null) main.dirty.set('c:' + c.key, null)
       }
       return true
     },
