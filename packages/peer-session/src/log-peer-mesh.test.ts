@@ -1,7 +1,9 @@
 import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
-import type { LogApplicationSession } from './log-application.js'
-import type { RelayedSignal } from './log-session.js'
+import { ANYONE, PAGE } from '@chronolog/authority'
+import { MemoryBytesStore } from '@chronolog/records'
+import { LogApplicationSession } from './log-application.js'
+import { createLogIdentity, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { admitAs, deviceSubjectOf } from './datalog-authority.js'
 import { closePagesAfterEach, expectedLinks, meshPage, query, held, SECRET } from './log-peer-mesh-fixture.js'
@@ -403,4 +405,64 @@ describe('the peer mesh of a page log', () => {
     await expect(third.signals.send('tunnel', 'nowhere', { to: page.identities[1]!.publicKeyHex })).rejects.toThrow('SIGNAL_STREAM_UNAVAILABLE')
     stop.abort()
   }, 120_000)
+
+  it('links anonymous guests on an open-write public log over WebRTC for public domains only', async () => {
+    const page = await meshPage(1)
+    const owner = page.apps[0]!
+    // Grant @anyone read + write on the public domain (like a public shared Chronolog OS room)
+    expect((await owner.session.submitAuthority([{ relation: 'grant', subject: ANYONE, role: 'writer', target: PAGE }])).ok).toBe(true)
+    await owner.write('notes', 'add', { text: 'owner-private' })
+    await owner.sync()
+    const genesis = await page.service.genesisOf(owner.logId)
+    const guestA = createLogIdentity()
+    const guestB = createLogIdentity()
+    let pausedB = false
+    const dropPublicBatch = (signals: readonly RelayedSignal[]) =>
+      signals.map(s => (s.publicBatch === undefined ? s : (() => { const { publicBatch: _drop, ...rest } = s; return rest })()))
+    const makeGuestHost = (pauseReads: () => boolean) => new Proxy(page.service, {
+      get(target, key) {
+        if (key === 'pullAfter' || key === 'boot' || key === 'getEntriesByFactIds') {
+          return (...args: unknown[]) => pauseReads()
+            ? Promise.reject(new Error('PULL_PAUSED'))
+            : (target[key as keyof typeof target] as (...a: unknown[]) => unknown)(...args)
+        }
+        if (key === 'watchSignals') {
+          return (req: Parameters<typeof target.watchSignals>[0], onSignals: Parameters<typeof target.watchSignals>[1], sig: AbortSignal) =>
+            target.watchSignals(req, batch => onSignals({ ...batch, signals: pauseReads() ? dropPublicBatch(batch.signals) : batch.signals }), sig)
+        }
+        const value = Reflect.get(target, key, target) as unknown
+        return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      },
+    })
+    const appA = await LogApplicationSession.open({
+      genesis, identity: guestA, host: makeGuestHost(() => false), store: new MemoryBytesStore(), syncIntervalMs: 0,
+      peers: { createPeerConnection: page.network.createPeerConnection('guestA'), retry: { baseMs: 200, maxMs: 1_000 }, timeoutMs: 15_000 },
+    })
+    const appB = await LogApplicationSession.open({
+      genesis, identity: guestB, host: makeGuestHost(() => pausedB), store: new MemoryBytesStore(), syncIntervalMs: 0,
+      peers: { createPeerConnection: page.network.createPeerConnection('guestB'), retry: { baseMs: 200, maxMs: 1_000 }, timeoutMs: 15_000 },
+    })
+    try {
+      await Promise.all([appA.sync(), appB.sync()])
+      appA.presence.start()
+      appB.presence.start()
+      expect(appA.isMember()).toBe(false)
+      expect(appB.isMember()).toBe(false)
+      expect(appA.canPeerLink(guestB.publicKeyHex)).toBe(true)
+      expect(appB.canPeerLink(guestA.publicKeyHex)).toBe(true)
+      // Direct WebRTC link forms between the two anonymous guests!
+      await expect.poll(() => appA.peers.list().map(p => p.peer), { timeout: 20_000 }).toContain(guestB.publicKeyHex)
+      await expect.poll(() => appB.peers.list().map(p => p.peer), { timeout: 20_000 }).toContain(guestA.publicKeyHex)
+      await Promise.all([appA.peers.settled(), appB.peers.settled()])
+      // Block service pulls & publicBatch for Guest B: Guest A's write MUST arrive directly over WebRTC!
+      pausedB = true
+      await appA.write('feed', 'add', 'direct-guest-webrtc')
+      await expect.poll(() => query(appB, 'feed'), { timeout: 10_000 }).toEqual(['direct-guest-webrtc'])
+      expect(appB.peers.list().some(p => p.peer === guestA.publicKeyHex && p.facts.factsReceived >= 1)).toBe(true)
+      // Private domain facts are never sent to anonymous guests.
+      expect(appB.session.peerItems('secret')).toEqual([])
+    } finally {
+      await Promise.all([appA.close(), appB.close()])
+    }
+  }, 60_000)
 })
