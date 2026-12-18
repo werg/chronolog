@@ -972,12 +972,16 @@ export class DerivationTable implements DeriveHost {
         ? parseCasRef(parsed.memoryRoot) : null
       const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) && parsed.memoryBytes >= 0
         ? parsed.memoryBytes : 0
-      const coldMem = memHash !== null && memBytes > 0 && memBytes <= 32 * 1024 * 1024
-        && !this.#pagesHeld.has(memHash) && (await cas.get(memHash, partition)) === null
+      // Always probe/stream memoryRoot via adaptive closure whenever this table has not yet
+      // executed against it: 0% cold or half-prefetched heaps stream in parallel 2 MiB closure
+      // chunks, while warm CoW deltas (e.g. subsequent REPL steps) stop closure and fetch only
+      // the few dirty branches.
+      const wantMem = memHash !== null && memBytes > 0 && memBytes <= 32 * 1024 * 1024
+        && !this.#pagesHeld.has(memHash)
       const tasks: Promise<unknown>[] = []
       const wantMeta = await unheld(metaRefs)
       if (wantMeta.length > 0) tasks.push(fetch(wantMeta))
-      if (coldMem) tasks.push(fetch([memHash], { closure: 'adaptive' }))
+      if (wantMem) tasks.push(fetch([memHash], { closure: 'adaptive' }))
       if (tasks.length > 0) await Promise.all(tasks)
     }
     await Promise.all([program(), roots(), drive(), files(), checkpoint()].map(p => p.catch(() => {})))
