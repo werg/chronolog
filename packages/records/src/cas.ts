@@ -1,4 +1,4 @@
-import { OverlayBytesStore } from './overlay-store.js'
+import { OverlayBytesStore, PersistentOverlayBytesStore } from './overlay-store.js'
 import {
   assertCanonicalCbor,
   bytesToHex,
@@ -361,6 +361,7 @@ const FAULT_PREFETCH_NODES = 512
 export class ContentAddressedStore {
   readonly retention: CasRetention
   readonly #store: BytesStore
+  readonly #overlayStore: OverlayBytesStore | PersistentOverlayBytesStore | null
   readonly #prefix: string
   readonly #scope: string | null
   readonly #privateGrants = new Set<string>()
@@ -418,6 +419,9 @@ export class ContentAddressedStore {
 
   constructor(options: CasOptions) {
     this.#store = options.store
+    this.#overlayStore = options.store instanceof OverlayBytesStore || options.store instanceof PersistentOverlayBytesStore
+      ? options.store
+      : null
     this.#prefix = options.prefix ?? DEFAULT_STORE_PREFIX
     this.#scope = options.scope ?? null
     if (this.#scope !== null) assertHashHex(this.#scope)
@@ -460,6 +464,55 @@ export class ContentAddressedStore {
     candidate.markPartial()
     if (options.readThrough === true) candidate.#syncParent = this
     return candidate
+  }
+
+  /**
+   * Durable isolated CAS overlay backed by `PersistentOverlayBytesStore` under `prefix` in the
+   * same `BytesStore`. Reads fall through to this store; writes persist across reloads under
+   * `prefix` without mutating or leaking into the parent CAS keyspace.
+   */
+  createPersistentOverlay(
+    prefix: string,
+    options: { readonly readThrough?: boolean; readonly compressWrites?: boolean } = {},
+  ): { readonly cas: ContentAddressedStore; readonly overlay: PersistentOverlayBytesStore } {
+    const overlay = new PersistentOverlayBytesStore(this.#store, prefix)
+    const candidate = new ContentAddressedStore({
+      store: overlay, prefix: this.#prefix,
+      ...(this.#scope === null ? {} : { scope: this.#scope }),
+      maxCacheEntries: this.#maxCacheEntries, maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
+      maxRetainedBytes: this.#maxRetainedBytes, compression: this.#compression,
+      compressWrites: options.compressWrites ?? this.#compressWrites,
+    })
+    candidate.markPartial()
+    if (options.readThrough === true) candidate.#syncParent = this
+    return { cas: candidate, overlay }
+  }
+
+  /** Underlying overlay store when this CAS was created by `createOverlay` or `createPersistentOverlay`. */
+  get overlayStore(): OverlayBytesStore | PersistentOverlayBytesStore | null {
+    return this.#overlayStore
+  }
+
+  /**
+   * Copy locally created public CAS nodes from an overlay (`OverlayBytesStore` or
+   * `PersistentOverlayBytesStore`) into this store for explicit promotion.
+   */
+  async promoteOverlay(overlay: OverlayBytesStore | PersistentOverlayBytesStore): Promise<number> {
+    const pubPrefix = `${this.#prefix}pub/`
+    const mutations = await overlay.mutations()
+    let promoted = 0
+    for (const { key, value } of mutations) {
+      if (value === null || !key.startsWith(pubPrefix)) continue
+      const hash = key.slice(pubPrefix.length)
+      if (!/^[0-9a-f]{64}$/u.test(hash)) continue
+      if (await this.#store.get(key) !== null) continue
+      await this.#store.put(key, value)
+      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+      parts.add('public')
+      this.#known.set(hash, parts)
+      promoted++
+    }
+    return promoted
   }
 
   /** Largest node payload this store accepts (`CasOptions.maxChunkBytes`). */

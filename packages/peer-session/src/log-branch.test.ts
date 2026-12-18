@@ -3,7 +3,7 @@ import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
 import { describe, expect, it, type TestContext } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   clearPureWasiProcV3Memo, createWasiRunLane, putWasiProcessDescriptor, putWasiProcV3Descriptor,
@@ -419,12 +419,12 @@ describe('LogApplicationSession.branch', () => {
     // Parent log is still untouched at 7
     expect(await alice.query('counter', null)).toBe(7)
 
-    // Alice publishes her shared-branch step back to the parent log
+    // Alice publishes the shared branch (both Alice's and Bob's accepted steps) back to the parent log
     const promoted = await shared.publish()
-    expect(promoted).toHaveLength(1)
+    expect(promoted).toHaveLength(2)
     await alice.sync()
-    expect((await promoted[0]!.finalized()).outcome).toBe('accepted')
-    expect(await alice.query('counter', null)).toBe(10)
+    for (const op of promoted) expect((await op.finalized()).outcome).toBe('accepted')
+    expect(await alice.query('counter', null)).toBe(14)
   }, 30_000)
 
   it('answers a shared-branch submit from the branch fold, on a log whose writes never become final', async context => {
@@ -441,14 +441,15 @@ describe('LogApplicationSession.branch', () => {
     expect(answered).not.toBe('pending')
     const step = answered as Exclude<typeof answered, 'pending'>
     expect(step.accepted).toBe(true)
-    expect(step.outcomes).toEqual([{ topic: 'counter', command: 'add', outcome: 'accepted', reason: null, fuel: 0 }])
+    expect(step.outcomes).toEqual([{ topic: 'counter', command: 'add', outcome: 'accepted', reason: null, fuel: expect.any(Number) }])
+    expect(step.outcomes[0]!.fuel).toBeGreaterThan(0)
     expect(step.states.counter).toEqual({ count: 3, log: ['shared'] })
     expect(shared.pending.map(e => e.factId)).toEqual([step.factId])
 
     // A refusal names its reason and stays off the pending list
     const conflict = await shared.write('counter', 'set', { value: 1, expect: 99, tag: 'stale' })
     expect(conflict.accepted).toBe(false)
-    expect(conflict.outcomes).toEqual([{ topic: 'counter', command: 'set', outcome: 'rejected', reason: 'counter:conflict', fuel: 0 }])
+    expect(conflict.outcomes).toEqual([{ topic: 'counter', command: 'set', outcome: 'rejected', reason: 'counter:conflict', fuel: expect.any(Number) }])
     expect(shared.pending).toHaveLength(1)
     expect(await shared.query('counter', null)).toBe(3)
     expect(await app.query('counter', null)).toBe(0)
@@ -557,4 +558,136 @@ describe('LogApplicationSession.branch', () => {
     expect(await client.query('counter', null)).toBe(4)
     expect(branch.pending).toHaveLength(0)
   })
+
+  it('private persisted branches survive full close & reopen, stay isolated from host/peers, and support rollback, reset, publish, and destroy', async context => {
+    const { host, owner, genesis, app } = await setupCounter(context)
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const a1 = await LogApplicationSession.open({ genesis, identity: owner, host, store, cas, syncIntervalMs: 0 })
+    await a1.sync()
+
+    // Open a private persisted branch and write two local operations.
+    const b1 = await a1.branch({ domain: 'app', persist: 'private-os' })
+    expect(b1.persisted).toBe(true)
+    expect(b1.persistId).toBe('private-os')
+    expect(b1.shared).toBe(false)
+    expect((await b1.write('counter', 'add', { delta: 7, tag: 'p1' })).accepted).toBe(true)
+    expect((await b1.write('counter', 'add', { delta: 5, tag: 'p2' })).accepted).toBe(true)
+    expect(await b1.query('counter', null)).toBe(12)
+    expect(await a1.listPersistedBranches()).toEqual([
+      expect.objectContaining({ id: 'private-os', domain: 'app', entryCount: 2 }),
+    ])
+
+    // Syncing parent NEVER publishes or leaks private persisted writes to host or other peers!
+    await a1.sync()
+    expect(await a1.query('counter', null)).toBe(0)
+    expect(await app.query('counter', null)).toBe(0)
+
+    // Close the branch AND the entire session, then reopen on the same BytesStore.
+    await b1.close()
+    await a1.close()
+
+    const a2 = await LogApplicationSession.open({ genesis, identity: owner, host, store, cas: new ContentAddressedStore({ store }), syncIntervalMs: 0 })
+    context.onTestFinished(() => a2.close())
+    await a2.sync()
+    const b2 = await a2.branch({ domain: 'app', persist: 'private-os' })
+    context.onTestFinished(() => b2.close())
+    expect(await b2.query('counter', null)).toBe(12)
+    expect(await b2.query('counter', 'log')).toEqual(['p1', 'p2'])
+    expect(b2.pending).toHaveLength(2)
+
+    // Rollback to index 1 persists cleanly across reopen.
+    await b2.rollback(1)
+    expect(await b2.query('counter', null)).toBe(7)
+    expect(b2.pending).toHaveLength(1)
+    await b2.close()
+
+    const b3 = await a2.branch({ domain: 'app', persist: 'private-os' })
+    context.onTestFinished(() => b3.close())
+    expect(await b3.query('counter', null)).toBe(7)
+    expect(b3.pending).toHaveLength(1)
+
+    // Explicit publish promotes to parent log and clears local pending.
+    const ops = await b3.publish()
+    expect(ops).toHaveLength(1)
+    await a2.sync()
+    expect((await ops[0]!.finalized()).outcome).toBe('accepted')
+    expect(await a2.query('counter', null)).toBe(7)
+    expect(b3.pending).toHaveLength(0)
+
+    // Write another private persisted entry, then reset() clears back to parent state.
+    expect((await b3.write('counter', 'add', { delta: 100, tag: 'tmp' })).accepted).toBe(true)
+    expect(await b3.query('counter', null)).toBe(107)
+    await b3.reset()
+    expect(await b3.query('counter', null)).toBe(7)
+    expect(b3.pending).toHaveLength(0)
+
+    // destroy() removes all persisted branch keys from store.
+    await b3.destroy()
+    expect(await a2.listPersistedBranches()).toEqual([])
+    expect((await store.keys(`lp/${genesis.logId}/`))).toEqual([])
+  }, 30_000)
+
+  it('forwards private persisted branches, subscribe, rollback, reset, list, and destroy over MessageChannel', async context => {
+    const { app } = await setupCounter(context)
+    const ch = new MessageChannel()
+    const stop = serveLogApplication(app, ch.port1, { access: 'read' })
+    context.onTestFinished(() => {
+      stop()
+      ch.port1.close()
+      ch.port2.close()
+    })
+    const client = await connectLogApplication(ch.port2)
+    context.onTestFinished(() => client.close())
+
+    const branch = await client.branch({ domain: 'app', persist: 'tab-private' })
+    expect(branch.persisted).toBe(true)
+    expect(branch.persistId).toBe('tab-private')
+    let changes = 0
+    const unsub = branch.subscribe(() => { changes++ })
+    expect((await branch.write('counter', 'add', { delta: 3, tag: 'a' })).accepted).toBe(true)
+    expect((await branch.write('counter', 'add', { delta: 4, tag: 'b' })).accepted).toBe(true)
+    expect(await branch.query('counter', null)).toBe(7)
+    expect(await client.listPersistedBranches()).toEqual([
+      expect.objectContaining({ id: 'tab-private', domain: 'app', entryCount: 2 }),
+    ])
+
+    await branch.rollback(1)
+    expect(await branch.query('counter', null)).toBe(3)
+    expect(branch.pending).toHaveLength(1)
+    await branch.reset()
+    expect(await branch.query('counter', null)).toBe(0)
+    expect(branch.pending).toHaveLength(0)
+    await new Promise(r => setTimeout(r, 20))
+    expect(changes).toBeGreaterThan(0)
+    unsub()
+
+    await branch.destroy()
+    expect(await client.listPersistedBranches()).toEqual([])
+  })
+
+  it('shared branch publish promotes collaborator writes across peers', async context => {
+    const { host, owner, genesis, app: alice } = await setupCounter(context)
+    const bobId = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    const bob = await LogApplicationSession.open({ genesis, identity: bobId, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => bob.close())
+    await bob.sync()
+
+    const aliceBranch = await alice.branch({ domain: 'app', shared: true })
+    context.onTestFinished(() => aliceBranch.close())
+    await admitPrincipal(host, aliceBranch.logId!, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    const bobBranch = await bob.joinBranch(aliceBranch.genesis!)
+    context.onTestFinished(() => bobBranch.close())
+
+    // Bob authors on the shared branch and syncs; Alice publishes Bob's work back to parent!
+    expect((await bobBranch.write('counter', 'add', { delta: 9, tag: 'from-bob' })).accepted).toBe(true)
+    await bobBranch.rebase()
+    const ops = await aliceBranch.publish()
+    expect(ops).toHaveLength(1)
+    await alice.sync()
+    expect((await ops[0]!.finalized()).outcome).toBe('accepted')
+    expect(await alice.query('counter', null)).toBe(9)
+    expect(await alice.query('counter', 'log')).toEqual(['from-bob'])
+  }, 30_000)
 })

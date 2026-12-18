@@ -1,4 +1,4 @@
-import type { CommandOutcomeRecord, FactAssumption } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, DomainFoldState, FactAssumption } from '@chronolog/kernel'
 import type { DomainLogGenesis } from './log-session.js'
 import type { LogOperation, LogSimulation, LogSubmission } from './log-application.js'
 
@@ -45,6 +45,14 @@ export interface LogBranchRebaseResult {
   readonly conflicts: readonly LogBranchConflict[]
 }
 
+/** Summary of one locally persisted private branch stored in this device's `BytesStore`. */
+export interface PersistedBranchSummary {
+  readonly id: string
+  readonly domain: string
+  readonly entryCount: number
+  readonly updatedAtMs: number
+}
+
 export interface LogBranchOptions {
   /** Domain to branch (defaults to the log's default domain). */
   readonly domain?: string
@@ -58,7 +66,15 @@ export interface LogBranchOptions {
   /** Local-only scratch writes go to a disposable CAS overlay; no parent publication. Defaults to not following. */
   readonly scratchpad?: boolean
   /**
-   * Automatically rebase a local branch when the parent log advances (default: `true`).
+   * Persist this private local branch durably in the device's `BytesStore` under the given branch
+   * ID (`[A-Za-z0-9._-]{1,64}`). Survives reloads with O(1) fold snapshot restore and a durable
+   * isolated CAS overlay; never published to the remote log or gossiped to peers until `publish()`.
+   * Defaults `follow` to `false`. Refuses `shared: true` and `at`.
+   */
+  readonly persist?: string
+  /**
+   * Automatically rebase a local branch when the parent log advances (default: `true` for
+   * ephemeral non-scratchpad local branches; `false` for `scratchpad`, `persist`, and `at`).
    * Ignored for shared branches (which sync directly through their child log).
    */
   readonly follow?: boolean
@@ -74,13 +90,18 @@ export interface LogBranchOptions {
 }
 
 /**
- * A live branch over a log's real fold engine — local (in-memory) or shared (a child log
+ * A live branch over a log's real fold engine — private ephemeral (in-memory), private persisted
+ * (durable locally in `BytesStore`, never pushed to host/peers), or shared ephemeral (a child log
  * participants join). Uses the log's real bindings, derivations (`chronolog:derive`), `applyFrom`,
  * and claim policy; nothing touches the parent log until `publish()` promotes entries back.
  */
 export interface LogBranch {
   readonly domain: string
   readonly shared: boolean
+  /** `true` when this branch is durably persisted in local `BytesStore` (`options.persist`). */
+  readonly persisted: boolean
+  /** Durable branch ID when `persisted === true`. */
+  readonly persistId?: string
   /** Present for shared branches: pass to `peerApp.joinBranch(branch.genesis)` to collaborate. */
   readonly genesis?: DomainLogGenesis
   /** Present for shared branches: the child log's ID. */
@@ -111,8 +132,16 @@ export interface LogBranch {
   /** Rebase a local branch onto the parent log's current state (or sync a shared branch). */
   rebase(): Promise<LogBranchRebaseResult>
   /**
+   * Roll back a local branch to the first `toIndex` pending entries (`0 <= toIndex <= pending.length`),
+   * refolding cleanly from the parent base and persisting the rolled-back state.
+   */
+  rollback(toIndex: number): Promise<void>
+  /** Clear all local pending entries, reset state to the parent base, and clear local CAS overlay. */
+  reset(): Promise<void>
+  /**
    * Cherry-pick pending entries back onto the parent log (all entries, or the given indices).
-   * Derivations already executed on a local branch reuse their cached answers when read sets hold.
+   * Promotes any locally created overlay CAS nodes before submitting and removes each entry only
+   * after the parent accepts it.
    * Pass `attest: 'deferred'` to enqueue immediately without waiting for inline re-attestation.
    */
   publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean | 'deferred' }): Promise<readonly LogOperation[]>
@@ -122,8 +151,10 @@ export interface LogBranch {
    * Never mutates the parent CAS or publishes branch entries.
    */
   exportCas?(roots: readonly string[], options?: LogBranchExportCasOptions): Promise<readonly LogBranchExportedCasNode[]>
-  /** Unsubscribe and release branch resources. */
+  /** Unsubscribe and release in-memory resources (persisted branches retain their stored state). */
   close(): Promise<void>
+  /** Close the branch and permanently wipe its persisted local state and CAS overlay (if persisted). */
+  destroy(): Promise<void>
 }
 
 /** Low-level stateful local branch engine exposed by `LogSession.openBranch`. */
@@ -149,6 +180,10 @@ export interface SessionBranchEngine {
     readonly topicStates: Readonly<Record<string, unknown>>
   }>
   resetToParent(): Promise<void>
+  exportState(): DomainFoldState
+  importState(state: DomainFoldState): boolean
+  promoteCasToParent(): Promise<number>
+  clearOverlay(): Promise<void>
   exportCas?(roots: readonly string[], options?: LogBranchExportCasOptions): Promise<readonly LogBranchExportedCasNode[]>
   close(): void
 }

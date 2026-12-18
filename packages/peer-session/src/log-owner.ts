@@ -41,9 +41,12 @@ import type { LogSqlBranch, LogSqlMergeGuard, SqlStatement } from './log-sql-bra
 import type {
   LogBranch,
   LogBranchEntry,
+  LogBranchExportCasOptions,
+  LogBranchExportedCasNode,
   LogBranchOptions,
   LogBranchRebaseResult,
   LogBranchSubmitResult,
+  PersistedBranchSummary,
 } from './log-branch.js'
 import type { BootCheckpoint, DomainLogGenesis, FactAttestation, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
 import type { DerivationEvidence } from './log-session-types.js'
@@ -113,6 +116,7 @@ type OwnerMessage =
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'presence'; readonly entries: readonly LogPresenceEntry[]; readonly members: readonly LogPresenceMember[] }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'peers'; readonly enabled: boolean; readonly peers: readonly LogPeerInfo[] }
   | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'contentProgress'; readonly progress: ContentProgress }
+  | { readonly protocol: typeof LOG_OWNER_PROTOCOL; readonly event: 'branchChange'; readonly branchId: number; readonly pending: readonly LogBranchEntry[] }
 
 /**
  * Methods an application adds to its owner (called as `extensions.call(name, args)`), with the
@@ -134,7 +138,7 @@ const READ_METHODS = new Set([
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.list', 'presence.members', 'peers.list',
   'releases', 'routes', 'history', 'exportHistory', 'simulate', 'call.abort',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
-  'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.close',
+  'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.rollback', 'branch.reset', 'branch.exportCas', 'branch.list', 'branch.close', 'branch.destroy',
   'jetDiagnostics',
   // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
@@ -204,20 +208,33 @@ export function serveLogApplication(
     return found
   }
   const logBranches = new Map<number, LogBranch>()
+  const logBranchUnsubs = new Map<number, () => void>()
   let nextLogBranchId = 1
   const logBranch = (id: number) => {
     const found = logBranches.get(id)
     if (found === undefined) throw Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })
     return found
   }
-  const wireLogBranch = (id: number, opened: LogBranch) => ({
-    id,
-    domain: opened.domain,
-    shared: opened.shared,
-    ...(opened.genesis !== undefined ? { genesis: opened.genesis } : {}),
-    ...(opened.logId !== undefined ? { logId: opened.logId } : {}),
-    pending: opened.pending,
-  })
+  const registerLogBranch = (opened: LogBranch) => {
+    const id = nextLogBranchId++
+    logBranches.set(id, opened)
+    const unsub = opened.subscribe(() => {
+      if (logBranches.has(id)) {
+        post({ protocol: LOG_OWNER_PROTOCOL, event: 'branchChange', branchId: id, pending: opened.pending })
+      }
+    })
+    logBranchUnsubs.set(id, unsub)
+    return {
+      id,
+      domain: opened.domain,
+      shared: opened.shared,
+      persisted: opened.persisted,
+      ...(opened.persistId !== undefined ? { persistId: opened.persistId } : {}),
+      ...(opened.genesis !== undefined ? { genesis: opened.genesis } : {}),
+      ...(opened.logId !== undefined ? { logId: opened.logId } : {}),
+      pending: opened.pending,
+    }
+  }
   /** Leases this attachment holds (released when it detaches). */
   const leases = new Map<number, DemandLease>()
   // Idle prefetches a client asked for: cancelled when it closes or detaches
@@ -350,17 +367,10 @@ export function serveLogApplication(
       if (branchOptions?.shared === true && access === 'read') {
         throw Object.assign(new Error('LOG_OWNER_METHOD_REFUSED'), { code: 'LOG_OWNER_METHOD_REFUSED' })
       }
-      const opened = await session.branch(branchOptions ?? {})
-      const id = nextLogBranchId++
-      logBranches.set(id, opened)
-      return wireLogBranch(id, opened)
+      return registerLogBranch(await session.branch(branchOptions ?? {}))
     },
-    'branch.join': async (genesis: DomainLogGenesis) => {
-      const opened = await session.joinBranch(genesis)
-      const id = nextLogBranchId++
-      logBranches.set(id, opened)
-      return wireLogBranch(id, opened)
-    },
+    'branch.join': async (genesis: DomainLogGenesis) => registerLogBranch(await session.joinBranch(genesis)),
+    'branch.list': () => session.listPersistedBranches(),
     'branch.submit': (id: number, submission: Parameters<LogBranch['submit']>[0], token?: number) => withAbort(token, async signal => {
       const b = logBranch(id)
       const result = await b.submit({ ...submission, ...signal })
@@ -375,15 +385,40 @@ export function serveLogApplication(
       const result = await b.rebase()
       return { result, pending: b.pending }
     },
+    'branch.rollback': async (id: number, toIndex: number) => {
+      const b = logBranch(id)
+      await b.rollback(toIndex)
+      return { pending: b.pending }
+    },
+    'branch.reset': async (id: number) => {
+      const b = logBranch(id)
+      await b.reset()
+      return { pending: b.pending }
+    },
+    'branch.exportCas': async (id: number, roots: readonly string[], exportOptions?: LogBranchExportCasOptions) => {
+      const b = logBranch(id)
+      if (typeof b.exportCas !== 'function') throw new Error('BRANCH_EXPORT_UNSUPPORTED')
+      return b.exportCas(roots, exportOptions)
+    },
     'branch.publish': async (id: number, publishOptions?: Parameters<LogBranch['publish']>[0]) => {
       const b = logBranch(id)
       const ops = await b.publish(publishOptions)
       return { ops: ops.map(o => wire(o)!), pending: b.pending }
     },
     'branch.close': async (id: number) => {
+      logBranchUnsubs.get(id)?.()
+      logBranchUnsubs.delete(id)
       const b = logBranches.get(id)
       logBranches.delete(id)
       await b?.close()
+      return true
+    },
+    'branch.destroy': async (id: number) => {
+      logBranchUnsubs.get(id)?.()
+      logBranchUnsubs.delete(id)
+      const b = logBranches.get(id)
+      logBranches.delete(id)
+      await b?.destroy()
       return true
     },
     submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...submission, ...signal }))),
@@ -571,6 +606,8 @@ export function serveLogApplication(
     openViews.clear()
     for (const b of branches.values()) b.close()
     branches.clear()
+    for (const unsub of logBranchUnsubs.values()) unsub()
+    logBranchUnsubs.clear()
     for (const b of logBranches.values()) void b.close()
     logBranches.clear()
     for (const l of leases.values()) l.release()
@@ -609,6 +646,8 @@ export interface RemoteLogOperation {
 export interface RemoteLogBranch {
   readonly domain: string
   readonly shared: boolean
+  readonly persisted: boolean
+  readonly persistId?: string
   readonly genesis?: DomainLogGenesis
   readonly logId?: string
   readonly pending: readonly LogBranchEntry[]
@@ -618,9 +657,14 @@ export interface RemoteLogBranch {
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   topicState<T = unknown>(topic: string): Promise<T | undefined>
   simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation>
+  subscribe(listener: () => void): () => void
   rebase(): Promise<LogBranchRebaseResult>
-  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean }): Promise<readonly RemoteLogOperation[]>
+  rollback(toIndex: number): Promise<void>
+  reset(): Promise<void>
+  exportCas(roots: readonly string[], options?: LogBranchExportCasOptions): Promise<readonly LogBranchExportedCasNode[]>
+  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean | 'deferred' }): Promise<readonly RemoteLogOperation[]>
   close(): Promise<void>
+  destroy(): Promise<void>
 }
 
 /** The client of a served session: the session's application API. */
@@ -682,8 +726,10 @@ export interface RemoteLogApplication {
   rebindTopic(params: Parameters<LogApplicationSession['rebindTopic']>[0]): ReturnType<LogApplicationSession['rebindTopic']>
   /** A SQL branch the owner holds (`LogApplicationSession.forkSql`); `exec` keeps `root` and `statements` current. */
   forkSql(topic: string): Promise<LogSqlBranch<RemoteLogOperation>>
-  /** A live branch the owner holds (`LogApplicationSession.branch`): local in-memory or shared child log. */
+  /** A live branch the owner holds (`LogApplicationSession.branch`): local ephemeral, local persisted, or shared child log. */
   branch(options?: Omit<LogBranchOptions, 'onRebase'>): Promise<RemoteLogBranch>
+  /** List locally persisted private branches stored on the owner's device (`LogApplicationSession.listPersistedBranches`). */
+  listPersistedBranches(): Promise<readonly PersistedBranchSummary[]>
   /** Join a shared branch started by another peer (`LogApplicationSession.joinBranch`). */
   joinBranch(genesis: DomainLogGenesis): Promise<RemoteLogBranch>
   readonly content: {
@@ -812,6 +858,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   const progressListeners = new Set<(progress: ContentProgress) => void>()
   const extensionListeners = new Set<(message: unknown) => void>()
   const signalListeners = new Map<number, (signal: LogSignal) => void>()
+  const branchChangeListeners = new Map<number, (pending: readonly LogBranchEntry[]) => void>()
   let nextSubscription = 1
   let presenceEntries: readonly LogPresenceEntry[] = []
   let presenceMembers: readonly LogPresenceMember[] = []
@@ -856,6 +903,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         each(peerListeners, peerList)
       } else if (m.event === 'contentProgress') {
         each(progressListeners, m.progress)
+      } else if (m.event === 'branchChange') {
+        branchChangeListeners.get(m.branchId)?.(m.pending)
       } else {
         // Membership changes (a join, a removal) arrive with the status that follows them
         grants = m.grants
@@ -970,6 +1019,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     id: number
     domain: string
     shared: boolean
+    persisted: boolean
+    persistId?: string
     genesis?: DomainLogGenesis
     logId?: string
     pending: readonly LogBranchEntry[]
@@ -977,11 +1028,21 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   const wrapRemoteBranch = (opened: OpenedRemoteBranch): RemoteLogBranch => {
     let pendingEntries = opened.pending
     let closed = false
+    const listeners = new Set<() => void>()
+    branchChangeListeners.set(opened.id, nextPending => {
+      if (closed) return
+      pendingEntries = nextPending
+      for (const l of listeners) {
+        try { l() } catch { /* listener failure is its own */ }
+      }
+    })
     const live = <T>(method: string, ...args: unknown[]) =>
       closed ? Promise.reject(Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })) : call<T>(method, opened.id, ...args)
     return {
       domain: opened.domain,
       shared: opened.shared,
+      persisted: opened.persisted,
+      ...(opened.persistId !== undefined ? { persistId: opened.persistId } : {}),
       ...(opened.genesis !== undefined ? { genesis: opened.genesis } : {}),
       ...(opened.logId !== undefined ? { logId: opened.logId } : {}),
       get pending() {
@@ -1008,11 +1069,24 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       simulate: submission => closed
         ? Promise.reject(Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' }))
         : abortableCall<LogSimulation>('branch.simulate', submission, opened.id),
+      subscribe: listener => {
+        listeners.add(listener)
+        return () => { listeners.delete(listener) }
+      },
       rebase: async () => {
         const after = await live<{ result: LogBranchRebaseResult; pending: readonly LogBranchEntry[] }>('branch.rebase')
         pendingEntries = after.pending
         return after.result
       },
+      rollback: async toIndex => {
+        const after = await live<{ pending: readonly LogBranchEntry[] }>('branch.rollback', toIndex)
+        pendingEntries = after.pending
+      },
+      reset: async () => {
+        const after = await live<{ pending: readonly LogBranchEntry[] }>('branch.reset')
+        pendingEntries = after.pending
+      },
+      exportCas: (roots, exportOptions) => live<readonly LogBranchExportedCasNode[]>('branch.exportCas', roots, exportOptions ?? {}),
       publish: async publishOptions => {
         const after = await live<{ ops: readonly WireOperation[]; pending: readonly LogBranchEntry[] }>('branch.publish', publishOptions ?? {})
         pendingEntries = after.pending
@@ -1021,7 +1095,15 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       close: async () => {
         if (closed) return
         closed = true
+        listeners.clear()
+        branchChangeListeners.delete(opened.id)
         await call('branch.close', opened.id).catch(() => {})
+      },
+      destroy: async () => {
+        closed = true
+        listeners.clear()
+        branchChangeListeners.delete(opened.id)
+        await call('branch.destroy', opened.id).catch(() => {})
       },
     }
   }
@@ -1236,6 +1318,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     async branch(branchOptions) {
       return wrapRemoteBranch(await call<OpenedRemoteBranch>('branch.open', branchOptions ?? {}))
     },
+    listPersistedBranches: () => call<readonly PersistedBranchSummary[]>('branch.list'),
     async joinBranch(genesis) {
       return wrapRemoteBranch(await call<OpenedRemoteBranch>('branch.join', genesis))
     },
@@ -1251,7 +1334,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     presence: {
       set: state => call('presence.set', state),
       list: () => presenceEntries,
-      online: () => presenceEntries.filter(e => e.online && e.device !== first.publicKeyHex),
+      online: () => presenceEntries.filter(e => e.online),
       get: device => presenceEntries.find(e => e.device === device),
       members: () => presenceMembers,
       onChange(listener) {

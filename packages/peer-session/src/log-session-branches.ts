@@ -23,6 +23,7 @@ import {
   type CommandOutcomeRecord,
   type DerivationRecord,
   type DomainFoldEngine,
+  type DomainFoldState,
   type DomainProgram,
   type FactAssumption,
   type DomainFoldHeads,
@@ -30,7 +31,7 @@ import {
   type FactPart,
   type UnsignedFact,
 } from '@chronolog/kernel'
-import type { ContentAddressedStore } from '@chronolog/records'
+import type { ContentAddressedStore, PersistentOverlayBytesStore } from '@chronolog/records'
 import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-authority.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -207,12 +208,18 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
 }
 
 export interface SessionOpenBranchOptions {
-  /** Scratch writes go to a disposable CAS overlay. */
+  /** Scratch writes go to a disposable CAS overlay with guest-elevated local writes. */
   readonly scratchpad?: boolean
+  /** Durable key prefix for a persistent CAS overlay (`PersistentOverlayBytesStore`) on this branch. */
+  readonly casPrefix?: string
+  /** Admit local writes as guest on any bound topic without granting `ctx.can` capabilities. */
+  readonly guestElevate?: boolean
+  /** Isolate writes in an in-memory CAS overlay even when `scratchpad` is false. */
+  readonly isolateCas?: boolean
   /** The engine the branch starts from (default: the domain's live engine), e.g. a past moment's. */
   readonly base?: DomainFoldEngine
 }
-const OPEN_BRANCH_OPTIONS = optionKeys<SessionOpenBranchOptions>()(['scratchpad', 'base'])
+const OPEN_BRANCH_OPTIONS = optionKeys<SessionOpenBranchOptions>()(['scratchpad', 'casPrefix', 'guestElevate', 'isolateCas', 'base'])
 const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['scope', 'lifetime', 'baseCut', 'following', 'forkMode', 'at', 'domain', 'cleanForkSql'])
 const CLEAN_FORK_SQL_OPTIONS = optionKeys<NonNullable<SessionForkOptions['cleanForkSql']>>()(['driver', 'cas', 'sourceDbRoot', 'permittedTables', 'permittedContentRefs'])
 
@@ -225,62 +232,79 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   assertKnownOptions(options, OPEN_BRANCH_OPTIONS, 'LogSession.openBranch')
   const spec = session.domainSpecs.get(domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-  let scratchPrograms: ModulePrograms | null = null
+  let overlayPrograms: ModulePrograms | null = null
+  let persistentOverlay: PersistentOverlayBytesStore | null = null
   const abort = new AbortController()
-  if (options.scratchpad === true) {
+  const usePersistentOverlay = typeof options.casPrefix === 'string' && options.casPrefix.length > 0
+  const useOverlay = options.scratchpad === true || usePersistentOverlay || (options.isolateCas === true && session.modulePrograms !== undefined)
+  const guestElevate = options.scratchpad === true || options.guestElevate === true
+  if (useOverlay) {
     const parent = session.modulePrograms?.options
-    if (parent === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
-    if (domainLabel(spec) !== 'public' && session.getGroupKey(domainLabel(spec)) === null) throw new Error('BRANCH_DOMAIN_LOCKED')
-    await session.ensureDerivations()
-    // Disposable and in memory: its own writes are never deflated (what it fetches stays as it came)
-    const cas = parent.cas.createOverlay({ readThrough: true, compressWrites: false })
-    const derive = session.deriveOptions
-    scratchPrograms = new ModulePrograms({
-      ...parent, cas,
-      deriveHost: binding => {
-        const descriptors = bindingDerivations(binding)
-        if (descriptors === null) return undefined
-        return new session.derivations!.DerivationTable({
-          cas, sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
-          ...(domainLabel(spec) !== 'public' ? { refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED' } : {}),
-          ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
-          ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
-          ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
-          // A batch with a signal stops its one-shot runs at the abort, at once on a run lane.
-          ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
-          abortFor: factId => factId === undefined ? undefined : session.abortable.get(factId),
-          isDeterministicCode: isDeterministicSandboxCode,
-          // Into the scratchpad, as its faults are: a run's program, package roots and the drive
-          // files the session's latest answer of its descriptor read, before its first attempt
-          prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, { signal: abort.signal, ...(request?.links === false ? { links: false as const } : {}) }),
-          earlierAnswer: fn => session.latestAnswer(fn),
-        })
-      },
-    })
+    if (parent === undefined) {
+      if (options.scratchpad === true || usePersistentOverlay) throw new Error('SESSION_NO_MODULE_PROGRAMS')
+    } else {
+      if (domainLabel(spec) !== 'public' && session.getGroupKey(domainLabel(spec)) === null) throw new Error('BRANCH_DOMAIN_LOCKED')
+      await session.ensureDerivations()
+      let cas: ContentAddressedStore
+      if (usePersistentOverlay) {
+        const created = parent.cas.createPersistentOverlay(options.casPrefix, { readThrough: true, compressWrites: true })
+        cas = created.cas
+        persistentOverlay = created.overlay
+      } else {
+        // Disposable and in memory: its own writes are never deflated (what it fetches stays as it came)
+        cas = parent.cas.createOverlay({ readThrough: true, compressWrites: false })
+      }
+      const derive = session.deriveOptions
+      overlayPrograms = new ModulePrograms({
+        ...parent, cas,
+        deriveHost: binding => {
+          const descriptors = bindingDerivations(binding)
+          if (descriptors === null) return undefined
+          return new session.derivations!.DerivationTable({
+            cas, sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
+            ...(domainLabel(spec) !== 'public' ? { refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED' } : {}),
+            ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
+            ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
+            ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
+            // A batch with a signal stops its one-shot runs at the abort, at once on a run lane.
+            ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
+            abortFor: factId => factId === undefined ? undefined : session.abortable.get(factId),
+            isDeterministicCode: isDeterministicSandboxCode,
+            // Into the branch overlay, as its faults are: a run's program, package roots and the drive
+            // files the session's latest answer of its descriptor read, before its first attempt
+            prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, { signal: abort.signal, ...(request?.links === false ? { links: false as const } : {}) }),
+            earlierAnswer: fn => session.latestAnswer(fn),
+          })
+        },
+      })
+    }
   }
-  const fetchScratch = async (hashes: readonly string[]): Promise<number> => {
+  const fetchOverlay = async (hashes: readonly string[]): Promise<number> => {
     abort.signal.throwIfAborted()
-    return session.fetchContentInto(scratchPrograms!.options.cas, hashes, { signal: abort.signal })
+    return session.fetchContentInto(overlayPrograms!.options.cas, hashes, { signal: abort.signal })
   }
   const cloneParent = async (): Promise<DomainFoldEngine> => {
     abort.signal.throwIfAborted()
     // A branch from a past moment resets to that moment, never to the log as it is now
     const live = options.base ?? session.engines.get(domain)!
-    if (scratchPrograms === null) {
+    if (overlayPrograms === null) {
       await session.syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
       return live.clone()
     }
     const clone = live.clone()
     for (const binding of session.authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []) {
       if (binding.domain !== domain) continue
-      clone.registerProgram(scratchPrograms.forBinding(binding))
-      if (clone.getBinding(binding.topic) !== binding.programHash) await syncTrackedBinding(clone, binding, scratchPrograms)
+      clone.registerProgram(overlayPrograms.forBinding(binding))
+      if (clone.getBinding(binding.topic) !== binding.programHash) await syncTrackedBinding(clone, binding, overlayPrograms)
     }
     for (const hash of clone.topicPrograms().values()) {
       const binding = session.modulePrograms?.get(hash, domain)?.binding
-      if (scratchPrograms.get(hash, domain) !== undefined) continue
-      if (binding === undefined) throw new Error('BRANCH_SCRATCHPAD_UNSUPPORTED_PROGRAM')
-      clone.registerProgram(scratchPrograms.forBinding(binding))
+      if (overlayPrograms.get(hash, domain) !== undefined) continue
+      if (binding === undefined) {
+        if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_UNSUPPORTED_PROGRAM')
+        continue
+      }
+      clone.registerProgram(overlayPrograms.forBinding(binding))
     }
     return clone
   }
@@ -341,19 +365,19 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     options?.signal?.throwIfAborted()
     const { fact, nowMs, keep } = buildFact(parts, options, use)
     const base = session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries()))
-    const authority: AuthorityOracle = scratchPrograms === null ? base : {
+    const authority: AuthorityOracle = !guestElevate ? base : {
       ...base,
       // Local writes are admitted as guests without granting any ctx.can capability. Existing
       // membership and role checks, path seals and program policy still apply.
       guest: (request, topic, position, timeMs) => base.guest?.(request, topic, position, timeMs) ??
         (engine.getBinding(topic) === undefined ? undefined : { account: base.account?.(session.identity.publicKeyHex, position) ?? null }),
     }
-    const scratchpad = scratchPrograms !== null
+    const hasOverlay = overlayPrograms !== null
     const factId = computeFactId(fact)
     // Its runs may stop at the signal's abort (a one-shot run on a run lane stops at once).
     const signal = options?.signal
     if (signal !== undefined) session.abortable.set(factId, signal)
-    if (!scratchpad) session.suppressPendingAttestations++
+    if (!hasOverlay) session.suppressPendingAttestations++
     try {
       const { outcomes } = await session.fold(engine, {
         facts: [fact],
@@ -361,7 +385,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         authority,
         statementTimeMs: nowMs,
         isSettled: false,
-      }, undefined, scratchPrograms !== null ? { cas: scratchPrograms.options.cas, signal: abort.signal } : undefined)
+      }, undefined, overlayPrograms !== null ? { cas: overlayPrograms.options.cas, signal: abort.signal } : undefined)
       // An abort while it folded rejects it: the caller keeps nothing of the fold.
       signal?.throwIfAborted()
       if (outcomes.length > 0) keep()
@@ -372,7 +396,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       throw error
     } finally {
       if (signal !== undefined) session.abortable.delete(factId)
-      if (!scratchpad) session.suppressPendingAttestations--
+      if (!hasOverlay) session.suppressPendingAttestations--
     }
   }
   return {
@@ -380,7 +404,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     topicState: topic => active().getTopicState(topic),
     query: async (topic, input) => {
       const engine = active()
-      const programs = scratchPrograms
+      const programs = overlayPrograms
       const tried = new Set<string>()
       for (;;) {
         try {
@@ -391,7 +415,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
           if (programs === null || !(err instanceof Error) || !('code' in err) || err.code !== 'MISSING_DEPENDENCY' ||
               !('hash' in err) || typeof err.hash !== 'string' || tried.has(err.hash)) throw err
           tried.add(err.hash)
-          if (await fetchScratch([err.hash]) === 0) throw err
+          if (await fetchOverlay([err.hash]) === 0) throw err
         }
       }
     },
@@ -414,11 +438,34 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       abort.signal.throwIfAborted()
       current = parent
     },
+    exportState: () => active().exportState(false),
+    importState: (state: DomainFoldState): boolean => {
+      const engine = active()
+      // Only restore directly if every topic's bound program hash is already registered in this engine.
+      for (const [, programHash] of state.topics) {
+        if (programHash !== null && !engine.hasProgram(programHash)) return false
+      }
+      for (const [, programHash] of state.prefixBindings) {
+        if (!engine.hasProgram(programHash)) return false
+      }
+      engine.importState(state)
+      return true
+    },
+    promoteCasToParent: async (): Promise<number> => {
+      active()
+      const parentCas = session.modulePrograms?.options.cas
+      const branchOverlay = overlayPrograms?.options.cas.overlayStore
+      if (parentCas === undefined || branchOverlay == null) return 0
+      return parentCas.promoteOverlay(branchOverlay)
+    },
+    clearOverlay: async (): Promise<void> => {
+      if (persistentOverlay !== null) await persistentOverlay.clear()
+    },
     exportCas: async (roots: readonly string[], exportOptions: LogBranchExportCasOptions = {}): Promise<readonly LogBranchExportedCasNode[]> => {
       active()
       abort.signal.throwIfAborted()
       if (domainLabel(spec) !== 'public') throw new Error('BRANCH_EXPORT_PRIVATE_DOMAIN_UNSUPPORTED')
-      const cas = scratchPrograms?.options.cas ?? session.modulePrograms?.options.cas
+      const cas = overlayPrograms?.options.cas ?? session.modulePrograms?.options.cas
       if (cas === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
       const maxNodes = exportOptions.maxNodes ?? 4096
       const maxBytes = exportOptions.maxBytes ?? (32 * 1024 * 1024)
@@ -442,8 +489,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         seen.add(hash)
         if (seen.size > maxNodes) throw new Error('BRANCH_EXPORT_LIMIT_EXCEEDED')
         let node = await cas.get(hash, 'public')
-        if (node === null && scratchPrograms !== null) {
-          await fetchScratch([hash])
+        if (node === null && overlayPrograms !== null) {
+          await fetchOverlay([hash])
           abort.signal.throwIfAborted()
           node = await cas.get(hash, 'public')
         }
@@ -462,7 +509,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     close: () => {
       abort.abort(new Error('BRANCH_CLOSED'))
       current = null
-      scratchPrograms = null
+      overlayPrograms = null
+      persistentOverlay = null
     },
   }
 }

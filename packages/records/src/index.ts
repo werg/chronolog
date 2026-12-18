@@ -12,7 +12,7 @@ export * from './stream.js'
 export * from './message-channel.js'
 export * from './live-channel.js'
 
-export { OverlayBytesStore } from './overlay-store.js'
+export { OverlayBytesStore, PersistentOverlayBytesStore } from './overlay-store.js'
 export * from './cas-view.js'
 export * from './merkle-pages.js'
 export * from './derivation-shape.js'
