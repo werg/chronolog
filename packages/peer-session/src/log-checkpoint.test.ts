@@ -129,6 +129,65 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     }
   })
 
+  it('keeps reading ahead across multi-megabyte 64-ary trees even when sibling topics hold thousands of leaves', async context => {
+    const { host, owner, writer, genesis, now } = await publicPage()
+    const open = async (identity: typeof owner) => {
+      const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
+      context.onTestFinished(() => session.close())
+      await session.caughtUp()
+      return session
+    }
+    const app = await open(owner)
+    // Simulate a large unrelated VFS topic (>5000 leaf hashes) plus a 64-ary process RAM tree
+    // spanning 8 interior buckets (512 leaves > old 16-window cap of 384 nodes and >4096 leaf BFS cap).
+    const vfsLeaves = await Promise.all(Array.from({ length: 5000 }, (_, i) => app.cas.put(new TextEncoder().encode(`vfs-${i}`), [], 'public')))
+    const vfsBuckets = await Promise.all(Array.from({ length: 80 }, (_, b) =>
+      app.cas.put(new Uint8Array([b]), vfsLeaves.slice(b * 64, (b + 1) * 64), 'public')))
+    const vfsRoot = await app.cas.put(new Uint8Array([0]), vfsBuckets, 'public')
+
+    const ramLeaves = await Promise.all(Array.from({ length: 512 }, (_, i) => app.cas.put(new Uint8Array(64).fill(i & 0xff), [], 'public')))
+    const ramBuckets = await Promise.all(Array.from({ length: 8 }, (_, b) =>
+      app.cas.put(new Uint8Array([b]), ramLeaves.slice(b * 64, (b + 1) * 64), 'public')))
+    const ramRoot = await app.cas.put(new Uint8Array([1]), ramBuckets, 'public')
+
+    const code = `import { get } from 'chronolog:cas';
+      export default {
+        reduce(state) {
+          const buckets = JSON.parse(get(state.ramRoot)).links
+          let total = 0
+          for (const bucket of buckets) {
+            const pages = JSON.parse(get('cas:sha256-' + bucket)).links
+            for (const page of pages) total += parseInt(JSON.parse(get('cas:sha256-' + page)).bytesHex.slice(0, 2), 16)
+          }
+          return { ok: true, state: { total } }
+        },
+        query(state) { return state }
+      }`
+    const module = 'cas:sha256-' + await app.cas.put(new TextEncoder().encode(code), [], 'public')
+    expect((await app.session.bindTopic({ domain: 'app', topic: 'aaa-vfs', module, initialState: { root: 'cas:sha256-' + vfsRoot } })).ok).toBe(true)
+    expect((await app.session.bindTopic({ domain: 'app', topic: 'zzz-proc', module, initialState: { ramRoot: 'cas:sha256-' + ramRoot } })).ok).toBe(true)
+    await app.caughtUp()
+
+    const cold = await open(writer)
+    // Pre-seed the VFS tree + process interior nodes (mirroring a peer whose idle prefetch loaded headers)
+    await cold.session.fetchContent([vfsRoot, ...vfsBuckets], undefined, { links: false })
+    await cold.session.fetchContent([ramRoot, ...ramBuckets], undefined, { links: false })
+    const get = host.getContent.bind(host)
+    const batches: number[] = []
+    const spy = vi.spyOn(host, 'getContent').mockImplementation(async (id, hashes, options) => {
+      batches.push(hashes.length)
+      return get(id, hashes, options)
+    })
+    try {
+      const run = await cold.simulate({ updates: [{ topic: 'zzz-proc', command: 'scan', input: {} }] })
+      expect(run.outcomes[0]?.outcome).toBe('accepted')
+      // All 8 buckets (512 leaves) must be fetched in parallel multi-node read-ahead batches, never 1-by-1!
+      const singletons = batches.filter(n => n === 1).length
+      expect(singletons).toBe(0)
+      expect(batches.length).toBeLessThanOrEqual(24)
+    } finally { spy.mockRestore() }
+  })
+
   it('carries public content by reference: a cold reader fetches none of it until it reads it', async context => {
     const { host, owner, writer, genesis, now, settle } = await publicPage()
     const open = async (identity: typeof owner) => {

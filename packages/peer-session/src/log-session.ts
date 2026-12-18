@@ -225,7 +225,7 @@ import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.
 /** The live fold keeps a copy of its engine every this many facts, and the last LIVE_KEPT_COPIES copies. */
 const LIVE_KEEP_EVERY = 64
 /** Read-ahead on a content fault of a public fold: requests per fold, nodes per request, nodes per fault. */
-const READ_AHEAD_WINDOWS = 16
+const READ_AHEAD_WINDOWS = 256
 const READ_AHEAD_REQUEST_NODES = 24
 const READ_AHEAD_NODES = 64
 const LIVE_KEPT_COPIES = 8
@@ -3514,14 +3514,25 @@ export class LogSession {
   // Read only a window around the fault. The enclosing tree can span a
   // whole filesystem. Its cached bytes and unrelated branches do not count
   // towards the window or make a small scan fall back to serial faults.
-  #readAheadWindow(engine: ReadSource, cas: ContentAddressedStore, missing: string, limit: number): string[] {
+  #readAheadWindow(engine: ReadSource, cas: ContentAddressedStore, missing: string, limit: number, priorityTopics?: readonly string[]): string[] {
     if (engine.label !== 'public') return []
     const queue = new Set<string>()
-    const add = (hash: string) => { if (queue.size < 4096) queue.add(hash) }
-    // Lookahead must never fault unrelated fold pages into memory.
+    const seen = new Set<string>()
+    const add = (hash: string) => {
+      if (seen.has(hash) || queue.size >= 4096) return
+      seen.add(hash)
+      const node = cas.getSyncView(hash, 'public')
+      if (node !== null && node.links.length > 0) queue.add(hash)
+    }
+    // Lookahead must never fault unrelated fold pages into memory. Seed the
+    // faulting topic(s) first so deep process/RAM trees are visited before unrelated VFS trees.
     const states = engine.topicStates()
+    const priority = priorityTopics && priorityTopics.length > 0 ? new Set(priorityTopics) : null
+    const orderedTopics = priority
+      ? [...priorityTopics!.filter(name => states.has(name)), ...[...states.keys()].filter(name => !priority.has(name))]
+      : [...states.keys()]
     const known: unknown[] = []
-    for (const name of states.keys()) {
+    for (const name of orderedTopics) {
       try { known.push(states.get(name)) } catch (error) {
         if (!(error instanceof TopicPageMiss)) throw error
       }
@@ -3625,11 +3636,15 @@ export class LogSession {
           }
         }
         if (fresh.length > 0) {
+          const faultFact = params.facts[done]
+          const faultTopics = faultFact
+            ? [...new Set(faultFact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : []))]
+            : []
           if (cas && windows > 0 && fresh.length === 1) {
             // The siblings after the missing node, up to READ_AHEAD_NODES, asked for in parallel
             // requests of READ_AHEAD_REQUEST_NODES each. Each request is charged to the fold's
             // window budget, whether it succeeds or not.
-            const batch = this.#readAheadWindow(engine, cas, fresh[0]!, Math.min(READ_AHEAD_NODES, windows * READ_AHEAD_REQUEST_NODES))
+            const batch = this.#readAheadWindow(engine, cas, fresh[0]!, Math.min(READ_AHEAD_NODES, windows * READ_AHEAD_REQUEST_NODES), faultTopics)
             windows -= Math.max(1, Math.ceil(batch.length / READ_AHEAD_REQUEST_NODES))
             const host = this.host
             if (batch.length > 1 && host) {
@@ -3652,10 +3667,6 @@ export class LogSession {
               windows = 0 // Never let an unavailable neighbour block a required read.
             }
           }
-          const faultFact = params.facts[done]
-          const faultTopics = faultFact
-            ? [...new Set(faultFact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : []))]
-            : []
           const topicKeys = faultTopics.length > 0 ? faultTopics : [engine.label]
           const adaptive = topicKeys.some(k => this.#warmFoldTopics.has(k))
           if (await fetch(fresh, adaptive).then(() => true, () => false)) {
