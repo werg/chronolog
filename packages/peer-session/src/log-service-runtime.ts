@@ -464,11 +464,12 @@ export class LogService {
   }
 
   /** The records under `prefix`, in key order, with the call's own writes applied. */
-  async #scan(prefix: string): Promise<BytesStoreEntry[]> {
+  async #scan(prefix: string, target: BytesStore = this.store): Promise<BytesStoreEntry[]> {
     const out = new Map<string, Uint8Array>()
-    if (!this.store.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
-    for await (const e of this.store.iteratePrefix(prefix)) out.set(e.key, e.value)
-    for (const [key, value] of this.#tx ?? []) {
+    if (!target.iteratePrefix) throw new Error('LOG_SERVICE_STORE: the store must iterate prefixes')
+    for await (const e of target.iteratePrefix(prefix)) out.set(e.key, e.value)
+    const tx = target === this.store ? this.#tx : this.#casTx
+    for (const [key, value] of tx ?? []) {
       if (!key.startsWith(prefix)) continue
       if (value === null) out.delete(key)
       else out.set(key, value)
@@ -3192,10 +3193,15 @@ export class LogService {
 
   // --- Per-Log Reference-Counted CAS Retention (§8.4) ---
 
+  #retainStore(): BytesStore {
+    return this.#casStore.iteratePrefix ? this.#casStore : this.store
+  }
+
   async #retain(logId: string, roots: readonly string[]): Promise<void> {
+    const store = this.#retainStore()
     for (const h of roots) {
-      this.#put(LogStoreKeys.logRoot(logId, h), 1)
-      this.#put(LogStoreKeys.rootHolder(h, logId), 1)
+      this.#put(LogStoreKeys.logRoot(logId, h), 1, store)
+      this.#put(LogStoreKeys.rootHolder(h, logId), 1, store)
     }
   }
 
@@ -3204,18 +3210,19 @@ export class LogService {
   }
 
   getRootRefCount(rootHash: string): Promise<number> {
-    return this.#run(async () => (await this.#scan(LogStoreKeys.rootHolders(rootHash))).length)
+    return this.#run(async () => (await this.#scan(LogStoreKeys.rootHolders(rootHash), this.#retainStore())).length)
   }
 
   async #releaseLogRetention(logId: string): Promise<{ readonly releasedRoots: readonly string[]; readonly stillReferencedRoots: readonly string[] }> {
+    const store = this.#retainStore()
     const releasedRoots: string[] = []
     const stillReferencedRoots: string[] = []
     const prefix = LogStoreKeys.logRoots(logId)
-    for (const e of await this.#scan(prefix)) {
+    for (const e of await this.#scan(prefix, store)) {
       const root = e.key.slice(prefix.length)
-      this.#del(e.key)
-      this.#del(LogStoreKeys.rootHolder(root, logId))
-      if ((await this.#scan(LogStoreKeys.rootHolders(root))).length === 0) releasedRoots.push(root)
+      this.#del(e.key, store)
+      this.#del(LogStoreKeys.rootHolder(root, logId), store)
+      if ((await this.#scan(LogStoreKeys.rootHolders(root), store)).length === 0) releasedRoots.push(root)
       else stillReferencedRoots.push(root)
     }
     return { releasedRoots, stillReferencedRoots }
@@ -3228,7 +3235,7 @@ export class LogService {
   /** Delete every CAS node no log retains (`retainRoot`); the call's own writes count. */
   async #sweepUnretainedRoots(): Promise<{ readonly sweptNodes: number; readonly retainedNodes: number }> {
     const liveRoots = new Set<string>()
-    for (const e of await this.#scan('retain/root/')) liveRoots.add(e.key.slice('retain/root/'.length).split('/')[0]!)
+    for (const e of await this.#scan('retain/root/', this.#retainStore())) liveRoots.add(e.key.slice('retain/root/'.length).split('/')[0]!)
     const reachable = await this.cas.reachable(liveRoots)
     const toDelete: string[] = []
     let retainedNodes = 0
@@ -3348,59 +3355,73 @@ export class LogService {
         if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
       }
       if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
-      for (const n of nodes) this.#put(LogStoreKeys.content(request.logId, n.hash), 1, this.#casStore)
+      // Record `content(logId, hash) = 2` directly for leaf nodes (0 links => graph is already complete)
+      // and `1` for internal nodes whose subgraph completeness is verified once reachable.
+      const uploadedLinks = nodes.length > 0 ? new Map<string, readonly string[]>() : undefined
+      for (const n of nodes) {
+        const links = decodeCasNode(n.encoded).links
+        uploadedLinks!.set(n.hash, links)
+        this.#put(LogStoreKeys.content(request.logId, n.hash), links.length === 0 ? 2 : 1, this.#casStore)
+      }
       await this.#retain(request.logId, rootHashes)
       // Check whether each explicitly retained root already has its full graph stored; if so,
-      // record `contentComplete` immediately so `holdsContent` reports it without waiting for a fact.
-      const uploaded = nodes.length > 0 ? new Map(nodes.map(n => [n.hash, n.encoded])) : undefined
-      for (const r of rootHashes) await this.#absentContent(request.logId, [r], uploaded)
+      // upgrade `content` to 2 immediately so `holdsContent` and future CoW deltas recognize it in O(1).
+      for (const r of rootHashes) await this.#absentContent(request.logId, [r], uploadedLinks)
       return { stored: nodes.length }
     })
   }
 
   /**
    * The first node under `roots` the log does not hold as content (`putContent`), or null when it
-   * holds them all. Verified roots and their internal (non-leaf) subtrees are recorded in
-   * `contentComplete`, so incremental CoW updates (e.g. a few dirty 4 KiB pages of a Merkle RAM
-   * tree) stop at already-complete subtrees and `holdsContent` recognizes shared branches in O(1).
+   * holds them all. Leaf nodes (0 links) are marked complete (`2`) on upload, and verified roots
+   * and their internal subtrees are upgraded to `2` in `LogStoreKeys.content`, so incremental CoW
+   * updates (e.g. a few dirty 4 KiB pages of a Merkle RAM tree) never re-read unchanged leaves or
+   * already-complete subtrees.
    */
-  async #absentContent(logId: string, roots: readonly string[], uploaded?: ReadonlyMap<string, Uint8Array>): Promise<string | null> {
+  async #absentContent(logId: string, roots: readonly string[], uploadedLinks?: ReadonlyMap<string, readonly string[]>): Promise<string | null> {
     const BATCH = 32
     for (const root of roots) {
-      if (!uploaded?.has(root) && (await this.#get<number>(LogStoreKeys.contentComplete(logId, root), this.#casStore)) !== null) continue
+      if (!uploadedLinks?.has(root)) {
+        const rootState = await this.#get<number>(LogStoreKeys.content(logId, root), this.#casStore)
+        if (rootState === 2) continue
+        if (rootState === 1 && (await this.#get<number>(LogStoreKeys.contentComplete(logId, root), this.#casStore)) !== null) continue
+      }
       const seen = new Set<string>([root])
       const todo: string[] = [root]
-      const internalNodes: string[] = []
+      const toMarkComplete: string[] = []
       let at = 0
       while (at < todo.length) {
         const frontier = todo.slice(at, at + BATCH)
         at += frontier.length
         const checks = await Promise.all(frontier.map(async hash => {
-          const fresh = uploaded?.get(hash)
+          const fresh = uploadedLinks?.get(hash)
           if (fresh !== undefined) {
-            return { hash, status: 'node' as const, links: decodeCasNode(fresh).links }
+            return { hash, status: 'node' as const, links: fresh, alreadyComplete: fresh.length === 0 }
+          }
+          const held = await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)
+          if (held === 2) {
+            return { hash, status: 'complete' as const }
+          }
+          if (held === null) {
+            return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }
           }
           if (hash !== root && (await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) {
             return { hash, status: 'complete' as const }
           }
-          const held = await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)
-          const encoded = held === null ? null : await this.cas.getRaw(hash, 'public')
+          const encoded = await this.cas.getRaw(hash, 'public')
           if (encoded === null) {
             return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }
           }
-          return { hash, status: 'node' as const, links: decodeCasNode(encoded).links }
+          return { hash, status: 'node' as const, links: decodeCasNode(encoded).links, alreadyComplete: false }
         }))
         for (const item of checks) {
           if (item.status === 'missing') return item.hash
           if (item.status !== 'node') continue
-          if (item.links.length > 0) {
-            if (item.hash !== root) internalNodes.push(item.hash)
-            for (const link of item.links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
-          }
+          if (!item.alreadyComplete) toMarkComplete.push(item.hash)
+          for (const link of item.links) if (!seen.has(link)) { seen.add(link); todo.push(link) }
         }
       }
-      this.#put(LogStoreKeys.contentComplete(logId, root), 1, this.#casStore)
-      for (const node of internalNodes) this.#put(LogStoreKeys.contentComplete(logId, node), 1, this.#casStore)
+      for (const node of toMarkComplete) this.#put(LogStoreKeys.content(logId, node), 2, this.#casStore)
     }
     return null
   }
@@ -3430,9 +3451,12 @@ export class LogService {
       await this.#awaitCommitted()
       const loaded = this.#logs.get(logId)
       if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
-      const results = await Promise.all(unique.map(async hash =>
-        ((await this.#getCommitted<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null || await this.#sharedWhole(hash)) ? hash : null,
-      ))
+      const results = await Promise.all(unique.map(async hash => {
+        const state = await this.#getCommitted<number>(LogStoreKeys.content(logId, hash), this.#casStore)
+        if (state === 2) return hash
+        if (state === 1 && (await this.#getCommitted<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) return hash
+        return (await this.#sharedWhole(hash)) ? hash : null
+      }))
       const held = results.filter((h): h is string => h !== null)
       return { held }
     })()

@@ -600,7 +600,8 @@ describe('hosted log service', () => {
       const publicFact = signFact({ v: 1, author: owner.publicKey, authorTime: signed.issuedAtMs, target: { kind: 'log', logId }, label: 'public',
         parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
       expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
-      expect(await blobs.keys(`log/${logId}/cc/`)).toEqual([`log/${logId}/cc/${hash}`])
+      expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
+      expect(await blobs.keys(`log/${logId}/c/`)).toEqual([`log/${logId}/c/${hash}`])
       await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, signer: owner, bundle: { refs: [hash], roots: [hash] } })
       const readStart = keys.length
       writes = 0
