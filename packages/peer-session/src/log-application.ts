@@ -1463,11 +1463,13 @@ export class LogApplicationSession {
       signals: this.#signalsEngine,
       lifetime: this.signal,
       now: this.#openOptions.now ?? Date.now,
-      isReader: device => app.isReader(device),
+      isReader: device => app.canPeerLink(device),
       peerMayRead: (device, domain) => {
         const spec = app.session.peerDomain(domain)
-        if (spec === undefined || !app.isReader(device)) return false
-        return domainLabel(spec) === 'public' || app.holdsGroup(domainLabel(spec), device)
+        if (spec === undefined) return false
+        return domainLabel(spec) === 'public'
+          ? app.canPeerLink(device)
+          : app.isReader(device) && app.holdsGroup(domainLabel(spec), device)
       },
       selfReads: domain => app.#readable(domain) && !app.session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal) => {
@@ -2534,6 +2536,19 @@ export class LogApplicationSession {
 
   isReader(principalHex: string = this.publicKeyHex): boolean {
     return this.can('read', principalHex)
+  }
+
+  /**
+   * Whether `principalHex` may form direct WebRTC peer links on this log: any admitted reader, or
+   * an unbanned guest permitted to signal on an open public-signal log (guests receive public
+   * domains only; private domains remain restricted to group-holding members).
+   */
+  canPeerLink(principalHex: string = this.publicKeyHex): boolean {
+    if (this.isReader(principalHex)) return true
+    if (domainLabel(logSignalDomain(this.genesis)) !== 'public') return false
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined || regs.banned.has(principalHex)) return false
+    return guestMaySignal(regs, principalHex, this.session.signedInGuest(principalHex), (this.#openOptions.now ?? Date.now)())
   }
 
   isMember(principalHex: string = this.publicKeyHex): boolean {
@@ -4727,7 +4742,7 @@ export class LogApplicationSession {
       now,
       mayUseSignals: author => app.#mayUseSignals(author),
       resolveKey: keyId => app.session.authority?.latest().registers.devices.get(`pid:${keyId}`) ?? null,
-      isReader: device => app.isReader(device),
+      isReader: device => app.canPeerLink(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
       // One relay send at a time, in order, on the signal stream

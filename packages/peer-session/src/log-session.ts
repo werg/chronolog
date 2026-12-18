@@ -3030,7 +3030,6 @@ export class LogSession {
     if (cas === undefined || !this.host) return { kind: 'none' }
     const roots = await unpublishedDeclaredRoots(this.#authoringAccess, facts)
     if (roots.length === 0) return { kind: 'none' }
-    if (roots.some(r => this.#publishingRoots.has(r))) return { kind: 'separate' }
     const MAX_INLINE_NODES = 64
     const MAX_INLINE_BYTES = 256 * 1024
     const order: string[] = []

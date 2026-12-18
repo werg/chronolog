@@ -106,7 +106,7 @@ export interface ConnectLogPeerOptions extends Pick<WebRtcOptions, 'configuratio
  */
 export function logPeerSignaling(app: LogApplicationSession, peer: string, signal: AbortSignal, peerSession: string | null = null, testing: { readonly kem?: boolean } = {}): LogPeerSignaling {
   if (peer === app.publicKeyHex) throw new Error('LOG_RTC_SELF')
-  if (!app.isReader(peer)) throw Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' })
+  if (!app.canPeerLink(peer)) throw Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' })
   const nonce = randomNonce()
   const offerer = offers(app, peer)
   const stop = new AbortController()
@@ -197,7 +197,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
     if (fixed && w.nonce !== peerNonce) {
       // The peer gave up the attempt this one is fixed on and started afresh (a first hello, signed
       // after everything this attempt took from it): end this one, so both meet in the next
-      if (w.peerNonce === null && w.body.kind === 'hello' && sentAtMs > lastHeardAt && app.isReader(peer)) {
+      if (w.peerNonce === null && w.body.kind === 'hello' && sentAtMs > lastHeardAt && app.canPeerLink(peer)) {
         stop.abort(Object.assign(new Error('LOG_RTC_PEER_RESTARTED'), { code: 'LOG_RTC_PEER_RESTARTED' }))
         notify()
       }
@@ -206,7 +206,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
     }
     if (w.peerNonce !== null && w.peerNonce !== nonce) return
     if (w.seq <= received && w.nonce === peerNonce) return
-    if (!app.isReader(peer)) return
+    if (!app.canPeerLink(peer)) return
     if (w.nonce !== peerNonce) received = -1
     received = w.seq
     lastHeardAt = Math.max(lastHeardAt, sentAtMs)
