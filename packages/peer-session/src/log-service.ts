@@ -21,6 +21,28 @@ import {
   type SharedContentSource,
 } from './log-session.js'
 
+export {
+  OBJECT_STORE_INLINE_BYTES,
+  OBJECT_STORE_STAGE_WRITE_PARALLEL,
+  OBJECT_STORE_PAGE_READ_PARALLEL,
+  OBJECT_STORE_CAS_IO_PARALLEL,
+  OBJECT_STORE_CAS_PACK_THRESHOLD,
+  OBJECT_STORE_CAS_BLOOM_BYTES,
+  clearObjectStoreCaches,
+  openObjectLogSnapshot,
+  transactObjectLogStore,
+  createObjectLogStore,
+  sweepObjectLogGarbage,
+  type ObjectStorageObject,
+  type ObjectStorageListedObject,
+  type ObjectStorageListResult,
+  type ObjectStoragePutOptions,
+  type ObjectStorageBucket,
+  type ObjectStoreTransactStats,
+  type ObjectLogStoreOptions,
+  type ObjectLogSnapshot,
+} from './object-bytes-store.js'
+
 /** Chronolog's process-wide work counters (QuickJS, SQLite, CBOR, hashing), for diagnostics. */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 export {

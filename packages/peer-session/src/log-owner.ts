@@ -9,11 +9,12 @@
 import { errorDetails, operationError } from './operation-error.js'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
-import type { BlobReference, ContentGetOptions, ContentPutOptions } from './content.js'
+import type { BlobReference, ContentGetOptions } from './content.js'
 import type {
   LogApplicationSession,
   LogApplicationStatus,
   LogChange,
+  LogContentPutOptions,
   LogEvents,
   LogHistoryPage,
   LogReadEventsOptions,
@@ -138,7 +139,7 @@ const READ_METHODS = new Set([
   // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
   'demand.observe', 'demand.act', 'demand.verify', 'demand.checkProof', 'lease.act', 'lease.observe', 'lease.release',
-  'prefetch', 'prefetch.cancel', 'prefetch.wasi',
+  'prefetch', 'prefetch.cancel', 'prefetch.wasi', 'compute.warm',
   // The owner device's refused writes (`LogApplicationSession.refusals`)
   'refusals',
 ])
@@ -409,7 +410,7 @@ export function serveLogApplication(
     setOnline: (online: boolean) => session.setOnline(online),
     'network.pause': () => session.network.pause(),
     'network.resume': () => session.network.resume(),
-    'content.put': (bytes: Uint8Array, putOptions?: ContentPutOptions) => session.content.put(bytes, putOptions),
+    'content.put': (bytes: Uint8Array, putOptions?: LogContentPutOptions) => session.content.put(bytes, putOptions),
     'content.get': (target: BlobReference | string, getOptions?: ContentGetOptions) => session.content.get(target, getOptions),
     'content.has': (target: BlobReference | string) => session.content.has(target),
     'content.pin': (target: BlobReference | string) => session.content.pin(target),
@@ -509,7 +510,7 @@ export function serveLogApplication(
       leases.get(id)?.release()
       leases.delete(id)
     },
-    prefetch: (target: readonly string[] | { readonly topic: string }, prefetchOptions?: { readonly priority?: 'idle' }) => {
+    prefetch: (target: readonly string[] | { readonly topic: string }, prefetchOptions?: { readonly priority?: 'idle' | 'explicit' | 'active' }) => {
       return registerPrefetch(session.prefetch(target, prefetchOptions))
     },
     'prefetch.wasi': (target: Parameters<LogApplicationSession['prefetchWasiDescriptor']>[0]) => {
@@ -519,6 +520,7 @@ export function serveLogApplication(
       prefetches.get(id)?.cancel()
       prefetches.delete(id)
     },
+    'compute.warm': () => session.warmCompute(),
   }
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
@@ -685,7 +687,7 @@ export interface RemoteLogApplication {
   /** Join a shared branch started by another peer (`LogApplicationSession.joinBranch`). */
   joinBranch(genesis: DomainLogGenesis): Promise<RemoteLogBranch>
   readonly content: {
-    put(bytes: Uint8Array, options?: ContentPutOptions): Promise<BlobReference>
+    put(bytes: Uint8Array, options?: LogContentPutOptions): Promise<BlobReference>
     get(target: BlobReference | string, options?: ContentGetOptions): Promise<Uint8Array | null>
     has(target: BlobReference | string): Promise<boolean>
     pin(target: BlobReference | string): Promise<void>
@@ -752,7 +754,9 @@ export interface RemoteLogApplication {
    */
   /** Fetch while the owner's session is idle (`LogApplicationSession.prefetch`); cancelled with the client. */
   prefetchWasiDescriptor(target: Parameters<LogApplicationSession['prefetchWasiDescriptor']>[0]): IdleHandle
-  prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' }): IdleHandle
+  prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' | 'explicit' | 'active' }): IdleHandle
+  /** Pre-spawn the owner's WASI run-lane Worker when configured (`LogApplicationSession.warmCompute`). */
+  warmCompute(): Promise<boolean>
   readonly demand: {
     observe(target: DemandTarget): Promise<RemoteDemandLease>
     act(target: DemandTarget): Promise<RemoteDemandLease>
@@ -1349,6 +1353,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     },
     prefetch: (target, prefetchOptions) => remotePrefetch('prefetch', target, prefetchOptions),
     prefetchWasiDescriptor: target => remotePrefetch('prefetch.wasi', target),
+    warmCompute: () => call<boolean>('compute.warm'),
     demand: {
       observe: async target => remoteLease(await call<WireLease>('demand.observe', target)),
       act: async target => remoteLease(await call<WireLease>('demand.act', target)),

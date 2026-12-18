@@ -82,7 +82,7 @@
   {
     "id": "lazy-paused-view-derives",
     "source": "packages/peer-session/src/live-view.ts",
-    "find": "const changed = (): void => { if (paused) missed = true; else invalidate() }",
+    "find": "const changed = (): void => { if (isPaused()) missed = true; else invalidate() }",
     "replace": "const changed = (): void => { invalidate() }",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads"
@@ -722,16 +722,16 @@
   {
     "id": "lazy-shared-root-not-held",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "((await this.#getCommitted<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null || await this.#sharedWhole(hash)) ? hash : null,",
-    "replace": "((await this.#getCommitted<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) ? hash : null,",
+    "find": "        return (await this.#sharedWhole(hash)) ? hash : null",
+    "replace": "        return null",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },
   {
     "id": "lazy-shared-declared-walked",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "            return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }",
-    "replace": "            return { hash, status: 'missing' as const }",
+    "find": "          if (held === null) {\n            return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }",
+    "replace": "          if (held === null) {\n            return { hash, status: 'missing' as const }",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },

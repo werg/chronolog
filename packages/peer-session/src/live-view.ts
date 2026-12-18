@@ -73,6 +73,17 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
     readonly profileId?: string
     /** Caller-supplied sync or async snapshot storage; replaces the IndexedDB default. */
     readonly storage?: LiveViewSnapshotStorage
+    /**
+     * Automatically pause re-derivation while the browser document is hidden and perform one
+     * coalesced catch-up when it becomes visible again. Defaults to `false`.
+     */
+    readonly pauseWhenHidden?: boolean
+    /** Optional document/visibility source for `pauseWhenHidden` (defaults to `globalThis.document`). */
+    readonly visibilityDocument?: {
+      readonly hidden?: boolean
+      addEventListener(type: 'visibilitychange', listener: () => void): void
+      removeEventListener(type: 'visibilitychange', listener: () => void): void
+    } | null
   } = {},
 ): LiveView<Value, View['revision'], Status> {
   type Snapshot = LiveViewSnapshot<Value, View['revision']>
@@ -95,9 +106,10 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
     // Chain writes so an older snapshot never lands after a newer one.
     writes = writes.then(() => storage.setItem(persistKey, serialized)).catch(() => { /* quota: best effort */ })
   }
-  let status: Status | null = null, error: unknown = null, closed = false, dirty = false, running = false, paused = false, missed = false
+  let status: Status | null = null, error: unknown = null, closed = false, dirty = false, running = false, manualPaused = false, hiddenPaused = false, missed = false
+  const isPaused = (): boolean => manualPaused || hiddenPaused
   const listeners = new Set<(snapshot: Snapshot) => void>(), waiters = new Set<{ resolve(value: Snapshot): void; reject(error: unknown): void }>()
-  let stopChange: () => void = () => {}, stopStatus: () => void = () => {}
+  let stopChange: () => void = () => {}, stopStatus: () => void = () => {}, stopVisibility: () => void = () => {}
   const notify = (fn: () => void): void => { try { fn() } catch { /* Observers do not control the session. */ } }
   // An explicit refresh may change a local selection without changing the log.
   // Only a read started after that request can satisfy it.
@@ -146,8 +158,8 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   }
   const invalidate = (): void => { dirty = true; missed = false; void run() }
   /** A change: rederive now, or when resumed. */
-  const changed = (): void => { if (paused) missed = true; else invalidate() }
-  const close = (): void => { if (closed) return; closed = true; stopChange(); stopStatus(); options.signal?.removeEventListener('abort', close); for (const waiter of waiters) waiter.reject(new Error('LIVE_VIEW_CLOSED')); waiters.clear(); listeners.clear() }
+  const changed = (): void => { if (isPaused()) missed = true; else invalidate() }
+  const close = (): void => { if (closed) return; closed = true; stopChange(); stopStatus(); stopVisibility(); options.signal?.removeEventListener('abort', close); for (const waiter of waiters) waiter.reject(new Error('LIVE_VIEW_CLOSED')); waiters.clear(); listeners.clear() }
   const ready = (input: { readonly signal?: AbortSignal; readonly timeoutMs?: number } = {}): Promise<Snapshot> => {
     if (closed) return Promise.reject(new Error('LIVE_VIEW_CLOSED')); if (input.signal?.aborted) return Promise.reject(input.signal.reason); if (snapshot !== null && snapshot.stale !== true) return Promise.resolve(snapshot)
     const timeoutMs = input.timeoutMs ?? 30_000
@@ -156,7 +168,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
       const done = (): void => { clearTimeout(timer); input.signal?.removeEventListener('abort', abort); waiters.delete(waiter) }
       const abort = (): void => { done(); reject(input.signal?.reason) }
       const waiter = { resolve(value: Snapshot) { done(); resolve(value) }, reject(failure: unknown) { done(); reject(failure) } }
-      const timer = setTimeout(() => { done(); reject(new Error('LIVE_VIEW_TIMEOUT')) }, timeoutMs); waiters.add(waiter); input.signal?.addEventListener('abort', abort, { once: true }); invalidate()
+      const timer = setTimeout(() => { done(); reject(new Error('LIVE_VIEW_TIMEOUT')) }, timeoutMs); waiters.add(waiter); input.signal?.addEventListener('abort', abort, { once: true }); if (!running) invalidate()
     })
   }
   const watchTopics = options.watchTopics !== undefined && options.watchTopics.length > 0 ? new Set(options.watchTopics) : null
@@ -173,7 +185,22 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
     changed()
   })
   stopStatus = session.onStatus(value => { const prevDb = status?.database, prevPresentation = status?.presentation; status = value; notify(() => options.onStatus?.(value)); if (value.phase === 'closed') close(); else if ((value.database === 'ready' && prevDb !== 'ready') || value.presentation !== prevPresentation) changed() })
-  options.signal?.addEventListener('abort', close, { once: true }); if (options.signal?.aborted) close(); else invalidate()
+  if (options.pauseWhenHidden === true) {
+    const doc = options.visibilityDocument !== undefined
+      ? options.visibilityDocument
+      : (typeof globalThis.document?.addEventListener === 'function' ? globalThis.document : null)
+    if (doc !== null) {
+      hiddenPaused = Boolean(doc.hidden)
+      const onVisibility = (): void => {
+        if (closed) return
+        hiddenPaused = Boolean(doc.hidden)
+        if (!isPaused() && missed) invalidate()
+      }
+      doc.addEventListener('visibilitychange', onVisibility)
+      stopVisibility = () => { doc.removeEventListener('visibilitychange', onVisibility) }
+    }
+  }
+  options.signal?.addEventListener('abort', close, { once: true }); if (options.signal?.aborted) close(); else if (isPaused()) missed = true; else invalidate()
   if (persistKey !== undefined && persistStorage !== undefined && !closed) {
     const paint = (raw: string | null): void => {
       const stale = parsePersistedSnapshot<Value, View['revision']>(raw)
@@ -188,9 +215,9 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
       else void Promise.resolve(pending).then(paint, () => { /* unreadable: no warm paint */ })
     } catch { /* unreadable: no warm paint */ }
   }
-  const pause = (): void => { paused = true }
-  const resume = (): void => { if (!paused) return; paused = false; if (missed) invalidate() }
-  return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return paused }, pause, resume, ready, refresh() { refreshGeneration++; snapshot = null; return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
+  const pause = (): void => { manualPaused = true }
+  const resume = (): void => { if (!manualPaused) return; manualPaused = false; if (!isPaused() && missed) invalidate() }
+  return { get snapshot() { return snapshot }, get status() { return status }, get error() { return error }, get paused() { return isPaused() }, pause, resume, ready, refresh() { refreshGeneration++; snapshot = null; invalidate(); return ready() }, subscribe(listener) { if (closed) throw new Error('LIVE_VIEW_CLOSED'); listeners.add(listener); if (snapshot !== null) notify(() => listener(snapshot!)); return () => { listeners.delete(listener) } }, close }
 }
 
 /** Minimal read-view surface needed by `createTopicReader`. */
@@ -230,6 +257,13 @@ export interface TopicReaderStats {
   hits: number
   /** Number of per-topic query specs executed via `queryMany` / `query`. */
   misses: number
+}
+
+export interface TopicReaderAssembleInfo {
+  /** Spec keys whose cached value changed, was added, or was removed since the previous derive. */
+  readonly changedKeys: ReadonlySet<string>
+  /** Topics associated with any changed, added, or removed spec key since the previous derive. */
+  readonly changedTopics: ReadonlySet<string>
 }
 
 export interface TopicReader<Snapshot, View extends TopicReaderView = LogReadView> {
@@ -277,10 +311,17 @@ function sameQueryInput(a: unknown, b: unknown, depth = 0, budget?: { left: numb
  */
 export function createTopicReader<Snapshot, View extends TopicReaderView = TopicReaderView>(options: {
   readonly queries: (view: View) => readonly TopicQuerySpec[]
-  readonly assemble: (view: View, values: ReadonlyMap<string, unknown>) => Snapshot | Promise<Snapshot>
+  /**
+   * Optional second-stage queries computed from the first-stage values (e.g., an index topic
+   * pointing to dynamically opened entity topics). Executed through the same per-topic revision
+   * cache and bounded `view.queryMany(...)` batching before `assemble`.
+   */
+  readonly followUp?: (view: View, values: ReadonlyMap<string, unknown>) => readonly TopicQuerySpec[]
+  readonly assemble: (view: View, values: ReadonlyMap<string, unknown>, info: TopicReaderAssembleInfo) => Snapshot | Promise<Snapshot>
   readonly localKey?: () => string
 }): TopicReader<Snapshot, View> {
-  const cache = new Map<string, { rev: string; input: unknown; value: unknown }>()
+  const cache = new Map<string, { rev: string; input: unknown; value: unknown; topic: string }>()
+  let lastKeys = new Map<string, { rev: string; topic: string }>()
   let generation = 0
   let lastRootKey: string | null = null
   let lastSnapshot: Snapshot | undefined
@@ -301,86 +342,112 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
     }
 
     const current = ++generation
-    const specs = options.queries(view)
     const topicSet = new Set(view.topics)
     const values = new Map<string, unknown>()
-    const misses: Array<{ readonly key: string; readonly rev: string; readonly spec: TopicQuerySpec }> = []
+    const nextKeys = new Map<string, { rev: string; topic: string }>()
+    const changedKeys = new Set<string>()
+    const changedTopics = new Set<string>()
+    let retry = false
 
-    for (const spec of specs) {
-      const key = spec.key ?? spec.topic
-      const present = topicSet.has(spec.topic)
-      const revision = `${view.bindingsRoot}\0${view.authorityRoot ?? ''}\0${spec.topic}`
-      if (!present && spec.optional === true) {
-        const rev = `missing\0${revision}`
+    const runSpecs = async (specs: readonly TopicQuerySpec[]): Promise<void> => {
+      const misses: Array<{ readonly key: string; readonly rev: string; readonly spec: TopicQuerySpec }> = []
+      for (const spec of specs) {
+        const key = spec.key ?? spec.topic
+        const present = topicSet.has(spec.topic)
+        const revision = `${view.bindingsRoot}\0${view.authorityRoot ?? ''}\0${spec.topic}`
+        if (!present && spec.optional === true) {
+          const rev = `missing\0${revision}`
+          nextKeys.set(key, { rev, topic: spec.topic })
+          const cached = cache.get(key)
+          if (cached !== undefined && cached.rev === rev && sameQueryInput(cached.input, spec.input)) {
+            stats.hits++
+            values.set(key, cached.value)
+            if (lastKeys.get(key)?.rev !== rev) { changedKeys.add(key); changedTopics.add(spec.topic) }
+          } else {
+            const val = Object.hasOwn(spec, 'fallback') ? resolveFallback(spec, new Error(`UNKNOWN_TOPIC:${spec.topic}`)) : undefined
+            if (current === generation) cache.set(key, { rev, input: spec.input, value: val, topic: spec.topic })
+            values.set(key, val)
+            changedKeys.add(key)
+            changedTopics.add(spec.topic)
+          }
+          continue
+        }
+        const lastOp = present ? (view.topicLastOpId(spec.topic) ?? '') : 'missing'
+        const rev = `${revision}\0${lastOp}`
+        nextKeys.set(key, { rev, topic: spec.topic })
         const cached = cache.get(key)
         if (cached !== undefined && cached.rev === rev && sameQueryInput(cached.input, spec.input)) {
           stats.hits++
           values.set(key, cached.value)
+          if (lastKeys.get(key)?.rev !== rev) { changedKeys.add(key); changedTopics.add(spec.topic) }
         } else {
-          const val = Object.hasOwn(spec, 'fallback') ? resolveFallback(spec, new Error(`UNKNOWN_TOPIC:${spec.topic}`)) : undefined
-          if (current === generation) cache.set(key, { rev, input: spec.input, value: val })
-          values.set(key, val)
+          // Reserve insertion order even when later specs hit the cache.
+          values.set(key, undefined)
+          misses.push({ key, rev, spec })
         }
-        continue
       }
-      const lastOp = present ? (view.topicLastOpId(spec.topic) ?? '') : 'missing'
-      const rev = `${revision}\0${lastOp}`
-      const cached = cache.get(key)
-      if (cached !== undefined && cached.rev === rev && sameQueryInput(cached.input, spec.input)) {
-        stats.hits++
-        values.set(key, cached.value)
-      } else {
-        // Reserve insertion order even when later specs hit the cache.
-        values.set(key, undefined)
-        misses.push({ key, rev, spec })
+
+      // Project each bounded batch before fetching the next. Large raw responses
+      // (for example process histories) can then be collected as we go.
+      for (let offset = 0; offset < misses.length; offset += MAX_READ_VIEW_QUERY_MANY) {
+        const batch = misses.length <= MAX_READ_VIEW_QUERY_MANY
+          ? misses : misses.slice(offset, offset + MAX_READ_VIEW_QUERY_MANY)
+        stats.misses += batch.length
+        let results: readonly LogReadViewQueryResult[]
+        if (typeof view.queryMany === 'function') {
+          results = await view.queryMany(batch.map(m => ({ topic: m.spec.topic, input: m.spec.input })))
+        } else {
+          results = await Promise.all(batch.map(async (m): Promise<LogReadViewQueryResult> => {
+            try {
+              return { ok: true, value: await view.query(m.spec.topic, m.spec.input) }
+            } catch (err) {
+              const code = typeof (err as { code?: unknown } | null)?.code === 'string'
+                ? (err as { code: string }).code
+                : 'READ_VIEW_QUERY_ERROR'
+              return { ok: false, code, message: err instanceof Error ? err.message : String(err) }
+            }
+          }))
+        }
+        if (results.length !== batch.length) throw new Error('READ_VIEW_QUERY_COUNT_MISMATCH')
+        for (let i = 0; i < batch.length; i++) {
+          const { key, rev, spec } = batch[i]!
+          const res = results[i]!
+          let val: unknown
+          if (res.ok) {
+            val = spec.project ? spec.project(res.value) : res.value
+          } else if (Object.hasOwn(spec, 'fallback')) {
+            val = resolveFallback(spec, Object.assign(new Error(res.message), { code: res.code }))
+          } else {
+            throw Object.assign(new Error(res.message), { code: res.code })
+          }
+          if (!res.ok && spec.cacheFallback === false) retry = true
+          else if (current === generation) cache.set(key, { rev, input: spec.input, value: val, topic: spec.topic })
+          values.set(key, val)
+          changedKeys.add(key)
+          changedTopics.add(spec.topic)
+        }
       }
     }
 
-    let retry = false
-    // Project each bounded batch before fetching the next. Large raw responses
-    // (for example process histories) can then be collected as we go.
-    for (let offset = 0; offset < misses.length; offset += MAX_READ_VIEW_QUERY_MANY) {
-      const batch = misses.length <= MAX_READ_VIEW_QUERY_MANY
-        ? misses : misses.slice(offset, offset + MAX_READ_VIEW_QUERY_MANY)
-      stats.misses += batch.length
-      let results: readonly LogReadViewQueryResult[]
-      if (typeof view.queryMany === 'function') {
-        results = await view.queryMany(batch.map(m => ({ topic: m.spec.topic, input: m.spec.input })))
-      } else {
-        results = await Promise.all(batch.map(async (m): Promise<LogReadViewQueryResult> => {
-          try {
-            return { ok: true, value: await view.query(m.spec.topic, m.spec.input) }
-          } catch (err) {
-            const code = typeof (err as { code?: unknown } | null)?.code === 'string'
-              ? (err as { code: string }).code
-              : 'READ_VIEW_QUERY_ERROR'
-            return { ok: false, code, message: err instanceof Error ? err.message : String(err) }
-          }
-        }))
-      }
-      if (results.length !== batch.length) throw new Error('READ_VIEW_QUERY_COUNT_MISMATCH')
-      for (let i = 0; i < batch.length; i++) {
-        const { key, rev, spec } = batch[i]!
-        const res = results[i]!
-        let val: unknown
-        if (res.ok) {
-          val = spec.project ? spec.project(res.value) : res.value
-        } else if (Object.hasOwn(spec, 'fallback')) {
-          val = resolveFallback(spec, Object.assign(new Error(res.message), { code: res.code }))
-        } else {
-          throw Object.assign(new Error(res.message), { code: res.code })
-        }
-        if (!res.ok && spec.cacheFallback === false) retry = true
-        else if (current === generation) cache.set(key, { rev, input: spec.input, value: val })
-        values.set(key, val)
+    await runSpecs(options.queries(view))
+    if (options.followUp !== undefined) {
+      const followUpSpecs = options.followUp(view, values)
+      if (followUpSpecs.length > 0) await runSpecs(followUpSpecs)
+    }
+
+    for (const [key, prev] of lastKeys) {
+      if (!nextKeys.has(key)) {
+        changedKeys.add(key)
+        changedTopics.add(prev.topic)
       }
     }
 
     if (current === generation) {
       for (const key of cache.keys()) if (!values.has(key)) cache.delete(key)
+      lastKeys = nextKeys
     }
 
-    const assembled = await options.assemble(view, values)
+    const assembled = await options.assemble(view, values, { changedKeys, changedTopics })
     if (current !== generation || retry) return assembled
     lastRootKey = rootKey
     lastSnapshot = assembled
@@ -393,6 +460,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
     clear(): void {
       generation++
       cache.clear()
+      lastKeys = new Map()
       lastRootKey = null
       lastSnapshot = undefined
       hasLastSnapshot = false

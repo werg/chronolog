@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { createTopicReader, type TopicReaderView } from './live-view.js'
+import { createLiveView, createTopicReader, type TopicReaderView } from './live-view.js'
 import { MAX_READ_VIEW_QUERY_MANY, type LogReadViewQuery, type LogReadViewQueryResult } from './log-application.js'
 import { connectLogApplication, serveLogApplication } from './log-owner.js'
 import { openMessages } from './log-ux.fixture.js'
@@ -273,6 +273,152 @@ describe('createTopicReader', () => {
     const s4 = await reader.derive(v4)
     expect(batches).toEqual([['wm', 'proc/a', 'flaky'], ['proc/a', 'proc/b'], ['proc/b']])
     expect(s4.procs).toContainEqual(['proc:proc/b', { pid: 'b', step: 99 }])
+  })
+
+  it('supports staged followUp queries and reports changedKeys / changedTopics natively', async () => {
+    const batches: string[][] = []
+    const reader = createTopicReader({
+      queries: () => [{ topic: 'index' }],
+      followUp: (_view, values) => {
+        const active = (values.get('index') as { active: string[] } | undefined)?.active ?? []
+        return active.map(topic => ({ topic, key: `item:${topic}` }))
+      },
+      assemble: (_view, values, { changedKeys, changedTopics }) => ({
+        index: values.get('index'),
+        items: Object.fromEntries([...values.entries()].filter(([k]) => k.startsWith('item:'))),
+        changedKeys: [...changedKeys].sort(),
+        changedTopics: [...changedTopics].sort(),
+      }),
+    })
+
+    const s1 = await reader.derive(mockView({
+      stateRoot: 'r1',
+      topics: {
+        index: { lastOp: 'i1', value: { active: ['doc/a', 'doc/b'] } },
+        'doc/a': { lastOp: 'a1', value: 'A1' },
+        'doc/b': { lastOp: 'b1', value: 'B1' },
+        'doc/dormant': { lastOp: 'd1', value: 'NEVER_READ' },
+      },
+      onQueryMany: reqs => batches.push(reqs.map(r => r.topic)),
+    }))
+    expect(batches).toEqual([['index'], ['doc/a', 'doc/b']])
+    expect(s1.changedKeys).toEqual(['index', 'item:doc/a', 'item:doc/b'])
+    expect(s1.changedTopics).toEqual(['doc/a', 'doc/b', 'index'])
+
+    // Only doc/b advances: index and doc/a stay cached
+    const s2 = await reader.derive(mockView({
+      stateRoot: 'r2',
+      topics: {
+        index: { lastOp: 'i1', value: { active: ['doc/a', 'doc/b'] } },
+        'doc/a': { lastOp: 'a1', value: 'A1' },
+        'doc/b': { lastOp: 'b2', value: 'B2' },
+        'doc/dormant': { lastOp: 'd1', value: 'NEVER_READ' },
+      },
+      onQueryMany: reqs => batches.push(reqs.map(r => r.topic)),
+    }))
+    expect(batches).toEqual([['index'], ['doc/a', 'doc/b'], ['doc/b']])
+    expect(s2.changedKeys).toEqual(['item:doc/b'])
+    expect(s2.changedTopics).toEqual(['doc/b'])
+
+    // doc/b is closed from index: reported in changedKeys / changedTopics and pruned
+    const s3 = await reader.derive(mockView({
+      stateRoot: 'r3',
+      topics: {
+        index: { lastOp: 'i2', value: { active: ['doc/a'] } },
+        'doc/a': { lastOp: 'a1', value: 'A1' },
+        'doc/b': { lastOp: 'b2', value: 'B2' },
+      },
+      onQueryMany: reqs => batches.push(reqs.map(r => r.topic)),
+    }))
+    expect(batches).toEqual([['index'], ['doc/a', 'doc/b'], ['doc/b'], ['index']])
+    expect(s3.changedKeys).toEqual(['index', 'item:doc/b'])
+    expect(s3.changedTopics).toEqual(['doc/b', 'index'])
+  })
+})
+
+describe('createLiveView pauseWhenHidden', () => {
+  it('pauses re-derives while hidden and coalesces into one catch-up on visibility return', async () => {
+    let rev = 1
+    let hidden = false
+    const changeListeners = new Set<(c: { kind: string }) => void>()
+    const visListeners = new Set<() => void>()
+    let derives = 0
+    const view = createLiveView(
+      {
+        readView: async () => ({ revision: { digest: `r${rev}` }, release() {} }),
+        onChange: fn => { changeListeners.add(fn); return () => changeListeners.delete(fn) },
+        onStatus: () => () => {},
+      },
+      () => { derives++; return rev },
+      {
+        pauseWhenHidden: true,
+        visibilityDocument: {
+          get hidden() { return hidden },
+          addEventListener: (_t, fn) => { visListeners.add(fn) },
+          removeEventListener: (_t, fn) => { visListeners.delete(fn) },
+        },
+      },
+    )
+    try {
+      expect((await view.ready()).value).toBe(1)
+      expect(derives).toBe(1)
+
+      hidden = true
+      for (const fn of visListeners) fn()
+      expect(view.paused).toBe(true)
+
+      rev = 2
+      for (const fn of changeListeners) fn({ kind: 'materialized' })
+      rev = 3
+      for (const fn of changeListeners) fn({ kind: 'materialized' })
+      await new Promise(r => setTimeout(r, 15))
+      expect(derives).toBe(1)
+
+      // Manual pause remains active even if visibility returns
+      view.pause()
+      hidden = false
+      for (const fn of visListeners) fn()
+      await new Promise(r => setTimeout(r, 15))
+      expect(view.paused).toBe(true)
+      expect(derives).toBe(1)
+
+      view.resume()
+      await new Promise(r => setTimeout(r, 15))
+      expect(view.paused).toBe(false)
+      expect(derives).toBe(2)
+      expect(view.snapshot?.value).toBe(3)
+    } finally {
+      view.close()
+      expect(visListeners.size).toBe(0)
+    }
+  })
+})
+
+describe('domain content visibility, warmCompute, and explicit prefetch priority', () => {
+  it('infers public/private content visibility from genesis domains and proxies warmCompute through LogOwner', async () => {
+    const { session } = await openMessages()
+    expect(session.content.visibilityFor('app')).toBe('public')
+    expect(session.content.visibilityFor()).toBe('public')
+    const ref = await session.content.put(new Uint8Array([1, 2, 3]), { domain: 'app', publish: 'background' })
+    expect(ref.profile).toBe('chronolog-blob-v2')
+    expect(await session.warmCompute()).toBe(false)
+
+    const channel = new MessageChannel()
+    const stop = serveLogApplication(session, channel.port1)
+    const remote = await connectLogApplication(channel.port2)
+    try {
+      expect(await remote.warmCompute()).toBe(false)
+      const remoteRef = await remote.content.put(new Uint8Array([4, 5, 6]), { domain: 'app', publish: 'background' })
+      expect(remoteRef.profile).toBe('chronolog-blob-v2')
+      const handle = remote.prefetch({ topic: 'messages' }, { priority: 'active' })
+      handle.cancel()
+    } finally {
+      remote.close()
+      stop()
+      channel.port1.close()
+      channel.port2.close()
+      await session.close()
+    }
   })
 })
 

@@ -1024,9 +1024,19 @@ export interface LogContentGetOptions extends ContentGetOptions {
   readonly length?: number
 }
 
+export interface LogContentPutOptions extends ContentPutOptions {
+  /**
+   * Optional domain whose privacy determines default `visibility` (`'public'` vs `'private'`)
+   * when `visibility` is omitted. Defaults to the log's default domain when `visibility` is omitted.
+   */
+  readonly domain?: string
+}
+
 /** Content of a log: put here and on the log service (ciphertext for private content), read from either. */
 export interface LogContent {
-  put(input: ContentPutInput, options?: ContentPutOptions): Promise<BlobReference>
+  put(input: ContentPutInput, options?: LogContentPutOptions): Promise<BlobReference>
+  /** Resolve the default content visibility (`'public'` | `'private'`) for `domain` (or the default domain). */
+  visibilityFor(domain?: string): 'public' | 'private'
   /**
    * The bytes of public or private content. With `offset` or `length` (public blobs only), just
    * those bytes, fetching only the nodes on their path: a file's header costs a few small nodes,
@@ -1175,9 +1185,21 @@ export class LogApplicationSession {
         this.#emitStatus()
       }
     }
+    const visibilityFor = (domain?: string): 'public' | 'private' => {
+      const target = (domain !== undefined && domain.length > 0
+        ? options.genesis.domains.find(d => d.domain === domain)
+        : undefined)
+        ?? options.genesis.domains.find(d => d.isDefaultDomain)
+        ?? options.genesis.domains[0]
+      return domainLabel(target) === 'public' ? 'public' : 'private'
+    }
     this.content = {
+      visibilityFor,
       put: async (input, putOptions) => {
-        const ref = await store.put(input, putOptions)
+        const resolved = putOptions?.visibility === undefined && putOptions?.domain !== undefined
+          ? { ...putOptions, visibility: visibilityFor(putOptions.domain) }
+          : putOptions
+        const ref = await store.put(input, resolved)
         if (putOptions?.publish === 'background') {
           void publish(rootOf(ref))
         } else {
@@ -1705,8 +1727,19 @@ export class LogApplicationSession {
    * within its budget (`LogSession.prefetch`, docs/LAZY_MEMORY.md#idle-prefetch): references, or a
    * topic's next resumes and latest content. Only what the device holds changes.
    */
-  prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' }): IdleHandle {
+  prefetch(target: readonly string[] | { readonly topic: string }, options?: { readonly priority?: 'idle' | 'explicit' | 'active' }): IdleHandle {
     return this.session.prefetch(target, options)
+  }
+
+  /**
+   * Pre-spawn the session's WASI run-lane Worker (when configured via `derive.runLane`) without
+   * running a command or acquiring a domain lock. Returns `true` when a warmable run lane was warmed.
+   */
+  async warmCompute(): Promise<boolean> {
+    const lane = this.#openOptions.derive?.runLane as { warm?(): Promise<void> | void } | undefined
+    if (typeof lane?.warm !== 'function') return false
+    await lane.warm()
+    return true
   }
 
   /**

@@ -1722,8 +1722,8 @@
   {
     "id": "peers-bounded-round-small-split",
     "source": "packages/peer-session/src/content-fetch.ts",
-    "find": "Math.floor(missing.length / CONTENT_FETCH_PART_NODES)",
-    "replace": "missing.length",
+    "find": "  if (missing.length <= CONTENT_FETCH_PART_NODES) return [[...missing]]",
+    "replace": "  if (missing.length <= 1) return [[...missing]]\n  return missing.map(h => [h])",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library's files"
   },

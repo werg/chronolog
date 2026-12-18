@@ -1237,6 +1237,7 @@ export class LogSession {
   readonly #invalidEntries: InvalidLogEntry[] = []
   readonly #settledHistory = new Map<string, SettledCommandRecord[]>() // domain -> ordered settled commands with exact links
   readonly #settledFactIds = new Map<string, Set<string>>() // domain -> O(1) settled factId set
+  readonly #warmFoldTopics = new Set<string>() // topics with prior fold content fetches (warm CoW deltas)
   /**
    * Per domain, what the live engine folded: the first `settledCount` records of `settled`, then
    * `provisional` in fold order. Never changed in place (a snapshot keeps it): a settled record
@@ -2374,9 +2375,11 @@ export class LogSession {
    * next, by their claimers' advice, and the content its latest facts name). Only what the store
    * holds changes. A no-op when idle prefetch is off; held back while the user saves data.
    */
-  prefetch(target: readonly string[] | { readonly topic: string }, options: { readonly priority?: 'idle' } = {}): IdleHandle {
+  prefetch(target: readonly string[] | { readonly topic: string }, options: { readonly priority?: 'idle' | 'explicit' | 'active' } = {}): IdleHandle {
     this.#assertOpen()
-    if (options.priority !== undefined && options.priority !== 'idle') throw new Error('PREFETCH_PRIORITY_INVALID')
+    if (options.priority !== undefined && options.priority !== 'idle' && options.priority !== 'explicit' && options.priority !== 'active') {
+      throw new Error('PREFETCH_PRIORITY_INVALID')
+    }
     const idle = this.#idle
     if (idle === null) return { cancel: () => {}, onRelease: listener => listener() }
     let hashes: string[]
@@ -2393,8 +2396,9 @@ export class LogSession {
       hashes = [...this.#recentContent.get(topic) ?? []].reverse()
       advice = this.#recentAdvice.get(topic)
     }
+    const queuePriority = options.priority === 'active' ? 'active' : 'explicit'
     const key = `explicit:${Array.isArray(target) ? hashes.join(',') : `topic:${(target as { topic: string }).topic}`}`
-    return idle.enqueue({ key, priority: 'explicit', run: async fetch => {
+    return idle.enqueue({ key, priority: queuePriority, run: async fetch => {
       if (advice !== undefined) await advice.table.prefetchAdvised(advice.hotPages, h => fetch(h, { links: false }))
       for (const h of hashes) await fetch([h])
     } })
@@ -2440,7 +2444,7 @@ export class LogSession {
     readonly descriptorRef: string
     readonly driveRoot?: string | null
     readonly driveDirs?: readonly string[]
-    readonly priority?: 'idle' | 'explicit'
+    readonly priority?: 'idle' | 'explicit' | 'active'
   }): IdleHandle {
     this.#assertOpen()
     const idle = this.#idle
@@ -2451,7 +2455,7 @@ export class LogSession {
       ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.driveRoot)?.[1] ?? null)
       : null
     const driveDirs = driveHash === null ? [] : [...new Set(target.driveDirs ?? ['/'])].sort()
-    const priority = target.priority === 'idle' ? 'programs' : 'explicit'
+    const priority = target.priority === 'active' ? 'active' : target.priority === 'idle' ? 'programs' : 'explicit'
     return idle.enqueue({
       key: `wasi-desc:${h}:${driveHash ?? ''}:${JSON.stringify(driveDirs)}`,
       priority,
@@ -2649,15 +2653,18 @@ export class LogSession {
         let dropped = false
         const uncached: { readonly index: number; readonly hash: string; readonly body: Uint8Array }[] = []
         const cachedNodes = new Map<number, { readonly links: readonly string[] }>()
-        for (const [at, n] of got.nodes.entries()) {
-          if (!requested.has(n.hash)) {
-            const held = await cas.get(n.hash, 'public')
+        if (roundHits > 0) {
+          const checks = await Promise.all(got.nodes.map(n => requested.has(n.hash) ? Promise.resolve(null) : cas.get(n.hash, 'public')))
+          for (const [at, n] of got.nodes.entries()) {
+            const held = checks[at] ?? null
             if (held !== null) {
               cachedNodes.set(at, held)
               continue
             }
+            uncached.push({ index: at, hash: n.hash, body: n.encoded })
           }
-          uncached.push({ index: at, hash: n.hash, body: n.encoded })
+        } else {
+          for (const [at, n] of got.nodes.entries()) uncached.push({ index: at, hash: n.hash, body: n.encoded })
         }
         // Every uncached node of the answer inflated, then hashed in one batch (WebCrypto in a browser)
         const plainList = uncached.length > 0
@@ -3545,9 +3552,9 @@ export class LogSession {
     // A scratchpad reads its parent's content, but every fill (read-ahead included) goes into its
     // own disposable overlay; closing it cancels the requests still out.
     const cas = scratch?.cas ?? this.#modulePrograms?.options.cas
-    const fetch = (hashes: readonly string[]) => scratch
-      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal, closure: 'adaptive' })
-      : cas ? this.#fetchContentInto(cas, hashes, { closure: 'adaptive' }) : Promise.resolve(0)
+    const fetch = (hashes: readonly string[], adaptive: boolean) => scratch
+      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal, ...(adaptive ? { closure: 'adaptive' as const } : {}) })
+      : cas ? this.#fetchContentInto(cas, hashes, adaptive ? { closure: 'adaptive' as const } : undefined) : Promise.resolve(0)
     let windows = engine.label === 'public' ? READ_AHEAD_WINDOWS : 0
     const outcomes: CommandOutcomeRecord[] = []
     let done = 0
@@ -3640,7 +3647,16 @@ export class LogSession {
               windows = 0 // Never let an unavailable neighbour block a required read.
             }
           }
-          if (await fetch(fresh).then(() => true, () => false)) continue
+          const faultFact = params.facts[done]
+          const faultTopics = faultFact
+            ? [...new Set(faultFact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : []))]
+            : []
+          const topicKeys = faultTopics.length > 0 ? faultTopics : [engine.label]
+          const adaptive = topicKeys.some(k => this.#warmFoldTopics.has(k))
+          if (await fetch(fresh, adaptive).then(() => true, () => false)) {
+            if (scratch === undefined) for (const k of topicKeys) this.#warmFoldTopics.add(k)
+            continue
+          }
         }
         throw new FoldInterruptedError({
           reason: err.reason,
