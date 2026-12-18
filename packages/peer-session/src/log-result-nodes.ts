@@ -2,9 +2,10 @@ import { declaredContent } from './log-programs.js'
 import type { SignedFact } from '@chronolog/kernel'
 import { casNodeHashMatches, contentResourceHashes, decodeCasNode, encodeCasNode, type ContentAddressedStore } from '@chronolog/records'
 
-// Live evidence only. Do not traverse checkpoint trees or fault pages into the sender.
-export const RESULT_BYTES = 128 * 1024
-export const RESULT_COUNT = 64
+// Live evidence & small CoW diffs (e.g. interactive Wasm/CPython step pages) riding inline over
+// WebRTC PeerFactLink (well within PEER_FACT_MAX_MESSAGE_BYTES = 1 MiB).
+export const RESULT_BYTES = 512 * 1024
+export const RESULT_COUNT = 192
 /** Bounds for inline public CAS diffs riding on a live `$log` change notice (fits inside signal frame budget). */
 export const NOTICE_RESULT_BYTES = 40 * 1024
 export const NOTICE_RESULT_COUNT = 32

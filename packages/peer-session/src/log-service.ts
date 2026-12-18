@@ -62,6 +62,8 @@ export type { LogAuthorityCache, LogServiceOptions }
 export {
   LOG_SERVICE_METHODS,
   LogService,
+  composeSharedContentSources,
+  parentLogSharedContentSource,
   createLogAuthorityCache,
   activateForeignImport,
   addGroupPseudonyms,

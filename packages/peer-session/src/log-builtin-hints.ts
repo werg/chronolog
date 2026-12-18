@@ -109,7 +109,11 @@ export class LogBuiltinHints {
   /** The service's boot answer: its explicit hint, and the vm topics its tail writes to. */
   bootAnswer(response: BootResponse): void {
     if (this.#off) return
-    if (response.prefetch !== undefined) this.#o.builtins.prefetch(response.prefetch, 'explicit')
+    // When the caller explicitly passed a `prefetch` list (including `[]` to suppress eager
+    // startup downloads in focused mode), do not let server-wide boot hints override it.
+    if (response.prefetch !== undefined && !Array.isArray(this.#o.prefetch)) {
+      this.#o.builtins.prefetch(response.prefetch, 'explicit')
+    }
     for (const entries of Object.values(response.deltaEntries)) {
       for (const entry of entries) {
         const fact = entry.publicFact === undefined ? undefined : importedFactOf(entry.publicFact) ?? entry.publicFact

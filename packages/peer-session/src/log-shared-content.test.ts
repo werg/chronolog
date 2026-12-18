@@ -571,3 +571,61 @@ it('streams a peer-held multi-level tree directly over peer links after the firs
     expect(linked.violations).toEqual([])
   } finally { linked.stop() }
 }, 30000)
+
+it('uses holdsManyWhole in one batched call on SharedContentSource when available', async () => {
+  const shared = await sharedImage()
+  const { img } = shared
+  const batchCalls: string[][] = []
+  const singleCalls: string[] = []
+  const source = {
+    store: shared.source.store,
+    holdsWhole: async (hash: string) => { singleCalls.push(hash); return shared.source.holdsWhole(hash) },
+    holdsManyWhole: async (hashes: readonly string[]) => {
+      batchCalls.push([...hashes])
+      return Promise.all(hashes.map(h => shared.source.holdsWhole(h)))
+    },
+  }
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), sharedContent: source })
+  const owner = createLogIdentity()
+  const genesis = await page(host, owner)
+  const missing = '00'.repeat(32)
+  const res = await host.holdsContent(genesis.logId, [img.root, missing, img.nano])
+  expect(res.held).toEqual([img.root, img.nano])
+  expect(batchCalls).toEqual([[img.root, missing, img.nano]])
+  expect(singleCalls).toEqual([])
+})
+
+it('composeSharedContentSources + parentLogSharedContentSource exposes a public parent log CAS read-through to a forked child log', async () => {
+  const { composeSharedContentSources, parentLogSharedContentSource } = await import('./log-service.js')
+  const shared = await sharedImage()
+  const parentStore = new MemoryBytesStore()
+  const parentCas = new MemoryBytesStore()
+  const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore, casStore: parentCas })
+  const owner = createLogIdentity()
+  const parentGenesis = await page(parentHost, owner)
+  const writer = await device(parentHost, parentGenesis, owner, traffic())
+  const leaf = await writer.cas.put(utf8('warm-cpython-page'), [], 'public')
+  const ckpt = await writer.cas.put(utf8('warm-cpython-ckpt'), [leaf], 'public')
+  await writer.session.publishContent([ckpt])
+
+  const childSource = composeSharedContentSources([
+    shared.source,
+    parentLogSharedContentSource({ logId: parentGenesis.logId, casStore: parentCas }),
+  ])
+  const childHost = new LogService({
+    identity: createLogIdentity(),
+    store: new MemoryBytesStore(),
+    casStore: new MemoryBytesStore(),
+    sharedContent: childSource,
+  })
+  const childGenesis = await page(childHost, owner)
+  // Child reports both admitted shared image AND parent-published checkpoint as held whole!
+  const missing = '11'.repeat(32)
+  expect((await childHost.holdsContent(childGenesis.logId, [shared.img.root, ckpt, missing])).held).toEqual([shared.img.root, ckpt])
+  // Child serves parent's checkpoint closure directly without copying bytes into childCas!
+  const got = await childHost.getContent(childGenesis.logId, [ckpt], { closure: true })
+  expect(got.absent).toEqual([])
+  expect(got.nodes.map(n => n.hash).sort()).toEqual([ckpt, leaf].sort())
+  // Non-public keys are never exposed through parentLogSharedContentSource
+  expect(await childSource.store.get(`log/${parentGenesis.logId}/meta`)).toBeNull()
+})

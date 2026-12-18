@@ -4177,6 +4177,12 @@ export class LogApplicationSession {
    */
   async sync(): Promise<void> {
     await this.session.flushDeferredFolds()
+    // If open()'s initial boot sync is already in flight and no new local writes arrived since,
+    // await it directly instead of queueing a redundant second full pullAfter cycle.
+    if (this.#syncing !== null && this.#bootCycleRunning && this.session.pendingCount === 0) {
+      while (this.#syncing !== null) await this.#syncing
+      return
+    }
     await this.#cycle()
     while (this.#syncing !== null) await this.#syncing
   }
@@ -4196,6 +4202,7 @@ export class LogApplicationSession {
   }
 
   #needsBoot = true
+  #bootCycleRunning = false
 
   /** Run a sync cycle now, or once more after the one running. */
   #cycle(): Promise<void> {
@@ -4212,8 +4219,10 @@ export class LogApplicationSession {
     // `STALE_BASE_REBOOT_MS`, until one replaces it
     const boot = this.#needsBoot || this.#checkpointDue() ||
       (this.session.staleCheckpointBases().length > 0 && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)
+    this.#bootCycleRunning = boot && this.#needsBoot
     this.#syncing = this.#runSync(boot).finally(async () => {
       while (this.#foregroundPush !== null) await this.#foregroundPush
+      this.#bootCycleRunning = false
       this.#syncing = null
       if (this.#closed) return
       this.#scheduleAnchorDue()

@@ -396,6 +396,8 @@ export {
   type LogServiceOptions,
   createLogAuthorityCache,
   type LogAuthorityCache,
+  composeSharedContentSources,
+  parentLogSharedContentSource,
   type SharedContentSource,
 } from './log-service-runtime.js'
 export {
@@ -3143,8 +3145,8 @@ export class LogSession {
     if (cas === undefined || !this.host) return { kind: 'none' }
     const roots = await unpublishedDeclaredRoots(this.#authoringAccess, facts)
     if (roots.length === 0) return { kind: 'none' }
-    const MAX_INLINE_NODES = 64
-    const MAX_INLINE_BYTES = 256 * 1024
+    const MAX_INLINE_NODES = 256
+    const MAX_INLINE_BYTES = 512 * 1024
     const order: string[] = []
     const seen = new Set<string>()
     for (const r of roots) if (!this.#hostHolds.has(r) && !seen.has(r)) { seen.add(r); order.push(r) }

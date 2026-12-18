@@ -230,6 +230,121 @@ export interface SharedContentSource {
    * nodes a log lacks; it should answer from an index, never by walking the graph.
    */
   holdsWhole(hash: string): Promise<boolean>
+  /**
+   * Optional batched form of `holdsWhole`: returns a boolean per hash in the same order, avoiding
+   * repeated per-hash index/R2 checks on 256-hash `holdsContent` probes.
+   */
+  holdsManyWhole?(hashes: readonly string[]): Promise<readonly boolean[]>
+}
+
+const readOnlySharedWrite = (): Promise<never> => Promise.reject(new Error('SHARED_CONTENT_READ_ONLY'))
+
+/**
+ * Expose a public parent log's CAS store as a read-only `SharedContentSource` for its forked
+ * child logs on the same host. Only reads `cas/pub/<hash>` nodes and complete-subgraph flags
+ * (`state === 2`), so forked child logs inherit immutable public content (OS images, warm process
+ * templates, VFS trees) with zero browser download/re-upload.
+ */
+export function parentLogSharedContentSource(params: {
+  readonly logId: string
+  readonly casStore: BytesStore
+}): SharedContentSource {
+  const { logId, casStore } = params
+  const isPubCasKey = (key: string): boolean => key.startsWith('cas/pub/')
+  const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
+    if (hashes.length === 0) return []
+    const keys = hashes.map(h => LogStoreKeys.content(logId, h))
+    const raws = casStore.getMany
+      ? await casStore.getMany(keys)
+      : await Promise.all(keys.map(k => casStore.get(k)))
+    return raws.map(raw => raw !== null && decodeRecord<number>(raw) === 2)
+  }
+  return {
+    store: {
+      get: key => (isPubCasKey(key) ? casStore.get(key) : Promise.resolve(null)),
+      getMany: async keys => {
+        const pubIndices: number[] = []
+        const pubKeys: string[] = []
+        for (let i = 0; i < keys.length; i++) {
+          const k = keys[i]!
+          if (isPubCasKey(k)) { pubIndices.push(i); pubKeys.push(k) }
+        }
+        const out = new Array<Uint8Array | null>(keys.length).fill(null)
+        if (pubKeys.length === 0) return out
+        const got = casStore.getMany
+          ? await casStore.getMany(pubKeys)
+          : await Promise.all(pubKeys.map(k => casStore.get(k)))
+        for (let i = 0; i < pubIndices.length; i++) out[pubIndices[i]!] = got[i] ?? null
+        return out
+      },
+      put: readOnlySharedWrite,
+      delete: readOnlySharedWrite,
+    },
+    holdsWhole: async hash => (await holdsManyWhole([hash]))[0] ?? false,
+    holdsManyWhole,
+  }
+}
+
+/**
+ * Chain multiple read-only `SharedContentSource`s in priority order (e.g. host-wide admitted image
+ * packs first, then public ancestor log CAS stores for same-host forks).
+ */
+export function composeSharedContentSources(sources: readonly SharedContentSource[]): SharedContentSource {
+  if (sources.length === 1) return sources[0]!
+  const holdsManyWhole = async (hashes: readonly string[]): Promise<readonly boolean[]> => {
+    const out = new Array<boolean>(hashes.length).fill(false)
+    if (hashes.length === 0 || sources.length === 0) return out
+    let pending = hashes.map((_, i) => i)
+    for (const src of sources) {
+      if (pending.length === 0) break
+      const asked = pending.map(i => hashes[i]!)
+      const flags = src.holdsManyWhole !== undefined
+        ? await src.holdsManyWhole(asked)
+        : await Promise.all(asked.map(h => src.holdsWhole(h)))
+      const next: number[] = []
+      for (let j = 0; j < pending.length; j++) {
+        if (flags[j]) out[pending[j]!] = true
+        else next.push(pending[j]!)
+      }
+      pending = next
+    }
+    return out
+  }
+  return {
+    store: {
+      get: async key => {
+        for (const src of sources) {
+          const got = await src.store.get(key)
+          if (got !== null) return got
+        }
+        return null
+      },
+      getMany: async keys => {
+        const out = new Array<Uint8Array | null>(keys.length).fill(null)
+        if (keys.length === 0 || sources.length === 0) return out
+        let pending = keys.map((_, i) => i)
+        for (const src of sources) {
+          if (pending.length === 0) break
+          const asked = pending.map(i => keys[i]!)
+          const got = src.store.getMany
+            ? await src.store.getMany(asked)
+            : await Promise.all(asked.map(k => src.store.get(k)))
+          const next: number[] = []
+          for (let j = 0; j < pending.length; j++) {
+            const val = got[j] ?? null
+            if (val !== null) out[pending[j]!] = val
+            else next.push(pending[j]!)
+          }
+          pending = next
+        }
+        return out
+      },
+      put: readOnlySharedWrite,
+      delete: readOnlySharedWrite,
+    },
+    holdsWhole: async hash => (await holdsManyWhole([hash]))[0] ?? false,
+    holdsManyWhole,
+  }
 }
 
 const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
@@ -270,7 +385,11 @@ export class LogService {
   readonly #casStore: BytesStore
   readonly cas: ContentAddressedStore
   /** Content shared beyond one log (`LogServiceOptions.sharedContent`): read through, never written. */
-  readonly #shared: { readonly cas: ContentAddressedStore; readonly holdsWhole: (hash: string) => Promise<boolean> } | null
+  readonly #shared: {
+    readonly cas: ContentAddressedStore
+    readonly holdsWhole: (hash: string) => Promise<boolean>
+    readonly holdsManyWhole?: (hashes: readonly string[]) => Promise<readonly boolean[]>
+  } | null
   readonly #authorityCache: LogAuthorityCache | null
 
   /** Logs loaded from the store, by id. */
@@ -311,7 +430,11 @@ export class LogService {
     }
     this.cas = new ContentAddressedStore({ store: this.#casStore })
     const shared = options?.sharedContent
-    this.#shared = shared === undefined ? null : { cas: new ContentAddressedStore({ store: shared.store }), holdsWhole: hash => shared.holdsWhole(hash) }
+    this.#shared = shared === undefined ? null : {
+      cas: new ContentAddressedStore({ store: shared.store }),
+      holdsWhole: hash => shared.holdsWhole(hash),
+      ...(shared.holdsManyWhole !== undefined ? { holdsManyWhole: (hashes: readonly string[]) => shared.holdsManyWhole!(hashes) } : {}),
+    }
     this.#authorityCache = options?.authorityCache ?? null
   }
 
@@ -3494,13 +3617,23 @@ export class LogService {
       const rawStates = this.#casStore.getMany
         ? await this.#casStore.getMany(keys)
         : await Promise.all(keys.map(k => this.#casStore.get(k)))
-      const results = await Promise.all(unique.map(async (hash, i) => {
+      const held: string[] = []
+      const unheld: string[] = []
+      for (let i = 0; i < unique.length; i++) {
+        const hash = unique[i]!
         const raw = rawStates[i] ?? null
         const state = raw === null ? null : decodeRecord<number>(raw)
-        if (state === 2) return hash
-        return (await this.#sharedWhole(hash)) ? hash : null
-      }))
-      const held = results.filter((h): h is string => h !== null)
+        if (state === 2) held.push(hash)
+        else unheld.push(hash)
+      }
+      if (this.#shared !== null && unheld.length > 0) {
+        const sharedFlags = this.#shared.holdsManyWhole !== undefined
+          ? await this.#shared.holdsManyWhole(unheld)
+          : await Promise.all(unheld.map(hash => this.#shared!.holdsWhole(hash)))
+        for (let i = 0; i < unheld.length; i++) {
+          if (sharedFlags[i]) held.push(unheld[i]!)
+        }
+      }
       return { held }
     })()
   }

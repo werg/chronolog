@@ -269,4 +269,11 @@ describe('page-log builtin hints', () => {
     const next = await hintsFor({ bindings: [], store })
     expect(next.builtins.state().find(s => s.key === 'chronolog:sqlite')).toMatchObject({ reason: 'recent', phase: 'ready' })
   })
+
+  it('explicit prefetch: [] prevents server bootAnswer.prefetch from eagerly loading builtins', async () => {
+    const empty = await hintsFor({ bindings: [], prefetch: [] })
+    empty.hints.bootAnswer({ deltaEntries: {}, prefetch: ['chronolog:sqlite'] } as unknown as BootResponse)
+    await settle()
+    expect(empty.sqliteLoads()).toBe(0)
+  })
 })

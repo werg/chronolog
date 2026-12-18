@@ -102,6 +102,15 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
       expect(await replayed.query('sum', null)).toEqual(expected)
       expect(replayed.session.getEngine('app').computeStateRoot()).toBe(root)
 
+      // Immediate app.sync() right after open() awaits the in-flight boot cycle without firing redundant pullAfters
+      const pullSpy = vi.spyOn(host, 'pullAfter')
+      const freshNoDup = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { trust: 'none', publishEvery: 0 } })
+      apps.push(freshNoDup)
+      await freshNoDup.sync()
+      expect(pullSpy).not.toHaveBeenCalled()
+      pullSpy.mockRestore()
+      await freshNoDup.close()
+
       // Reopened from its store: its kept fold, no reducer call, the same state
       const before = reduces()
       const warm = await open(reader, store)
