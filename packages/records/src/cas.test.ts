@@ -264,4 +264,71 @@ describe('immutable CAS read budgets and visibility', () => {
     await cas.collectGarbage([])
     await compare([null, null, null])
   })
+
+  it('batches cold reads through store.getMany in <=128-key chunks for getMany, getRawMany, and ensureLoadedMany', async () => {
+    const backing = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store: backing })
+    const pubHashes: string[] = []
+    for (let i = 0; i < 140; i++) {
+      pubHashes.push(await writer.put(new Uint8Array([i & 0xff, (i >> 8) & 0xff]), [], 'public'))
+    }
+    const privHash = await writer.put(new Uint8Array([0xfe, 0xed]), [], 'private')
+
+    const batchSizes: number[] = []
+    let singleGets = 0
+    const spyStore: typeof backing = Object.assign(Object.create(Object.getPrototypeOf(backing)), backing, {
+      get: async (key: string) => { singleGets++; return backing.get(key) },
+      getMany: async (keys: readonly string[]) => {
+        if (keys.length > 128) throw new Error('BYTES_STORE_BATCH_LIMIT')
+        batchSizes.push(keys.length)
+        return Promise.all(keys.map(k => backing.get(k)))
+      },
+    })
+
+    // 1. getMany chunks 140 cold hashes into [128, 12] with zero single get() calls.
+    const reader1 = new ContentAddressedStore({ store: spyStore, maxCacheBytes: 1024 * 1024 })
+    const nodes = await reader1.getMany(pubHashes, 'public', { cache: false })
+    expect(nodes.length).toBe(140)
+    expect(nodes[0]?.bytes).toEqual(new Uint8Array([0, 0]))
+    expect(nodes[139]?.bytes).toEqual(new Uint8Array([139, 0]))
+    expect(singleGets).toBe(0)
+    expect(batchSizes).toEqual([128, 12])
+
+    // 2. getRawMany respects partitions and batches cold misses via store.getMany.
+    batchSizes.length = 0
+    const reader2 = new ContentAddressedStore({ store: spyStore })
+    const raws = await reader2.getRawMany([
+      { hash: pubHashes[0]!, partition: 'public' },
+      { hash: privHash, partition: 'public' },
+      { hash: privHash, partition: 'any' },
+      { hash: pubHashes[1]!, partition: 'any' },
+    ])
+    expect(raws[0]).not.toBeNull()
+    expect(raws[1]).toBeNull()
+    expect(raws[2]).not.toBeNull()
+    expect(raws[3]).not.toBeNull()
+    expect(singleGets).toBe(0)
+    expect(batchSizes).toEqual([3, 1])
+
+    // 3. ensureLoadedMany faults all missing nodes in batched store.getMany calls and retains them.
+    batchSizes.length = 0
+    const reader3 = new ContentAddressedStore({ store: spyStore })
+    const release = reader3.retainReads()
+    try {
+      const ok = await reader3.ensureLoadedMany([pubHashes[5]!, pubHashes[6]!, 'not-a-hash'], 'public')
+      expect(ok).toEqual([true, true, false])
+      expect(reader3.getSyncView(pubHashes[5]!, 'public')?.bytes).toEqual(new Uint8Array([5, 0]))
+      expect(reader3.getSyncView(pubHashes[6]!, 'public')?.bytes).toEqual(new Uint8Array([6, 0]))
+      expect(singleGets).toBe(0)
+      expect(batchSizes).toEqual([2])
+    } finally {
+      release()
+    }
+
+    // 4. Corrupt stored bytes still throw CAS_CORRUPT on batched reads.
+    await backing.put(`cas/pub/${pubHashes[10]!}`, new Uint8Array([1, 2, 3, 4]))
+    const reader4 = new ContentAddressedStore({ store: spyStore })
+    await expect(reader4.getMany([pubHashes[9]!, pubHashes[10]!], 'public')).rejects.toThrow(`CAS_CORRUPT: ${pubHashes[10]!}`)
+    await expect(reader4.getRawMany([{ hash: pubHashes[10]!, partition: 'public' }])).rejects.toThrow(`CAS_CORRUPT: ${pubHashes[10]!}`)
+  })
 })

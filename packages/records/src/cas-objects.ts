@@ -459,23 +459,22 @@ export async function readBlobDag(
   }
   const out = new Uint8Array(tree.bytes)
   let offset = 0
-  const walk = async (nodeHash: string): Promise<void> => {
-    const node = await cas.get(nodeHash, partition)
-    if (node === null) throw new CasMissingNodeError(nodeHash, partition)
-    const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
-    if (sub === null) {
-      if (offset + node.bytes.byteLength > out.byteLength) throw new Error('CAS_BLOB_SIZE_MISMATCH')
-      out.set(node.bytes, offset)
-      offset += node.bytes.byteLength
-      return
-    }
-    for (const child of sub.children) {
-      await walk(child.hash)
+  const walkChildren = async (children: readonly { readonly hash: string }[]): Promise<void> => {
+    const nodes = await cas.getMany(children.map(c => c.hash), partition, { view: true })
+    for (let i = 0; i < children.length; i++) {
+      const node = nodes[i] ?? null
+      if (node === null) throw new CasMissingNodeError(children[i]!.hash, partition)
+      const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
+      if (sub === null) {
+        if (offset + node.bytes.byteLength > out.byteLength) throw new Error('CAS_BLOB_SIZE_MISMATCH')
+        out.set(node.bytes, offset)
+        offset += node.bytes.byteLength
+        continue
+      }
+      await walkChildren(sub.children)
     }
   }
-  for (const child of tree.children) {
-    await walk(child.hash)
-  }
+  await walkChildren(tree.children)
   if (offset !== out.byteLength) throw new Error('CAS_BLOB_INCOMPLETE')
   return out
 }
@@ -588,27 +587,31 @@ async function readCanonicalBlobDag(
   if (depth === 0) throw new Error('CAS_BLOB_CANONICAL_INVALID')
   const out = new Uint8Array(tree.bytes)
   let offset = 0
-  const walk = async (nodeHash: string, expectedBytes: number, height: number, loaded?: typeof root): Promise<void> => {
-    const node = loaded ?? await cas.get(nodeHash, partition)
-    if (node === null) throw new CasMissingNodeError(nodeHash, partition)
-    if (height === 0) {
-      if (node.links.length !== 0 || node.bytes.byteLength !== expectedBytes) throw new Error('CAS_BLOB_CANONICAL_INVALID')
-      out.set(node.bytes, offset)
-      offset += expectedBytes
-      return
-    }
-    const current = loaded === root ? tree : decodeCanonicalBlobBranch(node)
+  const walkChildren = async (
+    current: BlobTreeNode,
+    expectedBytes: number,
+    height: number,
+  ): Promise<void> => {
     const capacity = CAS_BLOB_CHUNK_BYTES * CAS_BLOB_FANOUT ** (height - 1)
     const childCount = Math.ceil(expectedBytes / capacity)
     if (current.bytes !== expectedBytes || current.children.length !== childCount) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+    const nodes = await cas.getMany(current.children.map(c => c.hash), partition, { view: true })
     for (let index = 0; index < childCount; index++) {
       const child = current.children[index]!
       const size = Math.min(capacity, expectedBytes - index * capacity)
       if (child.bytes !== size) throw new Error('CAS_BLOB_CANONICAL_INVALID')
-      await walk(child.hash, size, height - 1)
+      const node = nodes[index] ?? null
+      if (node === null) throw new CasMissingNodeError(child.hash, partition)
+      if (height - 1 === 0) {
+        if (node.links.length !== 0 || node.bytes.byteLength !== size) throw new Error('CAS_BLOB_CANONICAL_INVALID')
+        out.set(node.bytes, offset)
+        offset += size
+      } else {
+        await walkChildren(decodeCanonicalBlobBranch(node), size, height - 1)
+      }
     }
   }
-  await walk(rootHash, tree.bytes, depth, root)
+  await walkChildren(tree, tree.bytes, depth)
   return out
 }
 

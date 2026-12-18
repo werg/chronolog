@@ -1839,6 +1839,10 @@ export class LogSession {
       this.#deferredFoldTimer = null
     }
     this.#deferredFoldDomains.clear()
+    this.#completePublicTrees.clear()
+    this.#completePublicTreesCas = null
+    this.#completePublicTreesEpoch = -1n
+    this.#completePublicTreesIdentity = null
     this.#closing = (async () => {
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
@@ -2636,24 +2640,49 @@ export class LogSession {
     /** Best-effort batch (e.g. read-ahead): store every available node without throwing on unavailable neighbours. */
     readonly bestEffort?: true
   }): Promise<number> {
-    const want = [...new Set(hashes)]
+    const initialRoots = [...new Set(hashes)]
+    const want = [...initialRoots]
     const seen = new Set<string>()
+    const trackComplete = progress?.links !== false && progress?.bestEffort !== true
+    const completeTrees = trackComplete && shown === null ? this.#completeTreesFor(cas) : null
+    const walkedInterior: string[] = []
+    let hadIncomplete = false
     let fetched = 0
     let round = 0
     while (want.length > 0) {
       progress?.signal?.throwIfAborted()
       const todo: string[] = []
       let roundHits = 0
+      const batch: string[] = []
       for (const h of want.splice(0, 4096)) {
         if (seen.has(h)) continue
         seen.add(h)
-        const node = await cas.get(h, 'public')
-        progress?.signal?.throwIfAborted()
-        if (node === null) todo.push(h)
-        else {
+        if (completeTrees !== null && completeTrees.has(h)) {
+          // Refresh LRU recency; the entire transitive subgraph is already locally verified.
+          completeTrees.delete(h)
+          completeTrees.add(h)
           roundHits++
-          shown?.node(h, node.bytes.byteLength, node.links, false)
-          if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
+          continue
+        }
+        batch.push(h)
+      }
+      for (let at = 0; at < batch.length; at += 128) {
+        progress?.signal?.throwIfAborted()
+        const chunk = batch.slice(at, at + 128)
+        const nodes = await cas.getMany(chunk, 'public', { view: true })
+        progress?.signal?.throwIfAborted()
+        for (let i = 0; i < chunk.length; i++) {
+          const h = chunk[i]!
+          const node = nodes[i] ?? null
+          if (node === null) todo.push(h)
+          else {
+            roundHits++
+            shown?.node(h, node.bytes.byteLength, node.links, false)
+            if (progress?.links !== false) {
+              if (node.links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(h)
+              for (const link of node.links) if (!seen.has(link)) want.push(link)
+            }
+          }
         }
       }
       if (todo.length === 0) continue
@@ -2724,10 +2753,23 @@ export class LogSession {
         const uncached: { readonly index: number; readonly hash: string; readonly body: Uint8Array }[] = []
         const cachedNodes = new Map<number, { readonly links: readonly string[] }>()
         if (roundHits > 0) {
-          const checks = await Promise.all(got.nodes.map(n => requested.has(n.hash) ? Promise.resolve(null) : cas.get(n.hash, 'public')))
+          const extraIndices: number[] = []
+          const extraHashes: string[] = []
           for (const [at, n] of got.nodes.entries()) {
-            const held = checks[at] ?? null
-            if (held !== null) {
+            if (!requested.has(n.hash)) {
+              extraIndices.push(at)
+              extraHashes.push(n.hash)
+            }
+          }
+          const checks = extraHashes.length > 0 ? await cas.getMany(extraHashes, 'public', { view: true }) : []
+          const heldByIndex = new Map<number, { readonly links: readonly string[] }>()
+          for (let i = 0; i < extraIndices.length; i++) {
+            const held = checks[i] ?? null
+            if (held !== null) heldByIndex.set(extraIndices[i]!, held)
+          }
+          for (const [at, n] of got.nodes.entries()) {
+            const held = heldByIndex.get(at)
+            if (held !== undefined) {
               cachedNodes.set(at, held)
               continue
             }
@@ -2777,7 +2819,11 @@ export class LogSession {
           progress?.onBytes?.(sliceNodes.reduce((n, node) => n + node.bytes.byteLength, 0))
           fetched += sliceNodes.length
           if (progress?.links !== false) {
-            for (const n of sliceNodes) for (const link of decodeCasNode(n.bytes).links) if (!seen.has(link)) want.push(link)
+            for (const n of sliceNodes) {
+              const links = decodeCasNode(n.bytes).links
+              if (links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(n.hash)
+              for (const link of links) if (!seen.has(link)) want.push(link)
+            }
           }
         }
       }
@@ -2874,6 +2920,7 @@ export class LogSession {
           throw new Error(`CONTENT_MISSING:${first}`)
         }
       }
+      if (missing.size > 0 || state.refused !== null) hadIncomplete = true
       if (shown !== null) for (const n of nodes) {
         const node = decodeCasNode(n.bytes)
         shown.node(n.hash, node.bytes.byteLength, node.links, true)
@@ -2885,11 +2932,51 @@ export class LogSession {
         progress?.onBytes?.(nodes.reduce((n, node) => n + node.bytes.byteLength, 0))
       }
       fetched += nodes.length
-      if (progress?.links !== false) for (const n of nodes) for (const link of decodeCasNode(n.bytes).links) if (!seen.has(link)) want.push(link)
+      if (progress?.links !== false) for (const n of nodes) {
+        const links = decodeCasNode(n.bytes).links
+        if (links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(n.hash)
+        for (const link of links) if (!seen.has(link)) want.push(link)
+      }
       // An answer stops at its byte budget: ask again for the rest (except unavailable hashes in best-effort mode)
       for (const h of todo) if (!answered.has(h) && !missing.has(h)) { seen.delete(h); want.push(h) }
     }
+    if (trackComplete && !hadIncomplete && initialRoots.length > 0) {
+      const trees = this.#completeTreesFor(cas)
+      for (const h of walkedInterior) {
+        trees.delete(h)
+        trees.add(h)
+      }
+      for (const h of initialRoots) {
+        trees.delete(h)
+        trees.add(h)
+      }
+      while (trees.size > 4096) trees.delete(trees.keys().next().value!)
+    }
     return fetched
+  }
+
+  /**
+   * Public CAS roots whose full transitive closure has been verified locally in `#completePublicTreesCas`
+   * at `#completePublicTreesEpoch` / `#completePublicTreesIdentity`. Automatically invalidated if GC,
+   * `deleteNodes`, or a batch rollback changes either token.
+   */
+  readonly #completePublicTrees = new Set<string>()
+  #completePublicTreesCas: ContentAddressedStore | null = null
+  #completePublicTreesEpoch = -1n
+  #completePublicTreesIdentity: object | null = null
+
+  #completeTreesFor(cas: ContentAddressedStore): Set<string> {
+    if (
+      this.#completePublicTreesCas !== cas
+      || this.#completePublicTreesEpoch !== cas.sweepEpoch
+      || this.#completePublicTreesIdentity !== cas.readCacheIdentity
+    ) {
+      this.#completePublicTrees.clear()
+      this.#completePublicTreesCas = cas
+      this.#completePublicTreesEpoch = cas.sweepEpoch
+      this.#completePublicTreesIdentity = cas.readCacheIdentity
+    }
+    return this.#completePublicTrees
   }
 
   /** Timestamp until which demand reads ask connected WebRTC peers before the host. */

@@ -592,9 +592,9 @@ async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string,
   let level = [rootHash]
   while (level.length > 0) {
     const next: string[] = []
-    for (let at = 0; at < level.length; at += 64) {
-      const batch = level.slice(at, at + 64)
-      const loaded = await Promise.all(batch.map(hash => cas.ensureLoaded(hash, partition, { prefetch: false })))
+    for (let at = 0; at < level.length; at += 128) {
+      const batch = level.slice(at, at + 128)
+      const loaded = await cas.ensureLoadedMany(batch, partition)
       for (const [i, hash] of batch.entries()) {
         const node = loaded[i] ? cas.getSyncView(hash, partition) : null
         if (node === null) throw new MissingDependencyError(hash, 'cas')
@@ -723,7 +723,7 @@ function lazyMerkleMemory(
         partition,
         fetch: async hashes => {
           // The store first, then the log for what it lacks, one request per tree level
-          const held = await Promise.all(hashes.map(h => cas.ensureLoaded(h, partition, { prefetch: false })))
+          const held = await cas.ensureLoadedMany(hashes, partition)
           const absent = hashes.filter((_, i) => !held[i])
           if (absent.length > 0 && fetchNodes !== undefined) await fetchNodes(absent)
         },

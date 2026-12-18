@@ -672,12 +672,28 @@ class PoolWorker {
     if (message.t === 'get') {
       const pending = this.#waiting(message.id)
       void (async () => {
-        const values: (Uint8Array | null)[] = []
-        for (const key of message.keys) {
-          const parsed = parseCasStoreKey(key)
-          values.push(parsed === null || pending === undefined || pending.cas === null ? null : await pending.cas.getRaw(parsed.hash, parsed.partition).catch(() => null))
+        const cas = pending?.cas ?? null
+        if (cas === null) return message.keys.map(() => null)
+        const requests: { readonly hash: string; readonly partition: CasPartition }[] = []
+        const indices: number[] = []
+        for (let i = 0; i < message.keys.length; i++) {
+          const parsed = parseCasStoreKey(message.keys[i]!)
+          if (parsed !== null) { requests.push(parsed); indices.push(i) }
         }
-        return values
+        const values = new Array<Uint8Array | null>(message.keys.length).fill(null)
+        if (requests.length === 0) return values
+        try {
+          const got = await cas.getRawMany(requests)
+          for (let i = 0; i < indices.length; i++) values[indices[i]!] = got[i] ?? null
+          return values
+        } catch {
+          // Isolate per-key failures (e.g. a single corrupt node) without dropping sibling reads.
+          for (let i = 0; i < indices.length; i++) {
+            const req = requests[i]!
+            values[indices[i]!] = await cas.getRaw(req.hash, req.partition).catch(() => null)
+          }
+          return values
+        }
       })().then(values => { if (!this.#dead) this.endpoint.postMessage({ t: 'cas', rid: message.rid, values } satisfies ToWorker) })
       return
     }

@@ -153,6 +153,28 @@ function hashAgainstExpected(expected: string, encoded: Uint8Array): string {
   return hashCasNode(encoded)
 }
 
+/** Max keys per single `BytesStore.getMany` call (`BYTES_STORE_CONDITIONAL_BATCH_LIMIT`). */
+const CAS_GET_MANY_CHUNK = 128
+
+/** Verify a batch of stored canonical node encodings against their expected hashes via WebCrypto. */
+async function assertCasHashesMatch(items: readonly { readonly hash: string; readonly raw: Uint8Array }[]): Promise<void> {
+  const toHash: { readonly hash: string; readonly raw: Uint8Array }[] = []
+  for (const item of items) {
+    const known = verifiedNodes.get(item.hash)
+    if (known !== undefined && equalBytes(known, item.raw)) {
+      verifiedNodes.delete(item.hash)
+      verifiedNodes.set(item.hash, known)
+      continue
+    }
+    toHash.push(item)
+  }
+  if (toHash.length === 0) return
+  const actual = await hashCasNodes(toHash.map(item => item.raw))
+  for (let i = 0; i < toHash.length; i++) {
+    if (actual[i] !== toHash[i]!.hash) throw new Error(`CAS_CORRUPT: ${toHash[i]!.hash}`)
+  }
+}
+
 function assertHashHex(hash: string): void {
   if (!HEX32.test(hash)) throw new Error(`CAS_HASH_INVALID: ${hash}`)
 }
@@ -1219,6 +1241,41 @@ export class ContentAddressedStore {
     return true
   }
 
+  /** Batched `ensureLoaded(..., { prefetch: false })`: faults all missing hashes via one store `getMany` per 128 keys. */
+  async ensureLoadedMany(hashes: readonly string[], allowedPartition: CasPartition | 'any' = 'any'): Promise<boolean[]> {
+    const out = new Array<boolean>(hashes.length).fill(false)
+    const missingHashes: string[] = []
+    const missingPositions = new Map<string, number[]>()
+    for (let i = 0; i < hashes.length; i++) {
+      const hash = hashes[i]!
+      if (!HEX32.test(hash)) continue
+      const held = this.getSyncView(hash, allowedPartition)
+      if (held !== null) {
+        this.#retain(hash, held, this.#partitionOf(hash, allowedPartition))
+        out[i] = true
+        continue
+      }
+      let positions = missingPositions.get(hash)
+      if (positions === undefined) {
+        positions = []
+        missingPositions.set(hash, positions)
+        missingHashes.push(hash)
+      }
+      positions.push(i)
+    }
+    if (missingHashes.length === 0) return out
+    perfCount('cas.fault', missingHashes.length)
+    const loaded = await this.getMany(missingHashes, allowedPartition, { view: true })
+    for (let i = 0; i < missingHashes.length; i++) {
+      const node = loaded[i]
+      if (node === null || node === undefined) continue
+      const hash = missingHashes[i]!
+      this.#retain(hash, node, this.#partitionOf(hash, allowedPartition))
+      for (const pos of missingPositions.get(hash)!) out[pos] = true
+    }
+    return out
+  }
+
   /** The partition a node read under `allowedPartition` is held in. */
   #partitionOf(hash: string, allowedPartition: CasPartition | 'any'): CasPartition {
     return allowedPartition !== 'any' ? allowedPartition
@@ -1249,8 +1306,7 @@ export class ContentAddressedStore {
       for (let at = 0; at < level.length; at += 128) {
         const batch = level.slice(at, at + 128)
         // Read without caching: the retained set holds them, and the LRU keeps serving other readers.
-        const nodes = await Promise.all(batch.map(async hash =>
-          this.getSyncView(hash, allowedPartition) ?? await this.get(hash, allowedPartition, { cache: false })))
+        const nodes = await this.getMany(batch, allowedPartition, { cache: false, view: true })
         for (const [i, node] of nodes.entries()) {
           const hash = batch[i]!
           if (node === null) { complete = false; continue }
@@ -1461,6 +1517,79 @@ export class ContentAddressedStore {
     return null
   }
 
+  /**
+   * Batched async read checking RAM cache first, then reading misses from BytesStore in
+   * `CAS_GET_MANY_CHUNK`-sized `getMany` transactions and verifying hashes in parallel via WebCrypto.
+   * With `view: true`, callers MUST treat returned `bytes` and `links` as strictly read-only.
+   */
+  async getMany(
+    hashes: readonly string[],
+    allowedPartition: CasPartition | 'any' = 'any',
+    options: { readonly cache?: boolean; readonly view?: boolean } = {},
+  ): Promise<(CasNode | null)[]> {
+    for (const hash of hashes) assertHashHex(hash)
+    if (hashes.length === 0) return []
+    const out = new Array<CasNode | null>(hashes.length).fill(null)
+    const missingHashes: string[] = []
+    const missingPositions = new Map<string, number[]>()
+    for (let i = 0; i < hashes.length; i++) {
+      const hash = hashes[i]!
+      const hit = options.view === true ? this.getSyncView(hash, allowedPartition) : this.getSync(hash, allowedPartition)
+      if (hit !== null) {
+        out[i] = hit
+        continue
+      }
+      let positions = missingPositions.get(hash)
+      if (positions === undefined) {
+        positions = []
+        missingPositions.set(hash, positions)
+        missingHashes.push(hash)
+      }
+      positions.push(i)
+    }
+    if (missingHashes.length === 0) return out
+    const epoch = this.#sweepEpoch
+    const partitions: readonly CasPartition[] = allowedPartition === 'any' ? ['public', 'private'] : [allowedPartition]
+    const fetched: { readonly hash: string; readonly partition: CasPartition; readonly raw: Uint8Array }[] = []
+    let remaining = missingHashes
+    for (const partition of partitions) {
+      if (remaining.length === 0) break
+      const nextRemaining: string[] = []
+      for (let at = 0; at < remaining.length; at += CAS_GET_MANY_CHUNK) {
+        const chunk = remaining.slice(at, at + CAS_GET_MANY_CHUNK)
+        const stored = await readBytesMany(this.#store, chunk.map(h => this.#key(partition, h)))
+        if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
+        for (let i = 0; i < chunk.length; i++) {
+          const hash = chunk[i]!
+          const bytes = stored[i] ?? null
+          const raw = bytes === null ? null : this.#readBody(bytes, partition, hash)
+          if (raw === null) nextRemaining.push(hash)
+          else fetched.push({ hash, partition, raw })
+        }
+      }
+      remaining = nextRemaining
+    }
+    if (fetched.length > 0) {
+      await assertCasHashesMatch(fetched)
+      if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
+      for (const { hash, partition, raw } of fetched) {
+        const node = decodeCasNode(raw)
+        const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+        parts.add(partition)
+        this.#known.set(hash, parts)
+        this.#grantRead(hash, partition)
+        if (options.cache !== false) this.#touchCache(hash, raw, node, partition)
+        const positions = missingPositions.get(hash)!
+        for (const pos of positions) {
+          out[pos] = options.view === true || (options.cache === false && positions.length === 1)
+            ? node
+            : { bytes: copyBytes(node.bytes), links: [...node.links] }
+        }
+      }
+    }
+    return out
+  }
+
   /** Get raw canonical node bytes for peer replication. */
   async getRaw(hash: string, allowedPartition: CasPartition | 'any' = 'any'): Promise<Uint8Array | null> {
     assertHashHex(hash)
@@ -1482,6 +1611,96 @@ export class ContentAddressedStore {
       if (raw !== null) return raw
     }
     return null
+  }
+
+  /**
+   * Batched `getRaw`: checks staged/RAM cache first, then fetches misses in single-transaction
+   * `BytesStore.getMany` chunks and verifies hashes via WebCrypto.
+   */
+  async getRawMany(
+    requests: readonly { readonly hash: string; readonly partition: CasPartition | 'any' }[],
+  ): Promise<(Uint8Array | null)[]> {
+    for (const req of requests) assertHashHex(req.hash)
+    if (requests.length === 0) return []
+    const out = new Array<Uint8Array | null>(requests.length).fill(null)
+    const missingIndices: number[] = []
+    for (let i = 0; i < requests.length; i++) {
+      const { hash, partition } = requests[i]!
+      const staged = this.#staged.get(hash)
+      if (staged !== undefined && (partition === 'any' || staged.partitions.has(partition))) {
+        out[i] = copyBytes(staged.encoded)
+        continue
+      }
+      const cached = this.#cache.get(hash)
+      if (cached !== undefined && (partition === 'any' || cached.partitions.has(partition))) {
+        out[i] = copyBytes(cached.encoded)
+        continue
+      }
+      missingIndices.push(i)
+    }
+    if (missingIndices.length === 0) return out
+    const epoch = this.#sweepEpoch
+    const fetched: { readonly hash: string; readonly partition: CasPartition; readonly raw: Uint8Array }[] = []
+    const byPublic = new Map<string, Uint8Array>()
+    const byPrivate = new Map<string, Uint8Array>()
+    const publicHashes = [...new Set(missingIndices
+      .filter(i => requests[i]!.partition === 'public' || requests[i]!.partition === 'any')
+      .map(i => requests[i]!.hash))]
+    for (let at = 0; at < publicHashes.length; at += CAS_GET_MANY_CHUNK) {
+      const chunk = publicHashes.slice(at, at + CAS_GET_MANY_CHUNK)
+      const stored = await readBytesMany(this.#store, chunk.map(h => this.#key('public', h)))
+      if (epoch !== this.#sweepEpoch) return this.getRawMany(requests)
+      for (let i = 0; i < chunk.length; i++) {
+        const hash = chunk[i]!
+        const bytes = stored[i] ?? null
+        const raw = bytes === null ? null : this.#readBody(bytes, 'public', hash)
+        if (raw !== null) {
+          byPublic.set(hash, raw)
+          fetched.push({ hash, partition: 'public', raw })
+        }
+      }
+    }
+    const privateHashes = [...new Set(missingIndices
+      .filter(i => {
+        const req = requests[i]!
+        return req.partition === 'private' || (req.partition === 'any' && !byPublic.has(req.hash))
+      })
+      .map(i => requests[i]!.hash))]
+    for (let at = 0; at < privateHashes.length; at += CAS_GET_MANY_CHUNK) {
+      const chunk = privateHashes.slice(at, at + CAS_GET_MANY_CHUNK)
+      const stored = await readBytesMany(this.#store, chunk.map(h => this.#key('private', h)))
+      if (epoch !== this.#sweepEpoch) return this.getRawMany(requests)
+      for (let i = 0; i < chunk.length; i++) {
+        const hash = chunk[i]!
+        const bytes = stored[i] ?? null
+        const raw = bytes === null ? null : this.#readBody(bytes, 'private', hash)
+        if (raw !== null) {
+          byPrivate.set(hash, raw)
+          fetched.push({ hash, partition: 'private', raw })
+        }
+      }
+    }
+    if (fetched.length > 0) {
+      await assertCasHashesMatch(fetched)
+      if (epoch !== this.#sweepEpoch) return this.getRawMany(requests)
+      for (const { hash, partition } of fetched) {
+        this.#grantRead(hash, partition)
+        const parts = this.#known.get(hash) ?? new Set<CasPartition>()
+        parts.add(partition)
+        this.#known.set(hash, parts)
+      }
+    }
+    const handed = new Set<Uint8Array>()
+    for (const i of missingIndices) {
+      const { hash, partition } = requests[i]!
+      const raw = partition === 'public' ? byPublic.get(hash)
+        : partition === 'private' ? byPrivate.get(hash)
+          : (byPublic.get(hash) ?? byPrivate.get(hash))
+      if (raw === undefined) continue
+      if (handed.has(raw)) out[i] = copyBytes(raw)
+      else { handed.add(raw); out[i] = raw }
+    }
+    return out
   }
 
   /** The node `stored` holds under `hash` in `partition`, checked against its hash, or null when it holds none. */
@@ -1596,11 +1815,13 @@ export class ContentAddressedStore {
       if (HEX32.test(hash) && !visited.has(hash)) { visited.add(hash); queue.push(hash) }
     }
     while (queue.length > 0) {
-      const current = queue.pop()!
-      const node = await this.get(current, 'any', { cache: false })
-      if (node === null) continue
-      for (const link of node.links) {
-        if (!visited.has(link)) { visited.add(link); queue.push(link) }
+      const batch = queue.splice(0, CAS_GET_MANY_CHUNK)
+      const nodes = await this.getMany(batch, 'any', { cache: false, view: true })
+      for (const node of nodes) {
+        if (node === null) continue
+        for (const link of node.links) {
+          if (!visited.has(link)) { visited.add(link); queue.push(link) }
+        }
       }
     }
     return visited
@@ -1618,10 +1839,13 @@ export class ContentAddressedStore {
       if (HEX32.test(hash) && !known.has(hash) && !visited.has(hash)) { visited.add(hash); queue.push(hash) }
     }
     while (queue.length > 0) {
-      const node = await this.get(queue.pop()!, 'any', { cache: false })
-      if (node === null) continue
-      for (const link of node.links) {
-        if (!known.has(link) && !visited.has(link)) { visited.add(link); queue.push(link) }
+      const batch = queue.splice(0, CAS_GET_MANY_CHUNK)
+      const nodes = await this.getMany(batch, 'any', { cache: false, view: true })
+      for (const node of nodes) {
+        if (node === null) continue
+        for (const link of node.links) {
+          if (!known.has(link) && !visited.has(link)) { visited.add(link); queue.push(link) }
+        }
       }
     }
     return visited

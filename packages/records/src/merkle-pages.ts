@@ -664,19 +664,34 @@ export async function readMerklePageFile(
   allowedReadPartitions: readonly CasPartition[],
   expectedPageSize?: MerklePageSize,
 ): Promise<ReadMerklePageFileResult | null> {
-  const getNode = async (hash: string): Promise<CasNode | null> => {
-    for (const p of allowedReadPartitions) {
-      const hit = cas.getSyncView !== undefined ? cas.getSyncView(hash, p) : cas.getSync(hash, p)
-      if (hit !== null) return hit
+  const getNodes = async (hashes: readonly string[]): Promise<(CasNode | null)[]> => {
+    const out = new Array<CasNode | null>(hashes.length).fill(null)
+    let missing: number[] = []
+    for (let i = 0; i < hashes.length; i++) {
+      const hash = hashes[i]!
+      let hit: CasNode | null = null
+      for (const p of allowedReadPartitions) {
+        hit = cas.getSyncView !== undefined ? cas.getSyncView(hash, p) : cas.getSync(hash, p)
+        if (hit !== null) break
+      }
+      if (hit !== null) out[i] = hit
+      else missing.push(i)
     }
     for (const p of allowedReadPartitions) {
-      const node = await cas.get(hash, p, { cache: false })
-      if (node !== null) return node
+      if (missing.length === 0) break
+      const loaded = await cas.getMany(missing.map(i => hashes[i]!), p, { cache: false, view: true })
+      const stillMissing: number[] = []
+      for (let j = 0; j < missing.length; j++) {
+        const node = loaded[j] ?? null
+        if (node !== null) out[missing[j]!] = node
+        else stillMissing.push(missing[j]!)
+      }
+      missing = stillMissing
     }
-    return null
+    return out
   }
 
-  const manifestNode = await getNode(rootHash)
+  const manifestNode = (await getNodes([rootHash]))[0] ?? null
   if (manifestNode === null) return null
   const manifest = parseManifest(manifestNode.bytes, expectedPageSize)
   const readSizes: number[] = [manifestNode.bytes.byteLength]
@@ -699,9 +714,9 @@ export async function readMerklePageFile(
         missingHashes.push(item.hash)
       }
     }
-    for (let offset = 0; offset < missingHashes.length; offset += 64) {
-      const batch = missingHashes.slice(offset, offset + 64)
-      const nodes = await Promise.all(batch.map(getNode))
+    for (let offset = 0; offset < missingHashes.length; offset += 128) {
+      const batch = missingHashes.slice(offset, offset + 128)
+      const nodes = await getNodes(batch)
       for (let i = 0; i < batch.length; i++) {
         const node = nodes[i]
         if (node === null || node === undefined) return null
@@ -736,9 +751,9 @@ export async function readMerklePageFile(
     indices.push(item.basePageIndex)
   }
   const uniqueLeafHashes = [...leafByHash.keys()]
-  for (let offset = 0; offset < uniqueLeafHashes.length; offset += 64) {
-    const batch = uniqueLeafHashes.slice(offset, offset + 64)
-    const nodes = await Promise.all(batch.map(getNode))
+  for (let offset = 0; offset < uniqueLeafHashes.length; offset += 128) {
+    const batch = uniqueLeafHashes.slice(offset, offset + 128)
+    const nodes = await getNodes(batch)
     for (let i = 0; i < batch.length; i++) {
       const node = nodes[i]
       if (node === null || node === undefined) return null
@@ -776,23 +791,23 @@ export async function prefetchMerklePages(
   if (!HEX32.test(rootHash)) return 0
   const { partition, fetch } = options
   let asked = 0
-  const held = async (hash: string): Promise<CasNode | null> =>
-    cas.getSyncView(hash, partition) ?? await cas.get(hash, partition)
   /** The nodes of `hashes`, fetching those the store lacks in one call. */
   const level = async (hashes: readonly string[]): Promise<Map<string, CasNode>> => {
     const out = new Map<string, CasNode>()
     const missing: string[] = []
-    for (const hash of hashes) {
-      const node = await held(hash)
-      if (node === null) missing.push(hash)
-      else out.set(hash, node)
+    const loaded = await cas.getMany(hashes, partition, { view: true })
+    for (let i = 0; i < hashes.length; i++) {
+      const node = loaded[i] ?? null
+      if (node === null) missing.push(hashes[i]!)
+      else out.set(hashes[i]!, node)
     }
     if (missing.length > 0) {
       asked += missing.length
       await fetch(missing).catch(() => {})
-      for (const hash of missing) {
-        const node = await held(hash)
-        if (node !== null) out.set(hash, node)
+      const refetched = await cas.getMany(missing, partition, { view: true })
+      for (let i = 0; i < missing.length; i++) {
+        const node = refetched[i] ?? null
+        if (node !== null) out.set(missing[i]!, node)
       }
     }
     return out
