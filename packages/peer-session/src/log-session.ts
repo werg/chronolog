@@ -572,7 +572,7 @@ export class LogSession {
 
   async #requested<T>(work: () => Promise<T>): Promise<T> {
     this.#foreground++
-    this.#idle?.preempt()
+    this.#idle?.preempt('speculative')
     try { return await work() } finally { if (--this.#foreground === 0) this.#idle?.poke() }
   }
   /** The request options of idle prefetch's own content requests. */
@@ -2367,7 +2367,7 @@ export class LogSession {
         if (host === null || this.#closing !== null) return
         await this.#fetchNodesInto(cas, host, hashes, null, { ...request, idle: true, idlePriority: request.priority })
       },
-      busy: () => this.foregroundBusy || !visible(),
+      busy: priority => ((priority === 'active' || priority === 'explicit') ? this.#demandReads > 0 : this.foregroundBusy) || !visible(),
       saveData: typeof saveData === 'function' ? saveData : saveData !== undefined ? () => saveData : deviceSavesData,
       ...(idle?.budget !== undefined ? { budget: idle.budget } : {}),
       ...(schedule !== undefined ? { schedule } : {}),
@@ -2530,20 +2530,22 @@ export class LogSession {
 
   readonly #warmedWasiPrograms = new Set<string>()
 
-  /** Best-effort background verification + WebAssembly.compile for a WASI continuation program already in CAS. */
+  /**
+   * Best-effort off-thread verification (WebCrypto SHA-256) + `WebAssembly.compile` for a WASI
+   * continuation program already in CAS, then broadcast the compiled `WebAssembly.Module` to
+   * every reducer worker in the pool so no worker ever pays cold compile latency.
+   */
   async #warmWasiProgram(programRef: string): Promise<void> {
     if (this.#closing !== null || this.#warmedWasiPrograms.has(programRef)) return
     const mp = this.#modulePrograms
     if (mp === null) return
     this.#warmedWasiPrograms.add(programRef)
     try {
-      const sb = mp.options.sandbox as { readonly runJob?: (job: unknown, env: unknown) => Promise<unknown> }
-      const job = { kind: 'warm-wasi-program' as const, programRef, partition: 'public' as const }
-      if (typeof sb.runJob === 'function') {
-        await sb.runJob(job, { cas: mp.options.cas, priority: 'long' })
-      } else {
-        const { runDerivationJob } = await import('@chronolog/materializer/derivation-table')
-        await runDerivationJob(job, { cas: mp.options.cas })
+      const { warmWasiContinuationProgram } = await import('@chronolog/materializer/derivation-table')
+      const compiled = await warmWasiContinuationProgram(mp.options.cas, programRef, 'public')
+      if (compiled !== null && this.#closing === null) {
+        const sb = mp.options.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void }
+        sb.useWasmContinuation?.(compiled.moduleHash, compiled.module)
       }
     } catch {
       // Best-effort execution-cache warm; allow a later retry if aborted or still downloading.

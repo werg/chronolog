@@ -39,6 +39,8 @@ export interface ReducerSandbox {
    * it in process (`runDerivationJob`).
    */
   runJob?(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
+  /** Share a pre-compiled WASI continuation `WebAssembly.Module` across all pool workers. */
+  useWasmContinuation?(moduleHash: string, module: WebAssembly.Module): void
   dispose(): void
 }
 
@@ -47,6 +49,8 @@ export interface ReducerHost {
   sandbox(options: QuickJsSandboxOptions): ReducerSandbox
   /** The compiled SQLite-CAS module the session loaded (a worker host forwards it, never recompiles). */
   useSqliteWasm?(module: WebAssembly.Module | undefined): void
+  /** Share a pre-compiled WASI continuation `WebAssembly.Module` across all live and future workers. */
+  useWasmContinuation?(moduleHash: string, module: WebAssembly.Module): void
   /** Stop worker threads (in-process: nothing). Pending invocations reject. */
   close(): Promise<void>
 }
@@ -164,6 +168,7 @@ export type ToWorker =
   | { readonly t: 'open'; readonly sid: number; readonly options: WireSandboxOptions; readonly quickjs?: WebAssembly.Module; readonly loopback?: QuickJsSandboxOptions }
   | { readonly t: 'close'; readonly sid: number }
   | { readonly t: 'sqlite'; readonly module: WebAssembly.Module | null }
+  | { readonly t: 'wasm-continuation'; readonly moduleHash: string; readonly module: WebAssembly.Module }
   /** `jets`: the session registry's live worker-safe jets for this call (`jetsForWorker`), on a worker only. */
   | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
   /** A derivation run (`ReducerSandbox.runJob`); `hostReads` names the session callbacks it may ask. */
@@ -184,6 +189,8 @@ export type FromWorker =
   | { readonly t: 'read'; readonly rid: number; readonly id: number; readonly read: HostRead }
   /** A builtin a sandbox's calls used (`BuiltinRuntime.noteUse`), for the session's runtime (prefetch hints). */
   | { readonly t: 'use'; readonly sid: number; readonly builtin: 'chronolog:machine' | 'chronolog:sqlite'; readonly logId: string | null }
+  /** A compiled WASI continuation module produced on a worker: broadcast to sibling workers. */
+  | { readonly t: 'wasm-continuation'; readonly moduleHash: string; readonly module: WebAssembly.Module }
   | {
     readonly t: 'done'
     readonly id: number
@@ -504,6 +511,7 @@ class PoolWorker {
   readonly opened = new Map<number, SandboxMirror>()
   #sentQuickjs = new WeakSet<WebAssembly.Module>()
   #sentSqlite: WebAssembly.Module | null | undefined = undefined
+  readonly #sentWasmContinuations = new Set<string>()
   /** Calls handed to this worker that have not finished (`WorkerReducerHost.acquire`). */
   inFlight = 0
   /** Host reads being served that run nested work on the pool (`NESTING_READS`): the worker waits, it does not compute. */
@@ -550,6 +558,21 @@ class PoolWorker {
     if (this.#sentSqlite === module) return
     this.#sentSqlite = module
     this.#send({ t: 'sqlite', module })
+  }
+
+  /** Post any cached compiled WASI continuation modules this worker has not received yet. */
+  ensureWasmContinuations(): void {
+    if (this.loopback || this.#dead) return
+    for (const [moduleHash, module] of this.#host.wasmContinuations) {
+      if (this.#sentWasmContinuations.has(moduleHash)) continue
+      this.#sentWasmContinuations.add(moduleHash)
+      this.#send({ t: 'wasm-continuation', moduleHash, module })
+    }
+  }
+
+  /** Record a module this worker already compiled so we do not echo it back to itself. */
+  noteWasmContinuation(moduleHash: string): void {
+    this.#sentWasmContinuations.add(moduleHash)
   }
 
   open(sid: number, options: QuickJsSandboxOptions): SandboxMirror {
@@ -670,6 +693,11 @@ class PoolWorker {
       return
     }
     if (message.t === 'use') { this.#host.noteUse(message.sid, message.builtin, message.logId); return }
+    if (message.t === 'wasm-continuation') {
+      this.noteWasmContinuation(message.moduleHash)
+      this.#host.useWasmContinuation(message.moduleHash, message.module)
+      return
+    }
     const pending = this.#pending.get(message.id)
     if (pending === undefined) return
     this.#pending.delete(message.id)
@@ -873,6 +901,7 @@ class WorkerSandbox implements ReducerSandbox {
     const cid = this.#host.casId(env.cas)
     this.#host.countCall(worker)
     worker.open(this.#sid, this.#options)
+    worker.ensureWasmContinuations()
     const context: HostReadContext = { job: env, builtins: this.#options.builtins }
     const hostReads = hostReadKinds(context)
     const jets = this.#jetsFor(worker)
@@ -885,6 +914,10 @@ class WorkerSandbox implements ReducerSandbox {
     if (reply.durable !== undefined && reply.durable.length > 0) await env.cas.putManyVerified(reply.durable)
     settle(env.cas, reply)
     return answer(reply, hostFailure) as DerivationJobResult
+  }
+
+  useWasmContinuation(moduleHash: string, module: WebAssembly.Module): void {
+    this.#host.useWasmContinuation(moduleHash, module)
   }
 
   abort(): void {
@@ -1006,6 +1039,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   #nextSid = 0
   #nextId = 0
   #sqliteWasm: WebAssembly.Module | null
+  readonly #wasmContinuations = new Map<string, WebAssembly.Module>()
   #closed = false
   #degraded = false
   #everReady = false
@@ -1034,6 +1068,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   get idle(): number { return this.#degraded ? 0 : this.#workers.filter(w => w.ready && !w.busy).length }
 
   get sqliteWasm(): WebAssembly.Module | null { return this.#sqliteWasm }
+  get wasmContinuations(): ReadonlyMap<string, WebAssembly.Module> { return this.#wasmContinuations }
   get startupTimeoutMs(): number { return this.#options.startupTimeoutMs ?? 20_000 }
 
   /** True once workers proved unable to start here: every call runs in process. */
@@ -1521,6 +1556,13 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
 
   useSqliteWasm(module: WebAssembly.Module | undefined): void {
     if (module !== undefined && this.#options.sqliteWasmModule === undefined) this.#sqliteWasm = module
+  }
+
+  useWasmContinuation(moduleHash: string, module: WebAssembly.Module): void {
+    if (this.#closed || this.#wasmContinuations.has(moduleHash)) return
+    this.#wasmContinuations.set(moduleHash, module)
+    if (this.#wasmContinuations.size > 8) this.#wasmContinuations.delete(this.#wasmContinuations.keys().next().value!)
+    for (const worker of this.#workers) worker.ensureWasmContinuations()
   }
 
   async close(): Promise<void> {

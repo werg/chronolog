@@ -316,6 +316,18 @@ export class WasmContinuationFailure extends Error {
 const fail = (code: string): never => { throw new WasmContinuationFailure(`WASM_CONTINUATION_${code}`) }
 const digest = (bytes: Uint8Array): string => bytesToHex(sha256Sync(bytes))
 
+/** Hardware-accelerated SHA-256 via WebCrypto when available (~6 ms for 12 MiB vs ~1.1 s sync JS). */
+async function digestAsync(bytes: Uint8Array): Promise<string> {
+  const subtle = globalThis.crypto?.subtle
+  if (subtle !== undefined) {
+    const view = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength && bytes.buffer instanceof ArrayBuffer
+      ? bytes
+      : new Uint8Array(bytes)
+    return bytesToHex(new Uint8Array(await subtle.digest('SHA-256', view as BufferSource)))
+  }
+  return digest(bytes)
+}
+
 function functionExport(instance: WebAssembly.Instance, name: string): WasmFunction {
   const found = instance.exports[name]
   if (typeof found !== 'function') return fail(`EXPORT_INVALID:${name}`)
@@ -501,22 +513,38 @@ function readCheckpoint(
 }
 
 const compiled = new Map<string, Promise<WebAssembly.Module>>()
+let onCompiledModule: ((moduleHash: string, module: WebAssembly.Module) => void) | null = null
+
+/** Install a pre-compiled `WebAssembly.Module` into this thread's LRU cache (shared from host/siblings). */
+export function installCompiledWasmContinuation(moduleHash: string, module: WebAssembly.Module): void {
+  if (compiled.has(moduleHash)) return
+  compiled.set(moduleHash, Promise.resolve(module))
+  if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
+}
+
+/** Observe newly compiled continuation modules on this thread so a worker pool can share them to siblings. */
+export function setWasmContinuationCompiledListener(
+  listener: ((moduleHash: string, module: WebAssembly.Module) => void) | null,
+): void {
+  onCompiledModule = listener
+}
+
 /**
  * Bytes that hashed to their program's `moduleHash`, by hash (at most `VERIFIED_PROGRAM_BYTES` of
  * them): a later quantum of the program compares what it is given with them, word by word, instead
- * of hashing them again. A resident CPython's every quantum and restart hashed 10-15 MB, 2 s of
- * JavaScript SHA-256 in a browser's first Python run. Other bytes under the hash are still refused.
+ * of hashing them again. First verification uses WebCrypto SHA-256 when available. Other bytes
+ * under the hash are still refused.
  */
 const verifiedPrograms = new Map<string, Uint8Array>()
 const VERIFIED_PROGRAM_BYTES = 64 * 1024 * 1024
 let verifiedProgramBytes = 0
 
 /** Whether `program.bytes` (the caller's, captured) are the bytes its `moduleHash` names. */
-function hasIdentity(program: WasmContinuationProgram): boolean {
+async function hasIdentity(program: WasmContinuationProgram): Promise<boolean> {
   const known = verifiedPrograms.get(program.moduleHash)
   if (known !== undefined) return equalBytes(known, program.bytes)
   perfCount('wasm-continuation.program-hash')
-  if (digest(program.bytes) !== program.moduleHash) return false
+  if ((await digestAsync(program.bytes)) !== program.moduleHash) return false
   if (program.bytes.byteLength <= VERIFIED_PROGRAM_BYTES) {
     verifiedPrograms.set(program.moduleHash, program.bytes)
     verifiedProgramBytes += program.bytes.byteLength
@@ -549,22 +577,27 @@ function compileSide(program: WasmContinuationProgram): WebAssembly.Module {
  * ahead of its first interactive quantum so cold SHA-256 + `WebAssembly.compile` stay off
  * the foreground critical path. Purely an execution-cache hint: changes no observable output.
  */
-export async function precompileWasmContinuation(suppliedProgram: WasmContinuationProgram): Promise<boolean> {
-  if (!knownTransform(suppliedProgram.format)) return false
+export async function precompileWasmContinuation(
+  suppliedProgram: WasmContinuationProgram,
+): Promise<{ readonly moduleHash: string; readonly module: WebAssembly.Module } | null> {
+  if (!knownTransform(suppliedProgram.format)) return null
   const ownedBytes = verifiedPrograms.get(suppliedProgram.moduleHash) === suppliedProgram.bytes
   const program: WasmContinuationProgram = ownedBytes
     ? suppliedProgram
     : { ...suppliedProgram, bytes: new Uint8Array(suppliedProgram.bytes) }
-  if (!hasIdentity(program)) return false
+  if (!(await hasIdentity(program))) return null
   let modulePromise = compiled.get(program.moduleHash)
+  let fresh = false
   if (modulePromise === undefined) {
+    fresh = true
     assertWasmCompileBudget(program.bytes)
     modulePromise = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>)
     compiled.set(program.moduleHash, modulePromise)
     if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
   }
-  await modulePromise
-  return true
+  const module = await modulePromise
+  if (fresh) onCompiledModule?.(program.moduleHash, module)
+  return { moduleHash: program.moduleHash, module }
 }
 
 /**
@@ -600,7 +633,7 @@ export async function runContinuationParts(
   }
   const { entry: entryName, fuelPolicy, maxFuel, quantumFuel } = options
   const args = [...(options.args ?? [])]
-  if (!knownTransform(program.format) || !hasIdentity(program)) fail('PROGRAM_IDENTITY')
+  if (!knownTransform(program.format) || !(await hasIdentity(program))) fail('PROGRAM_IDENTITY')
   const residentProgram = program.format === WASM_CONTINUATION_RESIDENT_TRANSFORM
   const lazy = options.lazyMemory
   if (lazy !== undefined && (!residentProgram || checkpoint === undefined)) fail('LAZY_MEMORY_UNSUPPORTED')
@@ -611,7 +644,9 @@ export async function runContinuationParts(
   const argsImage = encodeArgs(entry.params, args)
   const commitment = programCommitment(program)
   let modulePromise = compiled.get(program.moduleHash)
+  let freshlyCompiled = false
   if (modulePromise === undefined) {
+    freshlyCompiled = true
     // Read once a program, before any engine compiles it (docs/WASI_PROCESSES.md, "The compile budget").
     assertWasmCompileBudget(program.bytes)
     modulePromise = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>)
@@ -619,6 +654,7 @@ export async function runContinuationParts(
     if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
   }
   const module = await modulePromise
+  if (freshlyCompiled) onCompiledModule?.(program.moduleHash, module)
   const linking = WebAssembly.Module.imports(module).some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name))
     ? options.linking : undefined
   const previous = checkpoint === undefined ? undefined

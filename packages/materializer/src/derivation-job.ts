@@ -103,7 +103,7 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
   if (job.kind === 'warm-wasi-program') {
     const { warmWasiContinuationProgram } = await import('./wasi-proc-v3-quantum.js')
     const warmed = await warmWasiContinuationProgram(env.cas, job.programRef, job.partition)
-    return { output: warmed }
+    return { output: warmed !== null }
   }
   const load = wasiProcessRunner ??= import('./wasi-process-derive-runner.js').then(m => m.createWasiProcessDescriptorRunner())
   void load.catch(() => { if (wasiProcessRunner === load) wasiProcessRunner = undefined })

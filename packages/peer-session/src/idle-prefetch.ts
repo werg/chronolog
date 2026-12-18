@@ -62,8 +62,8 @@ export interface IdlePrefetcherOptions {
   readonly onError?: (error: unknown) => void
   /** The underlying fetch: stops between requests once `signal` aborts; reports the plain bytes of what it stored. */
   readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly priority: IdlePriority; readonly signal: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
-  /** Whether anything else is going on (a demand read, a fold, a hidden page): no job starts then. */
-  readonly busy: () => boolean
+  /** Whether anything else is going on that should hold back a job of `priority`. */
+  readonly busy: (priority: IdlePriority) => boolean
   /** Whether the user asks to save data (read at every step and request): no speculative job runs then. */
   readonly saveData: () => boolean
   readonly budget?: Partial<IdlePrefetchBudget>
@@ -172,9 +172,11 @@ export class IdlePrefetcher {
   }
 
   /** Something else needs the network or the fold: stop the job in flight before its next request. */
-  preempt(): void {
+  preempt(scope: 'all' | 'speculative' = 'all'): void {
     const current = this.#current
     if (current === null || current.controller.signal.aborted) return
+    // Routine folds/queries (`speculative`) never abort user-initiated `active`/`explicit` prefetches.
+    if (scope === 'speculative' && current.rank <= 1) return
     current.controller.abort(new IdleStop('preempted'))
     this.#options.onPreempt?.()
   }
@@ -233,22 +235,26 @@ export class IdlePrefetcher {
     }
     // Past a limit for good: dropped. Held back by data saver: kept for when it is off
     for (const [key, q] of this.#queue) if (!this.#within(q.job)) { this.#queue.delete(key); q.release?.() }
-    if (this.#options.busy()) { if (this.#queue.size > 0) this.#later(() => this.poke(), BUSY_RETRY_MS); return }
     let next: Queued | undefined
+    let heldByBusy = false
     for (const q of this.#queue.values()) {
       if (!this.#allowed(q.job)) continue
+      if (this.#options.busy(q.job.priority)) { heldByBusy = true; continue }
       if (next === undefined || q.rank < next.rank || (q.rank === next.rank && q.order < next.order)) next = q
     }
-    if (next === undefined) return
+    if (next === undefined) {
+      if (heldByBusy) this.#later(() => this.poke(), BUSY_RETRY_MS)
+      return
+    }
     const job = next.job
     const controller = new AbortController()
     this.#current = { key: job.key, controller, rank: next.rank }
     const signal = controller.signal
     const fetch: IdleFetch = async (hashes, options = {}) => {
       if (signal.aborted) throw signal.reason
-      // Before each request: the session is still idle (limits stop a job as its bytes come)
+      // Before each request: the session is still idle for this priority (limits stop a job as its bytes come)
       if (!this.#allowed(job)) { controller.abort(new IdleStop('limit')); throw signal.reason }
-      if (this.#options.busy()) { controller.abort(new IdleStop('preempted')); this.#options.onPreempt?.(); throw signal.reason }
+      if (this.#options.busy(job.priority)) { controller.abort(new IdleStop('preempted')); this.#options.onPreempt?.(); throw signal.reason }
       await this.#options.fetch(hashes, {
         ...(options.links === false ? { links: false } : {}),
         priority: job.priority,
@@ -280,7 +286,7 @@ export class IdlePrefetcher {
       queued.release?.()
     }
     if (stop === 'preempted') {
-      if (this.#options.busy()) this.#later(() => this.poke(), BUSY_RETRY_MS)
+      if (this.#options.busy(job.priority)) this.#later(() => this.poke(), BUSY_RETRY_MS)
       else this.poke()
       return
     }

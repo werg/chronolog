@@ -591,8 +591,8 @@ export function createLogServiceHandler(
   }
 }
 
-/** How long a cache may keep an unsigned public cold-start `boot` answer. */
-export const BOOT_CACHE_PUBLIC_SECONDS = 15
+/** How long a cache may keep an unsigned public cold-start `boot` answer (writes invalidate at edge; clients pull tail after boot). */
+export const BOOT_CACHE_PUBLIC_SECONDS = 300
 /** How long a cache may keep a public pull's page whose entries are all settled (`more`). */
 export const PULL_CACHE_SETTLED_SECONDS = 300
 /** How long a cache may keep a public pull's last page, when the pull names the notice it follows. */

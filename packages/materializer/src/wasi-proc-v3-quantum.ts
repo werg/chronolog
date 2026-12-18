@@ -356,11 +356,11 @@ export async function warmWasiContinuationProgram(
   cas: ContentAddressedStore,
   programRef: string,
   partition: CasPartition = 'public',
-): Promise<boolean> {
-  if (!CAS_REF_RE.test(programRef)) return false
+): Promise<{ readonly moduleHash: string; readonly module: WebAssembly.Module } | null> {
+  if (!CAS_REF_RE.test(programRef)) return null
   const manifestHash = parseCasRef(programRef)
   const manifestNode = await cas.get(manifestHash, partition)
-  if (manifestNode === null || continuationProgramMemory(manifestNode.bytes) === undefined) return false
+  if (manifestNode === null || continuationProgramMemory(manifestNode.bytes) === undefined) return null
   const program = await readContinuationProgram(cas, programRef, partition)
   return precompileWasmContinuation(program)
 }

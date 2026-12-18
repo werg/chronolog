@@ -216,3 +216,24 @@ it('a lower priority duplicate cannot cancel a foreground hint', async () => {
   await h.settle()
   expect(h.requests).toEqual([['same:0']])
 })
+
+it('speculative preemption leaves active/explicit jobs uninterrupted while still preempting background jobs', async () => {
+  const h = harness()
+  h.prefetcher.enqueue(h.job('active-job', 'active', 2))
+  h.state.onRequest = () => {
+    h.state.onRequest = null
+    h.prefetcher.preempt('speculative')
+  }
+  await h.settle()
+  expect(h.state.preempted).toBe(0)
+  expect(h.requests).toEqual([['active-job:0'], ['active-job:1']])
+
+  const h2 = harness()
+  h2.prefetcher.enqueue(h2.job('bg-job', 'programs', 2))
+  h2.state.onRequest = () => {
+    h2.state.onRequest = null
+    h2.prefetcher.preempt('speculative')
+  }
+  await h2.settle()
+  expect(h2.state.preempted).toBe(1)
+})

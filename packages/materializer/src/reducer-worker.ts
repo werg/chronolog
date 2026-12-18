@@ -21,6 +21,7 @@ import {
   fromWireError, parseCasStoreKey, toWireError,
   type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireDurablePut, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics,
 } from './reducer-host.js'
+import { installCompiledWasmContinuation, setWasmContinuationCompiledListener } from './wasm-continuation-prototype.js'
 
 /** The worker's end of its channel (`self` in a browser Worker, `parentPort` in Node). */
 export interface ReducerWorkerPort {
@@ -362,6 +363,9 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       case 'sqlite':
         if (message.module !== sqliteModule) { sqliteModule = message.module; sqlite = null }
         return
+      case 'wasm-continuation':
+        installCompiledWasmContinuation(message.moduleHash, message.module)
+        return
       case 'open': {
         if (message.quickjs !== undefined) quickjs = message.quickjs
         const mirror: Mirror = { topics: new Map<string, JsonValue>(), keys: [], imports: {}, builtins: {}, topicBindings: undefined }
@@ -458,7 +462,12 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
     tail = tail.then(() => handle(message)).catch(() => undefined)
   })
   // ML-DSA (signature-receipt tasks) compiles asynchronously, not on the first check
-  if (!loopback) void preloadMLDSA65().catch(() => undefined)
+  if (!loopback) {
+    void preloadMLDSA65().catch(() => undefined)
+    setWasmContinuationCompiledListener((moduleHash, module) => {
+      post({ t: 'wasm-continuation', moduleHash, module })
+    })
+  }
   // Announce this worker: until then the host treats a failure as workers being unavailable here.
   post({ t: 'ready' })
 }
