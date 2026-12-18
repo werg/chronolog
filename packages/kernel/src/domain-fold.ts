@@ -732,6 +732,13 @@ export class DomainFoldEngine {
     return this.#lastOps.get(topic) ?? null
   }
 
+  /** Cryptographic commitment digest of `topic`'s binding, state, and last op (`null` if unknown). */
+  getTopicStateRoot(topic: string): string | null {
+    if (!this.topics.has(topic)) return null
+    this.computeStateRoot()
+    return this.#commitment.topicHash(topic)
+  }
+
   /**
    * The topic and author heads, live (shared maps: callers must not change them, and copy them to
    * keep a point in time). Facts change them only when a fact commits.

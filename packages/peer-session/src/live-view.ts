@@ -227,6 +227,7 @@ export interface TopicReaderView extends ReactiveReadView {
   readonly bindingsRoot: string
   readonly topics: readonly string[]
   topicLastOpId(topic: string): string | null
+  topicStateRoot?(topic: string): string | null
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   queryMany?(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
 }
@@ -375,8 +376,12 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
           }
           continue
         }
-        const lastOp = present ? (view.topicLastOpId(spec.topic) ?? '') : 'missing'
-        const rev = `${revision}\0${lastOp}`
+        const topicRev = present
+          ? (typeof view.topicStateRoot === 'function'
+            ? (view.topicStateRoot(spec.topic) ?? view.topicLastOpId(spec.topic) ?? '')
+            : (view.topicLastOpId(spec.topic) ?? ''))
+          : 'missing'
+        const rev = `${revision}\0${topicRev}`
         nextKeys.set(key, { rev, topic: spec.topic })
         const cached = cache.get(key)
         if (cached !== undefined && cached.rev === rev && sameQueryInput(cached.input, spec.input)) {

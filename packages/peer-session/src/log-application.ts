@@ -38,7 +38,7 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { ContentProgress } from './log-content-progress.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, guestMaySignal, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -444,6 +444,8 @@ export interface LogReadView {
   queryMany(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
   /** The fact id of `topic`'s last accepted write at this revision (`null`: none yet): what `LogSubmission.assumes` names. */
   topicLastOpId(topic: string): string | null
+  /** The cryptographic state commitment digest of `topic` at this revision (changes on any state mutation, including out-of-order concurrent writes). */
+  topicStateRoot?(topic: string): string | null
   /** The writes this revision folded, in fold order, a page at a time (`LogEvents`). */
   readEvents(options?: LogReadEventsOptions): Promise<LogEvents>
   can(capability: string, principalHex?: string): boolean
@@ -1664,6 +1666,12 @@ export class LogApplicationSession {
         const domain = snapshot.topicToDomain.get(topic)
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return snapshot.domains.get(domain)?.lastOps.get(topic) ?? null
+      },
+      topicStateRoot: (topic: string): string | null => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        const domain = snapshot.topicToDomain.get(topic)
+        if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return snapshot.domains.get(domain)?.topicRoots.get(topic) ?? null
       },
       readEvents: ({ topics: wanted, cursor, limit = 100 }: LogReadEventsOptions = {}): Promise<LogEvents> => {
         if (released) return Promise.reject(new Error('READ_VIEW_RELEASED'))
@@ -3979,7 +3987,7 @@ export class LogApplicationSession {
       syncError: this.#syncError,
       ...(this.#contentPublishError !== null && { contentPublishError: this.#contentPublishError }),
       ...(this.#lastPrefetchError !== null && { lastPrefetchError: this.#lastPrefetchError }),
-      canAuthor: this.session.authority === null || this.isWriter(),
+      canAuthor: this.session.authority === null || this.isWriter() || (!this.session.authority.latest().registers.banned.has(this.publicKeyHex) && opensWrites(this.session.authority.latest().registers, ANYONE)),
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
@@ -4929,7 +4937,7 @@ export class LogApplicationSession {
             // Use the ordinary verified peer ingestion path. A lost, damaged or
             // incomplete hint leaves missing tags and triggers normal catch-up.
             if (batch && !this.#closed && !this.#paused && this.session.online && !this.#needsBoot &&
-              batch.domain !== AUTHORITY_DOMAIN && (this.#mesh?.list().length ?? 0) === 0 &&
+              batch.domain !== AUTHORITY_DOMAIN &&
               Array.isArray(batch.facts) && batch.facts.length > 0 && batch.facts.length <= NOTICE_MAX_ENTRIES) {
               try {
                 await this.session.ingestPeerFacts(batch.domain, batch.facts)

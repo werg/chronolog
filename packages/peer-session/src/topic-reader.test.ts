@@ -351,6 +351,62 @@ describe('createTopicReader', () => {
     expect(s3.changedKeys).toEqual(['index', 'item:doc/b'])
     expect(s3.changedTopics).toEqual(['doc/b', 'index'])
   })
+
+  it('invalidates cached topic when topicStateRoot changes even if topicLastOpId stays unchanged (out-of-order concurrent write)', async () => {
+    let queries = 0
+    const reader = createTopicReader({
+      queries: () => [{ topic: 'journal' }],
+      assemble: (_view, values, info) => ({
+        rows: values.get('journal') as string[],
+        changedTopics: [...info.changedTopics],
+      }),
+    })
+    const makeView = (stateRoot: string, topicRoot: string, rows: string[]): TopicReaderView => ({
+      revision: { digest: stateRoot },
+      stateRoot,
+      authorityRoot: 'auth-1',
+      bindingsRoot: 'bind-1',
+      topics: ['journal'],
+      topicLastOpId: () => 'op-B',
+      topicStateRoot: () => topicRoot,
+      query: async <T = unknown>() => { queries++; return rows as T },
+      release() {},
+    })
+
+    const r1 = await reader.derive(makeView('sr-1', 'tr-1', ['B1']))
+    expect(r1.rows).toEqual(['B1'])
+    expect(queries).toBe(1)
+
+    // Out-of-order concurrent write A1 lands before B1: topicLastOpId is still 'op-B',
+    // but stateRoot and topicStateRoot both advance. Must re-query instead of serving stale ['B1']!
+    const r2 = await reader.derive(makeView('sr-2', 'tr-2', ['A1', 'B1']))
+    expect(r2.rows).toEqual(['A1', 'B1'])
+    expect(r2.changedTopics).toEqual(['journal'])
+    expect(queries).toBe(2)
+
+    // Real LogReadView exposes topicStateRoot across MessagePort proxy and changes on write
+    const { session } = await openMessages()
+    const ch = new MessageChannel()
+    const stop = serveLogApplication(session, ch.port1)
+    const remote = await connectLogApplication(ch.port2)
+    try {
+      const v1 = await remote.readView()
+      const root1 = v1.topicStateRoot?.('messages') ?? null
+      v1.release()
+      expect(root1).toMatch(/^[0-9a-f]{64}$/u)
+
+      await session.write('messages', 'say', { text: 'hello' })
+      const v2 = await remote.readView()
+      const root2 = v2.topicStateRoot?.('messages') ?? null
+      v2.release()
+      expect(root2).toMatch(/^[0-9a-f]{64}$/u)
+      expect(root2).not.toBe(root1)
+    } finally {
+      remote.close()
+      stop()
+      await session.close()
+    }
+  })
 })
 
 describe('createLiveView pauseWhenHidden', () => {

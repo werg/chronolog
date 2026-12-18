@@ -104,6 +104,7 @@ type OwnerMessage =
       readonly change: LogChange
       readonly topics: Readonly<Record<string, unknown>>
       readonly lastOps: Readonly<Record<string, string | null>>
+      readonly topicRoots?: Readonly<Record<string, string | null>>
       readonly grants: Readonly<Record<string, readonly string[]>>
     }
   | {
@@ -313,16 +314,19 @@ export function serveLogApplication(
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
       const lastOps: Record<string, string | null> = {}
+      const topicRoots: Record<string, string | null> = {}
       // Reuse only the exact immutable cut requested. Historical and racing
       // reads still receive their own state, independent of later events.
       const reuse = target === undefined && mirrorRoot === view.stateRoot
       for (const t of view.topics) {
         if (!reuse && session.session.mirrorsTopic(t)) states[t] = view.topic(t) ?? null
         lastOps[t] = view.topicLastOpId(t)
+        topicRoots[t] = view.topicStateRoot?.(t) ?? null
       }
       return {
         applicationId: view.applicationId,
         lastOps,
+        topicRoots,
         id,
         revision: view.revision,
         stateRoot: view.stateRoot,
@@ -1121,6 +1125,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly id: number
       readonly applicationId: string
       readonly lastOps: Readonly<Record<string, string | null>>
+      readonly topicRoots?: Readonly<Record<string, string | null>>
       readonly revision: LogRevision
       readonly stateRoot: string
       readonly authorityRoot: string | null
@@ -1162,6 +1167,11 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         if (released) throw new Error('READ_VIEW_RELEASED')
         if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return opened.lastOps[topic] ?? null
+      },
+      topicStateRoot: (topic: string) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return opened.topicRoots?.[topic] ?? null
       },
       readEvents: (readOptions?: LogReadEventsOptions) =>
         released

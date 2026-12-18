@@ -2281,9 +2281,14 @@ export class LogSession {
         if (lastOp !== null) lastOps.set(topic, lastOp)
       }
       const domainRoot = engine.computeStateRoot()
+      const topicRoots = new Map<string, string>()
+      for (const topic of states.keys()) {
+        const root = engine.getTopicStateRoot(topic)
+        if (root !== null) topicRoots.set(topic, root)
+      }
       // What this state folded: references to records never changed in place
       const folded: FoldedCut = { ...(this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }), engine }
-      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, foldHeads: copyFoldHeads(engine.foldHeads()), folded })
+      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, topicRoots, foldHeads: copyFoldHeads(engine.foldHeads()), folded })
     }
     const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
     const authorityGrants = rawGrants === undefined
@@ -6677,7 +6682,13 @@ export class LogSession {
         const lastOp = engine.getTopicLastOp(topic)
         if (lastOp !== null) lastOps.set(topic, lastOp)
       }
-      domains.set(domain, { label: engine.label, stateRoot: engine.computeStateRoot(), states, programs, lastOps, foldHeads: copyFoldHeads(engine.foldHeads()), folded: at.folded })
+      const domainRoot = engine.computeStateRoot()
+      const topicRoots = new Map<string, string>()
+      for (const topic of states.keys()) {
+        const root = engine.getTopicStateRoot(topic)
+        if (root !== null) topicRoots.set(topic, root)
+      }
+      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, topicRoots, foldHeads: copyFoldHeads(engine.foldHeads()), folded: at.folded })
     }
     const parts = this.#computeCommitmentParts(engines, cut.t, false)
     const rawGrants = view?.grants(cut.t)

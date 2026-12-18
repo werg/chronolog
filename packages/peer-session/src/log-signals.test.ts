@@ -323,7 +323,8 @@ describe('signals on the mesh and the relay', () => {
     await vi.waitFor(async () => expect(await feed()).toBe(1), { timeout: 10_000 })
     await new Promise(resolve => setTimeout(resolve, 4_000))
     expect(page.gates[2]!.refused).toBe(0)
-    // A writer with no links: only the service has its write, and the notice is the reader's one news of it
+    // A writer with no links: bounded public writes arrive directly in the change notice's publicBatch
+    // (0 extra pull round trips), and an unbatched notice still falls back to syncWithHost.
     page.gates[2]!.paused = false
     await page.apps[3]!.close()
     const outside = await page.open(3, false)
@@ -331,7 +332,26 @@ describe('signals on the mesh and the relay', () => {
     await outside.write('feed', 'add', 'from outside the mesh')
     await outside.sync()
     await vi.waitFor(async () => expect(await feed()).toBe(2), { timeout: 10_000 })
-    expect(syncs).toHaveBeenCalled()
+    // Strip publicBatch across the mesh to verify fallback pull via syncWithHost when unbatched
+    const prevRelays = page.gates.slice(0, 3).map(g => g.relay)
+    for (const gate of page.gates.slice(0, 3)) {
+      gate.relay = signals => signals.map(s => {
+        if (s.topic !== LOG_CHANGED_SIGNAL) return s
+        const { publicBatch: _drop, ...rest } = s
+        return rest
+      })
+    }
+    try {
+      await outside.write('feed', 'add', 'unbatched from outside the mesh')
+      await outside.sync()
+      await vi.waitFor(async () => expect(await feed()).toBe(3), { timeout: 10_000 })
+      expect(syncs).toHaveBeenCalled()
+    } finally {
+      page.gates.slice(0, 3).forEach((gate, i) => {
+        if (prevRelays[i] === undefined) delete gate.relay
+        else gate.relay = prevRelays[i]!
+      })
+    }
   }, 120_000)
 
   it('a linked member skips the sync a notice of a private write asks for when its links carried it: the writer uploads the envelope its links carry', async () => {

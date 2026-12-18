@@ -474,6 +474,8 @@ export interface LogSessionSnapshot {
     readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
     /** Each written topic's last accepted write (fact id), as `UnsignedFact.assumes` names it. */
     readonly lastOps: ReadonlyMap<string, string>
+    /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
+    readonly topicRoots: ReadonlyMap<string, string>
     /** The fold's topic and author heads at the capture, as programs read them. */
     readonly foldHeads: DomainFoldHeads
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */

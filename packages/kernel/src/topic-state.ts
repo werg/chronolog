@@ -109,6 +109,7 @@ export class FoldCommitment {
   #topics = new Set<string>()
   #authors = new Set<string>()
   #imports = new Set<string>()
+  #topicHashes = new Map<string, string>()
 
   clone(): FoldCommitment {
     const next = new FoldCommitment()
@@ -117,6 +118,7 @@ export class FoldCommitment {
       next.#topics = new Set(this.#topics)
       next.#authors = new Set(this.#authors)
       next.#imports = new Set(this.#imports)
+      next.#topicHashes = new Map(this.#topicHashes)
     }
     return next
   }
@@ -124,14 +126,20 @@ export class FoldCommitment {
   topic(name: string): void { if (this.#tree) this.#topics.add(name) }
   author(id: string): void { if (this.#tree) this.#authors.add(id) }
   imported(id: string): void { if (this.#tree) this.#imports.add(id) }
+  topicHash(name: string): string | null { return this.#topicHashes.get(name) ?? null }
 
   root(topics: ReadonlySet<string>, entry: (topic: string) => unknown,
     authors: ReadonlyMap<string, { opId: string; authorTimestampMs: number }>, imported: ReadonlySet<string>): string {
     if (this.#tree && !(this.#topics.size || this.#authors.size || this.#imports.size)) return this.#tree.root
     const rows: ProllyEntry[] = []
-    const add = (kind: string, name: string, value: unknown) =>
-      rows.push({ key: encodeKernelCbor([kind, name]), value: sha256Sync(encodeKernelCbor(value)) })
-    for (const name of this.#tree ? this.#topics : topics) add('topic', name, entry(name))
+    const add = (kind: string, name: string, value: unknown): Uint8Array => {
+      const digest = sha256Sync(encodeKernelCbor(value))
+      rows.push({ key: encodeKernelCbor([kind, name]), value: digest })
+      return digest
+    }
+    for (const name of this.#tree ? this.#topics : topics) {
+      this.#topicHashes.set(name, bytesToHex(add('topic', name, entry(name))))
+    }
     for (const id of this.#tree ? this.#authors : authors.keys()) {
       const head = authors.get(id)!
       add('author', id, [head.opId, head.authorTimestampMs])
