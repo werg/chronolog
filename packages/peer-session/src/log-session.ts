@@ -2588,11 +2588,11 @@ export class LogSession {
     const want = [...new Set(hashes)]
     const seen = new Set<string>()
     let fetched = 0
-    let localHits = 0
     let round = 0
     while (want.length > 0) {
       progress?.signal?.throwIfAborted()
       const todo: string[] = []
+      let roundHits = 0
       for (const h of want.splice(0, 4096)) {
         if (seen.has(h)) continue
         seen.add(h)
@@ -2600,7 +2600,7 @@ export class LogSession {
         progress?.signal?.throwIfAborted()
         if (node === null) todo.push(h)
         else {
-          localHits++
+          roundHits++
           shown?.node(h, node.bytes.byteLength, node.links, false)
           if (progress?.links !== false) for (const link of node.links) if (!seen.has(link)) want.push(link)
         }
@@ -2625,15 +2625,16 @@ export class LogSession {
       const fallback = this.#hasContentFallback()
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
-      // In `adaptive` mode (demand-faulted roots like process checkpoints), round 0 probes only the
-      // root alone (~2 KiB): if most children miss local CAS (cold tree, even with a few shared
-      // zero-pages/descriptors cached), round 1+ streams closures; if a substantial share hits local
-      // CAS (CoW delta), closure stays off so we fetch only dirty branches.
-      const isDelta = localHits > 0 && localHits * 2 >= todo.length
+      // In `adaptive` mode (demand-faulted roots like process checkpoints), single-root headers
+      // (depth 0 checkpoint -> depth 1 ramRoot) probe without closure (~2 KiB); once fanout expands,
+      // per-round `roundHits` distinguishes cold heaps (stream closure in parallel 2 MiB chunks) from
+      // warm CoW deltas (closure stays off so we fetch only dirty branches).
+      const isProbingHeader = progress?.closure === 'adaptive' && currentRound <= 1 && todo.length <= 2
+      const isDelta = roundHits >= 2 && roundHits * 2 >= todo.length
       const closure = progress?.links !== false
         && progress?.closure !== false
         && !isDelta
-        && !(progress?.closure === 'adaptive' && currentRound === 0)
+        && !isProbingHeader
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
       // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
@@ -2652,7 +2653,6 @@ export class LogSession {
           if (!requested.has(n.hash)) {
             const held = await cas.get(n.hash, 'public')
             if (held !== null) {
-              localHits++
               cachedNodes.set(at, held)
               continue
             }

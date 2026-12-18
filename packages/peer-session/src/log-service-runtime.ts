@@ -205,7 +205,11 @@ export interface LogServiceOptions {
 /** Opaque isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
 export interface LogAuthorityCache {
   readonly maxEntries: number
-  readonly entries: Map<string, { readonly stored: StoredRegisters; readonly authorityEval: ReferenceResult }>
+  readonly entries: Map<string, {
+    readonly stored: StoredRegisters
+    readonly authorityEval: ReferenceResult
+    fold?: { readonly times: readonly number[]; readonly registers: readonly AuthorityRegisters[]; readonly latestTimeMs: number }
+  }>
 }
 
 /** Create a bounded cache of immutable `(logId, authorityRoot)` authority snapshots for stateless hosts. */
@@ -617,6 +621,7 @@ export class LogService {
     let stored: StoredRegisters
     let subscriptionRows: BytesStoreEntry[]
     let authorityEval: ReferenceResult
+    let cachedFold: AuthorityFold | null = null
     if (this.#authorityCache !== null) {
       const [loadedAuth, loadedIngress, loadedSubs] = await readTogether(
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
@@ -634,6 +639,9 @@ export class LogService {
         this.#authorityCache.entries.set(cacheKey, hit)
         stored = { registers: hit.stored.registers.clone(), order: hit.stored.order.clone() }
         authorityEval = hit.authorityEval
+        if (hit.fold !== undefined) {
+          cachedFold = { times: hit.fold.times, registers: hit.fold.registers, latestTimeMs: hit.fold.latestTimeMs, signers: new Map() }
+        }
       } else {
         stored = await this.#readRegisterRows(logId)
         authorityEval = evaluateAuthority(authorityGenesisOf(genesis), stored.registers)
@@ -665,7 +673,7 @@ export class LogService {
       // The evaluation the latest authority statement settled, at its time
       authorityEval,
       authorityEvalFor: authority,
-      fold: null,
+      fold: cachedFold,
       authorityRoot: auth.root,
       ingressEvents: ingress ?? [],
       subscriptions,
@@ -1183,7 +1191,12 @@ export class LogService {
     if (log.fold !== null) return log.fold
     const state = await this.#authorityAt(log)
     const times = [...state.snapshots.keys()].sort((a, b) => a - b)
-    log.fold = { times, registers: times.map(t => state.snapshots.get(t)!), latestTimeMs: state.latestTimeMs, signers: new Map() }
+    const registers = times.map(t => state.snapshots.get(t)!)
+    log.fold = { times, registers, latestTimeMs: state.latestTimeMs, signers: new Map() }
+    if (this.#authorityCache !== null && log.authorityRoot) {
+      const cached = this.#authorityCache.entries.get(`${log.genesis.logId}:${log.authorityRoot}`)
+      if (cached !== undefined) cached.fold = { times, registers, latestTimeMs: state.latestTimeMs }
+    }
     return log.fold
   }
 
