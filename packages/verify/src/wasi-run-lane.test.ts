@@ -235,6 +235,41 @@ describe('warm run lane lifetime', () => {
     expect(owners).toHaveLength(6)
     expect(terminated).toBe(1)
   })
+
+  it('evicts idle workers after idleMs and on trimIdle, then respawns cleanly for the next run', async () => {
+    let spawned = 0
+    let terminated = 0
+    const lane = createWasiRunLane(() => {
+      spawned++
+      let receive!: (message: unknown) => void
+      return {
+        onMessage(listener) { receive = listener; receive({ t: 'ready' }) },
+        onError() {},
+        postMessage() { receive({ t: 'done', writes: [], value: { output: 'ok', reads: {} } }) },
+        terminate() { terminated++ },
+      }
+    }, { idleMs: 30 })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const run = () => lane.run({
+      cas, partition: 'public', inputs: {}, context: null,
+      descriptor: {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+        program: casRef('b'.repeat(64)), maxMemoryBytes: 65536, maxFuel: 100,
+      },
+    }, new AbortController().signal)
+    try {
+      await run()
+      expect(spawned).toBe(1)
+      expect(terminated).toBe(0)
+      await new Promise(resolve => setTimeout(resolve, 60))
+      expect(terminated).toBe(1)
+      // Next run respawns transparently
+      await run()
+      expect(spawned).toBe(2)
+      lane.trimIdle?.()
+      expect(terminated).toBe(2)
+    } finally { lane.close() }
+  })
 })
 
 describe('aborting a one-shot run on a run lane', () => {

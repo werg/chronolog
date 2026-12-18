@@ -39,8 +39,15 @@ export interface WasiRunLane {
   run(job: WasiRunJob, signal: AbortSignal): Promise<WasiRunResult>
   /** Pre-spawn the idle worker so the first run does not pay worker boot/module-load latency. */
   warm?(): void | Promise<void>
+  /** Terminate only the idle worker (reclaims Wasm/cache RAM without disturbing active runs). */
+  trimIdle?(): void
   /** Terminate the idle worker (runs in progress go on; their workers end with them). */
   close(): void
+}
+
+export interface WasiRunLaneOptions {
+  /** Terminate an idle run-lane worker after this many ms (default 45 s; 0 disables auto-eviction). */
+  readonly idleMs?: number
 }
 
 type ToRunWorker =
@@ -56,7 +63,8 @@ type FromRunWorker =
   | { readonly t: 'zk-verifier'; readonly rid: number }
   | { readonly t: 'done'; readonly writes: readonly BytesStoreEntry[]; readonly value?: WasiRunResult; readonly error?: WireError }
 
-const MAX_LANE_CAS_CACHE_BYTES = 32 * 1024 * 1024
+const MAX_LANE_CAS_CACHE_BYTES = 16 * 1024 * 1024
+const DEFAULT_RUN_LANE_IDLE_MS = 45_000
 const PUBLIC_CAS_KEY = /^cas\/pub\/[0-9a-f]{64}$/u
 
 /**
@@ -242,9 +250,30 @@ interface LaneWorker {
  * when it ends; an aborted run's worker is terminated, so the next run starts on a new one. At
  * most one idle worker is kept (warm: its compiled programs stay cached).
  */
-export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLane {
+export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: WasiRunLaneOptions = {}): WasiRunLane {
+  const idleMs = options.idleMs === undefined ? DEFAULT_RUN_LANE_IDLE_MS : Math.max(0, Math.floor(options.idleMs))
   let idle: LaneWorker | null = null
+  let idleTimer: ReturnType<typeof setTimeout> | null = null
   let generation = 0
+  const clearIdleTimer = (): void => {
+    if (idleTimer !== null) {
+      clearTimeout(idleTimer)
+      idleTimer = null
+    }
+  }
+  const scheduleIdleEvict = (): void => {
+    clearIdleTimer()
+    if (idle === null || idleMs <= 0) return
+    idleTimer = setTimeout(() => {
+      idleTimer = null
+      const worker = idle
+      idle = null
+      if (worker !== null) end(worker)
+    }, idleMs)
+    if (typeof (idleTimer as { unref?: () => void }).unref === 'function') {
+      (idleTimer as { unref: () => void }).unref()
+    }
+  }
   // Sweep epochs are local to a store. A shared lane must not make a public
   // body available in a different store that never received it.
   const identities = new WeakMap<object, number>()
@@ -265,7 +294,10 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
     endpoint.onError?.(error => {
       if (worker.dead) return
       worker.dead = true
-      if (idle === worker) idle = null
+      if (idle === worker) {
+        idle = null
+        clearIdleTimer()
+      }
       const failure = new Error(`WASI_RUN_LANE_FAILED: ${error.message}`, { cause: error })
       worker.rejectStartup(failure)
       worker.fail?.(failure)
@@ -288,14 +320,17 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
     worker.fail = null
     if (worker.dead) return
     worker.endpoint.setBusy?.(false)
-    if (idle === null) idle = worker
-    else end(worker)
+    if (idle === null) {
+      idle = worker
+      scheduleIdleEvict()
+    } else end(worker)
   }
   return {
     run(job, signal) {
       signal.throwIfAborted()
       const { cas, queryTopic, zkVerifier, ...rest } = job
       const startedIn = generation
+      clearIdleTimer()
       const worker = idle ?? start()
       idle = null
       worker.endpoint.setBusy?.(true)
@@ -370,16 +405,27 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint): WasiRunLa
       })
     },
     warm() {
-      if (idle !== null) return idle.ready
+      if (idle !== null) {
+        scheduleIdleEvict()
+        return idle.ready
+      }
       const worker = start()
       if (!worker.dead) {
         worker.endpoint.setBusy?.(false)
         idle = worker
+        scheduleIdleEvict()
       }
       return worker.ready
     },
+    trimIdle() {
+      clearIdleTimer()
+      const worker = idle
+      idle = null
+      if (worker !== null) end(worker)
+    },
     close() {
       generation++
+      clearIdleTimer()
       const worker = idle
       idle = null
       if (worker !== null) end(worker)

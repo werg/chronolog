@@ -221,7 +221,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       gets.set(rid, resolve)
       post({ t: 'get', rid, id: current, keys })
     }))
-    cas = new WorkerCas(store, options.cacheBytes ?? 48 * 1024 * 1024)
+    cas = new WorkerCas(store, options.cacheBytes ?? 24 * 1024 * 1024)
     cas.markPartial()
     stores.set(cid, cas)
     while (stores.size > MAX_CAS) stores.delete(stores.keys().next().value!)

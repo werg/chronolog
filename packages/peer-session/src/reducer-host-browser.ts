@@ -5,8 +5,13 @@
  * (`serveTabWorkerOwner` does this itself), so no extra asset or bundle entry is needed.
  */
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { computePoolCap } from '@chronolog/kernel'
 import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { createWasiRunLane, type WasiRunLane } from '../../materializer/src/wasi-run-lane.js'
+
+/** Browser tabs share renderer RAM; cap default parallel reducer workers to avoid multi-GiB fanout on high-core hosts. */
+const BROWSER_DEFAULT_MAX_WORKERS = 4
+const BROWSER_DEFAULT_NESTED_WORKERS = 4
 
 /** Name prefix of a reducer worker (`<prefix><pool index>`). */
 export const REDUCER_WORKER_NAME_PREFIX = 'chronolog-reducer:'
@@ -54,8 +59,8 @@ export function createBrowserReducerHost(options: BrowserReducerHostOptions = {}
     spawn: (index: number) => browserReducerEndpoint(new Worker(url, { type: 'module', name: `${REDUCER_WORKER_NAME_PREFIX}${index}` })),
     ...(options.sqliteWasmModule === undefined ? {} : { sqliteWasmModule: options.sqliteWasmModule }),
     ...(options.deferStart === undefined ? {} : { deferStart: options.deferStart }),
-    ...(options.maxWorkers === undefined ? {} : { maxWorkers: options.maxWorkers }),
-    ...(options.nestedWorkers === undefined ? {} : { nestedWorkers: options.nestedWorkers }),
+    maxWorkers: options.maxWorkers ?? Math.min(BROWSER_DEFAULT_MAX_WORKERS, computePoolCap()),
+    nestedWorkers: options.nestedWorkers ?? BROWSER_DEFAULT_NESTED_WORKERS,
     ...(options.agingMs === undefined ? {} : { agingMs: options.agingMs }),
   })
 }

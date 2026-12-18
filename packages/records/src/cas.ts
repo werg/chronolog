@@ -97,7 +97,7 @@ export interface CasOptions {
 /** Default byte bound of a store's in-memory read cache (`CasOptions.maxCacheBytes`). */
 export const DEFAULT_CAS_CACHE_BYTES = 64 * 1024 * 1024
 /** Default byte bound of the nodes whole-tree readers hold (`CasOptions.maxRetainedBytes`). */
-export const DEFAULT_CAS_RETAINED_BYTES = 512 * 1024 * 1024
+export const DEFAULT_CAS_RETAINED_BYTES = 128 * 1024 * 1024
 /** Default maximum payload of one CAS node (`CasOptions.maxChunkBytes`). */
 export const DEFAULT_CAS_MAX_CHUNK_BYTES = 4 * 1024 * 1024
 
