@@ -148,6 +148,7 @@ import {
   commitAuthored,
   wrapFactForEpoch,
   publishDeclaredContent,
+  unpublishedDeclaredRoots,
   declarations,
 } from './log-session-authoring.js'
 import { type LogSessionNoticesAccess, subscribeNotices, unsubscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
@@ -175,6 +176,7 @@ import type {
   NoticeSubscription,
   PublishedExportView,
   TransferredCasNode,
+  PutContentRequest,
   RelayedSignal,
   AuthorityFactResult,
   StartingEpochKey,
@@ -3013,6 +3015,68 @@ export class LogSession {
     // Closed under links: each node sent links only to nodes sent with it or held before
     for (const hash of hashes) this.#hostHolds.add(hash)
     return sent
+  }
+
+  /**
+   * Prepare a small fresh public CAS diff (`<= 64` nodes, `<= 256 KiB` compressed) to ride inline
+   * on `submitEntries` in 1 RTT (skipping both `holdsContent` and a separate `putContent` call).
+   * Returns `{ kind: 'none' }` when all roots are already held, `{ kind: 'inline', ... }` when
+   * small enough to piggyback, or `{ kind: 'separate' }` when large/incomplete (fall back to `putContent`).
+   */
+  async #prepareInlineDeclaredContent(
+    facts: readonly SignedFact[],
+  ): Promise<{ readonly kind: 'none' } | { readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined || !this.host) return { kind: 'none' }
+    const roots = await unpublishedDeclaredRoots(this.#authoringAccess, facts)
+    if (roots.length === 0) return { kind: 'none' }
+    if (roots.some(r => this.#publishingRoots.has(r))) return { kind: 'separate' }
+    const MAX_INLINE_NODES = 64
+    const MAX_INLINE_BYTES = 256 * 1024
+    const order: string[] = []
+    const seen = new Set<string>()
+    for (const r of roots) if (!this.#hostHolds.has(r) && !seen.has(r)) { seen.add(r); order.push(r) }
+    for (let at = 0; at < order.length; ) {
+      if (order.length > MAX_INLINE_NODES) return { kind: 'separate' }
+      const frontier = order.slice(at, at + PUBLICATION_READS)
+      const results = await Promise.allSettled(frontier.map(hash => cas.get(hash, 'public', { cache: false })))
+      for (const res of results) {
+        if (res.status === 'rejected' || res.value === null) return { kind: 'separate' }
+        at++
+        for (const link of res.value.links) {
+          if (!this.#hostHolds.has(link) && !seen.has(link)) {
+            seen.add(link)
+            order.push(link)
+            if (order.length > MAX_INLINE_NODES) return { kind: 'separate' }
+          }
+        }
+      }
+    }
+    const nodes: TransferredCasNode[] = []
+    let bytes = 0
+    let plainBytes = 0
+    for (let at = 0; at < order.length; at += PUBLICATION_READS) {
+      const slice = order.slice(at, at + PUBLICATION_READS)
+      const bodies = await cas.getTransferBodies(slice, 'deflate-raw')
+      for (let i = 0; i < slice.length; i++) {
+        const outcome = bodies[i]!
+        if (!outcome.ok || outcome.value === null) return { kind: 'separate' }
+        const got = outcome.value
+        bytes += got.body.byteLength
+        plainBytes += got.plainByteLength
+        if (bytes > MAX_INLINE_BYTES || plainBytes > LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES) return { kind: 'separate' }
+        nodes.push({ hash: slice[i]!, encoded: got.body, partition: 'public' })
+      }
+    }
+    const guestCred = !this.#authorityAllowsMe('write') && this.#guestCredential !== null
+      ? { accountId: this.#guestCredential.accountId, ...this.#guestCredential.attestation }
+      : undefined
+    const request = this.#request('put_content', this.logId, {
+      nodes,
+      roots,
+      ...(guestCred !== undefined ? { credential: guestCred } : {}),
+    })
+    return { kind: 'inline', request, hashes: order }
   }
 
   /**
@@ -6972,9 +7036,9 @@ export class LogSession {
     return fact !== undefined && bytesToHex(fact.author) === this.identity.publicKeyHex
   }
 
-  peerResults(facts: readonly SignedFact[], budget: number): ResultNode[] {
+  peerResults(facts: readonly SignedFact[], budget: number, skip?: ReadonlySet<string>): ResultNode[] {
     const cas = this.#modulePrograms?.options.cas
-    return cas && budget > 0 ? packResults(cas, facts, budget) : []
+    return cas && budget > 0 ? packResults(cas, facts, budget, skip !== undefined ? { skip } : undefined) : []
   }
 
   /**
@@ -7503,6 +7567,8 @@ export class LogSession {
       getGroupKey: (...args) => this.getGroupKey(...args),
       wrapFactForEpoch: (...args) => this.#wrapFactForEpoch(...args),
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
+      prepareInlineDeclaredContent: facts => this.#prepareInlineDeclaredContent(facts),
+      noteHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
       obtainGroupKey: (...args) => this.#obtainGroupKey(...args),
       pullAuthority: (...args) => this.#pullAuthority(...args),
       get authorityView() { return session.#authorityView },

@@ -1,5 +1,5 @@
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { decodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
 import { perfCounters } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
@@ -29,6 +29,7 @@ import {
   createSqlLogStorage,
   connectLogService,
   createLogServiceHandler,
+  encodeCompactContentQuery,
   decodeLogWire,
   encodeLogWire,
   openLogServiceHost,
@@ -211,7 +212,7 @@ describe('hosted log service', () => {
     const handler = createLogServiceHandler(host)
     const base = 'https://service.test/log'
     const requests: Request[] = []
-    const client = connectLogService(base, { pullByGet: true, fetch: async (url, init) => {
+    const client = connectLogService(base, { fetch: async (url, init) => {
       const request = new Request(url, init)
       requests.push(request)
       return (await handler(request))!
@@ -226,44 +227,45 @@ describe('hosted log service', () => {
     expect(requests.map(r => r.cache)).toEqual(['no-store', 'no-store'])
   })
 
-  it('answers content in CBOR on GET and POST and refuses a request that does not accept it, LOG_CONTENT_CBOR_REQUIRED', async () => {
+  it('answers content in CBOR on compact GET only, refuses POST (405) and non-CBOR Accept (406)', async () => {
     const bytes = new Uint8Array(4096).fill(255)
     const hash = computeCasHash(bytes)
     const result = { nodes: [{ hash, encoded: encodeCasNode(bytes), partition: 'public' }], absent: [] }
     const call = vi.fn(async () => result)
     const handler = createLogServiceHandler({ call })
     const base = 'https://service.test/log'
-    const args = encodeLogWire(['log', [hash]])
-    const url = `${base}/getContent?a=${encodeURIComponent(args)}`
-    // A JSON-only request (no Accept, or JSON alone), by GET or POST, is refused before any work
-    for (const init of [{}, { headers: { accept: 'application/json' } }, { method: 'POST', body: args }]) {
-      const refused = (await handler(new Request(init.method === 'POST' ? `${base}/getContent` : url, init)))!
+    const url = `${base}/getContent?${encodeCompactContentQuery('log', [hash])}`
+    // POST /getContent is refused with 405 (no legacy POST content path)
+    const postRefused = (await handler(new Request(`${base}/getContent`, { method: 'POST', headers: { accept: 'application/cbor' }, body: encodeLogWire(['log', [hash]]) })))!
+    expect(postRefused.status).toBe(405)
+    // A JSON-only GET request (no Accept, or JSON alone) is refused with 406 before any work
+    for (const init of [{}, { headers: { accept: 'application/json' } }]) {
+      const refused = (await handler(new Request(url, init)))!
       expect(refused.status).toBe(406)
       expect((decodeLogWire(await refused.text()) as { error: string }).error).toMatch(/^LOG_CONTENT_CBOR_REQUIRED:/u)
     }
     expect(call).not.toHaveBeenCalled()
     const text = encodeLogWire({ result })
-    for (const pullByGet of [true, false]) {
-      const client = connectLogService(base, { pullByGet, fetch: async (input, init) => {
-        const request = new Request(input, init)
-        expect(init?.cache).toBe(pullByGet ? 'default' : 'no-store')
-        expect(request.headers.get('accept')).toBe('application/cbor')
-        const response = (await handler(request))!
-        expect(response.headers.get('content-type')).toBe('application/cbor')
-        expect(response.headers.get('vary')).toBe('Accept')
-        expect(response.headers.get('cache-control')).toBe(pullByGet ? 'public, max-age=31536000, immutable' : 'no-store')
-        const binary = new Uint8Array(await response.clone().arrayBuffer())
-        expect(binary.byteLength).toBeLessThan(text.length)
-        expect(decodeKernelCbor(binary)).toEqual(decodeLogWire(text))
-        return response
-      } })
-      const got = await client.getContent('log', [hash])
-      expect(got.nodes[0]!.encoded).toBeInstanceOf(Uint8Array)
-      expect(got).toEqual(result)
-    }
+    const client = connectLogService(base, { fetch: async (input, init) => {
+      const request = new Request(input, init)
+      expect(request.method).toBe('GET')
+      expect(init?.cache).toBe('default')
+      expect(request.headers.get('accept')).toBe('application/cbor')
+      const response = (await handler(request))!
+      expect(response.headers.get('content-type')).toBe('application/cbor')
+      expect(response.headers.get('vary')).toBe('Accept')
+      expect(response.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
+      const binary = new Uint8Array(await response.clone().arrayBuffer())
+      expect(binary.byteLength).toBeLessThan(text.length)
+      expect(decodeKernelCbor(binary)).toEqual(decodeLogWire(text))
+      return response
+    } })
+    const got = await client.getContent('log', [hash])
+    expect(got.nodes[0]!.encoded).toBeInstanceOf(Uint8Array)
+    expect(got).toEqual(result)
   })
 
-  it('serves immutable content GETs without caching absent, empty or refused answers', async () => {
+  it('serves immutable compact content GETs without caching absent, empty or malformed answers', async () => {
     const hash = computeCasHash(new Uint8Array([42]))
     const node = { hash, encoded: encodeCasNode(new Uint8Array([42])), partition: 'public' }
     const call = vi.fn(async (_method: string, args: readonly unknown[]) => {
@@ -271,48 +273,77 @@ describe('hosted log service', () => {
       return { nodes: hashes.includes(hash) ? [node] : [], absent: hashes.filter(h => h !== hash) }
     })
     const handler = createLogServiceHandler({ call })
-    const get = async (args: unknown) => (await handler(new Request(`https://host/log/getContent?a=${encodeURIComponent(encodeLogWire(args))}`, { headers: { accept: 'application/cbor' } })))!
+    const getQuery = async (query: string) => (await handler(new Request(`https://host/log/getContent?${query}`, { headers: { accept: 'application/cbor' } })))!
     const options = { encodings: ['deflate-raw'] }
-    const ok = await get(['log', [hash], options])
+    const ok = await getQuery(encodeCompactContentQuery('log', [hash], options))
     expect(call).toHaveBeenCalledWith('getContent', ['log', [hash], options])
     expect(ok.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
     expect(decodeKernelCbor(new Uint8Array(await ok.arrayBuffer()))).toEqual({ result: { nodes: [node], absent: [] } })
     for (const hashes of [[hash, 'f'.repeat(64)], []]) {
-      const response = await get(['log', hashes])
+      const response = await getQuery(encodeCompactContentQuery('log', hashes))
       expect(response.status).toBe(200)
       expect(response.headers.get('cache-control')).toBe('no-store')
     }
     call.mockClear()
-    for (const args of [null, ['log'], [1, []], ['log', hash], ['log', [], {}, {}], ['x'.repeat(4096), []],
-      ...[null, undefined, [], new Map(), { reader: {} }, { unknown: true }, { encodings: [42] }].map(o => ['log', [], o])]) {
-      const refused = await get(args)
+    for (const bad of ['', 'h=abc', 'l=&h=abc', 'l=log&a=1', 'l=log&c=2', 'l=log&unknown=1']) {
+      const refused = await getQuery(bad)
       expect(refused.status).toBe(400)
       expect(refused.headers.get('cache-control')).toBe('no-store')
     }
     expect(call).not.toHaveBeenCalled()
   })
 
-  it('uses GET for short unsigned getContent requests only on GET-capable connections', async () => {
+  it('always uses compact GET for getContent and auto-chunks >64 hashes into parallel cacheable GETs', async () => {
     const requests: Request[] = []
     const fetch = async (url: string, init: RequestInit) => {
       requests.push(new Request(url, init))
-      return new Response(encodeLogWire({ result: { nodes: [], absent: [] } }))
+      return new Response(encodeKernelCbor({ result: { nodes: [], absent: [] } }) as BodyInit, {
+        headers: { 'content-type': 'application/cbor' },
+      })
     }
     const base = 'https://service.test/log'
-    const client = connectLogService(base, { fetch, pullByGet: true })
+    const client = connectLogService(base, { fetch })
     const hash = 'a'.repeat(64)
     const options = { encodings: ['deflate-raw'] }
     await client.getContent('log', [hash], options)
-    await client.getContent('log', [hash])
-    const large = Array<string>(32).fill(hash)
-    await client.getContent('log', large)
-    const signed = { ...options, reader: { signature: 'private' } }
-    await client.getContent('log', [hash], signed)
-    await connectLogService(base, { fetch }).getContent('log', [hash])
-    expect(requests.map(r => r.method)).toEqual(['GET', 'GET', 'POST', 'POST', 'POST'])
-    expect(requests[0]!.url).toBe(`${base}/getContent?a=${encodeURIComponent(encodeLogWire(['log', [hash], options]))}`)
-    expect(decodeLogWire(await requests[2]!.text())).toEqual(['log', large])
-    expect(requests[3]!.url).toBe(`${base}/getContent`)
+    // 64 hashes fit in one compact GET URL (< 3 KiB)
+    const batch64 = Array.from({ length: 64 }, (_, i) => i.toString(16).padStart(64, '0'))
+    await client.getContent('log', batch64, options)
+    // 100 hashes split into 2 compact GETs (64 + 36)
+    const batch100 = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(64, '0'))
+    await client.getContent('log', batch100, options)
+    expect(requests.map(r => r.method)).toEqual(['GET', 'GET', 'GET', 'GET'])
+    expect(requests[0]!.url).toBe(`${base}/getContent?${encodeCompactContentQuery('log', [hash], options)}`)
+    expect(requests[1]!.url.length).toBeLessThan(3100)
+  })
+
+  it('requires CBOR binary on putContent (rejects JSON with 415) and sends putContent/submitEntries as CBOR', async () => {
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const handler = createLogServiceHandler(host)
+    const base = 'https://service.test/log'
+    const jsonRefused = (await handler(new Request(`${base}/putContent`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: encodeLogWire([{}]),
+    })))!
+    expect(jsonRefused.status).toBe(415)
+    const seenTypes: Record<string, string | null> = {}
+    const client = connectLogService(base, { fetch: async (url, init) => {
+      const req = new Request(url, init)
+      const method = new URL(url).pathname.split('/').at(-1)!
+      seenTypes[method] = req.headers.get('content-type')
+      return (await handler(req))!
+    } })
+    const owner = createLogIdentity()
+    const { logId } = await createLog(client, { creator: owner, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['t'] }] })
+    const data = new Uint8Array([1, 2, 3, 4])
+    const hash = computeCasHash(data)
+    const putReq = signHostRequest({
+      action: 'put_content', logId, signer: owner, issuedAtMs: Date.now(),
+      body: { nodes: [{ hash, encoded: encodeCasNode(data, []), partition: 'public' as const }], roots: [hash] },
+    })
+    expect(await client.putContent(putReq)).toEqual({ stored: 1 })
+    expect(seenTypes.putContent).toBe('application/cbor')
   })
 
   it('aborts in-flight getContent HTTP requests when options.signal aborts without putting signal on the wire', async () => {
@@ -326,12 +357,12 @@ describe('hosted log service', () => {
       }, { once: true })
     })
     const base = 'https://service.test/log'
-    const client = connectLogService(base, { fetch, pullByGet: true })
+    const client = connectLogService(base, { fetch })
     const hash = 'b'.repeat(64)
     const ac = new AbortController()
     const pending = client.getContent('log', [hash], { encodings: ['deflate-raw'], signal: ac.signal })
     await Promise.resolve()
-    expect(seenUrl).toBe(`${base}/getContent?a=${encodeURIComponent(encodeLogWire(['log', [hash], { encodings: ['deflate-raw'] }]))}`)
+    expect(seenUrl).toBe(`${base}/getContent?${encodeCompactContentQuery('log', [hash], { encodings: ['deflate-raw'] })}`)
     const reason = new Error('PREEMPTED_FOR_TEST')
     ac.abort(reason)
     await expect(pending).rejects.toThrow('PREEMPTED_FOR_TEST')

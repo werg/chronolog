@@ -172,7 +172,7 @@ describe('fact lane key ids', () => {
     const again = tx.compress(facts([third]))
     expect(again.carried).toEqual([])
     expect(authorsOf(rx.expand(again.message))).toEqual([third])
-    expect(encodePeerFactMessage(facts([third, self])).byteLength - encodePeerFactMessage(again.message).byteLength).toBeGreaterThan(2 * 2500)
+    expect(encodePeerFactMessage(facts([third, self])).byteLength - encodePeerFactMessage(again.message).byteLength).toBeGreaterThan(2 * 1800)
     // Statements name their signer by hex key: the same
     const anchors = tx.compress({ v: 2, t: 'anchors', d: 'feed', statements: [{ signer: third } as never] })
     expect(anchors.message.t === 'anchors' && anchors.message.statements[0]!.signer).toBe(principalIdHexSync(hexToBytes(third)))

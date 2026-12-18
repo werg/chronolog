@@ -1,6 +1,7 @@
 import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
+import type { RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 import { admitAs, deviceSubjectOf } from './datalog-authority.js'
 import { closePagesAfterEach, expectedLinks, meshPage, query, held, SECRET } from './log-peer-mesh-fixture.js'
@@ -18,8 +19,13 @@ describe('the peer mesh of a page log', () => {
     for (const app of page.apps) await expect.poll(() => app.peers.list().length, { timeout: 10_000 }).toBe(4)
     expect(page.apps[0]!.peers.list()[0]!.reasons).toContain('neighbour')
 
-    // Members 1..4 cannot pull from the service: whatever they get came from a peer
-    for (let i = 1; i < 5; i++) page.gates[i]!.paused = true
+    // Members 1..4 cannot pull from the service (and drop host publicBatch hints): whatever they get came from a peer
+    const dropPublicBatch = (signals: readonly RelayedSignal[]) =>
+      signals.map(s => (s.publicBatch === undefined ? s : (() => { const { publicBatch: _drop, ...rest } = s; return rest })()))
+    for (let i = 1; i < 5; i++) {
+      page.gates[i]!.paused = true
+      page.gates[i]!.relay = dropPublicBatch
+    }
     const owner = page.apps[0]!
     const writes = []
     for (const text of ['one', 'two', 'three']) writes.push(await owner.write('feed', 'add', text))

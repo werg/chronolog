@@ -67,16 +67,16 @@ describe('the fact protocol on a link', () => {
     await a.sync()
     const [mine, theirs] = memoryFrameLanePair()
     const stop = new AbortController()
-    const sent: string[] = []
-    const tap = { send: (frame: Uint8Array) => { sent.push(new TextDecoder().decode(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
+    const sent: ReturnType<typeof decodePeerFactMessage>[] = []
+    const tap = { send: (frame: Uint8Array) => { sent.push(decodePeerFactMessage(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
     const link = new PeerFactLink({ session: a.session, lane: tap, peerMayRead: d => d !== 'secret', selfReads: () => true, initiator: false, signal: stop.signal })
     link.start()
     link.push('secret', a.session.peerItems('secret').map(i => i.id))
     link.push('feed', a.session.peerItems('feed').map(i => i.id))
     await link.settled()
     expect(sent.length).toBeGreaterThan(0)
-    expect(sent.some(s => s.includes('"d":"feed"'))).toBe(true)
-    expect(sent.some(s => s.includes('"d":"secret"'))).toBe(false)
+    expect(sent.some(m => 'd' in m && m.d === 'feed')).toBe(true)
+    expect(sent.some(m => 'd' in m && m.d === 'secret')).toBe(false)
     stop.abort()
     void b
     void theirs
@@ -94,14 +94,14 @@ describe('the fact protocol on a link', () => {
     const sentTo = async (peerKey: string) => {
       const [mine] = memoryFrameLanePair()
       const stop = new AbortController()
-      const sent: string[] = []
-      const tap = { send: (frame: Uint8Array) => { sent.push(new TextDecoder().decode(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
+      const sent: ReturnType<typeof decodePeerFactMessage>[] = []
+      const tap = { send: (frame: Uint8Array) => { sent.push(decodePeerFactMessage(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
       const link = new PeerFactLink({ session: b.session, lane: tap, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peerKey })
       link.start()
       link.pushAnchors('feed')
       await link.settled()
       stop.abort()
-      return sent.filter(f => f.includes('"t":"anchors"')).length
+      return sent.filter(m => m.t === 'anchors').length
     }
     expect(await sentTo(a.publicKeyHex)).toBe(0)
     // Another peer gets them

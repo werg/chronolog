@@ -6,7 +6,7 @@ import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { encodeLogWire } from './log-wire.js'
-import type { BootResponse, DomainRecord, SubmitEntryResult, SessionSyncResult, PendingOutboxItem } from './log-session-types.js'
+import type { BootResponse, DomainRecord, SubmitEntryResult, SessionSyncResult, PendingOutboxItem, PutContentRequest } from './log-session-types.js'
 import { SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
 
@@ -40,6 +40,12 @@ export interface LogSessionSyncAccess {
   readonly getGroupKey: LogSession['getGroupKey']
   wrapFactForEpoch(item: PendingOutboxItem, group: string, epoch: number, epochKey: Uint8Array): Promise<EncryptedFactEnvelope>
   publishDeclaredContent(facts: readonly SignedFact[]): Promise<void>
+  prepareInlineDeclaredContent(facts: readonly SignedFact[]): Promise<
+    | { readonly kind: 'none' }
+    | { readonly kind: 'separate' }
+    | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }
+  >
+  noteHostHolds(hashes: readonly string[]): void
   obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
   pullAuthority(): Promise<number>
   readonly authorityView: LogAuthorityView | null
@@ -120,11 +126,29 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
             chunk.push({ item, encryptedEnvelope: await session.wrapFactForEpoch(item, domainLabel(spec), epoch, key) })
           }
           if (chunk.length === 0) continue
-          await session.publishDeclaredContent(chunk.map(c => c.item.fact))
-          const results = await session.host.submitEntries(session.logId, {
-            domain,
-            items: chunk.map(c => (c.publicFact !== undefined ? { publicFact: c.publicFact } : { encryptedEnvelope: c.encryptedEnvelope! })),
-          })
+          const chunkFacts = chunk.map(c => c.item.fact)
+          const submitItems = chunk.map(c => (c.publicFact !== undefined ? { publicFact: c.publicFact } : { encryptedEnvelope: c.encryptedEnvelope! }))
+          const prepared = await session.prepareInlineDeclaredContent(chunkFacts)
+          let results: readonly SubmitEntryResult[]
+          if (prepared.kind === 'inline') {
+            try {
+              results = await session.host.submitEntries(session.logId, {
+                domain,
+                items: submitItems,
+                content: prepared.request,
+              })
+              session.noteHostHolds(prepared.hashes)
+            } catch (err) {
+              // If inline content fails (e.g. clock skew on put_content or a refused root in a
+              // multi-fact batch), fall back to standard per-root publishDeclaredContent + submitEntries.
+              if ((err as { status?: unknown } | null)?.status === 429) throw err
+              await session.publishDeclaredContent(chunkFacts)
+              results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+            }
+          } else {
+            if (prepared.kind === 'separate') await session.publishDeclaredContent(chunkFacts)
+            results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+          }
           // Items the service wants under a newer epoch: open that key once, rewrap the SAME signed
           // facts and send them again as one batch
           const rewrap = new Map<number, PendingOutboxItem[]>()

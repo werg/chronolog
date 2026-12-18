@@ -4,7 +4,7 @@
  * handler that exposes `LOG_SERVICE_METHODS`; and a client that speaks to it. There is no second
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
-import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToBase64, bytesToHex, hexToBytes, optionKeys } from '@chronolog/canonical'
 import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
@@ -407,9 +407,9 @@ export function createSqlLogStorage(sql: LogSqlRunner): BytesStore {
 export const LOG_SERVICE_MAX_BODY_BYTES = 4 * 1024 * 1024
 
 
-async function readBoundedText(request: Request, maxBytes: number): Promise<string | null> {
+async function readBoundedBytes(request: Request, maxBytes: number): Promise<Uint8Array | null> {
   const body = request.body
-  if (body === null) return ''
+  if (body === null) return new Uint8Array(0)
   const reader = body.getReader()
   const chunks: Uint8Array[] = []
   let total = 0
@@ -431,13 +431,83 @@ async function readBoundedText(request: Request, maxBytes: number): Promise<stri
   } finally {
     reader.releaseLock()
   }
+  if (chunks.length === 1) return chunks[0]!
   const merged = new Uint8Array(total)
   let offset = 0
   for (const chunk of chunks) {
     merged.set(chunk, offset)
     offset += chunk.byteLength
   }
-  return new TextDecoder().decode(merged)
+  return merged
+}
+
+/** Max SHA-256 hashes per compact GET `/getContent` request (~2.9 KiB URL, 100% cacheable at edge & browser). */
+export const CONTENT_GET_MAX_HASHES = 64
+const HEX32_RE = /^[0-9a-f]{64}$/u
+const B64U32_RE = /^[A-Za-z0-9_-]{43}$/u
+
+function hexToB64u(hex: string): string {
+  return bytesToBase64(hexToBytes(hex)).replace(/\+/gu, '-').replace(/\//gu, '_').replace(/=+$/u, '')
+}
+
+function b64uToHex(b64u: string): string | null {
+  if (!B64U32_RE.test(b64u)) return null
+  const raw = atob(`${b64u.replace(/-/gu, '+').replace(/_/gu, '/')}=`)
+  if (raw.length !== 32) return null
+  const bytes = new Uint8Array(32)
+  for (let i = 0; i < 32; i++) bytes[i] = raw.charCodeAt(i)
+  return bytesToHex(bytes)
+}
+
+/**
+ * Encode compact `GET /getContent` query string (`l=<logId>&h=<b64u1>,<b64u2>[&e=deflate-raw][&c=1]`).
+ * Base64url 43-char hashes fit ~64 hashes in < 3 KiB, staying 100% GET-cacheable at browser + CDN.
+ */
+export function encodeCompactContentQuery(
+  logId: string,
+  hashes: readonly string[],
+  options?: { readonly encodings?: readonly string[]; readonly closure?: boolean },
+): string {
+  const params = new URLSearchParams()
+  params.set('l', logId)
+  if (hashes.length > 0) {
+    params.set('h', hashes.map(h => (HEX32_RE.test(h) ? hexToB64u(h) : h)).join(','))
+  }
+  if (options?.encodings !== undefined && options.encodings.length > 0) {
+    params.set('e', options.encodings.join(','))
+  }
+  if (options?.closure === true) params.set('c', '1')
+  return params.toString()
+}
+
+/** Decode compact `GET /getContent` query string into `getContent(logId, hashes, options?)` arguments. */
+export function decodeCompactContentQuery(
+  url: URL,
+): [string, string[]] | [string, string[], { readonly encodings?: string[]; readonly closure?: boolean }] | null {
+  for (const key of url.searchParams.keys()) {
+    if (key !== 'l' && key !== 'h' && key !== 'e' && key !== 'c') return null
+  }
+  const logId = url.searchParams.get('l')
+  if (logId === null || logId.length === 0 || logId.length > 256) return null
+  const rawH = url.searchParams.get('h')
+  const hashes: string[] = []
+  if (rawH !== null && rawH.length > 0) {
+    const parts = rawH.split(',')
+    if (parts.length > 256) return null
+    for (const part of parts) {
+      const hex = b64uToHex(part)
+      if (hex !== null) hashes.push(hex)
+      else if (part.length > 0 && part.length <= 128) hashes.push(part)
+      else return null
+    }
+  }
+  const rawE = url.searchParams.get('e')
+  const rawC = url.searchParams.get('c')
+  if (rawC !== null && rawC !== '1' && rawC !== '0') return null
+  const options: { encodings?: string[]; closure?: boolean } = {}
+  if (rawE !== null && rawE.length > 0) options.encodings = rawE.split(',')
+  if (rawC === '1') options.closure = true
+  return Object.keys(options).length > 0 ? [logId, hashes, options] : [logId, hashes]
 }
 
 function reply(status: number, body: unknown, cache = 'no-store'): Response {
@@ -455,9 +525,10 @@ export interface LogServiceHandlerOptions {
 const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes'])
 
 /**
- * Serve `POST {prefix}/{method}` for each allowed method: the body is the argument list in wire
- * JSON, the answer `{ result }` or `{ error }`. Public pulls and content also accept GET.
- * `getContent` serves binary results to clients accepting CBOR. Unmatched paths return `null`.
+ * Serve `POST {prefix}/{method}` for each allowed method: CBOR binary (`application/cbor`) for
+ * `putContent` (required) and `submitEntries`, wire JSON otherwise. `getContent` is compact `GET`-only
+ * (`Accept: application/cbor`, immutable edge/browser cacheable); public `pullAfter` also accepts `GET`.
+ * Unmatched paths return `null`.
  */
 export function createLogServiceHandler(
   host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> },
@@ -471,32 +542,45 @@ export function createLogServiceHandler(
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
     const method = path.slice(prefix.length + 1)
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
-    if (method === 'getContent' && !request.headers.get('accept')?.includes('application/cbor')) {
-      return reply(406, { error: 'LOG_CONTENT_CBOR_REQUIRED: getContent answers in CBOR only; send Accept: application/cbor' })
+    if (method === 'getContent') {
+      if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getContent uses GET' })
+      if (!request.headers.get('accept')?.includes('application/cbor')) {
+        return reply(406, { error: 'LOG_CONTENT_CBOR_REQUIRED: getContent answers in CBOR only; send Accept: application/cbor' })
+      }
+      return contentByGet(host, request)
     }
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
-    if (request.method === 'GET' && method === 'getContent') return contentByGet(host, request)
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
-    // Allow one 4 MiB node, its link envelope, base64 expansion and the signed root list.
+    const contentType = request.headers.get('content-type') ?? ''
+    const isCbor = contentType.toLowerCase().includes('application/cbor')
+    if (method === 'putContent' && !isCbor) {
+      return reply(415, { error: 'LOG_CONTENT_CBOR_REQUIRED: putContent requires Content-Type: application/cbor' })
+    }
+    // Allow one 4 MiB node, its link envelope, and signed root list (or inline submitEntries content).
     // Explicit deployment limits still take precedence for every method.
-    const maxBody = options?.maxBodyBytes ?? (method === 'putContent' ? 6 * 1024 * 1024 : LOG_SERVICE_MAX_BODY_BYTES)
+    const maxBody = options?.maxBodyBytes ?? (method === 'putContent' || method === 'submitEntries' ? 6 * 1024 * 1024 : LOG_SERVICE_MAX_BODY_BYTES)
     const declaredHeader = request.headers.get('content-length')
     if (declaredHeader !== null) {
       const declared = Number(declaredHeader)
       if (!Number.isFinite(declared) || declared < 0 || declared > maxBody) return reply(413, { error: 'LOG_BODY_TOO_LARGE' })
     }
-    const text = await readBoundedText(request, maxBody)
-    if (text === null) return reply(413, { error: 'LOG_BODY_TOO_LARGE' })
+    const bytes = await readBoundedBytes(request, maxBody)
+    if (bytes === null) return reply(413, { error: 'LOG_BODY_TOO_LARGE' })
     let args: unknown
     try {
-      args = text === '' ? [] : decodeLogWire(text)
+      if (isCbor) {
+        args = bytes.byteLength === 0 ? [] : decodeKernelCbor(bytes, { maxBytes: maxBody, maxBlobBytes: maxBody })
+      } else {
+        const text = bytes.byteLength === 0 ? '' : new TextDecoder().decode(bytes)
+        args = text === '' ? [] : decodeLogWire(text)
+      }
     } catch {
-      return reply(400, { error: 'LOG_WIRE_MALFORMED: the body is not wire JSON' })
+      return reply(400, { error: isCbor ? 'LOG_WIRE_MALFORMED: the body is not valid CBOR' : 'LOG_WIRE_MALFORMED: the body is not wire JSON' })
     }
     if (!Array.isArray(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: the body must be an argument list' })
     try {
       const result = await host.call(method as LogServiceMethod, args)
-      return method === 'getContent' ? contentReply(result) : reply(200, { result })
+      return reply(200, { result })
     } catch (err) {
       return reply(400, { error: err instanceof Error ? err.message : String(err) })
     }
@@ -520,17 +604,6 @@ function getArguments(url: URL): unknown {
   }
 }
 
-function publicContentArgs(args: unknown): args is readonly unknown[] {
-  if (!Array.isArray(args) || (args.length !== 2 && args.length !== 3) || typeof args[0] !== 'string' || !Array.isArray(args[1])) return false
-  if (!args[1].every(hash => typeof hash === 'string')) return false
-  if (args.length === 2) return true
-  const options = args[2] as { encodings?: unknown; closure?: unknown } | null
-  if (options === null || typeof options !== 'object' || Object.getPrototypeOf(options) !== Object.prototype) return false
-  return Object.keys(options).every(k => k === 'encodings' || k === 'closure') && (options.encodings === undefined ||
-    (Array.isArray(options.encodings) && options.encodings.every(encoding => typeof encoding === 'string'))) &&
-    (options.closure === undefined || typeof options.closure === 'boolean')
-}
-
 /** A `getContent` answer: CBOR, the only encoding it has (a request without `Accept: application/cbor` is refused first). */
 function contentReply(result: unknown, cache = 'no-store'): Response {
   return new Response(encodeKernelCbor({ result }) as BodyInit, {
@@ -539,8 +612,8 @@ function contentReply(result: unknown, cache = 'no-store'): Response {
 }
 
 async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
-  const args = getArguments(new URL(request.url))
-  if (!publicContentArgs(args)) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET content request carries only logId, hashes and optional encodings and closure in a' })
+  const args = decodeCompactContentQuery(new URL(request.url))
+  if (args === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getContent requires compact query parameters l and h' })
   try {
     const result = await host.call('getContent', args) as Awaited<ReturnType<LogServiceApi['getContent']>>
     // A byte-limited prefix is immutable too: omitted hashes are requested separately, not absent.
@@ -614,17 +687,9 @@ export interface ConnectLogServiceOptions {
    * one behind it; a large answer on a slow link finishes while it keeps arriving.
    */
   readonly timeoutMs?: number
-  /**
-   * Send an unsigned (public domain) `pullAfter` as a cacheable `GET <base>/pullAfter?a=…&s=…`
-   * and short unsigned `getContent` requests as GETs. Only immutable content may use the
-   * browser cache. Tail sharing is handled at the service edge. Only for a base serving
-   * these GETs (`createLogServiceHandler` does): a proxy in front
-   * of another service may take POSTs only.
-   */
-  readonly pullByGet?: boolean
 }
 
-const CONNECT_LOG_SERVICE_OPTIONS = optionKeys<ConnectLogServiceOptions>()(['fetch', 'signals', 'timeoutMs', 'pullByGet'])
+const CONNECT_LOG_SERVICE_OPTIONS = optionKeys<ConnectLogServiceOptions>()(['fetch', 'signals', 'timeoutMs'])
 
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
@@ -659,48 +724,111 @@ export function connectLogService(
     const publicPull = method === 'pullAfter' && unsigned
     let callerSignal: AbortSignal | undefined
     const wireArgs = args.slice(0, trimmed)
-    if (method === 'getContent' && wireArgs.length >= 3 && wireArgs[2] !== null && typeof wireArgs[2] === 'object') {
-      const rawOpts = wireArgs[2] as { readonly signal?: AbortSignal; readonly encodings?: readonly string[]; readonly closure?: boolean }
-      if (rawOpts.signal !== undefined) {
-        callerSignal = rawOpts.signal
-        const { signal: _omit, ...rest } = rawOpts
-        if (Object.keys(rest).length === 0) wireArgs.splice(2, 1)
-        else wireArgs[2] = rest
+    if (method === 'getContent') {
+      const logId = wireArgs[0] as string
+      const hashes = (wireArgs[1] ?? []) as readonly string[]
+      const rawOpts = wireArgs[2] as { readonly signal?: AbortSignal; readonly encodings?: readonly string[]; readonly closure?: boolean } | undefined
+      if (rawOpts?.signal !== undefined) callerSignal = rawOpts.signal
+      const contentOpts = rawOpts !== undefined
+        ? { ...(rawOpts.encodings !== undefined ? { encodings: rawOpts.encodings } : {}), ...(rawOpts.closure !== undefined ? { closure: rawOpts.closure } : {}) }
+        : undefined
+      // Large batches fan out into compact GET chunks (`<= 64` hashes, < 3 KiB URL each) so every
+      // public CAS fetch stays 100% browser- and CDN-cacheable with zero POST fallback.
+      if (Array.isArray(hashes) && hashes.length > CONTENT_GET_MAX_HASHES) {
+        const chunks: Promise<{ readonly nodes: readonly unknown[]; readonly absent: readonly string[] }>[] = []
+        for (let i = 0; i < hashes.length; i += CONTENT_GET_MAX_HASHES) {
+          const slice = hashes.slice(i, i + CONTENT_GET_MAX_HASHES)
+          chunks.push(call('getContent', rawOpts !== undefined ? [logId, slice, rawOpts] : [logId, slice]) as Promise<{ readonly nodes: readonly unknown[]; readonly absent: readonly string[] }>)
+        }
+        const parts = await Promise.all(chunks)
+        const seen = new Set<string>()
+        const nodes: unknown[] = []
+        const absent = new Set<string>()
+        for (const part of parts) {
+          for (const n of part.nodes) {
+            const h = (n as { hash?: string }).hash
+            if (typeof h === 'string' && !seen.has(h)) { seen.add(h); nodes.push(n) }
+          }
+          for (const a of part.absent) absent.add(a)
+        }
+        for (const h of seen) absent.delete(h)
+        return { nodes, absent: [...absent] }
       }
-    }
-    if (callerSignal?.aborted) {
-      throw callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      if (callerSignal?.aborted) {
+        throw callerSignal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+      }
+      const controller = new AbortController()
+      const onCallerAbort = (): void => { controller.abort(callerSignal?.reason) }
+      callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
+      let timer = setTimeout(() => controller.abort(), timeoutMs)
+      const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
+      let response: Response
+      let payload: string | Uint8Array
+      try {
+        const query = encodeCompactContentQuery(logId, Array.isArray(hashes) ? hashes : [], contentOpts)
+        response = await doFetch(`${base}/getContent?${query}`, {
+          method: 'GET',
+          cache: 'default',
+          headers: { accept: 'application/cbor' },
+          signal: controller.signal,
+        })
+        alive()
+        const bytes = await readBody(response, alive)
+        payload = response.headers.get('content-type')?.startsWith('application/cbor') ? bytes : new TextDecoder().decode(bytes)
+      } catch (err) {
+        if (callerSignal?.aborted) throw callerSignal.reason ?? err
+        if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: getContent was silent for over ${timeoutMs} ms`, { cause: err })
+        throw err
+      } finally {
+        clearTimeout(timer)
+        callerSignal?.removeEventListener('abort', onCallerAbort)
+      }
+      if (response.status === 429) {
+        throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
+      }
+      let body: { readonly result?: unknown; readonly error?: string }
+      try {
+        body = (typeof payload === 'string' ? decodeLogWire(payload)
+          : decodeKernelCbor(payload, { maxBytes: 64 * 1024 * 1024, maxBlobBytes: 64 * 1024 * 1024 })) as typeof body
+      } catch {
+        throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
+      }
+      if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
+      return body.result
     }
     const controller = new AbortController()
-    const onCallerAbort = (): void => { controller.abort(callerSignal?.reason) }
-    callerSignal?.addEventListener('abort', onCallerAbort, { once: true })
     let timer = setTimeout(() => controller.abort(), timeoutMs)
     const alive = (): void => { clearTimeout(timer); timer = setTimeout(() => controller.abort(), timeoutMs) }
     let response: Response
     let payload: string | Uint8Array
     try {
-      const encoded = encodeLogWire(wireArgs)
-      const publicContent = method === 'getContent' && publicContentArgs(wireArgs)
-      const headers: Record<string, string> = {}
-      if (method === 'getContent') headers.accept = 'application/cbor'
-      response = options?.pullByGet === true && (publicPull || publicContent) && encoded.length <= 2048
-        ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${publicPull && notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: publicContent ? 'default' : 'no-store', headers, signal: controller.signal })
-        : await doFetch(`${base}/${method}`, {
+      const cborPost = method === 'putContent' || method === 'submitEntries'
+      if (cborPost) {
+        response = await doFetch(`${base}/${method}`, {
           method: 'POST', cache: 'no-store',
-          headers: { ...headers, 'content-type': 'application/json' },
-          body: encoded,
+          headers: { 'content-type': 'application/cbor' },
+          body: encodeKernelCbor(wireArgs) as BodyInit,
           signal: controller.signal,
         })
+      } else {
+        const encoded = encodeLogWire(wireArgs)
+        response = publicPull && encoded.length <= 2048
+          ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
+          : await doFetch(`${base}/${method}`, {
+            method: 'POST', cache: 'no-store',
+            headers: { 'content-type': 'application/json' },
+            body: encoded,
+            signal: controller.signal,
+          })
+      }
       alive()
       const bytes = await readBody(response, alive)
       payload = response.headers.get('content-type')?.startsWith('application/cbor') ? bytes : new TextDecoder().decode(bytes)
     } catch (err) {
-      if (callerSignal?.aborted) throw callerSignal.reason ?? err
       if (controller.signal.aborted) throw new Error(`LOG_SERVICE_TIMEOUT: ${method} was silent for over ${timeoutMs} ms`, { cause: err })
       throw err
     } finally {
       clearTimeout(timer)
-      callerSignal?.removeEventListener('abort', onCallerAbort)
     }
     if (response.status === 429) {
       // Capped: the wait holds every sync and signal of the session (`#retryAt`)

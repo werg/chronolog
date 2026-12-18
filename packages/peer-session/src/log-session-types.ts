@@ -9,7 +9,8 @@ import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/pr
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
 import type { AuthorityRegisters } from './datalog-authority.js'
-import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant } from './datalog-authority.js'
+import type { BindRegister, AuthorityAssertion, AuthorityRejection, GenesisGrant, JoinAttestation, SignedHostRequest } from './datalog-authority.js'
+import type { ResultNode } from './log-result-nodes.js'
 import type { ModuleProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
@@ -381,6 +382,14 @@ export interface TransferredCasNode {
   readonly partition: 'public' | 'private'
 }
 
+export interface PutContentBody {
+  readonly nodes: readonly TransferredCasNode[]
+  readonly roots: readonly string[]
+  readonly credential?: { readonly accountId: string } & JoinAttestation
+}
+
+export type PutContentRequest = SignedHostRequest<PutContentBody>
+
 /** An admitted fact waiting to be stored. */
 export interface PendingEntry {
   readonly pendingIndex: number
@@ -395,9 +404,13 @@ export interface PendingEntry {
 
 /** A relayed signal as a reader receives it. */
 export interface RelayedSignal {
-  /** Live delivery only. Signed facts already available by unauthenticated public pull.
-   * Never advances a service cursor or supplies evidence of settlement. */
-  readonly publicBatch?: { readonly domain: string; readonly facts: readonly SignedFact[] }
+  /** Live delivery only. Signed facts (and optional small inline public CAS diff nodes) already
+   * available by unauthenticated public pull. Never advances a service cursor or supplies evidence of settlement. */
+  readonly publicBatch?: {
+    readonly domain: string
+    readonly facts: readonly SignedFact[]
+    readonly results?: readonly ResultNode[]
+  }
   readonly seq: number
   /**
    * The sender's key id (`signalKeyId`, 64 hex: its principal id), as the relay read it from the

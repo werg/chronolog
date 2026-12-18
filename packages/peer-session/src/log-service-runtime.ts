@@ -26,9 +26,10 @@ import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
 import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
+import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
+import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -568,7 +569,10 @@ export class LogService {
     const logs = [...this.#appended]
     this.#appended.clear()
     for (const logId of logs) this.#scheduleAnchor(logId, 0)
-    if (this.signalListener === null && this.#watchers.size === 0) return
+    if (this.signalListener === null && this.#watchers.size === 0) {
+      for (const logId of logs) this.#announced.delete(logId)
+      return
+    }
     for (const logId of logs) {
       const ring = this.#ring(logId)
       const log = this.#logs.get(logId)
@@ -583,10 +587,23 @@ export class LogService {
         ...(announced?.statements === true ? { statements: true } : {}),
       }
       const batch = announced?.publicBatch
+      let liveBatch: RelayedSignal['publicBatch']
+      if (batch && batch.facts.length === announced?.entries?.length) {
+        const remaining = Math.min(NOTICE_RESULT_BYTES, Math.max(0, 48 * 1024 - batch.bytes))
+        let results: ResultNode[] = []
+        if (remaining > 0) {
+          if (announced.inlineNodes !== undefined && announced.inlineNodes.size > 0) {
+            results = packResultsFromNodes(batch.facts, announced.inlineNodes, remaining, NOTICE_RESULT_COUNT)
+          }
+          if (results.length === 0) {
+            results = packResults(this.cas, batch.facts, remaining, { maxNodes: NOTICE_RESULT_COUNT })
+          }
+        }
+        liveBatch = { domain: batch.domain, facts: batch.facts, ...(results.length > 0 ? { results } : {}) }
+      }
       this.#emitSignal(logId, {
         seq: ring.seq, from: signalKeyId(this.identity.publicKeyHex), to: null, topic: LOG_CHANGED_SIGNAL, payload, sentAtMs: this.#now(),
-        ...(batch && batch.facts.length === announced?.entries?.length
-          ? { publicBatch: { domain: batch.domain, facts: batch.facts } } : {}),
+        ...(liveBatch !== undefined ? { publicBatch: liveBatch } : {}),
       }, log)
     }
   }
@@ -1707,10 +1724,21 @@ export class LogService {
     params: {
       readonly domain: string
       readonly items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[]
+      readonly content?: PutContentRequest
     },
   ): Promise<readonly SubmitEntryResult[]> {
     if (params.items.length > SUBMIT_BATCH_ENTRIES) return Promise.reject(new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`))
     if (params.items.length === 0) return Promise.resolve([])
+    // When small public CAS nodes ride inline on `submitEntries`, ingest them and the facts in
+    // one atomic service transaction (1 RTT instead of `putContent` + `submitEntries`).
+    if (params.content !== undefined) {
+      const content = params.content
+      if (content.logId !== logId) return Promise.reject(new Error('CONTENT_UNAUTHORIZED:REQUEST_LOG_MISMATCH'))
+      return this.#run(async () => {
+        const { plainNodes } = await this.#ingestContent(content)
+        return this.#submitEntries(logId, params.domain, params.items, plainNodes)
+      })
+    }
     // Coalesce durable writes; each entry still gets its own result.
     const key = `${logId}\0${params.domain}`
     return new Promise<readonly SubmitEntryResult[]>((resolve, reject) => {
@@ -1767,6 +1795,7 @@ export class LogService {
     logId: string,
     domain: string,
     items: readonly { readonly publicFact?: SignedFact; readonly encryptedEnvelope?: EncryptedFactEnvelope }[],
+    inlineNodes?: ReadonlyMap<string, Uint8Array>,
   ): Promise<SubmitEntryResult[]> {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
@@ -1785,6 +1814,11 @@ export class LogService {
     for (const item of items) admitted.push(await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations))
     const pending = [...batch.values()]
     if (pending.length === 0) return admitted as SubmitEntryResult[]
+    if (inlineNodes !== undefined && inlineNodes.size > 0) {
+      const announced = this.#announce(logId)
+      const map = announced.inlineNodes ??= new Map<string, Uint8Array>()
+      for (const [h, b] of inlineNodes) map.set(h, b)
+    }
     const skew = this.#maxFutureSkewMs(log.genesis, domain)
     const entries: StoredLogEntry[] = []
     for (const p of pending) {
@@ -3292,84 +3326,86 @@ export class LogService {
    * hashes are checked, retained for the log, and served by `getContent`. Needs `write`. Private
    * content never comes here in plaintext; it travels sealed.
    */
-  putContent(
-    request: SignedHostRequest<{
-      readonly nodes: readonly TransferredCasNode[]
-      readonly roots: readonly string[]
-      readonly credential?: { readonly accountId: string } & JoinAttestation
-    }>,
-  ): Promise<{ readonly stored: number }> {
+  putContent(request: PutContentRequest): Promise<{ readonly stored: number }> {
     return this.#run(async () => {
-      const log = await this.#getLog(request.logId)
-      const checked = await this.#checkRequest(log, request, 'put_content', null)
-      if (!checked.ok) throw new Error(`CONTENT_UNAUTHORIZED:${checked.reason}`)
-      const body: unknown = request.body
-      const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
-      let guest: { readonly account: string | null } | undefined
-      let guestNowMs = 0
-      if (!this.#allows(log, checked.signerHex, 'write', log.genesis.logId)) {
-        guestNowMs = this.#now()
-        guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, guestNowMs)
-        if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')
-      }
-      const rawNodes: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['nodes'] : undefined
-      const rawRoots: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['roots'] : undefined
-      if (!Array.isArray(rawNodes) || !Array.isArray(rawRoots) || rawRoots.length > 4096) throw new Error('CONTENT_INVALID')
-      const nodes: TransferredCasNode[] = []
-      let bytes = 0
-      // A compressed node body (`encodeCasBody`) is inflated and hash-checked like a plain one.
-      // The batch limit counts the bytes sent; what they inflate to has its own, larger bound.
-      const inflate = { inflated: 0, max: LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES }
-      for (const raw of rawNodes as unknown[]) {
-        const n = raw as Partial<TransferredCasNode> | null
-        if (n === null || typeof n !== 'object' || typeof n.hash !== 'string' || !/^[0-9a-f]{64}$/u.test(n.hash) || !(n.encoded instanceof Uint8Array)) {
-          throw new Error('CONTENT_INVALID')
-        }
-        if (n.partition !== 'public') throw new Error('CONTENT_NOT_PUBLIC: private content travels sealed')
-        let encoded: Uint8Array
-        try { encoded = plainCasTransferBody(n.hash, n.encoded, this.cas.maxChunkBytes + 65_536, inflate) } catch { throw new Error('CONTENT_BATCH_TOO_LARGE') }
-        bytes += n.encoded.byteLength
-        nodes.push({ hash: n.hash, encoded, partition: 'public' })
-      }
-      const roots = rawRoots as unknown[]
-      // Match publishContent and getContent: a valid node cannot be split across batches.
-      const limit = nodes.length === 1 ? this.cas.maxChunkBytes + 65_536 : LOG_SERVICE_CONTENT_BATCH_BYTES
-      if (bytes > limit) throw new Error('CONTENT_BATCH_TOO_LARGE')
-      const known = new Set(nodes.map(n => n.hash))
-      const rootHashes: string[] = []
-      const toVerify: string[] = []
-      for (const r of roots) {
-        if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
-        rootHashes.push(r)
-        if (!known.has(r)) toVerify.push(r)
-      }
-      if (toVerify.length > 0) {
-        const missing = await Promise.all(toVerify.map(async r =>
-          (await this.#get<number>(LogStoreKeys.content(request.logId, r), this.#casStore)) === null && !(await this.#sharedWhole(r)) ? r : null,
-        ))
-        if (missing.some(r => r !== null)) throw new Error('CONTENT_ROOT_UNKNOWN')
-      }
-      // A guest's upload counts against the log's guest limits like a guest's fact: without it,
-      // anyone a log lets write as a guest could store and retain content without bound
-      if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {
-        const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)
-        if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
-      }
-      if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
-      // Record `content(logId, hash) = 2` directly for leaf nodes (0 links => graph is already complete)
-      // and `1` for internal nodes whose subgraph completeness is verified once reachable.
-      const uploadedLinks = nodes.length > 0 ? new Map<string, readonly string[]>() : undefined
-      for (const n of nodes) {
-        const links = decodeCasNode(n.encoded).links
-        uploadedLinks!.set(n.hash, links)
-        this.#put(LogStoreKeys.content(request.logId, n.hash), links.length === 0 ? 2 : 1, this.#casStore)
-      }
-      await this.#retain(request.logId, rootHashes)
-      // Check whether each explicitly retained root already has its full graph stored; if so,
-      // upgrade `content` to 2 immediately so `holdsContent` and future CoW deltas recognize it in O(1).
-      for (const r of rootHashes) await this.#absentContent(request.logId, [r], uploadedLinks)
-      return { stored: nodes.length }
+      const { stored } = await this.#ingestContent(request)
+      return { stored }
     })
+  }
+
+  /** Validate, authorize, meter, store and retain a `put_content` request inside the active service transaction. */
+  async #ingestContent(request: PutContentRequest): Promise<{ readonly stored: number; readonly plainNodes: ReadonlyMap<string, Uint8Array> }> {
+    const log = await this.#getLog(request.logId)
+    const checked = await this.#checkRequest(log, request, 'put_content', null)
+    if (!checked.ok) throw new Error(`CONTENT_UNAUTHORIZED:${checked.reason}`)
+    const body: unknown = request.body
+    const rawCredential: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['credential'] : undefined
+    let guest: { readonly account: string | null } | undefined
+    let guestNowMs = 0
+    if (!this.#allows(log, checked.signerHex, 'write', log.genesis.logId)) {
+      guestNowMs = this.#now()
+      guest = guestContentStanding(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, rawCredential, guestNowMs)
+      if (guest === undefined) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_UNAUTHORIZED:write')
+    }
+    const rawNodes: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['nodes'] : undefined
+    const rawRoots: unknown = body !== null && typeof body === 'object' ? (body as Record<string, unknown>)['roots'] : undefined
+    if (!Array.isArray(rawNodes) || !Array.isArray(rawRoots) || rawRoots.length > 4096) throw new Error('CONTENT_INVALID')
+    const nodes: TransferredCasNode[] = []
+    const plainNodes = new Map<string, Uint8Array>()
+    let bytes = 0
+    // A compressed node body (`encodeCasBody`) is inflated and hash-checked like a plain one.
+    // The batch limit counts the bytes sent; what they inflate to has its own, larger bound.
+    const inflate = { inflated: 0, max: LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES }
+    for (const raw of rawNodes as unknown[]) {
+      const n = raw as Partial<TransferredCasNode> | null
+      if (n === null || typeof n !== 'object' || typeof n.hash !== 'string' || !/^[0-9a-f]{64}$/u.test(n.hash) || !(n.encoded instanceof Uint8Array)) {
+        throw new Error('CONTENT_INVALID')
+      }
+      if (n.partition !== 'public') throw new Error('CONTENT_NOT_PUBLIC: private content travels sealed')
+      let encoded: Uint8Array
+      try { encoded = plainCasTransferBody(n.hash, n.encoded, this.cas.maxChunkBytes + 65_536, inflate) } catch { throw new Error('CONTENT_BATCH_TOO_LARGE') }
+      bytes += n.encoded.byteLength
+      nodes.push({ hash: n.hash, encoded, partition: 'public' })
+      plainNodes.set(n.hash, encoded)
+    }
+    const roots = rawRoots as unknown[]
+    // Match publishContent and getContent: a valid node cannot be split across batches.
+    const limit = nodes.length === 1 ? this.cas.maxChunkBytes + 65_536 : LOG_SERVICE_CONTENT_BATCH_BYTES
+    if (bytes > limit) throw new Error('CONTENT_BATCH_TOO_LARGE')
+    const known = new Set(nodes.map(n => n.hash))
+    const rootHashes: string[] = []
+    const toVerify: string[] = []
+    for (const r of roots) {
+      if (typeof r !== 'string' || !/^[0-9a-f]{64}$/u.test(r)) throw new Error('CONTENT_INVALID')
+      rootHashes.push(r)
+      if (!known.has(r)) toVerify.push(r)
+    }
+    if (toVerify.length > 0) {
+      const missing = await Promise.all(toVerify.map(async r =>
+        (await this.#get<number>(LogStoreKeys.content(request.logId, r), this.#casStore)) === null && !(await this.#sharedWhole(r)) ? r : null,
+      ))
+      if (missing.some(r => r !== null)) throw new Error('CONTENT_ROOT_UNKNOWN')
+    }
+    // A guest's upload counts against the log's guest limits like a guest's fact: without it,
+    // anyone a log lets write as a guest could store and retain content without bound
+    if (guest !== undefined && (nodes.length > 0 || rootHashes.length > 0)) {
+      const refused = await this.#countGuestUpload(log, checked.signerHex, guest, guestNowMs)
+      if (refused !== null && !refused.ok) throw new Error(`CONTENT_RATE_LIMITED:${refused.code}`)
+    }
+    if (nodes.length > 0) await this.cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
+    // Record `content(logId, hash) = 2` directly for leaf nodes (0 links => graph is already complete)
+    // and `1` for internal nodes whose subgraph completeness is verified once reachable.
+    const uploadedLinks = nodes.length > 0 ? new Map<string, readonly string[]>() : undefined
+    for (const n of nodes) {
+      const links = decodeCasNode(n.encoded).links
+      uploadedLinks!.set(n.hash, links)
+      this.#put(LogStoreKeys.content(request.logId, n.hash), links.length === 0 ? 2 : 1, this.#casStore)
+    }
+    await this.#retain(request.logId, rootHashes)
+    // Check whether each explicitly retained root already has its full graph stored; if so,
+    // upgrade `content` to 2 immediately so `holdsContent` and future CoW deltas recognize it in O(1).
+    for (const r of rootHashes) await this.#absentContent(request.logId, [r], uploadedLinks)
+    return { stored: nodes.length, plainNodes }
   }
 
   /**
@@ -3899,6 +3935,7 @@ export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undef
 /** What a log's next change notice names (`LogService.#announced`). */
 interface Announced {
   publicBatch?: { domain: string; facts: SignedFact[]; bytes: number } | null
+  inlineNodes?: Map<string, Uint8Array>
   entries: string[] | null
   sealed: Map<string, string[]> | null
   sealedCount: number

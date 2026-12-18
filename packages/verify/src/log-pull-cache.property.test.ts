@@ -69,7 +69,6 @@ describe('Layer 3: cached public pulls after notices', () => {
     const cache = new Map<string, Response>()
     let hits = 0
     const api = connectLogService('https://svc.test/log', {
-      pullByGet: true,
       fetch: async (url, init) => {
         expect(init.method).toBe('GET')
         const kept = cache.get(url)
@@ -127,7 +126,6 @@ describe('Layer 3: cached public pulls after notices', () => {
           streams.push({ ring: 'ring', cursor: signal.seq, signals: [signal] })
         }
         const api = connectLogService('https://svc.test/log', {
-          pullByGet: true,
           signals: streams.Socket,
           fetch: async (url, init) => {
             const kept = (init.method ?? 'GET') === 'GET' ? cache.get(url) : undefined

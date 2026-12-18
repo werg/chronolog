@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { createLog, createLogIdentity, LogService, type LogServiceApi } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, LogService, type LogServiceApi, type RelayedSignal } from './log-session.js'
 
 describe('content that waited for the service', () => {
   it('goes in one request on the next sync, not one per root', async () => {
@@ -96,22 +96,87 @@ it('publishes the roots a write declares in one request and still sends availabl
     const module = 'cas:sha256-' + await put('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }')
     expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
     const batches: string[][] = []
+    const inlineBatches: string[][] = []
     const send = service.putContent.bind(service)
     service.putContent = async request => {
       const result = await send(request)
       batches.push([...request.body.roots])
       return result
     }
+    const submit = service.submitEntries.bind(service)
+    service.submitEntries = async (logId, params) => {
+      if (params.content !== undefined) inlineBatches.push([...params.content.body.roots])
+      return submit(logId, params)
+    }
     const roots = await Promise.all(Array.from({ length: 9 }, (_, i) => put('package ' + i)))
     const write = await app.submit({ operationId: 'install.all', updates: [{ topic: 'notes', input: 'all' }], content: roots })
     await app.sync()
     expect(await write.materialized()).toMatchObject({ outcome: 'accepted' })
-    expect(batches).toEqual([[...roots].sort()])
+    // Small fresh content diffs piggyback inline on submitEntries (1 RTT, 0 separate putContent calls).
+    expect(batches).toEqual([])
+    expect(inlineBatches).toEqual([[...roots].sort()])
     const good = await put('available'), bad = await put('incomplete', ['e'.repeat(64)])
     const refused = await app.submit({ operationId: 'install.partial', updates: [{ topic: 'notes', input: 'partial' }], content: [good, bad] })
     await app.sync()
     expect(await refused.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE' })
-    expect(batches.slice(1)).toEqual([[good]])
+    expect(batches).toEqual([[good]])
     expect(await app.query('notes', null)).toBe('all')
   } finally { await app.close() }
+}, 60_000)
+
+it('piggybacks deep CoW Merkle diffs inline on submitEntries and delivers them in $log publicBatch.results with 0 getContent calls', async () => {
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const aliceId = createLogIdentity()
+  const bobId = createLogIdentity()
+  const genesis = await createLog(service, {
+    finality: 'none',
+    creator: aliceId,
+    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }],
+  })
+  await admitPrincipal(service, genesis.logId, { admitter: aliceId, principalHex: bobId.publicKeyHex, role: 'writer' })
+  let bobGetContentCalls = 0
+  const bobHost = new Proxy(service, {
+    get(target, key) {
+      if (key === 'getContent') {
+        return (...args: Parameters<LogService['getContent']>) => {
+          bobGetContentCalls += 1
+          return target.getContent(...args)
+        }
+      }
+      const value = Reflect.get(target, key, target) as unknown
+      return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+    },
+  }) as unknown as LogServiceApi
+  const alice = await LogApplicationSession.open({ genesis, identity: aliceId, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  const bob = await LogApplicationSession.open({ genesis, identity: bobId, host: bobHost, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  try {
+    await alice.sync()
+    const put = (text: string, links: string[] = []) => alice.cas.put(new TextEncoder().encode(text), links, 'public')
+    const module = 'cas:sha256-' + await put('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }')
+    expect((await alice.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+    await alice.sync()
+    await bob.sync()
+    bob.presence.start()
+    // Ensure Bob's live signal watch is active before Alice submits a depth-3 CAS tree.
+    await new Promise(resolve => setTimeout(resolve, 50))
+    bobGetContentCalls = 0
+    const deepLeaf = await put('deep-cow-leaf-payload')
+    const midNode = await put('mid-tree-node', [deepLeaf])
+    const rootNode = await put('root-tree-node', [midNode])
+    const seenSignals: RelayedSignal[] = []
+    service.signalListener = (_id, s) => { seenSignals.push(s) }
+    const write = await alice.submit({ operationId: 'deep.cow.1', updates: [{ topic: 'notes', input: rootNode }], content: [rootNode] })
+    await alice.sync()
+    expect(await write.materialized()).toMatchObject({ outcome: 'accepted' })
+    // Bob receives the fact AND all 3 depth levels of the CoW tree directly in $log publicBatch.results!
+    await expect.poll(async () => await bob.query('notes', null), { timeout: 5_000 }).toBe(rootNode)
+    expect(seenSignals.map(s => ({ topic: s.topic, facts: s.publicBatch?.facts?.length, results: s.publicBatch?.results?.length }))).toEqual([{ topic: '$log', facts: 1, results: 3 }])
+    expect(bob.cas.getSyncView(rootNode, 'public')).not.toBeNull()
+    expect(bob.cas.getSyncView(midNode, 'public')).not.toBeNull()
+    expect(new TextDecoder().decode(bob.cas.getSyncView(deepLeaf, 'public')!.bytes)).toBe('deep-cow-leaf-payload')
+    expect(bobGetContentCalls).toBe(0)
+  } finally {
+    await alice.close()
+    await bob.close()
+  }
 }, 60_000)

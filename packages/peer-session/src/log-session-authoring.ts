@@ -560,14 +560,10 @@ export async function wrapFactForEpoch(session: LogSessionAuthoringAccess,
   })
 }
 
-/**
- * Put the content facts declare (`declaredContent`) on the log before they go out, when
- * this device holds it: the service refuses a fact whose declared content it lacks
- * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
- */
-export async function publishDeclaredContent(session: LogSessionAuthoringAccess, facts: readonly SignedFact[]): Promise<void> {
+/** Public content roots declared by `facts` (including previews) that are held locally and not yet known held by the host. */
+export async function unpublishedDeclaredRoots(session: LogSessionAuthoringAccess, facts: readonly SignedFact[]): Promise<string[]> {
   const cas = session.modulePrograms?.options.cas
-  if (cas === undefined) return
+  if (cas === undefined) return []
   const roots = new Set<string>()
   for (const fact of facts) {
     for (const root of declaredContent(fact)) {
@@ -582,6 +578,16 @@ export async function publishDeclaredContent(session: LogSessionAuthoringAccess,
   for (const root of roots) {
     if (await cas.ensureLoaded(root, 'public')) available.push(root)
   }
+  return available
+}
+
+/**
+ * Put the content facts declare (`declaredContent`) on the log before they go out, when
+ * this device holds it: the service refuses a fact whose declared content it lacks
+ * (`CONTENT_UNAVAILABLE`). Content this device lacks, or may not put, is left for the service to judge.
+ */
+export async function publishDeclaredContent(session: LogSessionAuthoringAccess, facts: readonly SignedFact[]): Promise<void> {
+  const available = await unpublishedDeclaredRoots(session, facts)
   if (available.length === 0) return
   try {
     // One graph walk, host probe and bounded upload stream for the whole submission.

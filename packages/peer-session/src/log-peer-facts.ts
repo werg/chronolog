@@ -45,7 +45,7 @@
  * private domain only to holders of its key group). Finality comes from the statements of the
  * domain's signers (docs/FINALITY.md), wherever they travel.
  *
- * Wire: each message is `encodeLogWire` JSON, `{ v: 2, t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
+ * Wire: each message is CBOR binary (`encodeKernelCbor`), `{ v: 2, t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
  *
  * Key ids (`LinkKeyIds`): a fact's or envelope's author key and a statement's signer key go whole
  * the first time the link carries them, then as the key's 32-byte id (its principal id). Both ends
@@ -58,9 +58,8 @@ import { MAX_INTEREST_TOPICS, MAX_INTEREST_TOPIC_CHARS, peerInterestsMatch } fro
 import { RESULT_BYTES, RESULT_COUNT, type ResultNode } from './log-result-nodes.js'
 import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
-import { NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor, NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
-import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint } from './log-session.js'
 import type { AnchorStatement } from './log-anchors.js'
@@ -182,7 +181,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
   if (bytes.byteLength > PEER_FACT_MAX_MESSAGE_BYTES) fail('PEER_FACT_MESSAGE_TOO_LARGE')
   let value: unknown
-  try { value = decodeLogWire(new TextDecoder('utf-8', { fatal: true }).decode(bytes)) } catch { fail('PEER_FACT_MESSAGE_MALFORMED') }
+  try { value = decodeKernelCbor(bytes, { maxBytes: PEER_FACT_MAX_MESSAGE_BYTES, maxBlobBytes: PEER_FACT_MAX_MESSAGE_BYTES }) } catch { fail('PEER_FACT_MESSAGE_MALFORMED') }
   if (!isRecord(value) || value.v !== PEER_FACT_PROTOCOL_VERSION || typeof value.t !== 'string') fail('PEER_FACT_MESSAGE_MALFORMED')
   const domain = (): string => {
     if (typeof value.d !== 'string' || value.d.length === 0 || value.d.length > MAX_DOMAIN_CHARS) fail('PEER_FACT_DOMAIN_INVALID')
@@ -333,7 +332,7 @@ function isLogCheckpoint(cp: unknown): cp is LogCheckpoint {
 }
 
 export function encodePeerFactMessage(message: PeerFactMessage): Uint8Array {
-  const bytes = new TextEncoder().encode(encodeLogWire(message))
+  const bytes = encodeKernelCbor(message)
   if (bytes.byteLength > (message.t === 'hint' ? MAX_HINT_BYTES : PEER_FACT_MAX_MESSAGE_BYTES)) fail('PEER_FACT_MESSAGE_TOO_LARGE')
   return bytes
 }
@@ -515,6 +514,8 @@ export class PeerFactLink {
   readonly #o: PeerFactLinkOptions
   /** What the peer holds as far as this device knows: `f:<fact id>`, `a:<statement hash>`. */
   readonly #peerHas = new Set<string>()
+  /** Bounded set of public CAS node hashes already exchanged with this peer (prunes CoW subtrees on `packResults`). */
+  readonly #peerHasNodes = new Set<string>()
   readonly #reconcilers = new Map<string, NegentropyReconciler>()
   #sendTail: Promise<void> = Promise.resolve()
   #pending = 0
@@ -684,6 +685,7 @@ export class PeerFactLink {
       }
       this.#budgetUsed += encoded.byteLength
       this.#bodyBytesSent += encoded.byteLength
+      this.#notePeerNode(hash)
       batch.push({ hash, bytes: encoded })
       bytes += encoded.byteLength
     }
@@ -702,7 +704,10 @@ export class PeerFactLink {
         for (const request of asks) request.finish()
         fail('PEER_FACT_NODE_MISMATCH')
       }
-      if (node !== null) this.#bodyBytesReceived += node.bytes.byteLength
+      if (node !== null) {
+        this.#bodyBytesReceived += node.bytes.byteLength
+        this.#notePeerNode(hash)
+      }
       for (const request of asks) {
         request.left.delete(hash)
         if (node !== null) request.got.push({ hash, encoded: node.bytes })
@@ -769,7 +774,7 @@ export class PeerFactLink {
     const ids = factIds.filter(id => !this.#peerHas.has(`f:${id}`))
     if (ids.length === 0) return
     if (domain === AUTHORITY_DOMAIN || this.#peerInterests === '*') {
-      void this.#sendItems(domain, 'f', ids)
+      void this.#sendItems(domain, 'f', ids, true)
       return
     }
     const fast: string[] = []
@@ -793,7 +798,7 @@ export class PeerFactLink {
         lastBucket = 'slow'
       }
     }
-    if (fast.length > 0) void this.#sendItems(domain, 'f', fast)
+    if (fast.length > 0) void this.#sendItems(domain, 'f', fast, true)
     if (slow.length > 0) this.#enqueueBackground(domain, slow)
   }
 
@@ -835,7 +840,7 @@ export class PeerFactLink {
         }
         if (set.size === 0) this.#backgroundQueue.delete(domain)
       }
-      if (send.length > 0) void this.#sendItems(domain, 'f', send)
+      if (send.length > 0) void this.#sendItems(domain, 'f', send, true)
     }
     if (this.#backgroundQueue.size === 0 && this.#backgroundTimer !== null) {
       clearTimeout(this.#backgroundTimer)
@@ -921,7 +926,7 @@ export class PeerFactLink {
     })).catch(() => undefined)
   }
 
-  async #sendItems(domain: string, set: ItemSet, ids: readonly string[]): Promise<void> {
+  async #sendItems(domain: string, set: ItemSet, ids: readonly string[], skipOwnAuthor = false): Promise<void> {
     await this.#track((async () => {
       const session = this.#o.session
       if (set === 'a') {
@@ -932,12 +937,16 @@ export class PeerFactLink {
         for (const batch of batches(statements)) this.#send({ v: 2, t: 'anchors', d: domain, statements: batch })
         return
       }
-      const { facts, envelopes } = await session.peerFacts(domain, ids)
+      const { facts: rawFacts, envelopes } = await session.peerFacts(domain, ids)
+      // On unsolicited live push, never echo a peer's own signed fact back to it (e.g. learned via
+      // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own facts.
+      const facts = skipOwnAuthor && this.#o.peerKey !== undefined ? rawFacts.filter(f => bytesToHex(f.author) !== this.#o.peerKey) : rawFacts
       for (const id of ids) this.#peerHas.add(`f:${id}`)
       this.#factsSent += facts.length + envelopes.length
       for (const batch of batches(facts)) {
         const budget = this.#remainingBudget()
-        const results = domain === AUTHORITY_DOMAIN ? [] : session.peerResults(batch, budget)
+        const results = domain === AUTHORITY_DOMAIN ? [] : session.peerResults(batch, budget, this.#peerHasNodes)
+        for (const node of results) this.#notePeerNode(node.hash)
         this.#send({ v: 2, t: 'facts', d: domain, facts: batch, ...(results.length ? { results } : {}) })
       }
       for (const batch of batches(envelopes)) this.#send({ v: 2, t: 'envelopes', d: domain, envelopes: batch })
@@ -1099,7 +1108,10 @@ export class PeerFactLink {
       }
       case 'facts': {
         if (!this.#accepts(message.d)) return
-        for (const node of message.results ?? []) this.#bodyBytesReceived += node.bytes.length
+        for (const node of message.results ?? []) {
+          this.#bodyBytesReceived += node.bytes.length
+          this.#notePeerNode(node.hash)
+        }
         const result = await session.ingestPeerFacts(message.d, message.facts, this, message.results)
         for (const id of result.accepted) this.#peerHas.add(`f:${id}`)
         this.#factsReceived += result.added.length
@@ -1261,6 +1273,15 @@ export class PeerFactLink {
     request.waiting?.(bytes)
   }
 
+  #notePeerNode(hash: string): void {
+    if (this.#peerHasNodes.has(hash)) return
+    if (this.#peerHasNodes.size >= 4096) {
+      const oldest = this.#peerHasNodes.values().next().value
+      if (oldest !== undefined) this.#peerHasNodes.delete(oldest)
+    }
+    this.#peerHasNodes.add(hash)
+  }
+
   #reject(count: number): void {
     if (count === 0) return
     this.#rejected += count
@@ -1283,7 +1304,7 @@ function batches<T>(items: readonly T[]): T[][] {
   let current: T[] = []
   let bytes = 0
   for (const item of items) {
-    const size = encodeLogWire(item).length
+    const size = encodeKernelCbor(item).byteLength
     if (current.length > 0 && (current.length >= BATCH_ITEMS || bytes + size > BATCH_BYTES)) {
       out.push(current)
       current = []

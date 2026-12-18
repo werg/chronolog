@@ -4941,7 +4941,7 @@ export class LogApplicationSession {
               batch.domain !== AUTHORITY_DOMAIN &&
               Array.isArray(batch.facts) && batch.facts.length > 0 && batch.facts.length <= NOTICE_MAX_ENTRIES) {
               try {
-                await this.session.ingestPeerFacts(batch.domain, batch.facts)
+                await this.session.ingestPeerFacts(batch.domain, batch.facts, undefined, batch.results)
               } catch { this.#kick(0) }
             }
             this.#heardChange(relayed.payload)
