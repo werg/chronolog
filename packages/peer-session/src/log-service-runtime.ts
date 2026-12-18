@@ -449,16 +449,17 @@ export class LogService {
     return bytes === null ? null : decodeRecord<T>(bytes)
   }
 
-  async #getMany<T>(keys: readonly string[]): Promise<(T | null)[]> {
-    const fromStore = keys.filter(k => !this.#tx?.has(k))
+  async #getMany<T>(keys: readonly string[], store = this.store): Promise<(T | null)[]> {
+    const tx = store === this.store ? this.#tx : this.#casTx
+    const fromStore = keys.filter(k => !tx?.has(k))
     const stored = fromStore.length === 0
       ? []
-      : this.store.getMany
-        ? await this.store.getMany(fromStore)
-        : await Promise.all(fromStore.map(k => this.store.get(k)))
+      : store.getMany
+        ? await store.getMany(fromStore)
+        : await Promise.all(fromStore.map(k => store.get(k)))
     const byKey = new Map(fromStore.map((k, i) => [k, stored[i] ?? null]))
     return keys.map(k => {
-      const bytes = this.#tx?.has(k) ? this.#tx.get(k)! : byKey.get(k)!
+      const bytes = tx?.has(k) ? tx.get(k)! : byKey.get(k)!
       return bytes === null ? null : decodeRecord<T>(bytes)
     })
   }
@@ -3384,7 +3385,6 @@ export class LogService {
       if (!uploadedLinks?.has(root)) {
         const rootState = await this.#get<number>(LogStoreKeys.content(logId, root), this.#casStore)
         if (rootState === 2) continue
-        if (rootState === 1 && (await this.#get<number>(LogStoreKeys.contentComplete(logId, root), this.#casStore)) !== null) continue
       }
       const seen = new Set<string>([root])
       const todo: string[] = [root]
@@ -3393,20 +3393,23 @@ export class LogService {
       while (at < todo.length) {
         const frontier = todo.slice(at, at + BATCH)
         at += frontier.length
+        const toLookup = frontier.filter(hash => !uploadedLinks?.has(hash))
+        const stateByHash = new Map<string, number | null>()
+        if (toLookup.length > 0) {
+          const states = await this.#getMany<number>(toLookup.map(hash => LogStoreKeys.content(logId, hash)), this.#casStore)
+          for (let i = 0; i < toLookup.length; i++) stateByHash.set(toLookup[i]!, states[i] ?? null)
+        }
         const checks = await Promise.all(frontier.map(async hash => {
           const fresh = uploadedLinks?.get(hash)
           if (fresh !== undefined) {
             return { hash, status: 'node' as const, links: fresh, alreadyComplete: fresh.length === 0 }
           }
-          const held = await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)
+          const held = stateByHash.get(hash) ?? null
           if (held === 2) {
             return { hash, status: 'complete' as const }
           }
           if (held === null) {
             return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }
-          }
-          if (hash !== root && (await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) {
-            return { hash, status: 'complete' as const }
           }
           const encoded = await this.cas.getRaw(hash, 'public')
           if (encoded === null) {
@@ -3451,10 +3454,14 @@ export class LogService {
       await this.#awaitCommitted()
       const loaded = this.#logs.get(logId)
       if (!loaded || loaded.deleted) await this.#run(() => this.#getLog(logId))
-      const results = await Promise.all(unique.map(async hash => {
-        const state = await this.#getCommitted<number>(LogStoreKeys.content(logId, hash), this.#casStore)
+      const keys = unique.map(hash => LogStoreKeys.content(logId, hash))
+      const rawStates = this.#casStore.getMany
+        ? await this.#casStore.getMany(keys)
+        : await Promise.all(keys.map(k => this.#casStore.get(k)))
+      const results = await Promise.all(unique.map(async (hash, i) => {
+        const raw = rawStates[i] ?? null
+        const state = raw === null ? null : decodeRecord<number>(raw)
         if (state === 2) return hash
-        if (state === 1 && (await this.#getCommitted<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) return hash
         return (await this.#sharedWhole(hash)) ? hash : null
       }))
       const held = results.filter((h): h is string => h !== null)

@@ -61,7 +61,7 @@ export async function openLocalBranch(engine: SessionBranchEngine, parent: Local
     const previous = pending.splice(0, pending.length)
     const conflicts: LogBranchConflict[] = []
     for (const entry of previous) {
-      const result = await run(engine.apply, entry.submission)
+      const result = await run(sub => engine.apply(sub), entry.submission)
       if (result.accepted) pending.push(branchEntry(entry.submission, result, entry))
       else conflicts.push({ entry, outcomes: result.outcomes })
     }
@@ -126,7 +126,7 @@ export async function openLocalBranch(engine: SessionBranchEngine, parent: Local
       }
     },
     submit: (submission) => mutate(async () => {
-      const res = await run(engine.apply, submission)
+      const res = await run(sub => engine.apply(sub), submission)
       if (res.accepted) {
         pending.push(branchEntry(submission, res))
         await persistState()
@@ -171,7 +171,7 @@ export async function openLocalBranch(engine: SessionBranchEngine, parent: Local
       try {
         return await history.publish(pubOpts, {
           prefix: `branch.${(persistId ?? 'eph').slice(0, 32)}`,
-          prepare: engine.promoteCasToParent,
+          prepare: () => engine.promoteCasToParent(),
           submit: parent.submit,
           committed: replay,
         })

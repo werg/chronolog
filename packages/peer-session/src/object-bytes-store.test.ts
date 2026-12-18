@@ -184,4 +184,38 @@ describe('object-bytes-store', () => {
       await reader.close()
     }
   })
+
+  it('packs interactive multi-node CAS batches (>8 keys) into O(1) puts and deduplicates manifest refresh on concurrent misses', async () => {
+    clearObjectStoreCaches()
+    const mem = createMemoryBucket()
+    const prefix = 'logs/pack-interactive/'
+
+    // 40 keys (~20 CAS nodes + 20 completeness markers): must pack under default threshold (<= 3 PUTs instead of 40)
+    const batch = Array.from({ length: 40 }, (_, i) => ({
+      key: i < 20 ? `cas/public/${String(i).padStart(64, '0')}` : `log/l1/c/${String(i - 20).padStart(64, '0')}`,
+      value: i < 20 ? utf8(`node-body-${i}`) : utf8('2'),
+    }))
+    mem.resetCounts()
+    await transactObjectLogStore(mem.bucket, prefix, async s => {
+      await s.casStore.putMany!(batch)
+    })
+    expect(mem.counts().putCount).toBeLessThanOrEqual(3)
+
+    // Cold isolate read of all 20 markers reads only manifest + 1 leaf pack (not 20 separate GETs)
+    clearObjectStoreCaches()
+    mem.resetCounts()
+    const coldSnap = await openObjectLogSnapshot(mem.bucket, prefix)
+    const got = await coldSnap.casStore.getMany!(batch.slice(20).map(e => e.key))
+    expect(got.every(v => v !== null)).toBe(true)
+    expect(mem.counts().getCount).toBeLessThanOrEqual(4)
+
+    // Warm isolate: 20 concurrent absent-key misses trigger at most 1 packed-manifest refresh GET (deduplicated)
+    mem.resetCounts()
+    const warmSnap = await openObjectLogSnapshot(mem.bucket, prefix)
+    const missingKeys = Array.from({ length: 20 }, (_, i) => `log/l1/c/${String(900 + i).padStart(64, '0')}`)
+    const misses = await warmSnap.casStore.getMany!(missingKeys)
+    expect(misses.every(v => v === null)).toBe(true)
+    const manifestGets = mem.counts().getKeys.filter(k => k === `${prefix}log-cas-store/manifest`).length
+    expect(manifestGets).toBeLessThanOrEqual(1)
+  })
 })

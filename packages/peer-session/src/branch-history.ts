@@ -86,7 +86,7 @@ export class BranchHistory {
       this.pending.length = kept
       try { await target.committed(promoted) }
       catch (error) {
-        if (failure) throw new AggregateError([failure, error], 'Branch publication and recovery failed', { cause: failure })
+        if (failure) throw new AggregateError([failure, error], 'Branch publication and recovery failed', { cause: error })
         throw error
       }
     }

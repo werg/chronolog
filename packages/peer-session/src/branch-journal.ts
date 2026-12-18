@@ -37,10 +37,13 @@ export class BranchJournal {
     if (!raw || !entries || !state) throw new SessionError('BRANCH_PERSIST_INCOMPLETE')
     const meta = summary(raw, this.id)
     if (meta.domain !== this.domain) throw new SessionError('BRANCH_PERSIST_DOMAIN_MISMATCH', `BRANCH_PERSIST_DOMAIN_MISMATCH:${meta.domain},${this.domain}`)
-    const loaded = decodeKernelCbor(entries)
+    const loaded: unknown = decodeKernelCbor(entries)
     if (!Array.isArray(loaded) || loaded.length !== meta.entryCount ||
-        loaded.some(entry => typeof entry?.factId !== 'string' || !Array.isArray(entry.submission?.updates) ||
-          !entry.submission.updates.length || !Array.isArray(entry.outcomes))) throw new SessionError('BRANCH_PERSIST_INVALID')
+        loaded.some((raw: unknown) => {
+          const entry = raw as { factId?: unknown; submission?: { updates?: unknown }; outcomes?: unknown } | null
+          return typeof entry?.factId !== 'string' || !Array.isArray(entry.submission?.updates) ||
+            !entry.submission.updates.length || !Array.isArray(entry.outcomes)
+        })) throw new SessionError('BRANCH_PERSIST_INVALID')
     // Older branches used "write" when the command was omitted. Preserve
     // the intent that actually folded, including on publication after reopen.
     for (const entry of loaded as LogBranchEntry[]) {

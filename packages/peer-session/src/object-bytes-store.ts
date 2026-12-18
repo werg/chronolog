@@ -91,11 +91,11 @@ type Manifest = { readonly leaves: Boundary[]; readonly bytes: number; readonly 
 
 /** Pack small records (including 4 KiB WASI RAM pages and ML-DSA-65 signed facts) inline in index packs. */
 export const OBJECT_STORE_INLINE_BYTES = 12288
-export const OBJECT_STORE_STAGE_WRITE_PARALLEL = 6
-export const OBJECT_STORE_PAGE_READ_PARALLEL = 6
+export const OBJECT_STORE_STAGE_WRITE_PARALLEL = 12
+export const OBJECT_STORE_PAGE_READ_PARALLEL = 12
 export const OBJECT_STORE_CAS_IO_PARALLEL = 16
-export const OBJECT_STORE_CAS_PACK_THRESHOLD = 320
-export const OBJECT_STORE_CAS_BLOOM_BYTES = 2048
+export const OBJECT_STORE_CAS_PACK_THRESHOLD = 8
+export const OBJECT_STORE_CAS_BLOOM_BYTES = 4096
 
 const LEAF_PAYLOAD = 48 * 1024
 const INDEX_PACK_BYTES = 384 * 1024
@@ -103,7 +103,6 @@ const CAS_LEAF_PAYLOAD = 128 * 1024
 const CAS_INDEX_PACK_BYTES = 512 * 1024
 const READER_GRACE_MS = 10 * 60_000
 const MAX_CACHED_BODY = 64 * 1024
-const CAS_BLOOM_BITS = OBJECT_STORE_CAS_BLOOM_BYTES * 8
 
 const emptyStats = (): ObjectStoreTransactStats => ({
   mgetMs: 0, lgetMs: 0, lgetN: 0, bgetMs: 0, bgetN: 0,
@@ -202,17 +201,19 @@ function bloomHashes(key: string): [number, number] {
 }
 
 function bloomAdd(bits: Uint8Array, key: string): void {
+  const mask = bits.length * 8 - 1
   const [h1, h2] = bloomHashes(key)
   for (let i = 0; i < 4; i++) {
-    const bit = (h1 + i * h2) & (CAS_BLOOM_BITS - 1)
+    const bit = (h1 + i * h2) & mask
     bits[bit >>> 3]! |= 1 << (bit & 7)
   }
 }
 
 function bloomMayContain(bits: Uint8Array, key: string): boolean {
+  const mask = bits.length * 8 - 1
   const [h1, h2] = bloomHashes(key)
   for (let i = 0; i < 4; i++) {
-    const bit = (h1 + i * h2) & (CAS_BLOOM_BITS - 1)
+    const bit = (h1 + i * h2) & mask
     if ((bits[bit >>> 3]! & (1 << (bit & 7))) === 0) return false
   }
   return true
@@ -704,23 +705,29 @@ export async function openObjectLogSnapshot(
   const casDirty = new Map<string, Uint8Array | null>()
 
   let packedPromise: Promise<Awaited<ReturnType<typeof openBtree>>> | null = null
+  let freshPackedPromise: Promise<Awaited<ReturnType<typeof openBtree>>> | null = null
+  const openPacked = (useManifestCache: boolean) => openBtree(bucket, {
+    base: casPackBase,
+    bodyBase: `${rootPrefix}log-cas/`,
+    leafPayload: CAS_LEAF_PAYLOAD,
+    indexPackBytes: CAS_INDEX_PACK_BYTES,
+    maxLeafRows: 256,
+    maxBytes: options.maxBytes,
+    onStorageLimit: options.onStorageLimit,
+    stats,
+    isCas: true,
+    useManifestCache,
+  })
   const loadPacked = (bypassCache = false) => {
     if (bypassCache) {
-      packedManifests.delete(casPackBase + 'manifest')
-      packedPromise = null
+      if (!freshPackedPromise) {
+        packedManifests.delete(casPackBase + 'manifest')
+        freshPackedPromise = openPacked(false)
+        packedPromise = freshPackedPromise
+      }
+      return freshPackedPromise
     }
-    packedPromise ??= openBtree(bucket, {
-      base: casPackBase,
-      bodyBase: `${rootPrefix}log-cas/`,
-      leafPayload: CAS_LEAF_PAYLOAD,
-      indexPackBytes: CAS_INDEX_PACK_BYTES,
-      maxLeafRows: 256,
-      maxBytes: options.maxBytes,
-      onStorageLimit: options.onStorageLimit,
-      stats,
-      isCas: true,
-      useManifestCache: !bypassCache,
-    })
+    packedPromise ??= openPacked(true)
     return packedPromise
   }
 
