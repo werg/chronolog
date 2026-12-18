@@ -764,7 +764,7 @@ export interface LogApplicationStatus {
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
   'genesis', 'identity', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'peers', 'presence',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'peers', 'presence', 'bootAuthenticated',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
   'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane',
@@ -871,6 +871,11 @@ export interface OpenLogApplicationOptions {
    * `BroadcastChannel`, null for none).
    */
   readonly presence?: { readonly ttlMs?: number; readonly siblings?: LogSignalSiblingsFactory | null }
+  /**
+   * Whether cold `boot` signs an `authProof` (default `true`). Pass `false` for a brand-new
+   * anonymous device opening a public page so its initial cold boot uses cacheable GET.
+   */
+  readonly bootAuthenticated?: boolean
 }
 
 const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly CommandOutcomeRecord[]): LogMaterialized => {
@@ -3397,9 +3402,13 @@ export class LogApplicationSession {
    * (every boot of the application does: a joining device's first one included).
    */
   #bootFromHost(): ReturnType<LogSession['bootFromHost']> {
-    return this.session.bootFromHost(this.#checkpointTrust === 'none'
-      ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
-      : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromBootCheckpoints(response) } })
+    const authenticated = this.#openOptions.bootAuthenticated === false && !this.isMember() ? false : true
+    return this.session.bootFromHost({
+      authenticated,
+      ...(this.#checkpointTrust === 'none'
+        ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
+        : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromBootCheckpoints(response) } }),
+    })
       .then(answer => {
         // The service answered: its checkpoints were tried, the held domains read on from it
         this.#serviceAnswered = true

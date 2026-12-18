@@ -257,7 +257,7 @@ export interface DerivationTableOptions {
    * a run reads the same with or without it, and a fetch that fails leaves the run to fault on
    * what is missing, as without it.
    */
-  readonly prefetchRun?: (hashes: readonly string[], options?: { readonly links?: false }) => Promise<unknown>
+  readonly prefetchRun?: (hashes: readonly string[], options?: { readonly links?: false; readonly closure?: false | 'adaptive' }) => Promise<unknown>
   /**
    * The latest answer this replica knows for a descriptor (`cas:sha256-…`), executed or claimed (a
    * scratchpad's table: its session's). Its read set names the drive files `prefetchRun` fetches.
@@ -977,7 +977,7 @@ export class DerivationTable implements DeriveHost {
       const tasks: Promise<unknown>[] = []
       const wantMeta = await unheld(metaRefs)
       if (wantMeta.length > 0) tasks.push(fetch(wantMeta))
-      if (coldMem) tasks.push(fetch([memHash]))
+      if (coldMem) tasks.push(fetch([memHash], { closure: 'adaptive' }))
       if (tasks.length > 0) await Promise.all(tasks)
     }
     await Promise.all([program(), roots(), drive(), files(), checkpoint()].map(p => p.catch(() => {})))

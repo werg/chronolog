@@ -1346,8 +1346,9 @@ export class LogSession {
             // The program and packages with all they link: about one answer per byte budget
             if (node !== null) await this.fetchContent(node.links)
           },
-          // A run's program, package roots and earlier drive files, before its first attempt
-          prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined, request?.links === false ? { links: false } : undefined),
+          // A run's program, package roots, checkpoint metadata/adaptive memory, and earlier drive files
+          prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined,
+            request?.links === false ? { links: false } : request?.closure !== undefined ? { closure: request.closure } : undefined),
           earlierAnswer: fn => this.#latestAnswer(fn),
           // What this device runs to prepare its own write can be aborted (`submit` with a signal).
           abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),
@@ -2584,6 +2585,8 @@ export class LogSession {
     readonly signal?: AbortSignal
     /** `false`: fetch the named nodes alone, not what they link (pages of a working set). */
     readonly links?: false
+    /** Control server-side closure expansion (`'adaptive'` probes headers and stops on warm CoW deltas). */
+    readonly closure?: false | 'adaptive'
     /** The data bytes of the one root, when its reference declares them (`ContentProgress.total`). */
     readonly total?: number
   }): Promise<number> {
