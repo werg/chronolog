@@ -29,7 +29,7 @@ import type { LogAuthorityView } from './log-authority-view.js'
 import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedPartContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
-import { previewOfPart, previewPart, type PreviewAttachment } from './log-previews.js'
+import { previewOfPart, previewPart, previewsOf, previewsOfWrites, type PreviewAttachment } from './log-previews.js'
 import type { AttestedFold, PreparedFold } from './log-session-derivations.js'
 import { buildClaimPart } from '@chronolog/derivations'
 import { claimContext } from './log-session-derivations.js'
@@ -572,6 +572,10 @@ export async function publishDeclaredContent(session: LogSessionAuthoringAccess,
   for (const fact of facts) {
     for (const root of declaredContent(fact)) {
       if (!session.hostHolds.has(root)) roots.add(root)
+    }
+    for (const p of [...previewsOf(fact), ...previewsOfWrites(fact)]) {
+      const hash = p.ref.startsWith('cas:sha256-') ? p.ref.slice('cas:sha256-'.length) : null
+      if (hash && !session.hostHolds.has(hash)) roots.add(hash)
     }
   }
   const available: string[] = []

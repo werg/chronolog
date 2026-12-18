@@ -1901,9 +1901,9 @@ export class LogApplicationSession {
       const { bytes, mediaType, topic = first.topic } = submission.preview
       if (!publicDomain) throw Object.assign(new Error(`PREVIEW_PRIVATE_DOMAIN:${domain}`), { code: 'PREVIEW_PRIVATE_DOMAIN' })
       if (bytes.byteLength < 1 || bytes.byteLength > PREVIEW_MAX_BYTES) throw Object.assign(new Error('PREVIEW_TOO_LARGE'), { code: 'PREVIEW_TOO_LARGE' })
-      // One leaf (it is at most one chunk), put here and on the log service before the write names it
+      // One leaf (at most one chunk): store locally now and let publishOutbox upload it
+      // alongside the fact's declared content without blocking signing or local broadcast.
       const ref = `cas:sha256-${await this.cas.put(bytes, [], 'public')}`
-      await this.session.publishContent([ref.slice('cas:sha256-'.length)])
       preview = { topic, ref, bytes: bytes.byteLength, mediaType }
     }
     const visibility: StoredOperation['visibility'] = domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted'
@@ -1951,6 +1951,8 @@ export class LogApplicationSession {
     const record = recordOf(authored.factId, authored.fact)
     const id = operationId ?? authored.factId
     this.#operations.set(id, record)
+    // Start network push/broadcast immediately while own-write tracking persists to IndexedDB.
+    this.#publicationDue()
     // Kept by the caller's operation id, by fact id and by intent id: what a program sees as the
     // write (`tx.opId`: the intent id) finds it again, as do writes made without an operation id
     // Followed until final: refused later, it is rebased or reported, never lost unseen
@@ -1972,7 +1974,6 @@ export class LogApplicationSession {
     }, this.#operationIndexes(operationId, record, authored.fact))
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
-    this.#publicationDue()
     return this.#operation(id, record)
   }
 
