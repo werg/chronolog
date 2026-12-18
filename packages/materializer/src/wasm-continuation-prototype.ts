@@ -545,6 +545,29 @@ function compileSide(program: WasmContinuationProgram): WebAssembly.Module {
 }
 
 /**
+ * Verify identity (`verifiedPrograms`) and pre-compile (`compiled`) a continuation program
+ * ahead of its first interactive quantum so cold SHA-256 + `WebAssembly.compile` stay off
+ * the foreground critical path. Purely an execution-cache hint: changes no observable output.
+ */
+export async function precompileWasmContinuation(suppliedProgram: WasmContinuationProgram): Promise<boolean> {
+  if (!knownTransform(suppliedProgram.format)) return false
+  const ownedBytes = verifiedPrograms.get(suppliedProgram.moduleHash) === suppliedProgram.bytes
+  const program: WasmContinuationProgram = ownedBytes
+    ? suppliedProgram
+    : { ...suppliedProgram, bytes: new Uint8Array(suppliedProgram.bytes) }
+  if (!hasIdentity(program)) return false
+  let modulePromise = compiled.get(program.moduleHash)
+  if (modulePromise === undefined) {
+    assertWasmCompileBudget(program.bytes)
+    modulePromise = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>)
+    compiled.set(program.moduleHash, modulePromise)
+    if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
+  }
+  await modulePromise
+  return true
+}
+
+/**
  * Execute one bounded quantum in a fresh instance. Resuming supplied bytes is a conditional
  * state transition, not independent verification of their ancestry. No instance escapes, and
  * traps publish no result or continuation. The caller's bytes are never mutated.

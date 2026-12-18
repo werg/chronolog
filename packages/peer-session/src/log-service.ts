@@ -553,6 +553,7 @@ export function createLogServiceHandler(
       return contentByGet(host, request)
     }
     if (request.method === 'GET' && method === 'pullAfter') return pullByGet(host, new URL(request.url))
+    if (request.method === 'GET' && method === 'boot') return bootByGet(host, new URL(request.url))
     if (request.method !== 'POST') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: use POST' })
     const contentType = request.headers.get('content-type') ?? ''
     const isCbor = contentType.toLowerCase().includes('application/cbor')
@@ -590,6 +591,8 @@ export function createLogServiceHandler(
   }
 }
 
+/** How long a cache may keep an unsigned public cold-start `boot` answer. */
+export const BOOT_CACHE_PUBLIC_SECONDS = 15
 /** How long a cache may keep a public pull's page whose entries are all settled (`more`). */
 export const PULL_CACHE_SETTLED_SECONDS = 300
 /** How long a cache may keep a public pull's last page, when the pull names the notice it follows. */
@@ -649,6 +652,33 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
     const cache = result.more === true ? `public, max-age=${PULL_CACHE_SETTLED_SECONDS}`
       : url.searchParams.has('s') ? `public, max-age=${PULL_CACHE_TAIL_SECONDS}` : 'no-store'
     return reply(200, { result }, cache)
+  } catch (err) {
+    return reply(400, { error: err instanceof Error ? err.message : String(err) })
+  }
+}
+
+/**
+ * An unsigned cold-start `boot` (`<prefix>/boot?a=<wire args>`) carries only public authority,
+ * public domain checkpoints, and public entries, so an edge cache can absorb anonymous landing
+ * bursts in a single edge hit without scanning R2 per visitor. Signed or cursor-resuming boots
+ * stay `POST` (`no-store`).
+ */
+async function bootByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
+  const args = getArguments(url)
+  if (!Array.isArray(args) || args.length !== 1) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET boot carries its arguments in a' })
+  const req = args[0] as { authProof?: unknown; reader?: unknown; cursors?: unknown } | null
+  if (req === null || typeof req !== 'object' || Array.isArray(req)) {
+    return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET boot requires a boot request object' })
+  }
+  if (req.authProof !== undefined || req.reader !== undefined) {
+    return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed boot is a POST' })
+  }
+  if (req.cursors !== undefined && (typeof req.cursors !== 'object' || req.cursors === null || Array.isArray(req.cursors) || Object.keys(req.cursors).length > 0)) {
+    return reply(400, { error: 'LOG_WIRE_MALFORMED: a cursor boot is a POST' })
+  }
+  try {
+    const result = await host.call('boot', args)
+    return reply(200, { result }, `public, max-age=${BOOT_CACHE_PUBLIC_SECONDS}`)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -725,6 +755,10 @@ export function connectLogService(
     const options3 = args[3] as { reader?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
+    const bootArg = method === 'boot' && trimmed === 1 ? args[0] as { authProof?: unknown; reader?: unknown; cursors?: unknown } | null : null
+    const publicColdBoot = bootArg !== null && typeof bootArg === 'object' && !Array.isArray(bootArg)
+      && bootArg.authProof === undefined && bootArg.reader === undefined
+      && (bootArg.cursors === undefined || (typeof bootArg.cursors === 'object' && bootArg.cursors !== null && !Array.isArray(bootArg.cursors) && Object.keys(bootArg.cursors).length === 0))
     let callerSignal: AbortSignal | undefined
     const wireArgs = args.slice(0, trimmed)
     if (method === 'getContent') {
@@ -819,12 +853,14 @@ export function connectLogService(
         const encoded = encodeLogWire(wireArgs)
         response = publicPull && encoded.length <= 2048
           ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
-          : await doFetch(`${base}/${method}`, {
-            method: 'POST', cache: 'no-store',
-            headers: { 'content-type': 'application/json' },
-            body: encoded,
-            signal: controller.signal,
-          })
+          : publicColdBoot && encoded.length <= 2048
+            ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
+            : await doFetch(`${base}/${method}`, {
+              method: 'POST', cache: 'no-store',
+              headers: { 'content-type': 'application/json' },
+              body: encoded,
+              signal: controller.signal,
+            })
       }
       alive()
       const bytes = await readBody(response, alive)

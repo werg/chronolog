@@ -17,6 +17,7 @@ import {
   WASI_PROC_V3_PROFILE, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
+export { runDerivationJob }
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import type { ReducerInvocationInput, ReducerInvocationResult } from './quickjs-sandbox.js'
 import { prefetchVfsDrive, wasiDriveRoot } from './wasi-proc-v3-vfs.js'
@@ -933,7 +934,53 @@ export class DerivationTable implements DeriveHost {
       }
       await prefetchVfsDrive(cas, treeRoot, dirs, fetch, partition)
     }
-    await Promise.all([program(), roots(), drive(), files()].map(p => p.catch(() => {})))
+    // Resuming a checkpointed quantum: fetch the checkpoint manifest, then its small metadata
+    // roots (`stackRoot`, `wasiStateRoot`, `tmpRoot`, `linkRoot`) in one batch instead of 4-5
+    // serial MissingDependencyError restarts. When the entire memory image is completely cold
+    // locally (first resume on a replica with no cached root and no hot-pages advice yet), also
+    // stream `memoryRoot` in parallel with `program()` so execution avoids 8 lazy restarts.
+    const checkpoint = async (): Promise<void> => {
+      if (!isWasiQuantum(request.inputs)) return
+      const rawCkpt = (request.inputs as { readonly quantum: { readonly checkpointRoot?: unknown } }).quantum.checkpointRoot
+      if (typeof rawCkpt !== 'string' || !CAS_REF.test(rawCkpt)) return
+      const ckptHash = parseCasRef(rawCkpt)
+      let ckptNode = await cas.get(ckptHash, partition)
+      if (ckptNode === null) {
+        await fetch([ckptHash], { links: false })
+        ckptNode = await cas.get(ckptHash, partition)
+      }
+      if (ckptNode === null || ckptNode.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return
+      let parsed: {
+        readonly format?: unknown
+        readonly memoryRoot?: unknown
+        readonly memoryBytes?: unknown
+        readonly stackRoot?: unknown
+        readonly wasiStateRoot?: unknown
+        readonly tmpRoot?: unknown
+        readonly linkRoot?: unknown
+      }
+      try {
+        parsed = JSON.parse(new TextDecoder().decode(ckptNode.bytes)) as typeof parsed
+      } catch {
+        return
+      }
+      if (parsed.format !== WASM_MERKLE_CHECKPOINT_FORMAT && parsed.format !== WASM_LINKED_HOST_CHECKPOINT_FORMAT) return
+      const metaRefs = [parsed.stackRoot, parsed.wasiStateRoot, parsed.tmpRoot, parsed.linkRoot]
+        .filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref))
+        .map(parseCasRef)
+      const memHash = typeof parsed.memoryRoot === 'string' && CAS_REF.test(parsed.memoryRoot)
+        ? parseCasRef(parsed.memoryRoot) : null
+      const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) && parsed.memoryBytes >= 0
+        ? parsed.memoryBytes : 0
+      const coldMem = memHash !== null && memBytes > 0 && memBytes <= 32 * 1024 * 1024
+        && !this.#pagesHeld.has(memHash) && (await cas.get(memHash, partition)) === null
+      const tasks: Promise<unknown>[] = []
+      const wantMeta = await unheld(metaRefs)
+      if (wantMeta.length > 0) tasks.push(fetch(wantMeta))
+      if (coldMem) tasks.push(fetch([memHash]))
+      if (tasks.length > 0) await Promise.all(tasks)
+    }
+    await Promise.all([program(), roots(), drive(), files(), checkpoint()].map(p => p.catch(() => {})))
   }
 
   /** Whether this replica runs derivations (every policy but `claims-only`). */

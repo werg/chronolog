@@ -1448,3 +1448,81 @@ it('skips authorityRows and authority-history scans across stateless LogService 
   expect(scans.filter(p => p === regPrefix)).toEqual([])
   expect(scans.filter(p => p === authPrefix)).toEqual([])
 })
+
+it('serves unsigned cold-start boot over cacheable GET and keeps signed/cursor boots on POST', async () => {
+  const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const { logId } = await createLog(host, {
+    creator: owner,
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }],
+  })
+  const handler = createLogServiceHandler(host)
+  const seen: { method: string; url: string; cacheControl: string | null }[] = []
+  const fetcher = async (input: string, init: RequestInit) => {
+    const res = (await handler(new Request(input, init)))!
+    seen.push({ method: init.method ?? 'GET', url: input, cacheControl: res.headers.get('cache-control') })
+    return res
+  }
+  const client = connectLogService('http://service.test/log', { fetch: fetcher, signals: false })
+  // Unsigned cold-start boot -> GET with public max-age
+  const cold = await client.boot({ logId })
+  expect(cold.genesis.logId).toBe(logId)
+  expect(seen.at(-1)?.method).toBe('GET')
+  expect(seen.at(-1)?.cacheControl).toMatch(/^public, max-age=\d+$/u)
+
+  // Signed boot -> POST with no-store
+  const signed = await client.boot({ logId, authProof: createBootAuthProof(owner, logId, 'boot', Date.now()) })
+  expect(signed.genesis.logId).toBe(logId)
+  expect(seen.at(-1)?.method).toBe('POST')
+  expect(seen.at(-1)?.cacheControl).toBe('no-store')
+
+  // Cursor boot -> POST with no-store
+  const resuming = await client.boot({ logId, cursors: { app: cold.cursors?.app ?? '' } })
+  expect(resuming.genesis.logId).toBe(logId)
+  expect(seen.at(-1)?.method).toBe('POST')
+
+  // Direct GET with authProof or cursors is refused with 400
+  const badSigned = (await handler(new Request(`http://service.test/log/boot?a=${encodeURIComponent(encodeLogWire([{ logId, authProof: {} }]))}`)))!
+  expect(badSigned.status).toBe(400)
+  const badCursor = (await handler(new Request(`http://service.test/log/boot?a=${encodeURIComponent(encodeLogWire([{ logId, cursors: { app: '1' } }]))}`)))!
+  expect(badCursor.status).toBe(400)
+})
+
+it('reads sharedContent before touching per-log casStore in LogService.getContent', async () => {
+  const { parentLogSharedContentSource } = await import('./log-service.js')
+  const parentStore = new MemoryBytesStore()
+  const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore })
+  const owner = createLogIdentity()
+  const parent = await createLog(parentHost, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const localCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const leafHash = await localCas.put(new TextEncoder().encode('shared-leaf'), [], 'public')
+  const rootHash = await localCas.put(new TextEncoder().encode('shared-root'), [leafHash], 'public')
+  const sub = await localCas.collectSubgraph([rootHash], { allowedPartition: 'public' })
+  await parentHost.putContent(signHostRequest({
+    logId: parent.logId,
+    action: 'put_content',
+    body: {
+      nodes: sub.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })),
+      roots: [rootHash],
+    },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+  const childStore = new MemoryBytesStore()
+  const childCasStore = new MemoryBytesStore()
+  let childCasGets = 0
+  const origGet = childCasStore.get.bind(childCasStore)
+  childCasStore.get = async k => { childCasGets++; return origGet(k) }
+  const childHost = new LogService({
+    identity: createLogIdentity(),
+    store: childStore,
+    casStore: childCasStore,
+    sharedContent: parentLogSharedContentSource({ logId: parent.logId, casStore: parentStore }),
+  })
+  const child = await createLog(childHost, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  childCasGets = 0
+  const got = await childHost.getContent(child.logId, [rootHash], { closure: true })
+  expect(got.absent).toEqual([])
+  expect(got.nodes.map(n => n.hash).sort()).toEqual([leafHash, rootHash].sort())
+  expect(childCasGets).toBe(0)
+})

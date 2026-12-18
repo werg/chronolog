@@ -3772,36 +3772,50 @@ export class LogService {
         return Promise.all(out)
       }
       /**
-       * Read `batch` in one go: which of them the log holds, then the log's in one batch from its
-       * store and the rest in one batch from shared content (a host serves a batch in a few ranged
-       * reads). Each hash has its own outcome.
+       * Read `batch` in one go: shared immutable content first (zero child-store 404 misses on
+       * forks and host-admitted images), then one batched grant check (`getMany`) and batch read
+       * from this log's own store for whatever remains. Each hash has its own outcome.
        */
       const lookupMany = (batch: readonly string[]): Map<string, Promise<Got>> => {
-        const grants = () => Promise.all(batch.map(hash => this.#getCommitted<number>(LogStoreKeys.content(logId, hash), this.#casStore)))
-        const revision = this.#grantRevision
-        // Only a read overlapping a two-store commit must queue behind it.
-        const held = revision % 2 ? this.#run(grants) : grants().then(flags =>
-          revision === this.#grantRevision ? flags : this.#run(grants))
-        const shared = held.then(async flags => {
+        const resolved = (async () => {
           options?.signal?.throwIfAborted()
-          const own = new Map<string, TransferOutcome>()
-          const owned = batch.filter((_, i) => flags[i] !== null)
-          const mine = await readTransfer(this.cas, owned)
-          owned.forEach((hash, i) => own.set(hash, mine[i]!))
-          options?.signal?.throwIfAborted()
-          const missing = new Map<string, number>()
-          if (this.#shared !== null) for (const hash of batch) {
-            const item = own.get(hash)
-            if (item === undefined || (item.ok && item.value === null)) missing.set(hash, missing.size)
+          const sharedOut = new Map<string, TransferOutcome>()
+          if (this.#shared !== null) {
+            const theirs = await readTransfer(this.#shared.cas, batch)
+            batch.forEach((hash, i) => {
+              const item = theirs[i]!
+              if (!item.ok || item.value !== null) sharedOut.set(hash, item)
+            })
           }
-          const theirs = this.#shared === null || !missing.size ? [] : readTransfer(this.#shared.cas, [...missing.keys()])
-          return { own, missing, theirs }
-        })
+          options?.signal?.throwIfAborted()
+          const unshared = this.#shared === null ? batch : batch.filter(hash => !sharedOut.has(hash))
+          const own = new Map<string, TransferOutcome>()
+          if (unshared.length > 0) {
+            const grants = async (): Promise<readonly boolean[]> => {
+              const keys = unshared.map(hash => LogStoreKeys.content(logId, hash))
+              const raws = this.#casStore.getMany
+                ? await this.#casStore.getMany(keys)
+                : await Promise.all(keys.map(k => this.#casStore.get(k)))
+              return raws.map(raw => raw !== null)
+            }
+            const revision = this.#grantRevision
+            // Only a read overlapping a two-store commit must queue behind it.
+            const flags = revision % 2 ? await this.#run(grants) : await grants().then(found =>
+              revision === this.#grantRevision ? found : this.#run(grants))
+            options?.signal?.throwIfAborted()
+            const owned = unshared.filter((_, i) => flags[i])
+            if (owned.length > 0) {
+              const mine = await readTransfer(this.cas, owned)
+              owned.forEach((hash, i) => own.set(hash, mine[i]!))
+            }
+          }
+          return { sharedOut, own }
+        })()
         const out = new Map<string, Promise<Got>>()
         for (const hash of batch) {
-          const got = shared.then(async ({ own, missing, theirs }) => {
-            const other = missing.get(hash)
-            if (other !== undefined) return outcome((await theirs)[other]!)
+          const got = resolved.then(({ sharedOut, own }) => {
+            const sharedItem = sharedOut.get(hash)
+            if (sharedItem !== undefined) return outcome(sharedItem)
             const item = own.get(hash)
             return item === undefined ? null : outcome(item)
           })

@@ -33,6 +33,11 @@ export type DerivationJob =
     readonly input: JsonValue
     readonly partition: CasPartition
   }
+  | {
+    readonly kind: 'warm-wasi-program'
+    readonly programRef: string
+    readonly partition: CasPartition
+  }
 
 /** What the session lends a run: its CAS, and the log queries a descriptor that queries the log makes. */
 export interface DerivationJobEnv {
@@ -94,6 +99,11 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
     })
     return { ...(observed === undefined ? {} : { observed }), output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }) }
+  }
+  if (job.kind === 'warm-wasi-program') {
+    const { warmWasiContinuationProgram } = await import('./wasi-proc-v3-quantum.js')
+    const warmed = await warmWasiContinuationProgram(env.cas, job.programRef, job.partition)
+    return { output: warmed }
   }
   const load = wasiProcessRunner ??= import('./wasi-process-derive-runner.js').then(m => m.createWasiProcessDescriptorRunner())
   void load.catch(() => { if (wasiProcessRunner === load) wasiProcessRunner = undefined })

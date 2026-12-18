@@ -2364,7 +2364,7 @@ export class LogSession {
       fetch: async (hashes, request) => {
         const host = this.host
         if (host === null || this.#closing !== null) return
-        await this.#fetchNodesInto(cas, host, hashes, null, { ...request, idle: true })
+        await this.#fetchNodesInto(cas, host, hashes, null, { ...request, idle: true, idlePriority: request.priority })
       },
       busy: () => this.foregroundBusy || !visible(),
       saveData: typeof saveData === 'function' ? saveData : saveData !== undefined ? () => saveData : deviceSavesData,
@@ -2474,8 +2474,14 @@ export class LogSession {
         const desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public')
         const tasks: Promise<unknown>[] = []
         const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
-        if (progHash !== undefined && await cas.get(progHash, 'public') === null) {
-          tasks.push(fetch([progHash]))
+        if (progHash !== undefined) {
+          tasks.push((async () => {
+            if (await cas.get(progHash, 'public') === null) await fetch([progHash])
+            // Once the program binary is in CAS, pre-verify its SHA-256 and compile its
+            // WebAssembly.Module on the reducer worker at background priority so the first
+            // interactive quantum pays 0 ms cold-compile latency.
+            if (this.#closing === null) void this.#warmWasiProgram(desc.program)
+          })())
         }
         if (desc.image !== undefined || desc.packages !== undefined) {
           tasks.push((async () => {
@@ -2519,6 +2525,29 @@ export class LogSession {
       const node = await cas.get(h, 'public')
       if (node !== null && node.links.length > 0) await fetch(node.links)
     } })
+  }
+
+  readonly #warmedWasiPrograms = new Set<string>()
+
+  /** Best-effort background verification + WebAssembly.compile for a WASI continuation program already in CAS. */
+  async #warmWasiProgram(programRef: string): Promise<void> {
+    if (this.#closing !== null || this.#warmedWasiPrograms.has(programRef)) return
+    const mp = this.#modulePrograms
+    if (mp === null) return
+    this.#warmedWasiPrograms.add(programRef)
+    try {
+      const sb = mp.options.sandbox as { readonly runJob?: (job: unknown, env: unknown) => Promise<unknown> }
+      const job = { kind: 'warm-wasi-program' as const, programRef, partition: 'public' as const }
+      if (typeof sb.runJob === 'function') {
+        await sb.runJob(job, { cas: mp.options.cas, priority: 'long' })
+      } else {
+        const { runDerivationJob } = await import('@chronolog/materializer/derivation-table')
+        await runDerivationJob(job, { cas: mp.options.cas })
+      }
+    } catch {
+      // Best-effort execution-cache warm; allow a later retry if aborted or still downloading.
+      this.#warmedWasiPrograms.delete(programRef)
+    }
   }
 
   /** The content the latest public facts name, kept per topic (`prefetch({ topic })`) and fetched while idle. */
@@ -2597,6 +2626,8 @@ export class LogSession {
     readonly closure?: false | 'adaptive'
     /** Idle prefetch's own: no demand read, so it does not preempt idle prefetch. */
     readonly idle?: true
+    /** Priority of the idle prefetch job: `active`/`explicit` jobs use bounded parallelism. */
+    readonly idlePriority?: 'active' | 'explicit' | 'advice' | 'image' | 'programs' | 'content'
     /** Best-effort batch (e.g. read-ahead): store every available node without throwing on unavailable neighbours. */
     readonly bestEffort?: true
   }): Promise<number> {
@@ -2659,8 +2690,9 @@ export class LogSession {
           this.#peerPreferredUntil = 0
         }
       }
-      const FETCH_SLICE_HASHES = isIdle ? 8 : 24
-      const FETCH_CONCURRENCY = isIdle ? 1 : 6
+      const eagerPrefetch = isIdle && (progress?.idlePriority === 'active' || progress?.idlePriority === 'explicit')
+      const FETCH_SLICE_HASHES = !isIdle ? 24 : eagerPrefetch ? 16 : 8
+      const FETCH_CONCURRENCY = !isIdle ? 6 : eagerPrefetch ? 4 : 1
       const slices: string[][] = []
       for (let i = 0; i < hostTodo.length; i += FETCH_SLICE_HASHES) slices.push(hostTodo.slice(i, i + FETCH_SLICE_HASHES))
       const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)

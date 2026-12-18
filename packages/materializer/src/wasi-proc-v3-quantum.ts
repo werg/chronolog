@@ -34,6 +34,7 @@ import {
   chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import {
+  precompileWasmContinuation,
   residentBytes,
   residentDataView,
   runContinuationParts,
@@ -342,8 +343,26 @@ function keepProgram(cas: ContentAddressedStore, programRef: string, partition: 
   let programs = readPrograms.get(cas)
   if (programs === undefined) readPrograms.set(cas, programs = new Map<string, WasmContinuationProgram>())
   programs.set(`${partition}:${programRef}`, program)
-  if (programs.size > 4) programs.delete(programs.keys().next().value!)
+  if (programs.size > 8) programs.delete(programs.keys().next().value!)
   return program
+}
+
+/**
+ * Pre-load and pre-compile a stored continuation program in this thread's caches (`programs`,
+ * `verifiedPrograms`, `compiled`) if its manifest is a continuation program already present in CAS.
+ * Returns `false` cleanly for non-continuation (one-shot) Wasm blobs or unheld nodes.
+ */
+export async function warmWasiContinuationProgram(
+  cas: ContentAddressedStore,
+  programRef: string,
+  partition: CasPartition = 'public',
+): Promise<boolean> {
+  if (!CAS_REF_RE.test(programRef)) return false
+  const manifestHash = parseCasRef(programRef)
+  const manifestNode = await cas.get(manifestHash, partition)
+  if (manifestNode === null || continuationProgramMemory(manifestNode.bytes) === undefined) return false
+  const program = await readContinuationProgram(cas, programRef, partition)
+  return precompileWasmContinuation(program)
 }
 
 async function readContinuationProgram(

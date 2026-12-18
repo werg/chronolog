@@ -61,7 +61,7 @@ export interface IdleHandle {
 export interface IdlePrefetcherOptions {
   readonly onError?: (error: unknown) => void
   /** The underlying fetch: stops between requests once `signal` aborts; reports the plain bytes of what it stored. */
-  readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly signal: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
+  readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly priority: IdlePriority; readonly signal: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
   /** Whether anything else is going on (a demand read, a fold, a hidden page): no job starts then. */
   readonly busy: () => boolean
   /** Whether the user asks to save data (read at every step and request): no speculative job runs then. */
@@ -100,7 +100,7 @@ function defaultSchedule(work: () => void): void {
 }
 
 /** How long a busy session waits before it looks again. */
-const BUSY_RETRY_MS = 1000
+const BUSY_RETRY_MS = 150
 
 export class IdlePrefetcher {
   readonly #options: IdlePrefetcherOptions
@@ -251,6 +251,7 @@ export class IdlePrefetcher {
       if (this.#options.busy()) { controller.abort(new IdleStop('preempted')); this.#options.onPreempt?.(); throw signal.reason }
       await this.#options.fetch(hashes, {
         ...(options.links === false ? { links: false } : {}),
+        priority: job.priority,
         signal,
         onBytes: bytes => {
           this.#spent += bytes
