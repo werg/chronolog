@@ -370,6 +370,12 @@ export class LogService {
   // Commit external markers and swept nodes only after validation. If either backing store
   // rejects the commit, restore the CAS records (immutable uploaded bodies can be collected).
   async #commitWithCas(tx: Map<string, Uint8Array | null>): Promise<void> {
+    if (tx.size === 0) {
+      // Pure casStore write (e.g. intermediate putContent batch): metadata store has nothing
+      // to commit and cannot fail, so skip rollback snapshot reads on casStore.
+      await this.#commit(this.#casTx, this.#casStore)
+      return
+    }
     const before = new Map<string, Uint8Array | null>()
     const keys = [...this.#casTx.keys()]
     const existing = this.#casStore.getMany
@@ -612,10 +618,7 @@ export class LogService {
   }
 
   async #load(logId: string): Promise<HostLogState | null> {
-    const meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
-    // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
-    if (meta === null || meta.deleted) return null
-    const genesis = meta.genesis
+    let meta: StoredLogMeta | null
     let auth: StoredAuthority | null
     let ingress: HostLogState['ingressEvents'] | null
     let stored: StoredRegisters
@@ -623,11 +626,14 @@ export class LogService {
     let authorityEval: ReferenceResult
     let cachedFold: AuthorityFold | null = null
     if (this.#authorityCache !== null) {
-      const [loadedAuth, loadedIngress, loadedSubs] = await readTogether(
+      const [loadedMeta, loadedAuth, loadedIngress, loadedSubs] = await readTogether(
+        this.#get<StoredLogMeta>(LogStoreKeys.meta(logId)),
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
         this.#scan(LogStoreKeys.subscriptions(logId)),
       )
+      meta = loadedMeta
+      if (meta === null || meta.deleted) return null
       auth = loadedAuth
       ingress = loadedIngress
       subscriptionRows = loadedSubs
@@ -644,10 +650,13 @@ export class LogService {
         }
       } else {
         stored = await this.#readRegisterRows(logId)
-        authorityEval = evaluateAuthority(authorityGenesisOf(genesis), stored.registers)
+        authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), stored.registers)
         this.#cacheAuthority(logId, auth.root, stored, authorityEval)
       }
     } else {
+      meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
+      // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
+      if (meta === null || meta.deleted) return null
       const [loadedAuth, loadedIngress, loadedStored, loadedSubs] = await readTogether(
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
@@ -659,8 +668,9 @@ export class LogService {
       stored = loadedStored
       subscriptionRows = loadedSubs
       if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
-      authorityEval = evaluateAuthority(authorityGenesisOf(genesis), stored.registers)
+      authorityEval = evaluateAuthority(authorityGenesisOf(meta.genesis), stored.registers)
     }
+    const genesis = meta.genesis
     const subscriptions = new Map<string, NoticeSubscription>()
     for (const e of subscriptionRows) {
       const sub = decodeRecord<NoticeSubscription>(e.value)
@@ -3336,7 +3346,8 @@ export class LogService {
       await this.#retain(request.logId, rootHashes)
       // Check whether each explicitly retained root already has its full graph stored; if so,
       // record `contentComplete` immediately so `holdsContent` reports it without waiting for a fact.
-      for (const r of rootHashes) await this.#absentContent(request.logId, [r])
+      const uploaded = nodes.length > 0 ? new Map(nodes.map(n => [n.hash, n.encoded])) : undefined
+      for (const r of rootHashes) await this.#absentContent(request.logId, [r], uploaded)
       return { stored: nodes.length }
     })
   }
@@ -3347,10 +3358,10 @@ export class LogService {
    * `contentComplete`, so incremental CoW updates (e.g. a few dirty 4 KiB pages of a Merkle RAM
    * tree) stop at already-complete subtrees and `holdsContent` recognizes shared branches in O(1).
    */
-  async #absentContent(logId: string, roots: readonly string[]): Promise<string | null> {
+  async #absentContent(logId: string, roots: readonly string[], uploaded?: ReadonlyMap<string, Uint8Array>): Promise<string | null> {
     const BATCH = 32
     for (const root of roots) {
-      if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, root), this.#casStore)) !== null) continue
+      if (!uploaded?.has(root) && (await this.#get<number>(LogStoreKeys.contentComplete(logId, root), this.#casStore)) !== null) continue
       const seen = new Set<string>([root])
       const todo: string[] = [root]
       const internalNodes: string[] = []
@@ -3359,7 +3370,11 @@ export class LogService {
         const frontier = todo.slice(at, at + BATCH)
         at += frontier.length
         const checks = await Promise.all(frontier.map(async hash => {
-          if ((await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) {
+          const fresh = uploaded?.get(hash)
+          if (fresh !== undefined) {
+            return { hash, status: 'node' as const, links: decodeCasNode(fresh).links }
+          }
+          if (hash !== root && (await this.#get<number>(LogStoreKeys.contentComplete(logId, hash), this.#casStore)) !== null) {
             return { hash, status: 'complete' as const }
           }
           const held = await this.#get<number>(LogStoreKeys.content(logId, hash), this.#casStore)
