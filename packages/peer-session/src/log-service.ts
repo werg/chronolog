@@ -766,9 +766,11 @@ export function connectLogService(
       let payload: string | Uint8Array
       try {
         const query = encodeCompactContentQuery(logId, Array.isArray(hashes) ? hashes : [], contentOpts)
+        // Cloudflare Workers' Request constructor rejects `cache: 'default'` (omitting `cache` uses default).
+        const isWorkersRuntime = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
         response = await doFetch(`${base}/getContent?${query}`, {
           method: 'GET',
-          cache: 'default',
+          ...(isWorkersRuntime ? {} : { cache: 'default' }),
           headers: { accept: 'application/cbor' },
           signal: controller.signal,
         })
