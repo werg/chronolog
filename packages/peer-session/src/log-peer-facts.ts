@@ -86,7 +86,7 @@ export const PEER_BODY_MAX_BYTES = 16 << 20
 /** Bytes of a body per `body` message (base64 on the wire stays below the message bound). */
 export const PEER_BODY_CHUNK_BYTES = 512 * 1024
 /** Body bytes a link serves its peer per `PEER_BODY_WINDOW_MS`; past it the peer is told `body-none`. */
-export const PEER_BODY_BUDGET_BYTES = 32 << 20
+export const PEER_BODY_BUDGET_BYTES = 64 << 20
 export const PEER_BODY_WINDOW_MS = 60_000
 /** Bodies a link asks its peer for at once. */
 const MAX_BODY_REQUESTS = 4
@@ -529,6 +529,8 @@ export class PeerFactLink {
   #closed = false
   readonly #bodies = new Map<string, BodyRequest>()
   readonly #nodeAsks = new Set<NodeRequest>()
+  /** In-flight `node-want` replies still owed by the peer on the ordered lane, by hash. */
+  readonly #owedNodes = new Map<string, number>()
   #bodyBytesSent = 0
   #bodyBytesReceived = 0
   #checkpointBytesSent = 0
@@ -646,18 +648,25 @@ export class PeerFactLink {
     if (this.#closed || wanted.length === 0 || options.signal?.aborted === true || this.#nodeAsks.size >= MAX_NODE_REQUESTS) return Promise.resolve([])
     return new Promise(resolve => {
       const request: NodeRequest = { left: new Set(wanted), got: [], finish: () => {} }
+      let done = false
       const timer = setTimeout(() => request.finish(), options.timeoutMs ?? PEER_BODY_TIMEOUT_MS)
       ;(timer as { unref?: () => void }).unref?.()
       const abort = () => request.finish()
       options.signal?.addEventListener('abort', abort, { once: true })
       request.finish = () => {
+        if (done) return
+        done = true
         clearTimeout(timer)
         options.signal?.removeEventListener('abort', abort)
         this.#nodeAsks.delete(request)
         resolve(request.got)
       }
       this.#nodeAsks.add(request)
-      this.#send({ v: 2, t: 'node-want', hashes: wanted })
+      const fresh = wanted.filter(h => (this.#owedNodes.get(h) ?? 0) === 0)
+      if (fresh.length > 0) {
+        for (const h of fresh) this.#owedNodes.set(h, 1)
+        this.#send({ v: 2, t: 'node-want', hashes: fresh })
+      }
     })
   }
 
@@ -675,8 +684,10 @@ export class PeerFactLink {
     const none: string[] = []
     let batch: { hash: string; bytes: Uint8Array }[] = []
     let bytes = 0
-    for (const hash of hashes) {
-      const encoded = await this.#o.session.peerContentNode(hash)
+    const loaded = await Promise.all(hashes.map(hash => this.#o.session.peerContentNode(hash)))
+    for (let i = 0; i < hashes.length; i++) {
+      const hash = hashes[i]!
+      const encoded = loaded[i] ?? null
       if (encoded === null || encoded.byteLength > PEER_NODE_MAX_BYTES || encoded.byteLength > this.#remainingBudget()) { none.push(hash); continue }
       if (bytes + encoded.byteLength > PEER_FACT_MAX_MESSAGE_BYTES / 2 && batch.length > 0) {
         this.#send({ v: 2, t: 'nodes', nodes: batch })
@@ -696,8 +707,11 @@ export class PeerFactLink {
   /** Nodes or refusals for asks of this device: anything not asked for, or not hashing to its name, is a violation. */
   #receiveNodes(hashes: readonly string[], nodes: readonly { readonly hash: string; readonly bytes: Uint8Array }[] | null): void {
     for (const hash of hashes) {
+      const owed = this.#owedNodes.get(hash) ?? 0
+      if (owed <= 0) fail('PEER_FACT_NODE_UNASKED')
+      if (owed === 1) this.#owedNodes.delete(hash)
+      else this.#owedNodes.set(hash, owed - 1)
       const asks = [...this.#nodeAsks].filter(request => request.left.has(hash))
-      if (asks.length === 0) fail('PEER_FACT_NODE_UNASKED')
       const node = nodes?.find(n => n.hash === hash) ?? null
       if (node !== null && hashCasNode(node.bytes) !== hash) {
         this.#rejected += 1
@@ -717,6 +731,7 @@ export class PeerFactLink {
   }
 
   #endBodies(): void {
+    this.#owedNodes.clear()
     for (const request of [...this.#nodeAsks]) request.finish()
     const requests = [...this.#bodies.values()]
     this.#bodies.clear()

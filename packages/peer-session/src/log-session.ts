@@ -2595,6 +2595,8 @@ export class LogSession {
     readonly closure?: false | 'adaptive'
     /** Idle prefetch's own: no demand read, so it does not preempt idle prefetch. */
     readonly idle?: true
+    /** Best-effort batch (e.g. read-ahead): store every available node without throwing on unavailable neighbours. */
+    readonly bestEffort?: true
   }): Promise<number> {
     const want = [...new Set(hashes)]
     const seen = new Set<string>()
@@ -2625,32 +2627,54 @@ export class LogSession {
       // immediately instead of fighting 6 background streams for WAN bandwidth.
       todo.sort()
       const isIdle = progress?.idle === true
+      const fallback = this.#hasContentFallback()
+      const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
+      const answered = new Set<string>()
+      // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
+      const missing = new Set<string>()
+      const state: { refused: string | null } = { refused: null }
+      // A host that fails leaves its slices to the fallback sources (peers, other hosts), if any
+      let hostError: Error | null = null
+      let hostTodo = todo
+      let askedPeersFirst = false
+      // When a connected peer recently served nodes absent at the host (e.g. a peer-pushed fact
+      // whose background R2 upload is still in flight), ask peers first on demand reads to stream
+      // the remaining pages directly over WebRTC without paying a host `absent` RTT per round.
+      if (!isIdle && this.#hasPeerNodes() && this.#now() < this.#peerPreferredUntil) {
+        askedPeersFirst = true
+        const fromPeers = await this.#contentFromPeers(cas, todo, progress?.signal)
+        for (const n of fromPeers) {
+          if (answered.has(n.hash)) continue
+          answered.add(n.hash)
+          seen.add(n.hash)
+          nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
+        }
+        hostTodo = todo.filter(h => !answered.has(h))
+        if (fromPeers.length > 0 && hostTodo.length === 0) {
+          this.#peerPreferredUntil = this.#now() + 4_000
+        } else if (fromPeers.length === 0) {
+          // Peers did not hold this tree (e.g. a cold CDN asset); resume host-first immediately.
+          this.#peerPreferredUntil = 0
+        }
+      }
       const FETCH_SLICE_HASHES = isIdle ? 8 : 24
       const FETCH_CONCURRENCY = isIdle ? 1 : 6
       const slices: string[][] = []
-      for (let i = 0; i < todo.length; i += FETCH_SLICE_HASHES) slices.push(todo.slice(i, i + FETCH_SLICE_HASHES))
+      for (let i = 0; i < hostTodo.length; i += FETCH_SLICE_HASHES) slices.push(hostTodo.slice(i, i + FETCH_SLICE_HASHES))
       const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)
       let cursor = 0
-      // A host that fails leaves its slices to the fallback sources (peers, other hosts), if any
-      let hostError: Error | null = null
-      const fallback = this.#hasContentFallback()
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
       // In `adaptive` mode (demand-faulted roots like process checkpoints), single-root headers
       // (depth 0 checkpoint -> depth 1 ramRoot) probe without closure (~2 KiB); once fanout expands,
       // per-round `roundHits` distinguishes cold heaps (stream closure in parallel 2 MiB chunks) from
       // warm CoW deltas (closure stays off so we fetch only dirty branches).
-      const isProbingHeader = progress?.closure === 'adaptive' && currentRound <= 1 && todo.length <= 2
-      const isDelta = roundHits >= 2 && roundHits * 2 >= todo.length
+      const isProbingHeader = progress?.closure === 'adaptive' && currentRound <= 1 && hostTodo.length <= 2
+      const isDelta = roundHits >= 2 && roundHits * 2 >= hostTodo.length
       const closure = progress?.links !== false
         && progress?.closure !== false
         && !isDelta
         && !isProbingHeader
-      const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
-      const answered = new Set<string>()
-      // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
-      const missing = new Set<string>()
-      const state: { refused: string | null } = { refused: null }
       const ingestSlice = async (index: number, got: Awaited<ReturnType<typeof host.getContent>>, flushImmediately: boolean): Promise<void> => {
         for (const h of got.absent) missing.add(h)
         const inflate = { inflated: 0 }
@@ -2747,7 +2771,12 @@ export class LogSession {
       }
       if (missing.size > 0) {
         // The host lacks them, is down, or sent other bytes: ask the peers and other sources
-        const taken = fallback ? await this.#contentFromSources(cas, [...missing].sort(), progress?.signal) : []
+        const taken = fallback ? await this.#contentFromSources(cas, [...missing].sort(), progress?.signal, askedPeersFirst) : []
+        if (!askedPeersFirst && hostError === null && state.refused === null && taken.length > 0 && this.#hasPeerNodes()) {
+          // Host reported absent while a peer held the nodes (e.g. peer's R2 upload still in flight):
+          // prefer direct peer transfer for the next few seconds so subsequent rounds skip host-absent RTTs.
+          this.#peerPreferredUntil = this.#now() + 4_000
+        }
         for (const n of taken) {
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
@@ -2755,7 +2784,7 @@ export class LogSession {
           missing.delete(n.hash)
           nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
         }
-        if (missing.size > 0) {
+        if (missing.size > 0 && progress?.bestEffort !== true) {
           // Set by the workers above, which flow analysis does not see
           const failure = hostError as Error | null
           if (failure !== null) throw failure
@@ -2776,25 +2805,69 @@ export class LogSession {
       }
       fetched += nodes.length
       if (progress?.links !== false) for (const n of nodes) for (const link of decodeCasNode(n.bytes).links) if (!seen.has(link)) want.push(link)
-      // An answer stops at its byte budget: ask again for the rest
-      for (const h of todo) if (!answered.has(h)) { seen.delete(h); want.push(h) }
+      // An answer stops at its byte budget: ask again for the rest (except unavailable hashes in best-effort mode)
+      for (const h of todo) if (!answered.has(h) && !missing.has(h)) { seen.delete(h); want.push(h) }
     }
     return fetched
   }
 
+  /** Timestamp until which demand reads ask connected WebRTC peers before the host. */
+  #peerPreferredUntil = 0
+
+  /** Whether any linked peer supports direct public CAS node transfer (`fetchNodes`). */
+  #hasPeerNodes(): boolean {
+    for (const peer of this.#bodyPeers) if (peer.fetchNodes !== undefined) return true
+    return false
+  }
+
   /** Whether a content read that misses at the host has anywhere else to ask. */
   #hasContentFallback(): boolean {
-    return this.#contentSources.length > 0 || [...this.#bodyPeers].some(peer => peer.fetchNodes !== undefined)
+    return this.#contentSources.length > 0 || this.#hasPeerNodes()
   }
 
   readonly #contentSources: readonly ContentFallback[]
+
+  /** Fetch public content nodes from linked peers using bounded parallel `node-want` slices. */
+  async #contentFromPeers(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal): Promise<{ hash: string; bytes: Uint8Array }[]> {
+    const peers = [...this.#bodyPeers].filter(peer => peer.fetchNodes !== undefined)
+    if (peers.length === 0 || hashes.length === 0) return []
+    const left = new Set(hashes)
+    const out: { hash: string; bytes: Uint8Array }[] = []
+    const opts = signal === undefined ? {} : { signal }
+    const slices: string[][] = []
+    for (let i = 0; i < hashes.length; i += CONTENT_SOURCE_HASHES) slices.push(hashes.slice(i, i + CONTENT_SOURCE_HASHES))
+    const take = (answer: readonly { readonly hash: string; readonly encoded: Uint8Array }[]) => {
+      const inflate = { inflated: 0 }
+      for (const n of answer) {
+        if (!left.has(n.hash)) continue
+        let bytes: Uint8Array
+        try { bytes = plainCasTransferBody(n.hash, n.encoded, cas.maxChunkBytes + 65_536, inflate) } catch { continue }
+        if (!casNodeNamed(n.hash, bytes)) continue
+        left.delete(n.hash)
+        out.push({ hash: n.hash, bytes })
+      }
+    }
+    let cursor = 0
+    const PEER_SLICE_CONCURRENCY = 4
+    const workers = Array.from({ length: Math.min(PEER_SLICE_CONCURRENCY, slices.length) }, async () => {
+      while (cursor < slices.length) {
+        signal?.throwIfAborted()
+        const slice = slices[cursor++]!.filter(h => left.has(h))
+        if (slice.length === 0) continue
+        const answers = await Promise.all(peers.map(peer => peer.fetchNodes!(slice, opts).catch(() => [])))
+        for (const answer of answers) take(answer)
+      }
+    })
+    await Promise.all(workers)
+    return out
+  }
 
   /**
    * Public content nodes of `hashes` from the linked peers, all asked at once, then from the other
    * sources in order for what is still missing. A node is taken only when its bytes hash to its
    * name; the rest of a source's answer is dropped and the next source asked.
    */
-  async #contentFromSources(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal): Promise<{ hash: string; bytes: Uint8Array }[]> {
+  async #contentFromSources(cas: ContentAddressedStore, hashes: readonly string[], signal?: AbortSignal, skipPeers = false): Promise<{ hash: string; bytes: Uint8Array }[]> {
     const left = new Set(hashes)
     const out: { hash: string; bytes: Uint8Array }[] = []
     const opts = signal === undefined ? {} : { signal }
@@ -2817,14 +2890,12 @@ export class LogSession {
         try { take(await get(slice)) } catch (error) { if (signal?.aborted === true) throw error }
       }
     }
-    const peers = [...this.#bodyPeers].filter(peer => peer.fetchNodes !== undefined)
-    if (peers.length > 0) {
-      for (let i = 0; i < hashes.length && left.size > 0; i += CONTENT_SOURCE_HASHES) {
-        signal?.throwIfAborted()
-        const slice = hashes.slice(i, i + CONTENT_SOURCE_HASHES).filter(h => left.has(h))
-        if (slice.length === 0) continue
-        const answers = await Promise.all(peers.map(peer => peer.fetchNodes!(slice, opts).catch(() => [])))
-        for (const answer of answers) take(answer)
+    if (!skipPeers) {
+      const fromPeers = await this.#contentFromPeers(cas, hashes, signal)
+      for (const n of fromPeers) {
+        if (!left.has(n.hash)) continue
+        left.delete(n.hash)
+        out.push(n)
       }
     }
     for (const source of this.#contentSources) {
@@ -3671,7 +3742,7 @@ export class LogSession {
           const host = this.host
           // One tree a run reads whole (a package): pages can show it streaming in
           const shown = trees.length === 1 && this.#contentProgress.active ? new ContentReadProgress(this.#contentProgress, trees) : null
-          const loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
+          let loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
             scratch?.signal.throwIfAborted()
             const answer = await host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true })
             scratch?.signal.throwIfAborted()
@@ -3680,6 +3751,9 @@ export class LogSession {
             closure: true,
             ...(shown !== null ? { onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => shown.node(h, bytes, links, fetched), onAnswer: () => shown.flush() } : {}),
           }).then(() => true, () => false) : false
+          if (!loaded && cas && host && this.#hasContentFallback()) {
+            loaded = await this.#fetchNodesInto(cas, host, trees, shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)
+          }
           shown?.flush(true, loaded)
           scratch?.signal.throwIfAborted()
           if (loaded) continue
@@ -3711,23 +3785,16 @@ export class LogSession {
             windows -= Math.max(1, Math.ceil(batch.length / READ_AHEAD_REQUEST_NODES))
             const host = this.host
             if (batch.length > 1 && host) {
-              // A full request of 64 KiB leaves with their headers; links past the batch are not followed
-              const limits = { maxRoots: READ_AHEAD_REQUEST_NODES, maxNodes: READ_AHEAD_REQUEST_NODES, maxEdges: 2048, maxBytes: READ_AHEAD_REQUEST_NODES * (65_536 + 128) }
-              const loads: Promise<unknown>[] = []
-              for (let offset = 0; offset < batch.length; offset += READ_AHEAD_REQUEST_NODES) {
-                // Each node arrives hash-checked (`fetchBoundedContent` puts verified bytes only), and
-                // a node another read already asks for shares that request (`#getContentOnce`)
-                loads.push(fetchBoundedContent(cas, batch.slice(offset, offset + READ_AHEAD_REQUEST_NODES), limits, async hashes => {
-                  scratch?.signal.throwIfAborted()
-                  const answer = await this.#getContentOnce(hashes)
-                  scratch?.signal.throwIfAborted()
-                  return answer
-                }, 'nodes'))
-              }
-              const results = await Promise.allSettled(loads)
+              // Fetch the missing node plus its sibling read-ahead window via host + peer fallback.
+              // Best-effort keeps every valid node that arrives even if an unrelated neighbour is absent,
+              // so a peer's in-flight R2 upload never disables read-ahead (`windows = 0`) for the fold.
+              await this.#fetchNodesInto(cas, host, batch, null, {
+                links: false,
+                bestEffort: true,
+                ...(scratch ? { signal: scratch.signal } : {}),
+              }).catch(() => 0)
               scratch?.signal.throwIfAborted()
-              if (results.every(r => r.status === 'fulfilled')) continue
-              windows = 0 // Never let an unavailable neighbour block a required read.
+              if (await cas.get(fresh[0]!, 'public') !== null) continue
             }
           }
           const topicKeys = faultTopics.length > 0 ? faultTopics : [engine.label]
@@ -4256,10 +4323,8 @@ export class LogSession {
         }
         const batch = this.#readAheadWindow(engine, cas, hash, READ_AHEAD_REQUEST_NODES)
         if (batch.length > 1) {
-          const limits = { maxRoots: 24, maxNodes: 24, maxEdges: 2048, maxBytes: 512 * 1024 }
-          const loaded = await fetchBoundedContent(cas, batch, limits,
-            hashes => this.#getContentOnce(hashes), 'nodes').then(() => true, () => false)
-          if (loaded) continue
+          await this.#fetchNodesInto(cas, host, batch, null, { links: false, bestEffort: true }).catch(() => 0)
+          if (await cas.get(hash, 'public') !== null) continue
         }
         await this.fetchContent([hash], undefined, { links: false })
       }

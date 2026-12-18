@@ -543,3 +543,31 @@ it('stages immutable batches concurrently and claims roots only after every uplo
   const copy = await device(host, genesis, owner, traffic(), fresh)
   expect(await copy.session.fetchContent([root])).toBe(leaves.length + 1)
 }, 30000)
+
+it('streams a peer-held multi-level tree directly over peer links after the first host-absent miss', async () => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const genesis = await page(host, owner)
+  const peer = await reader(host, genesis, owner)
+  // Build a 2-level tree (root -> 32 leaves) ONLY in peer's local CAS (simulating background R2 upload still in flight).
+  const leaves: string[] = []
+  for (let i = 0; i < 32; i++) {
+    const bytes = new Uint8Array(4096)
+    bytes[0] = i
+    bytes[1] = i ^ 0x5a
+    leaves.push(await peer.cas.put(bytes, [], 'public'))
+  }
+  const root = await peer.cas.put(utf8('checkpoint'), leaves, 'public')
+  const r = await reader(host, genesis, owner)
+  const getSpy = vi.spyOn(host, 'getContent')
+  const linked = link(peer.session, r.session)
+  try {
+    expect(await r.session.fetchContent([root])).toBe(leaves.length + 1)
+    // Round 0 misses at host (1 getContent call) -> peer serves root -> peer-first streams all 32 leaves with 0 extra host calls!
+    expect(getSpy).toHaveBeenCalledTimes(1)
+    for (const h of [root, ...leaves]) {
+      expect(await r.cas.getRaw(h, 'public')).toEqual(await peer.cas.getRaw(h, 'public'))
+    }
+    expect(linked.violations).toEqual([])
+  } finally { linked.stop() }
+}, 30000)

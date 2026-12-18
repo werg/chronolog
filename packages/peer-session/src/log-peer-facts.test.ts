@@ -226,3 +226,54 @@ it('a fold can receive a missing node on the very link delivering the fact', asy
     expect(response).toEqual([{ hash, encoded }])
   } finally { stop.abort() }
 })
+
+it('aborting or overlapping fetchNodes does not violate the link when honest replies arrive', async () => {
+  const page = await meshPage(2, { mesh: false })
+  const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+  const [mine, theirs] = memoryFrameLanePair()
+  const stop = new AbortController()
+  const violations: string[] = []
+  const link = new PeerFactLink({
+    session: b.session, lane: mine, peerMayRead: () => true, selfReads: () => true,
+    initiator: false, signal: stop.signal, peerKey: a.identity.publicKeyHex,
+    onViolation: err => { violations.push(err.message) },
+  })
+  const { encodeCasNode, hashCasNode } = await import('@chronolog/records')
+  const enc1 = encodeCasNode(new Uint8Array([1, 2, 3]))
+  const hash1 = hashCasNode(enc1)
+  const enc2 = encodeCasNode(new Uint8Array([4, 5, 6]))
+  const hash2 = hashCasNode(enc2)
+  const encUnasked = encodeCasNode(new Uint8Array([7, 8, 9]))
+  const hashUnasked = hashCasNode(encUnasked)
+  const nextFrame = async () => {
+    for await (const frame of theirs.frames(stop.signal)) return decodePeerFactMessage(frame)
+    throw new Error('closed')
+  }
+  link.start()
+  try {
+    // 1. Aborted ask (e.g. idle prefetch preempted): late honest reply must NOT trigger PEER_FACT_NODE_UNASKED
+    const ac = new AbortController()
+    const aborted = link.fetchNodes([hash1], { signal: ac.signal, timeoutMs: 5000 })
+    const ask1 = await nextFrame()
+    expect(ask1).toEqual({ v: 2, t: 'node-want', hashes: [hash1] })
+    ac.abort()
+    expect(await aborted).toEqual([])
+    await theirs.send(encodePeerFactMessage({ v: 2, t: 'nodes', nodes: [{ hash: hash1, bytes: enc1 }] }))
+    await new Promise(r => setTimeout(r, 20))
+    expect(violations).toEqual([])
+
+    // 2. Overlapping concurrent asks for the same hash: both callers receive the node with zero violation
+    const r1 = link.fetchNodes([hash2], { timeoutMs: 5000 })
+    const r2 = link.fetchNodes([hash2], { timeoutMs: 5000 })
+    const ask2 = await nextFrame()
+    expect(ask2).toEqual({ v: 2, t: 'node-want', hashes: [hash2] })
+    await theirs.send(encodePeerFactMessage({ v: 2, t: 'nodes', nodes: [{ hash: hash2, bytes: enc2 }] }))
+    expect(await r1).toEqual([{ hash: hash2, encoded: enc2 }])
+    expect(await r2).toEqual([{ hash: hash2, encoded: enc2 }])
+    expect(violations).toEqual([])
+
+    // 3. Truly unasked node STILL violates the link
+    await theirs.send(encodePeerFactMessage({ v: 2, t: 'nodes', nodes: [{ hash: hashUnasked, bytes: encUnasked }] }))
+    await expect.poll(() => violations, { timeout: 2000 }).toEqual(['PEER_FACT_NODE_UNASKED'])
+  } finally { stop.abort() }
+})
