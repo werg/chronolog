@@ -2557,7 +2557,7 @@ export class LogSession {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
-    readonly closure?: false
+    readonly closure?: false | 'adaptive'
     readonly total?: number
   }): Promise<number> {
     const host = this.host
@@ -2579,7 +2579,7 @@ export class LogSession {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
-    readonly closure?: false
+    readonly closure?: false | 'adaptive'
     /** Idle prefetch's own: no demand read, so it does not preempt idle prefetch. */
     readonly idle?: true
   }): Promise<number> {
@@ -2587,6 +2587,7 @@ export class LogSession {
     const seen = new Set<string>()
     let fetched = 0
     let localHits = 0
+    let round = 0
     while (want.length > 0) {
       progress?.signal?.throwIfAborted()
       const todo: string[] = []
@@ -2603,6 +2604,7 @@ export class LogSession {
         }
       }
       if (todo.length === 0) continue
+      const currentRound = round++
       // Split large missing-hash sets into deterministic slices and fetch in parallel
       // for demand reads so every chunk hits edge/CDN immutable caches with zero Durable Object reads.
       // Idle prefetch runs strictly serial (concurrency 1, smaller 8-hash slices) and forwards its
@@ -2621,9 +2623,13 @@ export class LogSession {
       const fallback = this.#hasContentFallback()
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
-      // Once localHits > 0 (e.g. a CoW checkpoint delta over an existing tree), drop closure so we
-      // never re-download multi-MiB subtrees already held in local CAS.
-      const closure = progress?.links !== false && progress?.closure !== false && localHits === 0
+      // In `adaptive` mode (demand-faulted roots like process checkpoints), round 0 probes only the
+      // root alone (~2 KiB): if its children miss local CAS (cold tree), round 1+ streams closures;
+      // if any child hits local CAS (CoW delta), closure stays off so we fetch only dirty branches.
+      const closure = progress?.links !== false
+        && progress?.closure !== false
+        && localHits === 0
+        && !(progress?.closure === 'adaptive' && currentRound === 0)
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
       // Asked for and not taken from the host: absent there, or its bytes do not hash to the name
@@ -3536,8 +3542,8 @@ export class LogSession {
     // own disposable overlay; closing it cancels the requests still out.
     const cas = scratch?.cas ?? this.#modulePrograms?.options.cas
     const fetch = (hashes: readonly string[]) => scratch
-      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal, closure: false })
-      : cas ? this.#fetchContentInto(cas, hashes, { closure: false }) : Promise.resolve(0)
+      ? this.#fetchContentInto(scratch.cas, hashes, { signal: scratch.signal, closure: 'adaptive' })
+      : cas ? this.#fetchContentInto(cas, hashes, { closure: 'adaptive' }) : Promise.resolve(0)
     let windows = engine.label === 'public' ? READ_AHEAD_WINDOWS : 0
     const outcomes: CommandOutcomeRecord[] = []
     let done = 0
