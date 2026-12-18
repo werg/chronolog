@@ -232,6 +232,14 @@ export class RegisterRowOrder {
     return f
   }
 
+  clone(): RegisterRowOrder {
+    const copy = new RegisterRowOrder()
+    for (const [field, f] of this.#fields) {
+      copy.#fields.set(field, { next: f.next, of: new Map(f.of) })
+    }
+    return copy
+  }
+
   /** The rows to store for `changes` (`registerRowChanges(prev, next)`), with ordinals; this order moves to `next`. */
   place(next: AuthorityRegisters, changes: readonly RegisterRow[]): StoredRegisterRow[] {
     const after = recordOf(next)

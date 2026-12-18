@@ -1372,3 +1372,47 @@ it('reads prior CAS keys in parallel via getMany during #commitWithCas instead o
   expect(getManyCalls).toBeGreaterThanOrEqual(1)
   expect(getManyMaxBatch).toBeGreaterThanOrEqual(41)
 })
+
+it('skips authorityRows and authority-history scans across stateless LogService instances via authorityCache and timeMs fast path', async () => {
+  const { createLogAuthorityCache } = await import('./log-service.js')
+  const owner = createLogIdentity({ accountId: 'owner' })
+  const store = new MemoryBytesStore()
+  const authorityCache = createLogAuthorityCache()
+  const host1 = new LogService({ identity: createLogIdentity(), store, authorityCache })
+  const { logId } = await createLog(host1, {
+    creator: owner,
+    domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }],
+  })
+  const authPrefix = LogStoreKeys.domain(logId, 'authority') + '/e/'
+  const regPrefix = LogStoreKeys.authorityRows(logId)
+  const makeFact = (n: number, authorTime: number) => signFact({
+    v: 1,
+    author: owner.publicKey,
+    target: { kind: 'log', logId },
+    label: 'public',
+    authorTime,
+    parts: [{ kind: 'command', topic: 'os', command: 'noop', input: { n } }],
+  }, owner.signingSeed)
+  // Seed one fact so `service/seq` exists before measuring stateless hot-path scans.
+  expect((await host1.submitEntry(logId, { domain: 'app', publicFact: makeFact(0, Date.now() + 5) })).ok).toBe(true)
+  const scans: string[] = []
+  const origIterate = store.iteratePrefix.bind(store)
+  store.iteratePrefix = async function* (prefix, options) {
+    scans.push(prefix)
+    yield* origIterate(prefix, options)
+  }
+  // First stateless call populates authorityCache; submitEntry at t >= authority.timeMs skips authority history scan
+  const host2 = new LogService({ identity: createLogIdentity(), store, authorityCache })
+  const r1 = await host2.submitEntry(logId, { domain: 'app', publicFact: makeFact(1, Date.now() + 10) })
+  expect(r1.ok).toBe(true)
+  expect(scans.filter(p => p === authPrefix)).toEqual([])
+  expect(scans.filter(p => p === regPrefix).length).toBe(1)
+
+  // Second stateless call hits authorityCache: zero authorityRows scans AND zero authority history scans
+  scans.length = 0
+  const host3 = new LogService({ identity: createLogIdentity(), store, authorityCache })
+  const r2 = await host3.submitEntry(logId, { domain: 'app', publicFact: makeFact(2, Date.now() + 20) })
+  expect(r2.ok).toBe(true)
+  expect(scans.filter(p => p === regPrefix)).toEqual([])
+  expect(scans.filter(p => p === authPrefix)).toEqual([])
+})

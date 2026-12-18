@@ -12,6 +12,7 @@ import {
   LOG_CHANGED_SIGNAL,
   LOG_SERVICE_METHODS,
   LogService,
+  type LogAuthorityCache,
   type LogPrincipalIdentity,
   type RelayedSignal,
   type LogServiceApi,
@@ -35,10 +36,11 @@ export {
 } from './log-topic-group.js'
 export type { LogTopicInterestsApi, TopicAffinityMode, TopicAffinityOptions } from './log-topic-affinity.js'
 
-export type { LogServiceOptions }
+export type { LogAuthorityCache, LogServiceOptions }
 export {
   LOG_SERVICE_METHODS,
   LogService,
+  createLogAuthorityCache,
   activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
@@ -152,7 +154,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent',
+  'identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache',
 ])
 
 /**
@@ -176,6 +178,8 @@ export function openLogServiceHost(options: {
   readonly autoAnchor?: boolean
   /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
   readonly sharedContent?: SharedContentSource
+  /** Optional isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
+  readonly authorityCache?: LogAuthorityCache
 }): LogServiceHost {
   assertKnownOptions(options, OPEN_LOG_SERVICE_HOST_OPTIONS, 'openLogServiceHost')
   const service = new LogService({
@@ -188,6 +192,7 @@ export function openLogServiceHost(options: {
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
     ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
     ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
+    ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
   const call = async (method: LogServiceMethod | 'relaySignalFrame', args: readonly unknown[]): Promise<unknown> => {
     if (method !== 'relaySignalFrame' && !LOG_SERVICE_METHODS.includes(method)) throw new Error(`LOG_METHOD_UNKNOWN: ${String(method)}`)

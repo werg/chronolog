@@ -48,6 +48,7 @@ interface HostLogState {
   /** The authority registers folded in authored order from every authority fact held (provisional: replicas decide finality). */
   authority: AuthorityRegisters
   authorityEval: ReferenceResult
+  authorityEvalFor: AuthorityRegisters
   /** The authored-order fold behind `authority`, built on first use and dropped when an authority fact arrives. */
   fold: AuthorityFold | null
   /** The can-index root and the service's claim for it, at the latest authority statement. */
@@ -193,6 +194,23 @@ export interface LogServiceOptions {
    * accepts its roots. The service never writes or sweeps it.
    */
   readonly sharedContent?: SharedContentSource
+  /**
+   * Optional bounded cache of immutable `(logId, authorityRoot)` register + evaluation snapshots
+   * (`createLogAuthorityCache`), shared across stateless per-request `LogService` instances in one
+   * isolate so repeated requests skip scanning register rows and re-evaluating Datalog authority.
+   */
+  readonly authorityCache?: LogAuthorityCache
+}
+
+/** Opaque isolate-scoped cache of immutable `(logId, authorityRoot)` authority snapshots. */
+export interface LogAuthorityCache {
+  readonly maxEntries: number
+  readonly entries: Map<string, { readonly stored: StoredRegisters; readonly authorityEval: ReferenceResult }>
+}
+
+/** Create a bounded cache of immutable `(logId, authorityRoot)` authority snapshots for stateless hosts. */
+export function createLogAuthorityCache(maxEntries = 64): LogAuthorityCache {
+  return { maxEntries: Math.max(1, Math.floor(maxEntries)), entries: new Map() }
 }
 
 /**
@@ -209,7 +227,7 @@ export interface SharedContentSource {
   holdsWhole(hash: string): Promise<boolean>
 }
 
-const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent'])
+const LOG_SERVICE_OPTIONS = optionKeys<LogServiceOptions>()(['identity', 'store', 'casStore', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache'])
 
 /**
  * The service stores and relays signed facts and serves content, checkpoints, views and notices. It
@@ -248,6 +266,7 @@ export class LogService {
   readonly cas: ContentAddressedStore
   /** Content shared beyond one log (`LogServiceOptions.sharedContent`): read through, never written. */
   readonly #shared: { readonly cas: ContentAddressedStore; readonly holdsWhole: (hash: string) => Promise<boolean> } | null
+  readonly #authorityCache: LogAuthorityCache | null
 
   /** Logs loaded from the store, by id. */
   readonly #logs = new Map<string, HostLogState>()
@@ -288,6 +307,7 @@ export class LogService {
     this.cas = new ContentAddressedStore({ store: this.#casStore })
     const shared = options?.sharedContent
     this.#shared = shared === undefined ? null : { cas: new ContentAddressedStore({ store: shared.store }), holdsWhole: hash => shared.holdsWhole(hash) }
+    this.#authorityCache = options?.authorityCache ?? null
   }
 
   // --- Store and calls ---
@@ -564,22 +584,75 @@ export class LogService {
     this.#touched.add(logId)
     const log = this.#logs.get(logId) ?? (await this.#load(logId))
     if (log === null || log.deleted) throw new Error(`LOG_NOT_FOUND:${logId}`)
-    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
+    if (log.authorityEvalFor !== log.authority) {
+      log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
+      log.authorityEvalFor = log.authority
+    }
     return log
+  }
+
+  #cacheAuthority(logId: string, root: string, stored: StoredRegisters, authorityEval: ReferenceResult): void {
+    const cache = this.#authorityCache
+    if (cache === null || !root) return
+    const key = `${logId}:${root}`
+    cache.entries.delete(key)
+    cache.entries.set(key, {
+      stored: { registers: stored.registers.clone(), order: stored.order.clone() },
+      authorityEval,
+    })
+    while (cache.entries.size > cache.maxEntries) {
+      const oldest = cache.entries.keys().next().value
+      if (oldest === undefined) break
+      cache.entries.delete(oldest)
+    }
   }
 
   async #load(logId: string): Promise<HostLogState | null> {
     const meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
     // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
     if (meta === null || meta.deleted) return null
-    const [auth, ingress, stored, subscriptionRows] = await readTogether(
-      this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
-      this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
-      this.#readRegisterRows(logId),
-      this.#scan(LogStoreKeys.subscriptions(logId)),
-    )
-    if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
     const genesis = meta.genesis
+    let auth: StoredAuthority | null
+    let ingress: HostLogState['ingressEvents'] | null
+    let stored: StoredRegisters
+    let subscriptionRows: BytesStoreEntry[]
+    let authorityEval: ReferenceResult
+    if (this.#authorityCache !== null) {
+      const [loadedAuth, loadedIngress, loadedSubs] = await readTogether(
+        this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
+        this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
+        this.#scan(LogStoreKeys.subscriptions(logId)),
+      )
+      auth = loadedAuth
+      ingress = loadedIngress
+      subscriptionRows = loadedSubs
+      if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
+      const cacheKey = `${logId}:${auth.root}`
+      const hit = this.#authorityCache.entries.get(cacheKey)
+      if (hit !== undefined) {
+        this.#authorityCache.entries.delete(cacheKey)
+        this.#authorityCache.entries.set(cacheKey, hit)
+        stored = { registers: hit.stored.registers.clone(), order: hit.stored.order.clone() }
+        authorityEval = hit.authorityEval
+      } else {
+        stored = await this.#readRegisterRows(logId)
+        authorityEval = evaluateAuthority(authorityGenesisOf(genesis), stored.registers)
+        this.#cacheAuthority(logId, auth.root, stored, authorityEval)
+      }
+    } else {
+      const [loadedAuth, loadedIngress, loadedStored, loadedSubs] = await readTogether(
+        this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
+        this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
+        this.#readRegisterRows(logId),
+        this.#scan(LogStoreKeys.subscriptions(logId)),
+      )
+      auth = loadedAuth
+      ingress = loadedIngress
+      stored = loadedStored
+      subscriptionRows = loadedSubs
+      if (auth === null) throw new Error(`LOG_STORE_INCOMPLETE:${logId}`)
+      authorityEval = evaluateAuthority(authorityGenesisOf(genesis), stored.registers)
+    }
     const subscriptions = new Map<string, NoticeSubscription>()
     for (const e of subscriptionRows) {
       const sub = decodeRecord<NoticeSubscription>(e.value)
@@ -590,7 +663,8 @@ export class LogService {
       genesis,
       authority,
       // The evaluation the latest authority statement settled, at its time
-      authorityEval: evaluateAuthority(authorityGenesisOf(genesis), authority),
+      authorityEval,
+      authorityEvalFor: authority,
       fold: null,
       authorityRoot: auth.root,
       ingressEvents: ingress ?? [],
@@ -682,8 +756,9 @@ export class LogService {
     const logId = genesis.logId
 
     const registers = AuthorityRegisters.initial(authorityGenesisOf(genesis))
+    const initialEval = evaluateAuthority(authorityGenesisOf(genesis), registers)
     const log: HostLogState = {
-      genesis, authority: registers, authorityEval: evaluateAuthority(authorityGenesisOf(genesis), registers), fold: null,
+      genesis, authority: registers, authorityEval: initialEval, authorityEvalFor: registers, fold: null,
       authorityRoot: '', subscriptions: new Map(), ingressEvents: [], deleted: false,
     }
     this.#touched.add(logId)
@@ -1113,8 +1188,7 @@ export class LogService {
   }
 
   /** The registers after every authority fact dated before `t` (the genesis's before the first). */
-  async #registersBefore(log: HostLogState, t: number): Promise<AuthorityRegisters> {
-    const fold = await this.#authorityFold(log)
+  #registersBeforeInFold(log: HostLogState, fold: AuthorityFold, t: number): AuthorityRegisters {
     let lo = 0, hi = fold.times.length
     while (lo < hi) {
       const mid = (lo + hi) >> 1
@@ -1124,6 +1198,13 @@ export class LogService {
     return lo === 0 ? AuthorityRegisters.initial(authorityGenesisOf(log.genesis)) : fold.registers[lo - 1]!
   }
 
+  async #registersBefore(log: HostLogState, t: number): Promise<AuthorityRegisters> {
+    // Every applied authority fact advances `authority.timeMs` in authored order; any time at or
+    // after `authority.timeMs` resolves directly to `log.authority` without replaying history.
+    if (t >= log.authority.timeMs) return log.authority
+    return this.#registersBeforeInFold(log, await this.#authorityFold(log), t)
+  }
+
   /**
    * The authority a fact dated `t` is admitted under: the fold through `t` (as replicas'
    * `LogAuthorityView.atTime` reads it), evaluated at `t`. A fact
@@ -1131,6 +1212,7 @@ export class LogService {
    * out what no replica would take; replicas decide by their own fold.
    */
   async #registersAt(log: HostLogState, t: number, cache: Map<number, AuthorityRegisters>): Promise<AuthorityRegisters> {
+    if (t >= log.authority.timeMs) return log.authority
     const fold = await this.#authorityFold(log)
     if (t > fold.latestTimeMs) return log.authority
     const cached = cache.get(t)
@@ -1292,7 +1374,9 @@ export class LogService {
     }
     const genesis = authorityGenesisOf(log.genesis)
     // Judged where it falls in authored order: under the authority before its author time, at that time
-    const prior = await this.#registersBefore(log, authorTime)
+    // Fold stored authority facts on first authority write after reopen so corrupted records never admit.
+    const fold = await this.#authorityFold(log)
+    const prior = this.#registersBeforeInFold(log, fold, authorTime)
     await prepareAuthorityHooks({ facts: [fact], registers: prior })
     const res = applyAuthorityFact(genesis, prior, evaluateAuthority(genesis, prior), fact, authorTime)
     if (!res.ok) return res
@@ -1345,7 +1429,6 @@ export class LogService {
     // it is the fold before it plus this fact, so nothing is replayed. One sorting inside the held
     // facts is folded again from the start, taking the held facts on the store's word (they were
     // checked when admitted, and this one just now)
-    const fold = await this.#authorityFold(log)
     const atTip = authorTime > fold.latestTimeMs
     const registers = atTip ? res.registers : evaluateLogAuthority(log.genesis, [...(await this.#authorityFacts(logId)), fact], undefined, true).registers
     const checked = await this.#checkLockboxes(log, registers, options?.lockboxes ?? [])
@@ -1353,6 +1436,7 @@ export class LogService {
     const entry = await this.#storeEntry(logId, { domain: AUTHORITY_DOMAIN, label: 'public', factId, authorTime, publicFact: fact }, skew)
     log.authority = registers
     log.authorityEval = evaluateAuthority(genesis, registers)
+    log.authorityEvalFor = registers
     if (atTip) {
       // A role a key never held may now be held: only the positive answers stay known
       const signers = new Map([...fold.signers].filter(([, holds]) => holds))
@@ -1661,7 +1745,10 @@ export class LogService {
     if (items.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     const batch = new Map<string, PendingEntry>()
     const nowMs = this.#now()
-    log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
+    if (log.authorityEvalFor !== log.authority) {
+      log.authorityEval = evaluateAuthority(authorityGenesisOf(log.genesis), log.authority)
+      log.authorityEvalFor = log.authority
+    }
     const evaluations = new Map<number, AuthorityRegisters>()
     const admitted: (SubmitEntryResult | PendingEntry)[] = []
     for (const item of items) admitted.push(await this.#admitEntry(log, logId, spec, { domain, ...item }, batch, evaluations))
@@ -1780,7 +1867,7 @@ export class LogService {
   /** Rows of `prefix` whose key after it lies in `[from, to)` (fixed-width keys), with this transaction's writes. */
   async #scanRange(prefix: string, from: string, to: string): Promise<BytesStoreEntry[]> {
     const out = new Map<string, Uint8Array>()
-    for await (const row of this.store.iteratePrefix!(prefix, { after: prefix + from })) {
+    for await (const row of this.store.iteratePrefix!(prefix, { after: prefix + from, before: prefix + to })) {
       const rest = row.key.slice(prefix.length)
       if (rest < from) continue
       if (rest >= to) break

@@ -392,6 +392,8 @@ export {
   type LogServiceMethod,
   type LogServiceApi,
   type LogServiceOptions,
+  createLogAuthorityCache,
+  type LogAuthorityCache,
   type SharedContentSource,
 } from './log-service-runtime.js'
 export {
@@ -2624,11 +2626,13 @@ export class LogSession {
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
       // In `adaptive` mode (demand-faulted roots like process checkpoints), round 0 probes only the
-      // root alone (~2 KiB): if its children miss local CAS (cold tree), round 1+ streams closures;
-      // if any child hits local CAS (CoW delta), closure stays off so we fetch only dirty branches.
+      // root alone (~2 KiB): if most children miss local CAS (cold tree, even with a few shared
+      // zero-pages/descriptors cached), round 1+ streams closures; if a substantial share hits local
+      // CAS (CoW delta), closure stays off so we fetch only dirty branches.
+      const isDelta = localHits > 0 && localHits * 2 >= todo.length
       const closure = progress?.links !== false
         && progress?.closure !== false
-        && localHits === 0
+        && !isDelta
         && !(progress?.closure === 'adaptive' && currentRound === 0)
       const nodes: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
       const answered = new Set<string>()
