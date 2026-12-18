@@ -287,10 +287,11 @@ describe('bounded public content retrieval', () => {
     expect(await fetchTree(cold, true)).toBe(1 + 8 + 64 + 1)
     expect(requests).toHaveBeenCalledTimes(1)
     for (const hash of [root, shared, ...branches]) expect(await cold.get(hash, 'public')).not.toBeNull()
-    // Level by level, the same tree takes one answer per level.
+    // Level by level, each level splits into <= CONTENT_FETCH_PART_NODES CDN-cacheable slices
+    // (1 root + 8 branches + ceil(64 / 24) = 3 leaf slices = 5 requests total).
     requests.mockClear()
     expect(await fetchTree(fresh(), false)).toBe(74)
-    expect(requests).toHaveBeenCalledTimes(3)
+    expect(requests).toHaveBeenCalledTimes(1 + 1 + Math.ceil(64 / CONTENT_FETCH_PART_NODES))
     // A store holding part of the tree still gets it whole in one answer: the host cannot know what
     // it holds, so the answer may carry a node it has (stored again, unchanged).
     requests.mockClear()
@@ -440,9 +441,11 @@ describe('bounded public content retrieval', () => {
     // Every node once, within a budget of exactly the tree's bytes
     await expect(fetchBoundedContent(cas, [root], bounds, host, 'tree', { closure: true })).resolves.toBe(all.size)
     for (const hash of all) expect(await cas.getRaw(hash, 'public')).toEqual(encoded.get(hash))
-    // The root's level went out as CONTENT_FETCH_PARALLEL requests at once, each of a run of its links
+    // The root's level went out as CONTENT_FETCH_PARALLEL requests at once, each capped at
+    // CONTENT_FETCH_PART_NODES so every slice stays within CDN-cacheable HTTP GET URL limits.
     expect(most).toBe(CONTENT_FETCH_PARALLEL)
-    expect(asked[1]!.length).toBeGreaterThanOrEqual(CONTENT_FETCH_PART_NODES)
+    expect(asked[1]!.length).toBe(CONTENT_FETCH_PART_NODES)
+    expect(asked.every(batch => batch.length <= CONTENT_FETCH_PART_NODES)).toBe(true)
     // About total / (budget × parallel) rounds, not total / budget answers one after another
     const serial = Math.ceil(total / BUDGET)
     expect(host.mock.calls.length).toBeLessThan(serial * 2)

@@ -29,20 +29,24 @@ interface ContentResponse {
 const HASH = /^[0-9a-f]{64}$/u
 
 /**
- * Requests one round of a traversal sends at once, and the fewest nodes each asks for. A host stops
+ * Requests one round of a traversal sends at once, and the most nodes each asks for. A host stops
  * each answer at its byte budget (2 MB over the wire), so a tree of N budgets came in N round trips,
  * one after the other (25 MB of a Python library: 13 round trips, 9 s in a browser); split, a round
- * brings up to this many budgets. A round of fewer than twice the share goes as one request.
+ * brings up to this many budgets in parallel. Keeping each part to 24 sorted hashes (~1.7 KiB
+ * encoded) stays under the 2048-byte HTTP GET limit so public `getContent` requests hit CDN/edge
+ * immutable caches instead of falling back to uncacheable POSTs.
  */
 export const CONTENT_FETCH_PARALLEL = 6
-export const CONTENT_FETCH_PART_NODES = 64
+export const CONTENT_FETCH_PART_NODES = 24
 
-/** `missing` in up to `CONTENT_FETCH_PARALLEL` runs of at least `CONTENT_FETCH_PART_NODES`, in order. */
+/** `missing` in deterministic sorted slices of at most `CONTENT_FETCH_PART_NODES` hashes. */
 function fetchParts(missing: readonly string[]): string[][] {
-  const count = Math.max(1, Math.min(CONTENT_FETCH_PARALLEL, Math.floor(missing.length / CONTENT_FETCH_PART_NODES)))
-  const size = Math.ceil(missing.length / count)
+  if (missing.length <= CONTENT_FETCH_PART_NODES) return [[...missing]]
+  const sorted = [...missing].sort()
   const parts: string[][] = []
-  for (let at = 0; at < missing.length; at += size) parts.push(missing.slice(at, at + size))
+  for (let at = 0; at < sorted.length; at += CONTENT_FETCH_PART_NODES) {
+    parts.push(sorted.slice(at, at + CONTENT_FETCH_PART_NODES))
+  }
   return parts
 }
 // Preserve the readonly API types; Array.isArray's built-in predicate narrows them to any[].
@@ -145,9 +149,18 @@ export async function fetchBoundedContent(
     for (const link of held) discover(link)
     if (missing.length === 0) continue
     if (fetch === undefined) throw new Error(`CONTENT_MISSING:${missing[0]}`)
-    // In parallel, each answered up to the host's budget; admitted one answer after another, in order
+    // In parallel (bounded to CONTENT_FETCH_PARALLEL in flight), each answered up to the host's
+    // budget; admitted one answer after another, in order.
     const parts = fetchParts(missing)
-    const responses = await Promise.all(parts.map(part => fetch(part)))
+    const responses = new Array<ContentResponse>(parts.length)
+    let nextPart = 0
+    const workerCount = Math.min(CONTENT_FETCH_PARALLEL, parts.length)
+    await Promise.all(Array.from({ length: workerCount }, async () => {
+      while (nextPart < parts.length) {
+        const idx = nextPart++
+        responses[idx] = await fetch(parts[idx]!)
+      }
+    }))
     for (const [index, part] of parts.entries()) {
       const response = responses[index]!
       const requested = new Set(part)

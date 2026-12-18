@@ -1619,26 +1619,32 @@ export class LogService {
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
       const completePages: Record<string, NonNullable<BootResponse['completePages']>[string]> = {}
-      for (const spec of logRecordsOf(log.genesis)) {
-        if (domainLabel(spec) !== 'public' && !authenticated) continue
-        const domain = spec.domain
-        const cp = request.checkpoints === false || domain === AUTHORITY_DOMAIN || log.authority.approvalScope === 'every'
-          ? null : await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
-        const best = cp && (!request.trustedClaimers || request.trustedClaimers.has(bytesToHex(cp.claim.signer))) ? cp : null
+      const visibleSpecs = logRecordsOf(log.genesis).filter(spec => domainLabel(spec) === 'public' || authenticated)
+      const [domainResults, lockboxes] = await readTogether(
+        Promise.all(visibleSpecs.map(async spec => {
+          const domain = spec.domain
+          const cp = request.checkpoints === false || domain === AUTHORITY_DOMAIN || log.authority.approvalScope === 'every'
+            ? null : await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
+          const best = cp && (!request.trustedClaimers || request.trustedClaimers.has(bytesToHex(cp.claim.signer))) ? cp : null
+          // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
+          // dated past its cut, then everything stored since this answer; any other replays from the start
+          const known = request.cursors?.[domain]
+          const cursor = known ?? (best !== null ? `t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
+          // Read independent indexes together from committed storage without holding the write queue.
+          // A checkpoint starts from its own signer heads, never the beginning of each chain.
+          const skipAnchors = known === undefined && best !== null
+          const [page, statements] = await readTogether(
+            this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES, true),
+            skipAnchors || finalityOf(log.authority, domain) === null
+              ? Promise.resolve({ anchors: [], more: false, next: '' })
+              : this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain])),
+          )
+          return { domain, best, known, skipAnchors, page, statements }
+        })),
+        principalHex ? this.#lockboxesForCommitted(log, principalHex) : Promise.resolve([]),
+      )
+      for (const { domain, best, known, skipAnchors, page, statements } of domainResults) {
         bestCheckpoints[domain] = best
-        // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
-        // dated past its cut, then everything stored since this answer; any other replays from the start
-        const known = request.cursors?.[domain]
-        const cursor = known ?? (best !== null ? `t${logTimeKey(seqNow)}.${logTimeKey(best.throughMs)}-~` : '')
-        // Read independent indexes together from committed storage without holding the write queue.
-        // A checkpoint starts from its own signer heads, never the beginning of each chain.
-        const skipAnchors = known === undefined && best !== null
-        const [page, statements] = await readTogether(
-          this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES, true),
-          skipAnchors || finalityOf(log.authority, domain) === null
-            ? Promise.resolve({ anchors: [], more: false, next: '' })
-            : this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain])),
-        )
         deltaEntries[domain] = page.entries
         cursors[domain] = page.next
         if (skipAnchors) continue
@@ -1654,7 +1660,7 @@ export class LogService {
         authenticated, principalHex, genesis: log.genesis,
         completePages,
         bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
-        lockboxes: principalHex ? await this.#lockboxesForCommitted(log, principalHex) : [],
+        lockboxes,
       }
     })()
   }
