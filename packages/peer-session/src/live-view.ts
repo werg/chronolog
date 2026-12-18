@@ -320,7 +320,8 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
   readonly assemble: (view: View, values: ReadonlyMap<string, unknown>, info: TopicReaderAssembleInfo) => Snapshot | Promise<Snapshot>
   readonly localKey?: () => string
 }): TopicReader<Snapshot, View> {
-  const cache = new Map<string, { rev: string; input: unknown; value: unknown; topic: string }>()
+  type Cached = { rev: string; input: unknown; value: unknown; topic: string }
+  let cache = new Map<string, Cached>()
   let lastKeys = new Map<string, { rev: string; topic: string }>()
   let generation = 0
   let lastRootKey: string | null = null
@@ -345,6 +346,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
     const topicSet = new Set(view.topics)
     const values = new Map<string, unknown>()
     const nextKeys = new Map<string, { rev: string; topic: string }>()
+    const staged = new Map<string, Cached>()
     const changedKeys = new Set<string>()
     const changedTopics = new Set<string>()
     let retry = false
@@ -361,11 +363,12 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
           const cached = cache.get(key)
           if (cached !== undefined && cached.rev === rev && sameQueryInput(cached.input, spec.input)) {
             stats.hits++
+            staged.set(key, cached)
             values.set(key, cached.value)
             if (lastKeys.get(key)?.rev !== rev) { changedKeys.add(key); changedTopics.add(spec.topic) }
           } else {
             const val = Object.hasOwn(spec, 'fallback') ? resolveFallback(spec, new Error(`UNKNOWN_TOPIC:${spec.topic}`)) : undefined
-            if (current === generation) cache.set(key, { rev, input: spec.input, value: val, topic: spec.topic })
+            staged.set(key, { rev, input: spec.input, value: val, topic: spec.topic })
             values.set(key, val)
             changedKeys.add(key)
             changedTopics.add(spec.topic)
@@ -378,6 +381,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
         const cached = cache.get(key)
         if (cached !== undefined && cached.rev === rev && sameQueryInput(cached.input, spec.input)) {
           stats.hits++
+          staged.set(key, cached)
           values.set(key, cached.value)
           if (lastKeys.get(key)?.rev !== rev) { changedKeys.add(key); changedTopics.add(spec.topic) }
         } else {
@@ -421,7 +425,7 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
             throw Object.assign(new Error(res.message), { code: res.code })
           }
           if (!res.ok && spec.cacheFallback === false) retry = true
-          else if (current === generation) cache.set(key, { rev, input: spec.input, value: val, topic: spec.topic })
+          else staged.set(key, { rev, input: spec.input, value: val, topic: spec.topic })
           values.set(key, val)
           changedKeys.add(key)
           changedTopics.add(spec.topic)
@@ -442,13 +446,17 @@ export function createTopicReader<Snapshot, View extends TopicReaderView = Topic
       }
     }
 
-    if (current === generation) {
-      for (const key of cache.keys()) if (!values.has(key)) cache.delete(key)
-      lastKeys = nextKeys
-    }
-
+    // A failed follow-up or assembly must leave the last delivered snapshot
+    // and its change baseline intact. Retry only uncached fallback keys.
     const assembled = await options.assemble(view, values, { changedKeys, changedTopics })
-    if (current !== generation || retry) return assembled
+    if (current !== generation) return assembled
+    cache = staged
+    lastKeys = nextKeys
+    if (retry) {
+      hasLastSnapshot = false
+      lastSnapshot = undefined
+      return assembled
+    }
     lastRootKey = rootKey
     lastSnapshot = assembled
     hasLastSnapshot = true

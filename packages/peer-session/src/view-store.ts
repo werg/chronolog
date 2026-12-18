@@ -1,6 +1,8 @@
 import { isSigningPublicKeyHex } from '@chronolog/protocol'
+import { SessionError } from './operation-error.js'
 
-export class SessionError extends Error { constructor(readonly code: string, message = code) { super(message); this.name = 'SessionError' } }
+export { SessionError }
+
 export function canonicalJson(value: unknown, maxBytes = 8192): string {
   let nodes = 0
   const visit = (item: unknown, depth: number): string => {

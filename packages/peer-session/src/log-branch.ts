@@ -7,6 +7,8 @@ export type LogBranchOutcome = LogSimulation['outcomes'][number]
 
 /** One submission accepted on a branch and not yet published back onto the parent log. */
 export interface LogBranchEntry {
+  /** Original branch fact, retained when replay produces a new fact ID. */
+  readonly originalFactId?: string
   readonly factId: string
   readonly submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>
   readonly outcomes: readonly LogBranchOutcome[]
@@ -127,6 +129,9 @@ export interface LogBranch {
    * run, step ids and state are the ones previewed, and a second preview of it agrees.
    */
   simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation>
+  /** Local only. Successive previews build on accepted batches at one snapshot.
+   * Close the preview to release the snapshot. No journal or notifications. */
+  openPreview?(): Promise<Pick<LogBranch, 'submit' | 'close'>>
   /** Subscribe to branch state updates (local submits, rebases, or shared-branch syncs). */
   subscribe(listener: () => void): () => void
   /** Rebase a local branch onto the parent log's current state (or sync a shared branch). */
@@ -171,14 +176,8 @@ export interface SessionBranchEngine {
     readonly outcomes: readonly CommandOutcomeRecord[]
     readonly topicStates: Readonly<Record<string, unknown>>
   }>
-  simulate(
-    parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal },
-  ): Promise<{
-    readonly factId: string
-    readonly outcomes: readonly CommandOutcomeRecord[]
-    readonly topicStates: Readonly<Record<string, unknown>>
-  }>
+  simulate: SessionBranchEngine['apply']
+  openPreview(): SessionBranchEngine['apply']
   resetToParent(): Promise<void>
   exportState(): DomainFoldState
   importState(state: DomainFoldState): boolean
@@ -201,11 +200,11 @@ export function mapBranchOutcomes(
   }))
 }
 
-export function branchCommandOfUpdate(u: LogBranchUpdate): string {
-  if (u.command !== undefined) return u.command
-  if (u.input !== null && typeof u.input === 'object' && !Array.isArray(u.input)) {
-    const cmd = (u.input as Record<string, unknown>)['command']
-    if (typeof cmd === 'string') return cmd
-  }
-  return 'write'
+/** The command a fact carries: the update's own, else its input's `command` (definition routes). */
+export function commandOfUpdate(u: LogBranchUpdate): string {
+  const named = (u.input as { command?: unknown } | null)?.command
+  return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
 }
+
+/** Compatibility name for callers resolving branch commands. */
+export const branchCommandOfUpdate = commandOfUpdate

@@ -1,8 +1,9 @@
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'
 import { Worker } from 'node:worker_threads'
-import { describe, expect, it, type TestContext } from 'vitest'
+import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
+import { encodeKernelCbor } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import {
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -68,11 +69,12 @@ async function setupCounter(context: TestContext, options: { readonly finality?:
     creator: owner,
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
+  const store = new MemoryBytesStore()
   const app = await LogApplicationSession.open({
     genesis,
     identity: owner,
     host,
-    store: new MemoryBytesStore(),
+    store,
     syncIntervalMs: 0,
   })
   context.onTestFinished(() => app.close())
@@ -86,7 +88,7 @@ async function setupCounter(context: TestContext, options: { readonly finality?:
   }, 'public')
   expect((await app.session.bindTopic({ domain: 'app', topic: 'counter', module: pkg.ref, imports: {} })).ok).toBe(true)
   await app.sync()
-  return { host, owner, genesis, app }
+  return { host, owner, genesis, app, store }
 }
 
 // (module (memory (export "memory") 1) (func (export "_start") (local i32) (loop (local.set 0 (i32.add (local.get 0) (i32.const 1))) (br 0))))
@@ -559,6 +561,118 @@ describe('LogApplicationSession.branch', () => {
     expect(branch.pending).toHaveLength(0)
   })
 
+  for (const kind of ['memory', 'saved', 'shared'] as const) {
+    it(`retains the unpublished suffix after a failed ${kind} publication`, async context => {
+      const { app } = await setupCounter(context)
+      const branch = await app.branch({
+        domain: 'app', follow: false, shared: kind === 'shared',
+        ...(kind === 'saved' && { persist: 'partial' }),
+      })
+      context.onTestFinished(() => branch.destroy())
+      await branch.write('counter', 'add', { tag: 'first' })
+      await branch.write('counter', 'add', { tag: 'second' })
+      const submit = app.submit.bind(app)
+      const attempts: (string | undefined)[] = []
+      const spy = vi.spyOn(app, 'submit').mockImplementation(async submission => {
+        attempts.push(submission.operationId)
+        if (attempts.length === 2) throw new Error('reply lost')
+        return submit(submission)
+      })
+      try {
+        await expect(branch.publish({ indices: [0, 0, 1] })).rejects.toThrow('reply lost')
+        expect(branch.pending).toHaveLength(1)
+        expect(branch.pending[0]!.submission.updates[0]!.input).toEqual({ tag: 'second' })
+        expect(await branch.publish({ indices: [0] })).toHaveLength(1)
+        expect(attempts[2]).toBe(attempts[1])
+        expect(branch.pending).toHaveLength(0)
+      } finally { spy.mockRestore() }
+    })
+  }
+
+  it('resolves an unnamed command identically on the parent, scratchpad and durable branch', async context => {
+    const { app } = await setupCounter(context)
+    const intent = { updates: [{ topic: 'counter', input: { delta: 1 } }] }
+    const expected = await app.simulate(intent)
+    expect(expected.outcomes[0]?.command).toBe('update')
+    for (const options of [{ scratchpad: true }, { persist: 'default-command' }]) {
+      const branch = await app.branch({ domain: 'app', ...options })
+      const simulation = await branch.simulate(intent)
+      expect(simulation.states.counter).toEqual(expected.states.counter)
+      expect(simulation.outcomes).toEqual(expected.outcomes)
+      expect((await branch.submit(intent)).outcomes).toEqual(simulation.outcomes)
+      expect(await branch.query('counter', 'log')).toEqual(['update'])
+      if (branch.persisted) {
+        await branch.close()
+        const reopened = await app.branch({ domain: 'app', ...options })
+        await reopened.rebase()
+        expect(await reopened.query('counter', 'log')).toEqual(['update'])
+        await reopened.destroy()
+      } else {
+        await expect(branch.publish()).rejects.toThrow('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+        await branch.close()
+      }
+    }
+    expect(await app.query('counter', null)).toBe(0)
+  })
+
+  it('replays the recorded command of a save made before unnamed updates used the parent default', async context => {
+    const { app, store } = await setupCounter(context)
+    const open = () => app.branch({ domain: 'app', persist: 'previous' })
+    const branch = await open()
+    await branch.write('counter', 'write', { delta: 3 })
+    const entry = branch.pending[0]!
+    await branch.close()
+    // Reproduce the old representation. The receipt names the folded
+    // command, while the journal stores only the caller's unnamed input.
+    await store.put(`lp/${app.logId}/branch/previous/entries`, encodeKernelCbor([{
+      ...entry, submission: { updates: [{ topic: 'counter', input: { delta: 3 } }] },
+    }]))
+    const reopened = await open()
+    expect(await reopened.query('counter', 'log')).toEqual(['write'])
+    await reopened.rebase()
+    expect(await reopened.query('counter', 'log')).toEqual(['write'])
+    expect(reopened.pending[0]!.submission.updates[0]!.command).toBe('write')
+    await reopened.destroy()
+  })
+
+  it('previews ordered batches on a local snapshot without publishing or retaining them', async context => {
+    const { app } = await setupCounter(context)
+    const branch = await app.branch({ domain: 'app', persist: 'preview' })
+    const preview = await branch.openPreview!()
+    const set = (expect: number, value: number) => preview.submit({
+      updates: [{ topic: 'counter', command: 'set', input: { expect, value } }],
+    })
+    expect((await set(0, 2)).accepted).toBe(true)
+    expect((await set(0, 3)).accepted).toBe(false)
+    expect((await set(2, 4)).accepted).toBe(true)
+    await preview.close()
+    await expect(set(4, 5)).rejects.toThrow('BRANCH_PREVIEW_CLOSED')
+    expect(branch.pending).toHaveLength(0)
+    expect(await branch.query('counter', null)).toBe(0)
+    await branch.close()
+    await branch.destroy()
+    await branch.destroy()
+    expect(await app.listPersistedBranches()).toEqual([])
+  })
+
+  it('serializes concurrent private edits, refuses stale writers and reopens the committed head', async context => {
+    const { app } = await setupCounter(context)
+    const open = () => app.branch({ domain: 'app', persist: 'ordered' })
+    const first = await open()
+    const stale = await open()
+    await Promise.all(['one', 'two'].map(tag => first.write('counter', 'add', { delta: 1, tag })))
+    expect(await first.query('counter', 'log')).toEqual(['one', 'two'])
+    await expect(stale.write('counter', 'add', { delta: 9, tag: 'lost' })).rejects.toThrow('BRANCH_PERSIST_CONFLICT')
+    await expect(stale.query('counter', null)).rejects.toThrow('BRANCH_PERSIST_CONFLICT')
+    await Promise.all([stale.close(), first.close()])
+    const reopened = await open()
+    expect(await reopened.query('counter', null)).toBe(2)
+    const id = reopened.pending[0]!.factId
+    await reopened.rebase()
+    expect(reopened.pending[0]!.originalFactId).toBe(id)
+    await reopened.destroy()
+  })
+
   it('private persisted branches survive full close & reopen, stay isolated from host/peers, and support rollback, reset, publish, and destroy', async context => {
     const { host, owner, genesis, app } = await setupCounter(context)
     const store = new MemoryBytesStore()
@@ -652,7 +766,18 @@ describe('LogApplicationSession.branch', () => {
       expect.objectContaining({ id: 'tab-private', domain: 'app', entryCount: 2 }),
     ])
 
+    const preview = await branch.openPreview!()
+    const update = { updates: [{ topic: 'counter', command: 'add', input: { delta: 1 } }] }
+    expect((await preview.submit(update)).states.counter).toMatchObject({ count: 8 })
+    expect((await preview.submit(update)).states.counter).toMatchObject({ count: 9 })
+    await preview.close()
+    await expect(preview.submit(update)).rejects.toMatchObject({ code: 'BRANCH_PREVIEW_CLOSED' })
+    expect(await branch.query('counter', null)).toBe(7)
+    expect(branch.pending).toHaveLength(2)
+
+    const stale = await client.branch({ domain: 'app', persist: 'tab-private' })
     await branch.rollback(1)
+    await expect(stale.destroy()).rejects.toMatchObject({ code: 'BRANCH_PERSIST_CONFLICT' })
     expect(await branch.query('counter', null)).toBe(3)
     expect(branch.pending).toHaveLength(1)
     await branch.reset()

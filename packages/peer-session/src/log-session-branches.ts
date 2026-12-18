@@ -1,3 +1,4 @@
+import { SessionError } from './operation-error.js'
 import { queryTopics } from './log-programs.js'
 import { syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
@@ -25,13 +26,12 @@ import {
   type DomainFoldEngine,
   type DomainFoldState,
   type DomainProgram,
-  type FactAssumption,
   type DomainFoldHeads,
   type SignedFact,
   type FactPart,
   type UnsignedFact,
 } from '@chronolog/kernel'
-import type { ContentAddressedStore, PersistentOverlayBytesStore } from '@chronolog/records'
+import { decodeCasNode, type ContentAddressedStore } from '@chronolog/records'
 import { bindingProgramHash, opensWrites, type BindRegister } from './datalog-authority.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF } from './program-registry.js'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -114,6 +114,70 @@ export interface LogSessionBranchesAccess {
   logGenesis(): Promise<DomainLogGenesis>
 }
 
+/** Candidates and local branches both fold one isolated signed fact. Only
+ * the caller chooses its target, nonce cache, authority and destination head. */
+async function foldIsolated(
+  session: LogSessionBranchesAccess,
+  spec: DomainRecord,
+  engine: DomainFoldEngine,
+  parts: Parameters<SessionBranchEngine['apply']>[0],
+  options: CandidateSimulationOptions,
+  policy: {
+    readonly nonces: Map<string, Uint8Array> | null
+    readonly use: 'apply' | 'simulate'
+    readonly authority: AuthorityOracle
+    readonly scratch?: FoldScratch
+    readonly wire?: boolean
+  },
+) {
+  const { signal, assumes, commandId, authorTimeMs } = options
+  signal?.throwIfAborted()
+  const label = domainLabel(spec)
+  const nowMs = authorTimeMs ?? session.now()
+  const unsigned: UnsignedFact = {
+    v: 1, author: session.identity.publicKey, authorTime: nowMs, label,
+    target: options.target ?? { kind: 'log', logId: session.logId },
+    ...(label !== 'public' && { epoch: session.getGroupKey(label)?.epoch ?? 1 }),
+    parts: [
+      ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+      ...session.guestCredentialParts(spec),
+    ],
+    ...(commandId !== undefined && { commandId }),
+    ...(assumes?.length ? { assumes } : {}),
+  }
+  // Declarations depend on the label and parts alone. Compute them once,
+  // before choosing the nonce, so a preview and its write share an intent.
+  const content = session.declarations(unsigned)
+  const core = content.length > 0 ? { ...unsigned, content } : unsigned
+  const { nonces, use, scratch } = policy
+  const key = nonces && authorTimeMs !== undefined ? computeIntentId(core) : null
+  const nonce = (key === null ? undefined : nonces?.get(key)) ?? globalThis.crypto.getRandomValues(new Uint8Array(12))
+  if (use === 'apply' && key !== null) nonces?.delete(key)
+  const signed = signFact({ ...core, nonce }, session.identity.signingSeed)
+  const fact = policy.wire ? decodeSignedFact(encodeSignedFact(signed)) : signed
+  const factId = computeFactId(fact)
+  if (signal) session.abortable.set(factId, signal)
+  if (!scratch) session.suppressPendingAttestations++
+  try {
+    const { outcomes } = await session.fold(engine, {
+      facts: [fact], authorityPosition: Number.MAX_SAFE_INTEGER,
+      authority: policy.authority, statementTimeMs: nowMs, isSettled: false,
+    }, undefined, scratch)
+    signal?.throwIfAborted()
+    if (use === 'simulate' && key !== null && nonces && outcomes.length) {
+      nonces.set(key, nonce)
+      if (nonces.size > 64) nonces.delete(nonces.keys().next().value!)
+    }
+    return { factId, outcomes }
+  } catch (error) {
+    signal?.throwIfAborted()
+    throw error
+  } finally {
+    if (signal && session.abortable.get(factId) === signal) session.abortable.delete(factId)
+    if (!scratch) session.suppressPendingAttestations--
+  }
+}
+
 /**
  * An isolated candidate of a domain: a copy of this device's local cut (settled facts, then
  * pending ones) that writes fold onto apart from the live state. Each `simulate` signs its parts
@@ -153,55 +217,15 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     ...view(base),
     simulate: async (parts, options = {}) => {
       if (parts.length === 0) throw new Error('SIMULATE_EMPTY')
-      const nowMs = options.authorTimeMs ?? session.now()
-      const epoch = domainLabel(spec) === 'public' ? undefined : (session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
-      const unsigned: UnsignedFact = {
-        v: 1,
-        author: session.identity.publicKey,
-        authorTime: nowMs,
-        target: domainLabel(spec) === 'public' && !session.authorityAllowsMe('write') && session.authorityView !== null && opensWrites(session.authorityView.latest().registers)
-          ? { kind: 'log', logId: session.logId } : (options.target ?? { kind: 'log', logId: session.logId }),
-        label: domainLabel(spec),
-        ...(epoch !== undefined ? { epoch } : {}),
-        parts: [
-          ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
-          ...session.guestCredentialParts(spec),
-        ],
-        ...(options.commandId !== undefined ? { commandId: options.commandId } : {}),
-        ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
-      }
-      // Declared as the write would be, so the candidate reads what the write would read
-      const content = session.declarations(unsigned)
-      const core = content.length > 0 ? { ...unsigned, content } : unsigned
-      const cacheKey = options.commandId === undefined || options.authorTimeMs === undefined || overrides.length > 0
-        ? null : computeIntentId(core)
-      const nonce = (cacheKey === null ? undefined : session.simulatedNonces.get(cacheKey)) ?? globalThis.crypto.getRandomValues(new Uint8Array(12))
-      const fact = decodeSignedFact(encodeSignedFact(signFact({ ...core, nonce }, session.identity.signingSeed)))
+      const guest = domainLabel(spec) === 'public' && !session.authorityAllowsMe('write') &&
+        session.authorityView !== null && opensWrites(session.authorityView.latest().registers)
       const engine = base.clone()
-      session.suppressPendingAttestations++
-      const factId = computeFactId(fact)
-      if (options.signal !== undefined) session.abortable.set(factId, options.signal)
-      let outcomes: readonly CommandOutcomeRecord[]
-      try {
-        ;({ outcomes } = await session.fold(engine, {
-          facts: [fact],
-          authorityPosition: Number.MAX_SAFE_INTEGER,
+      const { factId, outcomes } = await foldIsolated(session, spec, engine, parts,
+        guest ? { ...options, target: { kind: 'log', logId: session.logId } } : options, {
+          use: 'simulate', wire: true,
+          nonces: options.commandId === undefined || overrides.length ? null : session.simulatedNonces,
           authority: session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries())),
-          statementTimeMs: nowMs,
-          isSettled: false,
-        }))
-      } catch (error) {
-        // A run the abort stopped fails the fold: the simulation rejects with the reason.
-        options.signal?.throwIfAborted()
-        throw error
-      } finally {
-        session.suppressPendingAttestations--
-        if (options.signal !== undefined) session.abortable.delete(factId)
-      }
-      if (cacheKey !== null && outcomes.length > 0) {
-        session.simulatedNonces.set(cacheKey, nonce)
-        if (session.simulatedNonces.size > 64) session.simulatedNonces.delete(session.simulatedNonces.keys().next().value!)
-      }
+        })
       return { ...view(engine), factId, outcomes }
     },
   }
@@ -233,7 +257,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   const spec = session.domainSpecs.get(domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   let overlayPrograms: ModulePrograms | null = null
-  let persistentOverlay: PersistentOverlayBytesStore | null = null
+  // A closed durable branch can still be destroyed without retaining its fold or cache.
+  let savedOverlay: ContentAddressedStore['overlayStore'] = null
   const abort = new AbortController()
   const usePersistentOverlay = typeof options.casPrefix === 'string' && options.casPrefix.length > 0
   const useOverlay = options.scratchpad === true || usePersistentOverlay || (options.isolateCas === true && session.modulePrograms !== undefined)
@@ -243,17 +268,13 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     if (parent === undefined) {
       if (options.scratchpad === true || usePersistentOverlay) throw new Error('SESSION_NO_MODULE_PROGRAMS')
     } else {
-      if (domainLabel(spec) !== 'public' && session.getGroupKey(domainLabel(spec)) === null) throw new Error('BRANCH_DOMAIN_LOCKED')
+      if (domainLabel(spec) !== 'public' && session.getGroupKey(domainLabel(spec)) === null) throw new SessionError('BRANCH_DOMAIN_LOCKED')
       await session.ensureDerivations()
-      let cas: ContentAddressedStore
-      if (usePersistentOverlay) {
-        const created = parent.cas.createPersistentOverlay(options.casPrefix, { readThrough: true, compressWrites: true })
-        cas = created.cas
-        persistentOverlay = created.overlay
-      } else {
-        // Disposable and in memory: its own writes are never deflated (what it fetches stays as it came)
-        cas = parent.cas.createOverlay({ readThrough: true, compressWrites: false })
-      }
+      const cas = parent.cas.createOverlay({
+        readThrough: true, compressWrites: usePersistentOverlay,
+        ...(usePersistentOverlay && { persistPrefix: options.casPrefix }),
+      })
+      if (usePersistentOverlay) savedOverlay = cas.overlayStore
       const derive = session.deriveOptions
       overlayPrograms = new ModulePrograms({
         ...parent, cas,
@@ -301,7 +322,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       const binding = session.modulePrograms?.get(hash, domain)?.binding
       if (overlayPrograms.get(hash, domain) !== undefined) continue
       if (binding === undefined) {
-        if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_UNSUPPORTED_PROGRAM')
+        if (options.scratchpad === true) throw new SessionError('BRANCH_SCRATCHPAD_UNSUPPORTED_PROGRAM')
         continue
       }
       clone.registerProgram(overlayPrograms.forBinding(binding))
@@ -310,7 +331,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   }
   let current: DomainFoldEngine | null = await cloneParent()
   const active = (): DomainFoldEngine => {
-    if (current === null) throw new Error('BRANCH_CLOSED')
+    if (current === null) throw new SessionError('BRANCH_CLOSED')
     return current
   }
   // The nonce of an intent this branch simulated, kept for the identical write to take (as
@@ -318,52 +339,14 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   // simulation ran, the same fact id and so the same run, steps and state. Keyed on the intent
   // without its nonce, with an explicit author time; taken once; at most 64.
   const simulatedNonces = new Map<string, Uint8Array>()
-  const buildFact = (
-    parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[] } = {},
-    use: 'simulate' | 'apply',
-  ): { readonly fact: SignedFact; readonly nowMs: number; readonly keep: () => void } => {
-    if (parts.length === 0) throw new Error('BRANCH_EMPTY')
-    const nowMs = options.authorTimeMs ?? session.now()
-    const epoch = domainLabel(spec) === 'public' ? undefined : (session.getGroupKey(domainLabel(spec))?.epoch ?? 1)
-    const unsigned = (nonce: Uint8Array | undefined): UnsignedFact => ({
-      v: 1,
-      author: session.identity.publicKey,
-      authorTime: nowMs,
-      target: { kind: 'log', logId: session.logId },
-      label: domainLabel(spec),
-      ...(epoch !== undefined ? { epoch } : {}),
-      parts: [
-        ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
-        ...session.guestCredentialParts(spec),
-      ],
-      ...(nonce !== undefined ? { nonce } : {}),
-      ...(options.assumes !== undefined && options.assumes.length > 0 ? { assumes: options.assumes } : {}),
-    })
-    const declared = (u: UnsignedFact): UnsignedFact => {
-      const content = session.declarations(u)
-      return content.length > 0 ? { ...u, content } : u
-    }
-    const key = options.authorTimeMs === undefined ? null : computeIntentId(declared(unsigned(undefined)))
-    const kept = key === null ? undefined : simulatedNonces.get(key)
-    if (kept !== undefined && use === 'apply') simulatedNonces.delete(key!)
-    const nonce = kept ?? globalThis.crypto.getRandomValues(new Uint8Array(12))
-    const keep = (): void => {
-      if (key === null || use !== 'simulate') return
-      simulatedNonces.set(key, nonce)
-      if (simulatedNonces.size > 64) simulatedNonces.delete(simulatedNonces.keys().next().value!)
-    }
-    return { fact: signFact(declared(unsigned(nonce)), session.identity.signingSeed), nowMs, keep }
-  }
   const snapshotStates = (engine: DomainFoldEngine) => queryTopics(engine.topicStates(true))
   const foldOn = async (
     engine: DomainFoldEngine,
-    parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal } | undefined,
+    parts: Parameters<SessionBranchEngine['apply']>[0],
+    options: Parameters<SessionBranchEngine['apply']>[1],
     use: 'simulate' | 'apply',
   ) => {
-    options?.signal?.throwIfAborted()
-    const { fact, nowMs, keep } = buildFact(parts, options, use)
+    if (!parts.length) throw new SessionError('BRANCH_EMPTY')
     const base = session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries()))
     const authority: AuthorityOracle = !guestElevate ? base : {
       ...base,
@@ -372,32 +355,32 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       guest: (request, topic, position, timeMs) => base.guest?.(request, topic, position, timeMs) ??
         (engine.getBinding(topic) === undefined ? undefined : { account: base.account?.(session.identity.publicKeyHex, position) ?? null }),
     }
-    const hasOverlay = overlayPrograms !== null
-    const factId = computeFactId(fact)
-    // Its runs may stop at the signal's abort (a one-shot run on a run lane stops at once).
-    const signal = options?.signal
-    if (signal !== undefined) session.abortable.set(factId, signal)
-    if (!hasOverlay) session.suppressPendingAttestations++
-    try {
-      const { outcomes } = await session.fold(engine, {
-        facts: [fact],
-        authorityPosition: Number.MAX_SAFE_INTEGER,
-        authority,
-        statementTimeMs: nowMs,
-        isSettled: false,
-      }, undefined, overlayPrograms !== null ? { cas: overlayPrograms.options.cas, signal: abort.signal } : undefined)
-      // An abort while it folded rejects it: the caller keeps nothing of the fold.
-      signal?.throwIfAborted()
-      if (outcomes.length > 0) keep()
-      return { factId, outcomes }
-    } catch (error) {
-      // A run the abort stopped fails the fold: the batch rejects with the reason.
-      signal?.throwIfAborted()
-      throw error
-    } finally {
-      if (signal !== undefined) session.abortable.delete(factId)
-      if (!hasOverlay) session.suppressPendingAttestations--
-    }
+    // Branch commands always target this log. A caller cannot supply a
+    // family target or a parent operation id through a branch submission.
+    const { authorTimeMs, assumes, signal } = options ?? {}
+    return foldIsolated(session, spec, engine, parts, {
+      ...(authorTimeMs !== undefined && { authorTimeMs }),
+      ...(assumes !== undefined && { assumes }),
+      ...(signal !== undefined && { signal }),
+    }, {
+      nonces: simulatedNonces, use, authority,
+      ...(overlayPrograms && { scratch: { cas: overlayPrograms.options.cas, signal: abort.signal } }),
+    })
+  }
+  const advance = (
+    head: () => DomainFoldEngine,
+    commit: ((next: DomainFoldEngine) => void) | null,
+    use: 'apply' | 'simulate',
+  ): SessionBranchEngine['apply'] => async (parts, options) => {
+    abort.signal.throwIfAborted()
+    const next = head().clone()
+    const { factId, outcomes } = await foldOn(next, parts, options, use)
+    abort.signal.throwIfAborted()
+    const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
+    if (accepted) commit?.(next)
+    // A one-shot simulation reports the attempted state. A persistent
+    // cursor reports its last accepted state on rejection.
+    return { factId, accepted, outcomes, topicStates: snapshotStates(commit ? head() : next) }
   }
   return {
     domain,
@@ -419,20 +402,12 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         }
       }
     },
-    apply: async (parts, options) => {
-      const next = active().clone()
-      const { factId, outcomes } = await foldOn(next, parts, options, 'apply')
-      const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
-      abort.signal.throwIfAborted()
-      if (accepted) current = next
-      return { factId, accepted, outcomes, topicStates: snapshotStates(active()) }
+    openPreview: () => {
+      let head = active()
+      return advance(() => head, next => { head = next }, 'simulate')
     },
-    simulate: async (parts, options) => {
-      const probe = active().clone()
-      const { factId, outcomes } = await foldOn(probe, parts, options, 'simulate')
-      abort.signal.throwIfAborted()
-      return { factId, outcomes, topicStates: snapshotStates(probe) }
-    },
+    apply: advance(active, next => { current = next }, 'apply'),
+    simulate: advance(active, null, 'simulate'),
     resetToParent: async () => {
       const parent = await cloneParent()
       abort.signal.throwIfAborted()
@@ -459,58 +434,53 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       return parentCas.promoteOverlay(branchOverlay)
     },
     clearOverlay: async (): Promise<void> => {
-      if (persistentOverlay !== null) await persistentOverlay.clear()
+      if (overlayPrograms) await overlayPrograms.options.cas.clearOverlay()
+      else await savedOverlay?.clear()
     },
     exportCas: async (roots: readonly string[], exportOptions: LogBranchExportCasOptions = {}): Promise<readonly LogBranchExportedCasNode[]> => {
       active()
       abort.signal.throwIfAborted()
-      if (domainLabel(spec) !== 'public') throw new Error('BRANCH_EXPORT_PRIVATE_DOMAIN_UNSUPPORTED')
+      if (domainLabel(spec) !== 'public') throw new SessionError('BRANCH_EXPORT_PRIVATE_DOMAIN_UNSUPPORTED')
       const cas = overlayPrograms?.options.cas ?? session.modulePrograms?.options.cas
       if (cas === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
       const maxNodes = exportOptions.maxNodes ?? 4096
       const maxBytes = exportOptions.maxBytes ?? (32 * 1024 * 1024)
       if (!Number.isSafeInteger(maxNodes) || maxNodes < 1 || !Number.isSafeInteger(maxBytes) || maxBytes < 1) {
-        throw new Error('BRANCH_EXPORT_INVALID_BOUNDS')
+        throw new SessionError('BRANCH_EXPORT_INVALID_BOUNDS')
       }
-      const queue: string[] = []
+      const queue = new Set<string>()
+      const enqueue = (hash: string): void => {
+        queue.add(hash)
+        if (queue.size > maxNodes) throw new SessionError('BRANCH_EXPORT_LIMIT_EXCEEDED')
+      }
       for (const raw of roots) {
-        if (typeof raw !== 'string') throw new Error('BRANCH_EXPORT_INVALID_ROOT')
+        if (typeof raw !== 'string') throw new SessionError('BRANCH_EXPORT_INVALID_ROOT')
         const m = /^(?:cas:sha256-)?([0-9a-f]{64})$/iu.exec(raw)
-        if (!m) throw new Error('BRANCH_EXPORT_INVALID_ROOT')
-        queue.push(m[1]!.toLowerCase())
+        if (!m) throw new SessionError('BRANCH_EXPORT_INVALID_ROOT')
+        enqueue(m[1]!.toLowerCase())
       }
-      const seen = new Set<string>()
       const out: LogBranchExportedCasNode[] = []
       let totalBytes = 0
-      while (queue.length > 0) {
+      for (const hash of queue) {
         abort.signal.throwIfAborted()
-        const hash = queue.shift()!
-        if (seen.has(hash)) continue
-        seen.add(hash)
-        if (seen.size > maxNodes) throw new Error('BRANCH_EXPORT_LIMIT_EXCEEDED')
-        let node = await cas.get(hash, 'public')
-        if (node === null && overlayPrograms !== null) {
+        let raw = await cas.getRaw(hash, 'public')
+        if (raw === null && overlayPrograms !== null) {
           await fetchOverlay([hash])
           abort.signal.throwIfAborted()
-          node = await cas.get(hash, 'public')
+          raw = await cas.getRaw(hash, 'public')
         }
-        if (node === null) throw new Error(`BRANCH_EXPORT_MISSING:${hash}`)
-        const raw = await cas.getRaw(hash, 'public')
-        if (raw === null) throw new Error(`BRANCH_EXPORT_MISSING:${hash}`)
+        if (raw === null) throw new SessionError('BRANCH_EXPORT_MISSING', `BRANCH_EXPORT_MISSING:${hash}`)
         totalBytes += raw.byteLength
-        if (totalBytes > maxBytes) throw new Error('BRANCH_EXPORT_LIMIT_EXCEEDED')
-        out.push({ hash, bytes: new Uint8Array(raw), partition: 'public' })
-        for (const link of node.links) {
-          if (!seen.has(link)) queue.push(link)
-        }
+        if (totalBytes > maxBytes) throw new SessionError('BRANCH_EXPORT_LIMIT_EXCEEDED')
+        out.push({ hash, bytes: raw, partition: 'public' })
+        for (const link of decodeCasNode(raw).links) enqueue(link)
       }
       return out
     },
     close: () => {
-      abort.abort(new Error('BRANCH_CLOSED'))
+      abort.abort(new SessionError('BRANCH_CLOSED'))
       current = null
       overlayPrograms = null
-      persistentOverlay = null
     },
   }
 }

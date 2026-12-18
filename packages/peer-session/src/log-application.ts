@@ -1,5 +1,8 @@
+import { openLocalBranch } from './local-branch.js'
+import { BranchHistory, branchEntry, branchWrite } from './branch-history.js'
+import { BranchJournal } from './branch-journal.js'
 import { MAX_READ_VIEW_QUERY_MANY } from './read-view-limits.js'
-import { operationError } from './operation-error.js'
+import { operationError, SessionError } from './operation-error.js'
 import { domainLabel } from './domain-records.js'
 import type { LogTopicInterestsApi, TopicAffinityOptions } from './log-topic-affinity.js'
 import { observeOperation } from './operation-observer.js'
@@ -23,8 +26,8 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, DomainFoldState, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
-import { COMMAND_ID_RE, computeIntentId, decodeKernelCbor, encodeKernelCbor, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
+import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
@@ -41,16 +44,13 @@ import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
 import { openLogSqlBranch, type LogSqlBranch } from './log-sql-branch.js'
 import {
-  branchCommandOfUpdate,
+  commandOfUpdate,
   mapBranchOutcomes,
   type LogBranch,
-  type LogBranchConflict,
   type LogBranchEntry,
   type LogBranchOptions,
   type LogBranchOutcome,
-  type LogBranchRebaseResult,
   type LogBranchSubmitResult,
-  type LogBranchUpdate,
   type PersistedBranchSummary,
 } from './log-branch.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare, type RecoveryGuardianSpec } from './log-recovery.js'
@@ -246,12 +246,6 @@ export interface LogTopicUpdate {
   readonly input: unknown
   /** The command name the fact carries (`tx.intent`); defaults to `update`. */
   readonly command?: string
-}
-
-/** The command a fact carries: the update's own, else its input's `command` (definition routes). */
-function commandOfUpdate(u: LogTopicUpdate): string {
-  const named = (u.input as { command?: unknown } | null)?.command
-  return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
 }
 
 /**
@@ -780,7 +774,6 @@ const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
 const PEERS_RETRY_OPTIONS = optionKeys<NonNullable<LogPeersOptions['retry']>>()(['baseMs', 'maxMs'])
 const PRESENCE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['presence']>>()(['ttlMs', 'siblings'])
 const LOG_BRANCH_OPTIONS = optionKeys<LogBranchOptions>()(['domain', 'shared', 'scratchpad', 'persist', 'follow', 'at', 'onRebase'])
-const PERSIST_BRANCH_ID_RE = /^[A-Za-z0-9._-]{1,64}$/u
 
 /** Refuse `LogApplicationSession.open` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): void {
@@ -1064,7 +1057,7 @@ export class LogApplicationSession {
   readonly identity: LogPrincipalIdentity
   readonly cas: ContentAddressedStore
   readonly #sandbox: ReducerSandbox
-  readonly #scratchpads = new Set<LogBranch>()
+  readonly #localBranches = new Set<LogBranch>()
   #hints: LogBuiltinHints | null = null
   /**
    * The heavy builtins this session's programs load on demand, with their load state and progress
@@ -2132,12 +2125,7 @@ export class LogApplicationSession {
     if (key !== null) this.#simulated = { key, domain, operationId, authorTimeMs }
     return {
       operationId, authorTimeMs,
-      outcomes: outcomes.map((o, i) => ({
-        topic: o.topic, command: parts[i]?.command ?? null,
-        outcome: o.status === 'accepted' ? 'accepted' : 'rejected',
-        reason: o.status === 'accepted' ? null : (o.reason ?? o.status),
-        fuel: o.totalFuel,
-      })),
+      outcomes: mapBranchOutcomes(parts, outcomes),
       states: topicStates,
     }
   }
@@ -5108,11 +5096,11 @@ export class LogApplicationSession {
     const domain = options.domain ?? this.genesis.domains.find(d => d.isDefaultDomain)?.domain ?? this.genesis.domains[0]!.domain
     // A branch from a past moment starts from that moment and stays there: following the log
     // would rebase it onto now
-    if (options.at !== undefined && options.follow === true) throw Object.assign(new Error('BRANCH_AT_FOLLOW_UNSUPPORTED'), { code: 'BRANCH_AT_FOLLOW_UNSUPPORTED' })
+    if (options.at !== undefined && options.follow === true) throw new SessionError('BRANCH_AT_FOLLOW_UNSUPPORTED')
     const at = options.at === undefined ? undefined : await this.session.branchBaseAt(domain, options.at)
     if (options.shared === true) {
-      if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
-      if (options.persist !== undefined) throw new Error('BRANCH_PERSIST_LOCAL_ONLY')
+      if (options.scratchpad === true) throw new SessionError('BRANCH_SCRATCHPAD_LOCAL_ONLY')
+      if (options.persist !== undefined) throw new SessionError('BRANCH_PERSIST_LOCAL_ONLY')
       // The branch starts from what this device shows now, its base named in the child's genesis;
       // send this device's writes first, so every participant can fetch the facts it names
       await this.sync()
@@ -5124,7 +5112,7 @@ export class LogApplicationSession {
         following: options.follow === true ? { domain } : 'none',
         ...(at !== undefined ? { at } : {}),
       })
-      if (forked.childGenesis === undefined) throw new Error('BRANCH_SHARED_REQUIRES_HOST')
+      if (forked.childGenesis === undefined) throw new SessionError('BRANCH_SHARED_REQUIRES_HOST')
       const { sandbox: _parentSandbox, ...childOpts } = this.#openOptions
       const child = await LogApplicationSession.open({
         ...childOpts,
@@ -5152,7 +5140,7 @@ export class LogApplicationSession {
           })
           if (!res.ok) {
             await child.close()
-            throw new Error(`BRANCH_BIND_FAILED:${b.topic}:${res.code}`)
+            throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${b.topic}:${res.code}`)
           }
         }
         await child.sync()
@@ -5161,314 +5149,35 @@ export class LogApplicationSession {
     }
 
     const persistId = options.persist
-    if (persistId !== undefined) {
-      if (!PERSIST_BRANCH_ID_RE.test(persistId)) throw new Error('BRANCH_PERSIST_INVALID_ID')
-      if (options.scratchpad === true) throw new Error('BRANCH_PERSIST_CONFLICTS_SCRATCHPAD')
-      if (at !== undefined) throw new Error('BRANCH_PERSIST_AT_UNSUPPORTED')
-    }
-    const persisted = persistId !== undefined
-    const branchKeyPrefix = persisted ? `lp/${this.logId}/branch/${persistId}/` : null
-    const casPrefix = persisted ? `lp/${this.logId}/cas/${persistId}/` : undefined
-
+    const journal = persistId === undefined ? undefined : new BranchJournal(this.#store, this.logId, domain, persistId)
+    if (journal && options.scratchpad) throw new SessionError('BRANCH_PERSIST_CONFLICTS_SCRATCHPAD')
+    if (journal && at) throw new SessionError('BRANCH_PERSIST_AT_UNSUPPORTED')
+    const follow = options.follow ?? (!options.scratchpad && !journal && !at)
     const engine = await this.session.openBranch(domain, {
       scratchpad: options.scratchpad === true,
-      ...(casPrefix !== undefined ? { casPrefix } : {}),
-      ...(persisted ? { guestElevate: true } : { isolateCas: true }),
-      ...(at !== undefined ? { base: at.engine } : {}),
+      isolateCas: true,
+      guestElevate: journal !== undefined,
+      ...(journal && { casPrefix: journal.casPrefix }),
+      ...(at && { base: at.engine }),
     })
-    const pending: LogBranchEntry[] = []
-    const listeners = new Set<() => void>()
-    let closed = false
-    const notify = (): void => {
-      for (const l of listeners) {
-        try { l() } catch { /* listener failure is its own */ }
-      }
-    }
-    const checkUpdates = (updates: readonly LogBranchUpdate[]): readonly { readonly topic: string; readonly command: string; readonly input: unknown }[] => {
-      if (updates.length === 0) throw new Error('SUBMIT_EMPTY')
-      for (const u of updates) {
-        if (this.session.domainOfTopic(u.topic) !== domain) throw new Error(`CROSS_DOMAIN_WRITE:${domain},${u.topic}`)
-      }
-      return updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u), input: u.input }))
-    }
-    const persistState = async (): Promise<void> => {
-      if (branchKeyPrefix === null || closed) return
-      const meta: PersistedBranchSummary = {
-        id: persistId!,
-        domain,
-        entryCount: pending.length,
-        updatedAtMs: Date.now(),
-      }
-      const snapshot = engine.exportState()
-      await writeBytesMany(this.#store, [
-        { key: `${branchKeyPrefix}meta`, value: encodeKernelCbor(meta) },
-        { key: `${branchKeyPrefix}entries`, value: encodeKernelCbor(pending) },
-        { key: `${branchKeyPrefix}state`, value: encodeKernelCbor(snapshot) },
-      ])
-    }
-    const wipePersisted = async (): Promise<void> => {
-      if (branchKeyPrefix !== null) {
-        for (const suffix of ['meta', 'entries', 'state']) {
-          if (this.#store.delete !== undefined) await this.#store.delete(`${branchKeyPrefix}${suffix}`)
-        }
-      }
-      await engine.clearOverlay()
-    }
-    const doRebase = async (): Promise<LogBranchRebaseResult> => {
-      if (closed) return { rebased: 0, conflicts: [] }
-      await engine.resetToParent()
-      const previous = pending.splice(0, pending.length)
-      const conflicts: LogBranchConflict[] = []
-      for (const entry of previous) {
-        const parts = checkUpdates(entry.submission.updates)
-        const res = await engine.apply(parts, {
-          ...(entry.submission.authorTimeMs !== undefined ? { authorTimeMs: entry.submission.authorTimeMs } : {}),
-          ...(entry.submission.assumes !== undefined ? { assumes: entry.submission.assumes } : {}),
-        })
-        const mapped = mapBranchOutcomes(parts, res.outcomes)
-        if (res.accepted) pending.push({ factId: res.factId, submission: entry.submission, outcomes: mapped })
-        else conflicts.push({ entry, outcomes: mapped })
-      }
-      await persistState()
-      const result: LogBranchRebaseResult = { rebased: pending.length, conflicts }
-      options.onRebase?.(result)
-      notify()
-      return result
-    }
-
-    // Restore persisted private branch state & journal across reopen.
-    if (branchKeyPrefix !== null) {
-      const [rawMeta, rawEntries, rawState] = await Promise.all([
-        this.#store.get(`${branchKeyPrefix}meta`),
-        this.#store.get(`${branchKeyPrefix}entries`),
-        this.#store.get(`${branchKeyPrefix}state`),
-      ])
-      if (rawMeta !== null) {
-        const meta = decodeKernelCbor(rawMeta) as Partial<PersistedBranchSummary> | null
-        if (meta?.domain !== undefined && meta.domain !== domain) {
-          engine.close()
-          throw new Error(`BRANCH_PERSIST_DOMAIN_MISMATCH:${meta.domain},${domain}`)
-        }
-      }
-      if (rawEntries !== null) {
-        const loaded = decodeKernelCbor(rawEntries)
-        if (Array.isArray(loaded)) {
-          for (const item of loaded) pending.push(item as LogBranchEntry)
-        }
-      }
-      let restoredFast = false
-      if (rawState !== null && options.follow !== true) {
-        try {
-          const savedState = decodeKernelCbor(rawState) as DomainFoldState
-          restoredFast = engine.importState(savedState)
-        } catch {
-          restoredFast = false
-        }
-      }
-      if (!restoredFast && pending.length > 0) {
-        await doRebase()
-      } else if (rawMeta === null) {
-        await persistState()
-      }
-    }
-
-    let publishing = false
-    let rebasing: Promise<unknown> = Promise.resolve()
-    const unsubParent = (options.follow ?? (options.scratchpad !== true && !persisted && at === undefined))
-      ? this.onChange(() => {
-          if (closed || publishing) return
-          rebasing = rebasing.then(() => doRebase()).catch(() => undefined)
-        })
-      : () => {}
-
-    const branch: LogBranch = {
-      domain,
-      shared: false,
-      persisted,
-      ...(persistId !== undefined ? { persistId } : {}),
-      get pending() { return [...pending] },
-      submit: async (submission): Promise<LogBranchSubmitResult> => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
-        submission.signal?.throwIfAborted()
-        await rebasing
-        this.#checkAssumptions(domain, submission.assumes)
-        const parts = checkUpdates(submission.updates)
-        const res = await engine.apply(parts, {
-          ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
-          ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
-          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
-        })
-        const mapped = mapBranchOutcomes(parts, res.outcomes)
-        if (res.accepted) {
-          pending.push({
-            factId: res.factId,
-            submission: {
-              updates: submission.updates,
-              ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
-              ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
-            },
-            outcomes: mapped,
-          })
-          await persistState()
-          notify()
-        }
-        return { factId: res.factId, accepted: res.accepted, outcomes: mapped, states: res.topicStates }
-      },
-      write: (topic, command, input, writeOpts = {}) => branch.submit({
-        updates: [{ topic, command, input }],
-        ...(writeOpts.attest !== undefined ? { attest: writeOpts.attest } : {}),
-        ...(writeOpts.authorTimeMs !== undefined ? { authorTimeMs: writeOpts.authorTimeMs } : {}),
-      }),
-      query: async (topic, input) => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
-        await rebasing
-        return engine.query(topic, input)
-      },
-      topicState: topic => engine.topicState(topic),
-      simulate: async (submission): Promise<LogSimulation> => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
-        submission.signal?.throwIfAborted()
-        await rebasing
-        this.#checkAssumptions(domain, submission.assumes)
-        const parts = checkUpdates(submission.updates)
-        const res = await engine.simulate(parts, {
-          ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
-          ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
-          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
-        })
-        return { outcomes: mapBranchOutcomes(parts, res.outcomes), states: res.topicStates }
-      },
-      subscribe: listener => {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
-      rebase: async () => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
-        await rebasing
-        return doRebase()
-      },
-      rollback: async (toIndex: number) => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
-        if (!Number.isSafeInteger(toIndex) || toIndex < 0 || toIndex > pending.length) {
-          throw new Error('BRANCH_ROLLBACK_OUT_OF_RANGE')
-        }
-        await rebasing
-        if (toIndex === pending.length) return
-        pending.splice(toIndex)
-        await doRebase()
-      },
-      reset: async () => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
-        await rebasing
-        pending.length = 0
-        await engine.clearOverlay()
-        await engine.resetToParent()
-        await persistState()
-        notify()
-      },
-      publish: async (pubOpts = {}) => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
-        if (options.scratchpad === true) throw new Error('BRANCH_SCRATCHPAD_LOCAL_ONLY')
-        await rebasing
-        const selected = pubOpts.indices !== undefined
-          ? pubOpts.indices.map(i => pending[i]).filter((e): e is LogBranchEntry => e !== undefined)
-          : [...pending]
-        if (selected.length === 0) return []
-        // Promote any locally created public CAS nodes into the parent CAS before submitting facts.
-        await engine.promoteCasToParent()
-        const ops: LogOperation[] = []
-        const promoted = new Set<LogBranchEntry>()
-        const tag = (persistId ?? 'eph').slice(0, 32)
-        let failure: Error | null = null
-        publishing = true
-        try {
-          for (const entry of selected) {
-            const op = await this.submit({
-              ...entry.submission,
-              operationId: `branch.${tag}.${entry.factId.slice(0, 32)}`,
-              ...(pubOpts.attest !== undefined ? { attest: pubOpts.attest } : {}),
-            })
-            ops.push(op)
-            promoted.add(entry)
-          }
-        } catch (error) {
-          failure = error instanceof Error ? error : new Error('BRANCH_PUBLISH_FAILED', { cause: error })
-        } finally {
-          publishing = false
-        }
-        if (promoted.size > 0) {
-          for (let i = pending.length - 1; i >= 0; i--) {
-            if (promoted.has(pending[i]!)) pending.splice(i, 1)
-          }
-          await rebasing
-          await doRebase()
-        }
-        if (failure !== null) throw failure
-        return ops
-      },
-      exportCas: async (roots, exportOpts = {}) => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
-        await rebasing
-        if (typeof engine.exportCas !== 'function') throw new Error('BRANCH_EXPORT_UNSUPPORTED')
-        return engine.exportCas(roots, exportOpts)
-      },
-      close: async () => {
-        if (closed) return
-        closed = true
-        unsubParent()
-        listeners.clear()
-        pending.length = 0
-        engine.close()
-        this.#scratchpads.delete(branch)
-      },
-      destroy: async () => {
-        if (!closed) {
-          closed = true
-          unsubParent()
-          listeners.clear()
-          pending.length = 0
-          this.#scratchpads.delete(branch)
-        }
-        await wipePersisted()
-        engine.close()
-      },
-    }
-    if (options.scratchpad === true) {
-      if (this.#closed) { await branch.close(); throw new Error('SESSION_CLOSED') }
-      this.#scratchpads.add(branch)
-    }
+    const branch = await openLocalBranch(engine, {
+      journal, follow, onRebase: options.onRebase,
+      submit: options.scratchpad ? undefined : submission => this.submit(submission),
+      domainOfTopic: topic => this.session.domainOfTopic(topic),
+      checkAssumptions: assumes => this.#checkAssumptions(domain, assumes),
+      onChange: listener => this.onChange(listener),
+      closed: () => this.#closed,
+      release: handle => this.#localBranches.delete(handle),
+    })
+    if (this.#closed) { await branch.close(); throw new Error('SESSION_CLOSED') }
+    this.#localBranches.add(branch)
     return branch
   }
 
   /** List locally persisted private branches stored in this device's `BytesStore` for this log. */
   async listPersistedBranches(): Promise<readonly PersistedBranchSummary[]> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
-    const prefix = `lp/${this.logId}/branch/`
-    const keys = this.#store.keys !== undefined
-      ? await this.#store.keys(prefix)
-      : this.#store.entries !== undefined
-        ? (await this.#store.entries()).map(e => e.key).filter(k => k.startsWith(prefix))
-        : []
-    const out: PersistedBranchSummary[] = []
-    for (const key of keys) {
-      if (!key.endsWith('/meta')) continue
-      const raw = await this.#store.get(key)
-      if (raw === null) continue
-      try {
-        const meta = decodeKernelCbor(raw) as PersistedBranchSummary
-        if (typeof meta?.id === 'string' && typeof meta?.domain === 'string') {
-          out.push({
-            id: meta.id,
-            domain: meta.domain,
-            entryCount: Number.isSafeInteger(meta.entryCount) ? meta.entryCount : 0,
-            updatedAtMs: Number.isSafeInteger(meta.updatedAtMs) ? meta.updatedAtMs : 0,
-          })
-        }
-      } catch {
-        // Ignore malformed local metadata entry.
-      }
-    }
-    return out.sort((a, b) => b.updatedAtMs - a.updatedAtMs || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
+    return BranchJournal.list(this.#store, this.logId)
   }
 
   /** Join an existing shared branch created by `app.branch({ shared: true })`. */
@@ -5504,7 +5213,7 @@ export class LogApplicationSession {
    */
   async #checkBranchBase(domain: string, genesis: DomainLogGenesis, child: LogApplicationSession): Promise<void> {
     const base = genesis.origin?.base
-    if (base === undefined || genesis.origin?.parentLogId !== this.logId || base.domain !== domain) throw new Error('BRANCH_BASE_MISSING')
+    if (base === undefined || genesis.origin?.parentLogId !== this.logId || base.domain !== domain) throw new SessionError('BRANCH_BASE_MISSING')
     const foldBase = async () => {
       try { return await this.session.foldForkBase(base) } catch (err) {
         if (err instanceof Error && err.message.startsWith('FORK_BASE_')) return { kind: 'missing' as const }
@@ -5516,7 +5225,7 @@ export class LogApplicationSession {
       await this.sync()
       folded = await foldBase()
     }
-    if (folded.kind === 'missing') throw new Error('BRANCH_BASE_UNAVAILABLE')
+    if (folded.kind === 'missing') throw new SessionError('BRANCH_BASE_UNAVAILABLE')
     const expected = new Map<string, string>()
     for (const b of this.session.authority?.latest().registers.bindings.values() ?? []) {
       if (b.domain !== domain) continue
@@ -5527,22 +5236,17 @@ export class LogApplicationSession {
     for (const b of child.session.authority?.latest().registers.bindings.values() ?? []) if (b.domain === domain) bound.set(b.topic, forkStateDigest(b.initialState))
     for (const [topic, digest] of expected) {
       const got = bound.get(topic)
-      if (got === undefined) throw new Error(`BRANCH_BASE_INCOMPLETE:${topic}`)
-      if (got !== digest) throw new Error(`BRANCH_BASE_MISMATCH:${topic}`)
+      if (got === undefined) throw new SessionError('BRANCH_BASE_INCOMPLETE', `BRANCH_BASE_INCOMPLETE:${topic}`)
+      if (got !== digest) throw new SessionError('BRANCH_BASE_MISMATCH', `BRANCH_BASE_MISMATCH:${topic}`)
     }
   }
 
   #wrapSharedBranch(domain: string, child: LogApplicationSession, genesis: DomainLogGenesis): LogBranch {
-    const pending: LogBranchEntry[] = []
+    const history = new BranchHistory()
+    const { pending } = history
     const promotedFactIds = new Set<string>()
-    const listeners = new Set<() => void>()
     let closed = false
-    const notify = (): void => {
-      for (const l of listeners) {
-        try { l() } catch { /* listener failure is its own */ }
-      }
-    }
-    const unsubChild = child.onChange(() => { if (!closed) notify() })
+    const unsubChild = child.onChange(() => { if (!closed) history.notify() })
     const snapshotStates = (): Record<string, unknown> => {
       const states: Record<string, unknown> = {}
       for (const t of child.session.getEngine(domain).topics) states[t] = child.topic(t)
@@ -5587,12 +5291,12 @@ export class LogApplicationSession {
       logId: genesis.logId,
       get pending() { return [...pending] },
       submit: async (submission): Promise<LogBranchSubmitResult> => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        if (closed || this.#closed) throw new SessionError('BRANCH_CLOSED')
         // The branch's fold answers, as for any write (submit pushes it on its own); finality on
         // the child log stays the caller's opt-in
         const op = await child.submit(submission)
         const done = await op.materialized()
-        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))
+        const parts = submission.updates.map(u => ({ topic: u.topic, command: commandOfUpdate(u) }))
         const final = child.session.factStatus(domain, op.id) === 'final'
         const engine = child.session.getEngine(domain)
         const outcomes: LogBranchOutcome[] = parts.map((p, i) => {
@@ -5607,44 +5311,30 @@ export class LogApplicationSession {
         })
         const accepted = done.outcome === 'accepted'
         if (accepted) {
-          pending.push({
-            factId: op.id,
-            submission: {
-              updates: submission.updates,
-              ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
-              ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
-            },
-            outcomes,
-          })
+          pending.push(branchEntry(submission, { factId: op.id, outcomes }))
+          history.notify()
         }
         return { factId: op.id, accepted, outcomes, states: snapshotStates() }
       },
-      write: (topic, command, input, writeOpts = {}) => branch.submit({
-        updates: [{ topic, command, input }],
-        ...(writeOpts.attest !== undefined ? { attest: writeOpts.attest } : {}),
-        ...(writeOpts.authorTimeMs !== undefined ? { authorTimeMs: writeOpts.authorTimeMs } : {}),
-      }),
+      write: branchWrite(submission => branch.submit(submission)),
       query: (topic, input) => child.query(topic, input),
       topicState: topic => child.topic(topic),
       simulate: submission => child.simulate(submission),
-      subscribe: listener => {
-        listeners.add(listener)
-        return () => { listeners.delete(listener) }
-      },
+      subscribe: history.subscribe,
       rebase: async () => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        if (closed || this.#closed) throw new SessionError('BRANCH_CLOSED')
         await child.sync()
-        notify()
+        history.notify()
         return { rebased: 0, conflicts: [] }
       },
       rollback: async () => {
-        throw new Error('BRANCH_SHARED_ROLLBACK_UNSUPPORTED')
+        throw new SessionError('BRANCH_SHARED_ROLLBACK_UNSUPPORTED')
       },
       reset: async () => {
-        throw new Error('BRANCH_SHARED_RESET_UNSUPPORTED')
+        throw new SessionError('BRANCH_SHARED_RESET_UNSUPPORTED')
       },
       publish: async (pubOpts = {}) => {
-        if (closed || this.#closed) throw new Error('BRANCH_CLOSED')
+        if (closed || this.#closed) throw new SessionError('BRANCH_CLOSED')
         await child.sync()
         const allEntries = pubOpts.indices !== undefined
           ? pending
@@ -5657,32 +5347,21 @@ export class LogApplicationSession {
               }
               return merged
             })()
-        const selected = pubOpts.indices !== undefined
-          ? pubOpts.indices.map(i => allEntries[i]).filter((e): e is LogBranchEntry => e !== undefined)
-          : [...allEntries]
-        const ops: LogOperation[] = []
-        const promoted = new Set<string>()
-        for (const entry of selected) {
-          const op = await this.submit({
-            ...entry.submission,
-            operationId: `sbranch.${genesis.logId.slice(0, 16)}.${entry.factId.slice(0, 32)}`,
-            ...(pubOpts.attest !== undefined ? { attest: pubOpts.attest } : {}),
-          })
-          ops.push(op)
-          promoted.add(entry.factId)
-          promotedFactIds.add(entry.factId)
-        }
-        for (let i = pending.length - 1; i >= 0; i--) {
-          if (promoted.has(pending[i]!.factId)) pending.splice(i, 1)
-        }
-        return ops
+        return history.publish(pubOpts, {
+          prefix: `sbranch.${genesis.logId.slice(0, 16)}`,
+          entries: allEntries,
+          submit: submission => this.submit(submission),
+          committed: ids => {
+            for (const id of ids) promotedFactIds.add(id)
+            history.notify()
+          },
+        })
       },
       close: async () => {
         if (closed) return
         closed = true
         unsubChild()
-        listeners.clear()
-        pending.length = 0
+        history.close()
         await child.close()
       },
       destroy: async () => {
@@ -5703,7 +5382,7 @@ export class LogApplicationSession {
     if (leaving !== undefined) await Promise.race([leaving, new Promise(resolve => setTimeout(resolve, 500))])
     await this.#mesh?.close()
     this.#lifetime.abort(new Error('SESSION_CLOSED'))
-    await Promise.all([...this.#scratchpads].map(branch => branch.close()))
+    await Promise.all([...this.#localBranches].map(branch => branch.close()))
     this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)

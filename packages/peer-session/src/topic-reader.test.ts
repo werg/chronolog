@@ -166,6 +166,23 @@ describe('createTopicReader', () => {
     expect(batches).toEqual([['wm', 'jobs'], ['jobs']])
   })
 
+  it('reports the same changed keys after an assembly failure', async () => {
+    let fail = false
+    const reader = createTopicReader({
+      queries: () => [{ topic: 'wm' }],
+      assemble: (_view, _values, { changedKeys }) => {
+        if (fail) throw Error('assembly failed')
+        return [...changedKeys]
+      },
+    })
+    const view = (root: string) => mockView({ stateRoot: root, topics: { wm: { lastOp: root, value: root } } })
+    await reader.derive(view('a'))
+    fail = true
+    await expect(reader.derive(view('b'))).rejects.toThrow('assembly failed')
+    fail = false
+    expect(await reader.derive(view('b'))).toEqual(['wm'])
+  })
+
   it('does not repopulate a cleared cache from an outstanding read', async () => {
     const reader = createTopicReader({
       queries: () => [{ topic: 'wm' }],

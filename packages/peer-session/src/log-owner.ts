@@ -6,7 +6,8 @@
  * trip. The client offers the session's own application API (reads, read views, writes,
  * operations by id, members, invitations, content).
  */
-import { errorDetails, operationError } from './operation-error.js'
+import { branchWrite } from './branch-history.js'
+import { errorDetails, operationError, SessionError } from './operation-error.js'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
 import type { BlobReference, ContentGetOptions } from './content.js'
@@ -139,6 +140,7 @@ const READ_METHODS = new Set([
   'releases', 'routes', 'history', 'exportHistory', 'simulate', 'call.abort',
   'sqlBranch.open', 'sqlBranch.exec', 'sqlBranch.query', 'sqlBranch.diff', 'sqlBranch.toProposal', 'sqlBranch.close',
   'branch.open', 'branch.submit', 'branch.query', 'branch.topicState', 'branch.simulate', 'branch.rebase', 'branch.rollback', 'branch.reset', 'branch.exportCas', 'branch.list', 'branch.close', 'branch.destroy',
+  'branch.preview.open', 'branch.preview.submit', 'branch.preview.close',
   'jetDiagnostics',
   // Trust and demand: what a result rests on, and what the user needs now (docs/LAZY_REPLICAS.md)
   'attestation', 'costs', 'derivationEvidence', 'previews.list', 'previews.read', 'contentProgress.watch',
@@ -208,12 +210,27 @@ export function serveLogApplication(
     return found
   }
   const logBranches = new Map<number, LogBranch>()
+  const previews = new Map<number, { owner: number; handle: Pick<LogBranch, 'submit' | 'close'> }>()
   const logBranchUnsubs = new Map<number, () => void>()
   let nextLogBranchId = 1
   const logBranch = (id: number) => {
     const found = logBranches.get(id)
-    if (found === undefined) throw Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })
+    if (found === undefined) throw new SessionError('LOG_BRANCH_CLOSED')
     return found
+  }
+  const releaseBranch = async (id: number, action: 'close' | 'destroy') => {
+    const branch = logBranch(id)
+    logBranchUnsubs.get(id)?.()
+    logBranchUnsubs.delete(id)
+    logBranches.delete(id)
+    const closing: Promise<void>[] = []
+    for (const [key, preview] of previews) {
+      if (preview.owner !== id) continue
+      previews.delete(key)
+      closing.push(preview.handle.close())
+    }
+    await Promise.all([...closing, branch[action]()])
+    return true
   }
   const registerLogBranch = (opened: LogBranch) => {
     const id = nextLogBranchId++
@@ -380,6 +397,30 @@ export function serveLogApplication(
     'branch.topicState': (id: number, topic: string) => logBranch(id).topicState(topic),
     'branch.simulate': (id: number, submission: Parameters<LogBranch['simulate']>[0], token?: number) =>
       withAbort(token, signal => logBranch(id).simulate({ ...submission, ...signal })),
+    'branch.preview.open': async (owner: number) => {
+      const branch = logBranch(owner)
+      if (!branch.openPreview) throw new SessionError('BRANCH_PREVIEW_UNSUPPORTED')
+      const handle = await branch.openPreview()
+      if (!logBranches.has(owner)) {
+        await handle.close()
+        throw new SessionError('LOG_BRANCH_CLOSED')
+      }
+      const id = nextLogBranchId++
+      previews.set(id, { owner, handle })
+      return id
+    },
+    'branch.preview.submit': (id: number, submission: Parameters<LogBranch['submit']>[0], token?: number) =>
+      withAbort(token, signal => {
+        const preview = previews.get(id)
+        if (!preview) throw new SessionError('BRANCH_PREVIEW_CLOSED')
+        return preview.handle.submit({ ...submission, ...signal })
+      }),
+    'branch.preview.close': async (id: number) => {
+      const preview = previews.get(id)
+      previews.delete(id)
+      await preview?.handle.close()
+      return true
+    },
     'branch.rebase': async (id: number) => {
       const b = logBranch(id)
       const result = await b.rebase()
@@ -397,7 +438,7 @@ export function serveLogApplication(
     },
     'branch.exportCas': async (id: number, roots: readonly string[], exportOptions?: LogBranchExportCasOptions) => {
       const b = logBranch(id)
-      if (typeof b.exportCas !== 'function') throw new Error('BRANCH_EXPORT_UNSUPPORTED')
+      if (typeof b.exportCas !== 'function') throw new SessionError('BRANCH_EXPORT_UNSUPPORTED')
       return b.exportCas(roots, exportOptions)
     },
     'branch.publish': async (id: number, publishOptions?: Parameters<LogBranch['publish']>[0]) => {
@@ -405,22 +446,8 @@ export function serveLogApplication(
       const ops = await b.publish(publishOptions)
       return { ops: ops.map(o => wire(o)!), pending: b.pending }
     },
-    'branch.close': async (id: number) => {
-      logBranchUnsubs.get(id)?.()
-      logBranchUnsubs.delete(id)
-      const b = logBranches.get(id)
-      logBranches.delete(id)
-      await b?.close()
-      return true
-    },
-    'branch.destroy': async (id: number) => {
-      logBranchUnsubs.get(id)?.()
-      logBranchUnsubs.delete(id)
-      const b = logBranches.get(id)
-      logBranches.delete(id)
-      await b?.destroy()
-      return true
-    },
+    'branch.close': (id: number) => releaseBranch(id, 'close'),
+    'branch.destroy': (id: number) => releaseBranch(id, 'destroy'),
     submit: (submission: LogSubmission, token?: number) => withAbort(token, async signal => wire(await session.submit({ ...submission, ...signal }))),
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     refusals: () => session.refusals(),
@@ -606,10 +633,9 @@ export function serveLogApplication(
     openViews.clear()
     for (const b of branches.values()) b.close()
     branches.clear()
-    for (const unsub of logBranchUnsubs.values()) unsub()
-    logBranchUnsubs.clear()
-    for (const b of logBranches.values()) void b.close()
-    logBranches.clear()
+    for (const id of logBranches.keys()) {
+      void releaseBranch(id, 'close').catch(error => console.warn('Closing branch on detach failed', error))
+    }
     for (const l of leases.values()) l.release()
     leases.clear()
     for (const p of prefetches.values()) p.cancel()
@@ -643,28 +669,11 @@ export interface RemoteLogOperation {
 }
 
 /** A live branch served by the owner over a message port. */
-export interface RemoteLogBranch {
-  readonly domain: string
-  readonly shared: boolean
-  readonly persisted: boolean
-  readonly persistId?: string
-  readonly genesis?: DomainLogGenesis
-  readonly logId?: string
-  readonly pending: readonly LogBranchEntry[]
-  /** With `signal`: an abort asks the owner to abort it, as `LogBranch.submit` does. */
-  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
-  write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
+export interface RemoteLogBranch extends Omit<LogBranch, 'query' | 'topicState' | 'publish'> {
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
   topicState<T = unknown>(topic: string): Promise<T | undefined>
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation>
-  subscribe(listener: () => void): () => void
-  rebase(): Promise<LogBranchRebaseResult>
-  rollback(toIndex: number): Promise<void>
-  reset(): Promise<void>
   exportCas(roots: readonly string[], options?: LogBranchExportCasOptions): Promise<readonly LogBranchExportedCasNode[]>
-  publish(options?: { readonly indices?: readonly number[]; readonly attest?: boolean | 'deferred' }): Promise<readonly RemoteLogOperation[]>
-  close(): Promise<void>
-  destroy(): Promise<void>
+  publish(options?: Parameters<LogBranch['publish']>[0]): Promise<readonly RemoteLogOperation[]>
 }
 
 /** The client of a served session: the session's application API. */
@@ -1015,16 +1024,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
   }
   const query = <T>(topic: string, input: unknown = null) => call<T>('query', topic, input)
 
-  type OpenedRemoteBranch = {
-    id: number
-    domain: string
-    shared: boolean
-    persisted: boolean
-    persistId?: string
-    genesis?: DomainLogGenesis
-    logId?: string
-    pending: readonly LogBranchEntry[]
-  }
+  type OpenedRemoteBranch = Pick<LogBranch, 'domain' | 'shared' | 'persisted' | 'persistId' | 'genesis' | 'logId' | 'pending'> & { id: number }
   const wrapRemoteBranch = (opened: OpenedRemoteBranch): RemoteLogBranch => {
     let pendingEntries = opened.pending
     let closed = false
@@ -1033,11 +1033,32 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       if (closed) return
       pendingEntries = nextPending
       for (const l of listeners) {
-        try { l() } catch { /* listener failure is its own */ }
+        try { l() } catch (error) { console.warn('Branch listener failed', error) }
       }
     })
     const live = <T>(method: string, ...args: unknown[]) =>
-      closed ? Promise.reject(Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })) : call<T>(method, opened.id, ...args)
+      closed ? Promise.reject(new SessionError('LOG_BRANCH_CLOSED')) : call<T>(method, opened.id, ...args)
+    const submit: LogBranch['submit'] = async submission => {
+      if (closed) throw new SessionError('LOG_BRANCH_CLOSED')
+      // With a signal, an abort asks the owner to abort it, as the session's submit does.
+      const after = await abortableCall<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', submission, opened.id)
+      pendingEntries = after.pending
+      return after.result
+    }
+    let closing: Promise<void> | undefined
+    let destroying = false
+    const release = (method: 'branch.close' | 'branch.destroy') => {
+      if (closing) {
+        if (!destroying && method === 'branch.destroy' && opened.persisted) return Promise.reject(new SessionError('LOG_BRANCH_CLOSED'))
+        return closing
+      }
+      destroying = method === 'branch.destroy'
+      closed = true
+      listeners.clear()
+      branchChangeListeners.delete(opened.id)
+      closing = call<void>(method, opened.id)
+      return closing
+    }
     return {
       domain: opened.domain,
       shared: opened.shared,
@@ -1048,26 +1069,22 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       get pending() {
         return pendingEntries
       },
-      submit: async submission => {
-        if (closed) throw Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' })
-        // With a signal, an abort asks the owner to abort it, as the session's submit does.
-        const after = await abortableCall<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', submission, opened.id)
-        pendingEntries = after.pending
-        return after.result
-      },
-      write: async (topic, command, input, writeOptions) => {
-        const after = await live<{ result: LogBranchSubmitResult; pending: readonly LogBranchEntry[] }>('branch.submit', {
-          updates: [{ topic, command, input }],
-          ...(writeOptions?.attest !== undefined ? { attest: writeOptions.attest } : {}),
-          ...(writeOptions?.authorTimeMs !== undefined ? { authorTimeMs: writeOptions.authorTimeMs } : {}),
-        })
-        pendingEntries = after.pending
-        return after.result
-      },
+      submit,
+      write: branchWrite(submit),
+      ...(!opened.shared && {
+        openPreview: async () => {
+          const id = await live<number>('branch.preview.open')
+          return {
+            submit: (submission: Parameters<LogBranch['submit']>[0]) =>
+              abortableCall<LogBranchSubmitResult>('branch.preview.submit', submission, id),
+            close: async () => { await call('branch.preview.close', id) },
+          }
+        },
+      }),
       query: <T>(topic: string, input: unknown = null) => live<T>('branch.query', topic, input),
       topicState: <T>(topic: string) => live<T | undefined>('branch.topicState', topic),
       simulate: submission => closed
-        ? Promise.reject(Object.assign(new Error('LOG_BRANCH_CLOSED'), { code: 'LOG_BRANCH_CLOSED' }))
+        ? Promise.reject(new SessionError('LOG_BRANCH_CLOSED'))
         : abortableCall<LogSimulation>('branch.simulate', submission, opened.id),
       subscribe: listener => {
         listeners.add(listener)
@@ -1092,19 +1109,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         pendingEntries = after.pending
         return after.ops.map(o => operation(o)!)
       },
-      close: async () => {
-        if (closed) return
-        closed = true
-        listeners.clear()
-        branchChangeListeners.delete(opened.id)
-        await call('branch.close', opened.id).catch(() => {})
-      },
-      destroy: async () => {
-        closed = true
-        listeners.clear()
-        branchChangeListeners.delete(opened.id)
-        await call('branch.destroy', opened.id).catch(() => {})
-      },
+      close: () => release('branch.close'),
+      destroy: () => release('branch.destroy'),
     }
   }
 

@@ -1,4 +1,4 @@
-import { SessionError } from './view-store.js'
+import { SessionError } from './operation-error.js'
 import { connectLogApplication, type RemoteLogApplication } from './log-owner.js'
 
 export const TAB_OWNER_PROTOCOL = 'chronolog/tab-owner/v1'

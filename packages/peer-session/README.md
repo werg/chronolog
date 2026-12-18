@@ -83,6 +83,51 @@ checkpoint. Use idempotent receivers because an interrupted delivery can repeat.
 `createSessionEffects` releases an effect only once its sealed release record is in
 its domain's final prefix.
 
+### Branches and previews
+
+Use `app.branch({ domain })` for a local working copy. A local branch runs
+the domain's reducers against a copy of the fold and writes content to its own
+CAS overlay. Branches use the same command names, assumptions and receipt
+fields as the parent. An unnamed update defaults to `update`.
+
+| Option | Storage and lifetime | Parent interaction |
+| --- | --- | --- |
+| Default | In memory until closed | Follows the parent and supports explicit publication |
+| `scratchpad: true` | Disposable | Fixed base by default, publication refused |
+| `persist: id` | Device journal and durable overlay | Fixed base by default, supports explicit publication |
+| `shared: true` | Child log | Synchronizes with collaborators, supports explicit publication |
+
+Scratchpads and saved branches allow local guest execution. Publishing still
+requires permission on the parent. On a saved branch, `close()` keeps the
+journal, `reset()` clears pending edits and returns to the parent base, and
+`destroy()` deletes the save. Call `destroy()` while the handle is open.
+Stores with conditional batches reject stale journal writes. Reopen after
+`BRANCH_PERSIST_CONFLICT` to see the winning snapshot.
+
+Use `branch.simulate(submission)` to try one command batch. For dependent
+batches, a local preview keeps its own temporary head. Only accepted batches
+advance it. Close it in a finally block on both direct and worker sessions.
+
+```ts
+if (branch.openPreview) {
+  const preview = await branch.openPreview()
+  try {
+    for (const submission of submissions) {
+      const result = await preview.submit(submission)
+      if (!result.accepted) break
+    }
+  } finally {
+    await preview.close()
+  }
+}
+```
+
+Publication submits the selected commands in order. A failure leaves
+unacknowledged entries pending with stable operation IDs for retry. Inspect
+each returned operation for materialization and finality. A selection limits
+the commands submitted. Publication can copy other public overlay nodes
+into the parent device's CAS too.
+
 ### Refused writes
 
 A write accepted in this device's fold can be refused later. For example, another

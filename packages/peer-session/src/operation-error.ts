@@ -1,3 +1,11 @@
+/** A session failure with a stable code across direct and owner-port calls. */
+export class SessionError extends Error {
+  constructor(readonly code: string, message = code, options?: ErrorOptions) {
+    super(message, options)
+    this.name = 'SessionError'
+  }
+}
+
 /** Only scalar diagnostic fields cross an owner port. No inputs, stack or nested causes. */
 export function errorDetails(error: unknown): Partial<Record<'operationId' | 'reason' | 'outcome' | 'phase', string>> {
   const details: ReturnType<typeof errorDetails> = {}

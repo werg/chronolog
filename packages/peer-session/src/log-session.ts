@@ -2396,7 +2396,7 @@ export class LogSession {
       hashes = [...this.#recentContent.get(topic) ?? []].reverse()
       advice = this.#recentAdvice.get(topic)
     }
-    const queuePriority = options.priority === 'active' ? 'active' : 'explicit'
+    const queuePriority = options.priority === 'idle' ? 'content' : options.priority ?? 'explicit'
     const key = `explicit:${Array.isArray(target) ? hashes.join(',') : `topic:${(target as { topic: string }).topic}`}`
     return idle.enqueue({ key, priority: queuePriority, run: async fetch => {
       if (advice !== undefined) await advice.table.prefetchAdvised(advice.hotPages, h => fetch(h, { links: false }))

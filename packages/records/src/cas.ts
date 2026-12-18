@@ -13,7 +13,7 @@ import {
   perfCount,
   type CborValue,
 } from '@chronolog/canonical'
-import { deleteBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
+import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
 import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
@@ -389,6 +389,7 @@ export class ContentAddressedStore {
   readonly #pinned = new Set<string>()
   readonly #pinOwners = new Map<string, Promise<string | null>>()
   #sweepEpoch = 0n
+  #observedSweep = 0n
   #readCacheIdentity: object = {}
   /** A worker can read staged nodes through getRaw. Retire that cache when a
    * batch discards bytes, independently of the durable store's sweep epoch. */
@@ -453,9 +454,19 @@ export class ContentAddressedStore {
    * in the overlay either way. `compressWrites: false`: the overlay deflates none of its own writes
    * (`CasOptions.compressWrites`); default as this store.
    */
-  createOverlay(options: { readonly readThrough?: boolean; readonly compressWrites?: boolean } = {}): ContentAddressedStore {
+  createOverlay(options: { readonly readThrough?: boolean; readonly compressWrites?: boolean; readonly persistPrefix?: string } = {}): ContentAddressedStore {
+    const store = options.persistPrefix === undefined
+      ? new OverlayBytesStore(this.#store)
+      : new PersistentOverlayBytesStore(this.#store, options.persistPrefix)
+    return this.#createOverlay(store, options)
+  }
+
+  #createOverlay(
+    store: OverlayBytesStore | PersistentOverlayBytesStore,
+    options: { readonly readThrough?: boolean; readonly compressWrites?: boolean },
+  ): ContentAddressedStore {
     const candidate = new ContentAddressedStore({
-      store: new OverlayBytesStore(this.#store), prefix: this.#prefix,
+      store, prefix: this.#prefix,
       ...(this.#scope === null ? {} : { scope: this.#scope }),
       maxCacheEntries: this.#maxCacheEntries, maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
       maxRetainedBytes: this.#maxRetainedBytes, compression: this.#compression,
@@ -476,16 +487,7 @@ export class ContentAddressedStore {
     options: { readonly readThrough?: boolean; readonly compressWrites?: boolean } = {},
   ): { readonly cas: ContentAddressedStore; readonly overlay: PersistentOverlayBytesStore } {
     const overlay = new PersistentOverlayBytesStore(this.#store, prefix)
-    const candidate = new ContentAddressedStore({
-      store: overlay, prefix: this.#prefix,
-      ...(this.#scope === null ? {} : { scope: this.#scope }),
-      maxCacheEntries: this.#maxCacheEntries, maxCacheBytes: this.#maxCacheBytes, maxChunkBytes: this.#maxChunkBytes,
-      maxRetainedBytes: this.#maxRetainedBytes, compression: this.#compression,
-      compressWrites: options.compressWrites ?? this.#compressWrites,
-    })
-    candidate.markPartial()
-    if (options.readThrough === true) candidate.#syncParent = this
-    return { cas: candidate, overlay }
+    return { cas: this.#createOverlay(overlay, options), overlay }
   }
 
   /** Underlying overlay store when this CAS was created by `createOverlay` or `createPersistentOverlay`. */
@@ -499,18 +501,23 @@ export class ContentAddressedStore {
    */
   async promoteOverlay(overlay: OverlayBytesStore | PersistentOverlayBytesStore): Promise<number> {
     const pubPrefix = `${this.#prefix}pub/`
-    const mutations = await overlay.mutations()
+    const mutations = await overlay.mutations(pubPrefix)
     let promoted = 0
-    for (const { key, value } of mutations) {
-      if (value === null || !key.startsWith(pubPrefix)) continue
-      const hash = key.slice(pubPrefix.length)
-      if (!/^[0-9a-f]{64}$/u.test(hash)) continue
-      if (await this.#store.get(key) !== null) continue
-      await this.#store.put(key, value)
-      const parts = this.#known.get(hash) ?? new Set<CasPartition>()
-      parts.add('public')
-      this.#known.set(hash, parts)
-      promoted++
+    // Keep parent sweep fencing, integrity checks and cache invalidation on the
+    // same write path as received content. A branch may hold unrelated metadata.
+    for (let i = 0; i < mutations.length; i += 32) {
+      const batch = mutations.slice(i, i + 32).filter(m => m.value !== null && HEX32.test(m.key.slice(pubPrefix.length)))
+      if (!batch.length) continue
+      const stored = await readBytesMany(this.#store, batch.map(m => m.key))
+      const writes: WriteNode[] = []
+      for (const [j, item] of batch.entries()) {
+        if (stored[j] !== null) continue
+        const hash = item.key.slice(pubPrefix.length)
+        const encoded = this.#readBody(item.value!, 'public', hash)!
+        if (hashAgainstExpected(hash, encoded) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
+        writes.push({ hash, encoded, partition: 'public', node: decodeCasNode(encoded), force: true })
+      }
+      if (writes.length) promoted += await this.#persistNodes(writes)
     }
     return promoted
   }
@@ -720,18 +727,34 @@ export class ContentAddressedStore {
 
   get #inBatch(): boolean { return this.#batches.size > 0 }
 
+  #invalidatePresence(): void {
+    this.#known.clear()
+    this.#reading.clear()
+    this.#privateGrants.clear()
+    this.#cache.clear()
+    this.#cacheBytes = 0
+    this.#partial = true
+    this.#readCacheIdentity = {}
+  }
+
   #observeRevision(revision: CasRetentionRevision): void {
-    if (this.#sweepEpoch !== revision.sweep) {
-      // Another store instance may have swept a formerly known node. Cached computation is
-      // still valid, but it is no longer evidence of durable presence in either partition.
-      this.#known.clear()
-      this.#reading.clear()
-      this.#privateGrants.clear()
-      this.#cache.clear()
-      this.#cacheBytes = 0
-      this.#partial = true
+    if (this.#observedSweep === revision.sweep) return
+    this.#observedSweep = revision.sweep
+    this.#sweepEpoch++
+    this.#invalidatePresence()
+  }
+
+  /** Called by a branch while it owns the mutation queue. Even a failed
+   * multi-batch clear can remove nodes, so discard presence on either outcome. */
+  async clearOverlay(): Promise<void> {
+    if (this.#overlayStore === null) throw new Error('CAS_NOT_OVERLAY')
+    await this.looseSettled
+    await this.#writeTail
+    try { await this.#overlayStore.clear() } finally {
+      this.#observedSweep = 0n
+      this.#sweepEpoch++
+      this.#invalidatePresence()
     }
-    this.#sweepEpoch = revision.sweep
   }
 
   /** Persist node bytes and a publication's provisional roots in the same fenced transaction. */
@@ -1498,23 +1521,27 @@ export class ContentAddressedStore {
     for (const hash of hashes) assertHashHex(hash)
     if (compression === 'none') return Promise.all(hashes.map(hash => settle(() => this.getTransferBody(hash, 'none', { links: true }), options)))
     // A small node this store holds in memory is read as `getRaw` reads it; the rest from the store
-    const read = hashes.filter(hash => !this.#transferHeld(hash))
+    const epoch = this.#sweepEpoch
+    const read = [...new Set(hashes.filter(hash => !this.#transferHeld(hash)))]
     const keys = read.map(hash => this.#key('public', hash))
     const stored = new Map<string, Promise<Uint8Array | null>>()
-    const batch = this.#store.getMany !== undefined ? this.#store.getMany(keys) : null
+    const batch = keys.length && this.#store.getMany !== undefined ? this.#store.getMany(keys) : null
     if (batch !== null) {
       const all = batch.then(values => values, () => null)
       read.forEach((hash, index) => stored.set(hash, all.then(values => values === null ? this.#store.get(keys[index]!) : values[index] ?? null)))
     } else {
+      let before: Promise<unknown> = Promise.resolve()
       for (let at = 0; at < read.length; at += TRANSFER_READS_PARALLEL) {
         const window = read.slice(at, at + TRANSFER_READS_PARALLEL)
-        const before = at === 0 ? Promise.resolve() : Promise.allSettled([...stored.values()].slice(-TRANSFER_READS_PARALLEL))
-        for (const hash of window) stored.set(hash, before.then(() => this.#store.get(this.#key('public', hash))))
+        for (const hash of window) stored.set(hash, before.then(() => this.#readStored('public', hash)))
+        before = Promise.allSettled(window.map(hash => stored.get(hash)!))
       }
     }
     for (const value of stored.values()) value.catch(() => {})
     return Promise.all(hashes.map(hash => settle(async () => {
-      const got = stored.has(hash) ? await this.#transferFromStored(hash, await stored.get(hash)!) : await this.#getTransferPublic(hash)
+      const raw = await stored.get(hash)
+      const got = raw === undefined || epoch !== this.#sweepEpoch
+        ? await this.#getTransferPublic(hash) : await this.#transferFromStored(hash, raw)
       return transferOf(got, options.links === true)
     }, options)))
   }
@@ -1527,7 +1554,10 @@ export class ContentAddressedStore {
 
   async #getTransferPublic(hash: string): Promise<Uint8Array | { readonly plain: Uint8Array; readonly body: Uint8Array } | null> {
     if (this.#transferHeld(hash)) return this.getRaw(hash, 'public')
-    return this.#transferFromStored(hash, await this.#store.get(this.#key('public', hash)))
+    const epoch = this.#sweepEpoch
+    const raw = await this.#readStored('public', hash)
+    if (epoch !== this.#sweepEpoch) return this.#getTransferPublic(hash)
+    return this.#transferFromStored(hash, raw)
   }
 
   /** The transfer form of what the store holds under `hash` (`stored`, just read), checked against its hash. */
@@ -1544,7 +1574,7 @@ export class ContentAddressedStore {
     const parts = this.#known.get(hash) ?? new Set<CasPartition>()
     parts.add('public')
     this.#known.set(hash, parts)
-    return { plain, body: stored }
+    return { plain, body: copyBytes(stored) }
   }
 
   hasSync(hash: string, allowedPartition: CasPartition | 'any' = 'any'): boolean {
@@ -1773,9 +1803,10 @@ export class ContentAddressedStore {
           const next = await this.retention.sweep(revision, chunk, { durability: 'relaxed' })
           if (next === null) { retry = true; break }
           this.#reading.clear()
-          this.#sweepEpoch = next.sweep
+          this.#observedSweep = next.sweep
+          this.#sweepEpoch++
           this.#forgetCollected(chunk)
-          if (physical !== this) { physical.#reading.clear(); physical.#sweepEpoch = next.sweep; physical.#forgetCollected(chunk) }
+          if (physical !== this) { physical.#reading.clear(); physical.#observedSweep = next.sweep; physical.#sweepEpoch++; physical.#forgetCollected(chunk) }
           deleted += chunk.length
           revision = next
         }
