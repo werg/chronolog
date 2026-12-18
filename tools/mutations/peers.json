@@ -1,5 +1,13 @@
 [
   {
+    "id": "peers-unbounded-cancelled-nodes",
+    "source": "packages/peer-session/src/log-peer-facts.ts",
+    "find": "this.#owedNodes.size + fresh.length > MAX_NODE_REQUESTS * PEER_NODE_WANT_HASHES",
+    "replace": "fresh.length > MAX_NODE_REQUESTS * PEER_NODE_WANT_HASHES",
+    "suite": "packages/verify/src/log-peer-mesh-scale.test.ts",
+    "test": "bounds unanswered node requests across cancellations and restores capacity on replies"
+  },
+  {
     "id": "peers-ignore-live-public-batch",
     "source": "packages/peer-session/src/log-application.ts",
     "find": "await this.session.ingestPeerFacts(batch.domain, batch.facts)",

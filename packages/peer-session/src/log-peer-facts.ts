@@ -529,7 +529,7 @@ export class PeerFactLink {
   #closed = false
   readonly #bodies = new Map<string, BodyRequest>()
   readonly #nodeAsks = new Set<NodeRequest>()
-  readonly #nodeSlotWaiters: (() => void)[] = []
+  readonly #queuedNodes = new Set<NodeRequest>()
   /** In-flight `node-want` replies still owed by the peer on the ordered lane, by hash. */
   readonly #owedNodes = new Set<string>()
   #bodyBytesSent = 0
@@ -642,62 +642,52 @@ export class PeerFactLink {
   /**
    * Ask the peer for public content nodes: those it gives, each checked against its hash, once it
    * has answered every hash, the link closes, `signal` aborts or it stays silent `timeoutMs`.
-   * Never throws; too many asks at once answer none.
+   * Queue time counts toward the same timeout as the transfer. Never throws.
    */
-  async fetchNodes(hashes: readonly string[], options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {}): Promise<{ hash: string; encoded: Uint8Array }[]> {
+  fetchNodes(hashes: readonly string[], options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {}): Promise<{ hash: string; encoded: Uint8Array }[]> {
     const wanted = [...new Set(hashes)].filter(h => NODE_HASH.test(h)).slice(0, PEER_NODE_WANT_HASHES)
-    const isAborted = (): boolean => options.signal?.aborted === true
-    if (this.#closed || wanted.length === 0 || isAborted()) return []
-    const deadline = (this.#o.now ?? Date.now)() + (options.timeoutMs ?? PEER_BODY_TIMEOUT_MS)
-    const maxOwed = MAX_NODE_REQUESTS * PEER_NODE_WANT_HASHES
-    for (;;) {
-      if (this.#closed || isAborted()) return []
-      const freshCount = wanted.reduce((n, h) => n + (this.#owedNodes.has(h) ? 0 : 1), 0)
-      if (this.#nodeAsks.size < MAX_NODE_REQUESTS && this.#owedNodes.size + freshCount <= maxOwed) break
-      const remaining = deadline - (this.#o.now ?? Date.now)()
-      if (remaining <= 0) return []
-      await new Promise<void>(resolve => {
-        let settled = false
-        const wake = () => {
-          if (settled) return
-          settled = true
-          clearTimeout(timer)
-          options.signal?.removeEventListener('abort', wake)
-          const idx = this.#nodeSlotWaiters.indexOf(wake)
-          if (idx >= 0) this.#nodeSlotWaiters.splice(idx, 1)
-          resolve()
-        }
-        const timer = setTimeout(wake, remaining)
-        ;(timer as { unref?: () => void }).unref?.()
-        options.signal?.addEventListener('abort', wake, { once: true })
-        this.#nodeSlotWaiters.push(wake)
-      })
-    }
-    if (this.#closed || isAborted()) return []
-    const fresh = wanted.filter(h => !this.#owedNodes.has(h))
-    const remainingMs = Math.max(1, deadline - (this.#o.now ?? Date.now)())
+    if (this.#closed || wanted.length === 0 || options.signal?.aborted === true) return Promise.resolve([])
     return new Promise(resolve => {
       const request: NodeRequest = { left: new Set(wanted), got: [], finish: () => {} }
-      let done = false
-      const timer = setTimeout(() => request.finish(), remainingMs)
+      const cancel = () => {
+        request.finish()
+        this.#drainNodeQueue()
+      }
+      const timer = setTimeout(cancel, options.timeoutMs ?? PEER_BODY_TIMEOUT_MS)
       ;(timer as { unref?: () => void }).unref?.()
-      const abort = () => request.finish()
-      options.signal?.addEventListener('abort', abort, { once: true })
+      options.signal?.addEventListener('abort', cancel, { once: true })
       request.finish = () => {
-        if (done) return
-        done = true
         clearTimeout(timer)
-        options.signal?.removeEventListener('abort', abort)
+        options.signal?.removeEventListener('abort', cancel)
+        this.#queuedNodes.delete(request)
         this.#nodeAsks.delete(request)
-        this.#nodeSlotWaiters.shift()?.()
         resolve(request.got)
       }
-      this.#nodeAsks.add(request)
-      if (fresh.length > 0) {
-        for (const h of fresh) this.#owedNodes.add(h)
-        this.#send({ v: 2, t: 'node-want', hashes: fresh })
-      }
+      if (!this.#startNodeAsk(request)) this.#queuedNodes.add(request)
     })
+  }
+
+  #startNodeAsk(request: NodeRequest): boolean {
+    if (this.#nodeAsks.size >= MAX_NODE_REQUESTS) return false
+    // A cancelled caller releases its waiter, but the ordered reply can still arrive.
+    // Count only new hashes so demand reads can join prefetches even at capacity.
+    const fresh = [...request.left].filter(h => !this.#owedNodes.has(h))
+    if (this.#owedNodes.size + fresh.length > MAX_NODE_REQUESTS * PEER_NODE_WANT_HASHES) return false
+    this.#nodeAsks.add(request)
+    if (fresh.length > 0) {
+      for (const h of fresh) this.#owedNodes.add(h)
+      this.#send({ v: 2, t: 'node-want', hashes: fresh })
+    }
+    return true
+  }
+
+  #drainNodeQueue(): void {
+    if (this.#closed) return
+    // A single late batch may free space for many smaller reads.
+    for (const request of this.#queuedNodes) {
+      if (this.#nodeAsks.size >= MAX_NODE_REQUESTS) break
+      if (this.#startNodeAsk(request)) this.#queuedNodes.delete(request)
+    }
   }
 
   #remainingBudget(): number {
@@ -756,14 +746,12 @@ export class PeerFactLink {
         if (request.left.size === 0) request.finish()
       }
     }
-    if (this.#nodeSlotWaiters.length > 0 && this.#nodeAsks.size < MAX_NODE_REQUESTS) {
-      this.#nodeSlotWaiters.shift()?.()
-    }
+    this.#drainNodeQueue()
   }
 
   #endBodies(): void {
     this.#owedNodes.clear()
-    for (const wake of this.#nodeSlotWaiters.splice(0)) wake()
+    for (const request of this.#queuedNodes) request.finish()
     for (const request of [...this.#nodeAsks]) request.finish()
     const requests = [...this.#bodies.values()]
     this.#bodies.clear()

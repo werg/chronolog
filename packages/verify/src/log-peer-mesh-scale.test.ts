@@ -28,3 +28,36 @@ describe('the peer mesh of twelve members', () => {
   }, 240_000)
 
 })
+
+it('bounds unanswered node requests across cancellations and restores capacity on replies', async () => {
+  const { PeerFactLink, memoryFrameLanePair, encodePeerFactMessage, PEER_NODE_WANT_HASHES } =
+    await import('../../peer-session/src/log-peer-facts.js')
+  const page = await meshPage(2, { mesh: false })
+  const [lane, remote] = memoryFrameLanePair()
+  const stop = new AbortController()
+  const link = new PeerFactLink({
+    session: page.apps[0]!.session, lane, peerMayRead: () => true, selfReads: () => true,
+    initiator: false, signal: stop.signal, peerKey: page.apps[1]!.identity.publicKeyHex,
+  })
+  const batch = (n: number) => Array.from({ length: PEER_NODE_WANT_HASHES }, (_, i) =>
+    (n * PEER_NODE_WANT_HASHES + i).toString(16).padStart(64, '0'))
+  link.start()
+  try {
+    for (let i = 0; i < 33; i++) {
+      const cancel = new AbortController()
+      const answer = link.fetchNodes(batch(i), { signal: cancel.signal })
+      cancel.abort()
+      expect(await answer).toEqual([])
+    }
+    await expect.poll(() => link.stats.sentMessages).toBeGreaterThanOrEqual(32)
+    expect(link.stats.sentMessages).toBe(32)
+    const joined = link.fetchNodes(batch(0))
+    const refill = batch(33).slice(0, 4)
+    const queued = refill.map(hash => link.fetchNodes([hash]))
+    await remote.send(encodePeerFactMessage({ v: 2, t: 'node-none', hashes: batch(0) }))
+    expect(await joined).toEqual([])
+    await expect.poll(() => link.stats.sentMessages).toBe(36)
+    await remote.send(encodePeerFactMessage({ v: 2, t: 'node-none', hashes: refill }))
+    expect(await Promise.all(queued)).toEqual([[], [], [], []])
+  } finally { stop.abort() }
+})
