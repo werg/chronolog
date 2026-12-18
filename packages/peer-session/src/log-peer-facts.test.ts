@@ -277,3 +277,33 @@ it('aborting or overlapping fetchNodes does not violate the link when honest rep
     await expect.poll(() => violations, { timeout: 2000 }).toEqual(['PEER_FACT_NODE_UNASKED'])
   } finally { stop.abort() }
 })
+
+it('queues concurrent fetchNodes calls past the per-link concurrency cap instead of dropping them', async () => {
+  const page = await meshPage(2, { mesh: false })
+  const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
+  const [left, right] = memoryFrameLanePair()
+  const stop = new AbortController()
+  const violations: string[] = []
+  const opts = { peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, onViolation: (e: Error) => { violations.push(e.message) } }
+  const server = new PeerFactLink({ ...opts, session: a.session, lane: left })
+  const client = new PeerFactLink({ ...opts, session: b.session, lane: right })
+  const { encodeCasNode, hashCasNode } = await import('@chronolog/records')
+  const items = Array.from({ length: 40 }, (_, i) => {
+    const encoded = encodeCasNode(new Uint8Array([i, i ^ 0x55, 0xaa]))
+    return { hash: hashCasNode(encoded), encoded }
+  })
+  const byHash = new Map(items.map(it => [it.hash, it.encoded]))
+  vi.spyOn(a.session, 'peerContentNode').mockImplementation(async id => {
+    await new Promise(r => setTimeout(r, 2))
+    return byHash.get(id) ?? null
+  })
+  server.start()
+  client.start()
+  try {
+    const results = await Promise.all(items.map(it => client.fetchNodes([it.hash], { timeoutMs: 5000 })))
+    for (let i = 0; i < items.length; i++) {
+      expect(results[i]).toEqual([items[i]])
+    }
+    expect(violations).toEqual([])
+  } finally { stop.abort() }
+})

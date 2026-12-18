@@ -2770,8 +2770,10 @@ export class LogSession {
         }
       }
       if (missing.size > 0) {
-        // The host lacks them, is down, or sent other bytes: ask the peers and other sources
-        const taken = fallback ? await this.#contentFromSources(cas, [...missing].sort(), progress?.signal, askedPeersFirst) : []
+        // The host lacks them, is down, or sent other bytes: ask the peers and other sources.
+        // Even if peers were queried first, re-asking peers after a host round trip catches nodes
+        // that finished flushing on a peer while the host query was in flight.
+        const taken = fallback ? await this.#contentFromSources(cas, [...missing].sort(), progress?.signal, false) : []
         if (!askedPeersFirst && hostError === null && state.refused === null && taken.length > 0 && this.#hasPeerNodes()) {
           // Host reported absent while a peer held the nodes (e.g. peer's R2 upload still in flight):
           // prefer direct peer transfer for the next few seconds so subsequent rounds skip host-absent RTTs.
@@ -2783,6 +2785,46 @@ export class LogSession {
           seen.add(n.hash)
           missing.delete(n.hash)
           nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
+        }
+        // When a demand read misses at both host (absent, no host error) and linked peers, a peer
+        // may still be finishing a background R2 upload for a fact it just pushed over WebRTC.
+        // Retry briefly (peers + host) before failing with CONTENT_MISSING.
+        if (missing.size > 0 && !isIdle && progress?.bestEffort !== true && hostError === null && state.refused === null && this.#hasPeerNodes()) {
+          for (const waitMs of [250, 750]) {
+            if (missing.size === 0) break
+            await new Promise<void>((resolve, reject) => {
+              if (progress?.signal?.aborted) { reject(progress.signal.reason ?? new DOMException('Aborted', 'AbortError')); return }
+              const onAbort = () => { clearTimeout(timer); reject(progress?.signal?.reason ?? new DOMException('Aborted', 'AbortError')) }
+              const timer = setTimeout(() => { progress?.signal?.removeEventListener('abort', onAbort); resolve() }, waitMs)
+              ;(timer as { unref?: () => void }).unref?.()
+              progress?.signal?.addEventListener('abort', onAbort, { once: true })
+            })
+            const retryHashes = [...missing].sort()
+            const peerRetry = await this.#contentFromSources(cas, retryHashes, progress?.signal, false)
+            for (const n of peerRetry) {
+              if (answered.has(n.hash)) continue
+              answered.add(n.hash)
+              seen.add(n.hash)
+              missing.delete(n.hash)
+              nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
+            }
+            if (missing.size > 0) {
+              const hostRetry = await this.#getContentOnce([...missing].sort(), false, false, progress?.signal).catch(() => null)
+              if (hostRetry !== null && hostRetry.nodes.length > 0) {
+                const inflate = { inflated: 0 }
+                const plain = await plainCasTransferBodies(hostRetry.nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536, inflate)
+                for (let i = 0; i < hostRetry.nodes.length; i++) {
+                  const h = hostRetry.nodes[i]!.hash
+                  const bytes = plain[i]!
+                  if (!missing.has(h) || answered.has(h) || !casNodeNamed(h, bytes)) continue
+                  answered.add(h)
+                  seen.add(h)
+                  missing.delete(h)
+                  nodes.push({ hash: h, bytes, partition: 'public' as const })
+                }
+              }
+            }
+          }
         }
         if (missing.size > 0 && progress?.bestEffort !== true) {
           // Set by the workers above, which flow analysis does not see
