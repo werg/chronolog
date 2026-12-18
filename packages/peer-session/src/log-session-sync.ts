@@ -46,6 +46,7 @@ export interface LogSessionSyncAccess {
     | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }
   >
   noteHostHolds(hashes: readonly string[]): void
+  clearHostHolds(): void
   obtainGroupKey(group: string, epoch: number): Promise<Uint8Array | null>
   pullAuthority(): Promise<number>
   readonly authorityView: LogAuthorityView | null
@@ -137,17 +138,30 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
                 items: submitItems,
                 content: prepared.request,
               })
-              session.noteHostHolds(prepared.hashes)
+              if (results.some(r => !r.ok && r.code === 'CONTENT_UNAVAILABLE')) {
+                // Optimistic `#hostHolds` missed an unheld subtree (e.g. host reset); clear and republish cleanly.
+                session.clearHostHolds()
+                await session.publishDeclaredContent(chunkFacts)
+                results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+              } else {
+                session.noteHostHolds(prepared.hashes)
+              }
             } catch (err) {
               // If inline content fails (e.g. clock skew on put_content or a refused root in a
               // multi-fact batch), fall back to standard per-root publishDeclaredContent + submitEntries.
               if ((err as { status?: unknown } | null)?.status === 429) throw err
+              session.clearHostHolds()
               await session.publishDeclaredContent(chunkFacts)
               results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
             }
           } else {
             if (prepared.kind === 'separate') await session.publishDeclaredContent(chunkFacts)
             results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+            if (prepared.kind === 'none' && results.some(r => !r.ok && r.code === 'CONTENT_UNAVAILABLE')) {
+              session.clearHostHolds()
+              await session.publishDeclaredContent(chunkFacts)
+              results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+            }
           }
           // Items the service wants under a newer epoch: open that key once, rewrap the SAME signed
           // facts and send them again as one batch

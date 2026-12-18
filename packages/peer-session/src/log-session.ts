@@ -3032,7 +3032,12 @@ export class LogSession {
       // request is ever in flight when preempted.
       const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(!idle && signal !== undefined ? { signal } : {}) }
       if (idle) this.#idleRequests.add(options)
-      const request = host.getContent(this.logId, fresh, options)
+      const request = host.getContent(this.logId, fresh, options).then(answer => {
+        for (const n of answer.nodes) {
+          if (n.partition === 'public') this.#hostHolds.add(n.hash)
+        }
+        return answer
+      })
       own = request
       for (const h of fresh) this.#contentInFlight.set(h, request)
       const done = () => { for (const h of fresh) if (this.#contentInFlight.get(h) === request) this.#contentInFlight.delete(h) }
@@ -3050,6 +3055,11 @@ export class LogSession {
   }
 
   readonly #publishingRoots = new Map<string, Promise<number>>()
+
+  /** Record public CAS hashes already confirmed held whole by the host (e.g. from `holdsContent`). */
+  noteHostHolds(hashes: Iterable<string>): void {
+    for (const h of hashes) this.#hostHolds.add(h)
+  }
 
   /** Put public content (each root and everything it links) on the host for the log. */
   async publishContent(roots: readonly string[]): Promise<number> {
@@ -3228,32 +3238,67 @@ export class LogSession {
   async bindTopics(list: readonly BindTopicParams[]): Promise<BindTopicResult[]> {
     this.#assertOpen()
     for (const params of list) assertBindConfig(params)
-    const bindings = this.#authorityView?.latest().registers.bindings
+    const view = this.#authorityView
+    const bindings = view?.latest().registers.bindings
     const results: (BindTopicResult | undefined)[] = list.map(() => undefined)
-    const fresh: number[] = []
+    type PendingBind =
+      | { readonly kind: 'bind'; readonly index: number; readonly assertion: AuthorityAssertion; readonly hashes: readonly string[] }
+      | { readonly kind: 'rebind'; readonly index: number; readonly assertion: AuthorityAssertion; readonly hashes: readonly string[]; readonly programHash: string }
+    const pending: PendingBind[] = []
     for (const [i, params] of list.entries()) {
       const bound = bindings?.get(params.topic)
       if (bound !== undefined && bound.domain === params.domain) {
-        const { domain: _domain, ...rebind } = params
-        results[i] = await this.rebindTopic(rebind)
+        const program = {
+          module: params.module,
+          exportName: params.exportName ?? 'default',
+          imports: params.imports ?? {},
+          builtins: params.builtins ?? {},
+          ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
+          interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
+        }
+        const interpreterRef = this.#resolveRegistry(program.interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? ''
+        const programHash = bindingProgramHash({ ...program, interpreterRef })
+        const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
+        const mayNoOp = view !== null && view.can(this.identity.publicKeyHex, 'bind', `topic:${params.topic}`, Number.MAX_SAFE_INTEGER) &&
+          !view.isSealed('bind', params.topic, Number.MAX_SAFE_INTEGER)
+        if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState)) {
+          results[i] = { ok: true, submitted: false, programHash }
+          continue
+        }
+        pending.push({
+          kind: 'rebind',
+          index: i,
+          assertion: { relation: 'rebind', topic: params.topic, ...program, ...initialState, from: { programHash: bound.programHash, revision: bound.revision } },
+          hashes: contentResourceHashes([program.module, program.imports, program.config ?? null]),
+          programHash,
+        })
       } else {
-        fresh.push(i)
+        pending.push({
+          kind: 'bind',
+          index: i,
+          assertion: bindAssertion(params),
+          hashes: bindContent(params),
+        })
       }
     }
-    if (fresh.length > 0) {
-      if (this.host) await this.publishContent([...new Set(fresh.flatMap(i => bindContent(list[i]!)))])
+    if (pending.length > 0) {
+      if (this.host) await this.publishContent([...new Set(pending.flatMap(item => item.hashes))])
       // Facts within a request body: half of it for the assertions leaves room for the signature
-      const groups: number[][] = []
+      const groups: PendingBind[][] = []
       let bytes = 0
-      for (const i of fresh) {
-        const size = encodeLogWire(bindAssertion(list[i]!)).length
+      for (const item of pending) {
+        const size = encodeLogWire(item.assertion).length
         if (groups.length === 0 || bytes + size > LOG_BATCH_BYTES / 2) { groups.push([]); bytes = 0 }
-        groups.at(-1)!.push(i)
+        groups.at(-1)!.push(item)
         bytes += size
       }
       for (const group of groups) {
-        const res = await this.submitAuthority(group.map(i => bindAssertion(list[i]!)))
-        for (const i of group) results[i] = res
+        const res = await this.submitAuthority(group.map(item => item.assertion))
+        for (const item of group) {
+          results[item.index] = item.kind === 'rebind' && res.ok
+            ? { ok: true, submitted: true, programHash: item.programHash, factId: res.factId }
+            : res
+        }
       }
     }
     return results as BindTopicResult[]
@@ -7690,6 +7735,7 @@ export class LogSession {
       publishDeclaredContent: (...args) => this.#publishDeclaredContent(...args),
       prepareInlineDeclaredContent: facts => this.#prepareInlineDeclaredContent(facts),
       noteHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
+      clearHostHolds: () => { this.#hostHolds.clear() },
       obtainGroupKey: (...args) => this.#obtainGroupKey(...args),
       pullAuthority: (...args) => this.#pullAuthority(...args),
       get authorityView() { return session.#authorityView },

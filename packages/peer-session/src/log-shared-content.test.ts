@@ -661,3 +661,38 @@ it('holdsContent checks sharedContent before casStore to avoid per-key R2 miss I
   expect(res.held).toEqual([img.root, img.nano])
   expect(casReads).toEqual([])
 })
+
+it('bindTopics batches multiple rebinds into a single submitAuthorityFact', async () => {
+  const baseHost = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  let authorityCalls = 0
+  const spyHost = new Proxy(baseHost, {
+    get(target, prop, receiver) {
+      if (prop === 'submitAuthorityFact') {
+        return (...args: Parameters<LogService['submitAuthorityFact']>) => {
+          authorityCalls += 1
+          return target.submitAuthorityFact(...args)
+        }
+      }
+      const val = Reflect.get(target, prop, receiver) as unknown
+      return typeof val === 'function' ? val.bind(target) : val
+    },
+  })
+  const owner = createLogIdentity()
+  const genesis = await page(spyHost, owner)
+  const dev = await device(spyHost, genesis, owner, traffic())
+  const modV1 = await dev.cas.put(utf8('export default { reduce(s){return {ok:true,state:(s??0)+1}}, query(s){return s} }'), [], 'public')
+  const modV2 = await dev.cas.put(utf8('export default { reduce(s){return {ok:true,state:(s??0)+2}}, query(s){return s} }'), [], 'public')
+  await dev.session.bindTopics([
+    { domain: 'os', topic: 'a', module: `cas:sha256-${modV1}`, initialState: 0 },
+    { domain: 'os', topic: 'b', module: `cas:sha256-${modV1}`, initialState: 0 },
+    { domain: 'os', topic: 'c', module: `cas:sha256-${modV1}`, initialState: 0 },
+  ])
+  authorityCalls = 0
+  const rebound = await dev.session.bindTopics([
+    { domain: 'os', topic: 'a', module: `cas:sha256-${modV2}` },
+    { domain: 'os', topic: 'b', module: `cas:sha256-${modV2}` },
+    { domain: 'os', topic: 'c', module: `cas:sha256-${modV2}` },
+  ])
+  expect(rebound.every(r => r.ok)).toBe(true)
+  expect(authorityCalls).toBe(1)
+})
