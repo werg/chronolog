@@ -385,7 +385,7 @@ export interface ReducerInvocationInput {
    * nested invocations never inherit it.
    */
   readonly derive?: DeriveHost | undefined
-  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>>
+  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean; readonly imports?: Readonly<Record<string, string>> }>>
   readonly moduleSpecifier: string
   /** When true, module resolution forbids fallback to ambient `$reducers.imports`. */
   readonly closedImports?: boolean
@@ -1287,7 +1287,7 @@ export class QuickJsSandbox {
     const nestedPublicOnly = input.publicOnly || (input.casPartition !== 'public' && nestedPartition === 'public')
     const nestedInput: ReducerInvocationInput = {
       executionEnvironment: input.executionEnvironment,
-      imports: input.imports,
+      imports: binding.imports ?? input.imports,
       builtins: input.builtins,
       ...(input.topicBindings === undefined ? {} : { topicBindings: input.topicBindings }),
       moduleSpecifier: binding.module,

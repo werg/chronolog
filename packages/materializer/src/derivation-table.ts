@@ -1411,7 +1411,7 @@ export class DerivationTable implements DeriveHost {
       const binding = view.topicBindings?.[topicName]
       if (binding === undefined) return { value: topicState }
       const res = await this.#options.sandbox.invoke({
-        imports: view.imports,
+        imports: binding.imports ?? view.imports,
         ...(view.topicBindings !== undefined ? { topicBindings: view.topicBindings } : {}),
         builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
         moduleSpecifier: binding.module,

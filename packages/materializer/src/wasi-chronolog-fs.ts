@@ -566,7 +566,15 @@ export class ChronologFs {
   #dbSchema(topic: string): Record<string, JsonValue> | null {
     if (this.#dbSchemaCache.has(topic)) return this.#dbSchemaCache.get(topic) ?? null
     const val = this.#askValue(topic, { query: 'schema', arguments: {} })
-    const out = isRecord(val) && ('dbRoot' in val || 'schemaVersion' in val) ? val : null
+    let out: Record<string, JsonValue> | null = isRecord(val) && ('dbRoot' in val || 'schemaVersion' in val) ? val : null
+    // A newly bound SQL topic before its first table may return null raw state; still expose an
+    // empty schema so `/db/exec` and `/db/main.sqlite` are available to initialize the database!
+    if (out === null && (topic === 'db' || topic === 'sql' || topic.startsWith('db/') || topic.startsWith('sql/'))) {
+      const topics = this.#listTopics()
+      if (topics.includes(topic) || this.#host.canWrite(topic)) {
+        out = { dbRoot: null, schemaVersion: 0, policies: {}, tables: [], objects: [] }
+      }
+    }
     this.#dbSchemaCache.set(topic, out)
     return out
   }
@@ -622,7 +630,7 @@ export class ChronologFs {
     }
     if (rest === '/audit.jsonl') {
       const val = this.#askValue(topic, { query: 'audit', arguments: { limit: 200 } })
-      const entries = isRecord(val) && Array.isArray(val.entries) ? val.entries : []
+      const entries = isRecord(val) && Array.isArray(val.audit) ? val.audit : (isRecord(val) && Array.isArray(val.entries) ? val.entries : [])
       const bytes = utf8(entries.map(e => JSON.stringify(e)).join('\n') + (entries.length ? '\n' : ''))
       return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
     }

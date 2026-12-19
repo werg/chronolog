@@ -205,12 +205,17 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   const builtins = Object.keys(binding.builtins).length > 0 ? binding.builtins : DEFAULT_PROGRAM_BUILTINS
   const topicBindings = (programs: ReadonlyMap<string, string>) => {
     if (options.bindingOf === undefined) return undefined
-    const out: Record<string, { module: string; export: string; config?: JsonValue }> = {}
+    const out: Record<string, { module: string; export: string; config?: JsonValue; imports?: Readonly<Record<string, string>> }> = {}
+    const selfImportsJson = JSON.stringify(binding.imports)
     for (const [topic, hash] of programs) {
       const b = options.bindingOf(hash, binding.domain)
-      // A nested program resolves through this binding's import map: only same-map bindings nest
-      if (b !== undefined && (b.imports === binding.imports || JSON.stringify(b.imports) === JSON.stringify(binding.imports))) {
-        out[topic] = { module: b.module, export: b.exportName, ...(b.config !== undefined ? { config: b.config as JsonValue } : {}) }
+      if (b === undefined) continue
+      const sameImports = b.imports === binding.imports || JSON.stringify(b.imports) === selfImportsJson
+      out[topic] = {
+        module: b.module,
+        export: b.exportName,
+        ...(b.config !== undefined ? { config: b.config as JsonValue } : {}),
+        ...(!sameImports ? { imports: b.imports } : {}),
       }
     }
     return out

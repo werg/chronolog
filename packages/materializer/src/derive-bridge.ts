@@ -134,7 +134,7 @@ export function deriveKeys(request: DeriveRequest, limits: DeriveDescriptorLimit
  */
 export interface DeriveView {
   readonly topics: Readonly<Record<string, JsonValue>>
-  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean }>> | undefined
+  readonly topicBindings?: Readonly<Record<string, { readonly module: string; readonly export?: string; readonly config?: JsonValue; readonly closedImports?: boolean; readonly imports?: Readonly<Record<string, string>> }>> | undefined
   readonly imports: Readonly<Record<string, string>>
 }
 
