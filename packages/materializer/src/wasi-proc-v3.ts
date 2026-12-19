@@ -35,8 +35,9 @@ import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWa
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
-import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
+import { CHRONOLOG_DEVICE, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
+import { dispatchChronologDevice, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE } from './wasi-vfs-router.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -157,8 +158,6 @@ export interface WasiProcV3JetInput {
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 const HEX64_RE = /^[0-9a-f]{64}$/u
 const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
-const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
-const SOURCE_TOPIC_RE = /^source(\/[A-Za-z0-9_.-]+)?$/u
 const MAX_SPAWN_DEPTH = 16
 const MAX_SPAWN_COUNT = 128
 /** A run's stdout or stderr past this refuses it (`wasi:output_too_large`). */
@@ -757,20 +756,7 @@ interface OverlayNode {
   phase?: number
 }
 
-function normPath(raw: string): string | null {
-  if (typeof raw !== 'string' || raw.includes('\0')) return null
-  const parts: string[] = []
-  for (const seg of raw.split('/')) {
-    if (seg === '' || seg === '.') continue
-    if (seg === '..') {
-      if (parts.length > 0) parts.pop()
-      continue
-    }
-    if (seg.length > 255) return null
-    parts.push(seg)
-  }
-  return '/' + parts.join('/')
-}
+const normPath = (raw: string): string | null => normalizePosixPath(raw)
 
 function parentOf(p: string): string {
   if (p === '/') return '/'
@@ -870,6 +856,10 @@ export class DemandVfs {
 
   setChronologFs(fs: ChronologFs | null): void {
     this.#chronologFs = fs
+  }
+
+  get chronologFs(): ChronologFs | null {
+    return this.#chronologFs
   }
 
   flushChronologWrites(blobs: Uint8Array[]): void {
@@ -1654,42 +1644,17 @@ function runSingleWasmInstance(
     return askSharedTopic(shared, topic, query)
   }
   // A `/dev/chronolog` request makes the call its import makes, at the same charge.
+  // One-shot runs omit `handleHttp` / `handleLink` (no `await_http` or file linking).
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
     chargeHost(req.bytes)
-    // A one-shot run is a function of its inputs: it has no `await_http`, so no HTTP either. Nor
-    // does it link files: its output names each file it writes.
-    if (req.call === 'http' || req.call === 'link') return { error: 'chronolog:unavailable' }
-    if (req.call === 'topic_write') {
-      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
-      const body = req.request as Record<string, JsonValue>
-      if (typeof body.command !== 'string' || !body.command) return { error: 'chronolog:invalid_request' }
-      ;(shared.stagedWrites[req.topic] ??= []).push({ command: body.command, arguments: body.arguments ?? {} })
-      return { value: null }
-    }
-    if (req.call === 'source_push') {
-      if (!SOURCE_TOPIC_RE.test(req.topic)) return { error: 'source:invalid_topic' }
-      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
-      const body = req.request as Record<string, JsonValue>
-      const action = typeof body.action === 'string' && body.action.length > 0 ? body.action : 'push'
-      const args = body.arguments !== undefined ? body.arguments : body
-      ;(shared.stagedWrites[req.topic] ??= []).push({ command: action, arguments: args })
-      return { value: null }
-    }
-    if (req.call === 'source_query') {
-      if (!SOURCE_TOPIC_RE.test(req.topic)) return { error: 'source:invalid_topic' }
-      const ans = askTopic(req.topic, req.request)
-      if (ans.error === 'PROC_LOG_QUERY_DISABLED') return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
-      return ans.error !== undefined ? { error: ans.error } : { value: ans.value ?? null }
-    }
-    if (!SQL_TOPIC_RE.test(req.topic) && req.call !== 'log_query') return { error: 'db:invalid_topic' }
-    if (req.call === 'sql_exec') {
-      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
-      ;(shared.stagedWrites[req.topic] ??= []).push({ command: 'exec', arguments: req.request })
-      return { value: null }
-    }
-    const ans = askTopic(req.topic, req.call === 'sql_query' ? sqlTopicQuery(req.request as { sql?: string }) : req.request)
-    if (ans.error === 'PROC_LOG_QUERY_DISABLED') return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
-    return ans.error !== undefined ? { error: ans.error } : { value: ans.value ?? null }
+    return dispatchChronologDevice(req, {
+      askTopic,
+      canWrite: topic => shared.writesAllowed.has(topic),
+      stageWrite: (topic, command, args) => {
+        ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
+        return null
+      },
+    }) as ChronologDeviceAnswer
   }
 
   const envList = Object.entries({ PWD: invocation.cwd, ...invocation.env })
@@ -2077,6 +2042,19 @@ function runSingleWasmInstance(
       const excl = (oflags & 4) !== 0
       const trunc = (oflags & 8) !== 0
       const append = (fdflags & 1) !== 0
+      const cfs = shared.vfs.chronologFs
+      if (cfs !== null && ChronologFs.split(full) !== null) {
+        const opened = openChronologVirtualPath(cfs, full, oflags)
+        if (!opened.ok) return opened.errno
+        nextFd = fd + 1
+        fds.set(fd, {
+          kind: opened.kind, path: full, writable: opened.writable, append, offset: 0, data: opened.data,
+          ...(opened.reader === undefined ? {} : { reader: opened.reader }),
+          ...(opened.control ? { control: true } : {}),
+        })
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return ERRNO_SUCCESS
+      }
       let st = shared.vfs.stat(full)
       if (st !== null && creat && excl) return ERRNO_EXIST
       if (st === null) {

@@ -84,7 +84,7 @@ export interface CommandOutcomeRecord {
 export type MaybePromise<T> = T | Promise<T>
 
 interface TopicTrial {
-  readonly topic: string
+  readonly topics: readonly string[]
   readonly reads: Set<string>
   heads: boolean
   commit?: () => void
@@ -858,21 +858,31 @@ export class DomainFoldEngine {
     return null
   }
 
-  // Only already-bound, independent command targets enter a window. An
-  // assumption, import, upgrade, dynamic binding or multi-command fact is a
-  // barrier. Bound the outstanding snapshots independently of the log length.
+  // Already-bound, independent command facts (single-part AND multi-part, e.g. `os/desktop` + `vfs`)
+  // enter a speculative parallel window as long as their write target sets are disjoint. An
+  // assumption, import, upgrade, or dynamic binding is a barrier. Bound outstanding snapshots to 8.
   #window(facts: readonly SignedFact[], at: number, fuel: number): TopicTrial[] {
     const trials: TopicTrial[] = []
-    for (let i = at; i < facts.length && trials.length < 4; i++) {
+    const claimed = new Set<string>()
+    for (let i = at; i < facts.length && trials.length < 8; i++) {
       if (fuel + (trials.length + 1) * this.#costSchedule.perFactMaxFuel > this.#costSchedule.perStatementMaxFuel) break
       const f = facts[i]!
-      if (f.assumes?.length || f.parts.length !== 1) break
-      const part = f.parts[0]!
-      if (part?.kind !== 'command') break
-      const topic = part.topic
-      const hash = this.#bindings.get(topic)
-      if (!hash || !this.topics.has(topic) || this.#programs.get(hash)?.parallel !== true || trials.some(t => t.topic === topic)) break
-      trials.push({ topic, reads: new Set(), heads: false })
+      if (f.assumes?.length || f.parts.length === 0) break
+      const factTopics: string[] = []
+      let ok = true
+      for (const part of f.parts) {
+        if (part.kind !== 'command') { ok = false; break }
+        const topic = part.topic
+        const hash = this.#bindings.get(topic)
+        if (!hash || !this.topics.has(topic) || this.#programs.get(hash)?.parallel !== true || claimed.has(topic)) {
+          ok = false
+          break
+        }
+        if (!factTopics.includes(topic)) factTopics.push(topic)
+      }
+      if (!ok || factTopics.length === 0) break
+      for (const t of factTopics) claimed.add(t)
+      trials.push({ topics: factTopics, reads: new Set(), heads: false })
     }
     return trials
   }
@@ -903,10 +913,15 @@ export class DomainFoldEngine {
                 const retry = await this.#applyBatch({ ...params, facts: [fact], statementFuelUsed }, undefined, true)
                 statementFuelUsed = retry.statementFuelUsed
                 outcomes.push(...retry.outcomes)
-                if (retry.outcomes.some(o => o.status === 'accepted' || o.status === 'yielded')) changed.add(task.topic)
+                if (retry.outcomes.some(o => o.status === 'accepted' || o.status === 'yielded')) {
+                  for (const t of task.topics) changed.add(t)
+                }
               } else {
                 if (result.status === 'rejected') throw result.reason
-                if (task.commit) { task.commit(); changed.add(task.topic) }
+                if (task.commit) {
+                  task.commit()
+                  for (const t of task.topics) changed.add(t)
+                }
                 for (const rec of result.value.outcomes) {
                   this.#outcomes.set(`${rec.factId}:${rec.partIndex}`, rec)
                   outcomes.push(rec)

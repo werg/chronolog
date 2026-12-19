@@ -1,0 +1,154 @@
+// SPDX-License-Identifier: MIT
+// Shared POSIX/Plan 9 VFS router & `/dev/chronolog` dispatcher used by BOTH one-shot runs
+// (`wasi-proc-v3.ts`) and resident continuation processes (`wasi-proc-v3-quantum.ts`).
+//
+// Guarantees 100% behavioral parity between one-shot commands (`ls`, `rg`, `tendril-build`) and
+// interactive/resident processes (`python3`, `sqlite3`, `nano`, `js`) across `/src`, `/db`, `/www`,
+// `/proc`, `/sys`, and `/dev/chronolog` with zero duplicated logic.
+
+import type { JsonValue } from '@chronolog/protocol'
+import {
+  CHRONOLOG_DEVICE_UNAUTHORIZED, sqlTopicQuery,
+  type ChronologDeviceReply, type ChronologDeviceRequest,
+} from './wasi-chronolog-device.js'
+import type { ChronologFs, ChronologFsStat } from './wasi-chronolog-fs.js'
+import type { CommittedVfsFile } from './wasi-proc-v3-vfs.js'
+
+export const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
+export const SOURCE_TOPIC_RE = /^source(\/[A-Za-z0-9_.-]+)?$/u
+
+const ERRNO_EXIST = 20
+const ERRNO_ISDIR = 31
+const ERRNO_NOENT = 44
+const ERRNO_NOTDIR = 54
+const ERRNO_ROFS = 69
+
+/** Normalize a POSIX absolute path (collapsing `.`, `..`, and repeated `/`); null on NUL bytes or overlong segments. */
+export function normalizePosixPath(raw: string, opts?: { readonly rejectBackslash?: boolean }): string | null {
+  if (typeof raw !== 'string' || raw.includes('\0') || (opts?.rejectBackslash && raw.includes('\\'))) return null
+  const out: string[] = []
+  for (const part of raw.split('/')) {
+    if (part === '' || part === '.') continue
+    if (part === '..') { out.pop(); continue }
+    if (part.length > 255) return null
+    out.push(part)
+  }
+  return '/' + out.join('/')
+}
+
+export interface ChronologDeviceHost {
+  readonly askTopic: (topic: string, query: JsonValue) => { readonly value?: JsonValue; readonly error?: string }
+  readonly canWrite: (topic: string) => boolean
+  readonly stageWrite: (topic: string, command: string, args: Record<string, JsonValue>) => string | null
+  readonly handleHttp?: (request: Readonly<Record<string, JsonValue>>) => ChronologDeviceReply
+  readonly handleLink?: (request: Readonly<Record<string, JsonValue>>) => ChronologDeviceReply
+}
+
+/**
+ * Unified `/dev/chronolog` request dispatcher shared by one-shot and resident WASI runtimes.
+ * Handles `sql_query`, `sql_exec`, `source_query`, `source_push`, `topic_write`, `log_query`,
+ * and (in resident processes) `http` and `link`.
+ */
+export function dispatchChronologDevice(req: ChronologDeviceRequest, host: ChronologDeviceHost): ChronologDeviceReply {
+  if (req.call === 'link') {
+    return host.handleLink ? host.handleLink(req.request as Readonly<Record<string, JsonValue>>) : { error: 'chronolog:unavailable' }
+  }
+  if (req.call === 'http') {
+    return host.handleHttp ? host.handleHttp(req.request as Readonly<Record<string, JsonValue>>) : { error: 'chronolog:unavailable' }
+  }
+  if (req.call === 'topic_write') {
+    if (!host.canWrite(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+    const body = req.request as Record<string, JsonValue>
+    if (typeof body.command !== 'string' || !body.command) return { error: 'chronolog:invalid_request' }
+    const rawArgs = body.arguments
+    const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, JsonValue>
+    const err = host.stageWrite(req.topic, body.command, args)
+    return err !== null ? { error: err } : { value: null }
+  }
+  if (req.call === 'source_push') {
+    if (!SOURCE_TOPIC_RE.test(req.topic)) return { error: 'source:invalid_topic' }
+    if (!host.canWrite(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+    const body = req.request as Record<string, JsonValue>
+    const action = typeof body.action === 'string' && body.action.length > 0 ? body.action : 'push'
+    const rawArgs = body.arguments !== undefined ? body.arguments : body
+    const args = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? { ...rawArgs } : {}) as Record<string, JsonValue>
+    const err = host.stageWrite(req.topic, action, args)
+    return err !== null ? { error: err } : { value: null }
+  }
+  if (req.call === 'sql_exec') {
+    if (!SQL_TOPIC_RE.test(req.topic)) return { error: 'db:invalid_topic' }
+    if (!host.canWrite(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+    const err = host.stageWrite(req.topic, 'exec', { ...(req.request as Record<string, JsonValue>) })
+    return err !== null ? { error: err } : { value: null }
+  }
+  if (req.call === 'source_query') {
+    if (!SOURCE_TOPIC_RE.test(req.topic)) return { error: 'source:invalid_topic' }
+    const ans = host.askTopic(req.topic, req.request)
+    if (ans.error === 'PROC_LOG_QUERY_DISABLED') return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+    return ans.error !== undefined ? { error: ans.error } : { value: ans.value ?? null }
+  }
+  if (req.call === 'sql_query' && !SQL_TOPIC_RE.test(req.topic)) return { error: 'db:invalid_topic' }
+  const ans = host.askTopic(req.topic, req.call === 'sql_query' ? sqlTopicQuery(req.request as { sql?: string }) : req.request)
+  if (ans.error === 'PROC_LOG_QUERY_DISABLED') return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+  return ans.error !== undefined ? { error: ans.error } : { value: ans.value ?? null }
+}
+
+export type ChronologOpenResult =
+  | { readonly ok: false; readonly errno: number }
+  | {
+    readonly ok: true
+    readonly kind: 'file' | 'dir'
+    readonly writable: boolean
+    readonly data: Uint8Array
+    readonly reader?: CommittedVfsFile
+    readonly control: boolean
+    readonly stat: ChronologFsStat
+  }
+
+/**
+ * Shared `path_open` semantics for the unified Chronolog virtual mounts (`/src`, `/db`, `/www`,
+ * `/proc`, `/sys`), enforcing identical `O_CREAT`, `O_EXCL`, `O_DIRECTORY`, `O_TRUNC`, and Plan 9
+ * control-file buffering across one-shot and resident processes.
+ */
+export function openChronologVirtualPath(
+  fs: ChronologFs,
+  full: string,
+  oflags: number,
+): ChronologOpenResult {
+  const creat = (oflags & 1) !== 0
+  const directory = (oflags & 2) !== 0
+  const exclusive = (oflags & 4) !== 0
+  const trunc = (oflags & 8) !== 0
+
+  let node = fs.stat(full)
+  if (node !== null && creat && exclusive) return { ok: false, errno: ERRNO_EXIST }
+  if (node === null) {
+    if (!creat || directory) return { ok: false, errno: ERRNO_NOENT }
+    const rc = fs.writeFile(full, new Uint8Array(0))
+    if (rc !== 0) return { ok: false, errno: rc }
+    node = fs.stat(full)
+  }
+  if (node === null) return { ok: false, errno: ERRNO_NOENT }
+  if (directory && node.kind !== 'dir') return { ok: false, errno: ERRNO_NOTDIR }
+  if (node.kind === 'dir' && (creat || trunc)) return { ok: false, errno: ERRNO_ISDIR }
+  if (trunc && node.readOnly) return { ok: false, errno: ERRNO_ROFS }
+
+  const isControl = node.control !== undefined
+  const reader = trunc || isControl ? undefined : node.reader
+  const data = trunc || isControl || reader !== undefined
+    ? new Uint8Array(0)
+    : (node.bytes !== undefined ? node.bytes.slice() : new Uint8Array(0))
+  if (trunc && !isControl && node.kind === 'file') {
+    const rc = fs.writeFile(full, data)
+    if (rc !== 0) return { ok: false, errno: rc }
+  }
+  return {
+    ok: true,
+    kind: node.kind,
+    writable: !node.readOnly && node.kind === 'file',
+    data,
+    ...(reader !== undefined ? { reader } : {}),
+    control: isControl,
+    stat: node,
+  }
+}

@@ -256,7 +256,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   return {
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
     hash: binding.programHash,
-    parallel: derive === undefined,
+    parallel: true,
     binding,
     async reduce(state, command, input, ctx) {
       if (unrunnable !== null) throw unrunnable

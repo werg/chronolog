@@ -636,11 +636,25 @@ export class DerivationTable implements DeriveHost {
 
   // A bounded index into this table's own answers, never another replica's claims.
   readonly #quanta = new Map<string, { answer: DerivationAnswer; observed: NonNullable<DerivationJobResult['observed']> }>()
+  /** Deduplicate concurrent in-flight resolutions of the exact same `(execKey, view)` pair. */
+  readonly #inFlight = new Map<string, Promise<void>>()
 
   async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
+    if (!doesQueryLog(d)) {
+      const existing = this.#inFlight.get(keys.execKey)
+      if (existing !== undefined) { await existing; return }
+      const p = this.#resolveUncached(d, keys, request, view, factId, run)
+      this.#inFlight.set(keys.execKey, p)
+      try { await p } finally { if (this.#inFlight.get(keys.execKey) === p) this.#inFlight.delete(keys.execKey) }
+      return
+    }
+    await this.#resolveUncached(d, keys, request, view, factId, run)
+  }
+
+  async #resolveUncached(d: DerivationDescriptor, keys: DeriveKeys, request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     for (;;) {
       const known = this.#answers.get(keys.execKey)
       if (known === undefined) break
@@ -782,21 +796,38 @@ export class DerivationTable implements DeriveHost {
    */
   async resolvePending(drvHashes?: Iterable<string>): Promise<readonly string[]> {
     const wanted = drvHashes === undefined ? null : new Set(drvHashes)
+    const items = [...this.#pending].filter(([execKey, p]) =>
+      (wanted === null || wanted.has(p.keys.drvHash)) && this.#pending.get(execKey) === p)
     const facts: string[] = []
-    for (const [execKey, p] of [...this.#pending]) {
-      if (wanted !== null && !wanted.has(p.keys.drvHash)) continue
-      if (this.#pending.get(execKey) !== p) continue
-      const policy = this.#options.policy
-      const taken = policy.mode === 'execute' ? null : await this.#fromClaims(p.d, p.request, p.keys, policy, p.view)
-      this.#pending.delete(execKey)
-      try {
-        this.#learn(taken !== null && taken !== 'disputed' ? taken : await this.#executed(p.d, p.request, p.keys, p.view))
-      } catch (err) {
-        // Still pending if the run stops (for content it reaches for): it is asked again
-        if (!this.#pending.has(execKey) && this.#answers.get(execKey) === undefined) this.#pending.set(execKey, p)
-        throw err
+    // Resolve up to 4 independent pending derivations concurrently
+    const CONCURRENCY = 4
+    let firstError: unknown = null
+    let hasError = false
+    for (let i = 0; i < items.length; i += CONCURRENCY) {
+      const batch = items.slice(i, i + CONCURRENCY)
+      const results = await Promise.allSettled(batch.map(async ([execKey, p]) => {
+        if (this.#pending.get(execKey) !== p) return null
+        const policy = this.#options.policy
+        const taken = policy.mode === 'execute' ? null : await this.#fromClaims(p.d, p.request, p.keys, policy, p.view)
+        this.#pending.delete(execKey)
+        try {
+          this.#learn(taken !== null && taken !== 'disputed' ? taken : await this.#executed(p.d, p.request, p.keys, p.view))
+        } catch (err) {
+          // Still pending if the run stops (for content it reaches for): it is asked again
+          if (!this.#pending.has(execKey) && this.#answers.get(execKey) === undefined) this.#pending.set(execKey, p)
+          throw err
+        }
+        return p.factId ?? null
+      }))
+      for (const r of results) {
+        if (r.status === 'fulfilled') {
+          if (r.value !== null) facts.push(r.value)
+        } else if (!hasError) {
+          hasError = true
+          firstError = r.reason
+        }
       }
-      if (p.factId !== undefined) facts.push(p.factId)
+      if (hasError) throw firstError
     }
     return facts
   }

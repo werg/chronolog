@@ -31,9 +31,10 @@ import {
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
 import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer, chronologDeviceRead,
-  chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceReply, type ChronologDeviceRequest,
+  chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
+import { dispatchChronologDevice, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE } from './wasi-vfs-router.js'
 import {
   precompileWasmContinuation,
   residentBytes,
@@ -817,16 +818,7 @@ function serializeQuantumReturn(value: number | bigint | readonly (number | bigi
   return value.map(item => (typeof item === 'bigint' ? item.toString() : item))
 }
 
-function normVfsPath(raw: string): string | null {
-  if (raw.includes('\0') || raw.includes('\\')) return null
-  const segs: string[] = []
-  for (const part of raw.split('/')) {
-    if (part === '' || part === '.') continue
-    if (part === '..') segs.pop()
-    else segs.push(part)
-  }
-  return '/' + segs.join('/')
-}
+const normVfsPath = (raw: string): string | null => normalizePosixPath(raw, { rejectBackslash: true })
 
 /** A topic answer a step read, by digest: a trusting replica asks its own view the same. */
 interface QuantumLogRead {
@@ -988,7 +980,6 @@ function httpWaitRequest(value: unknown): (Record<string, JsonValue> & { readonl
       utf8(canonicalJson(request)).length > 8192) return null
   return { ...request, id: request.id }
 }
-const SQL_TOPIC_RE = /^db(\/[A-Za-z0-9_.-]+)?$/u
 
 function mountPath(sub: string): string {
   return sub === '/' ? '/mnt' : '/mnt' + sub
@@ -2242,34 +2233,15 @@ function buildQuantumWasiHost(init: {
         return 0
       }
       if (chronologFs !== null && ChronologFs.split(full) !== null) {
-        let node = chronologFs.stat(full)
-        if (node !== null && creat && exclusive) return 20
-        if (node === null) {
-          if (!creat || directory) return 44
-          const rc = chronologFs.writeFile(full, new Uint8Array(0))
-          if (rc !== 0) return rc
-          node = chronologFs.stat(full)
-        }
-        if (node === null) return 44
-        if (directory && node.kind !== 'dir') return 54
-        if (node.kind === 'dir' && (creat || trunc)) return 31
-        if (trunc && node.readOnly) return 69
+        const opened = openChronologVirtualPath(chronologFs, full, oflags)
+        if (!opened.ok) return opened.errno
         const fd = ext.table.openSlot(nextFd)
         if (fd < 0) return 33
-        const isControl = node.control !== undefined
-        const reader = trunc || isControl ? undefined : node.reader
-        const data = trunc || isControl || reader !== undefined
-          ? new Uint8Array(0)
-          : (node.bytes !== undefined ? node.bytes.slice() : new Uint8Array(0))
-        if (trunc && !isControl && node.kind === 'file') {
-          const rc = chronologFs.writeFile(full, data)
-          if (rc !== 0) return rc
-        }
         nextFd = fd + 1
         fds.set(fd, {
-          kind: node.kind, path: full, data, offset: 0, writable: !node.readOnly && node.kind === 'file', append, dirty: false,
-          ...(reader !== undefined ? { reader } : {}),
-          ...(isControl ? { control: true } : {}),
+          kind: opened.kind, path: full, data: opened.data, offset: 0, writable: opened.writable, append, dirty: false,
+          ...(opened.reader !== undefined ? { reader: opened.reader } : {}),
+          ...(opened.control ? { control: true } : {}),
         })
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
@@ -2583,7 +2555,7 @@ function buildQuantumWasiHost(init: {
   }
 
   const stageWrite = (kind: 'db' | 'source', topic: string, request: () => unknown): number => {
-    const pattern = kind === 'db' ? SQL_TOPIC_RE : /^source(\/[A-Za-z0-9_.-]+)?$/u
+    const pattern = kind === 'db' ? SQL_TOPIC_RE : SOURCE_TOPIC_RE
     if (!pattern.test(topic)) return -2
     if (!init.topicWrites.includes(topic)) return -3
     if (writeCount >= 64) return -4
@@ -2701,42 +2673,26 @@ function buildQuantumWasiHost(init: {
   }
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceReply => {
     chargeCall(req.bytes)
-    if (req.call === 'link') return linkFiles(req.request as Readonly<Record<string, JsonValue>>)
-    if (req.call === 'http') {
-      // The `await_http` request, under an id of the program's or one fixed by the operation that asks.
-      const { id, ...rest } = req.request as Record<string, JsonValue>
-      const request = httpWaitRequest({
-        format: 'chronolog-http/v2', ...rest,
-        id: id ?? `d${bytesToHex(sha256Sync(utf8(`${init.intentId}\0${canonicalJson(rest)}`))).slice(0, 32)}`,
-      })
-      return request === null ? { error: STAGE_ERRORS[-1]! } : { wait: request }
-    }
-    if (req.call === 'sql_exec') {
-      // The bounds of the `sql_exec` import.
-      if (utf8(req.topic).byteLength > 128 || utf8(JSON.stringify(req.request)).byteLength > 8192) return { error: STAGE_ERRORS[-1]! }
-      const rc = stageWrite('db', req.topic, () => ({ ...(req.request as Record<string, JsonValue>) }))
-      return rc === 0 ? { value: null } : { error: STAGE_ERRORS[rc]! }
-    }
-    if (req.call === 'source_push') {
-      if (utf8(req.topic).byteLength > 128 || utf8(JSON.stringify(req.request)).byteLength > 8192) return { error: STAGE_ERRORS[-1]! }
-      const rc = stageWrite('source', req.topic, () => ({ ...(req.request as Record<string, JsonValue>) }))
-      return rc === 0 ? { value: null } : { error: STAGE_ERRORS[rc]! }
-    }
-    if (req.call === 'topic_write') {
-      if (!init.topicWrites.includes(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
-      if (writeCount >= 64) return { error: 'chronolog:too_many_writes' }
-      const body = req.request as Record<string, JsonValue>
-      if (typeof body.command !== 'string' || !body.command) return { error: 'chronolog:invalid_request' }
-      const rawArgs = body.arguments
-      const objArgs = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, JsonValue>
-      ;(writes[req.topic] ??= []).push({ command: body.command, arguments: objArgs })
-      writeCount++
-      return { value: null }
-    }
-    if (req.call === 'source_query' && !/^source(\/[A-Za-z0-9_.-]+)?$/u.test(req.topic)) return { error: 'source:invalid_topic' }
-    if (req.call === 'sql_query' && !SQL_TOPIC_RE.test(req.topic)) return { error: 'db:invalid_topic' }
-    const answer = askTopic(req.topic, req.call === 'sql_query' ? sqlTopicQuery(req.request as { sql?: string }) : req.request)
-    return answer.error !== undefined ? { error: answer.error } : { value: answer.value ?? null }
+    return dispatchChronologDevice(req, {
+      askTopic,
+      canWrite: topic => init.topicWrites.includes(topic),
+      stageWrite: (topic, command, args) => {
+        if (utf8(topic).byteLength > 128 || utf8(JSON.stringify(args)).byteLength > 8192) return STAGE_ERRORS[-1]!
+        if (writeCount >= 64) return 'chronolog:too_many_writes'
+        ;(writes[topic] ??= []).push({ command, arguments: args })
+        writeCount++
+        return null
+      },
+      handleLink: linkFiles,
+      handleHttp: raw => {
+        const { id, ...rest } = raw
+        const request = httpWaitRequest({
+          format: 'chronolog-http/v2', ...rest,
+          id: id ?? `d${bytesToHex(sha256Sync(utf8(`${init.intentId}\0${canonicalJson(rest)}`))).slice(0, 32)}`,
+        })
+        return request === null ? { error: STAGE_ERRORS[-1]! } : { wait: request }
+      },
+    })
   }
   const lookupUser = wasiProcUsers(init.context)
   const chronologProc: Record<string, (...a: never[]) => unknown> = {
