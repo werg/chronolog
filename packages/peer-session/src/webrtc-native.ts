@@ -4,7 +4,7 @@ import {
   connectLogPeer, createManualPeerOffer, acceptManualPeerOffer, completeManualPeerAnswer,
   type ConnectLogPeerOptions, type LogPeerConnection,
   type ManualPeerOfferOptions, type ManualPeerAnswerOptions, type PendingManualPeerOffer, type ManualPeerAnswer,
-} from './log-rtc.js'
+} from './webrtc.js'
 import type { LogApplicationSession } from './log-application.js'
 export { createNativePeerConnection, createNativeAudioTrack, type NativeRtcOptions, type NativeAudioTrack } from '@chronolog/transport-webrtc/native'
 export { completeManualPeerAnswer }
