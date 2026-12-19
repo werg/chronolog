@@ -31,7 +31,7 @@ export const CHRONOLOG_DEVICE_MAX_REQUEST = 64 * 1024
 export const CHRONOLOG_DEVICE_UNAUTHORIZED = 'chronolog:unauthorized'
 export const CHRONOLOG_DEVICE_INVALID = 'chronolog:invalid_request'
 
-export type ChronologDeviceCall = 'sql_query' | 'sql_exec' | 'log_query' | 'http' | 'link'
+export type ChronologDeviceCall = 'sql_query' | 'sql_exec' | 'log_query' | 'topic_write' | 'source_query' | 'source_push' | 'http' | 'link'
 
 export interface ChronologDeviceRequest {
   readonly call: ChronologDeviceCall
@@ -72,7 +72,7 @@ export class PendingProcQueryError extends Error {
   }
 }
 
-const CALLS: readonly string[] = ['sql_query', 'sql_exec', 'log_query', 'http', 'link']
+const CALLS: readonly string[] = ['sql_query', 'sql_exec', 'log_query', 'topic_write', 'source_query', 'source_push', 'http', 'link']
 const isObject = (v: unknown): v is Record<string, JsonValue> => v !== null && typeof v === 'object' && !Array.isArray(v)
 const isSpace = (b: number): boolean => b === 0x20 || b === 0x09 || b === 0x0a || b === 0x0d
 
@@ -87,10 +87,10 @@ function parseRequest(line: Uint8Array): ChronologDeviceRequest | { readonly err
   if (!isObject(raw) || Object.keys(raw).some(k => k !== 'call' && k !== 'topic' && k !== 'request')) return { error: CHRONOLOG_DEVICE_INVALID }
   const call = raw.call
   if (typeof call !== 'string' || !CALLS.includes(call)) return { error: 'chronolog:unknown_call' }
-  const topic = raw.topic ?? (call === 'log_query' ? '' : call === 'http' ? 'http' : call === 'link' ? 'drive' : 'db')
+  const topic = raw.topic ?? (call === 'log_query' || call === 'topic_write' ? '' : call === 'source_query' || call === 'source_push' ? 'source' : call === 'http' ? 'http' : call === 'link' ? 'drive' : 'db')
   if (typeof topic !== 'string' || topic.length === 0) return { error: CHRONOLOG_DEVICE_INVALID }
   const request = raw.request ?? null
-  if (call !== 'log_query' && !isObject(request)) return { error: CHRONOLOG_DEVICE_INVALID }
+  if (call !== 'log_query' && call !== 'source_query' && !isObject(request)) return { error: CHRONOLOG_DEVICE_INVALID }
   return { call: call as ChronologDeviceCall, topic, request, bytes: line.byteLength }
 }
 

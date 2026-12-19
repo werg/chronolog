@@ -11,6 +11,7 @@ import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   CasMissingNodeError,
   casRef,
+  contentResourceHashes,
   MerklePageFile,
   prefetchMerklePages,
   openBlobDagSync,
@@ -19,13 +20,12 @@ import {
   readBlobDag,
   readBlobDagSync,
   sha1Hex,
-  type BlobDagReader,
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
   committedPathOf, digestStr, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry,
-  isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
+  isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type CommittedVfsFile, type DriveCommand, type DriveMove,
   readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
 import { HostFaultError, isHostAllocationFailure, MissingDependencyError, OperationalTimeoutError, PendingWasmCompileError } from './sandbox-errors.js'
@@ -33,6 +33,7 @@ import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer, chronologDeviceRead,
   chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
+import { ChronologFs } from './wasi-chronolog-fs.js'
 import {
   precompileWasmContinuation,
   residentBytes,
@@ -856,8 +857,11 @@ interface QuantumFd {
   /** Where it is open: a rename moves it with its file. */
   path: string
   data: Uint8Array
-  /** A read-only `/pkg` file, read in place: its bytes are never copied into `data` or a checkpoint. */
-  readonly reader?: BlobDagReader
+  /** A read-only `/pkg` or `/src`/`/db`/`/www`/`/sys` file, read in place: never copied into checkpoints. */
+  readonly reader?: CommittedVfsFile
+  /** Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`): flushed on close/step end. */
+  control?: boolean
+  controlFlushed?: boolean
   offset: number
   readonly writable: boolean
   readonly append: boolean
@@ -1521,6 +1525,19 @@ function buildQuantumWasiHost(init: {
       entry.dirty = false
       return
     }
+    if (entry.control && !entry.controlFlushed && entry.data.byteLength > 0 && chronologFs !== null) {
+      entry.controlFlushed = true
+      entry.dirty = false
+      chronologFs.writeFile(entry.path, entry.data)
+      return
+    }
+    if (chronologFs !== null && ChronologFs.split(entry.path) !== null) {
+      if (entry.dirty && entry.kind === 'file' && entry.writable && !entry.detached) {
+        chronologFs.writeFile(entry.path, entry.data)
+        entry.dirty = false
+      }
+      return
+    }
     if (!entry.dirty || entry.detached || entry.kind !== 'file' || !allowed(entry.path)) return
     const sub = stripMnt(entry.path)!
     const bytes = entry.data.slice()
@@ -1721,6 +1738,12 @@ function buildQuantumWasiHost(init: {
       const node = init.packages.stat(pkg)
       return node?.kind === 'file' ? readCommittedVfsFile(node.reader) : null
     }
+    if (chronologFs !== null && ChronologFs.split(full) !== null) {
+      const node = chronologFs.stat(full)
+      if (node === null || node.kind !== 'file') return null
+      if (node.bytes !== undefined) return node.bytes.slice()
+      return node.reader !== undefined ? readCommittedVfsFile(node.reader) : new Uint8Array(0)
+    }
     const inTmp = tmpSub(full)
     if (inTmp !== null) return tmp.files.has(inTmp) ? tmpRead(inTmp).slice() : null
     const sub = allowed(full) ? stripMnt(full) : null
@@ -1807,6 +1830,13 @@ function buildQuantumWasiHost(init: {
       if (entry === null) return 44
       if (extended) writePosixMode(dv(), outPtr, entry)
       writeFilestat(outPtr, entry)
+      return 0
+    }
+    if (chronologFs !== null && ChronologFs.split(full) !== null) {
+      const node = chronologFs.stat(full)
+      if (node === null) return 44
+      if (extended) writePosixMode(dv(), outPtr, { kind: node.kind, readOnly: node.readOnly })
+      writeFilestat(outPtr, { kind: node.kind, path: full, ino: node.ino, size: node.size })
       return 0
     }
     const sub = stripMnt(full)
@@ -2044,7 +2074,10 @@ function buildQuantumWasiHost(init: {
           entry.dirty = true
           const sub = stripMnt(entry.path)
           if (inTmp !== null) tmpPut(inTmp, entry.data)
-          else if (sub !== null && !entry.detached) {
+          else if (chronologFs !== null && ChronologFs.split(entry.path) !== null && !entry.control && !entry.detached) {
+            const rc = chronologFs.writeFile(entry.path, entry.data)
+            if (rc !== 0) return rc
+          } else if (sub !== null && !entry.detached) {
             overlay.set(sub, entry.data.slice())
             flushedPaths.delete(sub)
           }
@@ -2208,6 +2241,39 @@ function buildQuantumWasiHost(init: {
         dv().setUint32(outFdPtr >>> 0, fd, true)
         return 0
       }
+      if (chronologFs !== null && ChronologFs.split(full) !== null) {
+        let node = chronologFs.stat(full)
+        if (node !== null && creat && exclusive) return 20
+        if (node === null) {
+          if (!creat || directory) return 44
+          const rc = chronologFs.writeFile(full, new Uint8Array(0))
+          if (rc !== 0) return rc
+          node = chronologFs.stat(full)
+        }
+        if (node === null) return 44
+        if (directory && node.kind !== 'dir') return 54
+        if (node.kind === 'dir' && (creat || trunc)) return 31
+        if (trunc && node.readOnly) return 69
+        const fd = ext.table.openSlot(nextFd)
+        if (fd < 0) return 33
+        const isControl = node.control !== undefined
+        const reader = trunc || isControl ? undefined : node.reader
+        const data = trunc || isControl || reader !== undefined
+          ? new Uint8Array(0)
+          : (node.bytes !== undefined ? node.bytes.slice() : new Uint8Array(0))
+        if (trunc && !isControl && node.kind === 'file') {
+          const rc = chronologFs.writeFile(full, data)
+          if (rc !== 0) return rc
+        }
+        nextFd = fd + 1
+        fds.set(fd, {
+          kind: node.kind, path: full, data, offset: 0, writable: !node.readOnly && node.kind === 'file', append, dirty: false,
+          ...(reader !== undefined ? { reader } : {}),
+          ...(isControl ? { control: true } : {}),
+        })
+        dv().setUint32(outFdPtr >>> 0, fd, true)
+        return 0
+      }
       const sub = stripMnt(full)
       if (sub === null) {
         // Outside the drive and the packages only the root directory exists, and nothing can be
@@ -2255,6 +2321,7 @@ function buildQuantumWasiHost(init: {
       const pkg = pkgSub(full)
       if (pkg !== null) return init.packages.stat(pkg) === null ? 44 : 28 // packages hold no links
       if (tmpSub(full) !== null) return tmpStat(tmpSub(full)!) === null ? 44 : 28 // nor does /tmp
+      if (chronologFs !== null && ChronologFs.split(full) !== null) return chronologFs.stat(full) === null ? 44 : 28
       const sub = stripMnt(full)
       if (sub === null) return full === '/' ? 28 : 44
       if (!allowed(full)) return ERRNO_NOTCAPABLE
@@ -2278,6 +2345,7 @@ function buildQuantumWasiHost(init: {
         tmp.dirs.set(inTmp, tmp.nextIno++)
         return 0
       }
+      if (chronologFs !== null && ChronologFs.split(full) !== null) return chronologFs.mkdir(full)
       if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
@@ -2306,6 +2374,11 @@ function buildQuantumWasiHost(init: {
         detachFds(full)
         return 0
       }
+      if (chronologFs !== null && ChronologFs.split(full) !== null) {
+        const rc = chronologFs.unlink(full)
+        if (rc === 0) detachFds(full)
+        return rc
+      }
       if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
@@ -2329,6 +2402,7 @@ function buildQuantumWasiHost(init: {
         tmp.dirs.delete(inTmp)
         return 0
       }
+      if (chronologFs !== null && ChronologFs.split(full) !== null) return chronologFs.rmdir(full)
       if (!allowed(full)) return ERRNO_NOTCAPABLE
       const sub = stripMnt(full)
       if (sub === null) return 69
@@ -2410,7 +2484,8 @@ function buildQuantumWasiHost(init: {
       if (entry === undefined) return 8
       const pkg = pkgSub(entry.path)
       const inTmp = tmpSub(entry.path)
-      if (pkg === null && inTmp === null && !allowed(entry.path)) return ERRNO_NOTCAPABLE
+      const inChronolog = chronologFs !== null && ChronologFs.split(entry.path) !== null
+      if (pkg === null && inTmp === null && !inChronolog && !allowed(entry.path)) return ERRNO_NOTCAPABLE
       if (entry.kind !== 'dir' && entry.kind !== 'preopen') return 54
       if (cookie < 0n) return 28
       const sub = stripMnt(entry.path)
@@ -2425,10 +2500,17 @@ function buildQuantumWasiHost(init: {
         const listed = init.packages.readdir(pkg)
         if (listed === null) return 44
         for (const item of listed) items.set(item.name, { kind: item.kind, path: item.name, ino: item.ino })
+      } else if (inChronolog) {
+        const listed = chronologFs.readdir(entry.path)
+        if (listed === null) return 44
+        for (const item of listed) items.set(item.name, { kind: item.kind, path: item.name, ino: item.ino })
       } else if (sub === null) {
         items.set('mnt', { kind: 'dir', path: '/', ino: 1 })
         if (pkgMounted) items.set('pkg', { kind: 'dir', path: '/', ino: 3 })
         items.set('tmp', { kind: 'dir', path: '/', ino: TMP_ROOT_INO })
+        if (chronologFs !== null) {
+          for (const item of chronologFs.rootEntries()) items.set(item.name, { kind: item.kind, path: '/', ino: item.ino })
+        }
       } else {
         if (stat(sub)?.kind !== 'dir') return 44
         const prefix = sub === '/' ? '/' : sub + '/'
@@ -2523,6 +2605,7 @@ function buildQuantumWasiHost(init: {
   // Topic reads, as in a one-shot run. An answer this step has not fetched yet runs the attempt
   // again once it has, so a call completes within its step and its answer is in the step's reads.
   const logSeen = new Set<string>()
+  const admittedCas = new Set<string>()
   const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
     if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
     if (writes[topic] !== undefined) return { error: 'vm:read_after_write' }
@@ -2534,8 +2617,27 @@ function buildQuantumWasiHost(init: {
       logSeen.add(key)
       reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })
     }
+    if (answer.value !== undefined) {
+      for (const h of contentResourceHashes([answer.value])) admittedCas.add(h)
+    }
     return answer
   }
+  const chronologFs: ChronologFs | null = init.queries.allowed ? new ChronologFs({
+    cas,
+    partition,
+    timeMs: init.timeMs,
+    queriesLog: true,
+    askTopic,
+    canWrite: topic => init.topicWrites.includes(topic),
+    stageWrite: (topic, command, args) => {
+      if (!init.topicWrites.includes(topic) || writeCount >= 64) return
+      const objArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, JsonValue>
+      ;(writes[topic] ??= []).push({ command, arguments: objArgs })
+      writeCount++
+    },
+    isAdmittedCas: hash => admittedCas.has(hash),
+    ...(typeof init.state.env.CHRONOLOG_OS_TOPIC === 'string' ? { osTopic: init.state.env.CHRONOLOG_OS_TOPIC } : {}),
+  }) : null
   // The owner's receipt for an HTTP wait, taken from the inbox once.
   const takeHttpReceipt = (id: string): string | null => {
     const i = inbox.findIndex(d => d.kind === 'http' && d.requestId === id)
@@ -2615,6 +2717,23 @@ function buildQuantumWasiHost(init: {
       const rc = stageWrite('db', req.topic, () => ({ ...(req.request as Record<string, JsonValue>) }))
       return rc === 0 ? { value: null } : { error: STAGE_ERRORS[rc]! }
     }
+    if (req.call === 'source_push') {
+      if (utf8(req.topic).byteLength > 128 || utf8(JSON.stringify(req.request)).byteLength > 8192) return { error: STAGE_ERRORS[-1]! }
+      const rc = stageWrite('source', req.topic, () => ({ ...(req.request as Record<string, JsonValue>) }))
+      return rc === 0 ? { value: null } : { error: STAGE_ERRORS[rc]! }
+    }
+    if (req.call === 'topic_write') {
+      if (!init.topicWrites.includes(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+      if (writeCount >= 64) return { error: 'chronolog:too_many_writes' }
+      const body = req.request as Record<string, JsonValue>
+      if (typeof body.command !== 'string' || !body.command) return { error: 'chronolog:invalid_request' }
+      const rawArgs = body.arguments
+      const objArgs = (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, JsonValue>
+      ;(writes[req.topic] ??= []).push({ command: body.command, arguments: objArgs })
+      writeCount++
+      return { value: null }
+    }
+    if (req.call === 'source_query' && !/^source(\/[A-Za-z0-9_.-]+)?$/u.test(req.topic)) return { error: 'source:invalid_topic' }
     if (req.call === 'sql_query' && !SQL_TOPIC_RE.test(req.topic)) return { error: 'db:invalid_topic' }
     const answer = askTopic(req.topic, req.call === 'sql_query' ? sqlTopicQuery(req.request as { sql?: string }) : req.request)
     return answer.error !== undefined ? { error: answer.error } : { value: answer.value ?? null }
@@ -2774,6 +2893,7 @@ function buildQuantumWasiHost(init: {
     },
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
     stagedCommands: (blobs: Uint8Array[]) => {
+      chronologFs?.flushWrites(blobs)
       blobs.push(...sealedBlobs)
       return [...sealed, ...phaseCommands(blobs)]
     },

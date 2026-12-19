@@ -1404,6 +1404,9 @@ export class DerivationTable implements DeriveHost {
     if (view === undefined) return undefined
     const partition = this.#options.partition ?? 'public'
     return async (topicName: string, query: JsonValue) => {
+      if (topicName === '$topics' && !Object.hasOwn(view.topics, '$topics')) {
+        return { value: Object.keys(view.topics).sort() }
+      }
       const topicState: JsonValue = Object.hasOwn(view.topics, topicName) ? view.topics[topicName]! : null
       const binding = view.topicBindings?.[topicName]
       if (binding === undefined) return { value: topicState }

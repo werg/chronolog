@@ -1,0 +1,354 @@
+import { describe, expect, it } from 'vitest'
+import { base64ToBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
+import type { JsonValue } from '@chronolog/protocol'
+import {
+  casRef, ContentAddressedStore, encodeTreeNode, MemoryBytesStore, MerklePageFile, putBlobDag, readBlobDag,
+} from '@chronolog/records'
+import { ChronologFs } from './wasi-chronolog-fs.js'
+import { executeWasiProcV3, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
+
+function createMemoryCas(): ContentAddressedStore {
+  return new ContentAddressedStore({ store: new MemoryBytesStore() })
+}
+
+describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
+  it('mounts /src read-write and flushes deterministic Git commits compatible with chronolog/source', async () => {
+    const cas = createMemoryCas()
+    const helloBytes = utf8('console.log("v1")\n')
+    const helloBlob = await putBlobDag(cas, helloBytes, 'public')
+    // Build a valid chronolog-source-tree/v1 root tree
+    const initialTreeJson = utf8(JSON.stringify({
+      format: 'chronolog-source-tree/v1',
+      entries: [[
+        'index.mjs',
+        '100644',
+        'e69de29bb2d1d6434b8b29ae775ad8c2e48c5391',
+        {
+          profile: 'chronolog-blob-v2',
+          visibility: 'public',
+          hash: helloBlob.hash,
+          bytes: helloBytes.byteLength,
+          mediaType: 'application/octet-stream',
+        },
+      ]],
+    }))
+    const initialTreeBlob = await putBlobDag(cas, initialTreeJson, 'public')
+    const headSha = '1'.repeat(40)
+
+    const staged: Record<string, { command: string; arguments: JsonValue }[]> = {}
+    const fs = new ChronologFs({
+      cas,
+      partition: 'public',
+      timeMs: 1_700_000_000_000,
+      queriesLog: true,
+      askTopic(topic, query) {
+        if (topic === '$topics') return { value: ['source', 'vfs'] }
+        if (topic === 'source') {
+          const q = query as Record<string, JsonValue>
+          if (q?.kind === 'summary') return { value: { defaultBranch: 'main', head: headSha, refCount: 1, commitCount: 1 } }
+          if (q?.kind === 'refs') return { value: { defaultBranch: 'main', refs: [{ name: 'refs/heads/main', sha: headSha, opId: 'op1' }] } }
+          if (q?.kind === 'commits') {
+            return {
+              value: {
+                commits: [{
+                  sha: headSha,
+                  treeHash: initialTreeBlob.hash,
+                  treeRef: {
+                    profile: 'chronolog-blob-v2',
+                    visibility: 'public',
+                    hash: initialTreeBlob.hash,
+                    bytes: initialTreeJson.byteLength,
+                    mediaType: 'application/vnd.chronolog.source-tree+json',
+                  },
+                }],
+              },
+            }
+          }
+        }
+        return { value: null }
+      },
+      canWrite: t => t === 'source',
+      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      isAdmittedCas: () => false,
+    })
+
+    // Read existing /src tree, file, .meta.json, and .branches/main
+    const rootList = fs.readdir('/src')
+    expect(rootList?.map(e => e.name)).toEqual(['.branches', '.meta.json', 'index.mjs'])
+    const st = fs.stat('/src/index.mjs')
+    expect(st?.kind).toBe('file')
+    expect(st?.size).toBe(helloBytes.byteLength)
+    const buf = new Uint8Array(st!.size)
+    st!.reader!.readInto(0, buf)
+    expect(decodeUtf8(buf)).toBe('console.log("v1")\n')
+    expect(fs.readdir('/src/.branches')?.map(e => e.name)).toEqual(['main'])
+    expect(fs.stat('/src/.branches/main/index.mjs')?.size).toBe(helloBytes.byteLength)
+
+    // Edit existing file + create new file in a subdirectory
+    expect(fs.mkdir('/src/lib')).toBe(0)
+    expect(fs.writeFile('/src/lib/util.mjs', utf8('export const x = 42;\n'))).toBe(0)
+    expect(fs.writeFile('/src/index.mjs', utf8('import { x } from "./lib/util.mjs"; console.log(x);\n'))).toBe(0)
+
+    const blobs: Uint8Array[] = []
+    fs.flushWrites(blobs)
+    expect(staged['source']?.length).toBe(1)
+    const push = staged['source']![0]!
+    expect(push.command).toBe('push')
+    const pushArgs = push.arguments as Record<string, unknown>
+    expect(pushArgs.ref).toBe('refs/heads/main')
+    expect(pushArgs.expectedOldSha).toBe(headSha)
+    const commits = pushArgs.commits as Array<Record<string, unknown>>
+    expect(commits.length).toBe(1)
+    expect(commits[0]!.files).toBe(2)
+    expect(decodeUtf8(base64ToBytes(commits[0]!.raw as string))).toContain(`parent ${headSha}\n`)
+    // Store emitted blobs into CAS and verify the new root tree decodes cleanly
+    for (const b of blobs) await putBlobDag(cas, b, 'public')
+    const newRootBytes = await readBlobDag(cas, commits[0]!.treeHash as string, 'public')
+    const newRoot = JSON.parse(decodeUtf8(newRootBytes!))
+    expect(newRoot.format).toBe('chronolog-source-tree/v1')
+    expect(newRoot.entries.map((e: unknown[]) => e[0])).toEqual(['index.mjs', 'lib'])
+  })
+
+  it('mounts /db with zero-copy MerklePageFile SQLite, JSONL/CSV table views, and writable /db/exec', async () => {
+    const cas = createMemoryCas()
+    // Build a real 4 KiB MerklePageFile with SQLite magic header
+    const pageFile = new MerklePageFile({
+      dbRoot: null, cas, partition: 'public', pageSize: 4096,
+      onMissingCas: (h) => { throw new Error(`missing:${h}`) },
+    })
+    const header = new Uint8Array(4096)
+    header.set(utf8('SQLite format 3\0'), 0)
+    header[18] = 1
+    header[19] = 1
+    pageFile.writeFrom(0, header)
+    const dbRootHash = pageFile.commit()
+    const dbRootRef = casRef(dbRootHash)
+
+    const staged: Record<string, { command: string; arguments: JsonValue }[]> = {}
+    const fs = new ChronologFs({
+      cas,
+      partition: 'public',
+      timeMs: 1_700_000_000_000,
+      queriesLog: true,
+      askTopic(topic, query) {
+        if (topic === '$topics') return { value: ['db', 'wm'] }
+        if (topic === 'db') {
+          const q = query as Record<string, JsonValue>
+          if (q?.query === 'schema') {
+            return {
+              value: {
+                dbRoot: dbRootRef,
+                schemaVersion: 1,
+                policies: {},
+                tables: [{ name: 'tasks', type: 'table', columns: ['id', 'title'] }],
+                objects: [{ type: 'table', name: 'tasks', sql: 'CREATE TABLE tasks (id INT, title TEXT)' }],
+              },
+            }
+          }
+          if (q?.query === 'sql') {
+            return {
+              value: {
+                columns: ['id', 'title'],
+                rows: [[1, 'Unify Chronolog'], [2, 'Ship Plan 9 FS']],
+              },
+            }
+          }
+          if (q?.query === 'audit') return { value: { entries: [{ op: 'op1', table: 'tasks' }] } }
+          if (q?.query === 'conflicts') return { value: { conflicts: [] } }
+        }
+        return { value: null }
+      },
+      canWrite: t => t === 'db',
+      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      isAdmittedCas: () => false,
+    })
+
+    // Root /db listing includes main.sqlite, db.sqlite, db/, exec
+    expect(fs.readdir('/db')?.map(e => e.name)).toEqual(['db', 'db.sqlite', 'exec', 'main.sqlite'])
+
+    // Demand-paged MerklePageFile read at /db/main.sqlite
+    const dbStat = fs.stat('/db/main.sqlite')
+    expect(dbStat?.kind).toBe('file')
+    expect(dbStat?.size).toBe(4096)
+    const magic = new Uint8Array(16)
+    dbStat!.reader!.readInto(0, magic)
+    expect(decodeUtf8(magic)).toBe('SQLite format 3\0')
+
+    // Schema SQL, JSONL, CSV views
+    expect(decodeUtf8(fs.stat('/db/db/schema.sql')!.bytes!)).toContain('CREATE TABLE tasks')
+    expect(fs.readdir('/db/db/tables')?.map(e => e.name)).toEqual(['tasks.csv', 'tasks.jsonl'])
+    expect(decodeUtf8(fs.stat('/db/db/tables/tasks.jsonl')!.bytes!)).toBe(
+      '{"id":1,"title":"Unify Chronolog"}\n{"id":2,"title":"Ship Plan 9 FS"}\n',
+    )
+    expect(decodeUtf8(fs.stat('/db/db/tables/tasks.csv')!.bytes!)).toBe(
+      'id,title\n1,Unify Chronolog\n2,Ship Plan 9 FS\n',
+    )
+
+    // Writable Plan 9 /db/exec stages atomic SQL statements
+    expect(fs.writeFile('/db/exec', utf8('INSERT INTO tasks VALUES (3, "Done"); UPDATE tasks SET title = "Shipped" WHERE id = 3;'))).toBe(0)
+    expect(staged['db']).toEqual([{
+      command: 'exec',
+      arguments: {
+        statements: [
+          { sql: 'INSERT INTO tasks VALUES (3, "Done")', params: [] },
+          { sql: 'UPDATE tasks SET title = "Shipped" WHERE id = 3', params: [] },
+        ],
+      },
+    }])
+  })
+
+  it('mounts /www, /proc, and /sys (topics + writable ctl + admitted CAS)', async () => {
+    const cas = createMemoryCas()
+    const htmlBytes = utf8('<!doctype html><title>Live</title>')
+    const htmlBlob = await putBlobDag(cas, htmlBytes, 'public')
+    const treeNode = encodeTreeNode({ format: 'chronolog-tree/v1', entries: { 'index.html': casRef(htmlBlob.hash) } })
+    const treeHash = await cas.put(treeNode.bytes, treeNode.links, 'public')
+    const secretBlob = await putBlobDag(cas, utf8('secret-bytes'), 'public')
+
+    const staged: Record<string, { command: string; arguments: JsonValue }[]> = {}
+    const admitted = new Set<string>([htmlBlob.hash])
+    const fs = new ChronologFs({
+      cas,
+      partition: 'public',
+      timeMs: 1_700_000_000_000,
+      queriesLog: true,
+      askTopic(topic, _query) {
+        if (topic === '$topics') return { value: ['$publications', 'os/desktop', 'proc-tree', 'wm'] }
+        if (topic === '$publications') {
+          return {
+            value: {
+              defaultBranch: 'main',
+              branches: [{ name: 'main', revision: 7, current: { treeRoot: casRef(treeHash), entry: 'index.html' } }],
+            },
+          }
+        }
+        if (topic === 'proc-tree') {
+          return { value: { procs: { p1: { pid: 'p1', status: 'running', args: ['python3', '-i'], stdout: '>>> ' } } } }
+        }
+        if (topic === 'wm') return { value: { windows: { w1: { id: 'w1', kind: 'terminal' } } } }
+        if (topic === 'os/desktop') return { value: { commands: 5 } }
+        return { value: null }
+      },
+      canWrite: t => t === 'wm',
+      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      isAdmittedCas: h => admitted.has(h),
+    })
+
+    // /www
+    expect(fs.readdir('/www')?.map(e => e.name)).toEqual(['.branches', '.meta.json', 'index.html'])
+    const idxStat = fs.stat('/www/index.html')
+    const idxBuf = new Uint8Array(idxStat!.size)
+    idxStat!.reader!.readInto(0, idxBuf)
+    expect(decodeUtf8(idxBuf)).toBe('<!doctype html><title>Live</title>')
+
+    // /proc
+    expect(fs.readdir('/proc')?.map(e => e.name)).toEqual(['self', 'p1'])
+    expect(decodeUtf8(fs.stat('/proc/p1/cmdline')!.bytes!)).toBe('python3 -i\n')
+    expect(decodeUtf8(fs.stat('/proc/p1/stdout')!.bytes!)).toBe('>>> ')
+
+    // /sys/topics + /sys/topics/wm/ctl + /sys/cas admission guard
+    expect(JSON.parse(decodeUtf8(fs.stat('/sys/topics/wm.json')!.bytes!))).toEqual({ windows: { w1: { id: 'w1', kind: 'terminal' } } })
+    expect(JSON.parse(decodeUtf8(fs.stat('/sys/topics/os/desktop/state.json')!.bytes!))).toEqual({ commands: 5 })
+    expect(fs.writeFile('/sys/topics/wm/ctl', utf8('{"command":"setDesktopMeta","arguments":{"name":"Plan 9"}}\n'))).toBe(0)
+    expect(staged['wm']).toEqual([{ command: 'setDesktopMeta', arguments: { name: 'Plan 9' } }])
+    // Unauthorized topic ctl refuses with EACCES (2)
+    expect(fs.writeFile('/sys/topics/os/desktop/ctl', utf8('{"command":"run","arguments":{}}\n'))).toBe(2)
+
+    // Admitted CAS readable, unadmitted CAS hidden
+    const casStat = fs.stat(`/sys/cas/${htmlBlob.hash}`)
+    expect(casStat?.size).toBe(htmlBytes.byteLength)
+    expect(fs.stat(`/sys/cas/${secretBlob.hash}`)).toBeNull()
+  })
+
+  it('integrates into executeWasiProcV3 with full validateWasiProcV3Reads parity', async () => {
+    const cas = createMemoryCas()
+    // Minimal WASI module that opens `/sys/topics/wm.json` via path_open and exits with its byte length (low byte)
+    // Using Wat-free tiny hand-encoded WASI binary that calls path_filestat_get(3, 0, "/sys/topics/wm.json", 19, 256)
+    // and writes its size to stdout (fd 1) — let's test via `DemandVfs` + `validateWasiProcV3Reads` using a tiny WASI module.
+    const pathStr = '/sys/topics/wm.json'
+    const strBytes = utf8(pathStr)
+    const str = (s: string) => [...utf8(s)]
+    const uleb = (n: number) => {
+      const out: number[] = []
+      do { let b = n & 0x7f; n >>>= 7; if (n) b |= 0x80; out.push(b) } while (n)
+      return out
+    }
+    const sec = (id: number, body: number[]) => [id, ...uleb(body.length), ...body]
+    const vec = (items: number[][]) => [...uleb(items.length), ...items.flat()]
+    // Imports:
+    // 0: wasi_snapshot_preview1.path_filestat_get(i32, i32, i32, i32, i32) -> i32
+    // 1: wasi_snapshot_preview1.proc_exit(i32) -> ()
+    // Export: memory, _start
+    // _start: rc = path_filestat_get(3, 0, 1024, strBytes.length, 2048); if rc != 0 proc_exit(rc); proc_exit(i32.load(2048 + 32))
+    const codeBody = [
+      0x00, // 0 locals
+      0x41, 0x03, // dirfd = 3 ('/')
+      0x41, 0x00, // flags = 0
+      0x41, ...uleb(1024), // pathPtr
+      0x41, ...uleb(strBytes.length), // pathLen
+      0x41, ...uleb(2048), // outPtr
+      0x10, 0x00, // call path_filestat_get
+      0x04, 0x40, // if rc != 0
+      0x41, 0x7f, // exit 127
+      0x10, 0x01,
+      0x0b, // end
+      0x41, ...uleb(2048 + 32), // filestat.size offset (u64 low u32)
+      0x28, 0x02, 0x00, // i32.load
+      0x10, 0x01, // proc_exit(size)
+      0x0b, // end func
+    ]
+    const wasm = new Uint8Array([
+      0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+      ...sec(1, vec([
+        [0x60, 5, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f], // type 0: path_filestat_get
+        [0x60, 1, 0x7f, 0], // type 1: proc_exit
+        [0x60, 0, 0], // type 2: _start
+      ])),
+      ...sec(2, vec([
+        [...uleb(22), ...str('wasi_snapshot_preview1'), ...uleb(17), ...str('path_filestat_get'), 0x00, 0],
+        [...uleb(22), ...str('wasi_snapshot_preview1'), ...uleb(9), ...str('proc_exit'), 0x00, 1],
+      ])),
+      ...sec(3, vec([[2]])), // func 2 -> type 2
+      ...sec(5, vec([[0x00, 0x01]])), // 1 memory page
+      ...sec(7, vec([
+        [...uleb(6), ...str('memory'), 0x02, 0],
+        [...uleb(6), ...str('_start'), 0x00, 2],
+      ])),
+      ...sec(10, vec([[...uleb(codeBody.length), ...codeBody]])),
+      ...sec(11, vec([[0x00, 0x41, ...uleb(1024), 0x0b, ...uleb(strBytes.length), ...strBytes]])),
+    ])
+
+    const prog = await putBlobDag(cas, wasm, 'public')
+    const descriptor: WasiProcV3Descriptor = {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
+      profile: WASI_PROC_V3_PROFILE,
+      program: casRef(prog.hash),
+      queriesLog: true,
+      maxMemoryBytes: 16 * 1024 * 1024,
+      maxFuel: 10_000_000,
+    }
+    let wmState: JsonValue = { name: 'Alpha' }
+    const queryTopic = async (topic: string, _query: JsonValue) => {
+      if (topic === '$topics') return { value: ['wm'] as JsonValue }
+      if (topic === 'wm') return { value: wmState }
+      return { value: null }
+    }
+    const res = await executeWasiProcV3({
+      cas,
+      descriptor,
+      inputs: { args: ['probe'], cwd: '/', timeMs: 1000, intentId: 'a'.repeat(64) },
+      context: {},
+      partition: 'public',
+      queryTopic,
+    })
+    const expectedLen = utf8(JSON.stringify(wmState, null, 2) + '\n').byteLength
+    expect((res.output as { exitCode: number }).exitCode).toBe(expectedLen)
+    expect(res.reads.pure).toBe(false)
+    expect(res.reads.log.some(r => r.topic === 'wm')).toBe(true)
+
+    // Parity: read-set validates true while wmState unchanged, false after wmState mutates!
+    expect(await validateWasiProcV3Reads(cas, 'public', {}, res.reads as unknown as JsonValue, queryTopic)).toBe(true)
+    wmState = { name: 'Beta-Changed' }
+    expect(await validateWasiProcV3Reads(cas, 'public', {}, res.reads as unknown as JsonValue, queryTopic)).toBe(false)
+  })
+})

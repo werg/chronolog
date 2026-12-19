@@ -36,6 +36,7 @@ import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type W
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
+import { ChronologFs } from './wasi-chronolog-fs.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -785,6 +786,7 @@ export class DemandVfs {
   readonly #pkg: PackageMounts
   readonly #onMissing: (hash: string) => never
   readonly #timeMs: number
+  #chronologFs: ChronologFs | null = null
 
   readonly mntOverlay = new Map<string, OverlayNode>()
   readonly mntDeleted = new Set<string>()
@@ -866,7 +868,15 @@ export class DemandVfs {
     return openCommittedVfsFile(this.#cas, entry, this.#partition)
   }
 
-  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev'; readonly sub: string } | null {
+  setChronologFs(fs: ChronologFs | null): void {
+    this.#chronologFs = fs
+  }
+
+  flushChronologWrites(blobs: Uint8Array[]): void {
+    this.#chronologFs?.flushWrites(blobs)
+  }
+
+  #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
     const p = normPath(rawPath)
     if (p === null) return null
     if (p === '/') return { ns: 'root', sub: '/' }
@@ -878,6 +888,7 @@ export class DemandVfs {
     if (p.startsWith('/dev/')) return { ns: 'dev', sub: p.slice(4) }
     if (p === '/tmp') return { ns: 'tmp', sub: '/' }
     if (p.startsWith('/tmp/')) return { ns: 'tmp', sub: p.slice(4) }
+    if (this.#chronologFs !== null && ChronologFs.split(p) !== null) return { ns: 'chronolog', sub: p }
     return null
   }
 
@@ -889,9 +900,10 @@ export class DemandVfs {
     return false
   }
 
-  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly target?: string; readonly readOnly: boolean; readonly reader?: BlobDagReader } | null {
+  stat(rawPath: string): { readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number; readonly size: number; readonly mode: number; readonly updatedAtMs: number; readonly target?: string; readonly readOnly: boolean; readonly reader?: CommittedVfsFile; readonly bytes?: Uint8Array; readonly control?: { readonly kind: 'db_exec' | 'topic_ctl'; readonly topic: string } } | null {
     const s = this.#split(rawPath)
     if (s === null) return null
+    if (s.ns === 'chronolog') return this.#chronologFs?.stat(s.sub) ?? null
     if (s.ns === 'root') return { kind: 'dir', ino: 1, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
     if (s.ns === 'dev') {
       if (s.sub === '/') return { kind: 'dir', ino: 20, size: 0, mode: 0o555, updatedAtMs: 0, readOnly: true }
@@ -921,6 +933,7 @@ export class DemandVfs {
 
   readOverlay(rawPath: string): Uint8Array {
     const path = this.#split(rawPath)
+    if (path?.ns === 'chronolog') return this.#chronologFs?.stat(path.sub)?.bytes?.slice() ?? new Uint8Array(0)
     const node = path?.ns === 'tmp' ? this.tmpNodes.get(path.sub)
       : path?.ns === 'mnt' ? this.mntOverlay.get(path.sub) : undefined
     return node?.bytes.slice() ?? new Uint8Array(0)
@@ -929,13 +942,18 @@ export class DemandVfs {
   readdir(rawPath: string): { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number }[] | null {
     const s = this.#split(rawPath)
     if (s === null) return null
+    if (s.ns === 'chronolog') return this.#chronologFs?.readdir(s.sub) ?? null
     if (s.ns === 'root') {
-      return [
+      const base: { readonly name: string; readonly kind: 'file' | 'dir' | 'symlink' | 'device'; readonly ino: number }[] = [
         { name: 'dev', kind: 'dir', ino: 20 },
         { name: 'mnt', kind: 'dir', ino: 1 },
         { name: 'pkg', kind: 'dir', ino: 3 },
         { name: 'tmp', kind: 'dir', ino: 2 },
       ]
+      if (this.#chronologFs !== null) {
+        return [...base, ...this.#chronologFs.rootEntries()].sort((a, b) => (a.name < b.name ? -1 : a.name > b.name ? 1 : 0))
+      }
+      return base
     }
     if (s.ns === 'dev') {
       return s.sub === '/' ? DEVICE_NAMES.map(name => ({ name, kind: 'device' as const, ino: DEVICE_INODES[name]! })) : null
@@ -983,6 +1001,7 @@ export class DemandVfs {
   writeFile(rawPath: string, bytes: Uint8Array, mode = 0o644): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
+    if (s.ns === 'chronolog') return this.#chronologFs?.writeFile(s.sub, bytes, mode) ?? ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     const parent = parentOf(s.sub)
     const parentFull = `/${s.ns}${parent === '/' ? '' : parent}`
@@ -1003,6 +1022,7 @@ export class DemandVfs {
   mkdir(rawPath: string, mode = 0o755): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
+    if (s.ns === 'chronolog') return this.#chronologFs?.mkdir(s.sub) ?? ERRNO_ROFS
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     if (s.sub === '/') return ERRNO_EXIST
     if (this.stat(rawPath) !== null) return ERRNO_EXIST
@@ -1022,6 +1042,7 @@ export class DemandVfs {
   unlink(rawPath: string, requireDir: boolean): number {
     const s = this.#split(rawPath)
     if (s === null) return ERRNO_INVAL
+    if (s.ns === 'chronolog') return requireDir ? (this.#chronologFs?.rmdir(s.sub) ?? ERRNO_ROFS) : (this.#chronologFs?.unlink(s.sub) ?? ERRNO_ROFS)
     if (s.ns !== 'tmp' && s.ns !== 'mnt') return ERRNO_ROFS
     if (s.sub === '/') return ERRNO_ACCES
     const cur = this.stat(rawPath)
@@ -1054,6 +1075,7 @@ export class DemandVfs {
     const from = this.#split(fromRaw)
     const to = this.#split(toRaw)
     if (from === null || to === null) return ERRNO_INVAL
+    if (from.ns === 'chronolog' && to.ns === 'chronolog') return this.#chronologFs?.rename(from.sub, to.sub) ?? ERRNO_ROFS
     const writable = (ns: string) => ns === 'tmp' || ns === 'mnt'
     if (from.ns !== to.ns) return writable(from.ns) && writable(to.ns) ? ERRNO_XDEV : ERRNO_ROFS
     if (!writable(from.ns)) return ERRNO_ROFS
@@ -1352,6 +1374,9 @@ interface OpenFd {
   packageDir?: NonNullable<ReturnType<DemandVfs['readdir']>>
   /** `/dev/chronolog`: the request written so far (its answer is `data`). */
   request?: Uint8Array
+  /** Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`): buffered until close/exit. */
+  control?: boolean
+  controlFlushed?: boolean
 }
 
 function fdSize(entry: OpenFd): number {
@@ -1504,6 +1529,22 @@ function deterministicRandomBytes(intentId: string, counter: number, len: number
   return out
 }
 
+function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } {
+  if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
+  if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
+  const key = canonicalJson([topic, query])
+  const ans = shared.queryCache.get(key)
+  if (ans === undefined) throw new PendingProcQueryError(topic, query)
+  if (!shared.logReadSeen.has(key)) {
+    shared.logReadSeen.add(key)
+    shared.logReads.push({ topic, query, answer: digestStr(canonicalJson(ans)) })
+  }
+  if (ans.value !== undefined) {
+    for (const h of contentResourceHashes([ans.value])) shared.admittedCas.add(h)
+  }
+  return ans
+}
+
 function runSingleWasmInstance(
   shared: SharedProcState,
   program: ResolvedProgram,
@@ -1610,19 +1651,7 @@ function runSingleWasmInstance(
   }
 
   const askTopic = (topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } => {
-    if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
-    if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
-    const key = canonicalJson([topic, query])
-    const ans = shared.queryCache.get(key)
-    if (ans === undefined) throw new PendingProcQueryError(topic, query)
-    if (!shared.logReadSeen.has(key)) {
-      shared.logReadSeen.add(key)
-      shared.logReads.push({ topic, query, answer: digestStr(canonicalJson(ans)) })
-    }
-    if (ans.value !== undefined) {
-      for (const h of contentResourceHashes([ans.value])) shared.admittedCas.add(h)
-    }
-    return ans
+    return askSharedTopic(shared, topic, query)
   }
   // A `/dev/chronolog` request makes the call its import makes, at the same charge.
   const deviceAnswer = (req: ChronologDeviceRequest): ChronologDeviceAnswer => {
@@ -1630,6 +1659,28 @@ function runSingleWasmInstance(
     // A one-shot run is a function of its inputs: it has no `await_http`, so no HTTP either. Nor
     // does it link files: its output names each file it writes.
     if (req.call === 'http' || req.call === 'link') return { error: 'chronolog:unavailable' }
+    if (req.call === 'topic_write') {
+      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+      const body = req.request as Record<string, JsonValue>
+      if (typeof body.command !== 'string' || !body.command) return { error: 'chronolog:invalid_request' }
+      ;(shared.stagedWrites[req.topic] ??= []).push({ command: body.command, arguments: body.arguments ?? {} })
+      return { value: null }
+    }
+    if (req.call === 'source_push') {
+      if (!SOURCE_TOPIC_RE.test(req.topic)) return { error: 'source:invalid_topic' }
+      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+      const body = req.request as Record<string, JsonValue>
+      const action = typeof body.action === 'string' && body.action.length > 0 ? body.action : 'push'
+      const args = body.arguments !== undefined ? body.arguments : body
+      ;(shared.stagedWrites[req.topic] ??= []).push({ command: action, arguments: args })
+      return { value: null }
+    }
+    if (req.call === 'source_query') {
+      if (!SOURCE_TOPIC_RE.test(req.topic)) return { error: 'source:invalid_topic' }
+      const ans = askTopic(req.topic, req.request)
+      if (ans.error === 'PROC_LOG_QUERY_DISABLED') return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+      return ans.error !== undefined ? { error: ans.error } : { value: ans.value ?? null }
+    }
     if (!SQL_TOPIC_RE.test(req.topic) && req.call !== 'log_query') return { error: 'db:invalid_topic' }
     if (req.call === 'sql_exec') {
       if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
@@ -1925,7 +1976,7 @@ function runSingleWasmInstance(
         total += len
       }
       chargeHost(total)
-      if (entry.kind === 'file' && total > 0) {
+      if (entry.kind === 'file' && total > 0 && !entry.control) {
         const rc = shared.vfs.writeFile(entry.path, entry.data)
         if (rc !== ERRNO_SUCCESS) return rc
       }
@@ -2003,7 +2054,14 @@ function runSingleWasmInstance(
     },
     fd_close: (fd: number) => {
       chargeHost()
-      return table.close(fd)
+      const entry = fds.get(fd)
+      let flushRc = ERRNO_SUCCESS
+      if (entry?.control && !entry.controlFlushed && entry.data.byteLength > 0) {
+        entry.controlFlushed = true
+        flushRc = shared.vfs.writeFile(entry.path, entry.data)
+      }
+      const closeRc = table.close(fd)
+      return flushRc !== ERRNO_SUCCESS ? flushRc : closeRc
     },
     fd_sync: () => ERRNO_SUCCESS,
     fd_datasync: () => ERRNO_SUCCESS,
@@ -2047,14 +2105,17 @@ function runSingleWasmInstance(
         return ERRNO_SUCCESS
       }
       if (trunc && st.readOnly) return ERRNO_ROFS
-      const reader = trunc ? undefined : st.reader ?? shared.vfs.openCommitted(full)
-      const data = trunc || reader !== undefined ? new Uint8Array(0) : shared.vfs.readOverlay(full)
-      if (trunc) {
+      const isControl = st.control !== undefined
+      const reader = trunc || isControl ? undefined : st.reader ?? shared.vfs.openCommitted(full)
+      const data = trunc || isControl || reader !== undefined
+        ? new Uint8Array(0)
+        : (st.bytes !== undefined ? st.bytes.slice() : shared.vfs.readOverlay(full))
+      if (trunc && !isControl) {
         const rc = shared.vfs.writeFile(full, data)
         if (rc !== ERRNO_SUCCESS) return rc
       }
       nextFd = fd + 1
-      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data, ...(reader === undefined ? {} : { reader }) })
+      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data, ...(reader === undefined ? {} : { reader }), ...(isControl ? { control: true } : {}) })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
     },
@@ -2418,6 +2479,12 @@ function runSingleWasmInstance(
     if (!(err instanceof ProgramFuelLimitError) || !budget.own) throw err
     signal = SIGXCPU
   }
+  for (const entry of fds.values()) {
+    if (entry.control && !entry.controlFlushed && entry.data.byteLength > 0) {
+      entry.controlFlushed = true
+      shared.vfs.writeFile(entry.path, entry.data)
+    }
+  }
   return {
     exitCode, ...(signal === undefined ? {} : { signal }),
     stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES,
@@ -2600,6 +2667,25 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           zkLoadable: options.zkVerifier !== undefined,
           builds,
         }
+        if (descriptor.queriesLog === true) {
+          const cfsHints = isRecord(inputs.chronologFs) ? inputs.chronologFs : {}
+          vfs.setChronologFs(new ChronologFs({
+            cas,
+            partition,
+            timeMs,
+            queriesLog: true,
+            askTopic: (topic, query) => askSharedTopic(shared, topic, query),
+            canWrite: topic => shared.writesAllowed.has(topic),
+            stageWrite: (topic, command, args) => {
+              ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
+            },
+            isAdmittedCas: hash => shared.admittedCas.has(hash),
+            ...(typeof cfsHints.sourceTopic === 'string' ? { sourceTopic: cfsHints.sourceTopic } : {}),
+            ...(typeof cfsHints.dbTopic === 'string' ? { dbTopic: cfsHints.dbTopic } : {}),
+            ...(typeof cfsHints.wwwRoot === 'string' ? { wwwRoot: cfsHints.wwwRoot } : {}),
+            ...(typeof env.CHRONOLOG_OS_TOPIC === 'string' ? { osTopic: env.CHRONOLOG_OS_TOPIC } : {}),
+          }))
+        }
         try {
           const exec = resolveProgram(descriptor.program, args[0])
           // The root program compiles before the run starts, not by stopping it
@@ -2618,6 +2704,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           }
           const blobs: Uint8Array[] = []
           const commands = vfs.stagedVfsCommands(blobs)
+          vfs.flushChronologWrites(blobs)
           const snap = vfs.snapshotReads()
           const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
           const reads: WasiProcV3Reads = { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
