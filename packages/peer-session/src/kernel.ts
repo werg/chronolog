@@ -146,7 +146,17 @@ export async function createReplaySqliteDriver(wasmModule?: WebAssembly.Module) 
 
 export { FuelMeter, FuelExhaustedError } from '@chronolog/materializer'
 /** The key a build of a program is stored and claimed under (`ProgramBuilds.find`, `built` and `claims`). */
-export { buildKey, BUILD_FORMAT_PREFIX, type BuildSpec, type ProgramBuilds, type ProgramBuildClaim } from '@chronolog/materializer'
+export {
+  buildKey,
+  BUILD_FORMAT_PREFIX,
+  wasiProcV3Build,
+  wasiProcV3BuildKey,
+  WASI_PROC_V3_BUILD_FORMAT,
+  type BuildSpec,
+  type ProgramBuilds,
+  type ProgramBuildClaim,
+  type WasiProcV3Lowering,
+} from '@chronolog/materializer'
 
 export {
   detectHostJetAbi,
