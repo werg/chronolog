@@ -643,7 +643,7 @@ export class DerivationTable implements DeriveHost {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
     const keys = this.#keys(request, d)
-    if (!doesQueryLog(d)) {
+    if (!doesQueryLog(d) && this.#options.abortFor?.(factId) === undefined && !this.#defers(keys.execKey, factId)) {
       const existing = this.#inFlight.get(keys.execKey)
       if (existing !== undefined) { await existing; return }
       const p = this.#resolveUncached(d, keys, request, view, factId, run)

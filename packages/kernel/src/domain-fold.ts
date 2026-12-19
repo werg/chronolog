@@ -908,8 +908,13 @@ export class DomainFoldEngine {
           for (let i = 0; i < window.length; i++) {
             const task = window[i]!, result = results[i]!, fact = params.facts[factIndex + i]!
             const stale = changed.size > 0 && (task.heads || [...task.reads].some(t => changed.has(t)))
+            const extraPartsFuel = fact.parts.length > 1
+              ? (result.status === 'fulfilled'
+                ? result.value.statementFuelUsed - options.statementFuelUsed
+                : (fact.parts.length - 1) * this.#costSchedule.perFactMaxFuel)
+              : 0
             try {
-              if (stale || statementFuelUsed + this.#costSchedule.perFactMaxFuel > this.#costSchedule.perStatementMaxFuel) {
+              if (stale || statementFuelUsed + extraPartsFuel + this.#costSchedule.perFactMaxFuel > this.#costSchedule.perStatementMaxFuel) {
                 const retry = await this.#applyBatch({ ...params, facts: [fact], statementFuelUsed }, undefined, true)
                 statementFuelUsed = retry.statementFuelUsed
                 outcomes.push(...retry.outcomes)

@@ -2068,17 +2068,14 @@ function runSingleWasmInstance(
         return ERRNO_SUCCESS
       }
       if (trunc && st.readOnly) return ERRNO_ROFS
-      const isControl = st.control !== undefined
-      const reader = trunc || isControl ? undefined : st.reader ?? shared.vfs.openCommitted(full)
-      const data = trunc || isControl || reader !== undefined
-        ? new Uint8Array(0)
-        : (st.bytes !== undefined ? st.bytes.slice() : shared.vfs.readOverlay(full))
-      if (trunc && !isControl) {
+      const reader = trunc ? undefined : st.reader ?? shared.vfs.openCommitted(full)
+      const data = trunc || reader !== undefined ? new Uint8Array(0) : shared.vfs.readOverlay(full)
+      if (trunc) {
         const rc = shared.vfs.writeFile(full, data)
         if (rc !== ERRNO_SUCCESS) return rc
       }
       nextFd = fd + 1
-      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data, ...(reader === undefined ? {} : { reader }), ...(isControl ? { control: true } : {}) })
+      fds.set(fd, { kind: 'file', path: full, writable: !st.readOnly, append, offset: 0, data, ...(reader === undefined ? {} : { reader }) })
       dv().setUint32(outFdPtr >>> 0, fd, true)
       return ERRNO_SUCCESS
     },

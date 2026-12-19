@@ -351,4 +351,47 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     wmState = { name: 'Beta-Changed' }
     expect(await validateWasiProcV3Reads(cas, 'public', {}, res.reads as unknown as JsonValue, queryTopic)).toBe(false)
   })
+
+  it('treats same-path rename as a POSIX no-op and skips no-op /src flush commits', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const helloBytes = utf8('hello world\n')
+    const helloBlob = await putBlobDag(cas, helloBytes, 'public')
+    const treeJson = utf8(JSON.stringify({
+      format: 'chronolog-source-tree/v1',
+      entries: [['hello.txt', '100644', '3b18e512dba79e4c8300dd08aeb37f8e728b8dad', {
+        profile: 'chronolog-blob-v2', visibility: 'public', hash: helloBlob.hash, bytes: helloBytes.byteLength, mediaType: 'application/octet-stream',
+      }]],
+    }))
+    const treeBlob = await putBlobDag(cas, treeJson, 'public')
+    const headSha = '1'.repeat(40)
+    const staged: { topic: string; command: string; args: JsonValue }[] = []
+    const fs = new ChronologFs({
+      cas,
+      partition: 'public',
+      timeMs: 1700000000000,
+      queriesLog: true,
+      askTopic: (topic, query) => {
+        if (topic === '$topics') return { value: ['source'] }
+        const q = query as { kind?: string }
+        if (topic === 'source' && q?.kind === 'summary') return { value: { defaultBranch: 'main', head: headSha } }
+        if (topic === 'source' && q?.kind === 'commits') return { value: { commits: [{ sha: headSha, treeHash: treeBlob.hash }] } }
+        return { value: null }
+      },
+      canWrite: topic => topic === 'source',
+      stageWrite: (topic, command, args) => { staged.push({ topic, command, args }) },
+      isAdmittedCas: () => false,
+    })
+
+    // Same-path rename must preserve file and not delete it
+    expect(fs.rename('/src/hello.txt', '/src/hello.txt')).toBe(0)
+    expect(fs.stat('/src/hello.txt')?.kind).toBe('file')
+
+    // Create + unlink temporary file leaves tree identical to base -> flushWrites skips no-op commit
+    expect(fs.writeFile('/src/temp.txt', utf8('scratch'))).toBe(0)
+    expect(fs.unlink('/src/temp.txt')).toBe(0)
+    const blobs: Uint8Array[] = []
+    fs.flushWrites(blobs)
+    expect(staged).toHaveLength(0)
+    expect(blobs).toHaveLength(0)
+  })
 })

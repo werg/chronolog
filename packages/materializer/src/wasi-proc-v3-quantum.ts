@@ -850,7 +850,7 @@ interface QuantumFd {
   path: string
   data: Uint8Array
   /** A read-only `/pkg` or `/src`/`/db`/`/www`/`/sys` file, read in place: never copied into checkpoints. */
-  readonly reader?: CommittedVfsFile
+  reader?: CommittedVfsFile
   /** Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`): flushed on close/step end. */
   control?: boolean
   controlFlushed?: boolean
@@ -998,6 +998,8 @@ function buildQuantumWasiHost(init: {
   readonly topicWrites: readonly string[]
   /** Topic queries: whether the descriptor may make them, and the answers fetched for this step. */
   readonly queries: { readonly allowed: boolean; readonly answers: ReadonlyMap<string, TopicAnswer> }
+  /** Optional ChronologFS mount hints (`sourceTopic`, `dbTopic`, `wwwRoot`). */
+  readonly chronologFsHints?: { readonly sourceTopic?: string; readonly dbTopic?: string; readonly wwwRoot?: string }
   /** The read-only `/pkg` view, fixed by the run's descriptor and input packages. */
   readonly packages: PackageMounts
   /** The process's own `/tmp`, as its checkpoint left it, and the most bytes it may hold in all. */
@@ -1050,6 +1052,7 @@ function buildQuantumWasiHost(init: {
   /** The process's `/tmp` now, for its checkpoint. */
   readonly tmp: () => ProcTmp
   readonly flushOpenFiles: () => void
+  readonly flushChronologWrites: (blobs: Uint8Array[]) => void
   /** The drive writes of this step; `blobs` receives what they name that the answer stores. */
   readonly stagedCommands: (blobs: Uint8Array[]) => readonly { readonly command: string; readonly arguments: Readonly<Record<string, JsonValue>> }[]
   readonly stdoutText: () => string
@@ -1341,6 +1344,46 @@ function buildQuantumWasiHost(init: {
     return 0
   }
 
+  // Topic reads, as in a one-shot run. An answer this step has not fetched yet runs the attempt
+  // again once it has, so a call completes within its step and its answer is in the step's reads.
+  const logSeen = new Set<string>()
+  const admittedCas = new Set<string>()
+  const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
+    if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
+    if (writes[topic] !== undefined) return { error: 'vm:read_after_write' }
+    const key = canonicalJson([topic, query])
+    const answer = init.queries.answers.get(key)
+    if (answer === undefined) throw new PendingProcQueryError(topic, query)
+    reads.pure = false
+    if (!logSeen.has(key)) {
+      logSeen.add(key)
+      reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })
+    }
+    if (answer.value !== undefined) {
+      for (const h of contentResourceHashes([answer.value])) admittedCas.add(h)
+    }
+    return answer
+  }
+  const chronologFs: ChronologFs | null = init.queries.allowed ? new ChronologFs({
+    cas,
+    partition,
+    timeMs: init.timeMs,
+    queriesLog: true,
+    askTopic,
+    canWrite: topic => init.topicWrites.includes(topic),
+    stageWrite: (topic, command, args) => {
+      if (!init.topicWrites.includes(topic) || writeCount >= 64) return
+      const objArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, JsonValue>
+      ;(writes[topic] ??= []).push({ command, arguments: objArgs })
+      writeCount++
+    },
+    isAdmittedCas: hash => admittedCas.has(hash),
+    ...(init.chronologFsHints?.sourceTopic !== undefined ? { sourceTopic: init.chronologFsHints.sourceTopic } : {}),
+    ...(init.chronologFsHints?.dbTopic !== undefined ? { dbTopic: init.chronologFsHints.dbTopic } : {}),
+    ...(init.chronologFsHints?.wwwRoot !== undefined ? { wwwRoot: init.chronologFsHints.wwwRoot } : {}),
+    ...(typeof init.state.env.CHRONOLOG_OS_TOPIC === 'string' ? { osTopic: init.state.env.CHRONOLOG_OS_TOPIC } : {}),
+  }) : null
+
   let extUsed = init.state.ext !== undefined
   let fds = new Map<number, QuantumFd>([
     [0, { kind: 'stdin', path: '/dev/stdin', data: new Uint8Array(0), offset: 0, writable: false, append: false, dirty: false }],
@@ -1354,16 +1397,25 @@ function buildQuantumWasiHost(init: {
   if (init.state.openFds !== undefined) {
     for (const saved of init.state.openFds) {
       const pkg = saved.builtin ? null : pkgSub(saved.path)
-      // A package file is reopened from the same content, which the checkpoint does not copy.
-      const node = pkg === null || saved.directory ? null : init.packages.stat(pkg)
-      if (pkg !== null && !saved.directory && node?.kind !== 'file') continue
-      if (saved.builtin || pkg !== null || tmpSub(saved.path) !== null || allowed(saved.path)) {
+      const inChronolog = !saved.builtin && chronologFs !== null && ChronologFs.split(saved.path) !== null
+      // A package or Chronolog virtual file is reopened from content, which the checkpoint does not copy.
+      const pkgNode = pkg === null || saved.directory ? null : init.packages.stat(pkg)
+      if (pkg !== null && !saved.directory && pkgNode?.kind !== 'file') continue
+      const cfsNode = inChronolog && !saved.directory ? chronologFs.stat(saved.path) : null
+      if (inChronolog && !saved.directory && !saved.dirty && cfsNode === null) continue
+      if (saved.builtin || pkg !== null || inChronolog || tmpSub(saved.path) !== null || allowed(saved.path)) {
         const target = saved.fd < 0 ? mappedFiles : fds
+        const restoredData = base64ToBytes(saved.dataBase64)
+        const restoredReader = pkgNode?.kind === 'file'
+          ? pkgNode.reader
+          : (inChronolog && !saved.dirty && restoredData.byteLength === 0 && cfsNode?.kind === 'file' ? cfsNode.reader : undefined)
+        const restoredControl = inChronolog && cfsNode?.control !== undefined
         target.set(saved.fd, {
           kind: saved.builtin ?? (saved.directory ? 'dir' : 'file'),
           path: saved.path,
-          data: base64ToBytes(saved.dataBase64),
-          ...(node?.kind === 'file' ? { reader: node.reader } : {}),
+          data: restoredData,
+          ...(restoredReader !== undefined ? { reader: restoredReader } : {}),
+          ...(restoredControl ? { control: true } : {}),
           offset: saved.offset,
           writable: saved.writable,
           append: saved.append,
@@ -1500,24 +1552,30 @@ function buildQuantumWasiHost(init: {
     return null
   }
 
-  const flush = (entry: QuantumFd): void => {
+  const materializeReader = (entry: QuantumFd): void => {
+    if (entry.reader === undefined) return
+    entry.data = readCommittedVfsFile(entry.reader)
+    delete entry.reader
+  }
+
+  const flush = (entry: QuantumFd): number => {
     // `/tmp` is written through: nothing to flush
     if (tmpSub(entry.path) !== null) {
       entry.dirty = false
-      return
+      return 0
     }
     if (entry.control && chronologFs !== null) {
-      flushChronologControlFd(entry, (p, d) => chronologFs.writeFile(p, d))
-      return
+      return flushChronologControlFd(entry, (p, d) => chronologFs.writeFile(p, d))
     }
     if (chronologFs !== null && ChronologFs.split(entry.path) !== null) {
       if (entry.dirty && entry.kind === 'file' && entry.writable && !entry.detached) {
-        chronologFs.writeFile(entry.path, entry.data)
+        const rc = chronologFs.writeFile(entry.path, entry.data)
         entry.dirty = false
+        return rc
       }
-      return
+      return 0
     }
-    if (!entry.dirty || entry.detached || entry.kind !== 'file' || !allowed(entry.path)) return
+    if (!entry.dirty || entry.detached || entry.kind !== 'file' || !allowed(entry.path)) return 0
     const sub = stripMnt(entry.path)!
     const bytes = entry.data.slice()
     overlay.set(sub, bytes)
@@ -1525,6 +1583,7 @@ function buildQuantumWasiHost(init: {
     quantumDeleted.delete(sub)
     if (treeRoot === null) flushedPaths.add(sub)
     entry.dirty = false
+    return 0
   }
   const syncFd = (fd: number): number => {
     const entry = fds.get(fd)
@@ -2041,6 +2100,7 @@ function buildQuantumWasiHost(init: {
         else {
           const entry = fds.get(fd)
           if (entry === undefined || entry.kind !== 'file' || !entry.writable) return 8
+          materializeReader(entry)
           const pos = entry.append ? entry.data.byteLength : entry.offset
           const end = pos + chunk.byteLength
           if (end > entry.data.byteLength) {
@@ -2069,8 +2129,9 @@ function buildQuantumWasiHost(init: {
     fd_close: (fd: number) => {
       if (fd <= 3 || ext.table.handles.has(fd)) charge()
       const entry = fds.get(fd)
-      if (entry) flush(entry)
-      return ext.table.close(fd)
+      const flushRc = entry ? flush(entry) : 0
+      const closeRc = ext.table.close(fd)
+      return flushRc !== 0 ? flushRc : closeRc
     },
     fd_seek: (fd: number, delta: bigint, whence: number, outPtr: number) => {
       const entry = fds.get(fd)
@@ -2116,17 +2177,21 @@ function buildQuantumWasiHost(init: {
       if (!entry.writable) return 2
       if (size < 0n || size > BigInt(Number.MAX_SAFE_INTEGER)) return 28
       const length = Number(size)
-      if (length === entry.data.byteLength) return 0
+      if (length === fdSize(entry)) return 0
       const sub = entry.detached ? null : tmpSub(entry.path)
       // No allocation on refusal. Bound a detached file and a drive file too.
       const used = sub === null ? 0 : tmpBytes - (tmp.files.get(sub)?.size ?? 0)
       if (length > init.tmpCap - used) return ERRNO_NOSPC
+      materializeReader(entry)
       const data = new Uint8Array(length)
       data.set(entry.data.subarray(0, length))
       entry.data = data
       entry.dirty = true
       if (sub !== null) tmpPut(sub, data)
-      else if (!entry.detached) {
+      else if (chronologFs !== null && ChronologFs.split(entry.path) !== null && !entry.control && !entry.detached) {
+        const rc = chronologFs.writeFile(entry.path, data)
+        if (rc !== 0) return rc
+      } else if (!entry.detached) {
         const path = stripMnt(entry.path)
         if (path !== null) {
           overlay.set(path, data.slice())
@@ -2391,6 +2456,21 @@ function buildQuantumWasiHost(init: {
       const toTmp = tmpSub(to)
       if ((fromTmp === null) !== (toTmp === null)) return ERRNO_XDEV
       if (fromTmp !== null && toTmp !== null) return tmpRename(fromTmp, toTmp, from, to)
+      if (chronologFs !== null) {
+        const fromCfs = ChronologFs.split(from)
+        const toCfs = ChronologFs.split(to)
+        if (fromCfs !== null && toCfs !== null) {
+          const rc = chronologFs.rename(from, to)
+          if (rc === 0) {
+            if (from !== to) {
+              detachFds(to)
+              moveFds(from, to)
+            }
+          }
+          return rc
+        }
+        if (fromCfs !== null || toCfs !== null) return ERRNO_XDEV
+      }
       if (!allowed(from) || !allowed(to)) return ERRNO_NOTCAPABLE
       const fromSub = stripMnt(from)
       const toSub = stripMnt(to)
@@ -2562,42 +2642,6 @@ function buildQuantumWasiHost(init: {
     if ((tl >>> 0) > 128 || (rl >>> 0) > 8192 || (tp >>> 0) + tl > u8().length || (rp >>> 0) + rl > u8().length) return -1
     return stageWrite(kind, readStr(tp, tl) || kind, () => JSON.parse(readStr(rp, rl)))
   }
-  // Topic reads, as in a one-shot run. An answer this step has not fetched yet runs the attempt
-  // again once it has, so a call completes within its step and its answer is in the step's reads.
-  const logSeen = new Set<string>()
-  const admittedCas = new Set<string>()
-  const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
-    if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
-    if (writes[topic] !== undefined) return { error: 'vm:read_after_write' }
-    const key = canonicalJson([topic, query])
-    const answer = init.queries.answers.get(key)
-    if (answer === undefined) throw new PendingProcQueryError(topic, query)
-    reads.pure = false
-    if (!logSeen.has(key)) {
-      logSeen.add(key)
-      reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })
-    }
-    if (answer.value !== undefined) {
-      for (const h of contentResourceHashes([answer.value])) admittedCas.add(h)
-    }
-    return answer
-  }
-  const chronologFs: ChronologFs | null = init.queries.allowed ? new ChronologFs({
-    cas,
-    partition,
-    timeMs: init.timeMs,
-    queriesLog: true,
-    askTopic,
-    canWrite: topic => init.topicWrites.includes(topic),
-    stageWrite: (topic, command, args) => {
-      if (!init.topicWrites.includes(topic) || writeCount >= 64) return
-      const objArgs = (args && typeof args === 'object' && !Array.isArray(args) ? args : {}) as Record<string, JsonValue>
-      ;(writes[topic] ??= []).push({ command, arguments: objArgs })
-      writeCount++
-    },
-    isAdmittedCas: hash => admittedCas.has(hash),
-    ...(typeof init.state.env.CHRONOLOG_OS_TOPIC === 'string' ? { osTopic: init.state.env.CHRONOLOG_OS_TOPIC } : {}),
-  }) : null
   // The owner's receipt for an HTTP wait, taken from the inbox once.
   const takeHttpReceipt = (id: string): string | null => {
     const i = inbox.findIndex(d => d.kind === 'http' && d.requestId === id)
@@ -2836,6 +2880,7 @@ function buildQuantumWasiHost(init: {
       }
     },
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
+    flushChronologWrites: (blobs: Uint8Array[]) => { chronologFs?.flushWrites(blobs) },
     stagedCommands: (blobs: Uint8Array[]) => {
       chronologFs?.flushWrites(blobs)
       blobs.push(...sealedBlobs)
@@ -3252,6 +3297,15 @@ async function runQuantum(
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
       queries: { allowed: options.queriesLog === true, answers },
+      ...(quantum.chronologFs && typeof quantum.chronologFs === 'object' && !Array.isArray(quantum.chronologFs)
+        ? {
+            chronologFsHints: {
+              ...(typeof (quantum.chronologFs as Record<string, unknown>).sourceTopic === 'string' ? { sourceTopic: (quantum.chronologFs as Record<string, string>).sourceTopic } : {}),
+              ...(typeof (quantum.chronologFs as Record<string, unknown>).dbTopic === 'string' ? { dbTopic: (quantum.chronologFs as Record<string, string>).dbTopic } : {}),
+              ...(typeof (quantum.chronologFs as Record<string, unknown>).wwwRoot === 'string' ? { wwwRoot: (quantum.chronologFs as Record<string, string>).wwwRoot } : {}),
+            },
+          }
+        : {}),
       state: {
         ...baseState,
         inbox: nextInbox,
@@ -3398,6 +3452,14 @@ async function runQuantum(
     }
     const tmpRoot = wasiHost !== null ? await writeProcTmp(cas, wasiHost.tmp(), partition) : undefined
     if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
+    // Flush any `/src` edits BEFORE snapshotting `wasiState` so staged `source.push` writes survive
+    // quantum suspension and their CAS blobs are linked by the checkpoint.
+    const chronologBlobs: Uint8Array[] = []
+    wasiHost?.flushChronologWrites(chronologBlobs)
+    const chronologBlobHashes: string[] = []
+    for (const blob of chronologBlobs) {
+      chronologBlobHashes.push((await putBlobDag(cas, blob, partition)).hash)
+    }
     const stored: StoredMerkleCheckpoint = {
       format: WASM_MERKLE_CHECKPOINT_FORMAT,
       commitment: decoded[1] as string,
@@ -3416,7 +3478,7 @@ async function runQuantum(
       ...(tmpRoot !== undefined ? { tmpRoot } : {}),
       ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
     }
-    const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : [])]
+    const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : []), ...chronologBlobHashes]
     let encoded = utf8(canonicalJson(stored as unknown as JsonValue, {
       maxBytes: HOST_STATE_LIMITS.maxBytes + 65_536, maxNodes: 8192, maxDepth: 32,
     }))

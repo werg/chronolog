@@ -624,7 +624,10 @@ export class ChronologFs {
       const objs: unknown[] = Array.isArray(schema.objects) ? (schema.objects as unknown[]) : []
       const lines = objs
         .filter((o): o is Record<string, JsonValue> => isRecord(o) && typeof o.sql === 'string' && !(typeof o.name === 'string' && o.name.startsWith('_rls_')))
-        .map(o => `${(o.sql as string).trim()};`)
+        .map(o => {
+          const s = (o.sql as string).trim()
+          return s.endsWith(';') ? s : `${s};`
+        })
       const bytes = utf8(lines.length > 0 ? lines.join('\n\n') + '\n' : '')
       return { kind: 'file', ino: stableIno('/db' + sub), size: bytes.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, bytes }
     }
@@ -1159,6 +1162,7 @@ export class ChronologFs {
     if (a === null || b === null || a.ns !== 'src' || b.ns !== 'src') return ERRNO_ROFS
     const st = this.#statSrc(a.sub)
     if (st === null) return ERRNO_NOENT
+    if (a.sub === b.sub) return ERRNO_SUCCESS
     if (st.kind !== 'file') return ERRNO_ISDIR
     let bytes: Uint8Array
     if (st.bytes !== undefined) bytes = st.bytes
@@ -1199,11 +1203,12 @@ export class ChronologFs {
     }
     walkBase(base.treeHash, '')
 
+    const pendingBlobs: Uint8Array[] = []
     for (const [sub, ov] of this.#srcOverlay) {
       const mode = (ov.mode & 0o111) ? '100755' : '100644'
       const sha = gitObjectSha('blob', ov.bytes)
       const hash = computeBlobDagHash(ov.bytes)
-      blobs.push(ov.bytes)
+      pendingBlobs.push(ov.bytes)
       const ref: JsonValue = {
         profile: 'chronolog-blob-v2',
         visibility: 'public',
@@ -1255,7 +1260,7 @@ export class ChronologFs {
         entries: rawEntries.map(e => [e.name, e.mode, e.sha, e.ref]),
       }))
       const treeHash = computeBlobDagHash(treeJson)
-      blobs.push(treeJson)
+      pendingBlobs.push(treeJson)
       const ref: JsonValue = {
         profile: 'chronolog-blob-v2',
         visibility: 'public',
@@ -1267,6 +1272,13 @@ export class ChronologFs {
     }
 
     const built = buildTree(root)
+    if (base.treeHash !== null && built.hash === base.treeHash) {
+      this.#srcOverlay.clear()
+      this.#srcDirs.clear()
+      this.#srcDeleted.clear()
+      return
+    }
+    blobs.push(...pendingBlobs)
     const sec = Math.max(0, Math.floor(this.#host.timeMs / 1000))
     const lines = [`tree ${built.sha}`]
     if (base.head !== null) lines.push(`parent ${base.head}`)
@@ -1290,5 +1302,8 @@ export class ChronologFs {
         bytes: totalBytes,
       }],
     })
+    this.#srcOverlay.clear()
+    this.#srcDirs.clear()
+    this.#srcDeleted.clear()
   }
 }

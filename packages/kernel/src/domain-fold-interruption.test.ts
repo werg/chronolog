@@ -8,6 +8,7 @@ import {
   type AuthorityOracle,
   type DomainProgram,
 } from './domain-fold.js'
+import { DEFAULT_COST_SCHEDULE } from './fuel.js'
 
 const LOG_ID = 'b'.repeat(64)
 const PROG_HASH = '2'.repeat(64)
@@ -206,6 +207,50 @@ describe('DomainFoldEngine: only deterministic outcomes are committed', () => {
     expect(par.starts.filter(x => x === 'read_vfs')).toHaveLength(2)
     // Fact 2 (wm) was independent and ran only once!
     expect(par.starts.filter(x => x === 'open_win')).toHaveLength(1)
+  })
+
+  it('retries a speculative multi-part fact when prior fuel would push its second part over perStatementMaxFuel', async () => {
+    const costSchedule = {
+      ...DEFAULT_COST_SCHEDULE,
+      weights: { ...DEFAULT_COST_SCHEDULE.weights, wasmOps: 1, jsTicks: 1 },
+      perFactMaxFuel: 1000,
+      perStatementMaxFuel: 2600,
+    }
+    const make = (parallel: boolean) => {
+      const e = new DomainFoldEngine({
+        domain: 'app', label: 'public', isDefaultDomain: true, topics: ['a', 'b', 'c'], logId: LOG_ID, costSchedule,
+      })
+      for (const t of ['a', 'b', 'c']) e.bindInitial(t, PROG_HASH, 0)
+      e.registerProgram({
+        hash: PROG_HASH,
+        parallel,
+        async reduce(state, command, _input, ctx) {
+          await Promise.resolve()
+          ctx.meter.charge('wasmOps', Number(command.split(':')[1] ?? 0))
+          return { state: (state as number) + 1 }
+        },
+      })
+      return e
+    }
+    // Statement starts with 500 fuel already used. Fact 1 uses 700+5=705 -> 1205.
+    // Fact 2 has two parts: Part 0 uses 600+5=605 -> 1810, so Part 1 (rawBudget 1000) exceeds 2600 -> rejected + rolled back!
+    const req = {
+      ...batch([
+        fact(1, [{ topic: 'a', command: 'inc:700' }]),
+        fact(2, [{ topic: 'b', command: 'inc:600' }, { topic: 'c', command: 'inc:100' }]),
+      ]),
+      statementFuelUsed: 500,
+    }
+    const par = make(true), ser = make(false)
+    const parRes = await par.applyBatch(req)
+    const serRes = await ser.applyBatch(req)
+    expect(parRes).toEqual(serRes)
+    expect(par.exportState()).toEqual(ser.exportState())
+    expect(parRes.outcomes.map(o => [o.topic, o.status, o.reason])).toEqual([
+      ['a', 'accepted', undefined],
+      ['b', 'rejected', 'ATOMIC_FACT_ROLLED_BACK'],
+      ['c', 'rejected', 'STATEMENT_GAS_LIMIT_EXCEEDED'],
+    ])
   })
 
   it('names only content hashes as missing', () => {
