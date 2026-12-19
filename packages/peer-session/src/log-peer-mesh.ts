@@ -188,6 +188,8 @@ export class LogPeerMesh {
   readonly #requested = new Map<string, number>()
   /** Members that dialed this session and were answered (kept while there is room). */
   readonly #accepted = new Set<string>()
+  /** Members attached directly via out-of-band / serverless WebRTC handshakes (exempt from linger & capacity eviction). */
+  readonly #manual = new Set<string>()
   readonly #listeners = new Set<(peers: readonly LogPeerInfo[]) => void>()
   readonly #waiters = new Map<string, Set<{ resolve(link: LogPeerLinkConnection): void }>>()
   #inFlight = 0
@@ -277,6 +279,7 @@ export class LogPeerMesh {
     this.#holds.clear()
     this.#answeredInHold.clear()
     this.#accepted.clear()
+    this.#manual.clear()
     const links = [...this.#links]
     for (const [peer, link] of links) this.#retire(peer, link)
     await Promise.all(links.map(([, link]) => link.connection.close().catch(() => undefined)))
@@ -305,8 +308,42 @@ export class LogPeerMesh {
 
   #reasons(member: string, link: Link): string[] {
     const reasons = [...(this.#wanted.get(member) ?? [])]
+    if (this.#manual.has(member) && !reasons.includes('manual')) reasons.push('manual')
     if (link.accepted && reasons.length === 0) reasons.push('accepted')
     return reasons
+  }
+
+  /**
+   * Attach an already-opened direct WebRTC connection (such as a serverless out-of-band offer/answer
+   * handshake via `createManualPeerOffer` / `acceptManualPeerOffer`) to the mesh. The link carries
+   * facts, content, presence, and live signals immediately, stays pinned until closed or revoked by
+   * the log's authority (`!isReader`), and requires no signaling server.
+   */
+  attach(connection: LogPeerLinkConnection, options: { readonly signal?: AbortSignal } = {}): () => Promise<void> {
+    if (this.#stop.signal.aborted) throw Object.assign(new Error('LOG_PEERS_CLOSED'), { code: 'LOG_PEERS_CLOSED' })
+    if (this.#paused) throw Object.assign(new Error('LOG_NETWORK_PAUSED'), { code: 'LOG_NETWORK_PAUSED' })
+    if (connection.peer === this.#host.publicKeyHex) throw Object.assign(new Error('LOG_RTC_SELF'), { code: 'LOG_RTC_SELF' })
+    if (!this.#host.isReader(connection.peer)) throw Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' })
+    const session = connection.peerSession !== null && /^[0-9a-f]{32}$/u.test(connection.peerSession)
+      ? connection.peerSession
+      : '0'.repeat(32)
+    const member = signalMember(connection.peer, session)
+    const existing = this.#links.get(member)
+    if (existing !== undefined) this.#retire(member, existing)
+    this.#manual.add(member)
+    this.#failures.delete(member)
+    this.#open(connection.peer, session, connection, false)
+    const detach = async (): Promise<void> => {
+      this.#manual.delete(member)
+      const current = this.#links.get(member)
+      if (current?.connection === connection) this.#retire(member, current)
+      else await connection.close().catch(() => undefined)
+    }
+    if (options.signal !== undefined) {
+      if (options.signal.aborted) void detach()
+      else options.signal.addEventListener('abort', () => { void detach() }, { once: true })
+    }
+    return detach
   }
 
   /** The link to `peer` (to its `session`, or to the session linked longest), if one is open. */
@@ -452,7 +489,7 @@ export class LogPeerMesh {
     for (const [peer, link] of [...this.#links]) {
       // The log no longer lets it read: drop the link at once
       if (!this.#host.isReader(link.peer)) { this.#retire(peer, link); continue }
-      if (this.#wanted.has(peer)) { link.unwantedSince = null; continue }
+      if (this.#wanted.has(peer) || this.#manual.has(peer)) { link.unwantedSince = null; continue }
       // A link this device no longer wants (the ring moved as members came and went): close it once
       // it stayed unwanted a while. A link the peer dialed is the peer's to close first: it waits
       // three times as long here (both ends answered each other's dials, or only the peer asks).
@@ -465,7 +502,7 @@ export class LogPeerMesh {
     if (this.#links.size > this.#maxLinks) {
       for (const [peer, link] of [...this.#links]) {
         if (this.#links.size <= this.#maxLinks) break
-        if (!this.#wanted.has(peer)) this.#retire(peer, link)
+        if (!this.#wanted.has(peer) && !this.#manual.has(peer)) this.#retire(peer, link)
       }
     }
     if (recheck !== Infinity) this.#recheckIn(recheck)
@@ -650,6 +687,7 @@ export class LogPeerMesh {
     if (this.#links.get(peer) !== link) return
     this.#links.delete(peer)
     this.#accepted.delete(peer)
+    this.#manual.delete(peer)
     link.detach()
     link.stop.abort()
     void link.connection.close().catch(() => undefined)

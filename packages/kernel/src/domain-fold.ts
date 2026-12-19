@@ -612,7 +612,7 @@ export class DomainFoldEngine {
     if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
     this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
-    this.#state.set(topic, structuredClone(initialState))
+    this.#state.set(topic, initialState instanceof TopicPage ? initialState : structuredClone(initialState))
   }
 
   /**
@@ -1467,7 +1467,7 @@ export class DomainFoldEngine {
     }
     for (const t of selectedTopics) {
       const b = this.#bindings.get(t)
-      if (b !== undefined) child.bindInitial(t, b, this.#state.get(t))
+      if (b !== undefined) child.bindInitial(t, b, this.#state.raw(t))
       const lastOp = this.#lastOps.get(t)
       if (lastOp !== undefined) child.#lastOps.set(t, lastOp)
     }

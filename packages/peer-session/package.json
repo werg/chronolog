@@ -2,6 +2,7 @@
   "name": "@chronolog/peer-session",
   "version": "0.2.3",
   "type": "module",
+  "sideEffects": false,
   "exports": {
     ".": "./src/index.ts",
     "./native": "./src/native.ts",

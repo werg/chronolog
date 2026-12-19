@@ -295,6 +295,7 @@ files.set('package.json', JSON.stringify({
   keywords: ['crdt', 'local-first', 'sqlite', 'replication'],
   publishConfig: { access: 'public' },
   type: 'module',
+  sideEffects: false,
   description: 'Chronolog Merkle-DAG CRDT peer sessions with hash-pinned QuickJS-NG reducers, deterministic SQLite-CAS WASM, bundled pure-JS WebRTC, and zero native builds',
   exports: exportsMap,
   files: ['examples', 'LICENSE', '*.mjs', '*.d.ts', 'chunks', 'types', 'wasm', 'README.md', 'THIRD_PARTY_NOTICES.txt', 'provenance.json'],

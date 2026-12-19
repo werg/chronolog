@@ -626,7 +626,7 @@ export type VerifySetting = VerificationPolicy | {
 export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
-  readonly host?: LogServiceApi
+  readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with
    * one it is otherwise read from the service's boot answer.

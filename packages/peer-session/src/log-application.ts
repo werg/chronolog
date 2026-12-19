@@ -579,6 +579,12 @@ export interface LogPeersApi {
    * names it), else each of its online sessions.
    */
   connect(peer: string, options?: { readonly signal?: AbortSignal; readonly session?: string }): Promise<LogPeerLinkConnection>
+  /**
+   * Attach an already-opened direct peer connection (e.g. from serverless `createManualPeerOffer` /
+   * `acceptManualPeerOffer`) to the session's peer mesh so facts, content, presence and live signals
+   * flow over it immediately. Lazily initializes the mesh if `peers` was not passed at open time.
+   */
+  attach(connection: LogPeerLinkConnection, options?: { readonly signal?: AbortSignal }): () => Promise<void>
   /** Resolves once every link's fact exchange is idle. */
   settled(): Promise<void>
   /** Dials this device started, dials it made in answer to a peer's hello, and dials that failed. */
@@ -792,7 +798,7 @@ function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): vo
 export interface OpenLogApplicationOptions {
   readonly genesis: DomainLogGenesis
   readonly identity: LogPrincipalIdentity
-  readonly host: LogServiceApi
+  readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
   readonly store: BytesStore
   /** Content store (defaults to one over `store`). */
@@ -1165,7 +1171,9 @@ export class LogApplicationSession {
     const logId = options.genesis.logId
     this.#contentStore.attachSource('log', casMirrorContentSource([logContentMirror(hashes => this.session.host !== null
       ? this.session.requestContent(hashes)
-      : options.host.getContent(logId, hashes, { encodings: ['deflate-raw'] }), logId)]))
+      : options.host != null
+        ? options.host.getContent(logId, hashes, { encodings: ['deflate-raw'] })
+        : Promise.resolve({ nodes: [], absent: [...hashes] }), logId)]))
     const store = this.#contentStore
     const publish = async (root: string): Promise<void> => {
       this.#unpublished.add(root)
@@ -1394,7 +1402,7 @@ export class LogApplicationSession {
       // cannot reach the service knows the log's owners and links its readers (`peers`)
       genesis: options.genesis,
       identity: options.identity,
-      host: options.host,
+      ...(options.host !== undefined ? { host: options.host } : {}),
       domains: options.genesis.domains,
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
@@ -1541,6 +1549,10 @@ export class LogApplicationSession {
       onChange: listener => app.#mesh?.onChange(listener) ?? (() => undefined),
       connection: (peer, session) => app.#mesh?.connection(peer, session),
       connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(peer, options),
+      attach: (connection, options) => {
+        if (app.#mesh === null) app.#startMesh({})
+        return app.#mesh!.attach(connection, options)
+      },
       settled: () => app.#mesh?.settled() ?? Promise.resolve(),
       diagnostics: () => app.#mesh?.diagnostics() ?? { dials: 0, answered: 0, failed: 0 },
       setIce: ice => {

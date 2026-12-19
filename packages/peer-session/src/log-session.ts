@@ -1283,7 +1283,7 @@ export class LogSession {
       if (this.#deferredFoldDomains.size > 0) void this.flushDeferredFolds().catch(() => undefined)
     })
     this.#contentSources = options.contentSources ?? []
-    this.#host = options.host === undefined ? null : meteredHost(options.host, this.#costs, request => {
+    this.#host = options.host === undefined || options.host === null ? null : meteredHost(options.host, this.#costs, request => {
       if (request !== undefined && this.#idleRequests.has(request)) return undefined
       this.#demandReads++
       this.#idle?.preempt()
@@ -2614,7 +2614,7 @@ export class LogSession {
     readonly total?: number
   }): Promise<number> {
     const host = this.host
-    if (host === null) return 0
+    if (host === null && !this.#hasContentFallback()) return 0
     // A whole read (what the roots link too) reports its progress; a node read alone does not
     const shown = progress?.links !== false && this.#contentProgress.active
       ? new ContentReadProgress(this.#contentProgress, [...new Set(hashes)], progress?.total) : null
@@ -2628,7 +2628,7 @@ export class LogSession {
     }
   }
 
-  async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi, hashes: readonly string[], shown: ContentReadProgress | null, progress?: {
+  async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly string[], shown: ContentReadProgress | null, progress?: {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
@@ -2728,8 +2728,12 @@ export class LogSession {
       const FETCH_SLICE_HASHES = !isIdle ? 24 : eagerPrefetch ? 16 : 8
       const FETCH_CONCURRENCY = !isIdle ? 6 : eagerPrefetch ? 4 : 1
       const slices: string[][] = []
-      for (let i = 0; i < hostTodo.length; i += FETCH_SLICE_HASHES) slices.push(hostTodo.slice(i, i + FETCH_SLICE_HASHES))
-      const results = new Array<Awaited<ReturnType<typeof host.getContent>>>(slices.length)
+      if (host !== null) {
+        for (let i = 0; i < hostTodo.length; i += FETCH_SLICE_HASHES) slices.push(hostTodo.slice(i, i + FETCH_SLICE_HASHES))
+      } else {
+        for (const h of hostTodo) missing.add(h)
+      }
+      const results = new Array<Awaited<ReturnType<LogServiceApi['getContent']>>>(slices.length)
       let cursor = 0
       // Following links: each answer also carries what its nodes link, breadth first, as far as its
       // byte budget goes, so a cold tree takes about one answer per budget instead of one per level.
@@ -2743,7 +2747,7 @@ export class LogSession {
         && progress?.closure !== false
         && !isDelta
         && !isProbingHeader
-      const ingestSlice = async (index: number, got: Awaited<ReturnType<typeof host.getContent>>, flushImmediately: boolean): Promise<void> => {
+      const ingestSlice = async (index: number, got: Awaited<ReturnType<LogServiceApi['getContent']>>, flushImmediately: boolean): Promise<void> => {
         for (const h of got.absent) missing.add(h)
         const inflate = { inflated: 0 }
         // An answer carries only what it was asked for and what a node before it in the answer links.
@@ -2831,7 +2835,7 @@ export class LogSession {
         while (cursor < slices.length) {
           progress?.signal?.throwIfAborted()
           const index = cursor++
-          let got: Awaited<ReturnType<typeof host.getContent>>
+          let got: Awaited<ReturnType<LogServiceApi['getContent']>>
           try {
             got = await this.#getContentOnce(slices[index]!, closure, isIdle, progress?.signal)
           } catch (error) {
@@ -2893,7 +2897,7 @@ export class LogSession {
               missing.delete(n.hash)
               nodes.push({ hash: n.hash, bytes: n.bytes, partition: 'public' as const })
             }
-            if (missing.size > 0) {
+            if (missing.size > 0 && host !== null) {
               const hostRetry = await this.#getContentOnce([...missing].sort(), false, false, progress?.signal).catch(() => null)
               if (hostRetry !== null && hostRetry.nodes.length > 0) {
                 const inflate = { inflated: 0 }
