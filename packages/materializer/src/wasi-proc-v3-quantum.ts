@@ -34,7 +34,7 @@ import {
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
-import { dispatchChronologDevice, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE } from './wasi-vfs-router.js'
+import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   precompileWasmContinuation,
   residentBytes,
@@ -1130,18 +1130,8 @@ function buildQuantumWasiHost(init: {
     }
     return lookup(sub)
   }
-  const fileType = (kind: VfsEntry['kind']): number => kind === 'dir' ? 3 : kind === 'symlink' ? 7 : 4
   const writeFilestat = (outPtr: number, entry: VfsEntry): void => {
-    const p = outPtr >>> 0
-    const view = dv()
-    u8().fill(0, p, p + 64)
-    view.setBigUint64(p, 1n, true)
-    view.setBigUint64(p + 8, BigInt(entry.ino ?? 10), true)
-    view.setUint8(p + 16, fileType(entry.kind))
-    view.setBigUint64(p + 24, 1n, true)
-    view.setBigUint64(p + 32, BigInt(entry.size ?? 0), true)
-    const ns = BigInt(entry.updatedAtMs ?? 0) * 1_000_000n
-    for (const offset of [40, 48, 56]) view.setBigUint64(p + offset, ns, true)
+    writeWasiFilestat(u8(), dv(), outPtr, entry)
   }
   const writes = Object.fromEntries(Object.entries(init.state.writes ?? {}).filter(([topic]) => init.topicWrites.includes(topic)))
   let writeCount = Object.values(writes).reduce((n, list) => n + list.length, 0)
@@ -1516,10 +1506,8 @@ function buildQuantumWasiHost(init: {
       entry.dirty = false
       return
     }
-    if (entry.control && !entry.controlFlushed && entry.data.byteLength > 0 && chronologFs !== null) {
-      entry.controlFlushed = true
-      entry.dirty = false
-      chronologFs.writeFile(entry.path, entry.data)
+    if (entry.control && chronologFs !== null) {
+      flushChronologControlFd(entry, (p, d) => chronologFs.writeFile(p, d))
       return
     }
     if (chronologFs !== null && ChronologFs.split(entry.path) !== null) {
@@ -2504,7 +2492,7 @@ function buildQuantumWasiHost(init: {
         view.setBigUint64(0, BigInt(i + 1), true)
         view.setBigUint64(8, BigInt(child.ino ?? 10), true)
         view.setUint32(16, bytes.byteLength, true)
-        view.setUint8(20, fileType(child.kind))
+        view.setUint8(20, wasiFileType(child.kind))
         for (const part of [header, bytes]) {
           const take = Math.min(part.byteLength, cap - used)
           u8().set(part.subarray(0, take), (bufPtr >>> 0) + used)

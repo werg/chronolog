@@ -23,6 +23,60 @@ const ERRNO_NOENT = 44
 const ERRNO_NOTDIR = 54
 const ERRNO_ROFS = 69
 
+const FILETYPE_CHARACTER_DEVICE = 2
+const FILETYPE_DIRECTORY = 3
+const FILETYPE_REGULAR_FILE = 4
+const FILETYPE_SYMBOLIC_LINK = 7
+
+export interface WasiFilestatLike {
+  readonly kind: 'file' | 'dir' | 'symlink' | 'device'
+  readonly ino?: number
+  readonly size?: number
+  readonly updatedAtMs?: number
+}
+
+/** Map a POSIX/Chronolog entry kind to its WASI `filetype` byte. */
+export function wasiFileType(kind: 'file' | 'dir' | 'symlink' | 'device'): number {
+  return kind === 'device' ? FILETYPE_CHARACTER_DEVICE
+    : kind === 'dir' ? FILETYPE_DIRECTORY
+    : kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK
+    : FILETYPE_REGULAR_FILE
+}
+
+/** Write a canonical 64-byte WASI `filestat` record into guest linear memory (shared by one-shot & resident runtimes). */
+export function writeWasiFilestat(mem: Uint8Array, view: DataView, outPtr: number, st: WasiFilestatLike): void {
+  const p = outPtr >>> 0
+  mem.fill(0, p, p + 64)
+  view.setBigUint64(p, 1n, true) // dev
+  view.setBigUint64(p + 8, BigInt(st.ino ?? 10), true) // ino
+  view.setUint8(p + 16, wasiFileType(st.kind))
+  view.setBigUint64(p + 24, 1n, true) // nlink
+  view.setBigUint64(p + 32, BigInt(st.size ?? 0), true) // size
+  const ns = BigInt(st.updatedAtMs ?? 0) * 1_000_000n
+  view.setBigUint64(p + 40, ns, true) // atime (noatime -> updatedAtMs)
+  view.setBigUint64(p + 48, ns, true) // mtime
+  view.setBigUint64(p + 56, ns, true) // ctime
+}
+
+export interface ControlFdLike {
+  readonly path: string
+  readonly data: Uint8Array
+  control?: boolean
+  controlFlushed?: boolean
+  dirty?: boolean
+}
+
+/** Flush a buffered Plan 9 control file (`/db/.../exec`, `/sys/topics/.../ctl`) once on close or process exit. */
+export function flushChronologControlFd(
+  entry: ControlFdLike | undefined,
+  writeControl: (path: string, data: Uint8Array) => number,
+): number {
+  if (!entry?.control || entry.controlFlushed || entry.data.byteLength === 0) return 0
+  entry.controlFlushed = true
+  if (entry.dirty !== undefined) entry.dirty = false
+  return writeControl(entry.path, entry.data)
+}
+
 /** Normalize a POSIX absolute path (collapsing `.`, `..`, and repeated `/`); null on NUL bytes or overlong segments. */
 export function normalizePosixPath(raw: string, opts?: { readonly rejectBackslash?: boolean }): string | null {
   if (typeof raw !== 'string' || raw.includes('\0') || (opts?.rejectBackslash && raw.includes('\\'))) return null

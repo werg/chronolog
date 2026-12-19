@@ -37,7 +37,7 @@ import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } fro
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, chronologDeviceRead, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
-import { dispatchChronologDevice, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE } from './wasi-vfs-router.js'
+import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   FuelExhaustedError,
   FuelMeter,
@@ -1627,17 +1627,7 @@ function runSingleWasmInstance(
   }
 
   const writeFilestat = (bufPtr: number, st: NonNullable<ReturnType<DemandVfs['stat']>>) => {
-    const view = dv()
-    const p = bufPtr >>> 0
-    view.setBigUint64(p, 1n, true) // dev
-    view.setBigUint64(p + 8, BigInt(st.ino), true) // ino
-    view.setUint8(p + 16, st.kind === 'device' ? FILETYPE_CHARACTER_DEVICE : st.kind === 'dir' ? FILETYPE_DIRECTORY : st.kind === 'symlink' ? FILETYPE_SYMBOLIC_LINK : FILETYPE_REGULAR_FILE)
-    view.setBigUint64(p + 24, 1n, true) // nlink
-    view.setBigUint64(p + 32, BigInt(st.size), true) // size
-    const ns = BigInt(st.updatedAtMs) * 1_000_000n
-    view.setBigUint64(p + 40, ns, true) // atime (noatime -> updatedAtMs)
-    view.setBigUint64(p + 48, ns, true) // mtime
-    view.setBigUint64(p + 56, ns, true) // ctime
+    writeWasiFilestat(u8(), dv(), bufPtr, st)
   }
 
   const askTopic = (topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } => {
@@ -2019,12 +2009,7 @@ function runSingleWasmInstance(
     },
     fd_close: (fd: number) => {
       chargeHost()
-      const entry = fds.get(fd)
-      let flushRc = ERRNO_SUCCESS
-      if (entry?.control && !entry.controlFlushed && entry.data.byteLength > 0) {
-        entry.controlFlushed = true
-        flushRc = shared.vfs.writeFile(entry.path, entry.data)
-      }
+      const flushRc = flushChronologControlFd(fds.get(fd), (p, d) => shared.vfs.writeFile(p, d))
       const closeRc = table.close(fd)
       return flushRc !== ERRNO_SUCCESS ? flushRc : closeRc
     },
@@ -2458,10 +2443,7 @@ function runSingleWasmInstance(
     signal = SIGXCPU
   }
   for (const entry of fds.values()) {
-    if (entry.control && !entry.controlFlushed && entry.data.byteLength > 0) {
-      entry.controlFlushed = true
-      shared.vfs.writeFile(entry.path, entry.data)
-    }
+    flushChronologControlFd(entry, (p, d) => shared.vfs.writeFile(p, d))
   }
   return {
     exitCode, ...(signal === undefined ? {} : { signal }),
