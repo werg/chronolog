@@ -10,7 +10,7 @@ import {
   acceptManualPeerOffer,
   completeManualPeerAnswer,
   createManualPeerOffer,
-} from './log-rtc.js'
+} from './log-rtc-manual.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity } from './log-session.js'
 
 const loopback = () => createNativePeerConnection({}, { iceInterfaceAddresses: { udp4: '127.0.0.1' }, iceUseIpv6: false, iceUseTcp: false })
