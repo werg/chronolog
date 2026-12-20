@@ -315,11 +315,12 @@ jobs:
             assert.ok((await createSqliteCasDriver()).builtinId.startsWith("sqlite-cas@"))
           '
 
+  # Runs after publication and registry verification, so a failure cannot block either; it fails
+  # the run so an unrecorded release is visible and re-running this job records it.
   record-chronolog:
     needs: [publish-packages, verify-registry]
     runs-on: ubuntu-24.04
     environment: release
-    continue-on-error: true
     permissions:
       contents: read
       id-token: write
