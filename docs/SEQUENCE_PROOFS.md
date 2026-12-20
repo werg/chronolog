@@ -15,7 +15,7 @@ replaced by an authority's asserted state. State, indexes, summaries and snapsho
 are derived outputs whose connection to the sequence must be independently checked.
 
 Let `G` be the selected root genesis, `S = hashDomain(genesis, G)`, `C` an exact
-covered operation set, and `L = canonicalOrder(C)`. A projection statement means:
+covered operation set, and `L` the canonical order of `C`. A projection statement means:
 
 ```text
 Every operation in C authenticates its original core under the fixed signature suite.
@@ -82,9 +82,8 @@ invalidate a result, so maintained permissions and their dependent effects must
 be re-evaluated. No real-time oracle or freshness clock is required. Existing
 sharing evidence retention and rollback rules continue to apply.
 
-The standalone verifier exposes `verifyEvidence` to authenticate source/program
-evidence independently of K, and `verify` to additionally require coverage of K.
-It does not own persistent knowledge, silently join observations, install membership,
+The standalone verifier (`verifyPageSequenceProof`) checks a bundle against the
+caller's `requirement`. It does not own persistent knowledge, silently join observations, install membership,
 or mutate the target. Consumers must retain and join verified evidence through
 their observation policy before testing usability. In particular, incomparable
 evidence must contribute to K even though its output is currently unusable.
@@ -134,10 +133,9 @@ as proof of source membership, source acceptance or a materialized state.
 
 ### Records
 
-`createSequenceRecordsGenesis` creates a root with empty `records`, fixed writers,
-immutable governance and an exact hash-pinned reducer. The prover compares EVERY
-genesis field with the compiled template, allowing only salt and writer identities
-to vary. There is no fork, inherited state, execution checkpoint, policy upgrade,
+The `records` profile (`profile: { kind: 'records', topic }`) proves the bounded
+records fold of one topic with fixed writers, immutable governance and an exact
+hash-pinned reducer. There is no fork, inherited state, execution checkpoint, policy upgrade,
 reducer upgrade or attested base. Multiple writers are supported; no writer is
 trusted to calculate the result.
 
@@ -170,7 +168,7 @@ replays every covered operation and outputs a salted commitment to:
 ```
 
 A recipient with the snapshot bytes and salt independently recomputes this
-commitment using `sequenceSnapshotCommitment`. The source identity pins the exact
+commitment. The source identity pins the exact
 reducer and empty initial state. There is no authority that can substitute an
 arbitrary state. The snapshot can be encrypted separately for its recipient.
 

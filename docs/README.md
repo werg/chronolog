@@ -38,7 +38,7 @@
 These describe intended changes. Parts may not be implemented yet; each document states its own status.
 
 - [Verified sharing: one protocol, several verification costs](VERIFIED_SHARING.md) (in progress): a breaking redesign of cross-log sharing in which every shared result is checked against the exact signed operations it came from, by replay or by proof.
-- [Sovereign updates](SOVEREIGN_UPDATES.md) (design): Chronolog-as-Git `dev → staging → production` release channel logs, quorum & observation `ExportedViewCutV2`, selective Prolly inclusion & range proofs, default-`auto` cross-log `track` auto-updating, shared durable public/private `ChannelFollowerPool`, P2P cut gossip/CAS serving, and on-log `wasi-proc-v3` upgrade derivations.
+- [Sovereign updates](SOVEREIGN_UPDATES.md) (design): Chronolog-as-Git `dev → staging → production` release channel logs, quorum & observation `ExportedViewCut`, selective Prolly inclusion & range proofs, default-`auto` cross-log `track` auto-updating, shared durable public/private `ChannelFollowerPool`, P2P cut gossip/CAS serving, and on-log `wasi-proc-v3` upgrade derivations.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.

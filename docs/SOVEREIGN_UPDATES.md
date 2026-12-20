@@ -202,8 +202,8 @@ any host.
    gossip, and explicit `channel_stale` reporting (§5.2, §5.5).
 5. **Deterministic execution via fold interruption (never CAS-dependent divergence).** A tracked
    binding transition commits at its exact authority position on every replica. If a replica lacks
-   the new cut’s CAS subgraph, its domain fold **interrupts cleanly** (`interruptedFolds` /
-   `missingCasDependencies()`) until the bytes arrive—it **never** folds subsequent facts under the
+   the new cut’s CAS subgraph, its domain fold **interrupts cleanly** (`interruptedFolds`,
+   reason `missing-content`) until the bytes arrive—it **never** folds subsequent facts under the
    old reducer. Meanwhile, the UI / read layer (`createLiveView`, Service Worker) may continue
    serving its last complete snapshot with an explicit stale/updating indicator.
 6. **Strict partition confidentiality.** Private Release Channel entries, proofs, and migrations
@@ -561,7 +561,7 @@ Extend the page-log peer fabric (`log-peer-facts.ts`, `PAGE_PEERS.md`):
   * **Fold contract:** Once the `import` cut is committed in authority, the new binding takes
     effect at that exact authority position on every replica. If the required CAS subgraph is not
     yet present locally, the domain fold interrupts cleanly (`interruptedFolds` with
-    `TRACK_CONTENT_MISSING` and `missingCasDependencies()`) until the bytes arrive—never folding
+    `TRACK_CONTENT_MISSING`, whose `missing` lists the hashes it waits for) until the bytes arrive—never folding
     post-cut facts under the old reducer.
   * **UI/read contract:** While `interruptedFolds` reports `TRACK_CONTENT_MISSING`, `createLiveView`
     and the Service Worker continue serving the last complete verified snapshot / release with
