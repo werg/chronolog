@@ -32,6 +32,8 @@ import {
   parseDelegation,
   replayAuthority,
   resetAuthorityEvaluationCounters,
+  inviteIdOf,
+  signInviteRedeem,
   signJoinAttestation,
 } from './datalog-authority.js'
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, delegationViewChanges, delegationViewEntries, delegationViewRoot, groupAdmits, keyFingerprint, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
@@ -201,6 +203,55 @@ describe('authority as signed facts', () => {
     // Re-admitted with no grant, it holds nothing it held before
     expect(s.submit(s.owner, admitAs(w.publicKeyHex, null)).ok).toBe(true)
     expect([s.regs().revoked.has(w.publicKeyHex), s.member(w), s.can(w, 'read', KEYS)]).toEqual([false, false, false])
+    expectReplayAgrees(s)
+  })
+
+  it('re-admitting a removed key drops its old account binding unless the admitter dominates that account', () => {
+    const s = setup()
+    const laptop = createLogIdentity()
+    const admin = createLogIdentity()
+    // The owner's second device signs in as the owner's account: it holds owner through it
+    expect(s.join(laptop, 'acct:owner', 1_000, 1_000).ok).toBe(true)
+    expect(s.can(laptop, 'govern')).toBe(true)
+    expect(s.submit(s.owner, admitAs(admin.publicKeyHex, 'admin')).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: laptop.publicKeyHex }]).ok).toBe(true)
+    expect(s.can(laptop, 'read')).toBe(false)
+    // An administrator cannot bring it back as the owner's account: it does not dominate owner
+    expect(s.submit(admin, admitAs(laptop.publicKeyHex, null, 'acct:owner'))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // Re-admitted as a bare key, it starts from nothing: no account, no owner
+    expect(s.submit(admin, admitAs(laptop.publicKeyHex, 'reader')).ok).toBe(true)
+    expect(s.regs().accounts.has(laptop.publicKeyHex)).toBe(false)
+    expect([s.can(laptop, 'read'), s.can(laptop, 'admit'), s.can(laptop, 'govern')]).toEqual([true, false, false])
+    // The owner dominates its own account and may bind it again
+    expect(s.submit(s.owner, admitAs(laptop.publicKeyHex, null, 'acct:owner')).ok).toBe(true)
+    expect(s.can(laptop, 'govern')).toBe(true)
+    expectReplayAgrees(s)
+  })
+
+  it('a redeemed invite gives its grant once: a retried redemption keeps a revoked grant revoked', () => {
+    const s = setup({ grants: [] })
+    const inviteKey = createLogIdentity()
+    const guest = createLogIdentity()
+    const other = createLogIdentity()
+    const inviteId = inviteIdOf(inviteKey.publicKeyHex)
+    const redeem = (who: LogPrincipalIdentity): AuthorityAssertion[] => [{
+      relation: 'redeem', inviteId, signatureHex: signInviteRedeem(inviteKey.signingSeed, { logId: LOG, inviteId, deviceHex: who.publicKeyHex }),
+    }]
+    expect(s.submit(s.owner, [{ relation: 'invite', publicKeyHex: inviteKey.publicKeyHex, role: 'writer', maxUses: 2, expiresAtMs: 5_000 }], 1_000).ok).toBe(true)
+    expect(s.submit(guest, redeem(guest), 1_100).ok).toBe(true)
+    expect(s.can(guest, 'write')).toBe(true)
+    // A retry spends no second use and changes nothing
+    expect(s.submit(guest, redeem(guest), 1_200).ok).toBe(true)
+    expect(s.regs().invites.get(inviteId)?.uses).toBe(1)
+    // Demoted to reader, it cannot redeem its way back to writer (not even after the invite expired)
+    expect(s.submit(s.owner, [grant(pidOf(guest), 'reader'), revokeGrant(pidOf(guest), 'writer')], 1_300).ok).toBe(true)
+    expect(s.submit(guest, redeem(guest), 1_400).ok).toBe(true)
+    expect([s.can(guest, 'read'), s.can(guest, 'write')]).toEqual([true, false])
+    // A new device still redeems the invite while it lasts
+    expect(s.submit(other, redeem(other), 1_500).ok).toBe(true)
+    expect(s.can(other, 'write')).toBe(true)
+    expect(s.submit(guest, redeem(guest), 6_000).ok).toBe(true)
+    expect(s.can(guest, 'write')).toBe(false)
     expectReplayAgrees(s)
   })
 

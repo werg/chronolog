@@ -3858,7 +3858,7 @@ export function applyAuthorityFact(
   let rolesChanged = false
   let fullSync = false
   let pendingJoin: PendingJoin | undefined
-  let boundInvite: { readonly inviteId: string; readonly role: string } | undefined
+  let boundInvite: { readonly inviteId: string; readonly role: string; readonly grants: boolean } | undefined
   // Whether this fact applied a proposal (then the quorum consented to what it changes)
   let appliedProposal = false
   // Devices this fact recovered (`recover`): the guardians the page set decided their identity
@@ -3933,8 +3933,12 @@ export function applyAuthorityFact(
           const refused = need('admit', PAGE, 'admitting a key')
           if (refused !== null) return refused
           // Binding a key to an account gives it everything the account holds: unless its attested
-          // join request or its earlier binding verified that account, the admitter must dominate it
-          const verified = next.joinRequests.get(a.principalHex)?.accountId ?? next.accounts.get(a.principalHex) ?? next.settledJoins.get(a.principalHex)
+          // join request or its earlier binding verified that account, the admitter must dominate it.
+          // A removed key's earlier binding verifies nothing: re-admitting it starts from nothing, so
+          // an admitter cannot bring back a key a stronger holder removed with its account's grants
+          const removed = next.revoked.has(a.principalHex)
+          const verified = next.joinRequests.get(a.principalHex)?.accountId ??
+            (removed ? undefined : next.accounts.get(a.principalHex) ?? next.settledJoins.get(a.principalHex))
           // A keyring acts for no account: it inherits nothing, so a key never is both
           const scope = next.keyringScopes.get(a.principalHex)
           // `keyring:` names no account: a keyring is admitted under its scope (`keyringScope`)
@@ -3964,6 +3968,7 @@ export function applyAuthorityFact(
           next.revoked.delete(a.principalHex)
           next.joinRequests.delete(a.principalHex)
           if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
+          else if (removed) next.accounts.delete(a.principalHex)
           if (a.keyringScope !== undefined) next.keyringScopes.set(a.principalHex, a.keyringScope)
           adoptRequestName(a.principalHex, request)
           break
@@ -4632,7 +4637,11 @@ export function applyAuthorityFact(
           }
           // A device that redeemed it already (a join retried after its answer was lost, or waiting
           // for approval) spends nothing again
-          if (!inv.redeemers.includes(author) || next.revoked.has(author)) {
+          const retried = inv.redeemers.includes(author) && !next.revoked.has(author)
+          // and, once let in, gains nothing again: the invite's grant was given at its first
+          // redemption, so a grant revoked since stays revoked (a redemption is no standing grant)
+          const settled = retried && next.devices.has(me)
+          if (!retried) {
             if (nowMs > inv.expiresAtMs) return reject('AUTHORITY_INVITE_EXPIRED', 'the invite expired')
             if (next.revoked.has(author)) return reject('AUTHORITY_UNAUTHORIZED', 'this device was removed; an admitter re-admits it')
             let valid: boolean
@@ -4647,9 +4656,10 @@ export function applyAuthorityFact(
           }
           // A bound invite's grant follows once its join is accepted (below)
           if (inv.accountDigest !== undefined) {
-            boundInvite = { inviteId: a.inviteId, role: inv.role }
+            boundInvite = { inviteId: a.inviteId, role: inv.role, grants: !settled }
             break
           }
+          if (settled) break
           // A page that requires approval keeps the redemption as a request: a forwarded invite link
           // lets no one in unseen. An admitter approves it with the invite's role
           if (next.admissionMode === 'approval' && !next.devices.has(me)) {
@@ -4996,7 +5006,7 @@ export function applyAuthorityFact(
       queueJoinRequest(next.joinRequests, author, {
         accountId: join.account,
         requestedAtMs: nowMs,
-        ...(boundInvite !== undefined ? boundInvite : {}),
+        ...(boundInvite !== undefined ? { inviteId: boundInvite.inviteId, role: boundInvite.role } : {}),
         ...(join.groups.length > 0 ? { groups: join.groups } : {}),
       })
     } else {
@@ -5005,7 +5015,7 @@ export function applyAuthorityFact(
       next.accounts.set(author, join.account)
       if (join.groups.length > 0) next.joinGroups.set(author, join.groups)
       else next.joinGroups.delete(author)
-      if (boundInvite !== undefined) putGrant(me, boundInvite.role, PAGE)
+      if (boundInvite?.grants === true) putGrant(me, boundInvite.role, PAGE)
     }
   }
 

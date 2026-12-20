@@ -494,5 +494,21 @@
     "replace": "listeners.map(() => this.#pushedSignal(log, listeners[0]!, signal)",
     "suite": "packages/verify/src/log-guest-signals.test.ts",
     "test": "batched push matches individual checks before and after revocation on warm and cold services (private=true)"
+  },
+  {
+    "id": "authority-readmit-restores-removed-account",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "(removed ? undefined : next.accounts.get(a.principalHex) ?? next.settledJoins.get(a.principalHex))",
+    "replace": "(next.accounts.get(a.principalHex) ?? next.settledJoins.get(a.principalHex))",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "re-admitting a removed key drops its old account binding unless the admitter dominates that account"
+  },
+  {
+    "id": "authority-invite-retry-regrants",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "          if (settled) break\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "a redeemed invite gives its grant once: a retried redemption keeps a revoked grant revoked"
   }
 ]
