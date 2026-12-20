@@ -35,7 +35,7 @@ export interface CasRetentionNode { readonly hash: string; readonly partition: '
 
 export const CAS_RETENTION_MAX_ROOTS = 65_536
 const NAMESPACE = 'cas-retention/v1/'
-const MAX_RETRIES = 32
+const MAX_RETRIES = 128
 const MAX_U64 = (1n << 64n) - 1n
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true })
 const HEX = /^[0-9a-f]{64}$/

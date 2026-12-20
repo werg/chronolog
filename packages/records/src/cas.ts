@@ -805,7 +805,7 @@ export class ContentAddressedStore {
         written += missing.length
       } else {
         let committed = false
-        for (let attempt = 0; attempt < 32; attempt++) {
+        for (let attempt = 0; attempt < 128; attempt++) {
           const revision = await this.retention.revision()
           this.#observeRevision(revision)
           const missing = chunk.filter(node => node.force === true || !this.#persisted(node.hash, node.partition))
@@ -912,7 +912,7 @@ export class ContentAddressedStore {
     const children = [...data.children]
     for (let offset = 0; offset < children.length; offset += 127) {
       let done = false
-      for (let attempt = 0; attempt < 32; attempt++) {
+      for (let attempt = 0; attempt < 128; attempt++) {
         const result = await this.retention.prune(await this.retention.revision(), children.slice(offset, offset + 127))
         if (result !== null) { done = true; break }
       }
@@ -1993,7 +1993,7 @@ export class ContentAddressedStore {
     try {
       await Promise.all(this.#pinOwners.values())
       guard = (await this.retention.createOwner({ label: 'collection', roots: [...new Set([...extraRoots, ...this.#pinned])] })).owner
-      for (let attempt = 0; attempt < 32; attempt++) {
+      for (let attempt = 0; attempt < 128; attempt++) {
         const snapshot = await this.retention.snapshot()
         this.#observeRevision(snapshot.revision)
         if (physical !== this) physical.#observeRevision(snapshot.revision)

@@ -6727,6 +6727,7 @@ export class LogSession {
 
   async #foldDomainEngine(domain: string): Promise<void> {
     const view = this.#authorityView
+    const decided = this.#decide(domain)
     const known = this.#knownFacts.get(domain)!
     const cached = this.#settledEngines.get(domain)
     const tip = this.#liveFolds.get(domain)
@@ -6742,7 +6743,6 @@ export class LogSession {
     ) {
       return
     }
-    const decided = this.#decide(domain)
     const decisions = decided?.decisions
     const through = decided?.finalThroughMs ?? null
     const base = this.#checkpointBases.get(domain)
