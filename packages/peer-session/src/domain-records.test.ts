@@ -12,7 +12,9 @@ import {
   AuthorityRegisters,
   admitAs,
   bindingProgramHash,
+  capable,
   createAuthorityFact,
+  deviceSubjectOf,
   domainUsesAt,
   evaluationOf,
   registryAt,
@@ -417,6 +419,23 @@ group_closure(Member, Group, Until) :- group_member(Group, Member, Until).
     ]) {
       expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'authority_rules', tuple }]))).toBe('AUTHORITY_MALFORMED')
     }
+  })
+
+  it('a topic bound after genesis is under the domain its binding names: that domain\'s cut and grants decide it', () => {
+    const { genesis, apply } = authority()
+    const rules = authorityGenesisOf(genesis)
+    const t = T0 + 1_200
+    const module = programRef(utf8('export default {}'))
+    // `board` is in no genesis record: its binding puts it in `team`, not the default domain
+    const bound = ok(apply(owner, t, [{ relation: 'bind', topic: 'board', domain: 'team', module, exportName: 'default', imports: {}, builtins: {}, initialState: null }]))
+    const can = (regs: AuthorityRegisters, target: string) => capable(rules, regs, writer.publicKeyHex, 'write', target)
+    expect([can(bound, 'topic:board'), can(bound, 'topic:list')]).toEqual([true, true])
+    // A cut on `team` holds the page's writer grant back from `board`; the default domain stays open
+    const cut = ok(apply(owner, t + 1, [{ relation: 'target_policy', target: 'domain:team', inherit: false }], bound))
+    expect([can(cut, 'topic:board'), can(cut, 'topic:list')]).toEqual([false, true])
+    // A grant on `team` reaches `board` below the cut
+    const granted = ok(apply(owner, t + 2, [{ relation: 'grant', subject: deviceSubjectOf(writer.publicKeyHex), role: 'writer', target: 'domain:team' }], cut))
+    expect(can(granted, 'topic:board')).toBe(true)
   })
 })
 

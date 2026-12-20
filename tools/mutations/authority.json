@@ -518,5 +518,13 @@
     "replace": "!governable({ ...authorityStateOf(genesis, next), ...derivedFromResult(probe) })",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "a rule set bound together with a grant in one fact: the grant holds, on the live registers and on a replay"
+  },
+  {
+    "id": "authority-bound-topic-in-genesis-default-domain",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "regs.bindings.get(topic)?.domain ?? genesisDomainOf(topic)",
+    "replace": "genesisDomainOf(topic)",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "a topic bound after genesis is under the domain its binding names: that domain's cut and grants decide it"
   }
 ]

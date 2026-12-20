@@ -2672,7 +2672,10 @@ function buildAuthorityState(
   lookupSource: Pick<ReferenceResult, 'lookup'>,
 ): AuthorityState {
   const derived = derivedFromResult(lookupSource)
-  const domainOfTopic = topicDomainsOf(genesis)
+  // A topic bound after genesis is in the domain its binding names (as the session routes it);
+  // otherwise the genesis records decide
+  const genesisDomainOf = topicDomainsOf(genesis)
+  const domainOfTopic = (topic: string): string | undefined => regs.bindings.get(topic)?.domain ?? genesisDomainOf(topic)
   const hexOf = (device: string): string | undefined => regs.devices.get(device) ?? indexesOf(regs).otherKeys.get(device)
   return {
     ...derived,
@@ -3477,10 +3480,14 @@ export class AuthorityFoldSession {
 /** The parent of every target the page names (`target_parent`), for a rule set that reads it. */
 function targetParentsOf(genesis: AuthorityGenesis, regs: AuthorityRegisters): (readonly [string, string])[] {
   const out: [string, string][] = []
+  const topicParents = new Map<string, string>()
   for (const d of genesis.domains ?? []) {
     out.push([`domain:${d.domain}`, PAGE])
-    for (const t of d.topics) out.push([`topic:${t}`, `domain:${d.domain}`])
+    for (const t of d.topics) topicParents.set(t, `domain:${d.domain}`)
   }
+  // A binding names its topic's domain (the one the session routes it to)
+  for (const [t, b] of regs.bindings) topicParents.set(t, `domain:${b.domain}`)
+  for (const [t, parent] of [...topicParents].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) out.push([`topic:${t}`, parent])
   for (const g of regs.groups.keys()) out.push([`keys:${g}`, PAGE])
   for (const b of regs.releases.keys()) out.push([`branch:${b}`, PAGE])
   return out
