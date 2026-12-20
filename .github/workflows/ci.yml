@@ -81,9 +81,10 @@ jobs:
       # `pnpm bench:check` in two steps, so a failure of the first still runs the second
       - name: Algorithmic counters (tools/check-bench-regression.ts)
         run: pnpm exec tsx tools/check-bench-regression.ts
+      # tools/run-bench-checks.mjs fails a skipped, todo, empty or missing check, as `pnpm test` does
       - name: Page-log budgets (bench/checks)
         if: ${{ !cancelled() }}
-        run: pnpm exec vitest run --config vitest.bench.config.ts
+        run: node tools/run-bench-checks.mjs
 
   verify:
     runs-on: ubuntu-latest
