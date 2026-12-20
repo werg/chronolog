@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore, type BytesStoreCondition, type BytesStoreMutation, type BytesStoreWriteOptions } from './bytes-store.js'
 import { ContentAddressedStore, encodeCasNode, hashCasNode, prepareCasNode } from './cas.js'
@@ -218,5 +218,27 @@ describe('CAS retention across shared store owners', () => {
     // Once the other handle stops, the same write commits
     const hash = await cas.put(bytes)
     expect((await new ContentAddressedStore({ store }).get(hash))?.bytes).toEqual(bytes)
+  }, 20_000) // The backoff between retries adds about 4.5 s
+
+  it('backs off with jittered doubling pauses while another handle outruns a CAS write, then commits', async () => {
+    const store = new InterveningStore(), cas = new ContentAddressedStore({ store }), other = new CasRetention(store)
+    store.intervene = () => store.interventions.length < 4
+      ? other.commit({ owners: [{ owner: 'log:other', roots: [rootOf(store.interventions.length + 1)] }] })
+      : Promise.resolve()
+    const timer = vi.spyOn(globalThis, 'setTimeout')
+    try {
+      const bytes = utf8('outrun four times by another handle')
+      const hash = await cas.put(bytes)
+      expect((await new ContentAddressedStore({ store }).get(hash))?.bytes).toEqual(bytes)
+      // Four lost attempts: the first retry runs at once (exclusive in this handle's lanes),
+      // the next three wait 1, 2 and 4 ms ceilings, each jittered to at least half of it.
+      const pauses = timer.mock.calls.map(([, delay]) => delay ?? 0).filter(delay => delay > 0)
+      expect(pauses).toHaveLength(3)
+      pauses.forEach((delay, index) => {
+        expect(delay).toBeGreaterThanOrEqual(2 ** index / 2)
+        expect(delay).toBeLessThanOrEqual(2 ** index)
+      })
+    } finally { timer.mockRestore() }
+    expect(store.interventions).toHaveLength(5)
   })
 })

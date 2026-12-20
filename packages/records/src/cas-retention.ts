@@ -36,6 +36,7 @@ export interface CasRetentionNode { readonly hash: string; readonly partition: '
 export const CAS_RETENTION_MAX_ROOTS = 65_536
 const NAMESPACE = 'cas-retention/v1/'
 const MAX_RETRIES = 128
+const MAX_BACKOFF_MS = 50
 const MAX_U64 = (1n << 64n) - 1n
 const encoder = new TextEncoder(), decoder = new TextDecoder('utf-8', { fatal: true })
 const HEX = /^[0-9a-f]{64}$/
@@ -81,6 +82,16 @@ function decodeRevision(bytes: Uint8Array | null): CasRetentionRevision {
   const result = Object.freeze({ revision: view.getBigUint64(4), sweep: view.getBigUint64(12) })
   if (result.revision === 0n || result.sweep > result.revision) throw new Error('CAS_RETENTION_REVISION_CORRUPT')
   return result
+}
+/**
+ * Pause before retry `retry` (1-based) of a guard lost to another handle or process: none before
+ * the first retry, which runs exclusively in this handle's lanes, then a jittered 1 ms doubling
+ * to MAX_BACKOFF_MS, so handles that keep outrunning each other spread out instead of spinning.
+ */
+function contentionPause(retry: number): Promise<void> | null {
+  if (retry < 2) return null
+  const ceiling = Math.min(MAX_BACKOFF_MS, 2 ** (retry - 2))
+  return new Promise(resolve => setTimeout(resolve, ceiling * (0.5 + Math.random() / 2)))
 }
 function nextRevision(before: CasRetentionRevision, sweep: boolean): CasRetentionRevision {
   if (before.revision === MAX_U64) throw new Error('CAS_RETENTION_REVISION_EXHAUSTED')
@@ -222,6 +233,8 @@ export class CasRetention {
   async snapshot(): Promise<CasRetentionSnapshot> {
     this.#assertSupported()
     for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+      const pause = contentionPause(attempt)
+      if (pause !== null) await pause
       const revision = await this.revision()
       try {
         if (revision.revision === 0n) await this.#assertEmptyUninitialized()
@@ -337,6 +350,7 @@ export class CasRetention {
    * (CAS_RETENTION_CONTENTION) while the catalogue kept advancing. Now a
    * retry loses only to another handle or process on the same store, or to an explicit unqueued
    * guard (`tryCommit`, `prune`, `sweep`): bounded commits that are the catalogue's progress.
+   * From the second retry on, a jittered backoff (1 ms doubling to 50 ms) spaces the attempts.
    */
   async commitGuarded<T>(attempt: (revision: CasRetentionRevision) => Promise<T | null>): Promise<T> {
     this.#assertSupported()
@@ -347,6 +361,9 @@ export class CasRetention {
       const first = await attempt(this.#revisionHint ?? await this.revision())
       if (first !== null) return first
       for (let retry = 1; retry < MAX_RETRIES; retry++) {
+        // Outside the allocation lane: holds still publish while this retry waits
+        const pause = contentionPause(retry)
+        if (pause !== null) await pause
         const committed = await this.#enqueue(async () => attempt(this.#revisionHint ?? await this.revision()), 'allocation')
         if (committed !== null) return committed
       }
@@ -365,6 +382,8 @@ export class CasRetention {
     if (writes.length + 2 > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) throw new Error('BYTES_STORE_BATCH_LIMIT')
     return this.#enqueue(async () => {
       for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
+        const pause = contentionPause(attempt)
+        if (pause !== null) await pause
         const revision = this.#revisionHint ?? await this.revision(), owner = casRetentionOwner(revision, label)
         const committed = await this.#tryCommit(revision, { owners: [{ owner, create: true, roots, ...(parent === undefined ? {} : { parent }) }], writes, requireActive: [] }, options)
         if (committed !== null) return Object.freeze({ owner, revision: committed })

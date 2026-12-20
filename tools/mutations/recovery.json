@@ -206,5 +206,13 @@
     "replace": "        const committed = await attempt(this.#revisionHint ?? await this.revision())",
     "suite": "packages/records/src/cas-retention-integration.test.ts",
     "test": "commits a CAS write while the same store takes a new hold inside every write window"
+  },
+  {
+    "id": "recovery-cas-retry-no-backoff",
+    "source": "packages/records/src/cas-retention.ts",
+    "find": "  if (retry < 2) return null\n",
+    "replace": "  if (retry >= 0) return null\n",
+    "suite": "packages/records/src/cas-retention-integration.test.ts",
+    "test": "backs off with jittered doubling pauses while another handle outruns a CAS write, then commits"
   }
 ]
