@@ -1950,5 +1950,13 @@
     "replace": "return null",
     "suite": "packages/peer-session/src/log-presence-chain.test.ts",
     "test": "a frame the relay held back is refused once a newer frame of its session came by more than the clock allowance sooner; one reordered by less is taken"
+  },
+  {
+    "id": "peers-live-fold-sparse-copies-dropped",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "return count > 0 && count % LIVE_SPARSE_EVERY === 0 && count > total - LIVE_SPARSE_SPAN",
+    "replace": "return count < 0 && count % LIVE_SPARSE_EVERY === 0 && count > total - LIVE_SPARSE_SPAN",
+    "suite": "packages/peer-session/src/log-live-fold.test.ts",
+    "test": "folds a fact dated further back than the dense copies again from a sparse copy, not from the start"
   }
 ]

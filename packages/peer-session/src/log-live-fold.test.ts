@@ -255,6 +255,26 @@ describe('the live fold goes on from itself', () => {
     for (const s of [restored, other]) await s.close()
   }, 240_000)
 
+  it('folds a fact dated further back than the dense copies again from a sparse copy, not from the start', async () => {
+    const { open, writes } = await page()
+    const store = new MemoryBytesStore()
+    const app = await open(store)
+    const times = await writes(app, 0, 300)
+    await app.sync()
+    // The dense copies cover the last 64 facts (from 240 on); the sparse ones are at 128 and 256.
+    // One authored between the 140th and 141st write folds again from the copy at 128: 300 - 128 + 1
+    // folds, where without the sparse copy it folds all 301 from the start (nothing is final here)
+    const behind = 140
+    const r = reduces()
+    await app.write('ledger', 'add', { v: -1 }, { authorTimeMs: times[behind - 1]! + STEP_MS / 2 })
+    expect(reduces() - r).toBeGreaterThanOrEqual(300 - behind + 1)
+    expect(reduces() - r).toBeLessThanOrEqual(300 - 128 + 1)
+    await app.sync()
+    await app.session.flush()
+    await expectSameFold(app, store, open, 301)
+    await app.close()
+  }, 240_000)
+
   it('folds again from before an authority fact dated inside the live fold, and from before a binding dated after a write behind it', async () => {
     const { open, writes, owner, third, setup, rebind, clock } = await page()
     const store = new MemoryBytesStore()

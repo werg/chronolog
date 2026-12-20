@@ -161,7 +161,7 @@
   "packages/peer-session/src/log-late-refusals.test.ts": 4,
   "packages/peer-session/src/log-lazy-replicas.test.ts": 14,
   "packages/peer-session/src/log-link.test.ts": 9,
-  "packages/peer-session/src/log-live-fold.test.ts": 3,
+  "packages/peer-session/src/log-live-fold.test.ts": 4,
   "packages/peer-session/src/log-modules.test.ts": 7,
   "packages/peer-session/src/log-network-pause.test.ts": 4,
   "packages/peer-session/src/log-observations.test.ts": 10,

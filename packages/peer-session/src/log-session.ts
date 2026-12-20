@@ -40,7 +40,7 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, applyAuthorityFact, epochReaderExpired, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView, authorityRegistersDigest } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -232,6 +232,26 @@ const READ_AHEAD_WINDOWS = 256
 const READ_AHEAD_REQUEST_NODES = 24
 const READ_AHEAD_NODES = 64
 const LIVE_KEPT_COPIES = 8
+/**
+ * Older copies the live fold keeps beside those: one every LIVE_SPARSE_EVERY facts over the last
+ * LIVE_SPARSE_SPAN (at most LIVE_SPARSE_SPAN / LIVE_SPARSE_EVERY = 4), so a fact dated up to that
+ * far back folds again from at most LIVE_SPARSE_EVERY facts before it, not from the settled engine.
+ * 12 copies in all.
+ */
+const LIVE_SPARSE_EVERY = 128
+const LIVE_SPARSE_SPAN = 512
+
+/** Whether the live fold keeps its copy at `count` once it holds `total` facts (`keptLiveCopies`). */
+function sparseLiveCount(count: number, total: number): boolean {
+  return count > 0 && count % LIVE_SPARSE_EVERY === 0 && count > total - LIVE_SPARSE_SPAN
+}
+
+/** The live fold's copies kept (ascending by count): the last LIVE_KEPT_COPIES, and the sparse older ones. */
+function keptLiveCopies<T extends { readonly count: number }>(kept: readonly T[], total: number): T[] {
+  const dense = kept.slice(-LIVE_KEPT_COPIES)
+  const denseFrom = dense[0]?.count ?? Number.POSITIVE_INFINITY
+  return [...kept.filter(k => k.count < denseFrom && sparseLiveCount(k.count, total)), ...dense]
+}
 /** Reads of the past keep their own copies (every LIVE_KEEP_EVERY facts), the last this many per domain. */
 const PAST_KEPT_COPIES = 16
 /** Published checkpoints a domain keeps as starting points for reads of the past (the newest). */
@@ -6792,7 +6812,7 @@ export class LogSession {
   #keepLive(domain: string, engine: DomainFoldEngine, rows: readonly FoldItem[], kept: { count: number; engine: DomainFoldEngine }[], settled: { readonly engine: DomainFoldEngine; readonly applied: number }): void {
     const view = this.#authorityView
     this.#liveFolds.set(domain, {
-      engine, items: rows.map(r => ({ id: r.id, t: r.t })), kept: kept.slice(-LIVE_KEPT_COPIES), settled,
+      engine, items: rows.map(r => ({ id: r.id, t: r.t })), kept: keptLiveCopies(kept, rows.length), settled,
       authorityVersion: view?.version ?? -1,
       authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: new Set(view?.latest().registers.withdrawn ?? []),
       base: this.#checkpointBases.get(domain),
@@ -7005,11 +7025,13 @@ export class LogSession {
       unchanged = start === resumed && resumed?.whole === true && from === rows.length &&
         tip?.authorityVersion === (view?.version ?? -1) && tip.settled.applied === applied && !this.#interrupted.has(domain)
       kept64.push(...(resumed?.kept ?? []).filter(k => k.count <= from))
-      // `#keepLive` keeps only the last LIVE_KEPT_COPIES copies, and a copy costs O(facts folded) (its
-      // outcomes): a long refold copies only where a copy is still among them once it completes
+      // `#keepLive` keeps only the last LIVE_KEPT_COPIES copies and the sparse ones, and a copy costs
+      // O(facts folded) (its outcomes): a long refold copies only where a copy is still among them
+      // once it completes
       const keepAfter = rows.length - LIVE_KEPT_COPIES * LIVE_KEEP_EVERY
       count = from + await apply(live, rows.slice(from), false, n => {
-        if ((from + n) % LIVE_KEEP_EVERY === 0 && from + n > keepAfter) kept64.push({ count: from + n, engine: live.clone() })
+        const at = from + n
+        if ((at % LIVE_KEEP_EVERY === 0 && at > keepAfter) || sparseLiveCount(at, rows.length)) kept64.push({ count: at, engine: live.clone() })
       })
       if (start === null || from < count) perfCount(start === null || start !== resumed ? 'session.live-fold.refolded' : 'session.live-fold.extended', count - from)
     }
@@ -7825,6 +7847,14 @@ export class LogSession {
         fact = await decryptFactFromGroup(env, key)
         if (fact.label !== domainLabel(spec) || !admitsFact(fact, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
+      // Sealed under an epoch a reader's `until` passed before its author time: refused as the
+      // service refuses it, so a stale writer's envelope reaches no one through peers either (its
+      // writer rewraps it under the next epoch, which arrives as another envelope)
+      if (this.#authorityView !== null) {
+        const view = this.#authorityView
+        const t = fact.authorTime ?? 0
+        if (epochReaderExpired(() => view.atTime(t).state, view.registersAt(t), env.label, env.epoch, t)) { rejected += 1; continue }
+      }
       const id = computeFactId(fact)
       accepted.push(id)
       let map = this.#peerEnvelopes.get(domain)

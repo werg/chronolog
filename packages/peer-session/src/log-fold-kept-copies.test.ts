@@ -16,8 +16,9 @@ export default {
 `
 
 // A rebuild keeps copies of its live engine every LIVE_KEEP_EVERY (8) facts and the last
-// LIVE_KEPT_COPIES (8) of them. A copy costs O(facts folded) (the engine's outcomes), so a refold
-// from the start over N facts must not copy N / 8 times only to keep the last 8 (quadratic time,
+// LIVE_KEPT_COPIES (8) of them, plus one every LIVE_SPARSE_EVERY (128) facts over the last
+// LIVE_SPARSE_SPAN (512): at most 4 more. A copy costs O(facts folded) (the engine's outcomes), so
+// a refold from the start over N facts must not copy N / 8 times only to keep 12 (quadratic time,
 // and every copy held until the rebuild ends).
 describe('kept live-fold copies on a refold from the start', () => {
   it('copies the live engine only where a copy is kept, and folds to the writer\'s state', async context => {
@@ -53,8 +54,10 @@ describe('kept live-fold copies on a refold from the start', () => {
     await reader.caughtUp()
     expect(await reader.query('counter', null)).toEqual({ n: N })
     expect(reader.session.getEngine('app').computeStateRoot()).toBe(expectedRoot)
-    // The 8 kept copies and a copy per rebuild to start the live fold from; N / 8 = 40 copies before
-    expect(clone.mock.calls.length).toBeLessThanOrEqual(24)
+    // The 8 dense copies, the sparse ones (here 2: at 128 and 256, which no dense copy covers) and a
+    // copy per rebuild to start the live fold from: 24 before the sparse copies, so 28 bounds it by
+    // construction (at most 4 sparse). Copying every 8 facts would be N / 8 = 40 copies and more
+    expect(clone.mock.calls.length).toBeLessThanOrEqual(28)
     expect(clone.mock.calls.length).toBeGreaterThan(0)
   }, 60_000)
 })
