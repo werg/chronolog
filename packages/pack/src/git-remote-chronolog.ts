@@ -21,8 +21,21 @@ export interface ParsedChronologGitUrl {
   readonly branch: string | null
 }
 
+/** A slash-separated name: no empty, `.` or `..` segment (a branch or channel stream). */
+function isSegmentedName(name: string): boolean {
+  return name.split('/').every(segment => segment !== '' && segment !== '.' && segment !== '..')
+}
+
 /** Parse `chronolog://<logId>`, `chronolog+https://<host>/<logId>`, or `chronolog+peer://<logId>`. */
 export function parseChronologGitUrl(raw: string): ParsedChronologGitUrl {
+  const parsed = parseUrl(raw)
+  if (parsed.branch !== null && !isSegmentedName(parsed.branch)) {
+    throw new Error(`CHRONOLOG_GIT_URL_INVALID: branch ${JSON.stringify(parsed.branch)} has an empty, . or .. segment`)
+  }
+  return parsed
+}
+
+function parseUrl(raw: string): ParsedChronologGitUrl {
   const trimmed = raw.trim()
   const localMatch = /^chronolog:\/\/([0-9a-f]{64})(?:\/([A-Za-z0-9._/-]+))?$/u.exec(trimmed)
   if (localMatch) {
@@ -62,7 +75,11 @@ export function parseGitRemotePushOptions(options: readonly string[]): GitPushOp
     else if (s === 'publish' || s === 'publish=1' || s === 'publish=true') publish = true
     else if (s.startsWith('stage=')) {
       const val = s.slice('stage='.length).trim()
-      stageStream = val.startsWith('channel/') ? val : `channel/${val}`
+      const stream = val.startsWith('channel/') ? val : `channel/${val}`
+      if (!isSegmentedName(stream.slice('channel/'.length))) {
+        throw new Error(`CHRONOLOG_GIT_PUSH_OPTION_INVALID: stage=${val} names no stream (empty, . or .. segment)`)
+      }
+      stageStream = stream
     } else if (s.startsWith('cas=')) {
       const eq = s.slice(4)
       const colon = eq.indexOf(':')

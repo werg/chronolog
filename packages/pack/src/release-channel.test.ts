@@ -270,6 +270,14 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
 
     const pushOpts = parseGitRemotePushOptions(['ci', 'propose', 'stage=staging', 'publish'])
     expect(pushOpts).toMatchObject({ ci: true, propose: true, stageStream: 'channel/staging', publish: true })
+    expect(parseGitRemotePushOptions(['stage=channel/beta/2']).stageStream).toBe('channel/beta/2')
+    for (const stage of ['stage=', 'stage=channel/', 'stage=..', 'stage=channel/a/../b', 'stage=a//b']) {
+      expect(() => parseGitRemotePushOptions([stage])).toThrow('CHRONOLOG_GIT_PUSH_OPTION_INVALID')
+    }
+    expect(parseChronologGitUrl(`chronolog://${id}/release/v1.2`).branch).toBe('release/v1.2')
+    for (const branch of ['..', 'a/../b', 'a//b', 'a/', './a']) {
+      expect(() => parseChronologGitUrl(`chronolog+peer://${id}/${branch}`)).toThrow('CHRONOLOG_GIT_URL_INVALID')
+    }
 
     const state = createGitRemoteState()
     expect(handleGitRemoteControlLine('capabilities', state)).toContain('filter')
