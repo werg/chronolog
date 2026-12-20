@@ -1,5 +1,4 @@
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
-import { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 import { BrowserMetadataStore } from './browser-metadata.js'
 import { assertBrowserProfileId } from './browser-profile.js'
 import { openApplicationDevice, type ApplicationDevice } from './device.js'
@@ -19,6 +18,7 @@ export async function openBrowserDevice(options: OpenBrowserDeviceOptions): Prom
       store: metadata,
       ...(options.create === undefined ? {} : { create: options.create }),
       async openStorage() {
+        const { IndexedDbBytesStore } = await import(/*! @chronolog-lazy */ '@chronolog/records/indexeddb-browser')
         const store = await IndexedDbBytesStore.open(options.name, { create: true })
         return {
           store,
