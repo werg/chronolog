@@ -303,8 +303,17 @@ export class ProgramRejectedError extends Error {
  * - `derivation-pending`: the fact's program asked for a derivation (`derivation` names it) that
  *   nobody has claimed yet and that this replica leaves unexecuted until a claim arrives or its
  *   user needs it; the fold goes on from this fact when either happens.
+ * - `key-missing`: the fact's program reads or seals private content under a group epoch key this
+ *   device does not hold yet (`key` names it), typically an older epoch's key another member still
+ *   has to share; the fold goes on from this fact once the key arrives (tried again on every sync).
  */
-export type FoldInterruptionReason = 'missing-content' | 'host-fault' | 'derivation-pending'
+export type FoldInterruptionReason = 'missing-content' | 'host-fault' | 'derivation-pending' | 'key-missing'
+
+/** A private group's epoch key (`key-missing`). */
+export interface FoldInterruptionKey {
+  readonly group: string
+  readonly epoch: number
+}
 
 /** What stopped a domain's fold before a fact (as `LogSession.interruptedFolds` reports it). */
 export interface FoldInterruption {
@@ -315,6 +324,8 @@ export interface FoldInterruption {
   readonly factId?: string
   /** The derivation hash the fold waits for (`derivation-pending`). */
   readonly derivation?: string
+  /** The epoch key the fold waits for (`key-missing`), when the reader could name it. */
+  readonly key?: FoldInterruptionKey
   /** What went wrong, for people: never part of any state or outcome. */
   readonly message: string
 }
@@ -357,6 +368,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
   readonly nodes: readonly string[]
   readonly factId?: string
   readonly derivation?: string
+  readonly key?: FoldInterruptionKey
   /** The fault, as the error that raised it described it. */
   readonly detail?: string
   /**
@@ -372,6 +384,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     readonly nodes?: readonly string[]
     readonly factId?: string
     readonly derivation?: string
+    readonly key?: FoldInterruptionKey
     readonly folded?: FoldedPrefix
     /** A description of the fault (defaults to one from `reason` and `missing`). */
     readonly detail?: string
@@ -383,9 +396,11 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     for (const h of [...missing, ...trees, ...nodes]) if (!HEX64.test(h)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${h}`)
     if (init.derivation !== undefined && !HEX64.test(init.derivation)) throw new Error(`FOLD_INTERRUPTION_INVALID_HASH:${init.derivation}`)
     if ((init.reason === 'derivation-pending') !== (init.derivation !== undefined)) throw new Error('FOLD_INTERRUPTION_DERIVATION_MISMATCH')
+    if (init.key !== undefined && (init.reason !== 'key-missing' || typeof init.key.group !== 'string' || !Number.isSafeInteger(init.key.epoch))) throw new Error('FOLD_INTERRUPTION_KEY_MISMATCH')
     const what = init.reason === 'missing-content'
       ? `waiting for content ${missing.length > 0 ? missing.join(', ') : '(unnamed)'}`
       : init.reason === 'derivation-pending' ? `waiting for a claim of derivation ${init.derivation}`
+      : init.reason === 'key-missing' ? `waiting for the key of ${init.key !== undefined ? `group ${init.key.group} epoch ${init.key.epoch}` : 'older private content'}`
       : `host fault${init.detail !== undefined ? `: ${init.detail}` : ''}`
     super(`FOLD_INTERRUPTED: ${what}${init.factId !== undefined ? ` (before fact ${init.factId})` : ''}`, init.cause === undefined ? undefined : { cause: init.cause })
     this.name = 'FoldInterruptedError'
@@ -395,6 +410,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     this.nodes = nodes
     if (init.factId !== undefined) this.factId = init.factId
     if (init.derivation !== undefined) this.derivation = init.derivation
+    if (init.key !== undefined) this.key = { group: init.key.group, epoch: init.key.epoch }
     if (init.detail !== undefined) this.detail = init.detail
     if (init.folded !== undefined) this.folded = init.folded
   }
@@ -417,7 +433,7 @@ function isDeterministicOutcome(err: unknown): boolean {
 function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedError['folded']): FoldInterruptedError {
   const at = { factId, ...(folded !== undefined ? { folded } : {}), cause: err }
   if (err instanceof FoldInterruptedError) {
-    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, trees: err.trees, nodes: err.nodes, ...(err.derivation !== undefined ? { derivation: err.derivation } : {}), ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
+    return new FoldInterruptedError({ reason: err.reason, missing: err.missing, trees: err.trees, nodes: err.nodes, ...(err.derivation !== undefined ? { derivation: err.derivation } : {}), ...(err.key !== undefined ? { key: err.key } : {}), ...(err.detail !== undefined ? { detail: err.detail } : {}), ...at })
   }
   const rec = err !== null && typeof err === 'object' ? err as { readonly code?: unknown; readonly hash?: unknown; readonly treeRoot?: unknown; readonly nodes?: unknown } : {}
   if ((rec.code === 'MISSING_DEPENDENCY' || rec.code === 'CAS_MISSING_NODE' || rec.code === 'PROLLY_NODE_MISSING') && typeof rec.hash === 'string' && HEX64.test(rec.hash)) {

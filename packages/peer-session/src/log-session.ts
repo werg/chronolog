@@ -3954,7 +3954,9 @@ export class LogSession {
    * (`FoldInterruptedError`): a content node the fact's program reads that could not be fetched
    * (`reason: 'missing-content'`, `missing` names it), or a host fault (a crashed sandbox, a failed
    * fetch), or a derivation nobody has claimed yet that this replica leaves unexecuted
-   * (`reason: 'derivation-pending'`, `derivation` names it; `modules.derive.deferUnclaimedMs`). The
+   * (`reason: 'derivation-pending'`, `derivation` names it; `modules.derive.deferUnclaimedMs`), or a
+   * private group epoch key this device does not hold yet (`reason: 'key-missing'`, `key` names it
+   * when known: show it as waiting for access, not as an error). The
    * fact has no outcome here and nothing after it is folded; the domain shows what came before it,
    * and every sync (and the next open) tries again, as does a claim for the pending derivation.
    * Never a refusal of the fact: a device that lacks something never decides a fact differently
@@ -3974,6 +3976,7 @@ export class LogSession {
       missing: err.missing,
       ...(err.factId !== undefined ? { factId: err.factId } : {}),
       ...(err.derivation !== undefined ? { derivation: err.derivation } : {}),
+      ...(err.key !== undefined ? { key: err.key } : {}),
       message: err.reason === 'missing-content' && err.detail?.startsWith('TRACK_CONTENT_MISSING:')
         ? err.detail + ' ' + err.message : err.message,
     })

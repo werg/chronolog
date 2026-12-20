@@ -2578,7 +2578,7 @@
   {
     "id": "wasm-private-content-key-missing-answered",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "const bytes = await bridge.get(q.ref).catch((error: unknown) => contentFault(error, 'get'))",
+    "find": "const bytes = await bridge.get(q.ref).catch((error: unknown) => contentFault(error, 'get', group, (q.ref as Record<string, JsonValue>).epoch))",
     "replace": "const bytes = await bridge.get(q.ref).catch(() => null)",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "waits for an epoch key this device lacks (a device fault, the fact stays pending) and answers not_found only for content nobody holds"
@@ -2586,7 +2586,7 @@
   {
     "id": "wasm-private-seal-key-missing-answered",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": ".catch((error: unknown) => contentFault(error, 'seal'))",
+    "find": ".catch((error: unknown) => contentFault(error, 'seal', this.#options.memoScope ?? 'default', epoch))",
     "replace": ".catch(() => null)",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "seals under the fact epoch and stops the run when this device cannot seal, never answering seal_unavailable for a missing key"
@@ -2598,5 +2598,13 @@
     "replace": "c.readsRoot === readsRoot && c.readsContentRef !== undefined",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "takes a sealed private claim only from a counted signer, trying the next when one copy is missing or wrong"
+  },
+  {
+    "id": "wasm-private-key-missing-shown-as-fault",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "if (typeof code === 'string' && KEY_CONTENT_ERRORS.has(code)) {",
+    "replace": "if (false) {",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "waits for an epoch key this device lacks (a device fault, the fact stays pending) and answers not_found only for content nobody holds"
   }
 ]

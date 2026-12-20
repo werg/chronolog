@@ -433,13 +433,24 @@ const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 3
  * reader or is closing, an aborted read. Any other error is the same on every replica.
  */
 const DEVICE_CONTENT_ERRORS = new Set(['CONTENT_KEY_MISSING', 'CONTENT_READER_REQUIRED', 'CONTENT_CLOSED'])
+/** Of those, the ones that wait for access (an epoch key another member shares): `key-missing`. */
+const KEY_CONTENT_ERRORS = new Set(['CONTENT_KEY_MISSING', 'CONTENT_READER_REQUIRED'])
 
-/** A device fault of a `$content` bridge call stops the fold before its fact; anything else answers null. */
-function contentFault(error: unknown, action: 'get' | 'seal'): null {
+/**
+ * A device fault of a `$content` bridge call stops the fold before its fact; anything else answers
+ * null. A missing key is `key-missing` (naming the group and epoch when known), so the page shows
+ * it as waiting for access rather than as a fault.
+ */
+function contentFault(error: unknown, action: 'get' | 'seal', group: string, epoch: unknown): null {
   if (error instanceof FoldInterruptedError) throw error
   const code = error instanceof Error ? ((error as { code?: unknown }).code ?? error.message) : undefined
   if (error instanceof Error && (error.name === 'AbortError' || (typeof code === 'string' && DEVICE_CONTENT_ERRORS.has(code)))) {
-    throw new FoldInterruptedError({ reason: 'host-fault', detail: `PRIVATE_CONTENT_${action.toUpperCase()}:${String(code)}`, cause: error })
+    const detail = `PRIVATE_CONTENT_${action.toUpperCase()}:${String(code)}`
+    if (typeof code === 'string' && KEY_CONTENT_ERRORS.has(code)) {
+      const key = Number.isSafeInteger(epoch) ? { key: { group, epoch: epoch as number } } : {}
+      throw new FoldInterruptedError({ reason: 'key-missing', ...key, detail, cause: error })
+    }
+    throw new FoldInterruptedError({ reason: 'host-fault', detail, cause: error })
   }
   return null
 }
@@ -1587,7 +1598,8 @@ export class DerivationTable implements DeriveHost {
           // Content of this group that is here but whose epoch key this device does not hold (yet) is
           // a fault of the device: the fold waits for the key. A reference nobody holds, a malformed
           // or foreign one answers `content:not_found` alike on every replica.
-          const bytes = await bridge.get(q.ref).catch((error: unknown) => contentFault(error, 'get'))
+          const group = this.#options.memoScope ?? 'default'
+          const bytes = await bridge.get(q.ref).catch((error: unknown) => contentFault(error, 'get', group, (q.ref as Record<string, JsonValue>).epoch))
           return bytes !== null ? { value: bytesToBase64(bytes) } : { error: 'content:not_found' }
         }
         if (q.action === 'seal' && typeof q.base64 === 'string' && typeof q.mediaType === 'string') {
@@ -1598,7 +1610,7 @@ export class DerivationTable implements DeriveHost {
           // identically wherever it runs and a repeated seal stores nothing new. A device fault (an
           // epoch it cannot name, a key it lacks) stops the run, never answers the guest differently:
           // `content:seal_unavailable` then would make it write an unsealed tree instead.
-          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => contentFault(error, 'seal'))
+          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => contentFault(error, 'seal', this.#options.memoScope ?? 'default', epoch))
           return ref !== null ? { value: ref } : { error: 'content:seal_unavailable' }
         }
         return { error: 'content:invalid_request' }

@@ -951,13 +951,20 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'get', ref })), 'public')
     const request = { fn, inputs: { intentId: '6'.repeat(64) }, context: {} }
     const view = { topics: {}, imports: {} }
-    let held: 'none' | 'key-missing' | 'yes' = 'key-missing'
+    let held: 'none' | 'key-missing' | 'closed' | 'yes' = 'key-missing'
     const t = privateTable(cas, fn, { get: async () => {
       if (held === 'key-missing') throw keyMissing()
+      if (held === 'closed') throw Object.assign(new Error('CONTENT_CLOSED'), { code: 'CONTENT_CLOSED' })
       return held === 'yes' ? utf8('sealed-source') : null
     } })
-    await expect(t.resolve(request, view)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault' })
+    // Shown as waiting for access to that epoch's key, not as a fault
+    await expect(t.resolve(request, view)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'key-missing', key: { group: 'default', epoch: 2 } })
     expect(t.known(request)).toBeUndefined()
+    // A closing session is a fault of this device that no key cures
+    held = 'closed'
+    const closed = await t.resolve(request, view).then(() => null, (error: unknown) => error)
+    expect(closed).toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault' })
+    expect((closed as { key?: unknown }).key).toBeUndefined()
     // The key arrives: the same request now runs and reads the plaintext
     held = 'yes'
     await t.resolve(request, view)
@@ -983,7 +990,7 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     expect(epochs).toEqual([3])
     expect(JSON.parse((sealed.known(request)!.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: true, value: { id: 'e3' } })
     const lacking = privateTable(cas, fn, { get: async () => null, seal: async () => { throw keyMissing() } }, { epochForFact: () => 3 })
-    await expect(lacking.resolve(request, view, factId)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault' })
+    await expect(lacking.resolve(request, view, factId)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'key-missing', key: { group: 'default', epoch: 3 } })
     expect(lacking.known(request)).toBeUndefined()
   })
 
