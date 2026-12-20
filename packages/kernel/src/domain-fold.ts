@@ -400,7 +400,8 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     const what = init.reason === 'missing-content'
       ? `waiting for content ${missing.length > 0 ? missing.join(', ') : '(unnamed)'}`
       : init.reason === 'derivation-pending' ? `waiting for a claim of derivation ${init.derivation}`
-      : init.reason === 'key-missing' ? `waiting for the key of ${init.key !== undefined ? `group ${init.key.group} epoch ${init.key.epoch}` : 'older private content'}`
+      // The detail's code (CONTENT_KEY_MISSING) stays in the text, for pages that explain codes
+      : init.reason === 'key-missing' ? `waiting for the key of ${init.key !== undefined ? `group ${init.key.group} epoch ${init.key.epoch}` : 'older private content'}${init.detail !== undefined ? ` (${init.detail})` : ''}`
       : `host fault${init.detail !== undefined ? `: ${init.detail}` : ''}`
     super(`FOLD_INTERRUPTED: ${what}${init.factId !== undefined ? ` (before fact ${init.factId})` : ''}`, init.cause === undefined ? undefined : { cause: init.cause })
     this.name = 'FoldInterruptedError'

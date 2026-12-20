@@ -958,7 +958,8 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
       return held === 'yes' ? utf8('sealed-source') : null
     } })
     // Shown as waiting for access to that epoch's key, not as a fault
-    await expect(t.resolve(request, view)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'key-missing', key: { group: 'default', epoch: 2 } })
+    await expect(t.resolve(request, view)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'key-missing', key: { group: 'default', epoch: 2 },
+      message: 'FOLD_INTERRUPTED: waiting for the key of group default epoch 2 (PRIVATE_CONTENT_GET:CONTENT_KEY_MISSING)' })
     expect(t.known(request)).toBeUndefined()
     // A closing session is a fault of this device that no key cures
     held = 'closed'
