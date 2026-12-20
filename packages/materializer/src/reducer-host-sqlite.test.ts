@@ -4,7 +4,6 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { BuiltinRuntime } from './builtin-runtime.js'
 import { createWorkerReducerHost, type ReducerWorkerEndpoint, type WorkerReducerHost } from './reducer-host.js'
 import type { ReducerInvocationInput } from './quickjs-sandbox.js'
-import type { SqliteBuiltinDriver } from './sqlite-driver.js'
 
 // A page-log session's reducer workers take SQLite's compiled module from the session's builtin
 // runtime (one download and compile per device), never compile their own: a worker that asks for
@@ -47,7 +46,7 @@ function sessionRuntime(withSqlite: boolean): { readonly builtins: BuiltinRuntim
     prefetch: false,
     providers: withSqlite ? [{
       builtin: 'chronolog:sqlite', id: SQLITE_ID, label: 'SQLite',
-      load: async () => { loads++; return { builtinId: SQLITE_ID, wasmModule: MODULE, openDb: () => { throw new Error('unused') } } as SqliteBuiltinDriver },
+      load: async () => { loads++; return { builtinId: SQLITE_ID, wasmModule: MODULE, openDb: () => { throw new Error('unused') } } },
     }] : [],
   })
   return { builtins, loads: () => loads }

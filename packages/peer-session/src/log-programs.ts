@@ -323,7 +323,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       if (applies !== undefined && (!Array.isArray(applies) || !applies.every(t => typeof t === 'string'))) {
         throw new ProgramRejectedError('vm:invalid_reducer_return', 'applies')
       }
-      return { state: rec['state'] === undefined ? null : rec['state'], ...(applies !== undefined && applies.length > 0 ? { applies: applies as string[] } : {}) }
+      return { state: rec['state'] === undefined ? null : rec['state'], ...(applies !== undefined && applies.length > 0 ? { applies } : {}) }
     },
     async query(state, input, queryOptions) {
       if (unrunnable !== null) throw unrunnable

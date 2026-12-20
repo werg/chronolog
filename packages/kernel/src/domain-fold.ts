@@ -87,9 +87,15 @@ export type MaybePromise<T> = T | Promise<T>
 interface TopicTrial {
   /** The topics its parts command. */
   readonly topics: readonly string[]
-  /** The topics it read (and the topics its derived applies ran on). */
+  /**
+   * What it read: topics (a topic of a program with `slots` names only the rest of its state) and,
+   * for a whole read of such a topic, its slots (`slotKey`). Also the topics its derived applies ran on.
+   */
   readonly reads: Set<string>
-  /** The topics its commit writes: its parts' and their derived applies' (`commit` sets it). */
+  /**
+   * What its commit writes: its parts' and their derived applies' topics, or for a part of a
+   * program with `slots` that kept the rest of its state, only that topic's slots (`commit` sets it).
+   */
   writes: readonly string[]
   /** Whether it read the fold heads (any earlier commit then makes it stale). */
   heads: boolean
@@ -118,6 +124,13 @@ export interface DomainProgram {
    * tries it ahead of its turn even behind an earlier write to its topic (docs/PARALLEL_FOLDS.md).
    */
   readonly memoized?: boolean
+  /**
+   * Fields of its state, each a list of per-operation records it keeps the newest `n` of (`{ results: 32 }`):
+   * the fold hands `reduce` the state without them and adds what it returns in `append` (the
+   * reducer never reads them, so parts that only append, and keep the rest, commute). Each
+   * appended record is the fold's at the part's turn; queries see the whole state.
+   */
+  readonly slots?: Readonly<Record<string, number>>
   readonly hash: string
   reduce(
     state: unknown,
@@ -133,6 +146,10 @@ export interface DomainProgram {
      * The part's outcome covers them, and a refused apply refuses the part.
      */
     readonly applies?: readonly string[]
+    /** The state is as it was (`state` is ignored): a part of a program with `slots` then writes only its slots. */
+    readonly keep?: boolean
+    /** Records to add to the program's `slots` fields, in order. */
+    readonly append?: Readonly<Record<string, readonly unknown[]>>
   }>
   migrate?(
     prevState: unknown,
@@ -562,6 +579,47 @@ export function flowRulePermitsRead(readerLabel: FactLabel, targetLabel: FactLab
   if (targetLabel === 'public') return true
   return readerLabel === targetLabel
 }
+
+/** The key a trial's reads and writes name a topic's `slots` by (topic names hold no NUL). */
+const slotKey = (topic: string): string => `${topic}\0slots`
+const isSlotKey = (key: string): boolean => key.endsWith('\0slots')
+
+const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
+
+/** A topic's state without its program's `slots` fields: what `reduce` receives. */
+function withoutSlots(state: unknown, slots: Readonly<Record<string, number>>): unknown {
+  if (!isRecord(state) || !Object.keys(slots).some(f => Object.hasOwn(state, f))) return state
+  const out: Record<string, unknown> = {}
+  for (const [k, v] of Object.entries(state)) if (!Object.hasOwn(slots, k)) out[k] = v
+  return out
+}
+
+/**
+ * A slots topic's next state: `base` (the rest, without slots) with each slot of `prev` extended by
+ * `append` and cut to its newest `n`. A slot `prev` lacks and nothing appends to stays absent.
+ */
+function withSlots(base: unknown, prev: unknown, append: ReadonlyMap<string, readonly unknown[]>,
+  slots: Readonly<Record<string, number>>, topic: string): unknown {
+  const fields = Object.keys(slots).filter(f => (isRecord(prev) && Object.hasOwn(prev, f)) || (append.get(f)?.length ?? 0) > 0)
+  if (fields.length === 0) return base
+  if (!isRecord(base)) throw new ProgramRejectedError('SLOTS_NEED_OBJECT_STATE', topic)
+  const out: Record<string, unknown> = { ...base }
+  for (const f of fields) {
+    const before = isRecord(prev) && Array.isArray(prev[f]) ? prev[f] as unknown[] : []
+    out[f] = [...before, ...(append.get(f) ?? [])].slice(-slots[f]!)
+  }
+  return out
+}
+
+/** What one fact wrote to a slots topic: the rest of its state (or `keep`), its slot records, or all of it (`full`). */
+interface SlotsDelta {
+  full: boolean
+  base: { readonly value: unknown } | 'keep'
+  readonly append: Map<string, unknown[]>
+}
+
+/** How many records one part may append (`append`), over all slots. */
+const MAX_APPEND = 64
 
 /** How many topics one part may apply to (`applies`). */
 const MAX_APPLIES = 64
@@ -1001,7 +1059,7 @@ export class DomainFoldEngine {
             }
           } finally {
             // Nothing of a trial commits after an interruption, and none runs on past the batch
-            await Promise.all(runs)
+            await Promise.all(runs.filter((run): run is NonNullable<typeof run> => run !== null))
           }
           factIndex += window.length - 1
           continue

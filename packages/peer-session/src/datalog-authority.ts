@@ -3733,7 +3733,7 @@ export function epochReaderExpired(stateOf: () => AuthorityState, regs: Authorit
   const expiries = indexesOf(regs).expiries
   if (!expiryPassed(expiries, g.startedMs, t)) return false
   let perGroup = EPOCH_EXPIRIES.get(regs)
-  if (perGroup === undefined) EPOCH_EXPIRIES.set(regs, perGroup = new Map())
+  if (perGroup === undefined) EPOCH_EXPIRIES.set(regs, perGroup = new Map<string, number>())
   let first = perGroup.get(group)
   if (first === undefined) {
     first = Number.POSITIVE_INFINITY
