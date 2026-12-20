@@ -90,7 +90,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       trustedIssuers: [host.identity.publicKeyHex],
       domains: [
         { domain: 'public', isDefaultDomain: true, topics: ['feed'] },
-        { domain: 'private', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] },
+        { domain: 'private', privacy: { content: { group: groupId } }, topics: ['notes'] },
       ],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })

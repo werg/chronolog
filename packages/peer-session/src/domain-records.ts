@@ -148,8 +148,8 @@ export function domainRecordProblem(record: unknown): string | null {
 
 /**
  * Why a genesis's records cannot start a log, or null: each domain record valid, names distinct and
- * not the authority domain's, topics in one domain each, the rule set the standard one, and the
- * authority domain's finality a valid binding.
+ * not the authority domain's, topics in one domain each, at most one domain marked default, the rule
+ * set the standard one, and the authority domain's finality a valid binding.
  */
 export function genesisRecordsProblem(genesis: {
   readonly authorityRules: unknown
@@ -164,6 +164,7 @@ export function genesisRecordsProblem(genesis: {
   if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'
   const names = new Set<string>([authorityDomain])
   const topics = new Set<string>()
+  let marked: string | null = null
   for (const record of genesis.domains as unknown[]) {
     const problem = domainRecordProblem(record)
     if (problem !== null) return problem
@@ -172,6 +173,10 @@ export function genesisRecordsProblem(genesis: {
     if (binding !== null) return binding
     if (names.has(r.domain)) return `DOMAIN_RECORD_INVALID: domain ${r.domain} is named twice or is reserved`
     names.add(r.domain)
+    if (r.isDefaultDomain === true) {
+      if (marked !== null) return `DOMAIN_RECORD_INVALID: domains ${marked} and ${r.domain} are both marked default`
+      marked = r.domain
+    }
     for (const t of r.topics) {
       if (topics.has(t)) return `DOMAIN_RECORD_INVALID: topic ${t} is in two domains`
       topics.add(t)

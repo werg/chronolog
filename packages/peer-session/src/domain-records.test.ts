@@ -169,6 +169,20 @@ describe('genesis v2', () => {
     await expect(service.openLog({ genesis: { ...unknownRules, logId: computeGenesisLogId(unknownRules) } })).rejects.toThrow('AUTHORITY_RULES_UNKNOWN')
     await expect(service.openLog({ genesis: forge({}) })).resolves.toMatchObject({ v: 2 })
   })
+
+  it('refuses two domains marked default, at creation and when a service opens a hand-built genesis', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const two = [{ domain: 'a', topics: ['x'], isDefaultDomain: true }, { domain: 'b', topics: ['y'], isDefaultDomain: true }]
+    await expect(createLog(service, { creator: owner, domains: two })).rejects.toThrow('DOMAIN_RECORD_INVALID: domains a and b are both marked default')
+    expect(() => buildLogGenesis({ creator: owner, domains: two, createdAtMs: Date.now() })).toThrow('DOMAIN_RECORD_INVALID')
+    const { genesis } = buildLogGenesis({ creator: owner, domains: [two[0]!, { ...two[1]!, isDefaultDomain: false }], createdAtMs: Date.now() })
+    const body = { ...genesis, domains: genesis.domains.map(d => ({ ...d, isDefaultDomain: true })) }
+    await expect(service.openLog({ genesis: { ...body, logId: computeGenesisLogId(body) } })).rejects.toThrow('both marked default')
+    // One marked, or none, still opens
+    await expect(service.openLog({ genesis })).resolves.toMatchObject({ v: 2 })
+    const none = { ...genesis, domains: genesis.domains.map(d => ({ ...d, isDefaultDomain: false })) }
+    await expect(service.openLog({ genesis: { ...none, logId: computeGenesisLogId(none) } })).resolves.toMatchObject({ v: 2 })
+  })
 })
 
 describe('domain relations', () => {

@@ -550,5 +550,13 @@
     "replace": "      first ??= d.domain",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "puts a topic no record lists in the first application domain when none is marked default, never the authority domain"
+  },
+  {
+    "id": "authority-genesis-two-defaults",
+    "source": "packages/peer-session/src/domain-records.ts",
+    "find": "      if (marked !== null) return `DOMAIN_RECORD_INVALID: domains ${marked} and ${r.domain} are both marked default`\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/domain-records.test.ts",
+    "test": "refuses two domains marked default, at creation and when a service opens a hand-built genesis"
   }
 ]

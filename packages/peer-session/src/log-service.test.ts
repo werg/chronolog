@@ -416,7 +416,7 @@ describe('hosted log service', () => {
       creator: owner,
       domains: [
         { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-        { domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] },
+        { domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, topics: ['notes'] },
       ],
       initialGroups: [groupEpoch(group, key, 1, [ownerPseudonym.publicKey, memberPseudonym.publicKey])],
     })
@@ -1173,7 +1173,7 @@ describe('hosted log service', () => {
       creator: owner,
       domains: [
         { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-        { domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] },
+        { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },
       ],
       initialGroups: [groupEpoch(group, key, 1, [pseudonym.publicKey])],
     })

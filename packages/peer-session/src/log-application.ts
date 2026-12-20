@@ -1149,6 +1149,7 @@ export class LogApplicationSession {
     const { ApplicationContent: Content, casMirrorContentSource } = lazy
     const defaultGroup = (): string | undefined => {
       const label = domainLabel(options.genesis.domains.find(d => d.isDefaultDomain && domainLabel(d) !== 'public'))
+        ?? domainLabel(options.genesis.domains.find(d => domainLabel(d) !== 'public'))
       return label ?? this.session.authority?.latest().registers.groups.keys().next().value
     }
     this.#contentStore = new Content({

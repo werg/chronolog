@@ -56,7 +56,7 @@ const genesis = await createLog(host, {
   trustedIssuers: [host.identity.publicKeyHex],
   domains: [
     { domain: 'public', isDefaultDomain: true, topics: ['feed'] },
-    { domain: 'private', privacy: { content: { group: privateGroupId } }, isDefaultDomain: true, topics: ['notes'] },
+    { domain: 'private', privacy: { content: { group: privateGroupId } }, topics: ['notes'] },
   ],
   initialGroups: [groupEpoch(privateGroupId, epoch1Key)],
 })

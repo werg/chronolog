@@ -118,7 +118,7 @@ beforeAll(async () => {
     creator: owner,
     domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-      { domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] },
+      { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },
     ],
     initialGroups: [groupEpoch(group, key1)],
   })

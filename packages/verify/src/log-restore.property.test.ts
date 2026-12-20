@@ -96,7 +96,7 @@ describe('restoring a log from a replica (Layer 3)', () => {
           creator: owner,
           domains: [
             { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
-            { domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] },
+            { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },
           ],
           initialGroups: [groupEpoch(group, keys[0]!)],
         })
