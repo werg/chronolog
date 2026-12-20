@@ -5,7 +5,15 @@
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
 import { assertKnownOptions, bytesToBase64, bytesToHex, hexToBytes, optionKeys } from '@chronolog/canonical'
-import { decodeCasNode, plainCasTransferBody, tryDecodeBlobTreeNode, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
+import {
+  decodeCasNode,
+  MERKLE_FANOUT,
+  plainCasTransferBody,
+  tryDecodeBlobTreeNode,
+  tryDecodeMerklePageManifest,
+  type BytesStore,
+  type BytesStoreEntry,
+} from '@chronolog/records'
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import {
@@ -671,6 +679,14 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
 
 const MAX_STREAM_BLOB_BYTES = 128 * 1024 * 1024
 const BLOB_LEAF_BATCH = 8
+const MERKLE_LEAF_BATCH = 256
+const MERKLE_INTERIOR_BATCH = 16
+const MERKLE_ZERO_HASH = '0'.repeat(64)
+const MERKLE_ZERO_CHUNK = new Uint8Array(65_536)
+
+type MerkleStackItem =
+  | { readonly kind: 'node'; readonly hash: string; readonly depth: number; readonly pageCount: number }
+  | { readonly kind: 'zero'; readonly pages: number }
 
 async function blobByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
   const parsed = decodeCompactBlobQuery(new URL(request.url))
@@ -702,6 +718,125 @@ async function blobByGet(host: Pick<LogServiceHost, 'call'>, request: Request): 
     if (root === undefined) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
     const tree = tryDecodeBlobTreeNode(root.bytes, root.links)
     if (tree === null) {
+      const merkle = tryDecodeMerklePageManifest(root.bytes, root.links)
+      if (merkle !== null) {
+        if (merkle.byteLength > MAX_STREAM_BLOB_BYTES) return reply(413, { error: 'LOG_BLOB_TOO_LARGE' })
+        if (merkle.byteLength === 0) {
+          return new Response(new Uint8Array(0), {
+            status: 200,
+            headers: {
+              'content-type': contentType,
+              'content-length': '0',
+              'cache-control': IMMUTABLE_CACHE,
+            },
+          })
+        }
+        const totalBytes = merkle.byteLength
+        const pageSize = merkle.pageSize
+        const totalPages = Math.ceil(totalBytes / pageSize)
+        const stack: MerkleStackItem[] = merkle.treeRoot === null
+          ? [{ kind: 'zero', pages: totalPages }]
+          : [{ kind: 'node', hash: merkle.treeRoot, depth: merkle.depth, pageCount: totalPages }]
+        const pushZero = (pages: number): void => {
+          if (pages <= 0) return
+          const top = stack[stack.length - 1]
+          if (top !== undefined && top.kind === 'zero') {
+            stack[stack.length - 1] = { kind: 'zero', pages: top.pages + pages }
+          } else {
+            stack.push({ kind: 'zero', pages })
+          }
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            try {
+              let emitted = 0
+              const emitZeros = (countBytes: number): void => {
+                let left = Math.min(countBytes, totalBytes - emitted)
+                while (left > 0) {
+                  const n = Math.min(left, MERKLE_ZERO_CHUNK.byteLength)
+                  controller.enqueue(n === MERKLE_ZERO_CHUNK.byteLength ? MERKLE_ZERO_CHUNK : MERKLE_ZERO_CHUNK.subarray(0, n))
+                  emitted += n
+                  left -= n
+                }
+              }
+              while (stack.length > 0) {
+                const head = stack[stack.length - 1]!
+                if (head.kind === 'zero') {
+                  stack.pop()
+                  emitZeros(head.pages * pageSize)
+                  continue
+                }
+                if (head.depth > 0) {
+                  const targetDepth = head.depth
+                  const interiors: Extract<MerkleStackItem, { kind: 'node' }>[] = []
+                  while (stack.length > 0 && interiors.length < MERKLE_INTERIOR_BATCH) {
+                    const top = stack[stack.length - 1]!
+                    if (top.kind !== 'node' || top.depth !== targetDepth) break
+                    interiors.push(stack.pop() as Extract<MerkleStackItem, { kind: 'node' }>)
+                  }
+                  const loaded = await loadNodes(interiors.map(item => item.hash))
+                  const stride = MERKLE_FANOUT ** (targetDepth - 1)
+                  // Expand in reverse so `interiors[0]`'s children end up on top of `stack` in exact order.
+                  for (let idx = interiors.length - 1; idx >= 0; idx--) {
+                    const item = interiors[idx]!
+                    const node = loaded.get(item.hash)
+                    if (node === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${item.hash}`)
+                    if (node.bytes.byteLength !== MERKLE_FANOUT * 32) throw new Error('LOG_BLOB_MERKLE_INTERIOR_INVALID')
+                    const slotCount = Math.ceil(item.pageCount / stride)
+                    for (let slot = slotCount - 1; slot >= 0; slot--) {
+                      const slotPages = Math.min(stride, item.pageCount - slot * stride)
+                      const childHex = bytesToHex(node.bytes.subarray(slot * 32, (slot + 1) * 32))
+                      if (childHex === MERKLE_ZERO_HASH) {
+                        pushZero(slotPages)
+                      } else {
+                        stack.push({ kind: 'node', hash: childHex, depth: targetDepth - 1, pageCount: slotPages })
+                      }
+                    }
+                  }
+                  continue
+                }
+                // Leaf run: batch up to MERKLE_LEAF_BATCH non-zero leaves in one getContent call.
+                const items: MerkleStackItem[] = []
+                const leafHashes: string[] = []
+                while (stack.length > 0 && leafHashes.length < MERKLE_LEAF_BATCH) {
+                  const top = stack[stack.length - 1]!
+                  if (top.kind === 'node' && top.depth > 0) break
+                  stack.pop()
+                  items.push(top)
+                  if (top.kind === 'node') leafHashes.push(top.hash)
+                }
+                const loaded = leafHashes.length > 0 ? await loadNodes(leafHashes) : new Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[] }>()
+                for (const item of items) {
+                  if (item.kind === 'zero') {
+                    emitZeros(item.pages * pageSize)
+                  } else {
+                    const node = loaded.get(item.hash)
+                    if (node === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${item.hash}`)
+                    if (node.bytes.byteLength !== pageSize) throw new Error('LOG_BLOB_MERKLE_LEAF_INVALID')
+                    const take = Math.min(pageSize, totalBytes - emitted)
+                    if (take > 0) {
+                      controller.enqueue(take === pageSize ? node.bytes : node.bytes.subarray(0, take))
+                      emitted += take
+                    }
+                  }
+                }
+              }
+              if (emitted !== totalBytes) throw new Error('LOG_BLOB_SIZE_MISMATCH')
+              controller.close()
+            } catch (err) {
+              controller.error(err)
+            }
+          },
+        })
+        return new Response(stream, {
+          status: 200,
+          headers: {
+            'content-type': contentType,
+            'content-length': String(totalBytes),
+            'cache-control': IMMUTABLE_CACHE,
+          },
+        })
+      }
       if (root.bytes.byteLength > MAX_STREAM_BLOB_BYTES) return reply(413, { error: 'LOG_BLOB_TOO_LARGE' })
       return new Response(root.bytes as BodyInit, {
         status: 200,

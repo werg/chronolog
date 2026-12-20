@@ -1384,6 +1384,7 @@ export class LogSession {
             fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) =>
               this.#host!.fetchBlob!(this.logId, rootHash, opts),
           } : {}),
+          onHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
           earlierAnswer: fn => this.#latestAnswer(fn),
           // What this device runs to prepare its own write can be aborted (`submit` with a signal).
           abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),
@@ -2483,9 +2484,46 @@ export class LogSession {
    * closure answers. Its next steps read it, so it is not speculative (it runs with data saver on
    * too), and it stops at the image's size (at most `MAX_IDLE_ALLOWANCE`).
    */
+  async #tryStreamMerkleMemory(cas: ContentAddressedStore, rootHash: string, expectedBytes?: number): Promise<boolean> {
+    const host = this.host
+    if (host?.fetchBlob === undefined) return false
+    try {
+      const { warmMerkleMemoryFromStream } = await import('@chronolog/materializer/derivation-table')
+      const warm = await warmMerkleMemoryFromStream(
+        cas,
+        rootHash,
+        expectedBytes,
+        (hash, opts) => host.fetchBlob!(this.logId, hash, opts),
+        'public',
+        { onHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) } },
+      )
+      if (warm === null) return false
+      if (this.#closing === null) {
+        const sb = this.#modulePrograms?.options.sandbox as {
+          readonly useMerkleMemory?: (rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]) => void
+        } | undefined
+        sb?.useMerkleMemory?.(warm.rootHash, warm.bytes, warm.leafPages)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
   #idleImage(root: string, memoryBytes: number): void {
     // With its tree's interior nodes: 32 bytes per page and level, under 1/64 of the pages' bytes
-    this.#idleEnqueue({ key: `image:${root}`, priority: 'image', allowance: memoryBytes + Math.ceil(memoryBytes / 64), run: fetch => fetch([root]) })
+    this.#idleEnqueue({
+      key: `image:${root}`,
+      priority: 'image',
+      allowance: memoryBytes + Math.ceil(memoryBytes / 64),
+      run: async fetch => {
+        const cas = this.#modulePrograms?.options.cas
+        if (cas !== undefined && memoryBytes > 0 && memoryBytes <= 128 * 1024 * 1024) {
+          if (await this.#tryStreamMerkleMemory(cas, root, memoryBytes)) return
+        }
+        await fetch([root])
+      },
+    })
   }
 
   /**
@@ -2613,14 +2651,20 @@ export class LogSession {
             const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) ? parsed.memoryBytes : 0
             const sub: Promise<unknown>[] = []
             if (metaHashes.length > 0) sub.push(fetch(metaHashes))
-            if (memHash !== undefined && memBytes > 0 && memBytes <= 64 * 1024 * 1024 && await cas.get(memHash, 'public') === null) {
-              sub.push(fetch([memHash], { closure: 'adaptive' }))
+            if (memHash !== undefined && memBytes > 0 && memBytes <= 128 * 1024 * 1024 && await cas.get(memHash, 'public') === null) {
+              sub.push((async () => {
+                if (await this.#tryStreamMerkleMemory(cas, memHash, memBytes)) return
+                await fetch([memHash], { closure: 'adaptive' })
+              })())
             }
             if (sub.length > 0) await Promise.all(sub)
           })())
         } else if (ramHash !== null) {
           tasks.push((async () => {
-            if (await cas.get(ramHash, 'public') === null) await fetch([ramHash], { closure: 'adaptive' })
+            if (await cas.get(ramHash, 'public') === null) {
+              if (await this.#tryStreamMerkleMemory(cas, ramHash)) return
+              await fetch([ramHash], { closure: 'adaptive' })
+            }
           })())
         }
         if (driveHash !== null) {
@@ -7948,6 +7992,7 @@ export class LogSession {
       onLogGroupEpoch: (...args) => this.#onLogGroupEpoch(...args),
       pseudonymSeeds: this.#pseudonymSeeds,
       get host() { return session.host },
+      noteHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
       familyRootIfCopy: (...args) => this.#familyRootIfCopy(...args),
       logGenesis: () => this.#logGenesis(),
     }

@@ -22,6 +22,7 @@ import {
   type FromWorker, type HostRead, type HostReadKind, type HostReadReply, type ReducerWorkerEndpoint, type ToWorker, type WireDurablePut, type WireInvocation, type WirePut, type WireSandboxOptions, type WireTopics,
 } from './reducer-host.js'
 import { installCompiledWasmContinuation, setWasmContinuationCompiledListener } from './wasm-continuation-prototype.js'
+import { installStreamedMerkleMemory } from './wasi-proc-v3-quantum.js'
 
 /** The worker's end of its channel (`self` in a browser Worker, `parentPort` in Node). */
 export interface ReducerWorkerPort {
@@ -365,6 +366,9 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
         return
       case 'wasm-continuation':
         installCompiledWasmContinuation(message.moduleHash, message.module)
+        return
+      case 'merkle-memory':
+        installStreamedMerkleMemory(message.rootHash, message.bytes, message.leafPages)
         return
       case 'open': {
         if (message.quickjs !== undefined) quickjs = message.quickjs

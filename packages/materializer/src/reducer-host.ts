@@ -41,6 +41,8 @@ export interface ReducerSandbox {
   runJob?(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult>
   /** Share a pre-compiled WASI continuation `WebAssembly.Module` across all pool workers. */
   useWasmContinuation?(moduleHash: string, module: WebAssembly.Module): void
+  /** Share a verified flat checkpoint `MerklePageFile` memory image across all pool workers. */
+  useMerkleMemory?(rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]): void
   dispose(): void
 }
 
@@ -51,6 +53,8 @@ export interface ReducerHost {
   useSqliteWasm?(module: WebAssembly.Module | undefined): void
   /** Share a pre-compiled WASI continuation `WebAssembly.Module` across all live and future workers. */
   useWasmContinuation?(moduleHash: string, module: WebAssembly.Module): void
+  /** Share a verified flat checkpoint `MerklePageFile` memory image across all live and future workers. */
+  useMerkleMemory?(rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]): void
   /** Stop worker threads (in-process: nothing). Pending invocations reject. */
   close(): Promise<void>
 }
@@ -169,6 +173,7 @@ export type ToWorker =
   | { readonly t: 'close'; readonly sid: number }
   | { readonly t: 'sqlite'; readonly module: WebAssembly.Module | null }
   | { readonly t: 'wasm-continuation'; readonly moduleHash: string; readonly module: WebAssembly.Module }
+  | { readonly t: 'merkle-memory'; readonly rootHash: string; readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }
   /** `jets`: the session registry's live worker-safe jets for this call (`jetsForWorker`), on a worker only. */
   | { readonly t: 'invoke'; readonly id: number; readonly sid: number; readonly cid: number; readonly input: WireInvocation; readonly jets?: WireJets; readonly loopback?: { readonly cas: ContentAddressedStore } }
   /** A derivation run (`ReducerSandbox.runJob`); `hostReads` names the session callbacks it may ask. */
@@ -565,6 +570,13 @@ class PoolWorker {
     try { this.endpoint.postMessage({ t: 'wasm-continuation', moduleHash, module }) } catch { /* optional cache hint */ }
   }
 
+  shareMerkleMemory(rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]): void {
+    if (!this.ready || this.loopback) return
+    try {
+      this.endpoint.postMessage({ t: 'merkle-memory', rootHash, bytes, ...(leafPages !== undefined ? { leafPages } : {}) })
+    } catch { /* optional cache hint */ }
+  }
+
   open(sid: number, options: QuickJsSandboxOptions): SandboxMirror {
     const known = this.opened.get(sid)
     if (known !== undefined) return known
@@ -657,6 +669,7 @@ class PoolWorker {
       clearTimeout(this.#startup)
       // Seed once, before queued jobs. Subsequent insertions are pushed directly.
       for (const [hash, module] of this.#host.wasmContinuations) this.shareContinuation(hash, module)
+      for (const [hash, entry] of this.#host.merkleMemories) this.shareMerkleMemory(hash, entry.bytes, entry.leafPages)
       this.#flush()
       this.#host.workerReady(this)
       return
@@ -926,6 +939,10 @@ class WorkerSandbox implements ReducerSandbox {
     this.#host.useWasmContinuation(moduleHash, module)
   }
 
+  useMerkleMemory(rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]): void {
+    this.#host.useMerkleMemory(rootHash, bytes, leafPages)
+  }
+
   abort(): void {
     this.#aborted = true
     this.#host.abortSandboxCalls(this.#sid, new Error('REDUCER_CALLS_ABORTED'))
@@ -1046,6 +1063,8 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   #nextId = 0
   #sqliteWasm: WebAssembly.Module | null
   readonly #wasmContinuations = new Map<string, WebAssembly.Module>()
+  readonly #merkleMemories = new Map<string, { readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }>()
+  #merkleMemoryBytes = 0
   #closed = false
   #degraded = false
   #everReady = false
@@ -1075,6 +1094,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
 
   get sqliteWasm(): WebAssembly.Module | null { return this.#sqliteWasm }
   get wasmContinuations(): ReadonlyMap<string, WebAssembly.Module> { return this.#wasmContinuations }
+  get merkleMemories(): ReadonlyMap<string, { readonly bytes: Uint8Array; readonly leafPages?: readonly (readonly [string, number])[] }> { return this.#merkleMemories }
   get startupTimeoutMs(): number { return this.#options.startupTimeoutMs ?? 20_000 }
 
   /** True once workers proved unable to start here: every call runs in process. */
@@ -1573,10 +1593,25 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     }
   }
 
+  useMerkleMemory(rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]): void {
+    if (this.#closed || this.#merkleMemories.has(rootHash) || bytes.byteLength === 0 || bytes.byteLength > 128 * 1024 * 1024) return
+    this.#merkleMemories.set(rootHash, { bytes, ...(leafPages !== undefined ? { leafPages } : {}) })
+    this.#merkleMemoryBytes += bytes.byteLength
+    while (this.#merkleMemories.size > 2 || this.#merkleMemoryBytes > 128 * 1024 * 1024) {
+      const oldest = this.#merkleMemories.entries().next().value
+      if (oldest === undefined) break
+      this.#merkleMemories.delete(oldest[0])
+      this.#merkleMemoryBytes -= oldest[1].bytes.byteLength
+    }
+    for (const worker of this.#workers) worker.shareMerkleMemory(rootHash, bytes, leafPages)
+  }
+
   async close(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
     this.#wasmContinuations.clear()
+    this.#merkleMemories.clear()
+    this.#merkleMemoryBytes = 0
     clearTimeout(this.#spare)
     clearTimeout(this.#longTimer)
     const reason = new Error('REDUCER_HOST_CLOSED')

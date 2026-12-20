@@ -28,10 +28,10 @@ export {
 } from './program-builds.js'
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export { readWasiProcV3Descriptor, wasiProcV3Packages } from './wasi-proc-v3.js'
-export { clearWarmContinuationInstances, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
+export { clearWarmContinuationInstances, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
-import { WASM_LINKED_HOST_CHECKPOINT_FORMAT, WASM_MERKLE_CHECKPOINT_FORMAT, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
+import { WASM_LINKED_HOST_CHECKPOINT_FORMAT, WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -268,11 +268,13 @@ export interface DerivationTableOptions {
    */
   readonly prefetchRun?: (hashes: readonly string[], options?: { readonly links?: false; readonly closure?: false | 'adaptive' }) => Promise<unknown>
   /**
-   * Optional single-object streaming blob fetch (`GET /getBlob`) for raw Wasm binaries so a
-   * continuation program streams directly into `WebAssembly.compileStreaming` + SHA-256 verification
-   * instead of ~40 chunked `getContent` requests. Timing only; falls back to `prefetchRun`.
+   * Optional single-object streaming blob fetch (`GET /getBlob`) for raw Wasm binaries and whole
+   * `MerklePageFile` checkpoint memory images, replacing dozens of chunked `getContent` requests
+   * with a single immutable, verified HTTP stream. Timing only; falls back to `prefetchRun`.
    */
   readonly fetchBlob?: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) => Promise<Response | null>
+  /** Optional hint to record CAS hashes verified as held by the host (e.g. from a streamed `MerklePageFile`). */
+  readonly onHostHolds?: (hashes: readonly string[]) => void
   /**
    * The latest answer this replica knows for a descriptor (`cas:sha256-…`), executed or claimed (a
    * scratchpad's table: its session's). Its read set names the drive files `prefetchRun` fetches.
@@ -1104,16 +1106,42 @@ export class DerivationTable implements DeriveHost {
         ? parseCasRef(parsed.memoryRoot) : null
       const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) && parsed.memoryBytes >= 0
         ? parsed.memoryBytes : 0
-      // Always probe/stream memoryRoot via adaptive closure whenever this table has not yet
-      // executed against it: 0% cold or half-prefetched heaps stream in parallel 2 MiB closure
-      // chunks, while warm CoW deltas (e.g. subsequent REPL steps) stop closure and fetch only
-      // the few dirty branches.
-      const wantMem = memHash !== null && memBytes > 0 && memBytes <= 64 * 1024 * 1024
+      // Cold checkpoint resume: stream the whole verified MerklePageFile image via a single
+      // edge-cached `GET /getBlob` request (~330 KiB structure nodes persisted to CAS for CoW
+      // commits; flat image + leaf index shared in RAM with reducer-worker). Warm CoW deltas
+      // (when this table already holds a prior memory image) use adaptive closure to fetch only
+      // the few dirty branches, and fall back to adaptive closure if blob streaming is unavailable.
+      const wantMem = memHash !== null && memBytes > 0 && memBytes <= 128 * 1024 * 1024
         && !this.#pagesHeld.has(memHash)
       const tasks: Promise<unknown>[] = []
       const wantMeta = await unheld(metaRefs)
       if (wantMeta.length > 0) tasks.push(fetch(wantMeta))
-      if (wantMem) tasks.push(fetch([memHash], { closure: 'adaptive' }))
+      if (wantMem) {
+        const fetchBlob = this.#options.fetchBlob
+        if (fetchBlob !== undefined && this.#pagesHeld.size === 0) {
+          tasks.push((async () => {
+            const streamed = await warmMerkleMemoryFromStream(
+              cas,
+              memHash,
+              memBytes,
+              fetchBlob,
+              partition,
+              { ...(this.#options.onHostHolds !== undefined ? { onHostHolds: this.#options.onHostHolds } : {}) },
+            ).catch(() => null)
+            if (streamed !== null) {
+              const sb = this.#options.sandbox as {
+                readonly useMerkleMemory?: (rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]) => void
+              }
+              sb.useMerkleMemory?.(streamed.rootHash, streamed.bytes, streamed.leafPages)
+              remember(this.#pagesHeld, memHash, true)
+              return
+            }
+            await fetch([memHash], { closure: 'adaptive' })
+          })())
+        } else {
+          tasks.push(fetch([memHash], { closure: 'adaptive' }))
+        }
+      }
       if (tasks.length > 0) await Promise.all(tasks)
     }
     await Promise.all([program(), roots(), drive(), files(), checkpoint()].map(p => p.catch(() => {})))

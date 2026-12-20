@@ -1651,3 +1651,114 @@ it('GET /getBlob streams single-leaf and multi-chunk blob-dag payloads with immu
   )).rejects.toThrow('CAS_HASH_MISMATCH')
   clearWarmContinuationInstances()
 })
+
+it('GET /getBlob streams multi-level MerklePageFile images and warmMerkleMemoryFromStream verifies Merkle root, CoW commits, and tamper rejection', async () => {
+  const { MERKLE_PAGE_SIZE, MerklePageFile } = await import('@chronolog/records')
+  const { clearWarmContinuationInstances, warmMerkleMemoryFromStream } = await import('@chronolog/materializer')
+  const owner = createLogIdentity()
+  const store = new MemoryBytesStore()
+  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const service = host.service
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const localCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+  // Build a depth-2 sparse+dense MerklePageFile (> 64 pages, zero holes, duplicate page, partial tail)
+  const pf = new MerklePageFile({
+    dbRoot: null,
+    cas: localCas,
+    partition: 'public',
+    onMissingCas: h => { throw new Error(`MISSING:${h}`) },
+  })
+  const pageA = new Uint8Array(MERKLE_PAGE_SIZE)
+  for (let i = 0; i < pageA.length; i++) pageA[i] = (i * 29 + 11) & 0xff
+  const pageB = new Uint8Array(MERKLE_PAGE_SIZE).fill(0x7c)
+  pf.writeFrom(0, pageA)
+  pf.writeFrom(2 * MERKLE_PAGE_SIZE, pageB)
+  pf.writeFrom(65 * MERKLE_PAGE_SIZE, pageA) // duplicate leaf in 2nd subtree
+  pf.writeFrom(140 * MERKLE_PAGE_SIZE, new Uint8Array([9, 8, 7, 6, 5, 4, 3])) // non-page-aligned tail
+  const memRoot = pf.commit()
+  const expectedImage = pf.readRange(0, pf.byteLength)
+
+  const sub = await localCas.collectSubgraph([memRoot], { allowedPartition: 'public' })
+  await service.putContent(signHostRequest({
+    logId: genesis.logId,
+    action: 'put_content',
+    body: {
+      nodes: sub.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })),
+      roots: [memRoot],
+    },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+
+  const handler = createLogServiceHandler(host)
+  const client = connectLogService('https://example.test/log', {
+    fetch: async (input, init) => (await handler(new Request(input, init)))!,
+  })
+
+  // Raw GET /getBlob streams exact flat byte image with Content-Length + immutable Cache-Control
+  const rawRes = await client.fetchBlob!(genesis.logId, memRoot, { mediaType: 'octet-stream' })
+  expect(rawRes).not.toBeNull()
+  expect(rawRes!.headers.get('content-type')).toContain('application/octet-stream')
+  expect(rawRes!.headers.get('cache-control')).toContain('immutable')
+  expect(rawRes!.headers.get('content-length')).toBe(String(expectedImage.byteLength))
+  expect(new Uint8Array(await rawRes!.arrayBuffer())).toEqual(expectedImage)
+
+  // warmMerkleMemoryFromStream verifies Merkle root, stores ONLY structure nodes, and reports allHashes to onHostHolds
+  clearWarmContinuationInstances()
+  const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const hostHolds = new Set<string>()
+  const warmed = await warmMerkleMemoryFromStream(
+    coldCas,
+    `cas:sha256-${memRoot}`,
+    expectedImage.byteLength,
+    (rootHash, opts) => client.fetchBlob!(genesis.logId, rootHash, opts),
+    'public',
+    { onHostHolds: hashes => { for (const h of hashes) hostHolds.add(h) } },
+  )
+  expect(warmed).not.toBeNull()
+  expect(warmed!.rootHash).toBe(memRoot)
+  expect(warmed!.bytes).toEqual(expectedImage)
+  expect(warmed!.leafPages.length).toBe(3) // 3 distinct non-zero leaves (pageA, pageB, partial tail)
+  expect(hostHolds.has(memRoot)).toBe(true)
+  expect(hostHolds.size).toBe(sub.length)
+  // Root manifest is in coldCas, while unchanged leaf nodes were NOT bloated into coldCas
+  expect(await coldCas.get(memRoot, 'public')).not.toBeNull()
+  expect(await coldCas.get(warmed!.leafPages[0]![0], 'public')).toBeNull()
+
+  // CoW commit on coldCas (seeded only with structure nodes) matches localCas bit-for-bit
+  const dirty = new Uint8Array(MERKLE_PAGE_SIZE).fill(0xab)
+  const refPf = new MerklePageFile({ dbRoot: memRoot, cas: localCas, partition: 'public', onMissingCas: h => { throw new Error(`MISSING:${h}`) } })
+  refPf.writeFrom(1 * MERKLE_PAGE_SIZE, dirty)
+  const expectedNext = refPf.commit()
+
+  const coldPf = new MerklePageFile({ dbRoot: memRoot, cas: coldCas, partition: 'public', onMissingCas: h => { throw new Error(`MISSING:${h}`) } })
+  coldPf.writeFrom(1 * MERKLE_PAGE_SIZE, dirty)
+  expect(coldPf.commit()).toBe(expectedNext)
+
+  // Tampered stream rejects with CAS_HASH_MISMATCH
+  clearWarmContinuationInstances()
+  const coldCas2 = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await expect(warmMerkleMemoryFromStream(
+    coldCas2,
+    memRoot,
+    expectedImage.byteLength,
+    async () => {
+      const bad = expectedImage.slice()
+      bad[65 * MERKLE_PAGE_SIZE + 17]! ^= 0x01
+      return new Response(bad, { headers: { 'content-type': 'application/octet-stream' } })
+    },
+    'public',
+  )).rejects.toThrow('CAS_HASH_MISMATCH')
+
+  // Missing blob returns null cleanly (enabling chunked fallback)
+  clearWarmContinuationInstances()
+  expect(await warmMerkleMemoryFromStream(
+    coldCas2,
+    memRoot,
+    expectedImage.byteLength,
+    async () => null,
+    'public',
+  )).toBeNull()
+  clearWarmContinuationInstances()
+})

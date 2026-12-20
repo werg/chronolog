@@ -1,5 +1,5 @@
 import { equalBytes, bytesToHex, decodeUtf8, hexToBytes, utf8 } from '@chronolog/canonical'
-import type { CasNode, CasPartition, ContentAddressedStore } from './cas.js'
+import { encodeCasNode, hashCasNodes, type CasNode, type CasPartition, type ContentAddressedStore } from './cas.js'
 import { CasMissingNodeError } from './cas-errors.js'
 
 export const MERKLE_PAGE_SIZE = 4096
@@ -16,12 +16,163 @@ const DEFAULT_MAX_CACHED_PAGES = 1024
 const ZERO_HASH = '0'.repeat(64)
 const HEX32 = /^[0-9a-f]{64}$/u
 
-interface RootManifest {
+export interface MerklePageManifest {
   readonly v: 1
   readonly pageSize: MerklePageSize
   readonly byteLength: number
   readonly depth: number
   readonly treeRoot: string | null
+}
+
+type RootManifest = MerklePageManifest
+
+/**
+ * Detect and parse a `MerklePageFile` root manifest CAS node without throwing.
+ * Returns `null` for any non-manifest payload (leaf bytes, blob-dag, or other JSON).
+ */
+export function tryDecodeMerklePageManifest(bytes: Uint8Array, links: readonly string[]): MerklePageManifest | null {
+  if (bytes.byteLength < 32 || bytes.byteLength > 1024 || bytes[0] !== 0x7b) return null
+  try {
+    const raw = JSON.parse(decodeUtf8(bytes)) as unknown
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
+    if (Object.keys(raw).length !== 5) return null
+    const manifest = parseManifest(bytes)
+    if (manifest.treeRoot === null) {
+      if (links.length !== 0) return null
+    } else {
+      if (links.length !== 1 || links[0] !== manifest.treeRoot) return null
+    }
+    return manifest
+  } catch {
+    return null
+  }
+}
+
+export interface ReconstructedMerkleNode {
+  readonly hash: string
+  readonly bytes: Uint8Array
+  readonly links: readonly string[]
+  readonly encoded: Uint8Array
+}
+
+export interface ReconstructedMerkleTree {
+  readonly rootHash: string
+  readonly manifest: MerklePageManifest
+  /** Root manifest + interior tree nodes (~330 KiB for a 40 MiB image), sufficient for CoW commits. */
+  readonly structureNodes: readonly ReconstructedMerkleNode[]
+  /** Every CAS hash in the tree (manifest, interior nodes, and unique non-zero leaves). */
+  readonly allHashes: readonly string[]
+  /** Mapping from each unique non-zero leaf CAS hash to a page index in `bytes` holding those bytes. */
+  readonly leafPages: readonly (readonly [string, number])[]
+}
+
+function isZeroRange(bytes: Uint8Array, start: number, end: number): boolean {
+  let i = start
+  if (((bytes.byteOffset + i) & 7) === 0 && end - i >= 8) {
+    const words = (end - i) >>> 3
+    const view = new BigUint64Array(bytes.buffer, bytes.byteOffset + i, words)
+    for (let w = 0; w < words; w++) if (view[w] !== 0n) return false
+    i += words << 3
+  }
+  for (; i < end; i++) if (bytes[i] !== 0) return false
+  return true
+}
+
+/**
+ * Reconstruct and cryptographically hash a `MerklePageFile` tree from a flat byte image, matching
+ * `MerklePageFile.commit()` bit-for-bit using parallel WebCrypto hashing (`hashCasNodes`).
+ * Returns the root hash, the lightweight manifest + interior structure nodes (for O(dirty) CoW
+ * commits without writing thousands of unchanged leaves), and all hashes in the tree.
+ */
+export async function reconstructMerklePageTree(
+  bytes: Uint8Array,
+  pageSize: MerklePageSize = MERKLE_PAGE_SIZE,
+): Promise<ReconstructedMerkleTree> {
+  const byteLength = bytes.byteLength
+  const pageCount = Math.ceil(byteLength / pageSize)
+  const depth = requiredDepth(pageCount)
+  const structureNodes: ReconstructedMerkleNode[] = []
+  const allHashes = new Set<string>()
+
+  // 1. Hash all non-zero pages in parallel batches (all-zero pages are sparse holes -> null).
+  let level = new Map<number, string>()
+  const leafPageByHash = new Map<string, number>()
+  const nonZeroIndices: number[] = []
+  for (let p = 0; p < pageCount; p++) {
+    const start = p * pageSize
+    const end = Math.min(start + pageSize, byteLength)
+    if (!isZeroRange(bytes, start, end)) nonZeroIndices.push(p)
+  }
+  const LEAF_HASH_BATCH = 512
+  for (let at = 0; at < nonZeroIndices.length; at += LEAF_HASH_BATCH) {
+    const slice = nonZeroIndices.slice(at, at + LEAF_HASH_BATCH)
+    const encodedBatch = slice.map(p => {
+      const start = p * pageSize
+      const end = Math.min(start + pageSize, byteLength)
+      let pageBuf: Uint8Array
+      if (end - start === pageSize) {
+        pageBuf = bytes.subarray(start, end)
+      } else {
+        pageBuf = new Uint8Array(pageSize)
+        pageBuf.set(bytes.subarray(start, end), 0)
+      }
+      return encodeCasNode(pageBuf, [])
+    })
+    const hashes = await hashCasNodes(encodedBatch)
+    for (let i = 0; i < slice.length; i++) {
+      const pageIdx = slice[i]!
+      const hash = hashes[i]!
+      level.set(pageIdx, hash)
+      if (!leafPageByHash.has(hash)) leafPageByHash.set(hash, pageIdx)
+      allHashes.add(hash)
+    }
+  }
+
+  // 2. Build interior levels bottom-up (64-ary fanout, 2 KiB per interior node).
+  for (let d = 1; d <= depth; d++) {
+    const groups = new Map<number, Map<number, string>>()
+    for (const [idx, hash] of level) {
+      const parentIdx = Math.floor(idx / MERKLE_FANOUT)
+      const slot = idx % MERKLE_FANOUT
+      let g = groups.get(parentIdx)
+      if (g === undefined) groups.set(parentIdx, g = new Map<number, string>())
+      g.set(slot, hash)
+    }
+    const parentIndices = [...groups.keys()].sort((a, b) => a - b)
+    const payloads: { readonly parentIdx: number; readonly buf: Uint8Array; readonly links: readonly string[]; readonly encoded: Uint8Array }[] = []
+    for (const parentIdx of parentIndices) {
+      const g = groups.get(parentIdx)!
+      const buf = new Uint8Array(INTERIOR_NODE_BYTES)
+      const linkSet = new Set<string>()
+      for (const [slot, childHash] of g) {
+        buf.set(hexToBytes(childHash), slot * HASH_BYTES)
+        linkSet.add(childHash)
+      }
+      const links = [...linkSet].sort()
+      payloads.push({ parentIdx, buf, links, encoded: encodeCasNode(buf, links) })
+    }
+    const hashes = payloads.length > 0 ? await hashCasNodes(payloads.map(p => p.encoded)) : []
+    const nextLevel = new Map<number, string>()
+    for (let i = 0; i < payloads.length; i++) {
+      const p = payloads[i]!
+      const hash = hashes[i]!
+      nextLevel.set(p.parentIdx, hash)
+      allHashes.add(hash)
+      structureNodes.push({ hash, bytes: p.buf, links: p.links, encoded: p.encoded })
+    }
+    level = nextLevel
+  }
+
+  const treeRoot = level.get(0) ?? null
+  const manifest: MerklePageManifest = { v: 1, pageSize, byteLength, depth, treeRoot }
+  const manifestBytes = utf8(JSON.stringify(manifest))
+  const manifestLinks = treeRoot === null ? [] : [treeRoot]
+  const manifestEncoded = encodeCasNode(manifestBytes, manifestLinks)
+  const [rootHash] = await hashCasNodes([manifestEncoded])
+  allHashes.add(rootHash!)
+  structureNodes.push({ hash: rootHash!, bytes: manifestBytes, links: manifestLinks, encoded: manifestEncoded })
+
+  return { rootHash: rootHash!, manifest, structureNodes, allHashes: [...allHashes], leafPages: [...leafPageByHash.entries()] }
 }
 
 function isAllowedPageSize(value: unknown): value is MerklePageSize {
@@ -172,6 +323,8 @@ export interface MerklePageFileOptions {
   readonly maxCachedPages?: number
   /** `parent`: the tree node linking `hash` (a reader can read its siblings ahead). */
   readonly onMissingCas: (hash: string, parent?: string) => never
+  /** Optional verified in-memory leaf lookup (e.g. a streamed flat memory image) consulted before CAS on leaf reads. */
+  readonly readLeaf?: (hash: string) => Uint8Array | null
 }
 
 /**
@@ -190,6 +343,7 @@ export class MerklePageFile {
   readonly #allowedReadPartitions: readonly CasPartition[]
   readonly #writePartition: CasPartition
   readonly #onMissingCas: (hash: string, parent?: string) => never
+  readonly #readLeaf: ((hash: string) => Uint8Array | null) | undefined
   readonly #pageSize: MerklePageSize
   readonly #maxCachedPages: number
   #baseRoot: string | null
@@ -221,6 +375,7 @@ export class MerklePageFile {
       writePartition: this.#writePartition,
     })
     this.#onMissingCas = options.onMissingCas
+    this.#readLeaf = options.readLeaf
     this.#maxCachedPages = maxCached
     this.#baseRoot = options.dbRoot
 
@@ -268,6 +423,7 @@ export class MerklePageFile {
       pageSize: this.#pageSize,
       maxCachedPages: this.#maxCachedPages,
       onMissingCas: this.#onMissingCas,
+      ...(this.#readLeaf !== undefined ? { readLeaf: this.#readLeaf } : {}),
     })
     copy.#baseTreeRoot = this.#baseTreeRoot
     copy.#baseDepth = this.#baseDepth
@@ -339,11 +495,12 @@ export class MerklePageFile {
     if (currentHash === null) {
       page = new Uint8Array(this.#pageSize)
     } else {
-      const leaf = this.#getNode(currentHash, parentHash)
-      if (leaf.bytes.byteLength !== this.#pageSize) {
+      const fallback = this.#readLeaf?.(currentHash) ?? null
+      const leafBytes = fallback ?? this.#getNode(currentHash, parentHash).bytes
+      if (leafBytes.byteLength !== this.#pageSize) {
         throw new Error('MERKLE_PAGE_LEAF_CORRUPT')
       }
-      page = leaf.bytes
+      page = leafBytes
     }
     this.#cacheCleanPage(pageIndex, page)
     return page

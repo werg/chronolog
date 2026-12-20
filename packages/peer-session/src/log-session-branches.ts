@@ -113,6 +113,7 @@ export interface LogSessionBranchesAccess {
   onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }>
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly host: LogSession['host']
+  noteHostHolds(hashes: readonly string[]): void
   familyRootIfCopy(): Promise<{ readonly familyRootLogId?: string }>
   logGenesis(): Promise<DomainLogGenesis>
 }
@@ -323,6 +324,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
               fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) =>
                 session.host!.fetchBlob!(session.logId, rootHash, { ...opts, signal: opts?.signal ?? abort.signal }),
             } : {}),
+            onHostHolds: hashes => session.noteHostHolds(hashes),
             earlierAnswer: fn => session.latestAnswer(fn),
           })
         },
