@@ -128,6 +128,9 @@ describe('authority checkpointing & partial boot reuse', () => {
     expect(fullReader.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeUndefined()
     expect(fastReader.members().map(m => [m.principalHex, m.role])).toEqual(fullReader.members().map(m => [m.principalHex, m.role]))
     expect(fastReader.topic('counter')).toEqual({ n: 5 })
+    // The owner's checkpoint checks out against the history: nothing to tell the reader
+    await fastReader.session.authorityCheckpointChecked()
+    expect(fastReader.status.authorityCheckpointWarnings).toEqual([])
     expect(fullReader.topic('counter')).toEqual({ n: 5 })
 
     // Authority mutation AFTER the checkpoint folds identically on both replicas

@@ -764,6 +764,14 @@ export interface LogApplicationStatus {
    * sync tries again. Empty while nothing waits.
    */
   readonly interruptedFolds: readonly (FoldInterruption & { readonly domain: string })[]
+  /**
+   * Why this device dropped an authority checkpoint it had started from
+   * (`LogSession.authorityCheckpointWarnings`, `AUTHORITY_CHECKPOINT_MISMATCH: ...`): its registers
+   * were not what the authority history folds to, so the device read the history and folded every
+   * domain again. Nothing waits and nothing is lost: show it as a notice that a checkpoint a page
+   * admin signed was wrong. Empty while every checkpoint taken checked out (or is still checked).
+   */
+  readonly authorityCheckpointWarnings: readonly string[]
 
   /**
    * The service answered that it does not hold the log (`LOG_NOT_FOUND`: its store was lost, or the
@@ -4094,6 +4102,7 @@ export class LogApplicationSession {
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
+      authorityCheckpointWarnings: [...this.session.authorityCheckpointWarnings],
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
       canRestoreHost: this.session.canRestoreHost,
