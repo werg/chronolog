@@ -90,8 +90,8 @@
   {
     "id": "checkpoint-first-sync-awaits-install",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "return this.#startFromBootCheckpoints(response) } })",
-    "replace": "return this.#startFromCheckpoints(response) } })",
+    "find": "return this.#startFromBootCheckpoints(response) },",
+    "replace": "return this.#startFromCheckpoints(response) },",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "a new device's first sync does not wait for the checkpoint: it writes while the bundle is still read, and its data still comes from the checkpoint"
   },

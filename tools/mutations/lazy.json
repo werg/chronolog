@@ -458,8 +458,8 @@
   {
     "id": "lazy-hot-pages-claim-unparsed",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}) })",
-    "replace": "...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}) })",
+    "find": "...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}),\n",
+    "replace": "...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}),\n",
     "suite": "packages/materializer/src/machine-hot-pages.test.ts",
     "test": "a signed claim carries the advice beside its read set, and the claim index keeps it"
   },
@@ -1010,16 +1010,16 @@
   {
     "id": "lazy-run-prefetch-roots-unasked",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      if (want.length > 0) await fetch(want, { links: false })\n    }\n    const files",
-    "replace": "    }\n    const files",
+    "find": "      if (want.length > 0) await fetch(want, { links: false })\n    }\n    // Private drive/file/checkpoint hashes",
+    "replace": "    }\n    // Private drive/file/checkpoint hashes",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
   },
   {
     "id": "lazy-run-prefetch-roots-whole",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      if (want.length > 0) await fetch(want, { links: false })\n    }\n    const files",
-    "replace": "      if (want.length > 0) await fetch(want)\n    }\n    const files",
+    "find": "      if (want.length > 0) await fetch(want, { links: false })\n    }\n    // Private drive/file/checkpoint hashes",
+    "replace": "      if (want.length > 0) await fetch(want)\n    }\n    // Private drive/file/checkpoint hashes",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
   },

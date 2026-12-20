@@ -74,8 +74,8 @@
   {
     "id": "guests-decider-ignore-policy",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "claims: drvHash => claims.claims(drvHash).filter(c => this.#claimAllowed(c)),",
-    "replace": "claims: drvHash => claims.claims(drvHash),",
+    "find": "claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),",
+    "replace": "claims: drvHash => claims.claims(drvHash, label),",
     "suite": "packages/verify/src/derivation-deciders.test.ts",
     "test": "blocks claims of guests without decide at ingress and on claims-only replicas, while honoring a writer losing decide and bans"
   },
@@ -130,8 +130,8 @@
   {
     "id": "guests-family-target-inline-claim",
     "source": "packages/peer-session/src/log-session-authoring.ts",
-    "find": "if (fact.target.kind === 'log') {",
-    "replace": "if (fact.target.kind === 'log' || fact.target.kind === 'family') {",
+    "find": "if (fact.target.kind === 'log' && fact.label === 'public') {",
+    "replace": "if ((fact.target.kind === 'log' || fact.target.kind === 'family') && fact.label === 'public') {",
     "suite": "packages/peer-session/src/log-application-derive.test.ts",
     "test": "keeps family-targeted attested writes valid by emitting execution claims as a companion log-targeted fact"
   },

@@ -434,8 +434,8 @@
   {
     "id": "finality-checkpoint-reopen-forgets-the-heads",
     "source": "packages/peer-session/src/log-session-persistence.ts",
-    "find": "session.checkpointBases.set(d,b); session.startChains(d, b.anchorHeads) }",
-    "replace": "session.checkpointBases.set(d,b) }",
+    "find": "        session.startChains(d, b.anchorHeads)\n",
+    "replace": "",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "a reader starting from a checkpoint reads each signer's statements from the head the checkpoint names: none before it is fetched, and it decides as a replica of the whole history, across reopen"
   },
