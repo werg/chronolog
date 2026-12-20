@@ -4813,7 +4813,9 @@ export class LogApplicationSession {
   async #checkpointIfDue(): Promise<void> {
     // A Paranoid log's readers replay: nothing to publish for them
     if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
-    for (const spec of this.session.domains) {
+    // The authority's too: a cold reader then starts it from its registers (checked against the
+    // history in the background, `LogSession.authorityCheckpointChecked`) instead of reading it all
+    for (const spec of [{ domain: AUTHORITY_DOMAIN }, ...this.session.domains]) {
       const tip = this.session.finality(spec.domain)
       if (tip.finalThroughMs === null) continue
       const last = this.#checkpointedAt.get(spec.domain) ?? this.session.checkpointBaseOf(spec.domain)?.entryCount ?? 0

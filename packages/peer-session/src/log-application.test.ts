@@ -716,6 +716,8 @@ describe('background sync scheduling', () => {
       await app.sync()
       const first = await host.getLatestCheckpoint(genesis.logId, 'public')
       expect(first).not.toBeNull()
+      // The authority's too (the binding is final by now), so a cold reader need not read it all
+      expect(await host.getLatestCheckpoint(genesis.logId, AUTHORITY_DOMAIN)).not.toBeNull()
       const second = await app.write('app', 'inc', {})
       await app.sync() // the device lists it while its window is open
       now += 29_999

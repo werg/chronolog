@@ -166,5 +166,13 @@
     "replace": "if (binding !== undefined && key === '') kept.set(key, binding)",
     "suite": "packages/peer-session/src/log-template-rebind-checkpoint.test.ts",
     "test": "a device starting from a checkpoint runs an instance created before the rebind with its own program, and a new instance with the new one"
+  },
+  {
+    "id": "checkpoint-auto-skips-authority",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "for (const spec of [{ domain: AUTHORITY_DOMAIN }, ...this.session.domains]) {",
+    "replace": "for (const spec of [...this.session.domains]) {",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "gates automatic checkpoints by elapsed time as well as facts final"
   }
 ]
