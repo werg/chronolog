@@ -195,6 +195,17 @@ function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
 }
 
 /** A fold program for one on-log binding. */
+/** The largest number of records one slot keeps (`config.slots`). */
+const MAX_SLOT_KEPT = 4096
+
+/** A binding's `config.slots`, or undefined; a malformed one is ignored, as unknown config is. */
+function slotsOf(value: unknown): Readonly<Record<string, number>> | undefined {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
+  const entries = Object.entries(value)
+  if (entries.length === 0 || !entries.every(([f, n]) => f.length > 0 && Number.isSafeInteger(n) && (n as number) > 0 && (n as number) <= MAX_SLOT_KEPT)) return undefined
+  return Object.freeze(Object.fromEntries(entries)) as Readonly<Record<string, number>>
+}
+
 export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
   if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
   // Only the reducer runtime this client embeds runs a binding: another interpreter's programs are
@@ -253,12 +264,16 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   }
 
   const instances = (binding.config as { instanceCommands?: unknown } | null)?.instanceCommands
+  // `config.slots` (`{ field: n }`): per-operation record lists the reducer appends to and never
+  // reads (kernel `DomainProgram.slots`); signed with the binding, so every replica folds alike
+  const slots = slotsOf((binding.config as { slots?: unknown } | null)?.slots)
   return {
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
     hash: binding.programHash,
     parallel: true,
     // Its runs are derivations the host memoizes by inputs and read set: folding it again is cheap
     ...(derive !== undefined ? { memoized: true } : {}),
+    ...(slots !== undefined ? { slots } : {}),
     binding,
     async reduce(state, command, input, ctx) {
       if (unrunnable !== null) throw unrunnable
@@ -323,7 +338,18 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       if (applies !== undefined && (!Array.isArray(applies) || !applies.every(t => typeof t === 'string'))) {
         throw new ProgramRejectedError('vm:invalid_reducer_return', 'applies')
       }
-      return { state: rec['state'] === undefined ? null : rec['state'], ...(applies !== undefined && applies.length > 0 ? { applies } : {}) }
+      // `keep: true`: the state is as it was; `append`: records for the binding's `slots`
+      const keep = rec['keep']
+      const append = rec['append']
+      if (keep !== undefined && keep !== true) throw new ProgramRejectedError('vm:invalid_reducer_return', 'keep')
+      if (append !== undefined && (append === null || typeof append !== 'object' || Array.isArray(append) ||
+        !Object.values(append).every(Array.isArray))) throw new ProgramRejectedError('vm:invalid_reducer_return', 'append')
+      return {
+        state: keep === true || rec['state'] === undefined ? null : rec['state'],
+        ...(keep === true ? { keep: true } : {}),
+        ...(append !== undefined ? { append: append as Record<string, JsonValue[]> } : {}),
+        ...(applies !== undefined && applies.length > 0 ? { applies } : {}),
+      }
     },
     async query(state, input, queryOptions) {
       if (unrunnable !== null) throw unrunnable

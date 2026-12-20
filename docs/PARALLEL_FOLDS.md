@@ -29,8 +29,17 @@ A derivation answer is identified by its derivation and its read set, as claims 
 
 A run is signed and submitted at once (submit-first). Its only part is `os/<name> run`, and its local provisional fold gives the user's result. `writes` is a capability, not a declaration. It lists the topics the program may stage writes to, as one stable set per caller, so a simulation and its submit hit the same memo. The OS reducer returns `applies` for the drive when the run wrote files, and for each topic it staged writes to. Commands that a heuristic classifies as read-only (`ls`, `cat`, `grep`, and similar) run as a simulation that is never logged. If one of them turns out to write, it is submitted with the same operation ID and author time, and the submit reuses the simulation's run. Regex write-topic inference and the `.w` retry are gone.
 
+## Slots (`DomainProgram.slots`)
+
+A program may declare fields of its state as slots: lists of per-operation records it keeps the newest `n` of (a page-log binding's `config.slots`, as `{ results: 32 }`). The fold hands `reduce` the state without its slots, so no reducer reads them, and adds the records a part returns in `append`. A part that returns `keep: true` leaves the rest of its state as it was.
+
+The scheduler's reads and writes name a slots topic in two parts: the rest of its state (the topic) and its slots (`slotKey`). A part's reduce reads only the rest. A whole read of the topic (`ctx.topic`, `readTopic`, a derived apply's source) reads both. A part that kept the rest writes only the slots. Appends commute, so a trial is never stale for slots another fact appended to; it is stale, as before, when what it read changed. At its commit a slots write is merged into the topic's state as committed then: the rest is the trial's (or, after `keep`, the current one), and its records follow those of the facts committed before it, cut to `n`. Serially that is the state the part staged. Each fact's commit of a slots topic still sets the topic's last write (`ctx.topicLastOpId`).
+
+`APPEND_INVALID` refuses an append to an undeclared field or of more than 64 records, `APPEND_UNDECLARED` an append from a program without slots, and `SLOT_IN_STATE` a returned state that carries a slot.
+
+The OS topic (chronolog-os `os/<name>`) keeps its `results` as a slot. A run that creates no account, needs no root and writes no file or staged topic only appends its result, so runs on one OS commit from their trials in log order. A run that writes the drive still writes it, and changes `driveOutput`, as before.
+
 ## Not yet
 
-- Runs on one OS all write `os/<name>` (their results). Speculation and the memo cut the cost of that conflict to one reducer call, but commits stay in log order: a short command behind a long one on the same OS waits for it. Per-terminal result topics, or an early result for a trial whose read and write sets are disjoint from everything before it, would remove the wait.
-- Key-level read and write sets: the scheduler tracks topics, and the memo tracks drive paths.
+- Key-level sets for other state: runs that write the drive conflict on it (the memo still runs each once), and the scheduler tracks the drive as one topic.
 - A deferred apply at a later deterministic position, refused under optimistic concurrency control. This needs that position defined in the protocol and in its models.

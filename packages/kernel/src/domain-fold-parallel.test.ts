@@ -181,3 +181,75 @@ describe('DomainFoldEngine: derived applies', () => {
     expect(par.calls.filter(c => c === 'other:free')).toHaveLength(1)
   })
 })
+
+/**
+ * `os` has `slots: { results: 3 }`: `run:<n>` appends a result and keeps the rest, `account:<n>`
+ * changes the rest (a counter the runs read into their results); `peek` reads `os` whole.
+ */
+function slotted(flags: { parallel: boolean }) {
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['os', 'peek'], logId: LOG_ID })
+  const calls: string[] = []
+  e.registerProgram({
+    hash: SRC, ...flags, memoized: true, slots: { results: 3 },
+    async reduce(state, command, _input, ctx) {
+      calls.push(command)
+      await new Promise(resolve => setTimeout(resolve, command.startsWith('slow') ? 5 : 0))
+      ctx.meter.charge('wasmOps', 1)
+      const s = state as { accounts: number; results?: unknown }
+      // The fold never hands it its slots
+      if (s.results !== undefined) throw new ProgramRejectedError('SAW_SLOTS')
+      if (command.includes('account')) return { state: { ...s, accounts: s.accounts + 1 } }
+      return { state: null, keep: true, append: { results: [{ op: ctx.intentId.slice(0, 8), command, accounts: s.accounts }] } }
+    },
+  })
+  e.registerProgram({
+    hash: DST, ...flags,
+    async reduce(_state, command, _input, ctx) {
+      calls.push(command)
+      return { state: (ctx.readTopic('os') as { results: unknown[] }).results.length }
+    },
+  })
+  e.bindInitial('os', SRC, { accounts: 0, results: [] })
+  e.bindInitial('peek', DST, 0)
+  return { e, calls }
+}
+
+describe('DomainFoldEngine: slots', () => {
+  it('commits runs that only append from their trials, in log order, and keeps the newest records', async () => {
+    const facts = [1, 2, 3, 4].map(n => fact(n, [{ topic: 'os', command: n === 1 ? 'slow-run' : `run${n}` }]))
+    const par = slotted({ parallel: true }), ser = slotted({ parallel: false })
+    expect(await par.e.applyBatch(batch(facts))).toEqual(await ser.e.applyBatch(batch(facts)))
+    expect(par.e.exportState()).toEqual(ser.e.exportState())
+    expect(par.e.computeStateRoot()).toBe(ser.e.computeStateRoot())
+    // Appends commute: no run was folded again behind an earlier one
+    expect(par.calls.filter(c => c !== 'slow-run').sort()).toEqual(['run2', 'run3', 'run4'])
+    expect((par.e.getTopicState('os') as { results: { command: string }[] }).results.map(r => r.command)).toEqual(['run2', 'run3', 'run4'])
+  })
+
+  it('folds a run again behind a change to the rest of the state, and a whole read again behind an append', async () => {
+    const facts = [fact(1, [{ topic: 'os', command: 'slow-account' }]), fact(2, [{ topic: 'os', command: 'run2' }]),
+      fact(3, [{ topic: 'os', command: 'run3' }]), fact(4, [{ topic: 'peek', command: 'peek4' }])]
+    const par = slotted({ parallel: true }), ser = slotted({ parallel: false })
+    expect(await par.e.applyBatch(batch(facts))).toEqual(await ser.e.applyBatch(batch(facts)))
+    expect(par.e.exportState()).toEqual(ser.e.exportState())
+    // Both runs read the account count the first fact changed; the peek counted the runs' records
+    expect((par.e.getTopicState('os') as { results: { accounts: number }[] }).results.map(r => r.accounts)).toEqual([1, 1])
+    expect(par.e.getTopicState('peek')).toBe(2)
+    expect(par.calls.filter(c => c === 'run2')).toHaveLength(2)
+    expect(par.calls.filter(c => c === 'peek4')).toHaveLength(2)
+  })
+
+  it('refuses an append to a field the program does not declare, and a state that carries its slots', async () => {
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: ['os'], logId: LOG_ID })
+    e.registerProgram({
+      hash: SRC, parallel: true, slots: { results: 2 },
+      reduce: (state, command) => command === 'other'
+        ? { state: null, keep: true, append: { other: [1] } }
+        : { state: { ...(state as object), results: [] } },
+    })
+    e.bindInitial('os', SRC, { results: [] })
+    const res = await e.applyBatch(batch([fact(1, [{ topic: 'os', command: 'other' }]), fact(2, [{ topic: 'os', command: 'state' }])]))
+    expect(res.outcomes.map(o => o.reason)).toEqual(['APPEND_INVALID: os', 'SLOT_IN_STATE: os'])
+    expect(e.getTopicState('os')).toEqual({ results: [] })
+  })
+})

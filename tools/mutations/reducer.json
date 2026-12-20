@@ -126,5 +126,45 @@
     "replace": "if (false) {",
     "suite": "packages/kernel/src/domain-fold-parallel.test.ts",
     "test": "refuses the part, and commits nothing of it, when an apply refuses or its author may not write the topic"
+  },
+  {
+    "id": "reducer-slots-append-stale",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "task.writes.filter(k => !isSlotKey(k))",
+    "replace": "task.writes",
+    "suite": "packages/kernel/src/domain-fold-parallel.test.ts",
+    "test": "commits runs that only append from their trials, in log order, and keeps the newest records"
+  },
+  {
+    "id": "reducer-slots-base-read-unrecorded",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "          // It reads the rest of its state, never its slots\n          trial?.reads.add(topic)\n",
+    "replace": "          // It reads the rest of its state, never its slots\n",
+    "suite": "packages/kernel/src/domain-fold-parallel.test.ts",
+    "test": "folds a run again behind a change to the rest of the state, and a whole read again behind an append"
+  },
+  {
+    "id": "reducer-slots-whole-read-misses-slots",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "if (slotsOfTopic(topic) !== undefined) trial.reads.add(slotKey(topic))",
+    "replace": "void slotKey",
+    "suite": "packages/kernel/src/domain-fold-parallel.test.ts",
+    "test": "folds a run again behind a change to the rest of the state, and a whole read again behind an append"
+  },
+  {
+    "id": "reducer-slots-commit-replaces",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "if (d === undefined || d.full) {",
+    "replace": "if (true) {",
+    "suite": "packages/kernel/src/domain-fold-parallel.test.ts",
+    "test": "commits runs that only append from their trials, in log order, and keeps the newest records"
+  },
+  {
+    "id": "reducer-slots-handed-to-reduce",
+    "source": "packages/kernel/src/domain-fold.ts",
+    "find": "prog.reduce(cloneTopicState(withoutSlots(before, slots)), command",
+    "replace": "prog.reduce(cloneTopicState(before), command",
+    "suite": "packages/kernel/src/domain-fold-parallel.test.ts",
+    "test": "commits runs that only append from their trials, in log order, and keeps the newest records"
   }
 ]

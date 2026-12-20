@@ -24,7 +24,7 @@
   "packages/kernel/src/contracts.test.ts": 3,
   "packages/kernel/src/domain-commitments.test.ts": 6,
   "packages/kernel/src/domain-fold-interruption.test.ts": 8,
-  "packages/kernel/src/domain-fold-parallel.test.ts": 6,
+  "packages/kernel/src/domain-fold-parallel.test.ts": 9,
   "packages/kernel/src/fact-batch.test.ts": 4,
   "packages/kernel/src/kernel-engine.test.ts": 2,
   "packages/kernel/src/security-regressions.test.ts": 4,

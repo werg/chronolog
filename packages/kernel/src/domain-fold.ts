@@ -621,6 +621,21 @@ interface SlotsDelta {
 /** How many records one part may append (`append`), over all slots. */
 const MAX_APPEND = 64
 
+/** A part's `append` as the fold takes it: records for declared slots, at most `MAX_APPEND` in all. */
+function appendOf(append: unknown, slots: Readonly<Record<string, number>>, topic: string): Map<string, unknown[]> {
+  const out = new Map<string, unknown[]>()
+  if (append === undefined) return out
+  if (!isRecord(append)) throw new ProgramRejectedError('APPEND_INVALID', topic)
+  let count = 0
+  for (const [f, recs] of Object.entries(append)) {
+    if (!Object.hasOwn(slots, f) || !Array.isArray(recs)) throw new ProgramRejectedError('APPEND_INVALID', topic)
+    count += recs.length
+    if (recs.length > 0) out.set(f, [...recs])
+  }
+  if (count > MAX_APPEND) throw new ProgramRejectedError('APPEND_INVALID', topic)
+  return out
+}
+
 /** How many topics one part may apply to (`applies`). */
 const MAX_APPLIES = 64
 
@@ -1036,7 +1051,9 @@ export class DomainFoldEngine {
               const task = window[i]!, run = runs[i]!, fact = params.facts[factIndex + i]!
               try {
                 const result = run === null ? null : await run
-                const stale = task !== null && changed.size > 0 && (task.heads || [...task.reads, ...task.writes].some(t => changed.has(t)))
+                // Slot records commute: only a trial's reads and its whole-topic writes can go stale
+                const stale = task !== null && changed.size > 0 &&
+                  (task.heads || [...task.reads, ...task.writes.filter(k => !isSlotKey(k))].some(k => changed.has(k)))
                 if (task === null || result === null || stale || statementFuelUsed + task.need > this.#costSchedule.perStatementMaxFuel) {
                   const serial = await this.#applyBatch({ ...params, facts: [fact], statementFuelUsed }, undefined, true, changed)
                   statementFuelUsed = serial.statementFuelUsed
@@ -1166,6 +1183,43 @@ export class DomainFoldEngine {
           stagedState.has(topic) ? stagedState.get(topic) : this.#state.get(topic)
         const getStagedBinding = (topic: string): string | undefined =>
           stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#bindings.get(topic)
+        // Slots (`DomainProgram.slots`): what this fact wrote to each slots topic, merged into the
+        // topic's state at its commit (a trial's appends land after those of facts committed first)
+        const slotDeltas = new Map<string, SlotsDelta & { readonly slots: Readonly<Record<string, number>> }>()
+        const slotsOfTopic = (topic: string): Readonly<Record<string, number>> | undefined => {
+          const hash = getStagedBinding(topic)
+          return hash === undefined ? undefined : this.#programs.get(hash)?.slots
+        }
+        const readWhole = (topic: string): void => {
+          if (!trial) return
+          trial.reads.add(topic)
+          if (slotsOfTopic(topic) !== undefined) trial.reads.add(slotKey(topic))
+        }
+        /** A part's reduce on `topic`: a program with slots gets the state without them, and its result is merged. */
+        const reduceStaged = async (prog: DomainProgram, topic: string, before: unknown, command: string, input: unknown, rctx: DomainFoldContext) => {
+          const slots = prog.slots
+          if (slots === undefined) {
+            const res = await prog.reduce(cloneTopicState(before), command, input, rctx)
+            if (res.append !== undefined && Object.values(res.append).some(r => r.length > 0)) throw new ProgramRejectedError('APPEND_UNDECLARED', topic)
+            const d = slotDeltas.get(topic)
+            if (d !== undefined) d.full = true
+            return { res, next: res.keep === true ? before : res.state }
+          }
+          // It reads the rest of its state, never its slots
+          trial?.reads.add(topic)
+          const res = await prog.reduce(cloneTopicState(withoutSlots(before, slots)), command, input, rctx)
+          const append = appendOf(res.append, slots, topic)
+          if (res.keep !== true && isRecord(res.state) && Object.keys(slots).some(f => Object.hasOwn(res.state as object, f))) {
+            throw new ProgramRejectedError('SLOT_IN_STATE', topic)
+          }
+          const next = withSlots(res.keep === true ? withoutSlots(before, slots) : res.state, before, append, slots, topic)
+          let d = slotDeltas.get(topic)
+          // A whole write earlier in the fact (a new dynamic topic, an upgrade) makes the fact's write whole
+          if (d === undefined) slotDeltas.set(topic, d = { full: stagedState.has(topic), base: 'keep', append: new Map(), slots })
+          if (res.keep !== true) d.base = { value: res.state }
+          for (const [f, recs] of append) d.append.set(f, [...(d.append.get(f) ?? []), ...recs])
+          return { res, next }
+        }
 
         // The command's author is judged as if it wrote to this log, here (an import's guest counts as one)
         const standingOf: SignedFact = imported === null ? fact : { ...imported, target: fact.target }
@@ -1330,7 +1384,7 @@ export class DomainFoldEngine {
                 // Capture the immutable version now. Copy it once, only when
                 // accessed. Enumeration for serialization reads every value.
                 Object.defineProperty(out, t, { enumerable: true, configurable: true, get() {
-                  trial?.reads.add(t)
+                  readWhole(t)
                   const copy = cloneTopicState(raw instanceof TopicPage ? raw.read() : raw)
                   Object.defineProperty(out, t, { value: copy, enumerable: true, configurable: true, writable: true })
                   return copy
@@ -1343,7 +1397,7 @@ export class DomainFoldEngine {
             ...(guest !== undefined ? { guest } : {}),
             ...(account !== undefined ? { account } : {}),
             readTopic: targetTopic => {
-              trial?.reads.add(targetTopic)
+              readWhole(targetTopic)
               if (this.topics.has(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
               // Domain isolation (§3.3, §3.4): a domain reads only its own topics
               throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
@@ -1383,6 +1437,8 @@ export class DomainFoldEngine {
                 throw new ProgramRejectedError(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
               }
               stagedBindings.set(part.topic, part.newProgramHash)
+              const whole = slotDeltas.get(part.topic)
+              if (whole !== undefined) whole.full = true
               stagedState.set(part.topic, migrated)
               outcome = {
                 factId,
@@ -1403,15 +1459,15 @@ export class DomainFoldEngine {
               // The log bound the topic to this program: a device that does not have it cannot decide
               if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${part.topic}@${progHash ?? 'unbound'}` })
               meter.charge('jsTicks', 5)
-              const res = await prog.reduce(cloneTopicState(prevState), part.command, part.input, ctx)
+              const { res, next } = await reduceStaged(prog, part.topic, prevState, part.command, part.input, ctx)
               if (hasPathSeals) {
-                const sealCheck = checkPathSeals(part.topic, prevState, res.state, this.#pathSeals)
+                const sealCheck = checkPathSeals(part.topic, prevState, next, this.#pathSeals)
                 if (!sealCheck.ok) throw new ProgramRejectedError(sealCheck.reason)
               }
-              if (prog.verify && !(await prog.verify(cloneTopicState(prevState), res.state, ctx))) {
+              if (prog.verify && !(await prog.verify(cloneTopicState(prevState), next, ctx))) {
                 throw new ProgramRejectedError(`POSTCONDITION_FAILED:${part.topic}`)
               }
-              stagedState.set(part.topic, res.state)
+              stagedState.set(part.topic, next)
               // Derived applies (docs/PARALLEL_FOLDS.md): the writes this part staged for other topics
               // of the domain, applied right after it by their own programs, as its author, on its
               // meter. They are part of this part: its outcome covers them, and one refused refuses it.
@@ -1467,17 +1523,17 @@ export class DomainFoldEngine {
                   importLocalView: (d, v, k) => ctx.importLocalView(d, v, k),
                 }
                 meter.charge('jsTicks', 5)
-                const applied = await targetProg.reduce(cloneTopicState(before), 'applyFrom', applyInput, applyCtx)
+                const { res: applied, next: appliedState } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx)
                 // An apply is final: it neither yields nor applies further
                 if (applied.continuation !== undefined || (applied.applies?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
                 if (hasPathSeals) {
-                  const sealCheck = checkPathSeals(target, before, applied.state, this.#pathSeals)
+                  const sealCheck = checkPathSeals(target, before, appliedState, this.#pathSeals)
                   if (!sealCheck.ok) throw new ProgramRejectedError(sealCheck.reason)
                 }
-                if (targetProg.verify && !(await targetProg.verify(cloneTopicState(before), applied.state, applyCtx))) {
+                if (targetProg.verify && !(await targetProg.verify(cloneTopicState(before), appliedState, applyCtx))) {
                   throw new ProgramRejectedError(`POSTCONDITION_FAILED:${target}`)
                 }
-                stagedState.set(target, applied.state)
+                stagedState.set(target, appliedState)
               }
               outcome = {
                 factId,
@@ -1523,16 +1579,33 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...stagedState.keys()]
+          // What a later trial compares its reads with: a slots topic whose part kept the rest of its
+          // state wrote only its slots, which no part's reduce reads
+          const writeKeys = written.flatMap(t => {
+            const d = slotDeltas.get(t)
+            if (d !== undefined && !d.full) return d.base === 'keep' ? [slotKey(t)] : d.append.size > 0 ? [t, slotKey(t)] : [t]
+            return slotsOfTopic(t) !== undefined ? [t, slotKey(t)] : [t]
+          })
           const commit = () => {
             // Commit all staged dynamic topics, topic states and bindings atomically
             for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
-            for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
+            for (const [t, nextVal] of stagedState) {
+              const d = slotDeltas.get(t)
+              if (d === undefined || d.full) {
+                this.#state.set(t, nextVal)
+                continue
+              }
+              // On the state as committed now: the same as `nextVal` serially, and after a trial
+              // the slot records of facts committed since it ran come first
+              const now = this.#state.get(t)
+              this.#state.set(t, withSlots(d.base === 'keep' ? withoutSlots(now, d.slots) : d.base.value, now, d.append, d.slots, t))
+            }
             for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
             for (const t of written) {
               this.#lastOps.set(t, factId)
               this.#commitment.topic(t)
-              wrote?.add(t)
             }
+            for (const k of writeKeys) wrote?.add(k)
             if (written.length > 0) {
               this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
               this.#commitment.author(authorPrincipalIdHex)
@@ -1543,7 +1616,7 @@ export class DomainFoldEngine {
             }
           }
           if (trial) {
-            trial.writes = written
+            trial.writes = writeKeys
             trial.commit = commit
           } else commit()
         }
