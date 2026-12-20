@@ -225,6 +225,13 @@ describe('authority as signed facts', () => {
     // The owner dominates its own account and may bind it again
     expect(s.submit(s.owner, admitAs(laptop.publicKeyHex, null, 'acct:owner')).ok).toBe(true)
     expect(s.can(laptop, 'govern')).toBe(true)
+    // A member's removed device that an administrator dominates comes back with its account, as before
+    const phone = createLogIdentity()
+    expect(s.submit(s.owner, [grant(account('acct:bob'), 'writer')]).ok).toBe(true)
+    expect(s.join(phone, 'acct:bob', 1_000, 1_000).ok).toBe(true)
+    expect(s.submit(admin, [{ relation: 'revoke_device', principalHex: phone.publicKeyHex }]).ok).toBe(true)
+    expect(s.submit(admin, admitAs(phone.publicKeyHex, null)).ok).toBe(true)
+    expect([s.regs().accounts.get(phone.publicKeyHex), s.can(phone, 'write'), s.can(phone, 'admit')]).toEqual(['acct:bob', true, false])
     expectReplayAgrees(s)
   })
 
@@ -2125,6 +2132,20 @@ describe('grants, cuts and seals', () => {
     // In force from the next authority time
     expect(s.submit(s.owner, [grant(account('acct:ally'), 'reader')], 2_000).ok).toBe(true)
     expect(s.can(writer, 'courier', 'keys:default')).toBe(true)
+    expectReplayAgrees(s)
+  })
+  it('a rule set bound together with a grant in one fact: the grant holds, on the live registers and on a replay', () => {
+    const s = setup({ grants: [] })
+    const writer = createLogIdentity()
+    // The rule set's governability probe runs before the grant applies: it must not leave the
+    // registers' cached state as they stood then
+    expect(s.submit(s.owner, [
+      { relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF },
+      ...admitAs(writer.publicKeyHex, 'writer'),
+    ]).ok).toBe(true)
+    expect([s.member(writer), s.can(writer, 'write')]).toEqual([true, true])
+    const replayed = replayAuthority(s.genesis, s.history)
+    expect(capable(s.genesis, replayed.registers, writer.publicKeyHex, 'write')).toBe(true)
     expectReplayAgrees(s)
   })
 })

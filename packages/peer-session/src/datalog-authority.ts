@@ -3968,7 +3968,12 @@ export function applyAuthorityFact(
           next.revoked.delete(a.principalHex)
           next.joinRequests.delete(a.principalHex)
           if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
-          else if (removed) next.accounts.delete(a.principalHex)
+          else if (removed) {
+            // Re-admitted as it was: it keeps its account only when the admitter dominates that
+            // account (as binding it anew would need), else it comes back a bare key
+            const prior = next.accounts.get(a.principalHex)
+            if (prior !== undefined && undominated(state, me, `acct:${prior}`, at) !== null) next.accounts.delete(a.principalHex)
+          }
           if (a.keyringScope !== undefined) next.keyringScopes.set(a.principalHex, a.keyringScope)
           adoptRequestName(a.principalHex, request)
           break
@@ -4949,9 +4954,12 @@ export function applyAuthorityFact(
           } catch (err) {
             return reject('AUTHORITY_MALFORMED', `hook: ${err instanceof Error ? err.message : String(err)}`)
           }
-          // A rule set under which no one governs would brick the page for good
-          const probe = derivedFromResult(evaluateProgram(rules.analyzed, { facts: authorityEvaluationInput(genesis, next, rules).facts }))
-          if (!governSealed() && !governable({ ...authorityStateOf(genesis, next), ...probe })) {
+          // A rule set under which no one governs would brick the page for good. The probe reads a
+          // copy: the per-register caches (state, evaluation, indexes, delegations) must not keep
+          // `next` as it stands mid-fact, before the fact's later assertions change it
+          const probeRegs = next.clone()
+          const probe = evaluateProgram(rules.analyzed, { facts: authorityEvaluationInput(genesis, probeRegs, rules).facts })
+          if (!governSealed() && !governable(buildAuthorityState(genesis, probeRegs, probe))) {
             return reject('AUTHORITY_UNGOVERNABLE', 'under this rule set no one would govern the page')
           }
           next.authorityRules = withSegment(next.authorityRules, {

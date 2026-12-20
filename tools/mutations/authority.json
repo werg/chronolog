@@ -510,5 +510,13 @@
     "replace": "",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "a redeemed invite gives its grant once: a retried redemption keeps a revoked grant revoked"
+  },
+  {
+    "id": "authority-rules-probe-caches-mid-fact-state",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "!governable(buildAuthorityState(genesis, probeRegs, probe))",
+    "replace": "!governable({ ...authorityStateOf(genesis, next), ...derivedFromResult(probe) })",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "a rule set bound together with a grant in one fact: the grant holds, on the live registers and on a replay"
   }
 ]
