@@ -805,13 +805,6 @@ async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string,
 const MEMORY_CACHE_MAX_BYTES = 128 * 1024 * 1024
 const MEMORY_CACHE_MAX_ENTRIES = 2
 const memoryImageCaches = new WeakMap<ContentAddressedStore, { map: Map<string, Uint8Array>; bytes: number }>()
-const casWarmIds = new WeakMap<ContentAddressedStore, number>()
-let nextCasWarmId = 1
-function casWarmId(cas: ContentAddressedStore): number {
-  let id = casWarmIds.get(cas)
-  if (id === undefined) casWarmIds.set(cas, id = nextCasWarmId++)
-  return id
-}
 function getCachedMemoryImage(cas: ContentAddressedStore, key: string): Uint8Array | undefined {
   const entry = memoryImageCaches.get(cas)
   const hit = entry?.map.get(key)
@@ -3372,12 +3365,11 @@ async function runQuantum(
   let prevWasiState: StoredWasiHostState | undefined
   let prevTmp: ProcTmp | undefined
 
-  const warmScope = `${casWarmId(cas)}:${partition}`
   let warmSnapshot: Uint8Array | undefined
   const prevCheckpointKey = typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)
     ? quantum.checkpointRoot
     : undefined
-  const scopedPrevCheckpointKey = prevCheckpointKey !== undefined ? `${warmScope}:${prevCheckpointKey}` : undefined
+  let scopedPrevCheckpointKey: string | undefined
   if (prevCheckpointKey !== undefined) {
     const ckptHash = parseCasRef(prevCheckpointKey)
     const ckptNode = await cas.get(ckptHash, readPart)
@@ -3389,9 +3381,17 @@ async function runQuantum(
     }
     prevMemoryRoot = ckpt.memoryRoot
     const memoryBytes = ckpt.memoryBytes as number
-    warmSnapshot = typeof ckpt.commitment === 'string' && scopedPrevCheckpointKey !== undefined
-      ? peekWarmContinuationSnapshot(ckpt.commitment, scopedPrevCheckpointKey, memoryBytes)
-      : undefined
+    const candidateWarmKey = `${partition}:${prevCheckpointKey}`
+    // Scope warm reuse by verifying this CAS actually holds the checkpoint's memoryRoot node
+    // (safe across fresh reducer-worker CAS proxies and branch overlays, while never bypassing
+    // missing-node checks on a cold replica that lacks the checkpoint's memory image).
+    const hasMemoryRoot = (await cas.get(parseCasRef(ckpt.memoryRoot), readPart)) !== null
+    if (hasMemoryRoot) {
+      scopedPrevCheckpointKey = candidateWarmKey
+      warmSnapshot = typeof ckpt.commitment === 'string'
+        ? peekWarmContinuationSnapshot(ckpt.commitment, candidateWarmKey, memoryBytes)
+        : undefined
+    }
     if (resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {
       lazyMemory = lazyMerkleMemory(cas, ckpt.memoryRoot, memoryBytes, partition, options.fetchNodes)
       const lazy = lazyMemory
@@ -3792,7 +3792,7 @@ async function runQuantum(
       usage,
     }
     options.onQuantumObservations?.(observed)
-    res.parkWarmInstance?.(`${warmScope}:${casRef(ckptHash)}`, nextSnapshot)
+    res.parkWarmInstance?.(`${partition}:${casRef(ckptHash)}`, nextSnapshot)
     return {
       output: output as unknown as JsonValue,
       reads,

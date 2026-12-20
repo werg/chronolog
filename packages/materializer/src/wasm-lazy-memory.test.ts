@@ -604,6 +604,15 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
 
     expect(warm2.output).toEqual(cold2.output)
     expect(warm3.output).toEqual(cold3.output)
+
+    // Warm reuse also hits across fresh CAS wrappers backed by the same store (as reducer-worker
+    // proxies and candidate branch overlays create per job), while never bypassing missing nodes on
+    // a cold CAS that lacks the checkpoint's memoryRoot.
+    const proxyHitsBefore = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    const s2 = await setup('io', false)
+    const viaWrapper = await s2.run(new ContentAddressedStore({ store: s2.store }), { checkpointRoot: s2.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    expect((perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0) - proxyHitsBefore).toBe(1)
+    expect(viaWrapper.output).toEqual(cold2.output)
     clearWarmContinuationInstances()
   })
 
