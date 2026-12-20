@@ -1356,8 +1356,10 @@ function buildQuantumWasiHost(init: {
     const key = canonicalJson([topic, query])
     const answer = init.queries.answers.get(key)
     if (answer === undefined) throw new PendingProcQueryError(topic, query)
-    if (topic !== '$content') {
-      reads.pure = false
+    // A private domain's `$content` bridge answers outside the read set, with this replica's keys:
+    // never pure. On a public domain `$content` is an ordinary topic read.
+    reads.pure = false
+    if (topic !== '$content' || partition === 'public') {
       if (!logSeen.has(key)) {
         logSeen.add(key)
         reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })

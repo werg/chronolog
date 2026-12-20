@@ -280,7 +280,12 @@ export interface DerivationTableOptions {
   }
   /** Envelope epoch of a fact being folded (pins private convergent sealing across epoch rotations). */
   readonly epochForFact?: (factId: string | undefined) => number | undefined
-  /** RAM memoization scope (`'public'` or private group id) for pure WASI derivations. */
+  /**
+   * RAM memoization scope (`'public'` or, on a private domain, its key-group id: `'default'` or
+   * 64-hex) for pure WASI derivations. On a private domain it also bounds the `$content` bridge:
+   * a run reads only content sealed for this group (`ContentReference.group`, absent = default).
+   * The RAM memo is process-wide, so a private scope is further keyed by `logId`.
+   */
   readonly memoScope?: string
   readonly logId?: string | null
   /** Called once per answer as it becomes known. */
@@ -514,6 +519,16 @@ export class DerivationTable implements DeriveHost {
   /** Flow-rule read partition: private domains read public assets (programs, images, packages) and private state. */
   get #readPartition(): CasPartition | 'any' { return this.partition === 'public' ? 'public' : 'any' }
   get logId(): string | null { return this.#options.logId ?? null }
+  /**
+   * The executor's memo scope. A private group id (`'default'`) names no log, and a pure run's
+   * output can stand for private content (packages, sealed bytes) reachable only through this
+   * log's grants: a hit from another log's run would bypass them.
+   */
+  get #memoScope(): string | undefined {
+    const scope = this.#options.memoScope
+    if (scope === undefined || this.partition === 'public') return scope
+    return `${this.logId ?? ''}/${scope}`
+  }
 
   #refusal(request: DeriveRequest): DeriveRefusal | null {
     if (this.#options.refuse !== undefined) return { error: this.#options.refuse }
@@ -1520,6 +1535,13 @@ export class DerivationTable implements DeriveHost {
     }
   }
 
+  #contentInScope(ref: JsonValue): boolean {
+    if (ref === null || typeof ref !== 'object' || Array.isArray(ref)) return false
+    const group = (ref as Record<string, JsonValue>).group
+    if (group !== undefined && typeof group !== 'string') return false
+    return (group ?? 'default') === (this.#options.memoScope ?? 'default')
+  }
+
   #queryTopicFn(view: DeriveView | undefined, maxFuel: number, run?: DeriveScheduling, factId?: string): ProcTopicQueryFn | undefined {
     if (view === undefined) return undefined
     const partition = this.#options.partition ?? 'public'
@@ -1534,6 +1556,9 @@ export class DerivationTable implements DeriveHost {
         }
         const q = query as Record<string, JsonValue>
         if (q.action === 'get' && q.ref !== undefined) {
+          // Only this domain's group: another group's content (which this replica may or may not
+          // decrypt) would leak into this partition and make its state depend on local keys.
+          if (!this.#contentInScope(q.ref)) return { error: 'content:out_of_scope' }
           const bytes = await bridge.get(q.ref).catch(() => null)
           return bytes !== null ? { value: bytesToBase64(bytes) } : { error: 'content:not_found' }
         }
@@ -1657,7 +1682,7 @@ export class DerivationTable implements DeriveHost {
       const lane = signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined
       const res = lane !== undefined ? await lane.run({
         cas: this.#options.cas, descriptor: d, inputs: request.inputs, context: request.context,
-        partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(this.#options.memoScope !== undefined ? { memoScope: this.#options.memoScope } : {}), ...(queryTopic !== undefined ? { queryTopic } : {}),
+        partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(this.#memoScope !== undefined ? { memoScope: this.#memoScope } : {}), ...(queryTopic !== undefined ? { queryTopic } : {}),
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         // Loaded lazily over the run-lane channel only if the guest invokes `chronolog_proc.zk_verify`.
         ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
@@ -1669,7 +1694,7 @@ export class DerivationTable implements DeriveHost {
         partition: this.#options.partition ?? 'public',
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         drvHash: keys.drvHash,
-        ...(this.#options.memoScope !== undefined ? { memoScope: this.#options.memoScope } : {}),
+        ...(this.#memoScope !== undefined ? { memoScope: this.#memoScope } : {}),
       }, queryTopic, run)
       const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
         ? { ...(res.reads as Record<string, JsonValue>), mountedDrive: true }

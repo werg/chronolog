@@ -1400,7 +1400,7 @@ export interface WasiProcV3Observer {
 function observeReads(observer: WasiProcV3Observer | undefined, vfs: DemandVfs, shared: SharedProcState): void {
   if (observer?.reads === undefined) return
   const snap = vfs.snapshotReads()
-  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
+  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && !shared.contentReads && shared.userReads.size === 0
   observer.reads({ entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
     ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }) })
 }
@@ -1486,6 +1486,8 @@ interface SharedProcState {
   readonly userReads: Map<string, string>
   readonly logReads: { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
   readonly logReadSeen: Set<string>
+  /** The run asked a private domain's `$content` bridge (`askSharedTopic`): its output is not pure. */
+  contentReads: boolean
   readonly queryCache: Map<string, { readonly value?: JsonValue; readonly error?: string }>
   readonly admittedCas: Set<string>
   readonly cas: ContentAddressedStore
@@ -1528,7 +1530,11 @@ function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue
   const key = canonicalJson([topic, query])
   const ans = shared.queryCache.get(key)
   if (ans === undefined) throw new PendingProcQueryError(topic, query)
-  if (topic !== '$content' && !shared.logReadSeen.has(key)) {
+  // A private domain's `$content` bridge (sealed `/src` bytes, convergent seals) answers by content
+  // reference, outside the log's read set. Its answer depends on this replica's keys, so the run is
+  // never pure (never memoized). On a public domain `$content` is an ordinary topic read.
+  if (topic === '$content' && shared.partition !== 'public') shared.contentReads = true
+  else if (!shared.logReadSeen.has(key)) {
     shared.logReadSeen.add(key)
     shared.logReads.push({ topic, query, answer: digestStr(canonicalJson(ans)) })
   }
@@ -2620,6 +2626,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           userReads: new Map(),
           logReads: [],
           logReadSeen: new Set(),
+          contentReads: false,
           queryCache,
           admittedCas,
           cas,
@@ -2674,7 +2681,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const commands = vfs.stagedVfsCommands(blobs)
           vfs.flushChronologWrites(blobs)
           const snap = vfs.snapshotReads()
-          const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
+          const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && !shared.contentReads && shared.userReads.size === 0
           const reads: WasiProcV3Reads = { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
             ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }),
           }

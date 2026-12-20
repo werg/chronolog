@@ -2550,5 +2550,29 @@
     "replace": "    const inv = { ...expect.invocation, executables: proof.executables }\n",
     "suite": "packages/materializer/src/wasi-process-proof.test.ts",
     "test": "binds a certificate to the invocation, the disclosed output and reads before the receipt check"
+  },
+  {
+    "id": "wasm-private-content-read-memoized",
+    "source": "packages/materializer/src/wasi-proc-v3.ts",
+    "find": "&& !shared.contentReads && shared.userReads.size === 0\n          const reads: WasiProcV3Reads",
+    "replace": "&& shared.userReads.size === 0\n          const reads: WasiProcV3Reads",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "never memoizes a private run that asked $content (its answer depends on local keys); public $content stays a recorded topic read"
+  },
+  {
+    "id": "wasm-private-memo-scope-shared-across-logs",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "    return `${this.logId ?? ''}/${scope}`\n",
+    "replace": "    return scope\n",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "keys a private pure memo by log: another log with the same group id runs again, the same log reuses it"
+  },
+  {
+    "id": "wasm-private-content-any-group",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "          if (!this.#contentInScope(q.ref)) return { error: 'content:out_of_scope' }\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "reads only this private domain's own key group through the $content bridge"
   }
 ]

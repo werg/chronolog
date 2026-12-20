@@ -21,6 +21,7 @@ import {
   type WasiProcV3JetInput,
   type WasiProcV3Output,
 } from './wasi-proc-v3.js'
+import { DerivationTable } from './derivation-table.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
 import { clearWasiProcessProofModules, runWasiProcessForProof } from './wasi-process-proof.js'
@@ -832,5 +833,109 @@ describe('wasi-proc-v3: a large module compiles asynchronously, never synchronou
     try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
     expect(syncOnly.counters).toMatchObject({ async: 0, syncLarge: 1 })
     expect(syncOnly.proved).toEqual(prepared.proved)
+  })
+})
+
+/** `_start`: `chronolog_proc.log_query(topic, query)` once, its answer to stdout. Reads nothing else. */
+function buildLogQueryWasm(topic: string, query: JsonValue): Uint8Array<ArrayBuffer> {
+  const t = utf8(topic), q = utf8(JSON.stringify(query))
+  const body = [1, 1, 0x7f,
+    ...i32Const(64), ...i32Const(t.length), ...i32Const(64 + t.length), ...i32Const(q.length), ...i32Const(1024), ...i32Const(4096),
+    0x10, 0, 0x21, 0, // local 0 = answer length
+    ...i32Const(0), ...i32Const(1024), 0x36, 2, 0, // iovec.buf
+    ...i32Const(0), 0x20, 0, 0x36, 2, 4, // iovec.buf_len
+    ...i32Const(1), ...i32Const(0), ...i32Const(1), ...i32Const(8), 0x10, 1, 0x1a, 0x0b,
+  ]
+  return new Uint8Array([
+    0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [3, 0x60, 6, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 4, 0x7f, 0x7f, 0x7f, 0x7f, 1, 0x7f, 0x60, 0, 0]),
+    ...section(2, [2, ...str('chronolog_proc'), ...str('log_query'), 0, 0, ...str('wasi_snapshot_preview1'), ...str('fd_write'), 0, 1]),
+    ...section(3, [1, 2]), ...section(5, [1, 1, 1, 1]),
+    ...section(7, [2, ...str('memory'), 2, 0, ...str('_start'), 0, 2]),
+    ...section(10, [1, ...uleb(body.length), ...body]),
+    ...section(11, [1, 0, ...i32Const(64), 0x0b, ...uleb(t.length + q.length), ...t, ...q]),
+  ])
+}
+
+describe('wasi-proc-v3: private-domain $content bridge and private memo scope', () => {
+  const descriptorFor = async (cas: ContentAddressedStore, wasm: Uint8Array, queriesLog = true) => ({
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+    program: casRef(await cas.put(wasm, [], 'public')), ...(queriesLog ? { queriesLog: true } : {}), maxMemoryBytes: 65_536, maxFuel: 200_000,
+  } as const)
+
+  it('never memoizes a private run that asked $content (its answer depends on local keys); public $content stays a recorded topic read', async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const descriptor = await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'get', ref: { id: 'ab'.repeat(32) } }))
+    const asked: string[] = []
+    const queryTopic = async (topic: string) => { asked.push(topic); return { value: 'c2VjcmV0' as JsonValue } }
+    const drvHash = 'e'.repeat(64)
+    const run = () => executeWasiProcV3({ cas, descriptor, inputs: {}, context: {}, partition: 'private', drvHash, memoScope: 'log/default', queryTopic })
+    const first = await run()
+    expect((first.output as unknown as WasiProcV3Output).stdout).toBe(JSON.stringify({ ok: true, value: 'c2VjcmV0' }))
+    // Outside the read set, but not pure: never in the process-wide memo
+    expect(first.reads.log).toEqual([])
+    expect(first.reads.pure).toBe(false)
+    expect(lookupPureWasiProcV3Memo(`log/default:${drvHash}`)).toBeUndefined()
+    const second = await run()
+    expect(second).toEqual(first)
+    expect(asked).toEqual(['$content', '$content'])
+
+    const pub = await executeWasiProcV3({ cas, descriptor, inputs: {}, context: {}, partition: 'public', drvHash: 'f'.repeat(64), queryTopic })
+    expect(pub.reads.pure).toBe(false)
+    expect(pub.reads.log).toHaveLength(1)
+    expect(pub.reads.log[0]).toMatchObject({ topic: '$content', query: { action: 'get', ref: { id: 'ab'.repeat(32) } } })
+    expect(lookupPureWasiProcV3Memo('f'.repeat(64))).toBeUndefined()
+  })
+
+  it('keys a private pure memo by log: another log with the same group id runs again, the same log reuses it', async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildHelloWasm('private-pure'), false), 'public')
+    const sandbox = { invoke: () => Promise.reject(new Error('unexpected reducer')) }
+    const table = (logId: string) => new DerivationTable({ cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' },
+      partition: 'private', memoScope: 'default', logId })
+    const request = { fn, inputs: { args: ['pure'], timeMs: 1, intentId: '3'.repeat(64) }, context: {} }
+    const runIn = async (logId: string) => {
+      resetPerfCounters()
+      const t = table(logId)
+      await t.resolve(request)
+      return { answer: t.known(request)!, hits: perfCounters()['wasi-proc-v3.memo-hit'] ?? 0 }
+    }
+    const a = await runIn('a'.repeat(64))
+    expect((a.answer.output as unknown as WasiProcV3Output).stdout).toBe('private-pure')
+    expect(a.hits).toBe(0)
+    // Same log, same group: the RAM memo answers (warm reuse kept)
+    const again = await runIn('a'.repeat(64))
+    expect(again.hits).toBe(1)
+    expect(again.answer.outputRoot).toBe(a.answer.outputRoot)
+    // Another log whose private group is also `default`: no hit across logs
+    const other = await runIn('b'.repeat(64))
+    expect(other.hits).toBe(0)
+    expect(other.answer.outputRoot).toBe(a.answer.outputRoot)
+  })
+
+  it("reads only this private domain's own key group through the $content bridge", async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const groupA = 'c3'.repeat(32), groupB = 'd4'.repeat(32)
+    const gets: JsonValue[] = []
+    const privateContent = { get: async (ref: JsonValue) => { gets.push(ref); return utf8('plaintext') } }
+    const view = { topics: {}, imports: {} }
+    const ask = async (ref: JsonValue) => {
+      const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'get', ref })), 'public')
+      const t = new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]),
+        policy: { mode: 'execute' }, partition: 'private', memoScope: groupA, logId: 'a'.repeat(64), privateContent })
+      const request = { fn, inputs: { intentId: '4'.repeat(64) }, context: {} }
+      await t.resolve(request, view)
+      return JSON.parse((t.known(request)!.output as unknown as WasiProcV3Output).stdout) as JsonValue
+    }
+    const own = { profile: 'authored-content-v1', id: '01'.repeat(32), group: groupA }
+    expect(await ask(own)).toEqual({ ok: true, value: Buffer.from('plaintext').toString('base64') })
+    expect(gets).toEqual([own])
+    // Another group this replica may hold keys for, or the default group: refused the same way everywhere
+    expect(await ask({ profile: 'authored-content-v1', id: '02'.repeat(32), group: groupB })).toEqual({ ok: false, error: 'content:out_of_scope' })
+    expect(await ask({ profile: 'authored-content-v1', id: '03'.repeat(32) })).toEqual({ ok: false, error: 'content:out_of_scope' })
+    expect(gets).toEqual([own])
   })
 })
