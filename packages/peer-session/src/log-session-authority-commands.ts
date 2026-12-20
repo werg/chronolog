@@ -130,8 +130,8 @@ export async function publishCheckpointClaim(
   },
 ): Promise<LogCheckpoint> {
   const genesis = await service.genesisOf(logId)
-  const spec = genesis.domains.find(d => d.domain === params.domain)
-  if (spec === undefined) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
+  const validDomain = params.domain === AUTHORITY_DOMAIN || genesis.domains.some(d => d.domain === params.domain)
+  if (!validDomain) throw new Error(`UNKNOWN_DOMAIN:${params.domain}`)
   const { domain, stateRoot, throughMs, bundle } = params
   const claim = signCheckpointClaim(params.signer, { logId, domain, stateRoot, throughMs })
   return service.publishCheckpoint(logId, { domain, stateRoot, throughMs, claim, ...(bundle ? { bundle } : {}) })

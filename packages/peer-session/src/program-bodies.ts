@@ -49,6 +49,13 @@ export class ProgramBodies {
     return this.#bodies.get(ref)
   }
 
+  /** Snapshot of every held inline body (for authority checkpoints). */
+  snapshot(): Record<string, Uint8Array> {
+    const out: Record<string, Uint8Array> = {}
+    for (const [ref, bytes] of this.#bodies) out[ref] = bytes.slice()
+    return out
+  }
+
   /**
    * Fetch the bodies not yet held. Each fetched body is checked against its ref, and one that does
    * not match is dropped. Returns the refs still missing.

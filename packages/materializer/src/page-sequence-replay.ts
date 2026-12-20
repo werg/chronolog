@@ -22,7 +22,7 @@ export type PageSequenceReplayOptions = PinnedProgramOptions
 
 const PAGE_REPLAY: PinnedProgram = {
   code: 'PAGE_SEQUENCE_REPLAY', casRef: PAGE_REPLAY_CAS_REF,
-  embedded: () => import('./page-replay-wasm.js').then(m => m.PAGE_REPLAY_WASM_BASE64),
+  embedded: () => import(/*! @chronolog-lazy */ './page-replay-wasm.js').then(m => m.PAGE_REPLAY_WASM_BASE64),
 }
 
 /** The page core's witness (`PageWitness`, mode `replay`): the facts in one batch. */

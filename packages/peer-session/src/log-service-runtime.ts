@@ -1758,16 +1758,24 @@ export class LogService {
       const bestCheckpoints: Record<string, LogCheckpoint | null> = {}
       const deltaEntries: Record<string, readonly StoredLogEntry[]> = {}
       const cursors: Record<string, string> = {}
+      const anchorCursors: Record<string, string> = {}
       const anchors: Record<string, readonly AnchorStatement[]> = {}
       const logId = request.logId
       const completePages: Record<string, NonNullable<BootResponse['completePages']>[string]> = {}
+      const bootPages: Record<string, NonNullable<BootResponse['bootPages']>[string]> = {}
       const visibleSpecs = logRecordsOf(log.genesis).filter(spec => domainLabel(spec) === 'public' || authenticated)
       const [domainResults, lockboxes] = await readTogether(
         Promise.all(visibleSpecs.map(async spec => {
           const domain = spec.domain
-          const cp = request.checkpoints === false || domain === AUTHORITY_DOMAIN || log.authority.approvalScope === 'every'
+          const cp = request.checkpoints === false || log.authority.approvalScope === 'every'
             ? null : await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
-          const best = cp && (!request.trustedClaimers || request.trustedClaimers.has(bytesToHex(cp.claim.signer))) ? cp : null
+          const signerHex = cp ? bytesToHex(cp.claim.signer) : ''
+          // For `authority`, trust must be non-circular: only a key explicitly listed in
+          // `trustedClaimers` or the genesis creator key committed in `logId` is offered.
+          const cpTrusted = cp !== null && (domain === AUTHORITY_DOMAIN
+            ? (request.trustedClaimers ? request.trustedClaimers.has(signerHex) : signerHex === log.genesis.creatorPublicKeyHex)
+            : (!request.trustedClaimers || request.trustedClaimers.has(signerHex)))
+          const best = cpTrusted ? cp : null
           // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
           // dated past its cut, then everything stored since this answer; any other replays from the start
           const known = request.cursors?.[domain]
@@ -1791,17 +1799,21 @@ export class LogService {
         cursors[domain] = page.next
         if (skipAnchors) continue
         anchors[domain] = statements.anchors
+        anchorCursors[domain] = statements.next
         // Completeness belongs to a domain. A partial sibling must not force another
         // authority read, or another pull of a complete application history.
-        if (known === undefined && best === null && request.anchorsFrom?.[domain] === undefined &&
-          !page.more && !statements.more) {
-          completePages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length }
+        if (known === undefined && best === null && request.anchorsFrom?.[domain] === undefined) {
+          const more = page.more || statements.more
+          bootPages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length, more }
+          if (!more) {
+            completePages[domain] = { next: page.next, nextAnchors: statements.next, entries: page.entries.length, anchors: statements.anchors.length }
+          }
         }
       }
       return {
         authenticated, principalHex, genesis: log.genesis,
-        completePages,
-        bestCheckpoints, deltaEntries, cursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
+        completePages, bootPages,
+        bestCheckpoints, deltaEntries, cursors, anchorCursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes,
       }
     })()
@@ -2353,14 +2365,15 @@ export class LogService {
         }
       }
       const claim = params.claim
-      if (!log.genesis.domains.some(d => d.domain === params.domain) || !verifyCheckpointClaim(claim) || claim.domain !== params.domain
+      const validDomain = params.domain === AUTHORITY_DOMAIN || log.genesis.domains.some(d => d.domain === params.domain)
+      if (!validDomain || !verifyCheckpointClaim(claim) || claim.domain !== params.domain
         || claim.logId !== logId || claim.stateRoot !== params.stateRoot || claim.throughMs !== params.throughMs
         || claim.throughMs > this.#now() + this.#maxFutureSkewMs(log.genesis, params.domain)) throw new Error('CHECKPOINT_CLAIM_INVALID')
       const signer = bytesToHex(claim.signer)
       const at = await this.#authorityAt(log, claim.throughMs)
       // Its signer anchors the domain both where the checkpoint stands and now
       const genesis = authorityGenesisOf(log.genesis)
-      const target = `domain:${params.domain}`
+      const target = params.domain === AUTHORITY_DOMAIN ? PAGE : `domain:${params.domain}`
       if (!capable(genesis, at.registers, signer, 'anchor', target, claim.throughMs) || !capable(genesis, log.authority, signer, 'anchor', target, this.#now())) {
         throw new Error('CHECKPOINT_CLAIM_UNAUTHORIZED')
       }
@@ -2369,7 +2382,7 @@ export class LogService {
       const prev = await this.#get<LogCheckpoint>(key)
       if (!prev || cp.throughMs >= prev.throughMs) {
         this.#put(key, cp)
-        if (prev && cp.throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log,params.domain,prev)
+        if (params.domain !== AUTHORITY_DOMAIN && prev && cp.throughMs > prev.throughMs) await this.#pruneBehindCheckpoint(log,params.domain,prev)
       }
       await this.#retain(logId, [cp.stateRoot, ...(bundle?.roots ?? [])])
       return cp

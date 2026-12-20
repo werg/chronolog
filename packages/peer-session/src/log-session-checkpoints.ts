@@ -5,7 +5,7 @@ import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDe
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import { encodeKernelCbor, TopicPage, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
@@ -32,6 +32,7 @@ export interface LogSessionCheckpointsAccess {
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly domainSpecs: Map<string, DomainRecord>
   authorityView: LogAuthorityView | null
+  ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   rebuildDomainEngine(domain: string): Promise<void>
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   verifyForRelease(domain: string, release: 'final' | 'checkpoint'): Promise<boolean>
@@ -62,6 +63,36 @@ export interface LogSessionCheckpointsAccess {
 
 /** Export the final fold and referenced content at the domain's final cut. */
 export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string): Promise<LogCheckpointBundle | null> {
+  if (domain === AUTHORITY_DOMAIN) {
+    const view = session.authorityView
+    if (view === null) return null
+    const decided = session.decide(AUTHORITY_DOMAIN)
+    const throughMs = decided?.finalThroughMs ?? null
+    if (throughMs === null) return null
+    const at = view.atTime(throughMs)
+    if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
+    const entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
+    const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
+    if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
+    const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)
+    const inlineBodies = view.programs.snapshot()
+    const header: LogCheckpointHeader = {
+      format: LOG_CHECKPOINT_FORMAT,
+      logId: session.logId,
+      domain: AUTHORITY_DOMAIN,
+      throughMs,
+      entryCount,
+      state: { topics: [], prefixBindings: [], lastOps: [], authorLastOps: [] },
+      nodes: [],
+      withdrawn: at.registers.withdrawn.size,
+      ...(anchorHeads.length > 0 ? { anchorHeads } : {}),
+      authority: {
+        registers: at.registers.toRecord(),
+        ...(Object.keys(inlineBodies).length > 0 ? { inlineBodies } : {}),
+      },
+    }
+    return { header, stateRoot: checkpointStateRoot(header), nodes: [], externalPublicRoots: [] }
+  }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
   await session.rebuildDomainEngine(domain)
@@ -265,6 +296,8 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   options?: {
     /** The capability a checkpoint's signer holds on its domain when it signed (default `anchor`). */
     readonly trustedCap?: string
+    /** Explicit trusted claimers for non-circular authority checkpoint verification (defaults to `genesis.creatorPublicKeyHex`). */
+    readonly trustedClaimers?: ReadonlySet<string>
     /**
      * Domains to start again from the checkpoint though they hold history: ones the service's
      * kept history moved past (`prunedBehind`). The checkpoint must reach past the domain's cursor;
@@ -280,10 +313,55 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   // Everything checked here is on this device (the claim, the authority at its cut, the bundle):
   // a replica with no service (peers only) installs a checkpoint a peer handed it alike. The log's
   // genesis is loaded and checked against its id before anything is installed
-  await session.logGenesis()
+  const genesis = await session.logGenesis()
   for (const candidate of candidates) {
       let domain = '?'
       try {
+        if (candidate.checkpoint?.claim?.domain === AUTHORITY_DOMAIN) {
+          const { header, nodes, headerText } = decodeCheckpointBundle(candidate.bundle)
+          domain = header.domain
+          if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || domain !== AUTHORITY_DOMAIN || !header.authority) {
+            throw new Error('CHECKPOINT_NOT_THIS_LOG')
+          }
+          const claim = candidate.checkpoint.claim
+          if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== AUTHORITY_DOMAIN
+            || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText)
+            || claim.stateRoot !== candidate.checkpoint.stateRoot || candidate.checkpoint.throughMs !== claim.throughMs) {
+            throw new Error('CHECKPOINT_CLAIM_INVALID')
+          }
+          const signerHex = bytesToHex(claim.signer)
+          const trusted = options?.trustedClaimers
+            ? options.trustedClaimers.has(signerHex)
+            : signerHex === genesis.creatorPublicKeyHex
+          if (!trusted) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+          if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
+          if (nodes.length !== 0 || header.nodes.length !== 0) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
+          if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
+          const registers = AuthorityRegisters.fromRecord(header.authority.registers)
+          if (registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
+          const existingAuth = session.authorityView
+          if (rebase.has(AUTHORITY_DOMAIN)) {
+            if (claim.throughMs <= (session.checkpointBases.get(AUTHORITY_DOMAIN)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+          } else if (session.checkpointBases.has(AUTHORITY_DOMAIN)
+            || [...(existingAuth?.facts().values() ?? [])].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
+            throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
+          }
+          const base = { ...header, stateRoot: claim.stateRoot }
+          const view = session.ensureAuthorityView(genesis)
+          view.installBase({
+            throughMs: header.throughMs,
+            entryCount: header.entryCount,
+            registers,
+            ...(header.authority.inlineBodies !== undefined ? { inlineBodies: header.authority.inlineBodies } : {}),
+          })
+          session.checkpointBases.set(AUTHORITY_DOMAIN, base)
+          session.store?.putCheckpointBase(AUTHORITY_DOMAIN, checkpointBaseRecord(claim.stateRoot, headerText))
+          if (rebase.has(AUTHORITY_DOMAIN)) session.restartChains(AUTHORITY_DOMAIN, header.anchorHeads)
+          else session.startChains(AUTHORITY_DOMAIN, header.anchorHeads)
+          session.decide(AUTHORITY_DOMAIN)
+          installed.push(AUTHORITY_DOMAIN)
+          continue
+        }
         const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
         if (rebase.has(domain)) {
           // A base from before `settled` is replaced only by one that names them

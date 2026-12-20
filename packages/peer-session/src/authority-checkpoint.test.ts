@@ -1,0 +1,204 @@
+import { describe, expect, it } from 'vitest'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import {
+  AUTHORITY_DOMAIN,
+  LogApplicationSession,
+  LogService,
+  LogSession,
+  createLog,
+  createLogIdentity,
+  notaryPolicy,
+  publishCheckpointClaim,
+  encodeCheckpointBundle,
+} from './index.js'
+
+const COUNTER_SOURCE = `
+export default {
+  reduce(state, tx) {
+    const cur = state && typeof state === 'object' ? state : { n: 0 }
+    return { ok: true, state: { n: cur.n + (tx.payload?.delta ?? 1) } }
+  },
+  query(state) { return state },
+}
+`
+
+const SLACK = 1_000
+
+function setupAnchoring() {
+  const identity = createLogIdentity()
+  const clock = { offsetMs: 0 }
+  const now = () => 1_700_000_000_000 + clock.offsetMs
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
+  const settle = async (...apps: readonly LogApplicationSession[]) => {
+    for (const app of apps) await app.caughtUp()
+    await host.anchor()
+    clock.offsetMs += SLACK + 5_000
+    await host.anchor()
+    for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
+  }
+  return { host, now, settlement, settle, clock }
+}
+
+describe('authority checkpointing & partial boot reuse', () => {
+  it('cold-boots in O(1) from a creator-signed authority checkpoint with exact register parity, and refuses untrusted signers', async () => {
+    const { host, now, settlement, settle, clock } = setupAnchoring()
+    const owner = createLogIdentity()
+    const admin = createLogIdentity()
+    const reader = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      finality: settlement,
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
+    })
+
+    const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({
+      logId: genesis.logId,
+      identity: owner,
+      host,
+      domains: genesis.domains,
+      modules: { cas: setupCas, sandbox: new QuickJsSandbox() },
+      now,
+    })
+    await setup.bootFromHost()
+    const modRef = `cas:sha256-${await setupCas.put(new TextEncoder().encode(COUNTER_SOURCE), [], 'public')}`
+    await setup.publishContent([modRef.slice('cas:sha256-'.length)])
+    expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module: modRef, initialState: { n: 0 } })).ok).toBe(true)
+    await setup.close()
+
+    const ownerApp = await LogApplicationSession.open({
+      genesis,
+      identity: owner,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      now,
+    })
+    await ownerApp.caughtUp()
+    await ownerApp.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })
+    await ownerApp.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+
+    // Simulate 12 authority mutations (display-name updates)
+    for (let i = 1; i <= 12; i++) {
+      clock.offsetMs += 500
+      await ownerApp.setDisplayName(`chronolog-os-r${i}`)
+    }
+    clock.offsetMs += 500
+    await ownerApp.write('counter', 'inc', { delta: 5 })
+    await settle(ownerApp)
+
+    const published = await ownerApp.publishCheckpoint()
+    const authCp = published.find(cp => cp.claim.domain === AUTHORITY_DOMAIN)
+    expect(authCp).toBeDefined()
+    expect(authCp?.bundle).toBeDefined()
+
+    // Cold-boot response WITH checkpoints: creator-signed authority checkpoint offered + 0 historical authority entries/anchors
+    const coldBoot = await host.boot({ logId: genesis.logId })
+    expect(coldBoot.bestCheckpoints[AUTHORITY_DOMAIN]).not.toBeNull()
+    expect(coldBoot.deltaEntries[AUTHORITY_DOMAIN]).toEqual([])
+    expect(coldBoot.anchors[AUTHORITY_DOMAIN] ?? []).toEqual([])
+
+    const fastReader = await LogApplicationSession.open({
+      genesis,
+      identity: reader,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      now,
+    })
+    await fastReader.caughtUp()
+
+    // Cold-boot an audit reader WITHOUT checkpoints: full replay from genesis
+    const fullReader = await LogApplicationSession.open({
+      genesis,
+      identity: reader,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      now,
+      checkpoints: { trust: 'none' },
+    })
+    await fullReader.caughtUp()
+
+    expect(fastReader.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
+    expect(fullReader.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeUndefined()
+    expect(fastReader.members().map(m => [m.principalHex, m.role])).toEqual(fullReader.members().map(m => [m.principalHex, m.role]))
+    expect(fastReader.topic('counter')).toEqual({ n: 5 })
+    expect(fullReader.topic('counter')).toEqual({ n: 5 })
+
+    // Authority mutation AFTER the checkpoint folds identically on both replicas
+    clock.offsetMs += 1_000
+    await ownerApp.setDisplayName('post-checkpoint-name')
+    await settle(ownerApp, fastReader, fullReader)
+    const nameOf = (app: LogApplicationSession, hex: string) => app.members().find(m => m.principalHex === hex)?.displayName
+    expect(nameOf(fastReader, owner.publicKeyHex)).toBe('post-checkpoint-name')
+    expect(nameOf(fullReader, owner.publicKeyHex)).toBe('post-checkpoint-name')
+
+    // Non-creator admin authority checkpoint must NOT be trusted by default readers (non-circular trust)
+    const adminApp = await LogApplicationSession.open({
+      genesis,
+      identity: admin,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      now,
+      checkpoints: { trust: 'none' },
+    })
+    await adminApp.caughtUp()
+    const adminBundle = await adminApp.session.exportCheckpoint(AUTHORITY_DOMAIN)
+    expect(adminBundle).not.toBeNull()
+    const adminBytes = encodeCheckpointBundle(adminBundle!)
+    const adminClaim = await publishCheckpointClaim(host, genesis.logId, {
+      domain: AUTHORITY_DOMAIN,
+      throughMs: adminBundle!.header.throughMs,
+      stateRoot: adminBundle!.stateRoot,
+      signer: admin,
+    })
+    const bootAfterAdmin = await host.boot({ logId: genesis.logId })
+    expect(bootAfterAdmin.bestCheckpoints[AUTHORITY_DOMAIN]).toBeNull()
+    const probeReader = await LogApplicationSession.open({
+      genesis,
+      identity: reader,
+      host,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      now,
+      checkpoints: { trust: 'none' },
+    })
+    const installRes = await probeReader.session.installCheckpoints([{ checkpoint: adminClaim, bundle: adminBytes }])
+    expect(installRes.installed).toEqual([])
+    expect(installRes.refused).toEqual([{ domain: AUTHORITY_DOMAIN, reason: 'CHECKPOINT_CLAIMER_UNTRUSTED' }])
+
+    // Persist + reopen: authority checkpoint base survives reopen cleanly
+    const persistedStore = new MemoryBytesStore()
+    const reopenFirst = await LogApplicationSession.open({
+      genesis,
+      identity: reader,
+      host,
+      store: persistedStore,
+      syncIntervalMs: 0,
+      now,
+    })
+    await reopenFirst.caughtUp()
+    await reopenFirst.close()
+    const reopenSecond = await LogApplicationSession.open({
+      genesis,
+      identity: reader,
+      host,
+      store: persistedStore,
+      syncIntervalMs: 0,
+      now,
+    })
+    await reopenSecond.caughtUp()
+    expect(nameOf(reopenSecond, owner.publicKeyHex)).toBe('post-checkpoint-name')
+
+    // Partial boot metadata (`bootPages` + `anchorCursors`) is emitted on uncheckpointed boot
+    const uncpBoot = await host.boot({ logId: genesis.logId, checkpoints: false })
+    expect(uncpBoot.bootPages?.[AUTHORITY_DOMAIN]).toBeDefined()
+    expect(typeof uncpBoot.anchorCursors?.[AUTHORITY_DOMAIN]).toBe('string')
+
+    await Promise.all([ownerApp.close(), fastReader.close(), fullReader.close(), adminApp.close(), probeReader.close(), reopenSecond.close()])
+  }, 60_000)
+})

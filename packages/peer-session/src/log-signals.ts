@@ -1009,6 +1009,7 @@ export class LogPresence {
     const bytes = new TextEncoder().encode(encodeLogWire(state ?? null)).byteLength
     if (bytes > MAX_PRESENCE_STATE_BYTES) return Promise.reject(Object.assign(new Error('PRESENCE_STATE_TOO_LARGE'), { code: 'PRESENCE_STATE_TOO_LARGE' }))
     this.#state = state ?? null
+    this.#emit()
     if (!this.#active) { this.start(); return this.#publishing ?? Promise.resolve() }
     return this.#publish()
   }

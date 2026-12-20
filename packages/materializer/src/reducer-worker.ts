@@ -426,7 +426,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
           }
         }
         const call = (cas: ContentAddressedStore, registry?: DerivationJobEnv['jetRegistry']) => async () => {
-          const { runDerivationJob } = await import('./derivation-job.js')
+          const { runDerivationJob } = await import(/*! @chronolog-lazy */ './derivation-job.js')
           return runDerivationJob(message.job, { ...hosted, cas, ...(registry === undefined ? {} : { jetRegistry: registry }) })
         }
         if (message.loopback !== undefined) {

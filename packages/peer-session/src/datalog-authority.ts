@@ -5148,7 +5148,7 @@ async function prepareRelease(fact: SignedFact, a: AuthorityAssertion): Promise<
   const evidence = a.relation === 'track_activate' ? a.finality : a.relation === 'import' && cut ? a.proofs?.observation : undefined
   if (!evidence || fact.target.kind !== 'log') return
   const id = computeFactId(fact)
-  const { verifyReleaseEvidence } = await import('./release-observation.js')
+  const { verifyReleaseEvidence } = await import(/*! @chronolog-lazy */ './release-observation.js')
   try {
     const time = await verifyReleaseEvidence(evidence, fact.target.logId, cut)
     if (time === null || id !== computeFactId(fact)) return

@@ -3,6 +3,7 @@ import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState, type TopicPag
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { TransferredCasNode } from './log-session-types.js'
 import type { AnchorChainHead } from './log-anchors.js'
+import type { AuthorityRegistersRecord } from './datalog-authority.js'
 
 /**
  * Public topic states at or above this CBOR byte length are segmented into independent public CAS
@@ -70,6 +71,11 @@ export interface LogCheckpointHeader {
    * nothing. A base without it in such a domain is from before it (`LogSession.staleCheckpointBases`).
    */
   readonly settled?: readonly string[]
+  /** For `domain === 'authority'`: lossless `AuthorityRegisters.toRecord()` snapshot and active inline program bodies at `throughMs`. */
+  readonly authority?: {
+    readonly registers: AuthorityRegistersRecord
+    readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
+  }
 }
 
 /** A counted guest fact a checkpoint carries (`LogCheckpointHeader.guestQuota`). */

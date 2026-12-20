@@ -26,7 +26,7 @@ import { pageConsentProjection, PAGE_OUTBOX_PROGRAM, PAGE_OUTBOX_TOPIC } from '.
 export { PAGE_OUTBOX_PROGRAM, PAGE_OUTBOX_TOPIC, pageConsentProjection }
 
 /** Replay, the verifiers and QuickJS load when a page first uses observations, not with the session. */
-const observationLib = () => import('./page-observation.js')
+const observationLib = () => import(/*! @chronolog-lazy */ './page-observation.js')
 
 /** A named projection this page shares (local to the sharing device; see docs/PAGE_OBSERVATIONS.md, Exports). */
 export interface PageExport {
@@ -337,7 +337,7 @@ export class PageObservations {
         let finality: { readonly certificate: string; readonly cas: ContentAddressedStore } | undefined
         let covered = facts
         if (options.final === true) {
-          const { certifyDomain } = await import('./finality-certificate.js')
+          const { certifyDomain } = await import(/*! @chronolog-lazy */ './finality-certificate.js')
           const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
           const certified = await certifyDomain(cas, {
             genesis: this.#host.genesis, domain: entry.domain, authorityFacts: session.heldFacts(AUTHORITY_DOMAIN) ?? [], facts,

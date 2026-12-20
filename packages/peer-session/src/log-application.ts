@@ -1370,8 +1370,8 @@ export class LogApplicationSession {
       import('@chronolog/materializer'),
       preloadMLDSA65(),
       import('./content.js'),
-      import('./content-mirror.js'),
-      import('./machine-provider.js'),
+      import(/*! @chronolog-lazy */ './content-mirror.js'),
+      import(/*! @chronolog-lazy */ './machine-provider.js'),
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
@@ -1486,7 +1486,7 @@ export class LogApplicationSession {
       },
       selfReads: domain => app.#readable(domain) && !app.session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal) => {
-        const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
+        const { connectLogPeer, connectWorkerLogPeer } = await import(/*! @chronolog-lazy */ './log-rtc.js')
         const configuration = await app.#iceConfiguration()
         const common = {
           peer, peerSession, signal,
@@ -3419,7 +3419,18 @@ export class LogApplicationSession {
       authenticated,
       ...(this.#checkpointTrust === 'none'
         ? { checkpoints: false, beforeCatchUp: async response => { this.#hints?.bootAnswer(response) } }
-        : { beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromBootCheckpoints(response) } }),
+        : {
+            beforeAuthorityCatchUp: async response => {
+              const cp = response.bestCheckpoints[AUTHORITY_DOMAIN]
+              if (!cp?.bundle || this.session.checkpointBaseOf(AUTHORITY_DOMAIN) !== undefined) return
+              try {
+                const bundle = await this.#readBundle(cp, false)
+                if (bundle === null) return
+                await this.#installCheckpointCandidates([{ checkpoint: cp, bundle }])
+              } catch { /* Fall back cleanly to full authority replay */ }
+            },
+            beforeCatchUp: response => { this.#hints?.bootAnswer(response); return this.#startFromBootCheckpoints(response) },
+          }),
     })
       .then(answer => {
         // The service answered: its checkpoints were tried, the held domains read on from it
@@ -4670,16 +4681,18 @@ export class LogApplicationSession {
     const host = this.session.host
     if (host === null) throw new Error('SESSION_NO_HOST')
     const out: BootCheckpoint[] = []
-    const domains = domain !== undefined ? [domain] : this.session.domains.map(d => d.domain)
+    const domains = domain !== undefined ? [domain] : [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]
     for (const d of domains) {
-      const spec = this.session.domains.find(x => x.domain === d)
-      if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
+      const isAuthority = d === AUTHORITY_DOMAIN
+      const spec = isAuthority ? undefined : this.session.domains.find(x => x.domain === d)
+      if (!isAuthority && spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
+      const isPublic = isAuthority || domainLabel(spec!) === 'public'
       const bundle = await this.session.exportCheckpoint(d)
       if (bundle === null) continue
       // A reducer can create new CAS nodes without a corresponding input
       // declaration. Readers must be able to fetch every omitted subtree
       // before a lean public checkpoint becomes a boot candidate.
-      if (domainLabel(spec) === 'public' && bundle.externalPublicRoots.length) {
+      if (isPublic && bundle.externalPublicRoots.length) {
         for (let i = 0; i < bundle.externalPublicRoots.length; i += 4096) {
           const batch = bundle.externalPublicRoots.slice(i, i + 4096)
           try {
@@ -4699,10 +4712,10 @@ export class LogApplicationSession {
       for (let at = 0; at < bytes.byteLength || at === 0; at += CHECKPOINT_PART_BYTES) {
         const part = bytes.subarray(at, Math.min(bytes.byteLength, at + CHECKPOINT_PART_BYTES))
         const ref = await this.#contentStore.put(part, {
-          visibility: domainLabel(spec) === 'public' ? 'public' : 'private',
+          visibility: isPublic ? 'public' : 'private',
           mediaType: 'application/vnd.chronolog.checkpoint+cbor',
           // Convergent under the group's key: devices publishing the same checkpoint put the same content
-          ...(domainLabel(spec) === 'public' ? {} : { group: domainLabel(spec), deduplicate: true }),
+          ...(isPublic ? {} : { group: domainLabel(spec!), deduplicate: true }),
         })
         const root = rootOf(ref)
         await this.session.publishContent([root])

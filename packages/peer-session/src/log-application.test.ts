@@ -2383,8 +2383,13 @@ describe('a session served over a message port', () => {
     expect(remote.peers.enabled).toBe(false)
     const leaveRoom = await remote.signals.join('room')
     expect(app.signals.joined()).toContain('room')
+    const ownerHeardPresence = new Promise<void>(resolve => {
+      const stop = app.presence.onChange(() => { if (app.presence.state) { stop(); resolve() } })
+    })
     await remote.presence.set({ name: 'port' })
+    await ownerHeardPresence
     expect(app.presence.state).toEqual({ name: 'port' })
+    expect(remote.presence.state).toEqual({ name: 'port' })
     expect(remote.presence.list()).toEqual(app.presence.list())
     expect(remote.presence.members()).toEqual(app.presence.members())
     leaveRoom()

@@ -2205,6 +2205,7 @@ export class LogSession {
     candidates: readonly { readonly checkpoint: BootCheckpoint; readonly bundle: Uint8Array }[],
     options?: {
       readonly trustedCap?: string
+      readonly trustedClaimers?: ReadonlySet<string>
       /**
        * Domains to start again from the checkpoint though they hold history: ones the service's
        * kept history moved past (`prunedBehind`). The checkpoint must reach past the domain's cursor;
@@ -2475,7 +2476,7 @@ export class LogSession {
       priority,
       run: async fetch => {
         if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
-        const { prefetchVfsDrive, readWasiProcV3Descriptor, wasiProcV3Packages } = await import('@chronolog/materializer/derivation-table')
+        const { prefetchVfsDrive, readWasiProcV3Descriptor, wasiProcV3Packages } = await import(/*! @chronolog-lazy */ '@chronolog/materializer/derivation-table')
         const desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public')
         const tasks: Promise<unknown>[] = []
         const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
@@ -2519,7 +2520,7 @@ export class LogSession {
     if (cas === undefined || h === undefined) return
     this.#idleEnqueue({ key: `program:${h}`, priority: 'programs', run: async fetch => {
       if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
-      const { readWasiProcV3Descriptor } = await import('@chronolog/materializer/derivation-table')
+      const { readWasiProcV3Descriptor } = await import(/*! @chronolog-lazy */ '@chronolog/materializer/derivation-table')
       let desc: Awaited<ReturnType<typeof readWasiProcV3Descriptor>> | null
       try { desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public') } catch { desc = null }
       if (desc !== null) {
@@ -2545,7 +2546,7 @@ export class LogSession {
     if (mp === null) return
     this.#warmedWasiPrograms.add(programRef)
     try {
-      const { warmWasiContinuationProgram } = await import('@chronolog/materializer/derivation-table')
+      const { warmWasiContinuationProgram } = await import(/*! @chronolog-lazy */ '@chronolog/materializer/derivation-table')
       const compiled = await warmWasiContinuationProgram(mp.options.cas, programRef, 'public')
       if (compiled !== null && this.#closing === null) {
         const sb = mp.options.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void }
@@ -4069,6 +4070,8 @@ export class LogSession {
     readonly trustedClaimers?: ReadonlySet<string>
     /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
     readonly checkpoints?: boolean
+    /** Optional hook invoked right after `boot()` answers (before `pullAuthority`) to install an authority checkpoint. */
+    readonly beforeAuthorityCatchUp?: (response: BootResponse) => Promise<void>
     /**
      * Runs once the boot answer is in and lockboxes are open, before the authority is pulled: the
      * place to start empty domains from the answer's checkpoints (`installCheckpoints`), so
@@ -5086,6 +5089,8 @@ export class LogSession {
         return { added, locked: true }
       }
       if (domain === AUTHORITY_DOMAIN) {
+        const base = this.#checkpointBases.get(AUTHORITY_DOMAIN)
+        if (base && e.authorTime <= base.throughMs) continue
         if (this.#isFuture(domain, e.authorTime)) { this.#holdFuture(domain, e); continue }
         authorityFacts.push(e.publicFact!)
         this.#store?.putReceived(e)
@@ -5928,15 +5933,19 @@ export class LogSession {
     const bindings = this.#finalityBindings(AUTHORITY_DOMAIN)
     if (view === null || bindings.length === 0) return null
     const book = this.#anchorBook(AUTHORITY_DOMAIN)
+    const base = this.#checkpointBases.get(AUTHORITY_DOMAIN)
     let facts: HeldFact[] = []
     // Each round is a trial: a refused fact leaving the fold changes the signer sets after it, so
     // only the last round's decisions are applied
     for (let round = 0; round < 8; round++) {
-      facts = [...view.facts()].map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
+      facts = [...view.facts()]
+        .filter(([, fact]) => !(base && (fact.authorTime ?? 0) <= base.throughMs))
+        .map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
       const trial = this.#verifiers.decide(AUTHORITY_DOMAIN, {
         resolve: (name, position) => this.#resolveRegistry(name, position),
         bindings, isAuthority: true, authorityFinal: Number.POSITIVE_INFINITY, held: facts, seed: () => book.evidence(),
         segmentsOf: policy => view.signerSegments(policy.roles, policy.keys), commit: false,
+        ...(base ? { floor: base.throughMs } : {}),
         ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       })
       const refused = new Set([...trial.decisions].filter(([, d]) => d === 'refused').map(([id]) => id))
@@ -5947,7 +5956,10 @@ export class LogSession {
     // Once, after the last round: a trial round's exclusions are not the fold
     this.#settleStartedKeys()
     // Only the fixpoint's cut counts towards the ratchet
-    const result = this.#ratchet(AUTHORITY_DOMAIN, this.#verifiers.commit(AUTHORITY_DOMAIN, facts))
+    const committed = this.#verifiers.commit(AUTHORITY_DOMAIN, facts)
+    const finalThroughMs = base !== undefined && (committed.finalThroughMs === null || committed.finalThroughMs < base.throughMs)
+      ? base.throughMs : committed.finalThroughMs
+    const result = this.#ratchet(AUTHORITY_DOMAIN, { ...committed, finalThroughMs })
     this.#decisions.set(AUTHORITY_DOMAIN, result)
     return result
   }
@@ -5996,7 +6008,9 @@ export class LogSession {
       domain,
       policy,
       finalThroughMs: decided?.finalThroughMs ?? null,
-      finalCount: domain === AUTHORITY_DOMAIN ? [...(decided?.decisions ?? [])].filter(([, d]) => d === 'accepted').length : (this.#checkpointBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0),
+      finalCount: domain === AUTHORITY_DOMAIN
+        ? (this.#checkpointBases.get(AUTHORITY_DOMAIN)?.entryCount ?? 0) + [...(decided?.decisions ?? [])].filter(([, d]) => d === 'accepted').length
+        : (this.#checkpointBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0),
       signers,
       waitingOn: decided?.waitingOn ?? signers,
       refused: [...(decided?.decisions ?? [])].filter(([, d]) => d === 'refused').length,
@@ -6255,7 +6269,7 @@ export class LogSession {
     for (const domain of domains) {
       const slack = this.#settlement(domain)?.slackMs
       if (slack === undefined) continue
-      const base = domain === AUTHORITY_DOMAIN ? undefined : this.#checkpointBases.get(domain)
+      const base = this.#checkpointBases.get(domain)
       const facts = domain === AUTHORITY_DOMAIN ? this.#authorityView?.facts() ?? new Map() : this.#knownFacts.get(domain) ?? new Map()
       for (const [id, f] of facts as Map<string, { readonly authorTime?: number | null }>) {
         const t = f.authorTime ?? 0
@@ -7883,6 +7897,7 @@ export class LogSession {
       ingestEntries: (domain, entries) => this.#ingestEntries(domain, entries),
       pullDomain: (domain, initialPage) => this.#pullDomain(domain, initialPage),
       takeBootDelta: (domain, entries, cursor, from) => this.#takeBootDelta(domain, entries, cursor, from),
+      prewarmAnchors: statements => this.#prewarm(this.#anchorChecks(statements), 'ingest'),
       takeAnchors: statements => this.#takeAnchors(statements),
       anchorStatements: domain => this.anchorStatements(domain),
       authorNow: domain => this.#authorNow(domain),
@@ -7994,6 +8009,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },
       set authorityView(value) { session.#authorityView = value },
+      ensureAuthorityView: (...args) => this.#ensureAuthorityView(...args),
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       withDomainLock: (...args) => this.#withDomainLock(...args),
       verifyForRelease: (...args) => this.#verifyForRelease(...args),
@@ -8142,6 +8158,7 @@ export class LogSession {
       logId: this.logId,
       get genesis() { return session.#genesis },
       set genesis(value) { session.#genesis = value },
+      ensureAuthorityView: (...args) => this.#ensureAuthorityView(...args),
       pseudonymSeeds: this.#pseudonymSeeds,
       groupKeys: this.#groupKeys,
       domainSpecs: this.#domainSpecs,

@@ -60,6 +60,7 @@ const bundled = await build({
   mainFields: ['module', 'main'],
   format: 'esm',
   target: 'es2022',
+  legalComments: 'inline',
   metafile: true,
   absWorkingDir: root,
   external: pureExternals,

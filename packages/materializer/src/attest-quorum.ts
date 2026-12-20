@@ -30,7 +30,7 @@ export interface AttestationQuorum {
 
 const ATTEST_QUORUM: PinnedProgram = {
   code: 'ATTEST_QUORUM', casRef: ATTEST_QUORUM_CAS_REF,
-  embedded: () => import('./attest-quorum-wasm.js').then(m => m.ATTEST_QUORUM_WASM_BASE64),
+  embedded: () => import(/*! @chronolog-lazy */ './attest-quorum-wasm.js').then(m => m.ATTEST_QUORUM_WASM_BASE64),
 }
 
 /**

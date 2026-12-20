@@ -140,7 +140,7 @@ export { UnsupportedReducerRuntimeError } from '@chronolog/materializer'
 
 /** Load a replay-capable SQLite driver through the existing platform loader, or use a supplied static WASM module. */
 export async function createReplaySqliteDriver(wasmModule?: WebAssembly.Module) {
-  const { createSqliteCasDriver } = await import('chronolog-db')
+  const { createSqliteCasDriver } = await import(/*! @chronolog-lazy */ 'chronolog-db')
   return createSqliteCasDriver(wasmModule === undefined ? {} : { wasmModule })
 }
 

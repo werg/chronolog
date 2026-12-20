@@ -27,17 +27,25 @@ export function compareAuthored(a: { readonly t: number; readonly id: string }, 
  * verified when it was taken (a replica's own authority view), so the fold does not check them again.
  */
 /** Internal helper returning the live `AuthorityFoldSession` so `LogAuthorityView.#extend` reuses it. */
-export function foldLogAuthority(genesis: DomainLogGenesis, facts: readonly SignedFact[], atTimeMs?: number, signaturesChecked = false) {
+export function foldLogAuthority(
+  genesis: DomainLogGenesis,
+  facts: readonly SignedFact[],
+  atTimeMs?: number,
+  signaturesChecked = false,
+  base?: { readonly throughMs: number; readonly registers: AuthorityRegisters },
+) {
   const rules = authorityGenesisOf(genesis)
-  let registers = AuthorityRegisters.initial(rules)
+  let registers = base ? base.registers.clone() : AuthorityRegisters.initial(rules)
   // Per-fold incremental engine: O(delta) base updates and O(1) live indexed lookups, snapshot once at the end.
   const fold = new AuthorityFoldSession(rules, registers)
   const placeholder = undefined as unknown as ReferenceResult
-  let latestTimeMs = 0
+  let latestTimeMs = base ? base.throughMs : 0
   const snapshots = new Map<number, AuthorityRegisters>()
+  if (base) snapshots.set(base.throughMs, registers)
   const seen = new Set<string>()
   const rows = facts.map(fact => ({ fact, id: computeFactId(fact), t: fact.authorTime ?? 0 })).sort(compareAuthored)
   for (const { fact, id, t } of rows) {
+    if (base && t <= base.throughMs) continue
     if (atTimeMs !== undefined && t > atTimeMs) break
     if (seen.has(id)) continue
     seen.add(id)

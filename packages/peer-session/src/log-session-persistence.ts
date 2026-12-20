@@ -2,7 +2,8 @@ import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } fro
 import type { StoredLogEntry } from './log-session-types.js'
 import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
+import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogSessionStore } from './log-session-store.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
@@ -29,6 +30,7 @@ export interface LogSessionPersistenceAccess {
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
   genesis: DomainLogGenesis | null
+  ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   readonly domainSpecs: Map<string, DomainRecord>
@@ -82,7 +84,24 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
     for (const [d, b] of loaded.checkpointBases) {
-      if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) { session.checkpointBases.set(d,b); session.startChains(d, b.anchorHeads) }
+      if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) {
+        if (d === AUTHORITY_DOMAIN) {
+          if (!b.authority) { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d); continue }
+          try {
+            const registers = AuthorityRegisters.fromRecord(b.authority.registers)
+            session.ensureAuthorityView(genesis).installBase({
+              throughMs: b.throughMs,
+              entryCount: b.entryCount,
+              registers,
+              ...(b.authority.inlineBodies !== undefined ? { inlineBodies: b.authority.inlineBodies } : {}),
+            })
+          } catch {
+            session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d); continue
+          }
+        }
+        session.checkpointBases.set(d, b)
+        session.startChains(d, b.anchorHeads)
+      }
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
     // Offered to peers as stored: a peer checks the claim and the bundle itself

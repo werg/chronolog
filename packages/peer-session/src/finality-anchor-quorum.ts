@@ -159,7 +159,7 @@ export function anchorQuorumProgram(name: string, ref: string, load: () => Promi
 
 /** `chronolog/finality/anchor-quorum`: the standard registry's `anchor-quorum` entry, its wasm embedded. */
 export const ANCHOR_QUORUM_PROGRAM: AnchorQuorumProgram = anchorQuorumProgram('chronolog/finality/anchor-quorum', ANCHOR_QUORUM_PROGRAM_REF,
-  async () => fromBase64((await import('./finality-verifiers-wasm.generated.js')).ANCHOR_QUORUM_WASM_BASE64))
+  async () => fromBase64((await import(/*! @chronolog-lazy */ './finality-verifiers-wasm.generated.js')).ANCHOR_QUORUM_WASM_BASE64))
 
 /**
  * `decideDomain` as the anchor-quorum program's jet (abi `host-js`): absorbs the evidence into the

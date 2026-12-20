@@ -1,3 +1,5 @@
+import { generateMlKemKeyPair, hpkeOpenBase, hpkeSealBase } from '@chronolog/crypto'
+import { destroySigningPrivateKey, generateSigningKeyPair, signMLDSA65, verifyMLDSA65 } from '@chronolog/protocol'
 import { probeIndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 
 export interface BrowserCapabilityReport {
@@ -13,7 +15,6 @@ export interface BrowserCapabilityReport {
 }
 
 async function mldsa65(): Promise<boolean> {
-  const { generateSigningKeyPair, signMLDSA65, verifyMLDSA65, destroySigningPrivateKey } = await import('@chronolog/protocol')
   try {
     const pair = await generateSigningKeyPair(false)
     try {
@@ -23,7 +24,6 @@ async function mldsa65(): Promise<boolean> {
   } catch { return false }
 }
 async function mlkem(): Promise<boolean> {
-  const { generateMlKemKeyPair, hpkeSealBase, hpkeOpenBase } = await import('@chronolog/crypto')
   try {
     const pair = generateMlKemKeyPair()
     try {

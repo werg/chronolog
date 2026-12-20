@@ -2,7 +2,7 @@ export { openBrowserDevice, type OpenBrowserDeviceOptions } from './browser-devi
 export { requestPersistentStorage, persistentStorageState, wipeBrowserProfile, browserProfileDatabases } from './browser-profile.js'
 export { openWorkerWebRtcConnection } from './worker-transport.js'
 import type { probeBrowserCapabilities as ProbeBrowserCapabilities } from './browser-capabilities.js'
-export async function probeBrowserCapabilities(...args: Parameters<typeof ProbeBrowserCapabilities>) { return (await import('./browser-capabilities.js')).probeBrowserCapabilities(...args) }
+export async function probeBrowserCapabilities(...args: Parameters<typeof ProbeBrowserCapabilities>) { return (await import(/*! @chronolog-lazy */ './browser-capabilities.js')).probeBrowserCapabilities(...args) }
 export {
   serveTabWorkerOwner,
   type TabWorkerOwnedSession,

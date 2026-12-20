@@ -243,9 +243,13 @@ export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
   /** For complete first pages only, the paired entry and statement positions and row counts. */
   readonly completePages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number }>>
+  /** For every first page (complete or partial), the paired entry/statement cursors, counts and continuation flag. */
+  readonly bootPages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number; readonly more: boolean }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
+  /** Where each domain's first page of anchors ended (pass as `pullAfter`'s `anchorsAfter`). */
+  readonly anchorCursors?: Readonly<Record<string, string>>
   /**
    * Anchor statements the service holds, per domain (the authority domain included): the first
    * page. None for a domain offered a checkpoint to a device with no cursor there: it reads them

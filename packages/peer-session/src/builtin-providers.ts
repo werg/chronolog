@@ -67,7 +67,7 @@ export function sqliteProvider(source: SqliteProviderSource = {}): BuiltinProvid
       else if ('load' in source && source.load !== undefined) wasmModule = await source.load(context)
       else if ('url' in source && source.url !== undefined) wasmModule = await fetchWasmModule(source.url, context, 'fetch' in source && source.fetch !== undefined ? source.fetch : fetch)
       context.progress({ phase: 'compiling' })
-      const { createSqliteCasDriver } = await import('chronolog-db')
+      const { createSqliteCasDriver } = await import(/*! @chronolog-lazy */ 'chronolog-db')
       return createSqliteCasDriver(wasmModule === undefined ? {} : { wasmModule })
     },
   }

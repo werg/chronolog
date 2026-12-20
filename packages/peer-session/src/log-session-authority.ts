@@ -16,6 +16,8 @@ export interface LogSessionAuthorityAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
   takeBootDelta(domain: string, entries: readonly StoredLogEntry[], cursor: string, from: 'cursor' | LogCheckpoint | null): Promise<void>
+  /** Prewarm ML-DSA-65 verification of anchor statements in parallel before taking them. */
+  prewarmAnchors(statements: readonly AnchorStatement[]): Promise<void>
   /** Take statements into their books without folding; returns the domains that took any. */
   takeAnchors(statements: readonly AnchorStatement[]): Set<string>
   anchorStatements(domain: string): readonly AnchorStatement[]
@@ -114,6 +116,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
   readonly checkpoints?: boolean
   /**
+   * Optional hook invoked right after `boot()` answers (before `pullAuthority`) so the caller can
+   * fetch and install an offered `authority` checkpoint (`response.bestCheckpoints.authority`).
+   */
+  readonly beforeAuthorityCatchUp?: (response: BootResponse) => Promise<void>
+  /**
    * Runs once the boot answer is in and lockboxes are open, before the authority is pulled: the
    * place to start empty domains from the answer's checkpoints (`installCheckpoints`), so
    * neither the authority nor the domains are replayed from the genesis. It may go on installing
@@ -158,35 +165,54 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   if (Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
 
     if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
-    // Statements first (no fold yet): the entries below are decided against them
+    // Prewarm anchor signatures in parallel before taking them (no fold yet): entries below are decided against them
+    const allBootAnchors = Object.values(response.anchors ?? {}).flat()
+    if (allBootAnchors.length > 0) await session.prewarmAnchors(allBootAnchors)
     for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
     await repairServiceAnchors(session, response)
+    // Install an offered authority checkpoint before pulling authority so cold readers skip historical
+    // release/rebind entries and anchors in O(1). If absent or refused, full authority pull runs below.
+    if (options?.checkpoints !== false && response.bestCheckpoints[AUTHORITY_DOMAIN] != null) {
+      await options?.beforeAuthorityCatchUp?.(response)
+    }
     // An empty public domain offered a checkpoint gets its programs from the bundle (its working
     // set): bind it once the checkpoint is checked and installed, not from the service before. A
     // refused or unreadable bundle changes nothing: the bindings then fetch what they lack as before
-    // Only a complete first page answers the initial pull. Older services,
-    // a retained cursor, partial pages and checkpoint cuts still need a pull.
-    // If a transport truncated the advertised pages, discard the entire optimization.
-    // Never advance a delta cursor past rows we did not receive.
-    const intact = Object.entries(response.completePages ?? {}).every(([domain, page]) =>
+    // A verified first page (complete OR partial via `bootPages`) avoids re-downloading page 1 entries
+    // and anchors on `pullAfter`. If a transport truncated the advertised pages, discard the optimization.
+    const completeIntact = Object.entries(response.completePages ?? {}).every(([domain, page]) =>
       page?.next === response.cursors?.[domain] && page?.entries === response.deltaEntries[domain]?.length &&
       page?.anchors === response.anchors?.[domain]?.length && typeof page?.nextAnchors === 'string')
+    const bootPagesIntact = Object.entries(response.bootPages ?? {}).every(([domain, page]) =>
+      page?.next === response.cursors?.[domain] && page?.entries === response.deltaEntries[domain]?.length &&
+      page?.anchors === response.anchors?.[domain]?.length && typeof page?.nextAnchors === 'string' && typeof page?.more === 'boolean')
+    const intact = completeIntact && bootPagesIntact
     const firstPage = (domain: string): PullAfterResponse | undefined => {
       if (!intact) return undefined
-      const next = response.cursors?.[domain], nextAnchors = response.completePages?.[domain]?.nextAnchors
+      const meta = response.bootPages?.[domain] ?? (response.completePages?.[domain] ? { ...response.completePages[domain], more: false } : undefined)
+      const next = response.cursors?.[domain], nextAnchors = meta?.nextAnchors
       const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain]
       if (cursors[domain] !== undefined || session.serviceCursors.has(domain) || response.bestCheckpoints[domain] !== null ||
-        typeof next !== 'string' || typeof nextAnchors !== 'string' || !entries || !anchors) return undefined
-      return { entries, anchors, next, nextAnchors, more: false }
+        meta === undefined || typeof next !== 'string' || typeof nextAnchors !== 'string' || !entries || !anchors) return undefined
+      // Anchors from `response.anchors[domain]` were already verified and taken above; pass `[]` so
+      // `#pullDomain` advances `anchorCursors` to `nextAnchors` without verifying them twice.
+      return { entries, anchors: [], next, nextAnchors, more: meta.more }
     }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
-      ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => cp?.bundle !== undefined &&
+      ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => domain !== AUTHORITY_DOMAIN && cp?.bundle !== undefined &&
         domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
     try {
-      const page = firstPage(AUTHORITY_DOMAIN)
-      await session.pullAuthority(page ? { from: { entries: '', anchors: '' }, page } : undefined)
+      const authCp = response.bestCheckpoints[AUTHORITY_DOMAIN] ?? null
+      const authCursor = response.cursors?.[AUTHORITY_DOMAIN]
+      if (intact && authCp !== null && authCursor !== undefined && cursors[AUTHORITY_DOMAIN] === undefined) {
+        await session.takeBootDelta(AUTHORITY_DOMAIN, response.deltaEntries[AUTHORITY_DOMAIN] ?? [], authCursor, authCp)
+        await session.pullAuthority()
+      } else {
+        const page = firstPage(AUTHORITY_DOMAIN)
+        await session.pullAuthority(page ? { from: { entries: '', anchors: '' }, page } : undefined)
+      }
     } catch (err) {
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
       throw err
