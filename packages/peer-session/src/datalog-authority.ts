@@ -2589,17 +2589,25 @@ export function deviceSubjectOf(deviceHex: string): string {
   return s
 }
 
-/** Topic to domain, from the genesis's domain records (a topic no record lists is the default domain's). */
+/**
+ * Topic to domain, from the genesis's domain records. A topic no record lists is the application's
+ * default domain's: the first record marked default, else the first application domain, as the
+ * session picks it (never the authority domain, whose record a genesis also marks default).
+ */
 const TOPIC_DOMAINS = new WeakMap<object, (topic: string) => string | undefined>()
 function topicDomainsOf(genesis: Pick<AuthorityGenesis, 'domains'>): (topic: string) => string | undefined {
   let f = TOPIC_DOMAINS.get(genesis)
   if (f === undefined) {
     const byTopic = new Map<string, string>()
-    let fallback: string | undefined
+    let first: string | undefined
+    let marked: string | undefined
     for (const d of genesis.domains ?? []) {
       for (const t of d.topics) byTopic.set(t, d.domain)
-      if (d.isDefaultDomain) fallback = d.domain
+      if (d.domain === AUTHORITY_DOMAIN) continue
+      first ??= d.domain
+      if (d.isDefaultDomain) marked ??= d.domain
     }
+    const fallback = marked ?? first
     f = topic => byTopic.get(topic) ?? fallback
     TOPIC_DOMAINS.set(genesis, f)
   }

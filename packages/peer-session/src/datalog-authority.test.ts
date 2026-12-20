@@ -39,6 +39,8 @@ import {
 import { MAX_RECOVERY_REQUESTS, RECOVERY_REQUEST_TTL_MS, delegationViewChanges, delegationViewEntries, delegationViewRoot, groupAdmits, keyFingerprint, MAX_JOIN_REQUESTS_PER_ACCOUNT, MAX_PROPOSALS_PER_ACCOUNT, parseQuorum, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signHostRequest } from './datalog-authority.js'
 import type { AuthorityAssertion, AuthorityGenesis, DelegationGrant, DelegationViewChanges, HostRequestAction, QuorumConfig, SourceGenesis } from './datalog-authority.js'
 import { programRef } from './program-bodies.js'
+import { domainRecordOf } from './domain-records.js'
+import { authorityRecordOf } from './log-session-genesis.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
@@ -304,6 +306,18 @@ describe('authority as signed facts', () => {
     expect(s.submit(s.owner, [name('Owner')], 3_000).ok).toBe(true)
     expect(s.regs().staleGroups.has(G)).toBe(false)
     expectReplayAgrees(s)
+  })
+
+  it('puts a topic no record lists in the first application domain when none is marked default, never the authority domain', () => {
+    const a = domainRecordOf({ domain: 'a', topics: ['x'] })
+    const b = domainRecordOf({ domain: 'b', topics: ['y'] })
+    // A log's authority genesis lists the authority record first, marked default
+    const s = setup({ domains: [authorityRecordOf({ authorityFinality: a.finality }), a, b] })
+    const writer = createLogIdentity()
+    expect(s.submit(s.owner, admitAs(writer.publicKeyHex, 'writer')).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'target_policy', target: 'domain:a', inherit: false }]).ok).toBe(true)
+    // `misc` is the session's: written to `a`, so `a`'s cut holds the page grant back from it
+    expect([s.can(writer, 'write', 'topic:misc'), s.can(writer, 'write', 'topic:x'), s.can(writer, 'write', 'topic:y')]).toEqual([false, false, true])
   })
 
   it('self-admits with a fresh trusted attestation; the page\'s grants, not the device, decide what it holds', () => {

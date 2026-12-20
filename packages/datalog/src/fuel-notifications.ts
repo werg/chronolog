@@ -1,7 +1,8 @@
 /**
- * The log service's intake program (REDESIGN.md §5.1, §9.2): fuel budgets and quotas, tumbling
- * ingress rate windows, and the `notify` capability with bad_notice K-confirmation revocation.
- * Host intake data, not authority: the page's authority is the standard rule set
+ * An engine workload shaped like host intake: fuel budgets and quotas,
+ * tumbling ingress rate windows, and a `notify` capability with bad_notice K-confirmation
+ * revocation. Engine tests, the differential suites and benchmarks evaluate it; no log service or
+ * session runs it, and it is not authority: a page's authority is the standard rule set
  * (`STANDARD_AUTHORITY_RULES`, docs/AUTHORITY_MODEL.md).
  */
 export const FUEL_AND_NOTIFICATIONS_RULES = `

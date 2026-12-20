@@ -542,5 +542,13 @@
     "replace": "ruled.some(a => NARROWING.has(a.relation))",
     "suite": "packages/peer-session/src/datalog-authority.test.ts",
     "test": "marks a key group stale at the first fact past a reader's grant expiry, and its next epoch clears it"
+  },
+  {
+    "id": "authority-unlisted-topic-in-authority-domain",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "      if (d.domain === AUTHORITY_DOMAIN) continue\n      first ??= d.domain",
+    "replace": "      first ??= d.domain",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "puts a topic no record lists in the first application domain when none is marked default, never the authority domain"
   }
 ]
