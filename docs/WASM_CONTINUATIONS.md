@@ -359,8 +359,7 @@ capability may cache completed tail verification, with its seed and trust policy
 deserializing a checkpoint alone must not mint such evidence. Independently verified ancestry
 remains a separate claim with its existing verification requirements. Resource closure and
 retention remain explicit through fetch, verification and adoption. See the
-[page-log checkpoint policy](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them), the
-separate [TopicKernel snapshot contract](CRDT_CONTRACT.md),
+[page-log checkpoint policy](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them)
 and [derivations](DERIVATIONS.md).
 
 Such internal quanta can be off-log view computations. They need no new fact merely because a

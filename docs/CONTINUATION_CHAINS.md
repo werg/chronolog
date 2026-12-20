@@ -254,7 +254,7 @@ The round is bounded to 1,024 discovered chains and 256 transitions. An executio
 host can repeatedly call it without receiving another log operation. A host
 reconstructs those obligations from accepted application definitions and seeds
 after restart. This helper supplies fair bounded rounds, not a durable registry,
-background daemon or permission to create application state outside `TopicKernel`.
+background daemon or permission to create application state outside the page log's domain fold.
 
 A finite-prefix view and its intention references carry no external effect
 authority. Application adoption still checks its revision, predecessor and

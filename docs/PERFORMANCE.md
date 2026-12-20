@@ -132,8 +132,8 @@ Now:
   *and* in text (`VIEW_INLINE_SIZE`, `VIEW_FILL_INLINE_SIZE`, measured by `jsonShape(v).size`), so
   filling a map of PQ member records or ML-KEM-768 lockboxes (~2.4 K hex each) sends keys and links,
   not every entry's ciphertext.
-- **Host-side constants**: `$reducers` is validated once per state object (not per op), `$seals`
-  comparisons use the memoized Merkle hash, and canonical CBOR encodes ASCII text and small heads
+- **Host-side constants**: `$reducers` is validated once per state object (not per op), and
+  canonical CBOR encodes ASCII text and small heads
   without TextEncoder/BigInt round trips.
 
 Median per-op merge time (Node 22, load ≈ 3; `bench/results/admission-{before,after}.json`):

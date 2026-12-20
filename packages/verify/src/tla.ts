@@ -381,8 +381,8 @@ export function jsonToTlaLiteral(value: JsonValue): string {
  * deterministic trace-driver module (`EXTENDS <specModule>`) that steps through every recorded
  * state and verifies `Init` on step 0 and `Next` (or stuttering) on every transition!
  *
- * NOTE: `tla-trace` is strictly diagnostic / DST conformance evidence—never eligible to gate
- * `$seals.specs` upgrades.
+ * NOTE: `tla-trace` is strictly diagnostic / DST conformance evidence, never enough on its own to
+ * accept an upgrade.
  */
 export async function runTlaTraceValidation(options: {
   readonly specModuleName: string

@@ -177,8 +177,8 @@ arbitrary state. The snapshot can be encrypted separately for its recipient.
 This proves a complete records-TOPIC state snapshot. It is NOT a native Chronolog
 execution checkpoint: it does not include execution receipts, control state,
 idempotency maps or group partitions required for continued kernel execution.
-Do not pass it off as an independently verified `chronolog-exec/v4` root or bypass
-ordinary snapshot admission. Full arbitrary QuickJS/SQLite snapshot correctness
+Do not pass it off as a page-log checkpoint (whose claimer, cut and state root a
+reader checks) or bypass checkpoint verification. Full arbitrary QuickJS/SQLite snapshot correctness
 is not implemented by this profile.
 
 ## 7. Privacy and encryption

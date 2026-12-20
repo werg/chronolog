@@ -373,7 +373,7 @@ downstream log instantiates locally against its own exact pre-migration state ro
 Chronolog’s authority domain is public (visible to blind hosts and all readers). Putting decrypted
 entries, key names, Prolly proofs, or migration instructions from a private org Release Channel Log
 into public authority facts would leak private org metadata. Private channels therefore enforce a
-strict two-way partition boundary matching Chronolog’s existing private-domain and `$seals` rules:
+strict two-way partition boundary matching Chronolog’s existing private-domain rules:
 
 | Boundary | Public channel → public/private target | Private org channel → private target domain |
 | --- | --- | --- |

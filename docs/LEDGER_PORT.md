@@ -103,12 +103,12 @@ The upstream v3 header carries notary fields (`notaryClaim`, `authorityThroughMs
 | `records/src/cas-errors.ts` (`CasMissingNodeError`, `hydrateCasRead`) split out of `cas-map.ts` | port | Lands just before the CR-1 deletion. |
 | `LogApplicationSpace` | refuse | ApplicationSpace must go. Callers use the log session directly. |
 
-### Uncommitted CR-1 deletion (task-859 working tree)
+### CR-1 deletion (landed in eb972c8e)
 
-Main still has `TopicKernel` (96 files), `CasMap`, `SettlementAdmission`, `ApplicationSession`,
-`consensus-driver.ts` and the `protocols/` crate. The deletion is wanted and is redone on main. The
-working-tree diff is a guide only, because 85 commits changed those files. Its own new modules are
-reviewed on their merits:
+`TopicKernel`, `CasMap`, `SettlementAdmission`, `ApplicationSession` and `consensus-driver.ts` are
+gone from main: page logs (`LogSession`, `LogApplicationSession`, `DomainFoldEngine`) are the only
+application path, and `protocols/` stays as settled-sequence drivers. The task-859 working tree was a
+guide only; its own new modules were reviewed on their merits:
 
 - `domain-settlement.ts` and the `consensus-driver.ts` rewrite port the driver onto a log domain.
   That is a parallel settlement path beside anchors, and it is not ported.

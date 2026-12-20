@@ -133,9 +133,9 @@ Every package below is built as a standalone, zero-native-build ESM package with
 | `@chronolog/records` | Yes (`./native` is Node) | Merkle-DAG `ContentAddressedStore`, `MemoryBytesStore`, `NativeBytesStore` (`node:sqlite`), `IndexedDbBytesStore`, CAS maps/blobs/trees/packages, framed channels. |
 | `@chronolog/prolly` | Yes | History-independent Prolly Merkle search trees with O(Δ) diffs and compact inclusion/absence proofs (`./proof`). |
 | `@chronolog/datalog` | Yes | Biscuit-style stratifiable Datalog authority, SQL/DBSP evaluator, and all 7 presets. |
-| `@chronolog/kernel` | Yes | Height-stratified settlement clocks, sovereign 3-layer fuel, and content-intrinsic Negentropy reconciliation. |
+| `@chronolog/kernel` | Yes | The page-log domain fold (`DomainFoldEngine`), sovereign 3-layer fuel, compute pool, and content-intrinsic Negentropy reconciliation. |
 | `chronolog-db` | Yes | Deterministic Merkle-paged SQLite + FTS5 + `sqlite-vec` WebAssembly database over CAS. |
-| `@chronolog/materializer` | Yes | Standalone `TopicKernel`, `QuickJsSandbox`, `WasmSandbox`, standard modules, and derivation evaluator for custom runtimes. Ships the Raft (`raft-rs`) and BFT (Malachite) step reactor as `./engine.wasm`, read and compiled only by `createWasiProtocolEngine` (`./protocol-wasi`). |
+| `@chronolog/materializer` | Yes | `QuickJsSandbox`, `WasmSandbox`, reducer hosts, `DerivationTable`, standard modules, and derivation evaluator for custom runtimes. Ships the Raft (`raft-rs`) and BFT (Malachite) step reactor as `./engine.wasm`, read and compiled only by `createWasiProtocolEngine` (`./protocol-wasi`). |
 | `@chronolog/derivations` | Yes | Verifiable derivation claims, challenges, sanctions, and clean-fork SQLite-CAS reconstruction. |
 
 ---
@@ -146,4 +146,4 @@ Every package below is built as a standalone, zero-native-build ESM package with
 - **Transport** — Expose a `LogService` with `createLogServiceHandler` and use `connectLogService` from `@chronolog/peer-session/mirror` for the remote host. See the [session guide](../packages/peer-session/README.md).
 - **Custom governance:** a page log's permissions are a Datalog rule set (`authority_rules`) it may replace, and standard programs (`chronolog/builders`, `chronolog/publications`, ...) are pinned on-log modules, not hardcoded rules. Bind your own, and freeze selected rules permanently with `seal` facts ([templates](TEMPLATES.md#freeze-a-binding)).
 - **Mirrors** — Use `createCasMirrorHandler` from `@chronolog/peer-session/mirror` for public content. Restrict which release trees it can serve. Keep private group keys on authorized devices.
-- **Custom runtime without `LogApplicationSession`:** Install `@chronolog/materializer`, `@chronolog/records`, and `chronolog-db` (or `@chronolog/prolly` + `@chronolog/datalog` + `@chronolog/kernel`) directly and wire your own session shell over `TopicKernel` or `LogService`.
+- **Custom runtime without `LogApplicationSession`:** Install `@chronolog/materializer`, `@chronolog/records`, and `chronolog-db` (or `@chronolog/prolly` + `@chronolog/datalog` + `@chronolog/kernel`) directly and wire your own session shell over `DomainFoldEngine` (`@chronolog/kernel`) or `LogService`.
