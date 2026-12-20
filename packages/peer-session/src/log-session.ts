@@ -4260,24 +4260,45 @@ export class LogSession {
           const host = this.host
           // One tree a run reads whole (a package): pages can show it streaming in
           const shown = trees.length === 1 && this.#contentProgress.active ? new ContentReadProgress(this.#contentProgress, trees) : null
-          let loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
-            scratch?.signal.throwIfAborted()
-            const answer = await host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true })
-            scratch?.signal.throwIfAborted()
-            return answer
-          }, 'tree', {
-            closure: true,
-            onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
-              if (fetched) {
-                this.#hostHolds.add(h)
-                for (const link of links) this.#hostHolds.add(link)
+          let loaded = false
+          const remainingTrees: string[] = []
+          if (cas && host && host.fetchBlob !== undefined && trees.length <= 4) {
+            for (const treeRoot of trees) {
+              const packed = await this.#tryFetchPackInto(cas, host, treeRoot, shown, scratch ? { signal: scratch.signal } : undefined)
+              if (packed !== null && packed.complete) {
+                const completeTrees = this.#completeTreesFor(cas)
+                completeTrees.delete(treeRoot)
+                completeTrees.add(treeRoot)
+                continue
               }
-              shown?.node(h, bytes, links, fetched)
-            },
-            ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
-          }).then(() => true, () => false) : false
+              // Streamed partial packs already persisted their verified prefix into `cas`;
+              // `fetchBoundedContent` skips cached nodes and finishes only the missing frontier.
+              remainingTrees.push(treeRoot)
+            }
+            loaded = remainingTrees.length === 0
+          } else {
+            remainingTrees.push(...trees)
+          }
+          if (!loaded && cas && host && remainingTrees.length > 0) {
+            loaded = await fetchBoundedContent(cas, remainingTrees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
+              scratch?.signal.throwIfAborted()
+              const answer = await host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true })
+              scratch?.signal.throwIfAborted()
+              return answer
+            }, 'tree', {
+              closure: true,
+              onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
+                if (fetched) {
+                  this.#hostHolds.add(h)
+                  for (const link of links) this.#hostHolds.add(link)
+                }
+                shown?.node(h, bytes, links, fetched)
+              },
+              ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
+            }).then(() => true, () => false)
+          }
           if (!loaded && cas && host && this.#hasContentFallback()) {
-            loaded = await this.#fetchNodesInto(cas, host, trees, shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)
+            loaded = await this.#fetchNodesInto(cas, host, remainingTrees, shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)
           }
           shown?.flush(true, loaded)
           scratch?.signal.throwIfAborted()

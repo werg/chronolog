@@ -368,6 +368,8 @@ interface StreamedMemoryEntry {
   readonly bytes: Uint8Array
   readonly pageSize: number
   readonly leafPages: ReadonlyMap<string, number>
+  readonly structureNodes?: readonly { readonly hash: string; readonly encoded: Uint8Array }[]
+  readonly allHashes?: readonly string[]
 }
 
 const MAX_STREAMED_MEMORY_IMAGES = 2
@@ -381,6 +383,8 @@ function rememberStreamedMemory(
   bytes: Uint8Array,
   leafPages?: readonly (readonly [string, number])[] | ReadonlyMap<string, number>,
   pageSize: number = CHECKPOINT_PAGE_SIZE,
+  structureNodes?: readonly { readonly hash: string; readonly encoded: Uint8Array }[],
+  allHashes?: readonly string[],
 ): StreamedMemoryEntry {
   const existing = streamedMemoryImages.get(rootHash)
   if (existing !== undefined) {
@@ -392,7 +396,15 @@ function rememberStreamedMemory(
     : leafPages !== undefined
       ? new Map(leafPages)
       : existing?.leafPages ?? new Map<string, number>()
-  const entry: StreamedMemoryEntry = { bytes, pageSize, leafPages: map }
+  const keptStructure = structureNodes ?? existing?.structureNodes
+  const keptAllHashes = allHashes ?? existing?.allHashes
+  const entry: StreamedMemoryEntry = {
+    bytes,
+    pageSize,
+    leafPages: map,
+    ...(keptStructure !== undefined ? { structureNodes: keptStructure } : {}),
+    ...(keptAllHashes !== undefined ? { allHashes: keptAllHashes } : {}),
+  }
   if (bytes.byteLength === 0 || bytes.byteLength > MAX_STREAMED_MEMORY_TOTAL_BYTES) return entry
   streamedMemoryImages.set(rootHash, entry)
   streamedMemoryTotalBytes += bytes.byteLength
@@ -617,7 +629,18 @@ export async function warmMerkleMemoryFromStream(
   }
   const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const cached = streamedMemoryImages.get(rootHash)
-  if (cached !== undefined && (expectedBytes === undefined || cached.bytes.byteLength === expectedBytes) && (await cas.get(rootHash, readPart)) !== null) {
+  if (cached !== undefined && (expectedBytes === undefined || cached.bytes.byteLength === expectedBytes)) {
+    if ((await cas.get(rootHash, readPart)) === null) {
+      if (cached.structureNodes !== undefined) {
+        await cas.putManyVerified(cached.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+        if (cached.allHashes !== undefined) options?.onHostHolds?.(cached.allHashes)
+      } else {
+        const tree = await reconstructMerklePageTree(cached.bytes, CHECKPOINT_PAGE_SIZE)
+        if (tree.rootHash !== rootHash) throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+        await cas.putManyVerified(tree.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+        options?.onHostHolds?.(tree.allHashes)
+      }
+    }
     return { rootHash, bytes: cached.bytes, leafPages: [...cached.leafPages.entries()] }
   }
   let tracked = streamedMemoryInflight.get(rootHash)
@@ -653,7 +676,14 @@ export async function warmMerkleMemoryFromStream(
       }
       await cas.putManyVerified(tree.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
       options?.onHostHolds?.(tree.allHashes)
-      return rememberStreamedMemory(rootHash, bytes, tree.leafPages, CHECKPOINT_PAGE_SIZE)
+      return rememberStreamedMemory(
+        rootHash,
+        bytes,
+        tree.leafPages,
+        CHECKPOINT_PAGE_SIZE,
+        tree.structureNodes.map(node => ({ hash: node.hash, encoded: node.encoded })),
+        tree.allHashes,
+      )
     })()
     const cleanup = (): void => {
       if (streamedMemoryInflight.get(rootHash) === streamTask) streamedMemoryInflight.delete(rootHash)
@@ -666,10 +696,15 @@ export async function warmMerkleMemoryFromStream(
   if (entry === null) return null
   // Ensure the caller's CAS (e.g. a branch overlay) also holds the lightweight structure root if it joined an inflight task.
   if ((await cas.get(rootHash, readPart)) === null) {
-    const tree = await reconstructMerklePageTree(entry.bytes, CHECKPOINT_PAGE_SIZE)
-    if (tree.rootHash !== rootHash) throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
-    await cas.putManyVerified(tree.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
-    options?.onHostHolds?.(tree.allHashes)
+    if (entry.structureNodes !== undefined) {
+      await cas.putManyVerified(entry.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+      if (entry.allHashes !== undefined) options?.onHostHolds?.(entry.allHashes)
+    } else {
+      const tree = await reconstructMerklePageTree(entry.bytes, CHECKPOINT_PAGE_SIZE)
+      if (tree.rootHash !== rootHash) throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+      await cas.putManyVerified(tree.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+      options?.onHostHolds?.(tree.allHashes)
+    }
   }
   return { rootHash, bytes: entry.bytes, leafPages: [...entry.leafPages.entries()] }
 }
