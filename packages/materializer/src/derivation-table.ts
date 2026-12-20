@@ -28,7 +28,7 @@ export {
 } from './program-builds.js'
 export { prefetchVfsDrive } from './wasi-proc-v3-vfs.js'
 export { readWasiProcV3Descriptor, wasiProcV3Packages } from './wasi-proc-v3.js'
-export { warmWasiContinuationProgram } from './wasi-proc-v3-quantum.js'
+export { clearWarmContinuationInstances, warmWasiContinuationProgram } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
 import { WASM_LINKED_HOST_CHECKPOINT_FORMAT, WASM_MERKLE_CHECKPOINT_FORMAT } from './wasi-proc-v3-quantum.js'

@@ -35,7 +35,7 @@ export const IDLE_PRIORITIES = ['active', 'explicit', 'advice', 'image', 'progra
 export type IdlePriority = typeof IDLE_PRIORITIES[number]
 
 /** How a job fetches: nodes by hash, with what they link unless `links` is false. Throws once preempted. */
-export type IdleFetch = (hashes: readonly string[], options?: { readonly links?: false }) => Promise<void>
+export type IdleFetch = (hashes: readonly string[], options?: { readonly links?: false; readonly closure?: false | 'adaptive' }) => Promise<void>
 
 export interface IdleJob {
   /** One job per key: enqueuing a key already queued keeps the first (and the higher priority). */
@@ -61,7 +61,7 @@ export interface IdleHandle {
 export interface IdlePrefetcherOptions {
   readonly onError?: (error: unknown) => void
   /** The underlying fetch: stops between requests once `signal` aborts; reports the plain bytes of what it stored. */
-  readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly priority: IdlePriority; readonly signal: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
+  readonly fetch: (hashes: readonly string[], options: { readonly links?: false; readonly closure?: false | 'adaptive'; readonly priority: IdlePriority; readonly signal: AbortSignal; readonly onBytes: (bytes: number) => void }) => Promise<unknown>
   /** Whether anything else is going on that should hold back a job of `priority`. */
   readonly busy: (priority: IdlePriority) => boolean
   /** Whether the user asks to save data (read at every step and request): no speculative job runs then. */
@@ -257,6 +257,7 @@ export class IdlePrefetcher {
       if (this.#options.busy(job.priority)) { controller.abort(new IdleStop('preempted')); this.#options.onPreempt?.(); throw signal.reason }
       await this.#options.fetch(hashes, {
         ...(options.links === false ? { links: false } : {}),
+        ...(options.closure !== undefined ? { closure: options.closure } : {}),
         priority: job.priority,
         signal,
         onBytes: bytes => {

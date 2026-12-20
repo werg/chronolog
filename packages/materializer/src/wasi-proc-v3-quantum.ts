@@ -36,6 +36,8 @@ import {
 import { ChronologFs } from './wasi-chronolog-fs.js'
 import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
+  clearWarmContinuationInstances,
+  freezeContinuationProgram,
   precompileWasmContinuation,
   residentBytes,
   residentDataView,
@@ -75,6 +77,7 @@ import {
  *   deterministic inbox events/signals, and cooperative `await_input` suspension across facts!).
  */
 
+export { clearWarmContinuationInstances }
 export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program/v2' as const
 /**
  * A program's entries table is its own blob, which the manifest names (`entriesRef`) and links: a
@@ -342,6 +345,7 @@ function readProgram(cas: ContentAddressedStore, programRef: string, partition: 
 }
 
 function keepProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition | 'any', program: WasmContinuationProgram): WasmContinuationProgram {
+  freezeContinuationProgram(program)
   let programs = readPrograms.get(cas)
   if (programs === undefined) readPrograms.set(cas, programs = new Map<string, WasmContinuationProgram>())
   programs.set(`${partition}:${programRef}`, program)
@@ -3152,8 +3156,11 @@ async function runQuantum(
   let prevWasiState: StoredWasiHostState | undefined
   let prevTmp: ProcTmp | undefined
 
-  if (typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)) {
-    const ckptHash = parseCasRef(quantum.checkpointRoot)
+  const prevCheckpointKey = typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)
+    ? quantum.checkpointRoot
+    : undefined
+  if (prevCheckpointKey !== undefined) {
+    const ckptHash = parseCasRef(prevCheckpointKey)
     const ckptNode = await cas.get(ckptHash, readPart)
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
     const ckpt = JSON.parse(decodeUtf8(ckptNode.bytes)) as Partial<StoredMerkleCheckpoint>
@@ -3334,6 +3341,7 @@ async function runQuantum(
   }
 
   let res: Awaited<ReturnType<typeof runContinuationParts>>
+  const useWarmCache = resident && options.memory !== 'eager'
   try {
     res = await runContinuationParts(
       program,
@@ -3343,6 +3351,8 @@ async function runQuantum(
         fuelPolicy,
         maxFuel,
         quantumFuel,
+        ...(useWarmCache ? { borrowMemory: true } : {}),
+        ...(useWarmCache && prevCheckpointKey !== undefined ? { warmCheckpointKey: prevCheckpointKey } : {}),
         ...(lazyMemory !== undefined ? { lazyMemory } : {}),
         ...(wasiHost !== null ? {
           extraImports: wasiHost.imports,
@@ -3526,6 +3536,7 @@ async function runQuantum(
       usage,
     }
     options.onQuantumObservations?.(observed)
+    res.parkWarmInstance?.(casRef(ckptHash))
     return {
       output: output as unknown as JsonValue,
       reads,

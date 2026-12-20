@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCounters, type CborValue } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
@@ -12,6 +12,7 @@ import { parseMachineHotPages } from './machine-hot-pages.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
 import {
+  clearWarmContinuationInstances,
   runWasmContinuationQuantum, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_SPECULATION_PAGES, WASM_CONTINUATION_TRANSFORM, WasmContinuationPagesMissingError,
   type ContinuationResidency, type LazyContinuationMemory, type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
@@ -544,5 +545,45 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     expect(sizes).toEqual([(JSON.parse(new TextDecoder().decode(checkpoint.bytes)) as { memoryBytes: number }).memoryBytes])
     expect(sizes[0]).toBeGreaterThanOrEqual(at(IMAGE_PAGES))
     expect(reported.advised).toEqual([])
+  })
+
+  it('warm instance reuse produces bit-identical checkpoints, memory roots, working sets, and fuel to cold-lazy and eager resumes, and discards on clear/failure', async () => {
+    clearWarmContinuationInstances()
+    const beforeHits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    const s = await setup('io', true)
+    const warm2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    const ckpt2 = warm2.output.checkpointRoot as string
+    const warm3 = await s.run(s.cas, { checkpointRoot: ckpt2, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'lazy')
+    const afterHits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    expect(afterHits - beforeHits).toBe(2)
+
+    // Compare against cold-lazy (clearing warm cache before every phase) and eager resumes.
+    clearWarmContinuationInstances()
+    const cold2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    clearWarmContinuationInstances()
+    const cold3 = await s.run(s.cas, { checkpointRoot: cold2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'lazy')
+
+    const eager2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    const eager3 = await s.run(s.cas, { checkpointRoot: eager2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
+
+    expect(warm2.output).toEqual(cold2.output)
+    expect(warm3.output).toEqual(cold3.output)
+    expect(warm2.output).toEqual(eager2.output)
+    expect(warm3.output).toEqual(eager3.output)
+    // Working-set hot-pages advice must match cold lazy exactly (never inflating to all resident pages).
+    expect(warm2.workingSet).toEqual(cold2.workingSet)
+    expect(warm3.workingSet).toEqual(cold3.workingSet)
+
+    // Move semantics: two consecutive runs from the same checkpoint only hit the cache once (no shared aliasing).
+    clearWarmContinuationInstances()
+    const sMove = await setup('io', true) // parks sMove.checkpoint
+    const hitsBeforeMove = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    const missesBeforeMove = perfCounters()['wasm-continuation.warm-instance-miss'] ?? 0
+    const m1 = await sMove.run(sMove.cas, { checkpointRoot: sMove.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    const m2 = await sMove.run(sMove.cas, { checkpointRoot: sMove.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    expect((perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0) - hitsBeforeMove).toBe(1)
+    expect((perfCounters()['wasm-continuation.warm-instance-miss'] ?? 0) - missesBeforeMove).toBe(1)
+    expect(m1.output).toEqual(m2.output)
+    clearWarmContinuationInstances()
   })
 })

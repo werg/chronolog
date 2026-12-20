@@ -1873,6 +1873,9 @@ export class LogSession {
     }
     this.#deferredFoldDomains.clear()
     this.#completePublicTrees = new WeakMap()
+    if (this.#derivations !== null) {
+      this.#derivations.clearWarmContinuationInstances?.()
+    }
     this.#closing = (async () => {
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
@@ -2487,6 +2490,8 @@ export class LogSession {
    */
   prefetchWasiDescriptor(target: {
     readonly descriptorRef: string
+    readonly checkpointRoot?: string | null
+    readonly ramRoot?: string | null
     readonly driveRoot?: string | null
     readonly driveDirs?: readonly string[]
     readonly priority?: 'idle' | 'explicit' | 'active'
@@ -2499,10 +2504,16 @@ export class LogSession {
     const driveHash = typeof target.driveRoot === 'string'
       ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.driveRoot)?.[1] ?? null)
       : null
+    const ckptHash = typeof target.checkpointRoot === 'string'
+      ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.checkpointRoot)?.[1] ?? null)
+      : null
+    const ramHash = typeof target.ramRoot === 'string'
+      ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.ramRoot)?.[1] ?? null)
+      : null
     const driveDirs = driveHash === null ? [] : [...new Set(target.driveDirs ?? ['/'])].sort()
     const priority = target.priority === 'active' ? 'active' : target.priority === 'idle' ? 'programs' : 'explicit'
     return idle.enqueue({
-      key: `wasi-desc:${h}:${driveHash ?? ''}:${JSON.stringify(driveDirs)}`,
+      key: `wasi-desc:${h}:${ckptHash ?? ''}:${ramHash ?? ''}:${driveHash ?? ''}:${JSON.stringify(driveDirs)}`,
       priority,
       run: async fetch => {
         if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
@@ -2532,6 +2543,43 @@ export class LogSession {
               if (ph !== undefined && await cas.get(ph, 'public') === null) pkgRoots.push(ph)
             }
             if (pkgRoots.length > 0) await fetch(pkgRoots, { links: false })
+          })())
+        }
+        if (ckptHash !== null) {
+          tasks.push((async () => {
+            let ckptNode = await cas.get(ckptHash, 'public')
+            if (ckptNode === null) {
+              await fetch([ckptHash], { links: false })
+              ckptNode = await cas.get(ckptHash, 'public')
+            }
+            if (ckptNode === null || ckptNode.bytes.byteLength > 256 * 1024) return
+            let parsed: {
+              readonly memoryRoot?: unknown
+              readonly memoryBytes?: unknown
+              readonly stackRoot?: unknown
+              readonly wasiStateRoot?: unknown
+              readonly tmpRoot?: unknown
+              readonly linkRoot?: unknown
+            }
+            try { parsed = JSON.parse(new TextDecoder().decode(ckptNode.bytes)) as typeof parsed }
+            catch { return }
+            const metaHashes: string[] = []
+            for (const ref of [parsed.stackRoot, parsed.wasiStateRoot, parsed.tmpRoot, parsed.linkRoot]) {
+              const mh = typeof ref === 'string' ? CAS_REF_HEX.exec(ref)?.[1] : undefined
+              if (mh !== undefined && await cas.get(mh, 'public') === null) metaHashes.push(mh)
+            }
+            const memHash = typeof parsed.memoryRoot === 'string' ? CAS_REF_HEX.exec(parsed.memoryRoot)?.[1] : undefined
+            const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) ? parsed.memoryBytes : 0
+            const sub: Promise<unknown>[] = []
+            if (metaHashes.length > 0) sub.push(fetch(metaHashes))
+            if (memHash !== undefined && memBytes > 0 && memBytes <= 64 * 1024 * 1024 && await cas.get(memHash, 'public') === null) {
+              sub.push(fetch([memHash], { closure: 'adaptive' }))
+            }
+            if (sub.length > 0) await Promise.all(sub)
+          })())
+        } else if (ramHash !== null) {
+          tasks.push((async () => {
+            if (await cas.get(ramHash, 'public') === null) await fetch([ramHash], { closure: 'adaptive' })
           })())
         }
         if (driveHash !== null) {
@@ -2758,9 +2806,10 @@ export class LogSession {
           this.#peerPreferredUntil = 0
         }
       }
-      const eagerPrefetch = isIdle && (progress?.idlePriority === 'active' || progress?.idlePriority === 'explicit')
-      const FETCH_SLICE_HASHES = !isIdle ? 64 : eagerPrefetch ? 32 : 8
-      const FETCH_CONCURRENCY = !isIdle ? 8 : eagerPrefetch ? 4 : 1
+      const activePrefetch = isIdle && progress?.idlePriority === 'active'
+      const explicitPrefetch = isIdle && progress?.idlePriority === 'explicit'
+      const FETCH_SLICE_HASHES = !isIdle || activePrefetch ? 64 : explicitPrefetch ? 32 : 8
+      const FETCH_CONCURRENCY = !isIdle ? 8 : activePrefetch ? 6 : explicitPrefetch ? 4 : 1
       const slices: string[][] = []
       if (host !== null) {
         for (let i = 0; i < hostTodo.length; i += FETCH_SLICE_HASHES) slices.push(hostTodo.slice(i, i + FETCH_SLICE_HASHES))
