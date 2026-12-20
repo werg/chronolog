@@ -5,7 +5,7 @@
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
 import { assertKnownOptions, bytesToBase64, bytesToHex, hexToBytes, optionKeys } from '@chronolog/canonical'
-import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
+import { decodeCasNode, plainCasTransferBody, tryDecodeBlobTreeNode, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import {
@@ -513,6 +513,40 @@ export function decodeCompactContentQuery(
   return Object.keys(options).length > 0 ? [logId, hashes, options] : [logId, hashes]
 }
 
+/**
+ * Encode compact `GET /getBlob` query string (`l=<logId>&h=<b64uRootHash>[&t=wasm]`).
+ * Streams a single public CAS node or `chronolog-blob/v1` DAG as one immutable raw binary response.
+ */
+export function encodeCompactBlobQuery(
+  logId: string,
+  rootHash: string,
+  options?: { readonly mediaType?: 'wasm' | 'octet-stream' },
+): string {
+  const params = new URLSearchParams()
+  params.set('l', logId)
+  params.set('h', HEX32_RE.test(rootHash) ? hexToB64u(rootHash) : rootHash)
+  if (options?.mediaType === 'wasm') params.set('t', 'wasm')
+  return params.toString()
+}
+
+/** Decode compact `GET /getBlob` query string into `{ logId, hash, mediaType }`. */
+export function decodeCompactBlobQuery(
+  url: URL,
+): { readonly logId: string; readonly hash: string; readonly mediaType: 'wasm' | 'octet-stream' } | null {
+  for (const key of url.searchParams.keys()) {
+    if (key !== 'l' && key !== 'h' && key !== 't') return null
+  }
+  const logId = url.searchParams.get('l')
+  if (logId === null || logId.length === 0 || logId.length > 256) return null
+  const rawH = url.searchParams.get('h')
+  if (rawH === null || rawH.length === 0) return null
+  const hash = b64uToHex(rawH) ?? (HEX32_RE.test(rawH) ? rawH : null)
+  if (hash === null) return null
+  const rawT = url.searchParams.get('t')
+  if (rawT !== null && rawT !== 'wasm' && rawT !== 'octet-stream') return null
+  return { logId, hash, mediaType: rawT === 'wasm' ? 'wasm' : 'octet-stream' }
+}
+
 function reply(status: number, body: unknown, cache = 'no-store'): Response {
   return new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': cache } })
 }
@@ -544,6 +578,10 @@ export function createLogServiceHandler(
     const path = new URL(request.url).pathname
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
     const method = path.slice(prefix.length + 1)
+    if (method === 'getBlob' && allowed.has('getContent')) {
+      if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getBlob uses GET' })
+      return blobByGet(host, request)
+    }
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (method === 'getContent') {
       if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getContent uses GET' })
@@ -626,6 +664,101 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
     return contentReply(result, cache)
+  } catch (err) {
+    return reply(400, { error: err instanceof Error ? err.message : String(err) })
+  }
+}
+
+const MAX_STREAM_BLOB_BYTES = 128 * 1024 * 1024
+const BLOB_LEAF_BATCH = 8
+
+async function blobByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
+  const parsed = decodeCompactBlobQuery(new URL(request.url))
+  if (parsed === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getBlob requires compact query parameters l and h' })
+  const { logId, hash, mediaType } = parsed
+  const contentType = mediaType === 'wasm' ? 'application/wasm' : 'application/octet-stream'
+  const loadNodes = async (hashes: readonly string[]): Promise<Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[] }>> => {
+    const unique = [...new Set(hashes)]
+    const out = new Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[] }>()
+    let remaining = unique
+    while (remaining.length > 0) {
+      const res = await host.call('getContent', [logId, remaining, { closure: false, maxBytes: 2 * 1024 * 1024 }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
+      let added = 0
+      for (const entry of res.nodes ?? []) {
+        if (out.has(entry.hash)) continue
+        const plain = plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)
+        const decoded = decodeCasNode(plain)
+        out.set(entry.hash, { bytes: decoded.bytes, links: decoded.links })
+        added++
+      }
+      if (added === 0) break
+      remaining = remaining.filter(h => !out.has(h))
+    }
+    return out
+  }
+  try {
+    const rootMap = await loadNodes([hash])
+    const root = rootMap.get(hash)
+    if (root === undefined) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
+    const tree = tryDecodeBlobTreeNode(root.bytes, root.links)
+    if (tree === null) {
+      if (root.bytes.byteLength > MAX_STREAM_BLOB_BYTES) return reply(413, { error: 'LOG_BLOB_TOO_LARGE' })
+      return new Response(root.bytes as BodyInit, {
+        status: 200,
+        headers: {
+          'content-type': contentType,
+          'content-length': String(root.bytes.byteLength),
+          'cache-control': IMMUTABLE_CACHE,
+        },
+      })
+    }
+    if (tree.bytes > MAX_STREAM_BLOB_BYTES) return reply(413, { error: 'LOG_BLOB_TOO_LARGE' })
+    // Stream interior/leaf `chronolog-blob/v1` nodes in exact order without holding the full blob in RAM.
+    const stack: { readonly hash: string; readonly depth: number }[] = tree.children.map(c => ({ hash: c.hash, depth: 1 })).reverse()
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        try {
+          let emitted = 0
+          while (stack.length > 0) {
+            const batchItems: { readonly hash: string; readonly depth: number }[] = []
+            while (stack.length > 0 && batchItems.length < BLOB_LEAF_BATCH) {
+              batchItems.push(stack.pop()!)
+            }
+            const loaded = await loadNodes(batchItems.map(item => item.hash))
+            for (let i = 0; i < batchItems.length; i++) {
+              const item = batchItems[i]!
+              const node = loaded.get(item.hash)
+              if (node === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${item.hash}`)
+              const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
+              if (sub !== null) {
+                if (item.depth > 8) throw new Error('LOG_BLOB_DEPTH_EXCEEDED')
+                // Push remaining batch items back first, then sub's children on top so order is exact.
+                for (let j = batchItems.length - 1; j > i; j--) stack.push(batchItems[j]!)
+                for (let j = sub.children.length - 1; j >= 0; j--) {
+                  stack.push({ hash: sub.children[j]!.hash, depth: item.depth + 1 })
+                }
+                break
+              }
+              emitted += node.bytes.byteLength
+              if (emitted > tree.bytes) throw new Error('LOG_BLOB_SIZE_MISMATCH')
+              controller.enqueue(node.bytes)
+            }
+          }
+          if (emitted !== tree.bytes) throw new Error('LOG_BLOB_SIZE_MISMATCH')
+          controller.close()
+        } catch (err) {
+          controller.error(err)
+        }
+      },
+    })
+    return new Response(stream, {
+      status: 200,
+      headers: {
+        'content-type': contentType,
+        'content-length': String(tree.bytes),
+        'cache-control': IMMUTABLE_CACHE,
+      },
+    })
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -886,8 +1019,29 @@ export function connectLogService(
     return body.result
   }
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
+  const fetchBlob: NonNullable<LogServiceApi['fetchBlob']> = async (logId, rootHash, blobOptions) => {
+    const signal = blobOptions?.signal
+    if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+    const query = encodeCompactBlobQuery(logId, rootHash, blobOptions)
+    const isWorkersRuntime = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
+    const response = await doFetch(`${base}/getBlob?${query}`, {
+      method: 'GET',
+      ...(isWorkersRuntime ? {} : { cache: 'default' }),
+      ...(signal !== undefined ? { signal } : {}),
+    })
+    if (response.status === 404 || response.status === 405 || response.status === 406) {
+      await response.body?.cancel().catch(() => undefined)
+      return null
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      return null
+    }
+    return response
+  }
+  const baseClient = { ...methods, fetchBlob }
   const Socket = options?.signals === false ? undefined : (options?.signals ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
-  if (Socket === undefined || !/^https?:/u.test(base)) return methods as unknown as LogServiceApi
+  if (Socket === undefined || !/^https?:/u.test(base)) return baseClient as unknown as LogServiceApi
   // The open signal streams. One the service answered (its first batch) carries this connection's
   // frames too (`{ relay, args }`, answered `{ relayed, result | error }`). There is no other way
   // to send one: a frame waits briefly for a stream (opening, or reopening after a drop), else fails
@@ -995,7 +1149,7 @@ export function connectLogService(
         // `close` follows
       })
     })
-  return { ...methods, relaySignalFrame, watchSignals } as unknown as LogServiceApi
+  return { ...baseClient, relaySignalFrame, watchSignals } as unknown as LogServiceApi
 }
 
 type RelayReceipt = { readonly ring: string; readonly seq: number }

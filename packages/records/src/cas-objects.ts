@@ -324,7 +324,7 @@ function cborToUnknown(value: CborValue): unknown {
 // chronolog-blob/v1 — Chunked Merkle-DAG file storage
 // ---------------------------------------------------------------------------
 
-interface BlobTreeNode {
+export interface BlobTreeNode {
   readonly format: 'chronolog-blob/v1'
   readonly bytes: number
   readonly children: readonly { readonly hash: string; readonly bytes: number }[]
@@ -341,7 +341,7 @@ function encodeBlobTreeNode(node: BlobTreeNode): { readonly bytes: Uint8Array; r
   return { bytes, links }
 }
 
-function tryDecodeBlobTreeNode(rawBytes: Uint8Array, links: readonly string[]): BlobTreeNode | null {
+export function tryDecodeBlobTreeNode(rawBytes: Uint8Array, links: readonly string[]): BlobTreeNode | null {
   if (links.length === 0) return null
   try {
     const decoded = assertCanonicalCbor(rawBytes, DEFAULT_DECODE_LIMITS)

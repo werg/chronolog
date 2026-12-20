@@ -1380,6 +1380,10 @@ export class LogSession {
           // (DerivationTable restricts private domains to public program/image/package hashes only)
           prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined,
             request?.links === false ? { links: false } : request?.closure !== undefined ? { closure: request.closure } : undefined),
+          ...(this.#host?.fetchBlob !== undefined ? {
+            fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) =>
+              this.#host!.fetchBlob!(this.logId, rootHash, opts),
+          } : {}),
           earlierAnswer: fn => this.#latestAnswer(fn),
           // What this device runs to prepare its own write can be aborted (`submit` with a signal).
           abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),
@@ -2525,11 +2529,46 @@ export class LogSession {
         const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
         if (progHash !== undefined) {
           tasks.push((async () => {
-            if (await cas.get(progHash, 'public') === null) await fetch([progHash])
-            // Once the program binary is in CAS, pre-verify its SHA-256 and compile its
-            // WebAssembly.Module on the reducer worker at background priority so the first
-            // interactive quantum pays 0 ms cold-compile latency.
-            if (this.#closing === null) void this.#warmWasiProgram(desc.program)
+            if (await cas.get(progHash, 'public') === null) await fetch([progHash], { links: false })
+            const host = this.host
+            const progNode = await cas.get(progHash, 'public')
+            let streamed = false
+            if (host?.fetchBlob !== undefined && progNode !== null && progNode.bytes[0] === 0x7b) {
+              try {
+                const parsed = JSON.parse(new TextDecoder().decode(progNode.bytes)) as { readonly format?: unknown; readonly entriesRef?: unknown }
+                const entriesHash = typeof parsed?.entriesRef === 'string' ? CAS_REF_HEX.exec(parsed.entriesRef)?.[1] : undefined
+                if (parsed?.format === 'chronolog-wasm-continuation-program/v2' && entriesHash !== undefined) {
+                  const { warmWasiContinuationProgramFromStream } = await import('@chronolog/materializer/derivation-table')
+                  const entriesFetch = await cas.get(entriesHash, 'public') === null ? fetch([entriesHash]) : Promise.resolve()
+                  const [warm] = await Promise.all([
+                    warmWasiContinuationProgramFromStream(
+                      cas,
+                      desc.program,
+                      (rootHash, opts) => host.fetchBlob!(this.logId, rootHash, opts),
+                      'public',
+                    ),
+                    entriesFetch,
+                  ])
+                  if (warm !== null) {
+                    streamed = true
+                    this.#warmedWasiPrograms.add(desc.program)
+                    if (this.#closing === null) {
+                      const sb = this.#modulePrograms?.options.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void } | undefined
+                      sb?.useWasmContinuation?.(warm.moduleHash, warm.module)
+                    }
+                  }
+                }
+              } catch {
+                // Fall back to chunked CAS closure fetch below if streaming fails or is unavailable.
+              }
+            }
+            if (!streamed) {
+              await fetch([progHash])
+              // Once the program binary is in CAS, pre-verify its SHA-256 and compile its
+              // WebAssembly.Module on the reducer worker at background priority so the first
+              // interactive quantum pays 0 ms cold-compile latency.
+              if (this.#closing === null) void this.#warmWasiProgram(desc.program)
+            }
           })())
         }
         if (desc.image !== undefined || desc.packages !== undefined) {

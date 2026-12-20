@@ -4273,6 +4273,17 @@ export type LogServiceApi = {
     onSignals: (batch: { readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }) => void,
     signal: AbortSignal,
   ) => Promise<void>
+  /**
+   * Stream a single public CAS blob or `chronolog-blob/v1` DAG rooted at `rootHash` as one raw
+   * immutable HTTP response (e.g. `Content-Type: application/wasm` for `WebAssembly.compileStreaming`).
+   * Callers MUST cryptographically verify the streamed bytes against the expected digest before use.
+   * Returns `null` when the host does not serve raw blob streams or the root is absent.
+   */
+  readonly fetchBlob?: (
+    logId: string,
+    rootHash: string,
+    options?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal },
+  ) => Promise<Response | null>
 }
 
 export async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {

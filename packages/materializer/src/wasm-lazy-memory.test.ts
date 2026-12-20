@@ -586,4 +586,51 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     expect(m1.output).toEqual(m2.output)
     clearWarmContinuationInstances()
   })
+
+  it('non-resident continuations reuse warm instances with retained snapshots and match cold runs bit-for-bit', async () => {
+    clearWarmContinuationInstances()
+    const beforeHits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    const s = await setup('io', false)
+    const warm2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    const ckpt2 = warm2.output.checkpointRoot as string
+    const warm3 = await s.run(s.cas, { checkpointRoot: ckpt2, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
+    const afterHits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    expect(afterHits - beforeHits).toBe(2)
+
+    clearWarmContinuationInstances()
+    const cold2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    clearWarmContinuationInstances()
+    const cold3 = await s.run(s.cas, { checkpointRoot: cold2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
+
+    expect(warm2.output).toEqual(cold2.output)
+    expect(warm3.output).toEqual(cold3.output)
+    clearWarmContinuationInstances()
+  })
+
+  it('stripResidencyGuards strips resident loads cleanly and unguarded eager execution matches guarded lazy bit-for-bit', async () => {
+    const { stripResidencyGuards } = await import('./wasm-strip-residency.js')
+    const source = wasm(WAT)
+    const resident = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls: 'io', residency: true })
+    const plain = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls: 'io', residency: false })
+
+    const stripped = stripResidencyGuards(resident.bytes)
+    expect(stripped).not.toBeNull()
+    expect(stripped!.strippedLoads).toBeGreaterThan(0)
+    expect(WebAssembly.validate(stripped!.bytes as BufferSource)).toBe(true)
+    expect(stripResidencyGuards(plain.bytes)).toBeNull()
+
+    clearWarmContinuationInstances()
+    const s = await setup('io', true)
+    const lazy2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    const lazy3 = await s.run(s.cas, { checkpointRoot: lazy2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'lazy')
+
+    // Eager runs on a resident program automatically use the stripped unguarded module + warm cache.
+    clearWarmContinuationInstances()
+    const eager2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    const eager3 = await s.run(s.cas, { checkpointRoot: eager2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
+
+    expect(eager2.output).toEqual(lazy2.output)
+    expect(eager3.output).toEqual(lazy3.output)
+    clearWarmContinuationInstances()
+  })
 })

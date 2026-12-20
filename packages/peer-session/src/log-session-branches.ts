@@ -319,6 +319,10 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
               ...(request?.links === false ? { links: false as const } : {}),
               ...(request?.closure !== undefined ? { closure: request.closure } : {}),
             }),
+            ...(session.host?.fetchBlob !== undefined ? {
+              fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) =>
+                session.host!.fetchBlob!(session.logId, rootHash, { ...opts, signal: opts?.signal ?? abort.signal }),
+            } : {}),
             earlierAnswer: fn => session.latestAnswer(fn),
           })
         },

@@ -1541,3 +1541,113 @@ it('a cached unsigned boot cannot backdate the next signed boot proof', async ()
     expect(boot.mock.calls[1]![0].authProof!.issuedAtMs).toBeGreaterThan(Date.now() - 30_000)
   } finally { await session.close() }
 })
+
+it('GET /getBlob streams single-leaf and multi-chunk blob-dag payloads with immutable headers and verifies continuation streams', async () => {
+  const { putBlobDag, CAS_BLOB_CHUNK_BYTES } = await import('@chronolog/records')
+  const {
+    clearWarmContinuationInstances,
+    compileWasmContinuation,
+    putWasmContinuationProgram,
+    warmWasiContinuationProgramFromStream,
+  } = await import('@chronolog/materializer')
+  const owner = createLogIdentity()
+  const store = new MemoryBytesStore()
+  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const service = host.service
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const localCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+  // 1. Single-leaf payload
+  const leafPayload = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+  const leafHash = await localCas.put(leafPayload, [], 'public')
+
+  // 2. Multi-chunk blob-dag (> 2 chunks)
+  const bigPayload = new Uint8Array(CAS_BLOB_CHUNK_BYTES * 2 + 12345)
+  for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = (i * 31 + 7) & 0xff
+  const bigBlob = await putBlobDag(localCas, bigPayload, 'public')
+
+  // 3. Real continuation program manifest + module blob
+  // Minimal valid Wasm module exporting `(func (export "main") (result i32) (i32.const 42))`
+  const minimalWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00,
+    0x07, 0x08, 0x01, 0x04, 0x6d, 0x61, 0x69, 0x6e, 0x00, 0x00,
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+  ])
+  const prog = await compileWasmContinuation(minimalWasm, {
+    maxMemoryBytes: 65536,
+    stackMemoryBytes: 65536,
+    polls: 'fuel',
+    allowWasi: false,
+    residency: true,
+  })
+  const progRef = await putWasmContinuationProgram(localCas, prog, 'public')
+  const progHash = progRef.slice('cas:sha256-'.length)
+
+  const roots = [leafHash, bigBlob.hash, progHash]
+  const sub = await localCas.collectSubgraph(roots, { allowedPartition: 'public' })
+  await service.putContent(signHostRequest({
+    logId: genesis.logId,
+    action: 'put_content',
+    body: {
+      nodes: sub.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })),
+      roots,
+    },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+
+  const handler = createLogServiceHandler(host)
+  const client = connectLogService('https://example.test/log', {
+    fetch: async (input, init) => (await handler(new Request(input, init)))!,
+  })
+
+  // Leaf GET /getBlob
+  const leafRes = await client.fetchBlob!(genesis.logId, leafHash, { mediaType: 'wasm' })
+  expect(leafRes).not.toBeNull()
+  expect(leafRes!.headers.get('content-type')).toContain('application/wasm')
+  expect(leafRes!.headers.get('cache-control')).toContain('immutable')
+  expect(leafRes!.headers.get('content-length')).toBe(String(leafPayload.byteLength))
+  expect(new Uint8Array(await leafRes!.arrayBuffer())).toEqual(leafPayload)
+
+  // Multi-chunk blob-dag GET /getBlob
+  const bigRes = await client.fetchBlob!(genesis.logId, bigBlob.hash)
+  expect(bigRes).not.toBeNull()
+  expect(bigRes!.headers.get('content-length')).toBe(String(bigPayload.byteLength))
+  expect(new Uint8Array(await bigRes!.arrayBuffer())).toEqual(bigPayload)
+
+  // Missing blob returns null cleanly
+  expect(await client.fetchBlob!(genesis.logId, 'f'.repeat(64))).toBeNull()
+
+  // warmWasiContinuationProgramFromStream: valid stream compiles & verifies
+  clearWarmContinuationInstances()
+  const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const manifestNode = (await localCas.get(progHash, 'public'))!
+  await coldCas.put(manifestNode.bytes, manifestNode.links, 'public')
+  const warmed = await warmWasiContinuationProgramFromStream(
+    coldCas,
+    progRef,
+    (rootHash, opts) => client.fetchBlob!(genesis.logId, rootHash, opts),
+    'public',
+  )
+  expect(warmed).not.toBeNull()
+  expect(warmed!.moduleHash).toBe(prog.moduleHash)
+  expect(warmed!.module).toBeInstanceOf(WebAssembly.Module)
+
+  // Tampered stream must reject with CAS_HASH_MISMATCH
+  clearWarmContinuationInstances()
+  const coldCas2 = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await coldCas2.put(manifestNode.bytes, manifestNode.links, 'public')
+  await expect(warmWasiContinuationProgramFromStream(
+    coldCas2,
+    progRef,
+    async () => {
+      const bad = prog.bytes.slice()
+      bad[bad.length - 1]! ^= 0xff
+      return new Response(bad, { headers: { 'content-type': 'application/wasm' } })
+    },
+    'public',
+  )).rejects.toThrow('CAS_HASH_MISMATCH')
+  clearWarmContinuationInstances()
+})
