@@ -3317,6 +3317,7 @@ export class LogSession {
   ): Promise<{ readonly kind: 'none' } | { readonly kind: 'separate' } | { readonly kind: 'inline'; readonly request: PutContentRequest; readonly hashes: readonly string[] }> {
     const cas = this.#modulePrograms?.options.cas
     if (cas === undefined || !this.host) return { kind: 'none' }
+    if (this.publishContent !== LogSession.prototype.publishContent) return { kind: 'separate' }
     const roots = await unpublishedDeclaredRoots(this.#authoringAccess, facts)
     if (roots.length === 0) return { kind: 'none' }
     const MAX_INLINE_NODES = 512
@@ -4020,14 +4021,20 @@ export class LogSession {
             windows -= Math.max(1, Math.ceil(batch.length / READ_AHEAD_REQUEST_NODES))
             const host = this.host
             if (batch.length > 1 && host) {
-              // Fetch the missing node plus its sibling read-ahead window via host + peer fallback.
-              // Best-effort keeps every valid node that arrives even if an unrelated neighbour is absent,
-              // so a peer's in-flight R2 upload never disables read-ahead (`windows = 0`) for the fold.
-              await this.#fetchNodesInto(cas, host, batch, null, {
-                links: false,
-                bestEffort: true,
-                ...(scratch ? { signal: scratch.signal } : {}),
-              }).catch(() => 0)
+              // Fetch the missing node plus its sibling read-ahead window via host + peer fallback
+              // in parallel requests of READ_AHEAD_REQUEST_NODES each. Best-effort keeps every valid
+              // node that arrives even if an unrelated neighbour is absent, so a peer's in-flight R2
+              // upload never disables read-ahead (`windows = 0`) for the fold.
+              const loads: Promise<number>[] = []
+              for (let offset = 0; offset < batch.length; offset += READ_AHEAD_REQUEST_NODES) {
+                loads.push(this.#fetchNodesInto(cas, host, batch.slice(offset, offset + READ_AHEAD_REQUEST_NODES), null, {
+                  links: false,
+                  bestEffort: true,
+                  ...(scratch ? { signal: scratch.signal } : {}),
+                }).catch(() => 0))
+              }
+              const counts = await Promise.all(loads)
+              if (counts.every(n => n === 0)) windows = 0
               scratch?.signal.throwIfAborted()
               if (await cas.get(fresh[0]!, 'public') !== null) continue
             }

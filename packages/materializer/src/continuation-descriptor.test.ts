@@ -39,7 +39,9 @@ describe('pinned public continuation descriptors', () => {
     await expect(e.table({ continuationRunners: { [wrong]: e.runner } }).resolve(e.request)).rejects.toThrow('CONTINUATION_RUNNER_UNAVAILABLE')
     const node = (await e.cas.get(parseCasRef(e.fn), 'public'))!
     await e.cas.put(node.bytes, node.links, 'private')
-    await expect(e.table({ partition: 'private' }).resolve(e.request)).rejects.toThrow('CONTINUATION_PUBLIC_SCOPE_REQUIRED')
+    const privTable = e.table({ partition: 'private' })
+    await privTable.resolve(e.request)
+    expect(privTable.answer(e.request)).toEqual({ error: expect.stringContaining('DERIVE_PRIVATE_DOMAIN_UNSUPPORTED') })
     const program = casRef(await e.cas.put(buildInvocationWasiProcWasm(), [], 'public'))
     const wasi = await putWasiProcessDescriptor(e.cas, { format: WASI_PROCESS_DESCRIPTOR_FORMAT,
       profile: WASI_PROCESS_PROFILE, program, maxMemoryBytes: 1 << 20, maxFuel: 1_000_000 })
