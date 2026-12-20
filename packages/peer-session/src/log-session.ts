@@ -1342,15 +1342,21 @@ export class LogSession {
           cas: modules.cas,
           partition: isPrivate ? 'private' : 'public',
           memoScope: label ?? 'public',
+          // The epoch the fact itself names, held or being attested here: sealing under any other
+          // (the current one) would make a run's output depend on when a replica folds it
           epochForFact: factId => {
             if (factId === undefined) return undefined
             return this.#knownFacts.get(binding.domain)?.get(factId)?.epoch
               ?? this.#receivedEnvelopes.get(binding.domain)?.get(factId)?.encryptedEnvelope?.epoch
+              ?? this.#attestingEpochs.get(factId)
           },
           ...(isPrivate ? {
             privateContent: {
               get: ref => this.#privateContentBridge ? this.#privateContentBridge.get(ref) : Promise.resolve(null),
-              seal: (bytes, mediaType, epoch) => this.#privateContentBridge?.seal ? this.#privateContentBridge.seal(bytes, mediaType, label, epoch) : Promise.resolve(null),
+              // A fact whose epoch this device cannot name is a device fault: the fold stops before it
+              seal: (bytes, mediaType, epoch) => epoch === undefined
+                ? Promise.reject(new FoldInterruptedError({ reason: 'host-fault', detail: 'CONTENT_SEAL_EPOCH_UNKNOWN' }))
+                : this.#privateContentBridge?.seal ? this.#privateContentBridge.seal(bytes, mediaType, label, epoch) : Promise.resolve(null),
             },
           } : {}),
           sandbox: modules.sandbox,
@@ -4490,8 +4496,16 @@ export class LogSession {
    * requests actually executed here. An answer taken from another writer is theirs.
    */
   #attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold> {
-    return attestDerivations(this.#derivationAccess, domain, fact, nowMs, signal)
+    // Not held yet: its runs seal under the epoch the fact names (`epochForFact`)
+    const epoch = fact.epoch
+    if (epoch === undefined) return attestDerivations(this.#derivationAccess, domain, fact, nowMs, signal)
+    const id = computeFactId(fact)
+    this.#attestingEpochs.set(id, epoch)
+    return attestDerivations(this.#derivationAccess, domain, fact, nowMs, signal).finally(() => { this.#attestingEpochs.delete(id) })
   }
+
+  /** The epochs of facts being attested here and not held yet (`#attestDerivations`), by fact id. */
+  readonly #attestingEpochs = new Map<string, number>()
 
   /**
    * What a write would do, without making it: the fact is signed as `authorCommand` signs it and

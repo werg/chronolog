@@ -1565,7 +1565,11 @@ export class DerivationTable implements DeriveHost {
         if (q.action === 'seal' && typeof q.base64 === 'string' && typeof q.mediaType === 'string') {
           if (bridge.seal === undefined) return { error: 'content:seal_unavailable' }
           const epoch = this.#options.epochForFact?.(factId)
-          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch(() => null)
+          // A device fault (an epoch it cannot name) stops the run, never answers the guest differently
+          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => {
+            if (error instanceof FoldInterruptedError) throw error
+            return null
+          })
           return ref !== null ? { value: ref } : { error: 'content:seal_unavailable' }
         }
         return { error: 'content:invalid_request' }
