@@ -250,6 +250,7 @@
   "packages/records/src/cas-access-scope.test.ts": 11,
   "packages/records/src/cas-compression.test.ts": 15,
   "packages/records/src/cas-errors.test.ts": 2,
+  "packages/records/src/cas-export-own.test.ts": 3,
   "packages/records/src/cas-objects.test.ts": 9,
   "packages/records/src/cas-partial.test.ts": 3,
   "packages/records/src/cas-retention-integration.test.ts": 13,

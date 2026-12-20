@@ -220,6 +220,40 @@ export function decodeCasNode(encoded: Uint8Array): CasNode {
   return { bytes: copyBytes(bytes), links }
 }
 
+/**
+ * The links of a canonical CAS node encoding (`encodeCasNode`), read from its framing alone: the
+ * two-element array, the data's length (skipped, never decoded) and the list of 32-byte links. For
+ * bytes a store holds as its own (`exportOwnBodies`); anything else is decoded and verified.
+ * CAS_NODE_INVALID when the framing is not a node's.
+ */
+export function trustedCasNodeLinks(encoded: Uint8Array): string[] {
+  let at = 0
+  const head = (major: number): number => {
+    const byte = encoded[at++]
+    if (byte === undefined || byte >> 5 !== major) throw new Error('CAS_NODE_INVALID')
+    const info = byte & 31
+    if (info < 24) return info
+    const size = info === 24 ? 1 : info === 25 ? 2 : info === 26 ? 4 : info === 27 ? 8 : 0
+    if (size === 0 || at + size > encoded.length) throw new Error('CAS_NODE_INVALID')
+    let value = 0
+    for (let i = 0; i < size; i++) value = value * 256 + encoded[at++]!
+    return value
+  }
+  if (head(4) !== 2) throw new Error('CAS_NODE_INVALID')
+  at += head(2)
+  if (at > encoded.length) throw new Error('CAS_NODE_INVALID')
+  const count = head(4)
+  if (count > (encoded.length - at) / 34) throw new Error('CAS_NODE_INVALID')
+  const links = new Array<string>(count)
+  for (let i = 0; i < count; i++) {
+    if (head(2) !== 32 || at + 32 > encoded.length) throw new Error('CAS_NODE_INVALID')
+    links[i] = bytesToHex(encoded.subarray(at, at + 32))
+    at += 32
+  }
+  if (at !== encoded.length) throw new Error('CAS_NODE_INVALID')
+  return links
+}
+
 function decodeCasNodeTrusted(encoded: Uint8Array): CasNode {
   const decoded = decodeCanonicalCbor(encoded, DEFAULT_DECODE_LIMITS)
   if (!Array.isArray(decoded) || decoded.length !== 2) throw new Error('CAS_NODE_INVALID')
@@ -1813,6 +1847,65 @@ export class ContentAddressedStore {
     const known = this.#known.get(hash)
     if (known !== undefined && this.#readable(hash, known, allowedPartition)) return true
     return this.#syncParent?.hasSync(hash, allowedPartition) ?? false
+  }
+
+  /**
+   * The public nodes `roots` reach, each as this store holds it: `{ hash, body }`, `body` its
+   * stored body (a compressed frame, `encodeCasBody`, or its canonical bytes), in the order
+   * reached, each once. Null when one is not held. For a local copy of this store's own content
+   * (an OS image cache pack), never for proving anything to anyone.
+   *
+   * A checked trust shortcut: no node is hashed or decoded here. The store is local, and each node
+   * in it was checked against its hash when it was written (`put` computes the hash; `putManyVerified`
+   * and the transfer paths check it before storing), so hashing it again proves nothing a reader of
+   * the copy can rely on. What this returns is a set of claims: whoever takes the bodies verifies
+   * each against its hash as it imports it (`putManyVerified`), so a store damaged or altered at rest
+   * gives a refused copy, never a wrong one. Links are read from each node's framing alone
+   * (`trustedCasNodeLinks`). A full verified walk (`reachable` with `getTransferBodies`) hashes and
+   * decodes every node: about 0.7 GB of SHA-256 and CBOR for a 225 MB OS image.
+   */
+  async exportOwnBodies(roots: Iterable<string>): Promise<{ readonly hash: string; readonly body: Uint8Array }[] | null> {
+    const rootList = [...roots]
+    const seen = new Set<string>()
+    let frontier: string[] = []
+    for (const hash of rootList) {
+      assertHashHex(hash)
+      if (!seen.has(hash)) { seen.add(hash); frontier.push(hash) }
+    }
+    const epoch = this.#sweepEpoch
+    const out: { readonly hash: string; readonly body: Uint8Array }[] = []
+    const reach = (links: readonly string[], next: string[]): void => {
+      for (const link of links) if (!seen.has(link)) { seen.add(link); next.push(link) }
+    }
+    while (frontier.length > 0) {
+      const next: string[] = []
+      const unheld: string[] = []
+      for (const hash of frontier) {
+        // In memory: the canonical bytes, with links already known when staged
+        const staged = this.#staged.get(hash)
+        const cached = staged === undefined ? this.#cache.get(hash) : undefined
+        const held = staged ?? cached
+        if (held !== undefined && held.partitions.has('public')) {
+          out.push({ hash, body: copyBytes(held.encoded) })
+          reach(staged?.node.links ?? cached?.node?.links ?? trustedCasNodeLinks(held.encoded), next)
+        } else unheld.push(hash)
+      }
+      for (let at = 0; at < unheld.length; at += CAS_GET_MANY_CHUNK) {
+        const chunk = unheld.slice(at, at + CAS_GET_MANY_CHUNK)
+        const stored = await readBytesMany(this.#store, chunk.map(hash => this.#key('public', hash)))
+        // A sweep between reads may have removed what was read: start again, as reads do
+        if (epoch !== this.#sweepEpoch) return this.exportOwnBodies(rootList)
+        for (let i = 0; i < chunk.length; i++) {
+          const body = stored[i] ?? null
+          if (body === null) return null
+          const plain = isCompressedCasBody(body) ? this.#readBody(body, 'public', chunk[i]!)! : body
+          out.push({ hash: chunk[i]!, body: copyBytes(body) })
+          reach(trustedCasNodeLinks(plain), next)
+        }
+      }
+      frontier = next
+    }
+    return out
   }
 
   /** Walk all explicit DAG links reachable from rootHashes (in RAM or durable store). */

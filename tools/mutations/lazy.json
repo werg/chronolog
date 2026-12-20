@@ -1134,5 +1134,21 @@
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "runs a step once: a drive changed only where the run did not read reuses its answer, a changed read runs it again"
+  },
+  {
+    "id": "lazy-own-export-reads-twice",
+    "source": "packages/records/src/cas.ts",
+    "find": "      for (const link of links) if (!seen.has(link)) { seen.add(link); next.push(link) }\n",
+    "replace": "      for (const link of links) next.push(link)\n",
+    "suite": "packages/records/src/cas-export-own.test.ts",
+    "test": "exports every node a root reaches once, as stored, with no SHA-256 or CBOR decode, and the copy imports verified"
+  },
+  {
+    "id": "lazy-own-export-decodes",
+    "source": "packages/records/src/cas.ts",
+    "find": "          reach(trustedCasNodeLinks(plain), next)\n",
+    "replace": "          reach(decodeCasNode(plain).links, next)\n",
+    "suite": "packages/records/src/cas-export-own.test.ts",
+    "test": "exports every node a root reaches once, as stored, with no SHA-256 or CBOR decode, and the copy imports verified"
   }
 ]
