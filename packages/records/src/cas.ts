@@ -73,11 +73,13 @@ export interface CasOptions {
   readonly maxCacheBytes?: number
   /**
    * Byte bound of the nodes a reader that loads whole trees (`retainReads({ wholeTrees: true })`,
-   * `hydrateTree`) keeps in memory while it runs (default 128 MiB, `DEFAULT_CAS_RETAINED_BYTES`):
+   * `hydrateTree`) keeps in memory while it runs (default 512 MiB, `DEFAULT_CAS_RETAINED_BYTES`):
    * a WASI run holds the packages and drive files it reads, so it does not restart once per node.
-   * A tree past the bound (a 150-300 MB compiler toolchain at the default) is not hydrated and
-   * faults per node instead; pass a larger bound to hold it. Other readers keep at most `maxCacheBytes`. The nodes are dropped when the last
-   * reader releases, or when the last whole-tree reader does and they exceed `maxCacheBytes`.
+   * The bound is the largest working set one run can finish with: a run restarts on each node it
+   * misses, so past the bound (with the LRU cache) it faults per node and can run out of attempts
+   * (`WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, as `%pip install numpy` did at 128 MiB). Other readers
+   * keep at most `maxCacheBytes`. The nodes are dropped when the last reader releases, or when the
+   * last whole-tree reader does and they exceed `maxCacheBytes`.
    */
   readonly maxRetainedBytes?: number
   readonly maxChunkBytes?: number
@@ -98,7 +100,7 @@ export interface CasOptions {
 /** Default byte bound of a store's in-memory read cache (`CasOptions.maxCacheBytes`). */
 export const DEFAULT_CAS_CACHE_BYTES = 64 * 1024 * 1024
 /** Default byte bound of the nodes whole-tree readers hold (`CasOptions.maxRetainedBytes`). */
-export const DEFAULT_CAS_RETAINED_BYTES = 128 * 1024 * 1024
+export const DEFAULT_CAS_RETAINED_BYTES = 512 * 1024 * 1024
 /** Default maximum payload of one CAS node (`CasOptions.maxChunkBytes`). */
 export const DEFAULT_CAS_MAX_CHUNK_BYTES = 4 * 1024 * 1024
 

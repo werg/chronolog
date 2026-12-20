@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from './bytes-store.js'
-import { ContentAddressedStore, computeCasHash } from './cas.js'
+import { ContentAddressedStore, computeCasHash, DEFAULT_CAS_RETAINED_BYTES } from './cas.js'
 
 describe('ContentAddressedStore', () => {
   it('stores and verifies explicit-link DAG nodes with public/private partition isolation', async () => {
@@ -330,5 +330,38 @@ describe('immutable CAS read budgets and visibility', () => {
     const reader4 = new ContentAddressedStore({ store: spyStore })
     await expect(reader4.getMany([pubHashes[9]!, pubHashes[10]!], 'public')).rejects.toThrow(`CAS_CORRUPT: ${pubHashes[10]!}`)
     await expect(reader4.getRawMany([{ hash: pubHashes[10]!, partition: 'public' }])).rejects.toThrow(`CAS_CORRUPT: ${pubHashes[10]!}`)
+  })
+})
+
+describe('ContentAddressedStore.hydrateTree retained bound', () => {
+  // A Python image with pip and the numpy/OpenBLAS wheels is past 128 MiB. A WASI run restarts on
+  // every node it misses, so a tree it cannot hold whole made `%pip install numpy` fault per node
+  // until it ran out of attempts (WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED).
+  const MiB = 1024 * 1024
+  const tree = async (cas: ContentAddressedStore): Promise<{ root: string; leaves: string[] }> => {
+    const leaves: string[] = []
+    for (let i = 0; i < 80; i++) {
+      const bytes = new Uint8Array(2 * MiB).fill(i + 1)
+      leaves.push(await cas.put(bytes, [], 'public'))
+    }
+    return { root: await cas.put(new TextEncoder().encode('image'), leaves, 'public'), leaves }
+  }
+
+  it('holds a whole 160 MiB tree under the default bound, and refuses it past an explicit smaller one', async () => {
+    expect(DEFAULT_CAS_RETAINED_BYTES).toBe(512 * MiB)
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const { root, leaves } = await tree(cas)
+    const release = cas.retainReads({ wholeTrees: true })
+    try {
+      expect(await cas.hydrateTree(root, 'public')).toBe(true)
+      expect(leaves.every(leaf => cas.hasLoadedSync(leaf, 'public'))).toBe(true)
+    } finally { release() }
+
+    const bounded = new ContentAddressedStore({ store: new MemoryBytesStore(), maxRetainedBytes: 128 * MiB })
+    const small = await tree(bounded)
+    const releaseBounded = bounded.retainReads({ wholeTrees: true })
+    try {
+      expect(await bounded.hydrateTree(small.root, 'public')).toBe(false)
+    } finally { releaseBounded() }
   })
 })
