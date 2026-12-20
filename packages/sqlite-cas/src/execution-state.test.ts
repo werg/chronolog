@@ -17,6 +17,14 @@ export default {
   query() { return read(); },
   reduce() { try { return { ok: true, state: read() }; } catch { return { ok: true, state: 'caught' }; } },
 };
+export const probe = {
+  reduce() {
+    const db = openDb(null);
+    try { return { ok: true, state: db.query("SELECT chronolog_topic_query('other') AS v").rows[0][0] }; }
+    catch { return { ok: true, state: 'caught' }; }
+    finally { db.close(); }
+  },
+};
 export const catalog = { query(state, input) {
   const db = openDb(null);
   try { return db.query(input.sql).rows; } finally { db.close(); }
@@ -45,7 +53,8 @@ async function fixture() {
     cas, casPartition: 'private', readOnly: true, local: true,
     maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 100_000, ...over,
   })
-  return { store, input, sandbox: new QuickJsSandbox({ sqliteDriver: driver }) }
+  const answer = `cas:sha256-${await cas.put(utf8('export default { query() { return 42; } };'), [], 'public')}`
+  return { store, cas, answer, input, sandbox: new QuickJsSandbox({ sqliteDriver: driver }) }
 }
 
 describe('SQLite explicit execution snapshot and read-side history', () => {
@@ -59,6 +68,19 @@ describe('SQLite explicit execution snapshot and read-side history', () => {
       .toEqual({ ok: true, value: { ok: true, state: ['accepted', OP, OP, 0] } })
     expect(await sandbox.invoke(input({ cas, moduleSpecifier: 'app/outer' })))
       .toEqual({ ok: true, value: ['accepted', OP, OP, 0] })
+  })
+
+  it('keeps missing state dependencies uncatchable through SQL scalar callbacks', async () => {
+    const { answer, input, sandbox } = await fixture()
+    const probe = (module: string) => input({
+      exportName: 'probe', method: 'reduce', imports: { ...input().imports, 'app/other': module },
+      topicBindings: { notes: { module: 'app/sql' }, other: { module: 'app/other' } }, topics: { notes: null, other: null },
+    })
+    // chronolog_topic_query runs the bound topic's query: its answer comes back through SQL
+    expect(await sandbox.invoke(probe(answer))).toEqual({ ok: true, value: { ok: true, state: '42' } })
+    // A module the store lacks interrupts the invocation: the program's try/catch never sees it
+    await expect(sandbox.invoke(probe(`cas:sha256-${'e'.repeat(64)}`)))
+      .rejects.toMatchObject({ name: 'MissingDependencyError', hash: 'e'.repeat(64) })
   })
 
   it('answers nothing from an empty snapshot and no private receipts to a public-only read', async () => {

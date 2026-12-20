@@ -266,7 +266,7 @@
   "packages/records/src/record-envelope.test.ts": 2,
   "packages/records/src/stream.test.ts": 5,
   "packages/sqlite-cas/src/clean-fork.test.ts": 1,
-  "packages/sqlite-cas/src/execution-state.test.ts": 2,
+  "packages/sqlite-cas/src/execution-state.test.ts": 3,
   "packages/sqlite-cas/src/host-imports.test.ts": 2,
   "packages/sqlite-cas/src/lazy-builtin.test.ts": 6,
   "packages/sqlite-cas/src/post-quantum-actor.test.ts": 2,
