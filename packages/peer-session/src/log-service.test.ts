@@ -1195,6 +1195,31 @@ describe('hosted log service', () => {
     await expect(pull()).resolves.toBeDefined()
     expect(await host.service.canReadLog(genesis.logId, owner.publicKeyHex)).toBe(true)
   })
+
+  it('answers a retry of a fact it holds with that entry, though the author was suspended since', async () => {
+    const suspended = new Set<string>()
+    const host = openLogServiceHost({
+      identity: createLogIdentity({ accountId: 'log-service' }),
+      store: new MemoryBytesStore(),
+      suspendedAccount: (_logId, accountId) => suspended.has(accountId),
+    })
+    const owner = createLogIdentity({ accountId: 'agent:a2' })
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const fact = (n: number) => signFact(
+      { v: 1, author: owner.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: { n } }] },
+      owner.signingSeed,
+    )
+    const first = fact(1)
+    // Stored, and its answer lost: the author retries the same signed fact
+    const [stored] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [{ publicFact: first }] })
+    expect(stored).toMatchObject({ ok: true })
+    suspended.add('agent:a2')
+    const [retried] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [{ publicFact: first }] })
+    expect(retried).toMatchObject({ ok: true, entry: { factId: (stored as { readonly entry: { readonly factId: string } }).entry.factId } })
+    // Nearest other: a new fact of the suspended author is refused
+    const [fresh] = await host.service.submitEntries(genesis.logId, { domain: 'feed', items: [{ publicFact: fact(2) }] })
+    expect(fresh).toMatchObject({ ok: false, code: 'PRINCIPAL_SUSPENDED' })
+  })
 })
 
 it('overlaps independent cold reads and drains a failed pull before the next request', async () => {

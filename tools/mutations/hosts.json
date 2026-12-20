@@ -422,5 +422,13 @@
     "replace": "      throw err",
     "suite": "packages/peer-session/src/log-content-publish.test.ts",
     "test": "the service refuses a root missing a node, and a publication sent on a wrong hint goes again whole"
+  },
+  {
+    "id": "hosts-retry-judged-before-dedupe",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    const entry = await this.#stored(logId, params.domain, factId)\n    if (entry !== null) return { ok: true, entry }",
+    "replace": "    const entry = await this.#stored(logId, params.domain, factId)\n    if (entry !== null && !this.#isSuspended(log, senderHex)) return { ok: true, entry }",
+    "suite": "packages/peer-session/src/log-service.test.ts",
+    "test": "answers a retry of a fact it holds with that entry, though the author was suspended since"
   }
 ]

@@ -183,7 +183,7 @@
   "packages/peer-session/src/log-service-content-reads.test.ts": 3,
   "packages/peer-session/src/log-service-deadline.test.ts": 3,
   "packages/peer-session/src/log-service-legacy-positions.test.ts": 2,
-  "packages/peer-session/src/log-service.test.ts": 36,
+  "packages/peer-session/src/log-service.test.ts": 37,
   "packages/peer-session/src/log-session-robustness.test.ts": 15,
   "packages/peer-session/src/log-shared-content.test.ts": 10,
   "packages/peer-session/src/log-side-builds.test.ts": 4,

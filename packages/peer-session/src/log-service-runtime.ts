@@ -2219,6 +2219,15 @@ export class LogService {
       return { ok: false, code: 'UNAUTHORIZED', reason: 'FACT_WITHDRAWN: a moderator withdrew this fact' }
     }
 
+    // A retry of a fact this log holds is answered with the entry it holds, before anything that can
+    // change since it was stored (the clock, the author's standing, an epoch's readers, the rate
+    // window): an attempt whose answer was lost then settles on the retry, and the author never
+    // takes a fact the log holds for refused (and drops it, past the cursor that brought it)
+    const inBatch = batch.get(factId)
+    if (inBatch !== undefined) return inBatch
+    const entry = await this.#stored(logId, params.domain, factId)
+    if (entry !== null) return { ok: true, entry }
+
     // A fact dated further ahead than the domain's policy allows is held by replicas until due: the
     // author retries then. A hidden author time cannot be checked here; replicas hold it all the same.
     const shown = shownAuthorTime(params)
@@ -2273,12 +2282,6 @@ export class LogService {
         if (authorStanding.joins === undefined) guest = authorStanding
       }
     }
-
-    // Deduplicate idempotent retries BEFORE charging the ingress rate limit!
-    const inBatch = batch.get(factId)
-    if (inBatch !== undefined) return inBatch
-    const entry = await this.#stored(logId, params.domain, factId)
-    if (entry !== null) return { ok: true, entry }
 
     // A fold may read the content a fact declares, and every reader fetches it from here: so a fact
     // declaring content the log does not hold in full is refused, never settled (`declaredContent`;
