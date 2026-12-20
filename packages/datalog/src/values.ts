@@ -616,7 +616,7 @@ export function tupleKeyHex(tuple: DatalogTuple): string {
 
 /**
  * Computes `H(domain_sep || encodeTuple(keyValues))` for hash-keyed prolly-tree
- * proof obligations (REDESIGN.md §5.4).
+ * proof obligations.
  */
 export function computeHashKey(domainSep: string, keyValues: DatalogTuple): Uint8Array {
   const sepBytes = utf8(domainSep)

@@ -8,7 +8,7 @@ import { pseudonymHash } from './log-session-identity.js'
 import type { DomainLogGenesis, DomainPrivacy, DomainRecord, ForkBase } from './log-session-types.js'
 
 /**
- * The fork family a log belongs to (REDESIGN §8.5): the root log a copy descends from, or the log
+ * The fork family a log belongs to (docs/FORKS.md): the root log a copy descends from, or the log
  * itself when it is no copy. A `family`-targeted command fact is valid in every log of the family.
  */
 export function familyRootOf(genesis: Pick<DomainLogGenesis, 'logId' | 'origin'>): string {

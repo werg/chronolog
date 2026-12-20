@@ -37,7 +37,7 @@ import {
   valuesEqual,
 } from './values.js'
 
-/** Fixed logical resource counters (REDESIGN.md §6.5). */
+/** Fixed logical resource counters. */
 export interface DatalogUsageVector {
   wasmOps: number
   jsTicks: number
@@ -829,7 +829,7 @@ export class ReferenceResult {
 
   /**
    * Standard `can(principal, action, resource)` query with enforcement kind
-   * and on-demand minimal provenance proof (REDESIGN.md §5.3).
+   * and on-demand minimal provenance proof.
    */
   queryCan(principal: DatalogValue, action: DatalogValue, resource: DatalogValue): CanAnswer {
     const tuple: DatalogTuple = [principal, action, resource]
@@ -859,7 +859,7 @@ export class ReferenceResult {
   }
 
   /**
-   * On-demand top-down provenance proof search (REDESIGN.md §5.2 & §5.4).
+   * On-demand top-down provenance proof search.
    * Reconstructs the minimal deterministic supporting base facts + exact-key
    * negated atom obligations directly from materialized relations without
    * storing provenance columns in relation state.
@@ -2157,7 +2157,7 @@ export function evaluateProgram(
     }
   }
 
-  // 4. Tumbling-window bucket GC (REDESIGN.md §5.1).
+  // 4. Tumbling-window bucket GC.
   let expiredTuples = 0
   const activeBuckets: Record<string, bigint> = {}
 

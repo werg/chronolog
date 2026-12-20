@@ -13,7 +13,7 @@ import {
 } from '@chronolog/peer-session'
 
 /**
- * Layer 3: union merges across a fork family (REDESIGN §8.5). Whatever tree of copies and whatever
+ * Layer 3: union merges across a fork family (docs/FORKS.md). Whatever tree of copies and whatever
  * target a command fact names, the service admits it to a log as itself exactly when the target
  * covers that log: its own `log`, its `lineage` (the log or the log it was copied from) or, for a
  * `family` command, its home (the copy it names, else the root). Every other log of the family

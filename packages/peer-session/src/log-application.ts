@@ -296,7 +296,7 @@ export interface LogSubmission {
    */
   readonly attest?: boolean | 'deferred'
   /**
-   * `family`: the write is valid in every log of this log's fork family (REDESIGN §8.5), so copies
+   * `family`: the write is valid in every log of this log's fork family (docs/FORKS.md), so copies
    * that follow this log, or this log's parent merging from it, can admit it with its signature.
    * Only on public domains. Defaults to this log alone.
    */

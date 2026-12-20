@@ -2,7 +2,7 @@
 
 > Status: Phase 1 normative specification for `@chronolog/datalog`.
 > Companion implementation: [packages/datalog/src/](../packages/datalog/src/index.ts).
-> Architecture context: `REDESIGN.md` §4.1, §4.7, §5.1–§5.7, §6.5, §7, §9.2, §10.
+> Architecture context: [ARCHITECTURE.md](ARCHITECTURE.md).
 
 ## 1. Purpose and Equivalence Contract
 
@@ -335,7 +335,7 @@ Evaluated against final materialized state $M$:
 
 ## 7. Logical `UsageVector` Metering
 
-Every evaluator tracks the fixed deterministic `UsageVector` (`REDESIGN.md` §6.5):
+Every evaluator tracks the fixed deterministic `UsageVector` ([ARCHITECTURE.md](ARCHITECTURE.md)):
 
 ```text
 UsageVector = { wasmOps, jsTicks, sqlSteps, pageReads, pageWrites, casBytes, bytesHashed, sigVerifies }

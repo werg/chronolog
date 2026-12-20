@@ -1,4 +1,4 @@
-// Union merges across a fork family (REDESIGN §8.5): a command fact that targets the family is valid
+// Union merges across a fork family (docs/FORKS.md): a command fact that targets the family is valid
 // in every log of it, so following a parent and merging from a copy admit the original signed facts,
 // with their authors and author times, under the destination's own rules.
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'

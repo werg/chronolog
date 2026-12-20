@@ -89,7 +89,7 @@ rate_allowed(Principal, Bucket) :-
   Bucket = bucket(Now, Window),
   count(E : ingress_bucket_event(Principal, Bucket, E)) < RateLimit.
 
-// 6. Notification capability + bad_notice K-confirmation revocation (REDESIGN.md §9.2)
+// 6. Notification capability + bad_notice K-confirmation revocation
 confirmed_bad_notice(Group, Sender, FactId) :-
   bad_notice(Group, Sender, FactId, Reporter),
   label_holder(Group, Reporter),

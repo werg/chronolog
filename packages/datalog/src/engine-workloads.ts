@@ -519,7 +519,7 @@ verified_build(Tree) :-
   active_builder(Builder),
   derives(Drv, Tree).
 
-// Servable branch rule (REDESIGN.md §7)
+// Servable branch rule
 servable(Branch, Tree) :-
   active_release(Branch, Tree),
   require_verified_build(Branch),

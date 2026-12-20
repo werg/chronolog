@@ -336,7 +336,7 @@ export type FamilyImportResult =
 
 /**
  * Admit command facts of another log of this log's fork family, with their original signatures
- * (a union merge, REDESIGN §8.5): following a parent, or merging from a copy. A family command
+ * (a union merge, docs/FORKS.md): following a parent, or merging from a copy. A family command
  * written in another log enters this one as an import (`FactPart` `import`), a fact this device
  * signs now that carries the original: this log folds the command at the import's place, never at
  * its original author time, so a command final in its own log (and so at least a window old) is
