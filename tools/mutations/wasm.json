@@ -250,8 +250,8 @@
   {
     "id": "wasm-quantum-pkg-fd-narrowed-away",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      if (saved.builtin || pkg !== null || tmpSub(saved.path) !== null || allowed(saved.path)) {",
-    "replace": "      if (saved.builtin || tmpSub(saved.path) !== null || allowed(saved.path)) {",
+    "find": "      if (saved.builtin || pkg !== null || inChronolog || tmpSub(saved.path) !== null || allowed(saved.path)) {",
+    "replace": "      if (saved.builtin || inChronolog || tmpSub(saved.path) !== null || allowed(saved.path)) {",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "mounts input packages read-only at /pkg in a resident process, outside its drive reads and checkpoint"
   },
@@ -586,7 +586,7 @@
   {
     "id": "wasm-quantum-cold-memory-one-node-per-retry",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)\n",
+    "find": "    await hydrateMerkleMemory(cas, rootHash, memoryBytes, readPart)\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "resumes a process with a 30 MiB memory image from a cold store"
@@ -594,7 +594,7 @@
   {
     "id": "wasm-chronolog-device-oneshot-query-without-permission",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "    if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }\n",
+    "find": "  if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
@@ -609,9 +609,9 @@
   },
   {
     "id": "wasm-chronolog-device-oneshot-exec-without-permission",
-    "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "      if (!shared.writesAllowed.has(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }\n",
-    "replace": "",
+    "source": "packages/materializer/src/wasi-vfs-router.ts",
+    "find": "    if (!host.canWrite(req.topic)) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }\n    const err = host.stageWrite(req.topic, 'exec', ",
+    "replace": "    const err = host.stageWrite(req.topic, 'exec', ",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
   },
@@ -665,9 +665,9 @@
   },
   {
     "id": "wasm-chronolog-device-oneshot-http",
-    "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "    if (req.call === 'http' || req.call === 'link') return { error: 'chronolog:unavailable' }\n",
-    "replace": "    if (req.call === 'link') return { error: 'chronolog:unavailable' }\n",
+    "source": "packages/materializer/src/wasi-vfs-router.ts",
+    "find": "host.handleHttp(req.request as Readonly<Record<string, JsonValue>>) : { error: 'chronolog:unavailable' }",
+    "replace": "host.handleHttp(req.request as Readonly<Record<string, JsonValue>>) : { value: null }",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "refuses /dev/chronolog calls a program may not make, and charges each request as its import"
   },
@@ -1082,8 +1082,8 @@
   {
     "id": "wasm-side-build-malformed-faults",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      try { taken = storedSideBuild(cas, stored, partition) } catch (error) { if (error instanceof MissingDependencyError) throw error }\n",
-    "replace": "      taken = storedSideBuild(cas, stored, partition)\n",
+    "find": "      try { taken = storedSideBuild(cas, stored, partition === 'public' ? 'public' : 'any') } catch (error) { if (error instanceof MissingDependencyError) throw error }\n",
+    "replace": "      taken = storedSideBuild(cas, stored, partition === 'public' ? 'public' : 'any')\n",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "keeps a side module build beyond the run, and takes a kept build instead of compiling only when it is that build"
   },
@@ -1706,7 +1706,7 @@
   {
     "id": "wasm-image-not-mounted",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  const effectivePackages: Record<string, string> = { ...(await wasiProcV3Packages(cas, descriptor, partition)) }",
+    "find": "  const effectivePackages: Record<string, string> = { ...(await wasiProcV3Packages(cas, descriptor, readPart)) }",
     "replace": "  const effectivePackages: Record<string, string> = { ...(descriptor.packages ?? {}) }",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "mounts an image's packages under the descriptor's own, reading the image node alone and no package the run does not use"
@@ -1745,9 +1745,9 @@
   },
   {
     "id": "wasm-link-one-shot",
-    "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "if (req.call === 'http' || req.call === 'link') return { error: 'chronolog:unavailable' }",
-    "replace": "if (req.call === 'http') return { error: 'chronolog:unavailable' }",
+    "source": "packages/materializer/src/wasi-vfs-router.ts",
+    "find": "host.handleLink(req.request as Readonly<Record<string, JsonValue>>) : { error: 'chronolog:unavailable' }",
+    "replace": "host.handleLink(req.request as Readonly<Record<string, JsonValue>>) : { value: null }",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "links a package directory onto the drive by reference: readable at once, staged as one writeTree"
   },
@@ -1794,8 +1794,8 @@
   {
     "id": "wasm-tmp-not-written-through",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "          if (inTmp !== null) tmpPut(inTmp, entry.data)\n          else if (sub !== null",
-    "replace": "          if (sub !== null",
+    "find": "          if (inTmp !== null) tmpPut(inTmp, entry.data)\n          else if (chronologFs !== null && ChronologFs.split(entry.path) !== null && !entry.control && !entry.detached) {",
+    "replace": "          if (chronologFs !== null && ChronologFs.split(entry.path) !== null && !entry.control && !entry.detached) {",
     "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
     "test": "keeps a file written in one slice for the next, in the checkpoint and never on the drive"
   },
@@ -2138,8 +2138,8 @@
   {
     "id": "wasm-oneshot-unreadable-build-fails-run",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "    try {\n      const bytes = await readBlobDag(this.cas, root, this.partition)\n      return bytes === null ? null : { root, bytes }\n    } catch { return null }",
-    "replace": "    return { root, bytes: await readBlobDag(this.cas, root, this.partition) as Uint8Array }",
+    "find": "    try {\n      const readPart: CasPartition | 'any' = this.partition === 'public' ? 'public' : 'any'\n      const bytes = await readBlobDag(this.cas, root, readPart)\n      return bytes === null ? null : { root, bytes }\n    } catch { return null }",
+    "replace": "    const readPart: CasPartition | 'any' = this.partition === 'public' ? 'public' : 'any'\n    return { root, bytes: await readBlobDag(this.cas, root, readPart) as Uint8Array }",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "builds again a build the store names but cannot give, to the same outcome"
   },
@@ -2410,8 +2410,8 @@
   {
     "id": "wasm-pinned-build-from-inputs",
     "source": "packages/materializer/src/wasi-proc-v3.ts",
-    "find": "  const pinned = await descriptorPins(cas, descriptor, partition)\n",
-    "replace": "  const pinned = await descriptorPins(cas, isRecord(options.inputs) && isRecord(options.inputs.packages) ? { ...descriptor, packages: { ...descriptor.packages, ...(options.inputs.packages as Record<string, string>) } } : descriptor, partition)\n",
+    "find": "  const pinned = await descriptorPins(cas, descriptor, readPart)\n",
+    "replace": "  const pinned = await descriptorPins(cas, isRecord(options.inputs) && isRecord(options.inputs.packages) ? { ...descriptor, packages: { ...descriptor.packages, ...(options.inputs.packages as Record<string, string>) } } : descriptor, readPart)\n",
     "suite": "packages/materializer/src/wasi-proc-v3-builds.test.ts",
     "test": "takes a build the descriptor's packages pin, reads no other, and leaves the choice to the caller's builds"
   },
