@@ -245,6 +245,8 @@ export class LogSignals {
   readonly #selfKeyId: string
   #seq = 0
   readonly #seen = new Map<string, number>()
+  /** When `#seen` next forgets the frames no clock offset could take again (`#remember`). */
+  #pruneAt = 0
   readonly #subscribers = new Set<Subscriber>()
   readonly #joins = new Map<string, number>()
   readonly #routes = new Map<string, LogSignalRoute>()
@@ -703,20 +705,25 @@ export class LogSignals {
   }
 
   /**
-   * Remembered until no copy of it could be taken again: a copy is read as from a device whose clock
-   * is off (`signalClockOffset`) until `LOG_SIGNAL_MAX_CLOCK_OFFSET_MS` past its issue time as sent.
+   * The replay cache, keyed by the frame id (author, session, sequence; signed, or bound to the link
+   * that authenticated it). Remembered until no copy of it could be taken again: a copy is read as
+   * from a device whose clock is off (`signalClockOffset`) until `LOG_SIGNAL_MAX_CLOCK_OFFSET_MS`
+   * past its issue time as sent, however long its own time to live, and whatever time it was read
+   * at. Forgotten by time (at most every `LOG_SIGNAL_MAX_SKEW_MS`) and when full; full of frames
+   * that could still come again, it takes no new one (dropped as a duplicate, never readmitting an
+   * old one).
    */
   #remember(frame: LogSignalFrame, sentIssuedAtMs: number): boolean {
     if (this.#seen.has(frame.id)) return false
-    if (this.#seen.size >= MAX_REMEMBERED_FRAMES) this.#prune()
+    const now = this.#host.now()
+    if (this.#seen.size >= MAX_REMEMBERED_FRAMES || now >= this.#pruneAt) this.#prune(now)
     if (this.#seen.size >= MAX_REMEMBERED_FRAMES) return false
     this.#seen.set(frame.id, Math.max(frame.expiresAtMs, sentIssuedAtMs + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS))
-    if (this.#seen.size % 1024 === 0) this.#prune()
     return true
   }
 
-  #prune(): void {
-    const now = this.#host.now()
+  #prune(now: number): void {
+    this.#pruneAt = now + LOG_SIGNAL_MAX_SKEW_MS
     for (const [id, expires] of this.#seen) if (expires <= now - LOG_SIGNAL_MAX_SKEW_MS) this.#seen.delete(id)
   }
 

@@ -1926,5 +1926,13 @@
     "replace": "if (held !== undefined && (held.entry.issuedAtMs",
     "suite": "packages/peer-session/src/log-presence-chain.test.ts",
     "test": "an older presence frame of a session, held back by the relay and read on the receiver's clock, does not replace a newer one"
+  },
+  {
+    "id": "peers-signal-replay-forgotten-early",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "this.#seen.set(frame.id, Math.max(frame.expiresAtMs, sentIssuedAtMs + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS))",
+    "replace": "this.#seen.set(frame.id, frame.expiresAtMs)",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "a signal taken once is dropped when the relay hands it over again, for as long as any clock offset would still take it; a fresh one is delivered"
   }
 ]

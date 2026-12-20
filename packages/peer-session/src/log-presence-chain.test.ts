@@ -224,3 +224,40 @@ describe('presence hash chains', () => {
     p.stop()
   })
 })
+
+describe('signal replay', () => {
+  it('a signal taken once is dropped when the relay hands it over again, for as long as any clock offset would still take it; a fresh one is delivered', async () => {
+    // a's clock two minutes behind b's: b reads a's frames on its own clock (`signalClockOffset`)
+    const skew = { a: -120_000, b: 0 }
+    const p = pair(undefined, skew)
+    const got: unknown[] = []
+    const stop = new AbortController()
+    void (async () => { for await (const s of p.engines.b.subscribe({ topics: ['chat'], signal: stop.signal })) got.push(s.payload) })()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    await p.engines.a.send('chat', 'first')
+    await until(() => got.length === 1, 5_000)
+    expect(got).toEqual(['first'])
+    const first = p.relayed.a.at(-1)!
+    // Handed over again at once: a duplicate
+    const duplicates = p.engines.b.diagnostics().dropped.duplicate
+    expect(await p.engines.b.receiveRelayed({ f: first })).toBe(false)
+    // Two and a half minutes on (as b reads time): long past the frame's time to live, read on b's
+    // clock or a's, but a copy would still be read as from a clock 4.5 minutes behind. The fresh
+    // signal is delivered, and the cache forgets what it no longer needs, not this frame
+    skew.b = 150_000
+    await p.engines.a.send('chat', 'second')
+    await until(() => got.length === 2, 5_000)
+    expect(got).toEqual(['first', 'second'])
+    expect(await p.engines.b.receiveRelayed({ f: first })).toBe(false)
+    expect(p.engines.b.diagnostics().dropped.duplicate - duplicates).toBe(2)
+    // Past the largest clock offset it would be read with: too old to take at all
+    skew.b = 230_000
+    const expired = p.engines.b.diagnostics().dropped.expired
+    expect(await p.engines.b.receiveRelayed({ f: first })).toBe(false)
+    expect(p.engines.b.diagnostics().dropped.expired - expired).toBe(1)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(got).toEqual(['first', 'second'])
+    stop.abort()
+    p.stop()
+  })
+})
