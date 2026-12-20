@@ -613,7 +613,7 @@ Each feature, the clock it read before, and what it needs now. "Fold" means ever
 | Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Author time | Fold | Unchanged |
 | Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Author time | Fold | Author time with anchors. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |
 | Proc timers (fire when `authorTime >= nextDeadlineMs`) | proc-tree std program | Author time | Fold | Author time and the hold rule. Firing early is bounded by `maxFutureSkewMs` |
-| Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` | `queryFinal` | Fold read | The final cut. Its domain should use a small `slackMs` |
+| Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` in the Tendriller repository | Author time (`session.nextAuthorTime`) | Fold | Unchanged. A timer reads the process tree as the device holds it and never waits for finality |
 | Tendriller key delivery | `server/src/log-service.ts` | Watermark | Local | Authority finality: trigger on a new final cut |
 | Checkpoint claims | `log-service-runtime.ts` | Watermark | Fold-relevant | The final cut `F`. When to publish stays local |
 | Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Service clock and watermark | Local | Behind a checkpoint at a final cut. The age floor stays local |

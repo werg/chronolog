@@ -83,7 +83,7 @@ threshold stay fixed. Verify the complete chain against genesis and check
 the current roster on each signing device. Rebuild candidate evidence after
 rotation. Source protection and log membership have their own recovery steps.
 
-Tendriller's `docs/RELEASE_ADMINISTRATION.md` describes its host and kit
+`docs/RELEASE_ADMINISTRATION.md` in the Tendriller repository describes its host and kit
 deployment checks. A host binary or workspace upgrade does not subscribe
 application reducers. To opt in, pin the correct artifact keys at creation,
 run the follower below and check the page's actual rule and applied version.
