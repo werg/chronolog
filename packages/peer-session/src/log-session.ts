@@ -6817,7 +6817,12 @@ export class LogSession {
       unchanged = start === resumed && resumed?.whole === true && from === rows.length &&
         tip?.authorityVersion === (view?.version ?? -1) && tip.settled.applied === applied && !this.#interrupted.has(domain)
       kept64.push(...(resumed?.kept ?? []).filter(k => k.count <= from))
-      count = from + await apply(live, rows.slice(from), false, n => { if ((from + n) % LIVE_KEEP_EVERY === 0) kept64.push({ count: from + n, engine: live.clone() }) })
+      // `#keepLive` keeps only the last LIVE_KEPT_COPIES copies, and a copy costs O(facts folded) (its
+      // outcomes): a long refold copies only where a copy is still among them once it completes
+      const keepAfter = rows.length - LIVE_KEPT_COPIES * LIVE_KEEP_EVERY
+      count = from + await apply(live, rows.slice(from), false, n => {
+        if ((from + n) % LIVE_KEEP_EVERY === 0 && from + n > keepAfter) kept64.push({ count: from + n, engine: live.clone() })
+      })
       if (start === null || from < count) perfCount(start === null || start !== resumed ? 'session.live-fold.refolded' : 'session.live-fold.extended', count - from)
     }
     if (view && !interruption) {
@@ -6964,6 +6969,8 @@ export class LogSession {
     const tried = new Set<string>()
     let pending: LogMomentPending | null = null
     let count = from.count
+    // Only the last PAST_KEPT_COPIES copies stay (`#keepPast`), each O(facts folded): copy only where one can
+    const keepAfter = rows.length - PAST_KEPT_COPIES * LIVE_KEEP_EVERY
     for (; count < rows.length; count++) {
       const r = rows[count]!
       try { await this.#foldRow(engine, domain, r, count < finalCount, tried, past, false) } catch (err) {
@@ -6971,7 +6978,7 @@ export class LogSession {
         pending = { domain, factId: r.id, reason: err.detail ?? err.reason }
         break
       }
-      if ((count + 1) % LIVE_KEEP_EVERY === 0) this.#keepPast(domain, rows.slice(0, count + 1).map(x => x.id), version, engine.clone())
+      if ((count + 1) % LIVE_KEEP_EVERY === 0 && count + 1 > keepAfter) this.#keepPast(domain, rows.slice(0, count + 1).map(x => x.id), version, engine.clone())
     }
     await this.#syncBindings(engine, domain, cut.t, past)
     const refolded = count - from.count
