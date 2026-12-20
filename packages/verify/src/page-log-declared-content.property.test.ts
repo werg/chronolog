@@ -1,4 +1,4 @@
-import { packResults, takeResults } from '../../peer-session/src/log-result-nodes.js'
+import { packResults, packResultsFromNodes, takeResults } from '../../peer-session/src/log-result-nodes.js'
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
 import { FoldInterruptedError, signFact } from '@chronolog/kernel'
@@ -332,4 +332,55 @@ it('a public command with a declared input can travel directly before an executi
   const dest = new ContentAddressedStore({ store: new MemoryBytesStore() })
   await takeResults(dest, [fact], nodes)
   expect(await dest.getRaw(hash, 'public')).toEqual(await source.getRaw(hash, 'public'))
+})
+
+it('execution claim hints include leaf outputs but never push interior process checkpoint trees into passive replicas', async () => {
+  const author = createLogIdentity()
+  const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const memPage = await source.put(utf8('wasm-ram-page'), [], 'public')
+  const checkpointRoot = await source.put(utf8('{"memoryRoot":"..."}'), [memPage], 'public')
+  const stdoutLeaf = await source.put(utf8('hello\n'), [], 'public')
+  const outputRoot = await source.put(utf8('{"checkpointRoot":"...","stdout":"..."}'), [checkpointRoot, stdoutLeaf].sort(), 'public')
+  const claimFact = signFact({
+    v: 1, author: author.publicKey, authorTime: 1, label: 'public',
+    target: { kind: 'log', logId: 'bb'.repeat(32) }, nonce: utf8('claim-checkpoint'),
+    parts: [{ kind: 'assertion', relation: 'claim', tuple: ['execution', 'bb'.repeat(32), casRef(outputRoot), null, null, null, null, null] }],
+  }, author.signingSeed)
+
+  const packed = packResults(source, [claimFact], 65536)
+  expect(packed.map(n => n.hash)).toEqual([outputRoot, stdoutLeaf])
+
+  const available = new Map<string, Uint8Array>()
+  for (const h of [outputRoot, checkpointRoot, stdoutLeaf, memPage]) {
+    available.set(h, (await source.getRaw(h, 'public'))!)
+  }
+  const noticePacked = packResultsFromNodes([claimFact], available, 65536, 32)
+  expect(noticePacked.map(n => n.hash)).toEqual([outputRoot, stdoutLeaf])
+
+  // Even if a sender attaches checkpointRoot directly, takeResults refuses interior subtrees of a claim.
+  const dest = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await takeResults(dest, [claimFact], [
+    { hash: outputRoot, bytes: available.get(outputRoot)! },
+    { hash: checkpointRoot, bytes: available.get(checkpointRoot)! },
+    { hash: stdoutLeaf, bytes: available.get(stdoutLeaf)! },
+    { hash: memPage, bytes: available.get(memPage)! },
+  ])
+  expect(await dest.getRaw(outputRoot, 'public')).toEqual(available.get(outputRoot))
+  expect(await dest.getRaw(stdoutLeaf, 'public')).toEqual(available.get(stdoutLeaf))
+  expect(await dest.getRaw(checkpointRoot, 'public')).toBeNull()
+  expect(await dest.getRaw(memPage, 'public')).toBeNull()
+
+  // Non-claim declared content (e.g. VFS / app scene CoW trees) still packs and admits nested subtrees.
+  const fileLeaf = await source.put(utf8('scene-bytes'), [], 'public')
+  const dirRoot = await source.put(utf8('{"file":"..."}'), [fileLeaf], 'public')
+  const editFact = signFact({
+    v: 1, author: author.publicKey, authorTime: 2, label: 'public',
+    target: { kind: 'log', logId: 'bb'.repeat(32) }, nonce: utf8('scene-edit'),
+    parts: [{ kind: 'command', topic: 'wm', command: 'saveGui', input: { root: casRef(dirRoot) } }],
+  }, author.signingSeed)
+  const editPacked = packResults(source, [editFact], 65536)
+  expect(editPacked.map(n => n.hash)).toEqual([dirRoot, fileLeaf])
+  await takeResults(dest, [editFact], editPacked)
+  expect(await dest.getRaw(dirRoot, 'public')).toEqual(await source.getRaw(dirRoot, 'public'))
+  expect(await dest.getRaw(fileLeaf, 'public')).toEqual(await source.getRaw(fileLeaf, 'public'))
 })
