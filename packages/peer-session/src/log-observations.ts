@@ -631,14 +631,23 @@ export class PageFollower {
       this.#seen.add(d.certificate)
       try {
         const root = parseCasRef(d.certificate)
-        await reader.fetchContent([root])
-        const node = await cas.get(root, 'public')
+        // A delivery whose content cannot be read now (the source's host is down, or has not
+        // got it yet) is not seen: the next poll tries it again. A packet that fails to verify
+        // stays seen, and rejected
+        let node: Awaited<ReturnType<typeof cas.get>> = null
+        try {
+          await reader.fetchContent([root])
+          node = await cas.get(root, 'public')
+        } finally {
+          if (node === null) this.#seen.delete(d.certificate)
+        }
         if (node === null) throw new Error('PAGE_OBSERVATION_DELIVERY_UNAVAILABLE')
         const certificate = lib.normalizePageCertificate(JSON.parse(new TextDecoder().decode(node.bytes)))
         if (lib.pageObservationId(certificate) !== d.certificate) throw new Error('PAGE_OBSERVATION_ENCODING_INVALID')
         const nodes = await cas.collectSubgraph([root], { allowedPartition: 'public', maxNodes: 32_768, maxBytes: 64 * 1024 * 1024 })
         const verdict = await this.#observations.receive({ certificate, nodes: nodes.map(n => ({ hash: n.hash, bytes: n.bytes })) })
         if (verdict.source !== this.source) throw new Error('PAGE_OBSERVATION_SOURCE_MISMATCH')
+        this.rejected.delete(d.certificate)
         taken++
       } catch (error) {
         this.rejected.set(d.certificate, error instanceof Error ? error.message : String(error))

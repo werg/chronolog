@@ -2,7 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { attestationMessage, PAGE_REPLAY_CAS_REF, QuickJsSandbox } from '@chronolog/materializer'
 import { signMLDSA65Sync } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore, computeCasHash, decodeCasNode, encodeCasNode } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore, computeCasHash, decodeCasNode, encodeCasNode, parseCasRef } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
@@ -184,6 +184,40 @@ describe('verified observations between page logs', () => {
     const reopened = await target.open(target.ownerIdentity, target.ownerStore)
     expect((await reopened.observations.evidence()).length).toBe(2)
     expect(await reopened.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { yes: 2 } } })
+  }, 180_000)
+
+  it('takes a delivery whose content could not be read on a later poll, and keeps a taken one taken', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service)
+    const target = await page(service)
+    await vote(source.voter, 'yes')
+    await source.owner.outbox.install('outbox')
+    await source.owner.observations.defineExport({ name: 'tally', domain: 'poll', projection: TALLY })
+    await source.owner.observations.consent('tally', [target.genesis.logId])
+    await target.owner.observations.connect({ name: 'poll', source: source.genesis.logId, domain: 'poll', projection: TALLY })
+    // The follower's store cannot produce the packet's root while `unreadable` names it (its source host down)
+    class FlakyCas extends ContentAddressedStore {
+      unreadable: string | null = null
+      override async get(...args: Parameters<ContentAddressedStore['get']>): ReturnType<ContentAddressedStore['get']> {
+        return args[0] === this.unreadable ? null : super.get(...args)
+      }
+    }
+    const store = new MemoryBytesStore()
+    const cas = new FlakyCas({ store })
+    const follower = await target.owner.observations.follow({ genesis: source.genesis, host: service, store, cas })
+    const sent = await source.owner.outbox.send('tally', target.genesis.logId)
+    cas.unreadable = parseCasRef(sent.certificate)
+    expect(await follower.poll()).toBe(0)
+    expect(follower.rejected.has(sent.certificate)).toBe(true)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'pending' })
+    // Readable again: the next poll takes it (before the fix it stayed seen, and was lost)
+    cas.unreadable = null
+    expect(await follower.poll()).toBe(1)
+    expect(follower.rejected.has(sent.certificate)).toBe(false)
+    expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', result: { value: { yes: 1 } } })
+    // A delivery taken is not taken again
+    expect(await follower.poll()).toBe(0)
+    await follower.stop()
   }, 180_000)
 
   it('follows a source with a key-group domain by reading its public domains only, as any visitor can', async () => {

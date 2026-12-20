@@ -1894,5 +1894,13 @@
     "replace": "this.#hold(peer)",
     "suite": "packages/peer-session/src/log-peer-mesh-violation.test.ts",
     "test": "holds a violating peer for the violation penalty, not the first backoff step"
+  },
+  {
+    "id": "peers-follower-unreadable-delivery-lost",
+    "source": "packages/peer-session/src/log-observations.ts",
+    "find": "if (node === null) this.#seen.delete(d.certificate)",
+    "replace": "if (node === null) void 0",
+    "suite": "packages/peer-session/src/log-observations.test.ts",
+    "test": "takes a delivery whose content could not be read on a later poll, and keeps a taken one taken"
   }
 ]
