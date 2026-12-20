@@ -34,8 +34,8 @@
   {
     "id": "checkpoint-install-claimer-unchecked",
     "source": "packages/peer-session/src/log-session-checkpoints.ts",
-    "find": "claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')",
-    "replace": "claim.throughMs)) void 'CHECKPOINT_CLAIMER_UNTRUSTED'",
+    "find": "`domain:${domain}`, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')",
+    "replace": "`domain:${domain}`, claim.throughMs)) void 'CHECKPOINT_CLAIMER_UNTRUSTED'",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "binds a topic and installs a checkpoint a peer handed it, with no host; an untrusted or altered one is still refused"
   },
