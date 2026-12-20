@@ -66,7 +66,7 @@
   {
     "id": "operations-keys-wait-for-final-admission",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "      return groupAdmits(this.#authorityGenesis, latest.registers, group, m.principalHex)\n",
+    "find": "      return groupAdmits(this.#authorityGenesis, latest.registers, group, m.principalHex, this.#keyTime(latest))\n",
     "replace": "      return this.#finallyAdmitted(group, m.principalHex)\n",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "seals keys to a member as soon as its admission is seen, and rotates the group when the log refuses the admission as late"

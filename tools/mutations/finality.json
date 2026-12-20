@@ -90,8 +90,8 @@
   {
     "id": "finality-future-write-dropped",
     "source": "packages/peer-session/src/log-session-sync.ts",
-    "find": "'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE'])",
-    "replace": "'EPOCH_ROTATION_REQUIRED'])",
+    "find": "'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED'])",
+    "replace": "'EPOCH_ROTATION_REQUIRED', 'EPOCH_EXPIRED'])",
     "suite": "packages/peer-session/src/log-sync-paging.test.ts",
     "test": "serves a device whose clock is far off: a slow one writes in the past, a fast one waits until due"
   },
