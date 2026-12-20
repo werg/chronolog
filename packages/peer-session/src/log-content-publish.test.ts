@@ -124,6 +124,33 @@ it('publishes the roots a write declares in one request and still sends availabl
   } finally { await app.close() }
 }, 60_000)
 
+it('publishes again when a host-holds hint is wrong for content too large to go inline, and the write is accepted', async () => {
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const identity = createLogIdentity()
+  const genesis = await createLog(service, { finality: 'none', creator: identity,
+    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
+  const app = await LogApplicationSession.open({ genesis, identity, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  try {
+    await app.sync()
+    const put = (text: string, links: string[] = []) => app.cas.put(new TextEncoder().encode(text), links, 'public')
+    const module = 'cas:sha256-' + await put('export default { reduce(state, tx) { return { ok: true, state: tx.payload } }, query(state) { return state } }')
+    expect((await app.session.bindTopic({ domain: 'notes', topic: 'notes', module })).ok).toBe(true)
+    await app.sync()
+    // More nodes than ride inline, so the write takes the separate putContent path
+    const leaves: string[] = []
+    for (let i = 0; i < 520; i++) leaves.push(await put('leaf ' + i))
+    const mid = await put('mid', [await put('under mid')])
+    const root = await put('root', [mid, ...leaves])
+    // A hint the service does not bear out: it never saw `mid` or what is under it
+    app.session.noteHostHolds([mid])
+    const write = await app.submit({ operationId: 'install.big', updates: [{ topic: 'notes', input: root }], content: [root] })
+    await app.sync()
+    expect(await write.materialized()).toMatchObject({ outcome: 'accepted' })
+    expect((await service.holdsContent(genesis.logId, [root, mid])).held).toEqual([root, mid])
+    expect(await app.query('notes', null)).toBe(root)
+  } finally { await app.close() }
+}, 60_000)
+
 it('piggybacks deep CoW Merkle diffs inline on submitEntries and delivers them in $log publicBatch.results with 0 getContent calls', async () => {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const aliceId = createLogIdentity()

@@ -157,7 +157,10 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
           } else {
             if (prepared.kind === 'separate') await session.publishDeclaredContent(chunkFacts)
             results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
-            if (prepared.kind === 'none' && results.some(r => !r.ok && r.code === 'CONTENT_UNAVAILABLE')) {
+            // A `#hostHolds` hint the service does not bear out (a link of a node it served, a
+            // subtree it holds only in part) skipped content it lacks, on either path: clear the
+            // hints and publish again, or the write is refused for content this device holds
+            if (results.some(r => !r.ok && r.code === 'CONTENT_UNAVAILABLE')) {
               session.clearHostHolds()
               await session.publishDeclaredContent(chunkFacts)
               results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
