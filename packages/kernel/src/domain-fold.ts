@@ -228,7 +228,6 @@ export interface ApplyBatchParams {
   readonly statementTimeMs: number
   readonly isSettled: boolean
   readonly height?: number
-  readonly publicDefaultState?: ReadonlyMap<string, unknown>
   readonly topicDomainLookup?: (topic: string) => string
   /**
    * Fuel the statement already used in an earlier call: a fold that goes on with the rest of a
@@ -1267,9 +1266,6 @@ export class DomainFoldEngine {
             },
             readableTopics: () => {
               const out: Record<string, unknown> = {}
-              if (this.isDefaultDomain && params.publicDefaultState && flowRulePermitsRead(this.label, 'public')) {
-                for (const [t, v] of params.publicDefaultState) out[t] = cloneTopicState(v)
-              }
               for (const t of stagedDynamicTopics.size ? [...this.topics, ...stagedDynamicTopics] : this.topics) {
                 const raw = stagedState.has(t) ? stagedState.get(t) : this.#state.raw(t)
                 if (!trial) registerTopicMirror(out, t, raw)
@@ -1291,14 +1287,7 @@ export class DomainFoldEngine {
             readTopic: targetTopic => {
               trial?.reads.add(targetTopic)
               if (this.topics.has(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
-              // Flow rule + domain isolation (§3.3, §3.4):
-              // Non-default domains read ONLY their own topics; default private domains also read public default.
-              if (this.isDefaultDomain && params.publicDefaultState?.has(targetTopic)) {
-                if (!flowRulePermitsRead(this.label, 'public')) {
-                  throw new FlowRuleViolationError(`Cannot read ${targetTopic}`)
-                }
-                return cloneTopicState(params.publicDefaultState.get(targetTopic))
-              }
+              // Domain isolation (§3.3, §3.4): a domain reads only its own topics
               throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
             },
             // Local views hold what this device registered: a durable fold reading them would give
