@@ -321,7 +321,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
               ...(request?.closure !== undefined ? { closure: request.closure } : {}),
             }),
             ...(session.host?.fetchBlob !== undefined ? {
-              fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) =>
+              fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) =>
                 session.host!.fetchBlob!(session.logId, rootHash, { ...opts, signal: opts?.signal ?? abort.signal }),
             } : {}),
             onHostHolds: hashes => session.noteHostHolds(hashes),

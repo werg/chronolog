@@ -39,7 +39,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
+import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -1381,7 +1381,7 @@ export class LogSession {
           prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined,
             request?.links === false ? { links: false } : request?.closure !== undefined ? { closure: request.closure } : undefined),
           ...(this.#host?.fetchBlob !== undefined ? {
-            fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) =>
+            fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) =>
               this.#host!.fetchBlob!(this.logId, rootHash, opts),
           } : {}),
           onHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
@@ -2792,6 +2792,86 @@ export class LogSession {
     }
   }
 
+  /**
+   * Stream and verify an entire immutable CAS subgraph rooted at `rootHash` via `GET /getBlob?...&t=pack&e=gzip`,
+   * persisting only nodes not already held in `cas`, recording all verified hashes in `#hostHolds`,
+   * and returning `null` cleanly on 404/unsupported/corrupt streams so `#fetchNodesInto` falls back
+   * transparently to chunked `getContent` + peers.
+   */
+  async #tryFetchPackInto(
+    cas: ContentAddressedStore,
+    host: LogServiceApi,
+    rootHash: string,
+    shown: ContentReadProgress | null,
+    progress?: {
+      readonly onBytes?: (bytes: number) => void
+      readonly signal?: AbortSignal
+    },
+  ): Promise<{
+    readonly complete: boolean
+    readonly fetchedCount: number
+    readonly allHashes: readonly string[]
+    readonly frontier: readonly string[]
+  } | null> {
+    if (host.fetchBlob === undefined) return null
+    const canGunzip = typeof DecompressionStream === 'function'
+    try {
+      const response = await host.fetchBlob(this.logId, rootHash, {
+        mediaType: 'pack',
+        ...(canGunzip ? { encoding: 'gzip' as const } : {}),
+        ...(progress?.signal !== undefined ? { signal: progress.signal } : {}),
+      })
+      if (response === null) return null
+      const isGzip = response.headers.get(CAS_BLOB_ENCODING_HEADER) === 'gzip'
+      let bodyStream = response.body
+      if (bodyStream === null) {
+        bodyStream = new Response(await response.arrayBuffer()).body
+      }
+      if (bodyStream === null) return null
+      if (isGzip) {
+        if (!canGunzip) return null
+        bodyStream = bodyStream.pipeThrough(new DecompressionStream('gzip'))
+      }
+      let fetchedCount = 0
+      const decoded = await streamDecodeCasPack(bodyStream, {
+        rootHash,
+        maxBytes: 64 * 1024 * 1024,
+        maxNodes: 32_768,
+        maxNodeBytes: cas.maxChunkBytes + 65_536,
+        ...(progress?.signal !== undefined ? { signal: progress.signal } : {}),
+        onBatch: async batch => {
+          const existing = await cas.getMany(batch.map(n => n.hash), 'public', { view: true })
+          const fresh: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
+          let freshBytes = 0
+          for (let i = 0; i < batch.length; i++) {
+            const node = batch[i]!
+            this.#hostHolds.add(node.hash)
+            for (const link of node.links) this.#hostHolds.add(link)
+            if (existing[i] !== null) continue
+            fresh.push({ hash: node.hash, bytes: node.encoded, partition: 'public' })
+            freshBytes += node.encoded.byteLength
+            shown?.node(node.hash, node.payloadBytes, node.links, true)
+          }
+          if (fresh.length > 0) {
+            await cas.putManyVerified(fresh)
+            fetchedCount += fresh.length
+            progress?.onBytes?.(freshBytes)
+          }
+          shown?.flush()
+        },
+      })
+      return {
+        complete: decoded.complete,
+        fetchedCount,
+        allHashes: decoded.allHashes,
+        frontier: decoded.frontier,
+      }
+    } catch (err) {
+      if (progress?.signal?.aborted === true) throw err
+      return null
+    }
+  }
+
   async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly string[], shown: ContentReadProgress | null, progress?: {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
@@ -2809,12 +2889,55 @@ export class LogSession {
     const seen = new Set<string>()
     const trackComplete = progress?.links !== false && progress?.bestEffort !== true
     const completeTrees = trackComplete ? this.#completeTreesFor(cas) : null
+    const packEligible = host !== null && host.fetchBlob !== undefined
+      && progress?.links !== false
+      && progress?.closure !== false
+      && progress?.bestEffort !== true
+      && initialRoots.size > 0
+      && initialRoots.size <= 4
+    const packAttempted = new Set<string>()
+    const rootCandidateLinks = new Map<string, readonly string[]>()
     // A fully warm root produces no progress. Inside a cold root the listener
     // still needs cached leaf sizes to account for a resumed transfer.
     const walkedInterior: string[] = []
     let hadIncomplete = false
     let fetched = 0
     let round = 0
+    const applyPackedRoots = async (candidates: readonly string[], todo: string[]): Promise<void> => {
+      if (host === null) return
+      const receivedSet = new Set<string>()
+      for (const rootHash of candidates) {
+        if (packAttempted.has(rootHash)) continue
+        packAttempted.add(rootHash)
+        const packed = await this.#tryFetchPackInto(cas, host, rootHash, shown, progress)
+        if (packed === null) continue
+        fetched += packed.fetchedCount
+        for (const h of packed.allHashes) {
+          seen.add(h)
+          receivedSet.add(h)
+        }
+        if (packed.complete) {
+          if (completeTrees !== null && completeTrees === this.#completeTreesFor(cas)) {
+            completeTrees.delete(rootHash)
+            completeTrees.add(rootHash)
+          }
+        } else {
+          for (const h of packed.frontier) if (!seen.has(h)) want.push(h)
+        }
+      }
+      if (receivedSet.size > 0) {
+        let write = 0
+        for (let i = 0; i < todo.length; i++) {
+          if (!receivedSet.has(todo[i]!)) todo[write++] = todo[i]!
+        }
+        todo.length = write
+        let wWrite = 0
+        for (let i = 0; i < want.length; i++) {
+          if (!receivedSet.has(want[i]!)) want[wWrite++] = want[i]!
+        }
+        want.length = wWrite
+      }
+    }
     while (want.length > 0) {
       progress?.signal?.throwIfAborted()
       const todo: string[] = []
@@ -2846,13 +2969,45 @@ export class LogSession {
             roundHits++
             shown?.node(h, node.bytes.byteLength, node.links, false)
             if (progress?.links !== false) {
+              if (packEligible && round === 0 && initialRoots.has(h) && node.links.length >= 6 && !packAttempted.has(h)) {
+                rootCandidateLinks.set(h, node.links)
+              }
               if (node.links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(h)
               for (const link of node.links) if (!seen.has(link)) want.push(link)
             }
           }
         }
       }
+      const preferPeersNow = progress?.idle !== true && this.#hasPeerNodes() && this.#now() < this.#peerPreferredUntil
+      // Trigger A: Pre-indexed cold root (e.g. a package library `chronolog-tree/v1` whose root
+      // node was already fetched alone, now faulted whole with `[fileHash, treeRoot]` or `[treeRoot]`).
+      if (packEligible && !preferPeersNow && rootCandidateLinks.size > 0) {
+        const coldRoots: string[] = []
+        for (const [rootHash, links] of rootCandidateLinks) {
+          if (packAttempted.has(rootHash) || (current && completeTrees.has(rootHash))) continue
+          const sampleCount = Math.min(8, links.length)
+          const step = Math.max(1, Math.floor(links.length / sampleCount))
+          const sample: string[] = []
+          for (let i = 0; i < links.length && sample.length < sampleCount; i += step) sample.push(links[i]!)
+          const held = await cas.getMany(sample, 'public', { view: true })
+          const hitCount = held.reduce((n, item) => n + (item !== null ? 1 : 0), 0)
+          if (hitCount * 4 < sample.length) coldRoots.push(rootHash)
+        }
+        rootCandidateLinks.clear()
+        if (coldRoots.length > 0) {
+          await applyPackedRoots(coldRoots, todo)
+        }
+      }
       if (todo.length === 0) continue
+      // Trigger B: Multi-node cold subgraph discovered after round 0 (e.g. cold > 2 MiB package,
+      // `/www` bundle, `chronolog-blob/v1`, `linkRoot`, machine ROM, or VFS snapshot).
+      if (packEligible && !preferPeersNow && todo.length >= 6 && roundHits * 4 <= todo.length) {
+        const remainingRoots = [...initialRoots].filter(r => !packAttempted.has(r) && !(current && completeTrees.has(r)))
+        if (remainingRoots.length > 0) {
+          await applyPackedRoots(remainingRoots, todo)
+          if (todo.length === 0) continue
+        }
+      }
       const currentRound = round++
       // Split large missing-hash sets into deterministic slices and fetch in parallel
       // for demand reads so every chunk hits edge/CDN immutable caches with zero Durable Object reads.

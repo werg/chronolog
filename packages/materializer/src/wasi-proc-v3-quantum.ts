@@ -9,6 +9,7 @@ import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToByt
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
+  CAS_BLOB_ENCODING_HEADER,
   CasMissingNodeError,
   casRef,
   contentResourceHashes,
@@ -502,7 +503,7 @@ async function sha256HexAsync(bytes: Uint8Array): Promise<string> {
 export async function warmWasiContinuationProgramFromStream(
   cas: ContentAddressedStore,
   programRef: string,
-  fetchBlob: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) => Promise<Response | null>,
+  fetchBlob: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) => Promise<Response | null>,
   partition: CasPartition | 'any' = 'public',
   signal?: AbortSignal,
 ): Promise<{ readonly moduleHash: string; readonly module: WebAssembly.Module; readonly entriesHash: string } | null> {
@@ -601,7 +602,7 @@ export async function warmMerkleMemoryFromStream(
   cas: ContentAddressedStore,
   memoryRootRef: string,
   expectedBytes: number | undefined,
-  fetchBlob: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) => Promise<Response | null>,
+  fetchBlob: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) => Promise<Response | null>,
   partition: CasPartition = 'public',
   options?: {
     readonly signal?: AbortSignal
@@ -622,10 +623,23 @@ export async function warmMerkleMemoryFromStream(
   let tracked = streamedMemoryInflight.get(rootHash)
   if (tracked === undefined) {
     const streamTask = (async (): Promise<StreamedMemoryEntry | null> => {
-      const response = await fetchBlob(rootHash, { mediaType: 'octet-stream', ...(options?.signal !== undefined ? { signal: options.signal } : {}) })
+      const canGunzip = typeof DecompressionStream === 'function'
+      const response = await fetchBlob(rootHash, {
+        mediaType: 'octet-stream',
+        ...(canGunzip ? { encoding: 'gzip' as const } : {}),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      })
       if (response === null) return null
-      const bytes = response.body !== null
-        ? await collectStreamBytes(response.body, MAX_STREAMED_MEMORY_TOTAL_BYTES)
+      const isGzip = response.headers.get(CAS_BLOB_ENCODING_HEADER) === 'gzip'
+      let bodyStream = response.body
+      if (isGzip) {
+        if (!canGunzip) throw new Error('CAS_BLOB_ENCODING_UNSUPPORTED:gzip')
+        const rawStream = bodyStream ?? new Response(await response.arrayBuffer()).body
+        if (rawStream === null) throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+        bodyStream = rawStream.pipeThrough(new DecompressionStream('gzip'))
+      }
+      const bytes = bodyStream !== null
+        ? await collectStreamBytes(bodyStream, MAX_STREAMED_MEMORY_TOTAL_BYTES)
         : new Uint8Array(await response.arrayBuffer())
       if (bytes.byteLength === 0 || bytes.byteLength > MAX_STREAMED_MEMORY_TOTAL_BYTES) {
         throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)

@@ -4274,15 +4274,19 @@ export type LogServiceApi = {
     signal: AbortSignal,
   ) => Promise<void>
   /**
-   * Stream a single public CAS blob or `chronolog-blob/v1` DAG rooted at `rootHash` as one raw
-   * immutable HTTP response (e.g. `Content-Type: application/wasm` for `WebAssembly.compileStreaming`).
-   * Callers MUST cryptographically verify the streamed bytes against the expected digest before use.
-   * Returns `null` when the host does not serve raw blob streams or the root is absent.
+   * Stream a single public CAS blob, `chronolog-blob/v1` DAG, `MerklePageFile` image, or generic
+   * `CLPK` v1 CAS subgraph pack (`mediaType: 'pack'`) rooted at `rootHash` as one immutable HTTP
+   * response. Callers MUST cryptographically verify streamed bytes against `rootHash` before use.
+   * Returns `null` when the host does not serve blob streams or the root is absent.
    */
   readonly fetchBlob?: (
     logId: string,
     rootHash: string,
-    options?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal },
+    options?: {
+      readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'
+      readonly encoding?: 'gzip'
+      readonly signal?: AbortSignal
+    },
   ) => Promise<Response | null>
 }
 

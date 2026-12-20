@@ -6,7 +6,12 @@
  */
 import { assertKnownOptions, bytesToBase64, bytesToHex, hexToBytes, optionKeys } from '@chronolog/canonical'
 import {
+  CAS_BLOB_ENCODING_HEADER,
+  CAS_PACK_MAGIC,
+  CAS_PACK_MEDIA_TYPE,
   decodeCasNode,
+  encodeCasPackEnd,
+  encodeCasPackFrame,
   MERKLE_FANOUT,
   plainCasTransferBody,
   tryDecodeBlobTreeNode,
@@ -521,28 +526,38 @@ export function decodeCompactContentQuery(
   return Object.keys(options).length > 0 ? [logId, hashes, options] : [logId, hashes]
 }
 
+export type CompactBlobMediaType = 'wasm' | 'octet-stream' | 'pack'
+export type CompactBlobEncoding = 'gzip'
+
 /**
- * Encode compact `GET /getBlob` query string (`l=<logId>&h=<b64uRootHash>[&t=wasm]`).
- * Streams a single public CAS node or `chronolog-blob/v1` DAG as one immutable raw binary response.
+ * Encode compact `GET /getBlob` query string (`l=<logId>&h=<b64uRootHash>[&t=wasm|pack][&e=gzip]`).
+ * Streams a public CAS leaf, `chronolog-blob/v1` DAG, `MerklePageFile` image, or `CLPK` v1 CAS
+ * subgraph pack as one immutable HTTP response.
  */
 export function encodeCompactBlobQuery(
   logId: string,
   rootHash: string,
-  options?: { readonly mediaType?: 'wasm' | 'octet-stream' },
+  options?: { readonly mediaType?: CompactBlobMediaType; readonly encoding?: CompactBlobEncoding },
 ): string {
   const params = new URLSearchParams()
   params.set('l', logId)
   params.set('h', HEX32_RE.test(rootHash) ? hexToB64u(rootHash) : rootHash)
-  if (options?.mediaType === 'wasm') params.set('t', 'wasm')
+  if (options?.mediaType === 'wasm' || options?.mediaType === 'pack') params.set('t', options.mediaType)
+  if (options?.encoding === 'gzip') params.set('e', 'gzip')
   return params.toString()
 }
 
-/** Decode compact `GET /getBlob` query string into `{ logId, hash, mediaType }`. */
+/** Decode compact `GET /getBlob` query string into `{ logId, hash, mediaType, encoding }`. */
 export function decodeCompactBlobQuery(
   url: URL,
-): { readonly logId: string; readonly hash: string; readonly mediaType: 'wasm' | 'octet-stream' } | null {
+): {
+  readonly logId: string
+  readonly hash: string
+  readonly mediaType: CompactBlobMediaType
+  readonly encoding?: CompactBlobEncoding
+} | null {
   for (const key of url.searchParams.keys()) {
-    if (key !== 'l' && key !== 'h' && key !== 't') return null
+    if (key !== 'l' && key !== 'h' && key !== 't' && key !== 'e') return null
   }
   const logId = url.searchParams.get('l')
   if (logId === null || logId.length === 0 || logId.length > 256) return null
@@ -551,8 +566,11 @@ export function decodeCompactBlobQuery(
   const hash = b64uToHex(rawH) ?? (HEX32_RE.test(rawH) ? rawH : null)
   if (hash === null) return null
   const rawT = url.searchParams.get('t')
-  if (rawT !== null && rawT !== 'wasm' && rawT !== 'octet-stream') return null
-  return { logId, hash, mediaType: rawT === 'wasm' ? 'wasm' : 'octet-stream' }
+  if (rawT !== null && rawT !== 'wasm' && rawT !== 'octet-stream' && rawT !== 'pack') return null
+  const rawE = url.searchParams.get('e')
+  if (rawE !== null && rawE !== 'gzip') return null
+  const mediaType: CompactBlobMediaType = rawT === 'wasm' ? 'wasm' : rawT === 'pack' ? 'pack' : 'octet-stream'
+  return rawE === 'gzip' ? { logId, hash, mediaType, encoding: 'gzip' } : { logId, hash, mediaType }
 }
 
 function reply(status: number, body: unknown, cache = 'no-store'): Response {
@@ -565,9 +583,13 @@ export interface LogServiceHandlerOptions {
   /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
   readonly methods?: readonly LogServiceMethod[]
   readonly maxBodyBytes?: number
+  /** Maximum uncompressed bytes emitted in one `GET /getBlob?...&t=pack` stream before `PACK_PARTIAL` (default 64 MiB). */
+  readonly maxStreamPackBytes?: number
+  /** Maximum CAS nodes emitted in one `GET /getBlob?...&t=pack` stream before `PACK_PARTIAL` (default 32,768). */
+  readonly maxStreamPackNodes?: number
 }
 
-const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes'])
+const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes', 'maxStreamPackBytes', 'maxStreamPackNodes'])
 
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: CBOR binary (`application/cbor`) for
@@ -588,7 +610,7 @@ export function createLogServiceHandler(
     const method = path.slice(prefix.length + 1)
     if (method === 'getBlob' && allowed.has('getContent')) {
       if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getBlob uses GET' })
-      return blobByGet(host, request)
+      return blobByGet(host, request, options)
     }
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (method === 'getContent') {
@@ -678,6 +700,9 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
 }
 
 const MAX_STREAM_BLOB_BYTES = 128 * 1024 * 1024
+const DEFAULT_MAX_STREAM_PACK_BYTES = 64 * 1024 * 1024
+const DEFAULT_MAX_STREAM_PACK_NODES = 32_768
+const PACK_BFS_BATCH = 64
 const BLOB_LEAF_BATCH = 8
 const MERKLE_LEAF_BATCH = 256
 const MERKLE_INTERIOR_BATCH = 16
@@ -688,14 +713,50 @@ type MerkleStackItem =
   | { readonly kind: 'node'; readonly hash: string; readonly depth: number; readonly pageCount: number }
   | { readonly kind: 'zero'; readonly pages: number }
 
-async function blobByGet(host: Pick<LogServiceHost, 'call'>, request: Request): Promise<Response> {
+function blobStreamResponse(
+  stream: ReadableStream<Uint8Array>,
+  contentType: string,
+  wantGzip: boolean,
+  rawContentLength?: number,
+): Response {
+  if (wantGzip && typeof CompressionStream === 'function') {
+    const compressed = stream.pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
+    return new Response(compressed, {
+      status: 200,
+      headers: {
+        'content-type': contentType,
+        [CAS_BLOB_ENCODING_HEADER]: 'gzip',
+        'cache-control': IMMUTABLE_CACHE,
+      },
+    })
+  }
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'content-type': contentType,
+      ...(rawContentLength !== undefined ? { 'content-length': String(rawContentLength) } : {}),
+      'cache-control': IMMUTABLE_CACHE,
+    },
+  })
+}
+
+async function blobByGet(
+  host: Pick<LogServiceHost, 'call'>,
+  request: Request,
+  handlerOptions?: Pick<LogServiceHandlerOptions, 'maxStreamPackBytes' | 'maxStreamPackNodes'>,
+): Promise<Response> {
   const parsed = decodeCompactBlobQuery(new URL(request.url))
   if (parsed === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getBlob requires compact query parameters l and h' })
-  const { logId, hash, mediaType } = parsed
-  const contentType = mediaType === 'wasm' ? 'application/wasm' : 'application/octet-stream'
-  const loadNodes = async (hashes: readonly string[]): Promise<Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[] }>> => {
+  const { logId, hash, mediaType, encoding } = parsed
+  const wantGzip = encoding === 'gzip'
+  const contentType = mediaType === 'wasm'
+    ? 'application/wasm'
+    : mediaType === 'pack'
+      ? CAS_PACK_MEDIA_TYPE
+      : 'application/octet-stream'
+  const loadNodes = async (hashes: readonly string[]): Promise<Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[]; readonly encoded: Uint8Array }>> => {
     const unique = [...new Set(hashes)]
-    const out = new Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[] }>()
+    const out = new Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[]; readonly encoded: Uint8Array }>()
     let remaining = unique
     while (remaining.length > 0) {
       const res = await host.call('getContent', [logId, remaining, { closure: false, maxBytes: 2 * 1024 * 1024 }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
@@ -704,7 +765,7 @@ async function blobByGet(host: Pick<LogServiceHost, 'call'>, request: Request): 
         if (out.has(entry.hash)) continue
         const plain = plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)
         const decoded = decodeCasNode(plain)
-        out.set(entry.hash, { bytes: decoded.bytes, links: decoded.links })
+        out.set(entry.hash, { bytes: decoded.bytes, links: decoded.links, encoded: plain })
         added++
       }
       if (added === 0) break
@@ -716,6 +777,67 @@ async function blobByGet(host: Pick<LogServiceHost, 'call'>, request: Request): 
     const rootMap = await loadNodes([hash])
     const root = rootMap.get(hash)
     if (root === undefined) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
+    if (mediaType === 'pack') {
+      const maxPackBytes = handlerOptions?.maxStreamPackBytes ?? DEFAULT_MAX_STREAM_PACK_BYTES
+      const maxPackNodes = handlerOptions?.maxStreamPackNodes ?? DEFAULT_MAX_STREAM_PACK_NODES
+      const prefetched = new Map<string, { readonly encoded: Uint8Array; readonly links: readonly string[] }>([
+        [hash, { encoded: root.encoded, links: root.links }],
+      ])
+      const queue: string[] = [hash]
+      const enqueued = new Set<string>([hash])
+      const emitted = new Set<string>()
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            controller.enqueue(CAS_PACK_MAGIC)
+            let emittedBytes = 0
+            let emittedNodes = 0
+            let partial = false
+            while (queue.length > 0 && !partial) {
+              const batch = queue.splice(0, PACK_BFS_BATCH)
+              let missing = batch.filter(h => !prefetched.has(h))
+              while (missing.length > 0) {
+                const res = await host.call('getContent', [logId, missing, { closure: true, maxBytes: 2 * 1024 * 1024 }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
+                let added = 0
+                for (const entry of res.nodes ?? []) {
+                  if (prefetched.has(entry.hash) || emitted.has(entry.hash)) continue
+                  const plain = plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)
+                  const decoded = decodeCasNode(plain)
+                  prefetched.set(entry.hash, { encoded: plain, links: decoded.links })
+                  added++
+                }
+                if (added === 0) break
+                missing = missing.filter(h => !prefetched.has(h))
+              }
+              for (const h of batch) {
+                const entry = prefetched.get(h)
+                prefetched.delete(h)
+                if (entry === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${h}`)
+                if (emittedNodes > 0 && (emittedNodes + 1 > maxPackNodes || emittedBytes + entry.encoded.byteLength > maxPackBytes)) {
+                  partial = true
+                  break
+                }
+                controller.enqueue(encodeCasPackFrame(entry.encoded))
+                emitted.add(h)
+                emittedNodes++
+                emittedBytes += entry.encoded.byteLength
+                for (const link of entry.links) {
+                  if (!enqueued.has(link)) {
+                    enqueued.add(link)
+                    queue.push(link)
+                  }
+                }
+              }
+            }
+            controller.enqueue(encodeCasPackEnd(!partial))
+            controller.close()
+          } catch (err) {
+            controller.error(err)
+          }
+        },
+      })
+      return blobStreamResponse(stream, contentType, wantGzip)
+    }
     const tree = tryDecodeBlobTreeNode(root.bytes, root.links)
     if (tree === null) {
       const merkle = tryDecodeMerklePageManifest(root.bytes, root.links)
@@ -828,16 +950,18 @@ async function blobByGet(host: Pick<LogServiceHost, 'call'>, request: Request): 
             }
           },
         })
-        return new Response(stream, {
-          status: 200,
-          headers: {
-            'content-type': contentType,
-            'content-length': String(totalBytes),
-            'cache-control': IMMUTABLE_CACHE,
-          },
-        })
+        return blobStreamResponse(stream, contentType, wantGzip, totalBytes)
       }
       if (root.bytes.byteLength > MAX_STREAM_BLOB_BYTES) return reply(413, { error: 'LOG_BLOB_TOO_LARGE' })
+      if (wantGzip && typeof CompressionStream === 'function') {
+        const leafStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(root.bytes)
+            controller.close()
+          },
+        })
+        return blobStreamResponse(leafStream, contentType, true, root.bytes.byteLength)
+      }
       return new Response(root.bytes as BodyInit, {
         status: 200,
         headers: {
@@ -886,14 +1010,7 @@ async function blobByGet(host: Pick<LogServiceHost, 'call'>, request: Request): 
         }
       },
     })
-    return new Response(stream, {
-      status: 200,
-      headers: {
-        'content-type': contentType,
-        'content-length': String(tree.bytes),
-        'cache-control': IMMUTABLE_CACHE,
-      },
-    })
+    return blobStreamResponse(stream, contentType, wantGzip, tree.bytes)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }

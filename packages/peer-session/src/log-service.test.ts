@@ -1762,3 +1762,165 @@ it('GET /getBlob streams multi-level MerklePageFile images and warmMerkleMemoryF
   )).toBeNull()
   clearWarmContinuationInstances()
 })
+
+it('GET /getBlob?...&t=pack&e=gzip streams verified arbitrary CAS subgraphs and LogSession.fetchContent uses it automatically with clean fallback', async () => {
+  const {
+    CAS_BLOB_ENCODING_HEADER,
+    CAS_PACK_MEDIA_TYPE,
+    decodeTreeNode,
+    encodeTreeNode,
+    putBlobDag,
+    readBlobDag,
+    streamDecodeCasPack,
+  } = await import('@chronolog/records')
+  const owner = createLogIdentity()
+  const store = new MemoryBytesStore()
+  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const service = host.service
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const localCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+  // Build a realistic chronolog-tree/v1 package with 12 files including a multi-chunk blob-dag
+  const entries: Record<string, string> = {}
+  const expectedFiles = new Map<string, Uint8Array>()
+  for (let i = 0; i < 12; i++) {
+    const bytes = new Uint8Array(i === 0 ? 300_000 : 12_000)
+    for (let j = 0; j < bytes.length; j++) bytes[j] = ((i + 1) * 37 + j * 13) & 0xff
+    const blob = await putBlobDag(localCas, bytes, 'public')
+    entries[`pkg/mod_${i}.py`] = `cas:sha256-${blob.hash}`
+    expectedFiles.set(`pkg/mod_${i}.py`, bytes)
+  }
+  const encodedTree = encodeTreeNode({ format: 'chronolog-tree/v1', entries })
+  const treeRoot = await localCas.put(encodedTree.bytes, encodedTree.links, 'public')
+  const firstFileHash = entries['pkg/mod_0.py']!.slice('cas:sha256-'.length)
+
+  const sub = await localCas.collectSubgraph([treeRoot], { allowedPartition: 'public' })
+  await service.putContent(signHostRequest({
+    logId: genesis.logId,
+    action: 'put_content',
+    body: {
+      nodes: sub.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })),
+      roots: [treeRoot],
+    },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+
+  let getBlobCalls = 0
+  let getContentCalls = 0
+  const handler = createLogServiceHandler(host)
+  const trackedClient = connectLogService('https://example.test/log', {
+    signals: false,
+    fetch: async (input, init) => {
+      const u = new URL(input)
+      if (u.pathname.endsWith('/getBlob')) getBlobCalls++
+      else if (u.pathname.endsWith('/getContent')) getContentCalls++
+      return (await handler(new Request(input, init)))!
+    },
+  })
+
+  // 1. Direct GET /getBlob?...&t=pack&e=gzip streams compressed CLPK v1 with immutable cache headers
+  const packRes = await trackedClient.fetchBlob!(genesis.logId, treeRoot, { mediaType: 'pack', encoding: 'gzip' })
+  expect(packRes).not.toBeNull()
+  expect(packRes!.headers.get('content-type')).toContain(CAS_PACK_MEDIA_TYPE)
+  expect(packRes!.headers.get('cache-control')).toContain('immutable')
+  expect(packRes!.headers.get(CAS_BLOB_ENCODING_HEADER)).toBe('gzip')
+  const decompressed = packRes!.body!.pipeThrough(new DecompressionStream('gzip'))
+  const decodedPack = await streamDecodeCasPack(decompressed, {
+    rootHash: treeRoot,
+    maxBytes: 64 * 1024 * 1024,
+    maxNodes: 32_768,
+    maxNodeBytes: 8 * 1024 * 1024,
+    onBatch: async () => {},
+  })
+  expect(decodedPack.complete).toBe(true)
+  expect(decodedPack.nodeCount).toBe(sub.length)
+  expect(decodedPack.frontier).toEqual([])
+
+  // 2. PACK_PARTIAL stops cleanly at maxStreamPackBytes and yields exact remaining frontier
+  const cappedHandler = createLogServiceHandler(host, { maxStreamPackBytes: 25_000 })
+  const cappedClient = connectLogService('https://example.test/log', {
+    signals: false,
+    fetch: async (input, init) => (await cappedHandler(new Request(input, init)))!,
+  })
+  const partialRes = await cappedClient.fetchBlob!(genesis.logId, treeRoot, { mediaType: 'pack' })
+  expect(partialRes).not.toBeNull()
+  const partialDecoded = await streamDecodeCasPack(partialRes!.body!, {
+    rootHash: treeRoot,
+    maxBytes: 64 * 1024 * 1024,
+    maxNodes: 32_768,
+    maxNodeBytes: 8 * 1024 * 1024,
+    onBatch: async () => {},
+  })
+  expect(partialDecoded.complete).toBe(false)
+  expect(partialDecoded.nodeCount).toBeGreaterThanOrEqual(1)
+  expect(partialDecoded.nodeCount).toBeLessThan(sub.length)
+  expect(partialDecoded.frontier.length).toBeGreaterThan(0)
+
+  // 3. Automatic LogSession.fetchContent pack fast-path on pre-indexed cold tree (`[fileHash, treeRoot]`)
+  const reader = await LogApplicationSession.open({
+    genesis,
+    identity: createLogIdentity(),
+    host: trackedClient,
+    store: new MemoryBytesStore(),
+    syncIntervalMs: 0,
+    prefetch: false,
+  })
+  try {
+    // Step 3a: Fetch only the tree manifest alone (as PackageMounts.#unheldLibraries does)
+    await reader.session.fetchContent([treeRoot], undefined, { links: false })
+    getBlobCalls = 0
+    getContentCalls = 0
+
+    // Step 3b: Fault on `[firstFileHash, treeRoot]` -> should fire 1 GET /getBlob?...&t=pack&e=gzip and 0 getContent calls!
+    const fetchedCount = await reader.session.fetchContent([firstFileHash, treeRoot])
+    expect(getBlobCalls).toBe(1)
+    expect(getContentCalls).toBe(0)
+    expect(fetchedCount).toBe(sub.length - 1) // treeRoot was already in CAS
+
+    // Verify every file is intact in reader.cas
+    const treeNode = await reader.cas.get(treeRoot, 'public')
+    expect(treeNode).not.toBeNull()
+    const readTree = decodeTreeNode(treeNode!.bytes)
+    expect(Object.keys(readTree.entries).length).toBe(12)
+    for (const [path, expectedBytes] of expectedFiles) {
+      const ref = readTree.entries[path]!
+      const got = await readBlobDag(reader.cas, ref.slice('cas:sha256-'.length), 'public')
+      expect(got).toEqual(expectedBytes)
+    }
+
+    // Step 3c: Second fetchContent([treeRoot]) hits completeTrees with 0 network calls
+    getBlobCalls = 0
+    getContentCalls = 0
+    expect(await reader.session.fetchContent([treeRoot])).toBe(0)
+    expect(getBlobCalls).toBe(0)
+    expect(getContentCalls).toBe(0)
+  } finally {
+    await reader.close()
+  }
+
+  // 4. Clean fallback to getContent when GET /getBlob returns 500
+  const failingBlobClient = connectLogService('https://example.test/log', {
+    signals: false,
+    fetch: async (input, init) => {
+      if (new URL(input).pathname.endsWith('/getBlob')) return new Response('unavailable', { status: 500 })
+      return (await handler(new Request(input, init)))!
+    },
+  })
+  const fallbackReader = await LogApplicationSession.open({
+    genesis,
+    identity: createLogIdentity(),
+    host: failingBlobClient,
+    store: new MemoryBytesStore(),
+    syncIntervalMs: 0,
+    prefetch: false,
+  })
+  try {
+    await fallbackReader.session.fetchContent([treeRoot], undefined, { links: false })
+    await fallbackReader.session.fetchContent([firstFileHash, treeRoot])
+    const got0 = await readBlobDag(fallbackReader.cas, firstFileHash, 'public')
+    expect(got0).toEqual(expectedFiles.get('pkg/mod_0.py'))
+  } finally {
+    await fallbackReader.close()
+  }
+})

@@ -272,7 +272,7 @@ export interface DerivationTableOptions {
    * `MerklePageFile` checkpoint memory images, replacing dozens of chunked `getContent` requests
    * with a single immutable, verified HTTP stream. Timing only; falls back to `prefetchRun`.
    */
-  readonly fetchBlob?: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream'; readonly signal?: AbortSignal }) => Promise<Response | null>
+  readonly fetchBlob?: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) => Promise<Response | null>
   /** Optional hint to record CAS hashes verified as held by the host (e.g. from a streamed `MerklePageFile`). */
   readonly onHostHolds?: (hashes: readonly string[]) => void
   /**
