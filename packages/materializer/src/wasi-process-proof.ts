@@ -691,8 +691,11 @@ export async function verifyWasiProcessProof(
   const expect = options.expect ?? {}
   if (expect.module !== undefined && expect.module !== statement.module) throw new Error('WASI_PROCESS_MODULE_MISMATCH')
   if (expect.invocation !== undefined) {
-    const inv = { ...expect.invocation, executables: proof.executables }
-    if (statement.preState !== wasiProcessPreStateDigest(inv) || statement.input !== wasiProcessInputDigest(inv) ||
+    // The pre-state must name the caller's invocation, executables included, and the
+    // certificate's executables must be the ones it commits: neither stands in for the other.
+    const inv = expect.invocation
+    if (statement.preState !== wasiProcessPreStateDigest(inv) || statement.preState !== wasiProcessPreStateDigest({ ...inv, executables: proof.executables }) ||
+      statement.input !== wasiProcessInputDigest(inv) ||
       statement.fuel.limit !== inv.maxFuel || statement.maxMemoryBytes !== inv.maxMemoryBytes) throw new Error('WASI_PROCESS_INVOCATION_MISMATCH')
   }
   let output: JsonValue | undefined

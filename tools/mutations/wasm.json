@@ -2542,5 +2542,13 @@
     "replace": "length > init.tmpCap + 1 - used",
     "suite": "packages/materializer/src/wasi-proc-v3-tmp.test.ts",
     "test": "resizes a compiler output without moving its offset or exceeding the temporary budget"
+  },
+  {
+    "id": "wasm-process-proof-certificate-executables-stand-in",
+    "source": "packages/materializer/src/wasi-process-proof.ts",
+    "find": "    const inv = expect.invocation\n",
+    "replace": "    const inv = { ...expect.invocation, executables: proof.executables }\n",
+    "suite": "packages/materializer/src/wasi-process-proof.test.ts",
+    "test": "binds a certificate to the invocation, the disclosed output and reads before the receipt check"
   }
 ]

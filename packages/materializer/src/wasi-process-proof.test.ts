@@ -11,7 +11,7 @@ import { DerivationTable, type DerivationTableOptions } from './derivation-table
 import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID, WASI_PROCESS_ZK_COMMAND_SHA256 } from './wasi-process-proof-artifact.js'
 import {
-  parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessProofBundle, wasiProcessReadsDigest,
+  parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
   type WasiProcessJetBuild, type WasiProcessProof,
 } from './wasi-process-proof.js'
 
@@ -113,6 +113,21 @@ describe('wasi-proc-v3 process proof statements', () => {
     await reject(proof, { expect: { ...expectRun, module: `cas:sha256-${'0'.repeat(64)}` } }, 'WASI_PROCESS_MODULE_MISMATCH')
     await reject(proof, { expect: { invocation: { ...run.invocation, args: ['tool', 'cat', '/mnt/notes/a.txt'] } } }, 'WASI_PROCESS_INVOCATION_MISMATCH')
     await reject({ ...proof, executables: [] }, { expect: { invocation: run.invocation } }, 'WASI_PROCESS_INVOCATION_MISMATCH')
+    // A certificate whose journal commits other child programs than the caller expects: the
+    // certificate's executables must not stand in for the caller's.
+    expect(run.invocation.executables.length).toBeGreaterThan(0)
+    const swapped = run.invocation.executables.map((e, i) => i === 0 ? { ...e, module: `cas:sha256-${'3'.repeat(64)}` } : e)
+    const swappedJournal = wasiProcessJournal({
+      module: run.statement.module, metered: run.statement.metered, invocation: { ...run.invocation, executables: swapped },
+      reads: run.observed, output: run.output, fuelUsed: run.statement.fuel.used,
+    })
+    const swappedProof = await putWasiProcessProof(cas, {
+      engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: new Uint8Array([1, 0, 0, 0]), journal: swappedJournal,
+      executables: swapped, output: run.output, reads: run.observed,
+    })
+    await reject(swappedProof, { expect: { invocation: run.invocation } }, 'WASI_PROCESS_INVOCATION_MISMATCH')
+    // The same certificate bound to the invocation it does commit reaches the receipt check.
+    await reject(swappedProof, { expect: { invocation: { ...run.invocation, executables: swapped } } }, 'WASI_PROCESS_PROOF_VERIFIER_MISMATCH')
     await reject(proof, { expect: { output: { ...(run.output as object), exitCode: 1 } } }, 'WASI_PROCESS_OUTPUT_MISMATCH')
     const other = await putWasiProcessProof(cas, { engine: 'reference', image: WASI_PROCESS_REFERENCE_IMAGE_ID, receipt: new Uint8Array([1]), journal: run.journal, executables: [], output: { exitCode: 0 } })
     await reject({ ...proof, outputRef: other.outputRef! }, {}, 'WASI_PROCESS_OUTPUT_MISMATCH')
