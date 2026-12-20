@@ -277,6 +277,22 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
       expect(badRes.code).toBe(1)
       expect(badRes.stderr).toContain('DETERMINISM_LINT_FAILED')
       expect(await readFile(join(dir, 'out/math.json'), 'utf8')).toContain('chronolog-bundle/v1')
+
+      // `git-remote mirror-plan` takes the two ref files its help names, --prune anywhere
+      const sha = (c: string) => c.repeat(40)
+      await writeFile(join(dir, 'canonical.json'), JSON.stringify({ 'refs/heads/main': sha('a'), 'refs/tags/v1': sha('b') }))
+      await writeFile(join(dir, 'mirror.json'), JSON.stringify({ 'refs/heads/main': sha('c'), 'refs/tags/v1': sha('b'), 'refs/heads/old': sha('d') }))
+      const plan = await captureCli(dir, ['git-remote', 'mirror-plan', '--prune', 'canonical.json', 'mirror.json'])
+      expect(plan.code, plan.stderr).toBe(0)
+      expect(JSON.parse(plan.stdout)).toEqual({
+        pushRefs: [{ ref: 'refs/heads/main', sha: sha('a') }], deleteRefs: ['refs/heads/old'], inSync: ['refs/tags/v1'],
+      })
+      // A ref map that is not `{ ref: sha }` is refused, and so is a missing file
+      await writeFile(join(dir, 'bad.json'), JSON.stringify({ 'refs/heads/main': 1 }))
+      const bad = await captureCli(dir, ['git-remote', 'mirror-plan', 'canonical.json', 'bad.json'])
+      expect(bad.code).toBe(1)
+      expect(bad.stderr).toContain('GIT_REMOTE_REFS_INVALID')
+      expect((await captureCli(dir, ['git-remote', 'mirror-plan', 'canonical.json', 'absent.json'])).code).toBe(1)
     } finally {
       await rm(dir, { recursive: true, force: true })
     }

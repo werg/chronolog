@@ -77,7 +77,8 @@ Usage:
 
   chronolog release verify-shell --file <path> --entry <entry.json>
   chronolog release push-options <opt...>
-      Verify outer-shell archives against quorum-settled Release Channel entries
+      Check an outer-shell archive's SHA-256 against a Release Channel entry file
+      (the entry itself is not checked: take it from a quorum-verified stream read)
       and parse Chronolog-as-Git push options (-o ci, -o propose, -o stage=...).
 
   chronolog git-remote parse-url <chronolog://...>
@@ -1061,8 +1062,19 @@ async function cmdRelease(
   return 1
 }
 
+/** A `{ ref: sha }` JSON object read from a file (`git-remote mirror-plan`). */
+async function readRefMap(path: string): Promise<Record<string, string>> {
+  const parsed: unknown = JSON.parse(await readFile(path, 'utf8'))
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed) ||
+      Object.values(parsed).some(sha => typeof sha !== 'string')) {
+    throw new Error(`GIT_REMOTE_REFS_INVALID: ${path} must hold a JSON object of ref -> sha`)
+  }
+  return parsed as Record<string, string>
+}
+
 async function cmdGitRemote(
   args: readonly string[],
+  cwd: string,
   out: (text: string) => void,
   err: (text: string) => void,
 ): Promise<number> {
@@ -1071,13 +1083,15 @@ async function cmdGitRemote(
     out(JSON.stringify(parseChronologGitUrl(rest[0]), null, 2) + '\n')
     return 0
   }
-  if (sub === 'mirror-plan' && rest[0] && rest[1]) {
-    const canonical = JSON.parse(rest[0]) as Record<string, string>
-    const mirror = JSON.parse(rest[1]) as Record<string, string>
+  // The two ref files, as the help names them; --prune may come anywhere
+  const files = rest.filter(arg => arg !== '--prune')
+  if (sub === 'mirror-plan' && files.length === 2) {
+    const canonical = await readRefMap(resolve(cwd, files[0]!))
+    const mirror = await readRefMap(resolve(cwd, files[1]!))
     out(JSON.stringify(planGitMirror(canonical, mirror, { prune: rest.includes('--prune') }), null, 2) + '\n')
     return 0
   }
-  err('Usage: chronolog git-remote <parse-url <url> | mirror-plan <canonical-json> <mirror-json> [--prune]>\n')
+  err('Usage: chronolog git-remote <parse-url <url> | mirror-plan <canonical-refs.json> <mirror-refs.json> [--prune]>\n')
   return 1
 }
 
@@ -1106,7 +1120,7 @@ export async function runCli(argv: readonly string[], io: CliIo = {}): Promise<n
       case 'pack-npm': return await cmdPackNpm(rest, cwd, out)
       case 'inspect': return await cmdInspect(rest, cwd, out)
       case 'release': return await cmdRelease(rest, cwd, out, err)
-      case 'git-remote': return await cmdGitRemote(rest, out, err)
+      case 'git-remote': return await cmdGitRemote(rest, cwd, out, err)
       default:
         err(`Unknown command: ${cmd}\nRun "chronolog --help" for usage.\n`)
         return 1
