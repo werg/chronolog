@@ -3541,9 +3541,11 @@ export class LogService {
       uploadedLinks!.set(n.hash, links)
       this.#put(LogStoreKeys.content(request.logId, n.hash), links.length === 0 ? 2 : 1, this.#casStore)
     }
-    await this.#retain(request.logId, rootHashes)
-    // Check whether each explicitly retained root already has its full graph stored; if so,
-    // upgrade `content` to 2 immediately so `holdsContent` and future CoW deltas recognize it in O(1).
+    // Each root must have its full graph here, sent now or held before: its `content` is then
+    // upgraded to 2 so `holdsContent` and future CoW deltas recognize it in O(1). A root missing a
+    // node is refused (`CONTENT_UNAVAILABLE:<hash>`) and nothing of the request is recorded: kept,
+    // it would be retained and named held while a reader finds the node missing, and a writer that
+    // skipped the node on a hint (`LogSession.#hostHolds`) would never learn to send it.
     if (rootHashes.length > 0) {
       const checkRoots = rootHashes.filter(r => !uploadedLinks?.has(r))
       const sharedSet = new Set<string>()
@@ -3553,9 +3555,11 @@ export class LogService {
       }
       for (const r of rootHashes) {
         if (sharedSet.has(r)) continue
-        await this.#absentContent(request.logId, [r], uploadedLinks)
+        const absent = await this.#absentContent(request.logId, [r], uploadedLinks)
+        if (absent !== null) throw new Error(`CONTENT_UNAVAILABLE:${absent}`)
       }
     }
+    await this.#retain(request.logId, rootHashes)
     return { stored: nodes.length, plainNodes }
   }
 

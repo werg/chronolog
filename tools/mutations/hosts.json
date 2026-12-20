@@ -406,5 +406,21 @@
     "replace": "settle(input.cas, reply, input.onCasRead, undefined)",
     "suite": "packages/verify/src/page-log-host-parity.test.ts",
     "test": "a machine run on a worker reports the pages it touched, as in process: the same answer and the same advice"
+  },
+  {
+    "id": "hosts-put-content-incomplete-root-kept",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "if (absent !== null) throw new Error(`CONTENT_UNAVAILABLE:${absent}`)",
+    "replace": "if (absent === undefined) throw new Error(`CONTENT_UNAVAILABLE:${absent}`)",
+    "suite": "packages/peer-session/src/log-content-publish.test.ts",
+    "test": "the service refuses a root missing a node, and a publication sent on a wrong hint goes again whole"
+  },
+  {
+    "id": "hosts-publish-content-no-retry",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      this.#hostHolds.clear()\n      return this.#publishContentNow(cas, host, roots)",
+    "replace": "      throw err",
+    "suite": "packages/peer-session/src/log-content-publish.test.ts",
+    "test": "the service refuses a root missing a node, and a publication sent on a wrong hint goes again whole"
   }
 ]

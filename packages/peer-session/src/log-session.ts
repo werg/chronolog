@@ -3344,7 +3344,7 @@ export class LogSession {
       const only = roots[0]!
       const existing = this.#publishingRoots.get(only)
       if (existing !== undefined) return existing
-      const run = this.#requested(() => this.#publishContentNow(cas, this.host!, roots))
+      const run = this.#requested(() => this.#publishContentChecked(cas, this.host!, roots))
       this.#publishingRoots.set(only, run)
       try { return await run } finally {
         if (this.#publishingRoots.get(only) === run) this.#publishingRoots.delete(only)
@@ -3352,7 +3352,23 @@ export class LogSession {
     }
     const inFlight = roots.map(r => this.#publishingRoots.get(r)).filter((p): p is Promise<number> => p !== undefined)
     if (inFlight.length > 0) await Promise.allSettled(inFlight)
-    return this.#requested(() => this.#publishContentNow(cas, this.host!, roots))
+    return this.#requested(() => this.#publishContentChecked(cas, this.host!, roots))
+  }
+
+  /**
+   * `#publishContentNow`, sent again once when the host refuses a root for a node it lacks
+   * (`CONTENT_UNAVAILABLE:<hash>`): the walk skipped that node on a `#hostHolds` hint the host does
+   * not bear out (the links of a node it served, which it may hold only in part). The hints go, and
+   * the second walk asks the host what it holds whole instead.
+   */
+  async #publishContentChecked(cas: ContentAddressedStore, host: LogServiceApi, roots: readonly string[]): Promise<number> {
+    try {
+      return await this.#publishContentNow(cas, host, roots)
+    } catch (err) {
+      if (!(err instanceof Error && err.message.includes('CONTENT_UNAVAILABLE:'))) throw err
+      this.#hostHolds.clear()
+      return this.#publishContentNow(cas, host, roots)
+    }
   }
 
   async #publishContentNow(cas: ContentAddressedStore, host: LogServiceApi, roots: readonly string[]): Promise<number> {
@@ -4813,8 +4829,12 @@ export class LogSession {
   }
 
   /**
-   * Content this session put on the host (`publishContent`), closed under links: a node in it has
-   * its whole subgraph in it. Later publications send only what lies outside it.
+   * Content taken as held whole by the host: what this session put there (`publishContent`) or the
+   * host said it holds whole (`holdsContent`), and, as a hint, the nodes the host served and their
+   * links (a demand-faulted machine tree fetches a few branches and publishes its next state without
+   * its untouched siblings). Later publications send only what lies outside it. A hint the host does
+   * not bear out costs one refusal (`CONTENT_UNAVAILABLE`, `putContent` or `submitEntries`): the set
+   * is cleared and the content sent again (`#publishContentChecked`, the sync's retry).
    */
   readonly #hostHolds = new Set<string>()
 

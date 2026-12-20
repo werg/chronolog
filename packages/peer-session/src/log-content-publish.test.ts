@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
 import { admitPrincipal, createLog, createLogIdentity, LogService, type LogServiceApi, type RelayedSignal } from './log-session.js'
+import { signHostRequest } from './datalog-authority.js'
 
 describe('content that waited for the service', () => {
   it('goes in one request on the next sync, not one per root', async () => {
@@ -148,6 +149,35 @@ it('publishes again when a host-holds hint is wrong for content too large to go 
     expect(await write.materialized()).toMatchObject({ outcome: 'accepted' })
     expect((await service.holdsContent(genesis.logId, [root, mid])).held).toEqual([root, mid])
     expect(await app.query('notes', null)).toBe(root)
+  } finally { await app.close() }
+}, 60_000)
+
+it('the service refuses a root missing a node, and a publication sent on a wrong hint goes again whole', async () => {
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const identity = createLogIdentity()
+  const genesis = await createLog(service, { finality: 'none', creator: identity,
+    domains: [{ domain: 'notes', privacy: { content: 'public' }, isDefaultDomain: true, topics: ['notes'] }] })
+  const app = await LogApplicationSession.open({ genesis, identity, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  try {
+    await app.sync()
+    const put = (text: string, links: string[] = []) => app.cas.put(new TextEncoder().encode(text), links, 'public')
+    const under = await put('under mid')
+    const mid = await put('mid', [under])
+    const root = await put('root', [mid])
+    // Named as a root without `mid`, which the service never got: refused, nothing retained
+    const body = (await app.cas.getTransferBody(root))!.body
+    await expect(service.putContent(signHostRequest({ action: 'put_content', logId: genesis.logId, signer: identity, issuedAtMs: Date.now(),
+      body: { nodes: [{ hash: root, encoded: body, partition: 'public' }], roots: [root] } }))).rejects.toThrow(`CONTENT_UNAVAILABLE:${mid}`)
+    expect(await service.getRootRefCount(root)).toBe(0)
+    expect((await service.holdsContent(genesis.logId, [root])).held).toEqual([])
+    // A hint the service does not bear out skips `mid`: refused, the hints go, and it is sent again whole
+    let puts = 0
+    const send = service.putContent.bind(service)
+    service.putContent = async request => { puts++; return send(request) }
+    app.session.noteHostHolds([mid])
+    await app.session.publishContent([root])
+    expect(puts).toBe(2)
+    expect((await service.holdsContent(genesis.logId, [root, mid, under])).held).toEqual([root, mid, under])
   } finally { await app.close() }
 }, 60_000)
 
