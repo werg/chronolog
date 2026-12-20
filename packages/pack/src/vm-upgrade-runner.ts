@@ -49,6 +49,12 @@ export interface ThreeWayMergeResult {
 }
 
 const dec = new TextDecoder('utf-8', { fatal: false })
+const strict = new TextDecoder('utf-8', { fatal: true })
+
+/** The file as UTF-8 text, or null when it is not (a binary file is never line-merged). */
+function textOf(bytes: Uint8Array): string | null {
+  try { return strict.decode(bytes) } catch { return null }
+}
 
 function mergeTextLines(base: string, local: string, upstream: string): { readonly ok: true; readonly text: string } | { readonly ok: false } {
   const bLines = base.split('\n')
@@ -145,7 +151,11 @@ export function runDeterministicThreeWayMerge(params: {
         upstreamText: upstream ? dec.decode(upstream) : null,
       })
     } else {
-      const merged = mergeTextLines(dec.decode(base), dec.decode(local), dec.decode(upstream))
+      // Lossy decoding would merge (and rewrite) bytes it replaced with U+FFFD: only valid UTF-8 merges
+      const texts = [textOf(base), textOf(local), textOf(upstream)] as const
+      const merged = texts[0] === null || texts[1] === null || texts[2] === null
+        ? { ok: false } as const
+        : mergeTextLines(texts[0], texts[1], texts[2])
       if (merged.ok) {
         mergedFiles[path] = utf8(merged.text)
         autoMerged++

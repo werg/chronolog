@@ -323,6 +323,17 @@ describe('Workstreams C & D: Chronolog-as-Git dev -> staging -> production, upgr
     expect(conflicted.clean).toBe(false)
     expect(conflicted.conflicts[0]!.reason).toBe('content_conflict')
 
+    // Binary files never line-merge: bytes that differ only where they are not UTF-8 would decode
+    // alike, and a merge would write the replacement characters back
+    const binary = runDeterministicThreeWayMerge({
+      baseFiles: { 'icon.bin': Uint8Array.of(0xff, 0x0a, 0x01) },
+      localFiles: { 'icon.bin': Uint8Array.of(0xfe, 0x0a, 0x01) },
+      upstreamFiles: { 'icon.bin': Uint8Array.of(0xff, 0x0a, 0x02) },
+    })
+    expect(binary.clean).toBe(false)
+    expect(binary.conflicts[0]!.reason).toBe('content_conflict')
+    expect(binary.mergedFiles['icon.bin']).toBeUndefined()
+
     // CAS-pinned runtime SDK tree with SRI hashes
     const sdk = await publishPinnedSdkTree(
       cas,
