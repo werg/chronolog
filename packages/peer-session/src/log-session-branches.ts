@@ -1,6 +1,6 @@
 import { SessionError } from './operation-error.js'
 import { queryTopics } from './log-programs.js'
-import { syncTrackedBinding } from './release-migration.js'
+import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForeignImportCut, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
@@ -63,6 +63,7 @@ export function copyFoldHeads(heads: DomainFoldHeads): DomainFoldHeads {
 export interface LogSessionBranchesAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
+  flushDeferredFolds(domain?: string): Promise<void>
   readonly engines: Map<string, DomainFoldEngine>
   readonly domainOfTopic: LogSession['domainOfTopic']
   readonly modulePrograms: ModulePrograms | null
@@ -330,6 +331,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   }
   const cloneParent = async (): Promise<DomainFoldEngine> => {
     abort.signal.throwIfAborted()
+    if (options.base === undefined) await session.flushDeferredFolds(domain)
     // A branch from a past moment resets to that moment, never to the log as it is now
     const live = options.base ?? session.engines.get(domain)!
     if (overlayPrograms === null) {
@@ -337,10 +339,14 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       return live.clone()
     }
     const clone = live.clone()
-    for (const binding of session.authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []) {
+    const bindingsAtCut = session.authorityView?.bindings(Number.MAX_SAFE_INTEGER)
+    const explicitTopics = bindingsAtCut ? new Set(bindingsAtCut.keys()) : undefined
+    for (const binding of bindingsAtCut?.values() ?? []) {
       if (binding.domain !== domain) continue
       clone.registerProgram(overlayPrograms.forBinding(binding))
-      if (clone.getBinding(binding.topic) !== binding.programHash) await syncTrackedBinding(clone, binding, overlayPrograms)
+      if (needsTrackedBindingSync(clone, binding, explicitTopics)) {
+        await syncTrackedBinding(clone, binding, overlayPrograms, explicitTopics)
+      }
     }
     for (const hash of clone.topicPrograms().values()) {
       const binding = session.modulePrograms?.get(hash, domain)?.binding

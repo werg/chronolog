@@ -1193,3 +1193,65 @@ it('accepts progress on the statement cursor alone and rejects a double stall', 
   stall = true
   await expect(app.session.syncWithHost()).rejects.toThrow('LOG_PAGE_STALLED')
 })
+
+it('keeps instance-template children queryable across root reducer upgrade and authority+domain checkpoints', async context => {
+  const { host, owner, writer, genesis, now, settle } = await publicPage()
+  const open = async (identity: typeof owner) => {
+    const app = await LogApplicationSession.open({
+      genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 },
+    })
+    context.onTestFinished(() => app.close())
+    await app.caughtUp()
+    return app
+  }
+  const ownerApp = await open(owner)
+  const putJobMod = async (version: string) => {
+    const code = `export default {
+      reduce(state, tx) {
+        const items = Array.isArray(state?.items) ? state.items : []
+        if (tx.payload?.id) return { ok: true, state: { items: [...items, tx.payload.id], ver: ${JSON.stringify(version)} } }
+        return { ok: false, code: 'UNKNOWN' }
+      },
+      query(state) { return state ?? { items: [], ver: ${JSON.stringify(version)} } },
+    }`
+    return 'cas:sha256-' + await ownerApp.cas.put(new TextEncoder().encode(code), [], 'public')
+  }
+
+  // 1. Bind `jobs` v1 with instanceCommands and create dynamic child `jobs/tpl-1`.
+  const modV1 = await putJobMod('1.0.0')
+  expect((await ownerApp.session.bindTopic({
+    domain: 'app', topic: 'jobs', module: modV1, config: { instanceCommands: ['spawn'] },
+  })).ok).toBe(true)
+  await settle(ownerApp)
+  const op = await ownerApp.submit({
+    updates: [{ topic: 'jobs/tpl-1', command: 'spawn', input: { id: 'tpl-1' } }],
+  })
+  await settle(ownerApp)
+  expect((await op.finalized()).outcome).toBe('accepted')
+
+  // 2. Checkpoint `app` while `jobs` and `jobs/tpl-1` are both on v1.
+  expect(await ownerApp.publishCheckpoint('app')).not.toBeNull()
+
+  // 3. Upgrade root `jobs` to v2 and checkpoint `authority` (dropping v1 from authority checkpoint).
+  const modV2 = await putJobMod('2.0.0')
+  expect((await ownerApp.session.bindTopic({
+    domain: 'app', topic: 'jobs', module: modV2, config: { instanceCommands: ['spawn'] },
+  })).ok).toBe(true)
+  await settle(ownerApp)
+  expect(await ownerApp.publishCheckpoint(AUTHORITY_DOMAIN)).not.toBeNull()
+
+  // 4. Cold-boot a new reader from both checkpoints; both session.query and branch.query on `jobs/tpl-1`
+  // must succeed (rebound from v1 -> v2 alongside root `jobs`) and match ownerApp's stateRoot.
+  const cold = await open(writer)
+  expect(cold.session.checkpointBaseOf('app')).toBeDefined()
+  expect(await cold.query('jobs/tpl-1', null)).toEqual({ items: ['tpl-1'], ver: '1.0.0' })
+  const branch = await cold.branch({ domain: 'app', persist: 'cold-upg' })
+  context.onTestFinished(() => branch.close())
+  expect(await branch.query('jobs/tpl-1', null)).toEqual({ items: ['tpl-1'], ver: '1.0.0' })
+  const branchWrite = await branch.submit({
+    updates: [{ topic: 'jobs/tpl-1', command: 'spawn', input: { id: 'child-write' } }],
+  })
+  expect(branchWrite.accepted, JSON.stringify(branchWrite.outcomes)).toBe(true)
+  expect(await branch.query('jobs/tpl-1', null)).toEqual({ items: ['tpl-1', 'child-write'], ver: '2.0.0' })
+  expect(cold.session.captureSnapshot().domains.get('app')?.stateRoot).toBe(ownerApp.session.captureSnapshot().domains.get('app')?.stateRoot)
+}, 30_000)

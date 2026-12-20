@@ -2,7 +2,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { TopicPage, TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
-import { syncTrackedBinding } from './release-migration.js'
+import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
@@ -2078,8 +2078,10 @@ export class LogSession {
    */
   async #syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number, programs = this.#modulePrograms, restoring = false): Promise<void> {
     if (this.#authorityView === null || programs === null) return
-    const pending = [...this.#authorityView.bindings(cutTimeMs).values()].filter(b =>
-      b.domain === domain && (engine.getBinding(b.topic) !== b.programHash || !engine.hasProgram(b.programHash)))
+    const bindingsAtCut = this.#authorityView.bindings(cutTimeMs)
+    const explicitTopics = new Set(bindingsAtCut.keys())
+    const pending = [...bindingsAtCut.values()].filter(b =>
+      b.domain === domain && needsTrackedBindingSync(engine, b, explicitTopics))
     // Coalesce cold module reads. Registration and migrations still run in binding order.
     // On partial availability let programFor attribute the interruption to the right topic.
     if (pending.length > 1) {
@@ -2091,7 +2093,7 @@ export class LogSession {
       const program = await this.#programFor(b, programs)
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       if (restoring) continue
-      try { await syncTrackedBinding(engine, b, programs) }
+      try { await syncTrackedBinding(engine, b, programs, explicitTopics) }
       catch (cause) {
         if (!b.migrations?.length || cause instanceof FoldInterruptedError) throw cause
         throw new FoldInterruptedError({ reason: 'host-fault', detail: 'TRACK_MIGRATION_FAILED:' + b.topic, cause })
@@ -7866,6 +7868,7 @@ export class LogSession {
     return this.#branchesAccessView = {
       domainSpecs: this.#domainSpecs,
       syncBindings: (...args) => this.#syncBindings(...args),
+      flushDeferredFolds: (...args) => this.flushDeferredFolds(...args),
       engines: this.#engines,
       domainOfTopic: (...args) => this.domainOfTopic(...args),
       modulePrograms: this.#modulePrograms,
