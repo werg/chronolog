@@ -1770,11 +1770,10 @@ export class LogService {
           const cp = request.checkpoints === false || log.authority.approvalScope === 'every'
             ? null : await this.#getCommitted<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
           const signerHex = cp ? bytesToHex(cp.claim.signer) : ''
-          // For `authority`, trust must be non-circular: only a key explicitly listed in
-          // `trustedClaimers` or the genesis creator key committed in `logId` is offered.
-          const cpTrusted = cp !== null && (domain === AUTHORITY_DOMAIN
-            ? (request.trustedClaimers ? request.trustedClaimers.has(signerHex) : signerHex === log.genesis.creatorPublicKeyHex)
-            : (!request.trustedClaimers || request.trustedClaimers.has(signerHex)))
+          // Every domain's checkpoint, the authority's included, was claimed by a signer anchoring it
+          // then and at publication (`publishCheckpoint`); a reader checks an authority checkpoint's
+          // registers against the history in the background (`LogSession.authorityCheckpointChecked`)
+          const cpTrusted = cp !== null && (!request.trustedClaimers || request.trustedClaimers.has(signerHex))
           const best = cpTrusted ? cp : null
           // A device that holds a cursor goes on from it; one starting from a checkpoint gets the entries
           // dated past its cut, then everything stored since this answer; any other replays from the start

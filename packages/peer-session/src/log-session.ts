@@ -7,7 +7,7 @@ import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
-import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
+import { checkPullProgress, compareAuthored, entryFactId, foldLogAuthority, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import { registerCheckpointTopicPage, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
 import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
@@ -40,8 +40,8 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
-import { LogAuthorityView } from './log-authority-view.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, applyAuthorityFact, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { LogAuthorityView, authorityRegistersDigest } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
 import type {
@@ -1971,6 +1971,7 @@ export class LogSession {
 
   /** Pull the authority domain's new facts and fold them; returns how many were new. One pull at a time. */
   #pullAuthority(reply?: { readonly from: { readonly entries: string; readonly anchors: string }; readonly page: PullAfterResponse }): Promise<number> {
+    this.#checkAuthorityBase()
     const run = this.#authorityPull.then(() => {
       const current = this.#authorityCursor()
       // A pull that ran while the request was in flight may have advanced either cursor.
@@ -1983,6 +1984,105 @@ export class LogSession {
   }
 
   #authorityPull: Promise<void> = Promise.resolve()
+
+  // --- Authority checkpoints: a checked trust shortcut ---
+  //
+  // A device may start the authority from a checkpoint (`installCheckpoints`): the registers its
+  // signer signed at the cut, taken at once so a cold boot reads no authority history. What is
+  // trusted meanwhile: that signer, who must anchor the page (owner or admin) in those registers and
+  // in any later authority this device holds. What still runs: in the background this device
+  // reads the authority history through the cut and folds it (signatures checked); registers
+  // that history does not produce (a forged snapshot, a removed signer readmitting itself) drop the
+  // checkpoint, every checkpoint base installed under it, and replay them from the history
+  // (`authorityCheckpointWarnings` says why).
+
+  /** The authority base check under way, if any. */
+  #authorityBaseCheck: Promise<void> | null = null
+  /** The state root of the authority base the history was found to produce. */
+  #authorityBaseChecked: string | null = null
+  readonly #authorityWarnings: string[] = []
+
+  /** Why this device dropped an authority checkpoint it had started from, oldest first. */
+  get authorityCheckpointWarnings(): readonly string[] { return this.#authorityWarnings }
+
+  /** Settles once the check of the authority base this device started from (if any) has run. */
+  async authorityCheckpointChecked(): Promise<void> {
+    this.#checkAuthorityBase()
+    while (this.#authorityBaseCheck !== null) await this.#authorityBaseCheck
+  }
+
+  /** Check the authority base against the history in the background, once per base (`installCheckpoints`, `restore`, each authority pull). */
+  #checkAuthorityBase(): void {
+    const base = this.#checkpointBases.get(AUTHORITY_DOMAIN)
+    if (base?.authority === undefined || this.host === null || this.#genesis === null || this.#closing !== null ||
+      this.#authorityBaseCheck !== null || this.#authorityBaseChecked === base.stateRoot) return
+    const run: Promise<void> = Promise.resolve()
+      .then(() => this.#checkAuthorityBaseNow(base))
+      // A host that cannot answer now leaves the check to the next pull
+      .catch(() => undefined)
+      .finally(() => { if (this.#authorityBaseCheck === run) this.#authorityBaseCheck = null })
+    this.#authorityBaseCheck = run
+  }
+
+  async #checkAuthorityBaseNow(base: LogCheckpointBase): Promise<void> {
+    const host = this.host, genesis = this.#genesis
+    if (host === null || genesis === null || base.authority === undefined) return
+    const facts: SignedFact[] = []
+    let cursor = ''
+    for (let pages = 0; ; pages++) {
+      if (this.#closing !== null) return
+      const page = await this.#withHostClock(() => host.pullAfter(this.logId, AUTHORITY_DOMAIN, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '' }))
+      for (const e of page.entries) if (e.publicFact !== undefined && e.authorTime <= base.throughMs) facts.push(e.publicFact)
+      if (!page.more || page.next === cursor || pages >= 4096) break
+      cursor = page.next
+    }
+    // Replaced or dropped meanwhile: the new base is checked on its own
+    if (this.#checkpointBases.get(AUTHORITY_DOMAIN) !== base || this.#closing !== null) return
+    // Signatures are checked as the history folds
+    const history = foldLogAuthority(genesis, facts).registers
+    if (authorityRegistersDigest(history) === authorityRegistersDigest(AuthorityRegisters.fromRecord(base.authority.registers))) {
+      this.#authorityBaseChecked = base.stateRoot
+      perfCount('session.checkpoint.authority.verified')
+      return
+    }
+    perfCount('session.checkpoint.authority.mismatch')
+    await this.#replayFromHistory(`AUTHORITY_CHECKPOINT_MISMATCH: the authority checkpoint ${base.stateRoot} through ${base.throughMs} is not what the authority history folds to; started over from the history`)
+  }
+
+  /**
+   * Drop every checkpoint base (the authority's, and each domain's, trusted under it) and read
+   * the history again: the authority from the genesis, each domain from the start the service
+   * still keeps, then fold every domain again. Facts held past the cuts stay held.
+   */
+  async #replayFromHistory(reason: string): Promise<void> {
+    const genesis = this.#genesis
+    if (genesis === null) return
+    this.#authorityWarnings.push(reason)
+    const domains = [...this.#checkpointBases.keys()]
+    for (const domain of domains) {
+      this.#checkpointBases.delete(domain)
+      this.#serviceCursors.delete(domain)
+      this.#anchorCursors.delete(domain)
+      this.#anchorsFrom.delete(domain)
+      this.#anchors.delete(domain)
+      this.#verifiers.forget(domain)
+      this.#cutReached.delete(domain)
+      this.#decisions.delete(domain)
+      this.#settledEngines.delete(domain)
+      this.#liveFolds.delete(domain)
+      this.#foldSnapshots.delete(domain)
+      this.#store?.dropCheckpointBase(domain)
+      this.#store?.dropFoldSnapshot(domain)
+    }
+    // The authority facts held past the cut were checked when taken; the rest come with the pull
+    const held = [...(this.#authorityView?.facts().values() ?? [])]
+    this.#authorityView = null
+    this.#ensureAuthorityView(genesis).ingest(held)
+    await this.#pullAuthority()
+    for (const domain of domains) if (domain !== AUTHORITY_DOMAIN && this.#domainSpecs.has(domain)) await this.#pullDomain(domain)
+    for (const domain of this.#domainSpecs.keys()) await this.#rebuildDomainEngine(domain)
+    this.#notifyChange([...this.#domainSpecs.keys()])
+  }
 
   /** This device's authority submissions under way, each until the pull that brings it back in ended. */
   readonly #authorityWrites = new Set<Promise<unknown>>()
@@ -8104,6 +8204,7 @@ export class LogSession {
       restartChains: (domain, heads) => this.#restartChains(domain, heads),
       keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
       forgetFolds: domain => { this.#liveFolds.delete(domain); this.#pastKept.delete(domain) },
+      checkAuthorityBase: () => this.#checkAuthorityBase(),
       settledHistory: this.#settledHistory,
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },

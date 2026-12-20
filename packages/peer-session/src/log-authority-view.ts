@@ -6,7 +6,7 @@ import type { SettlementSignerRole, SignerSegment } from './log-anchors.js'
 /** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
 import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/kernel'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
 import {
@@ -424,4 +424,39 @@ export class LogAuthorityView {
     }
     return this.#boundSince.byDomain.get(domain) ?? EMPTY_TIMES
   }
+}
+
+/** `value` with every map, set and byte array in one order and form, for a digest (`authorityRegistersDigest`). */
+function canonicalForm(value: unknown): unknown {
+  if (value instanceof Map) {
+    const entries: [string, unknown][] = []
+    for (const [k, v] of value as Map<unknown, unknown>) entries.push([JSON.stringify(canonicalForm(k)), canonicalForm(v)])
+    entries.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    return { map: entries }
+  }
+  if (value instanceof Set) {
+    const items: string[] = []
+    for (const v of value as Set<unknown>) items.push(JSON.stringify(canonicalForm(v)))
+    return { set: items.sort() }
+  }
+  if (value instanceof Uint8Array) return { bytes: bytesToHex(value) }
+  if (Array.isArray(value)) return (value as unknown[]).map(canonicalForm)
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {}
+    for (const key of Object.keys(value).sort()) {
+      const v = (value as Record<string, unknown>)[key]
+      if (v !== undefined) out[key] = canonicalForm(v)
+    }
+    return out
+  }
+  return value
+}
+
+/**
+ * A digest of `registers` that does not depend on the order their maps and sets were filled in:
+ * two folds that reach the same registers (a checkpoint's snapshot, a replay of the history it
+ * stands for) give the same digest.
+ */
+export function authorityRegistersDigest(registers: AuthorityRegisters): string {
+  return bytesToHex(sha256Sync(new TextEncoder().encode(JSON.stringify(canonicalForm(registers.toRecord())))))
 }

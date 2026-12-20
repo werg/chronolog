@@ -5,7 +5,9 @@ import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDe
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import { encodeKernelCbor, TopicPage, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, capable } from './datalog-authority.js'
+import { authorityGenesisOf } from './log-session-genesis.js'
+import { PAGE } from '@chronolog/authority'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
@@ -59,6 +61,8 @@ export interface LogSessionCheckpointsAccess {
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** Drop the live fold of `domain` and the copies reads of the past kept of it. */
   forgetFolds(domain: string): void
+  /** Check an installed authority base against the authority history, in the background (`LogSession`). */
+  checkAuthorityBase(): void
 }
 
 /** Export the final fold and referenced content at the domain's final cut. */
@@ -296,7 +300,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
   options?: {
     /** The capability a checkpoint's signer holds on its domain when it signed (default `anchor`). */
     readonly trustedCap?: string
-    /** Explicit trusted claimers for non-circular authority checkpoint verification (defaults to `genesis.creatorPublicKeyHex`). */
+    /** When given, the only signers whose authority checkpoints are taken (any signer must still anchor the page in the registers it signs). */
     readonly trustedClaimers?: ReadonlySet<string>
     /**
      * Domains to start again from the checkpoint though they hold history: ones the service's
@@ -330,16 +334,21 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
             throw new Error('CHECKPOINT_CLAIM_INVALID')
           }
           const signerHex = bytesToHex(claim.signer)
-          const trusted = options?.trustedClaimers
-            ? options.trustedClaimers.has(signerHex)
-            : signerHex === genesis.creatorPublicKeyHex
-          if (!trusted) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+          if (options?.trustedClaimers !== undefined && !options.trustedClaimers.has(signerHex)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
           if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
           if (nodes.length !== 0 || header.nodes.length !== 0) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
           if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
           const registers = AuthorityRegisters.fromRecord(header.authority.registers)
           if (registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
           const existingAuth = session.authorityView
+          // A trust shortcut, checked: its signer anchors the page (owner or admin) in the registers it
+          // signs, and in any later authority this device already folded. The registers themselves
+          // are checked against the authority history in the background (`checkAuthorityBase`): a
+          // snapshot that history does not produce is dropped and the authority replayed from it.
+          const rules = authorityGenesisOf(genesis)
+          if (!capable(rules, registers, signerHex, 'anchor', PAGE, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+          if (existingAuth !== null && existingAuth.latestTimeMs > claim.throughMs &&
+            !capable(rules, existingAuth.latest().registers, signerHex, 'anchor', PAGE, existingAuth.latestTimeMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
           if (rebase.has(AUTHORITY_DOMAIN)) {
             if (claim.throughMs <= (session.checkpointBases.get(AUTHORITY_DOMAIN)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
           } else if (session.checkpointBases.has(AUTHORITY_DOMAIN)
@@ -359,6 +368,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           if (rebase.has(AUTHORITY_DOMAIN)) session.restartChains(AUTHORITY_DOMAIN, header.anchorHeads)
           else session.startChains(AUTHORITY_DOMAIN, header.anchorHeads)
           session.decide(AUTHORITY_DOMAIN)
+          session.checkAuthorityBase()
           installed.push(AUTHORITY_DOMAIN)
           continue
         }
