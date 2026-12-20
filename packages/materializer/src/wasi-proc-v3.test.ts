@@ -938,4 +938,84 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     expect(await ask({ profile: 'authored-content-v1', id: '03'.repeat(32) })).toEqual({ ok: false, error: 'content:out_of_scope' })
     expect(gets).toEqual([own])
   })
+
+  const keyMissing = () => Object.assign(new Error('CONTENT_KEY_MISSING'), { code: 'CONTENT_KEY_MISSING' })
+  const privateTable = (cas: ContentAddressedStore, fn: string, privateContent: ConstructorParameters<typeof DerivationTable>[0]['privateContent'], extra: Partial<ConstructorParameters<typeof DerivationTable>[0]> = {}) =>
+    new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]),
+      policy: { mode: 'execute' }, partition: 'private', memoScope: 'default', logId: 'a'.repeat(64), ...(privateContent === undefined ? {} : { privateContent }), ...extra })
+
+  it('waits for an epoch key this device lacks (a device fault, the fact stays pending) and answers not_found only for content nobody holds', async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const ref = { profile: 'authored-content-v1', id: '05'.repeat(32), epoch: 2 }
+    const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'get', ref })), 'public')
+    const request = { fn, inputs: { intentId: '6'.repeat(64) }, context: {} }
+    const view = { topics: {}, imports: {} }
+    let held: 'none' | 'key-missing' | 'yes' = 'key-missing'
+    const t = privateTable(cas, fn, { get: async () => {
+      if (held === 'key-missing') throw keyMissing()
+      return held === 'yes' ? utf8('sealed-source') : null
+    } })
+    await expect(t.resolve(request, view)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault' })
+    expect(t.known(request)).toBeUndefined()
+    // The key arrives: the same request now runs and reads the plaintext
+    held = 'yes'
+    await t.resolve(request, view)
+    expect(JSON.parse((t.known(request)!.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: true, value: Buffer.from('sealed-source').toString('base64') })
+    // Nearest refusal: content no source holds is an answer, the same on every replica
+    held = 'none'
+    const absent = privateTable(cas, fn, { get: async () => null })
+    await absent.resolve(request, view)
+    expect(JSON.parse((absent.known(request)!.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: false, error: 'content:not_found' })
+  })
+
+  it('seals under the fact epoch and stops the run when this device cannot seal, never answering seal_unavailable for a missing key', async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'seal', base64: Buffer.from('tree').toString('base64'), mediaType: 'text/plain' })), 'public')
+    const request = { fn, inputs: { intentId: '7'.repeat(64) }, context: {} }
+    const view = { topics: {}, imports: {} }
+    const epochs: (number | undefined)[] = []
+    const factId = 'f'.repeat(64)
+    const sealed = privateTable(cas, fn, { get: async () => null, seal: async (_bytes, _mediaType, epoch) => { epochs.push(epoch); return { id: `e${epoch}` } } },
+      { epochForFact: id => id === factId ? 3 : undefined })
+    await sealed.resolve(request, view, factId)
+    expect(epochs).toEqual([3])
+    expect(JSON.parse((sealed.known(request)!.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: true, value: { id: 'e3' } })
+    const lacking = privateTable(cas, fn, { get: async () => null, seal: async () => { throw keyMissing() } }, { epochForFact: () => 3 })
+    await expect(lacking.resolve(request, view, factId)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'host-fault' })
+    expect(lacking.known(request)).toBeUndefined()
+  })
+
+  it('takes a sealed private claim only from a counted signer, trying the next when one copy is missing or wrong', async () => {
+    clearPureWasiProcV3Memo()
+    const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const descriptor = await descriptorFor(source, buildHelloWasm('claimed-private'), false)
+    const fn = await putWasiProcV3Descriptor(source, descriptor, 'public')
+    const request = { fn, inputs: { args: ['x'], timeMs: 1, intentId: '8'.repeat(64) }, context: {} }
+    const writer = privateTable(source, fn, undefined)
+    await writer.resolve(request)
+    const ran = writer.known(request)!
+    const bytesOf = async (root: string) => (await source.get(root.slice('cas:sha256-'.length), 'private'))!.bytes
+    const sealed = new Map<string, Uint8Array>([['good-out', await bytesOf(ran.outputRoot)], ['good-reads', await bytesOf(ran.readsRoot)], ['wrong', utf8('{"forged":true}')]])
+    const claim = (signerHex: string, out: string, reads: string) => ({ runtime: WASI_PROC_V3_PROFILE, signerHex, outputRoot: ran.outputRoot, readsRoot: ran.readsRoot,
+      factId: signerHex, outputContentRef: { id: out }, readsContentRef: { id: reads } })
+    const [trusted, alsoTrusted, stranger] = ['a1'.repeat(32), 'b2'.repeat(32), 'c3'.repeat(32)]
+    const claims = [claim(stranger, 'wrong', 'wrong'), claim(alsoTrusted, 'absent', 'absent'), claim(trusted, 'good-out', 'good-reads')]
+    const asked: string[] = []
+    const cold = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    await putWasiProcV3Descriptor(cold, descriptor, 'public')
+    await cold.put(buildHelloWasm('claimed-private'), [], 'public')
+    const taker = privateTable(cold, fn, { get: async ref => { const id = (ref as { id: string }).id; asked.push(id); return sealed.get(id) ?? null } }, {
+      policy: { mode: 'trust', trustedSigners: new Set([trusted, alsoTrusted]), threshold: 1 }, claims: () => claims, logId: 'b'.repeat(64),
+    })
+    await taker.resolve(request)
+    const taken = taker.known(request)!
+    expect(taken.basis).toBe('claimed')
+    expect(taken.outputRoot).toBe(ran.outputRoot)
+    expect(taken.output).toEqual(ran.output)
+    // The stranger's copies are never asked for; the trusted signer's missing copy does not stop the next
+    expect(asked).not.toContain('wrong')
+    expect(asked).toEqual(expect.arrayContaining(['absent', 'good-reads', 'good-out']))
+  })
 })

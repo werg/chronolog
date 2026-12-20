@@ -427,6 +427,23 @@ const READ_SET_LIMITS = { maxBytes: 65_536 + 12, maxNodes: 8192 + 1, maxDepth: 3
  * the descriptor. Answers are kept per (derivation, context), so a fold that re-runs a reducer, or a
  * later part of the same fact asking the same question, gets the same answer without new work.
  */
+/**
+ * Errors of a private content read or seal that come from this device rather than from the
+ * reference or bytes the guest named: an epoch key it does not hold (yet), a session that is no
+ * reader or is closing, an aborted read. Any other error is the same on every replica.
+ */
+const DEVICE_CONTENT_ERRORS = new Set(['CONTENT_KEY_MISSING', 'CONTENT_READER_REQUIRED', 'CONTENT_CLOSED'])
+
+/** A device fault of a `$content` bridge call stops the fold before its fact; anything else answers null. */
+function contentFault(error: unknown, action: 'get' | 'seal'): null {
+  if (error instanceof FoldInterruptedError) throw error
+  const code = error instanceof Error ? ((error as { code?: unknown }).code ?? error.message) : undefined
+  if (error instanceof Error && (error.name === 'AbortError' || (typeof code === 'string' && DEVICE_CONTENT_ERRORS.has(code)))) {
+    throw new FoldInterruptedError({ reason: 'host-fault', detail: `PRIVATE_CONTENT_${action.toUpperCase()}:${String(code)}`, cause: error })
+  }
+  return null
+}
+
 export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
   readonly #descriptors = new Map<string, DerivationDescriptor>()
@@ -1254,31 +1271,39 @@ export class DerivationTable implements DeriveHost {
     const sortedReads = [...byRun.keys()].sort()
     if (partition !== 'public' && this.#options.privateContent?.get !== undefined && sortedReads.length > 0) {
       // Decrypt any missing sealed private claim outputs/reads into local `'private'` CAS, verifying CAS hashes.
-      const hydratePrivate = async (expectedRef: string, contentRef: JsonValue | undefined, reads: boolean): Promise<void> => {
-        if (contentRef === undefined) return
+      // Whether the node is held, or was decrypted from `contentRef` and hashes to it.
+      const hydratePrivate = async (expectedRef: string, contentRef: JsonValue | undefined, reads: boolean): Promise<boolean> => {
+        if (contentRef === undefined) return false
         const m = CAS_REF.exec(expectedRef)
-        if (m === null) return
-        if (await this.#options.cas.get(m[1]!, 'private') !== null) return
+        if (m === null) return false
+        if (await this.#options.cas.get(m[1]!, 'private') !== null) return true
         const bytes = await this.#options.privateContent!.get(contentRef).catch(() => null)
-        if (bytes === null) return
+        if (bytes === null) return false
         let parsed: JsonValue
         try {
           parsed = JSON.parse(new TextDecoder().decode(bytes)) as JsonValue
           canonicalJson(parsed, reads ? READ_SET_LIMITS : undefined)
-        } catch { return }
+        } catch { return false }
         const links = contentResourceHashes([parsed])
-        if (computeCasHash(bytes, links) !== m[1]!) return
+        if (computeCasHash(bytes, links) !== m[1]!) return false
         await this.#options.cas.put(bytes, links, 'private')
+        return true
       }
-      const rawClaims = this.#options.claims?.(keys.drvHash) ?? []
+      // Only claims of the signers counted for this run (trusted, at the threshold), each in turn:
+      // a claim whose sealed copy is missing or wrong does not keep the next from being taken.
+      const firstHydrated = async (expectedRef: string, refs: readonly JsonValue[], reads: boolean): Promise<void> => {
+        for (const ref of refs) if (await hydratePrivate(expectedRef, ref, reads)) return
+      }
+      const rawClaims = (this.#options.claims?.(keys.drvHash) ?? []).filter(c => c.runtime === d.profile)
       for (const readsRoot of sortedReads) {
         const enough = [...byRun.get(readsRoot)!.entries()].filter(([, signers]) => signers.size >= policy.threshold)
         if (enough.length === 0) continue
-        const readsClaim = rawClaims.find(c => c.readsRoot === readsRoot && c.readsContentRef !== undefined)
-        if (readsClaim !== undefined) await hydratePrivate(readsRoot, readsClaim.readsContentRef, true)
-        for (const [outputRoot] of enough) {
-          const outClaim = rawClaims.find(c => c.readsRoot === readsRoot && c.outputRoot === outputRoot && c.outputContentRef !== undefined)
-          if (outClaim !== undefined) await hydratePrivate(outputRoot, outClaim.outputContentRef, false)
+        const voters = new Set(enough.flatMap(([, signers]) => [...signers]))
+        await firstHydrated(readsRoot, rawClaims.filter(c => c.readsRoot === readsRoot && voters.has(c.signerHex) && c.readsContentRef !== undefined)
+          .map(c => c.readsContentRef!), true)
+        for (const [outputRoot, signers] of enough) {
+          await firstHydrated(outputRoot, rawClaims.filter(c => c.readsRoot === readsRoot && c.outputRoot === outputRoot && signers.has(c.signerHex) && c.outputContentRef !== undefined)
+            .map(c => c.outputContentRef!), false)
         }
       }
     }
@@ -1559,17 +1584,21 @@ export class DerivationTable implements DeriveHost {
           // Only this domain's group: another group's content (which this replica may or may not
           // decrypt) would leak into this partition and make its state depend on local keys.
           if (!this.#contentInScope(q.ref)) return { error: 'content:out_of_scope' }
-          const bytes = await bridge.get(q.ref).catch(() => null)
+          // Content of this group that is here but whose epoch key this device does not hold (yet) is
+          // a fault of the device: the fold waits for the key. A reference nobody holds, a malformed
+          // or foreign one answers `content:not_found` alike on every replica.
+          const bytes = await bridge.get(q.ref).catch((error: unknown) => contentFault(error, 'get'))
           return bytes !== null ? { value: bytesToBase64(bytes) } : { error: 'content:not_found' }
         }
         if (q.action === 'seal' && typeof q.base64 === 'string' && typeof q.mediaType === 'string') {
           if (bridge.seal === undefined) return { error: 'content:seal_unavailable' }
           const epoch = this.#options.epochForFact?.(factId)
-          // A device fault (an epoch it cannot name) stops the run, never answers the guest differently
-          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => {
-            if (error instanceof FoldInterruptedError) throw error
-            return null
-          })
+          // Convergent: the same bytes, media type, group and epoch give the same reference on every
+          // replica (its id commits to the epoch key and the plaintext digest), so a run seals
+          // identically wherever it runs and a repeated seal stores nothing new. A device fault (an
+          // epoch it cannot name, a key it lacks) stops the run, never answers the guest differently:
+          // `content:seal_unavailable` then would make it write an unsealed tree instead.
+          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => contentFault(error, 'seal'))
           return ref !== null ? { value: ref } : { error: 'content:seal_unavailable' }
         }
         return { error: 'content:invalid_request' }
