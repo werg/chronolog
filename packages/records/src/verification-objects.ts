@@ -325,9 +325,12 @@ export function encodeProofCertV2Node(node: ChronologProofCertV2Node): Uint8Arra
   return utf8(canonicalJson(assertValidProofCertV2Node(node) as unknown as JsonValue))
 }
 
+/** Decode a certificate node: only the canonical bytes `encodeProofCertV2Node` writes, so one certificate has one hash. */
 export function decodeProofCertV2Node(bytes: Uint8Array): ChronologProofCertV2Node {
-  const raw: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(bytes))
-  return assertValidProofCertV2Node(raw)
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes)
+  const node = assertValidProofCertV2Node(JSON.parse(text) as unknown)
+  if (canonicalJson(node as unknown as JsonValue) !== text) throw new Error('PROOF_CERT_V2_NOT_CANONICAL')
+  return node
 }
 
 export async function putProofCertV2Node(

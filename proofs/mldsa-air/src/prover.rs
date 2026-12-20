@@ -642,9 +642,19 @@ pub fn decode(setup: &Setup, bytes: &[u8]) -> Result<Proof, String> {
     }
     let body = &bytes[HEADER..];
     let err = |e: postcard::Error| format!("decode: {e}");
+    // `postcard::from_bytes` ignores trailing bytes: one proof, one envelope.
+    let whole = |rest: &[u8]| if rest.is_empty() { Ok(()) } else { Err(String::from("decode: trailing bytes")) };
     Ok(match setup.params.zk {
-        true => Proof::Zk(postcard::from_bytes(body).map_err(err)?),
-        false => Proof::Public(postcard::from_bytes(body).map_err(err)?),
+        true => {
+            let (proof, rest) = postcard::take_from_bytes(body).map_err(err)?;
+            whole(rest)?;
+            Proof::Zk(proof)
+        }
+        false => {
+            let (proof, rest) = postcard::take_from_bytes(body).map_err(err)?;
+            whole(rest)?;
+            Proof::Public(proof)
+        }
     })
 }
 

@@ -117,6 +117,10 @@ fn independent_verifier_accepts_envelope() {
         let at = flipped.len() / 2;
         flipped[at] ^= 1;
         assert!(prover::verify_with(&verifier, &flipped, &batch.digest).is_err());
+        // One proof, one envelope: a trailing byte is refused
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert_eq!(prover::verify_with(&verifier, &trailing, &batch.digest).unwrap_err(), "decode: trailing bytes");
         let other = Setup::verifier(1, if params.zk { Params::TESTING_PUBLIC } else { Params::TESTING });
         assert!(prover::verify_with(&other, &bytes, &batch.digest).is_err(), "mode is not interchangeable");
         // Testing parameters are never accepted from an envelope.
