@@ -135,7 +135,7 @@
   "packages/peer-session/src/log-admitted-input.test.ts": 3,
   "packages/peer-session/src/log-anchors.test.ts": 18,
   "packages/peer-session/src/log-application-derive.test.ts": 16,
-  "packages/peer-session/src/log-application.test.ts": 63,
+  "packages/peer-session/src/log-application.test.ts": 64,
   "packages/peer-session/src/log-authority-view.test.ts": 1,
   "packages/peer-session/src/log-batching.test.ts": 3,
   "packages/peer-session/src/log-branch.test.ts": 11,

@@ -310,5 +310,13 @@
     "replace": "      if",
     "suite": "packages/peer-session/src/log-late-refusals.test.ts",
     "test": "never reports a write that is accepted, and stops following it once final"
+  },
+  {
+    "id": "operations-lost-record-signed-again",
+    "source": "packages/peer-session/src/log-application.ts",
+    "find": "if (lost !== null) return this.#recoverOperation(operationId, lost, submission)",
+    "replace": "if (lost === undefined) return this.#recoverOperation(operationId, lost, submission)",
+    "suite": "packages/peer-session/src/log-application.test.ts",
+    "test": "a retry under an operation id whose write was stored without its record is that write, not a second"
   }
 ]

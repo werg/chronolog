@@ -1930,6 +1930,9 @@ export class LogApplicationSession {
       if (!COMMAND_ID_RE.test(operationId)) throw Object.assign(new Error('OPERATION_ID_INVALID'), { code: 'OPERATION_ID_INVALID' })
       const existing = await this.operations.get(operationId)
       if (existing !== null) return existing
+      // Stored, but its record not (the page closed between the two): the same request, not a second one
+      const lost = this.session.ownFactOfCommand(operationId)
+      if (lost !== null) return this.#recoverOperation(operationId, lost, submission)
     }
     const [first, ...rest] = submission.updates
     if (first === undefined) throw new Error('SUBMIT_EMPTY')
@@ -2052,6 +2055,44 @@ export class LogApplicationSession {
       .catch(error => { throw operationError(error, id, 'track') })
     this.#own.schedule()
     return this.#operation(id, record)
+  }
+
+  /**
+   * The operation record of a write this device stored under `operationId` without its record (and
+   * without being followed): written now from the stored fact, followed from here as `#submit`
+   * follows a new write, with the retry's options (the same request).
+   */
+  async #recoverOperation(operationId: string, lost: { readonly domain: string; readonly factId: string; readonly fact: SignedFact }, submission: LogSubmission): Promise<LogOperation> {
+    const { domain, factId, fact } = lost
+    const record: StoredOperation = {
+      domain,
+      factId,
+      parts: fact.parts.filter(p => p.kind !== 'assertion').length,
+      authorTimeMs: fact.authorTime ?? 0,
+      visibility: domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted',
+    }
+    this.#operations.set(operationId, record)
+    const updates = fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
+    const folded = this.#outcomes(record)
+    await this.#own.track({
+      operationId,
+      domain,
+      parts: record.parts,
+      updates: encodeLogWire(updates),
+      assumes: (fact.assumes ?? []).map(a => a.topic),
+      onLateRefusal: submission.onLateRefusal ?? 'report',
+      rebaseOn: submission.rebaseOn ?? DEFAULT_REBASE_ON,
+      ...(fact.target.kind === 'family' ? { family: true as const } : {}),
+      ...((submission.attest ?? this.#attests) !== false ? { attest: submission.attest ?? this.#attests } : {}),
+      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
+      first: folded === null ? null : folded.outcome,
+      attempts: [factId],
+      authorTimeMs: record.authorTimeMs,
+    }, this.#operationIndexes(operationId, record, fact))
+      .catch(error => { throw operationError(error, operationId, 'track') })
+    this.#own.schedule()
+    perfCount('app.operation.recovered')
+    return this.#operation(operationId, record)
   }
 
   readonly #own: OwnWrites

@@ -4877,6 +4877,35 @@ export class LogSession {
    */
   readonly #hostHolds = new Set<string>()
 
+  /** This device's facts by the command id signed into them (`ownFactOfCommand`), built on first use. */
+  #ownCommands: Map<string, { readonly domain: string; readonly factId: string }> | null = null
+
+  /**
+   * The newest fact this device holds that it signed with `commandId` (`UnsignedFact.commandId`,
+   * the caller's operation id), or null. A write is stored before its operation record is (the
+   * app's index): one stored when the page closed between the two has no record, and a retry under
+   * its operation id finds it here instead of signing the request a second time. The index is
+   * built once, from what this device holds, the first time a lookup misses its records.
+   */
+  ownFactOfCommand(commandId: string): { readonly domain: string; readonly factId: string; readonly fact: SignedFact } | null {
+    if (this.#ownCommands === null) {
+      const index = new Map<string, { domain: string; factId: string; t: number }>()
+      const me = this.identity.publicKeyHex
+      for (const [domain, facts] of this.#knownFacts) {
+        for (const [factId, f] of facts) {
+          if (f.commandId === undefined || bytesToHex(f.author) !== me) continue
+          const t = f.authorTime ?? 0
+          const held = index.get(f.commandId)
+          if (held === undefined || held.t < t) index.set(f.commandId, { domain, factId, t })
+        }
+      }
+      this.#ownCommands = new Map([...index].map(([id, { domain, factId }]) => [id, { domain, factId }]))
+    }
+    const found = this.#ownCommands.get(commandId)
+    const fact = found === undefined ? undefined : this.#knownFacts.get(found.domain)?.get(found.factId)
+    return found === undefined || fact === undefined || this.#refusedWrites.has(found.factId) ? null : { ...found, fact }
+  }
+
   /** Why the service refused this device's write `factId` for good, if it did. */
   refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {
     const refused = this.#refusedWrites.get(factId)
@@ -7635,14 +7664,19 @@ export class LogSession {
       const fact = known.get(id)
       if (fact === undefined) continue
       if (domainLabel(spec) === 'public') { facts.push(fact); continue }
-      const received = this.#receivedEnvelopes.get(domain)?.get(id)?.encryptedEnvelope ?? this.#peerEnvelopes.get(domain)?.get(id)
+      const received = this.#receivedEnvelopes.get(domain)?.get(id)?.encryptedEnvelope
       if (received !== undefined) { envelopes.push(received); continue }
-      const item = this.#pendingOutbox.find(i => i.domain === domain && i.factId === id)
-      if (item === undefined) continue
+      const sealed = this.#peerEnvelopes.get(domain)?.get(id)
+      // Another's fact goes on as it came; this device's own unsettled write goes under the newest
+      // key it holds, sealed again once a rotation passed the epoch it went out under (peers refuse
+      // that epoch, `#ingestPeerEnvelopesNow`, as the service does)
+      const item = bytesToHex(fact.author) === this.identity.publicKeyHex ? this.#pendingOutbox.find(i => i.domain === domain && i.factId === id) : undefined
+      if (item === undefined) { if (sealed !== undefined) envelopes.push(sealed); continue }
       const newest = this.getGroupKey(domainLabel(spec))
       const epoch = Math.max(item.authoredEpoch ?? 1, newest?.epoch ?? 1)
+      if (sealed !== undefined && sealed.epoch >= epoch) { envelopes.push(sealed); continue }
       const key = this.getGroupKey(domainLabel(spec), epoch)?.key
-      if (key === undefined) continue
+      if (key === undefined) { if (sealed !== undefined) envelopes.push(sealed); continue }
       const envelope = await this.#wrapFactForEpoch(item, domainLabel(spec), epoch, key)
       let map = this.#peerEnvelopes.get(domain)
       if (map === undefined) this.#peerEnvelopes.set(domain, map = new Map<string, EncryptedFactEnvelope>())
@@ -7850,13 +7884,19 @@ export class LogSession {
         fact = await decryptFactFromGroup(env, key)
         if (fact.label !== domainLabel(spec) || !admitsFact(fact, genesis) || (env.authorTime !== null && fact.authorTime !== env.authorTime)) { rejected += 1; continue }
       } catch { rejected += 1; continue }
-      // Sealed under an epoch a reader's `until` passed before its author time: refused as the
-      // service refuses it, so a stale writer's envelope reaches no one through peers either (its
-      // writer rewraps it under the next epoch, which arrives as another envelope)
+      // Sealed under an epoch below the group's lowest write epoch at its author time (a rotation
+      // that removed a reader came first), or one a reader's `until` passed before it: refused as the
+      // service refuses it, so a stale writer's envelope reaches no one through peers either. Its
+      // writer seals it again under the current epoch (`peerFacts`), which arrives as another
+      // envelope. Judged at the fact's time, the same on every peer: an envelope written before the
+      // rotation still passes on, as the history it is
       if (this.#authorityView !== null) {
         const view = this.#authorityView
         const t = fact.authorTime ?? 0
-        if (epochReaderExpired(() => view.atTime(t).state, view.registersAt(t), env.label, env.epoch, t)) { rejected += 1; continue }
+        const registers = view.registersAt(t)
+        const minWriteEpoch = registers.groups.get(env.label)?.minWriteEpoch
+        if (minWriteEpoch !== undefined && env.epoch < minWriteEpoch) { rejected += 1; continue }
+        if (epochReaderExpired(() => view.atTime(t).state, registers, env.label, env.epoch, t)) { rejected += 1; continue }
       }
       const id = computeFactId(fact)
       accepted.push(id)

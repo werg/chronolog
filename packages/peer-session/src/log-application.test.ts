@@ -696,6 +696,28 @@ describe('background sync scheduling', () => {
     } finally { await app.close(); await next; await stream.return?.(); vi.useRealTimers() }
   })
 
+  it('a retry under an operation id whose write was stored without its record is that write, not a second', async () => {
+    const host = new LogService(), owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: 'none', creator: owner })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    try {
+      await app.sync()
+      const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s + 1 } }, query(s) { return s } }'), [], 'public')}`
+      expect((await app.session.bindTopic({ domain: 'public', topic: 'app', module, initialState: 0 })).ok).toBe(true)
+      // The page closed after the write was stored, before its operation record was written
+      const stored = await app.session.authorCommand({ domain: 'public', topic: 'app', command: 'apply', input: {}, commandId: 'op-lost-1' })
+      expect(await app.operations.get('op-lost-1')).toBeNull()
+      const retried = await app.submit({ operationId: 'op-lost-1', updates: [{ topic: 'app', input: {} }] })
+      expect(retried.id).toBe(stored.factId)
+      expect((await retried.materialized()).outcome).toBe('accepted')
+      expect(await app.query('app', null)).toBe(1)
+      expect((await app.operations.get('op-lost-1'))?.id).toBe(stored.factId)
+      // Nearest other: a new operation id is a new write
+      await (await app.submit({ operationId: 'op-new-1', updates: [{ topic: 'app', input: {} }] })).materialized()
+      expect(await app.query('app', null)).toBe(2)
+    } finally { await app.close() }
+  })
+
   it('gates automatic checkpoints by elapsed time as well as facts final', async () => {
     // The owner's device anchors alone on its own (injected) clock: its writes are final once it passes their window
     const SLACK = 1_000
