@@ -2482,9 +2482,11 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     ? `${options.drvHash}:${quantumDrive}`
     : options.drvHash
 
-  // Group-scoped pure-derivation RAM memoization (public or isolated per private group id; never shared across groups).
+  // Group-scoped pure-derivation RAM memoization (public stays unprefixed by drvHash; private groups isolate by scope prefix).
   const memoScope = options.memoScope ?? (partition === 'public' ? 'public' : undefined)
-  const memoKey = drvHash !== undefined && memoScope !== undefined ? `${memoScope}:${drvHash}` : undefined
+  const memoKey = drvHash !== undefined && memoScope !== undefined
+    ? (memoScope === 'public' ? drvHash : `${memoScope}:${drvHash}`)
+    : undefined
   if (memoKey !== undefined && auditMode !== true) {
     const memo = lookupPureWasiProcV3Memo(memoKey)
     if (memo !== undefined) { perfCount('wasi-proc-v3.memo-hit'); return memo }
