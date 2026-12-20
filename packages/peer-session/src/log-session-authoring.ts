@@ -407,9 +407,14 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
     // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted
     // command): whether this device may decide is asked of that target, never the command's own
     const claimSource = fact.target.kind === 'log' ? fact : { author: fact.author, parts: fact.parts, target: { kind: 'log' as const, logId: session.logId } }
+    // On public domains, claims reference public CAS roots. On private domains, only self-contained
+    // runs whose output & reads JSON were sealed as private `authored-content-v1` ContentReferences
+    // carry inline claims (inside the domain's encrypted fact envelope — never unsealed to the host).
     if (options.attest === true && session.canIAttest(claimSource, options.nowMs)) {
       const initial = await attest(fact)
-      const executions = initial.answers
+      const executions = new Map(
+        [...initial.answers].filter(([, a]) => fact.label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)),
+      )
       prepared = initial.prepared
       if (executions.size > 0) {
         const intentId = computeIntentId(fact)
@@ -417,22 +422,20 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
           kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot,
           runtime: a.profile, intentId, context: claimContext(a),
         }))
-        if (fact.target.kind === 'log') {
+        if (fact.target.kind === 'log' && fact.label === 'public') {
           fact = decodeSignedFact(encodeSignedFact(signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), session.identity.signingSeed)))
           // tx.factId changes when evidence is signed. Recheck the exact fact before admitting
           // it to the index, live fold or outbox. Stable requests reuse their executed answers.
           const final = await attest(fact)
-          const confirmed = final.answers
+          const confirmed = new Map(
+            [...final.answers].filter(([, a]) => fact.label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)),
+          )
           prepared = final.prepared
           if (executions.size !== confirmed.size || [...executions].some(([key, a]) => {
             const b = confirmed.get(key)
             return b?.outputRoot !== a.outputRoot || b.readsRoot !== a.readsRoot
           })) throw new Error('ATTESTATION_REQUEST_CHANGED')
         } else {
-          // Authority assertions (including execution claims) must be strictly log-targeted
-          // (`CODEC_ASSERTION_NON_LOG_TARGET`), while family/lineage-targeted commands follow
-          // across forks. Keep `fact` cleanly targeted and emit its claims as a companion
-          // log-targeted assertion fact right after storing and queuing `fact`.
           separateClaims = claims
         }
       }

@@ -1,5 +1,13 @@
 [
   {
+    "id": "peers-tree-walk-crosses-sweep",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (!hadIncomplete && completeTrees !== null && completeTrees === this.#completeTreesFor(cas)) {\n      const trees = completeTrees",
+    "replace": "if (!hadIncomplete && completeTrees !== null) {\n      const trees = this.#completeTreesFor(cas)",
+    "suite": "packages/verify/src/page-log-cold-boot.test.ts",
+    "test": "a sweep during a tree walk cannot leave a deleted root marked complete"
+  },
+  {
     "id": "peers-unbounded-cancelled-nodes",
     "source": "packages/peer-session/src/log-peer-facts.ts",
     "find": "this.#owedNodes.size + fresh.length > MAX_NODE_REQUESTS * PEER_NODE_WANT_HASHES",
@@ -10,7 +18,7 @@
   {
     "id": "peers-ignore-live-public-batch",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "await this.session.ingestPeerFacts(batch.domain, batch.facts)",
+    "find": "await this.session.ingestPeerFacts(batch.domain, batch.facts, undefined, batch.results)",
     "replace": "await this.session.ingestPeerFacts(batch.domain, [])",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "observes a public command over the service stream during a blocked pull and repairs corrupt deliveries"
@@ -330,8 +338,8 @@
   {
     "id": "peers-checkpoint-interval-never-wakes",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "      this.#scheduleCheckpointDue()",
-    "replace": "      void 0",
+    "find": "      this.#scheduleCheckpointDue()\n      if (this.#syncAgain)",
+    "replace": "      if (this.#syncAgain)",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "publishes what the interval held back once it ends, with no write or notice then"
   },
@@ -954,10 +962,10 @@
   {
     "id": "peers-content-json-accepted",
     "source": "packages/peer-session/src/log-service.ts",
-    "find": "    if (method === 'getContent' && !request.headers.get('accept')?.includes('application/cbor')) {\n",
-    "replace": "    if (method === 'getContent' && request.headers.get('accept') === 'none') {\n",
+    "find": "if (!request.headers.get('accept')?.includes('application/cbor')) {",
+    "replace": "if (request.headers.get('accept') === 'none') {",
     "suite": "packages/peer-session/src/log-service.test.ts",
-    "test": "answers content in CBOR on GET and POST and refuses a request that does not accept it, LOG_CONTENT_CBOR_REQUIRED"
+    "test": "answers content in CBOR on compact GET only, refuses POST (405) and non-CBOR Accept (406)"
   },
   {
     "id": "peers-body-unverified",
@@ -1818,8 +1826,8 @@
   {
     "id": "peers-transfer-batch-unused",
     "source": "packages/records/src/cas.ts",
-    "find": "const batch = this.#store.getMany !== undefined ? this.#store.getMany(keys) : null",
-    "replace": "const batch = false ? this.#store.getMany!(keys) : null",
+    "find": "    const batch = keys.length && this.#store.getMany !== undefined ? this.#store.getMany(keys) : null",
+    "replace": "    const batch = false ? this.#store.getMany!(keys) : null",
     "suite": "packages/peer-session/src/log-service-content-reads.test.ts",
     "test": "reads a batch in one call where the store serves one, the same answer, and a batch that fails is read again key by key"
   },

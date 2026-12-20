@@ -1,5 +1,13 @@
 [
   {
+    "id": "authority-rebind-omits-initial-content",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "hashes: bindContent(assertion), programHash",
+    "replace": "hashes: contentResourceHashes([program.module, program.imports, program.config ?? null]), programHash",
+    "suite": "packages/peer-session/src/log-rebind.test.ts",
+    "test": "publishes the replacement initial state on a batch rebind"
+  },
+  {
     "id": "authority-release-publication",
     "source": "packages/peer-session/src/log-service-runtime.ts",
     "find": "this.#checkRequest(log, request, 'publish_export', 'bind')\n      if (!checked.ok) throw new Error(checked.reason)\n      const { domain, viewName } = request.body",
@@ -477,7 +485,7 @@
     "find": "if (groups.length === 0 || bytes + size > LOG_BATCH_BYTES / 2) { groups.push([]); bytes = 0 }",
     "replace": "if (true) { groups.push([]); bytes = 0 }",
     "suite": "packages/peer-session/src/log-rebind.test.ts",
-    "test": "bindTopics binds new topics in one authority fact, publishes what they name in one round, rebinds a bound one alone, and a refused fact refuses all it carries"
+    "test": "bindTopics publishes content together and groups binds and rebinds in one atomic authority fact"
   },
   {
     "id": "authority-push-first-listener",

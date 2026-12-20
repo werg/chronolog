@@ -511,7 +511,6 @@ class PoolWorker {
   readonly opened = new Map<number, SandboxMirror>()
   #sentQuickjs = new WeakSet<WebAssembly.Module>()
   #sentSqlite: WebAssembly.Module | null | undefined = undefined
-  readonly #sentWasmContinuations = new Set<string>()
   /** Calls handed to this worker that have not finished (`WorkerReducerHost.acquire`). */
   inFlight = 0
   /** Host reads being served that run nested work on the pool (`NESTING_READS`): the worker waits, it does not compute. */
@@ -560,19 +559,10 @@ class PoolWorker {
     this.#send({ t: 'sqlite', module })
   }
 
-  /** Post any cached compiled WASI continuation modules this worker has not received yet. */
-  ensureWasmContinuations(): void {
-    if (this.loopback || this.#dead) return
-    for (const [moduleHash, module] of this.#host.wasmContinuations) {
-      if (this.#sentWasmContinuations.has(moduleHash)) continue
-      this.#sentWasmContinuations.add(moduleHash)
-      this.#send({ t: 'wasm-continuation', moduleHash, module })
-    }
-  }
-
-  /** Record a module this worker already compiled so we do not echo it back to itself. */
-  noteWasmContinuation(moduleHash: string): void {
-    this.#sentWasmContinuations.add(moduleHash)
+  shareContinuation(moduleHash: string, module: WebAssembly.Module): void {
+    if (!this.ready || this.loopback) return
+    // A transport unable to clone modules can still run jobs from verified bytes.
+    try { this.endpoint.postMessage({ t: 'wasm-continuation', moduleHash, module }) } catch { /* optional cache hint */ }
   }
 
   open(sid: number, options: QuickJsSandboxOptions): SandboxMirror {
@@ -665,6 +655,8 @@ class PoolWorker {
     if (message.t === 'ready') {
       this.#ready = true
       clearTimeout(this.#startup)
+      // Seed once, before queued jobs. Subsequent insertions are pushed directly.
+      for (const [hash, module] of this.#host.wasmContinuations) this.shareContinuation(hash, module)
       this.#flush()
       this.#host.workerReady(this)
       return
@@ -710,8 +702,7 @@ class PoolWorker {
     }
     if (message.t === 'use') { this.#host.noteUse(message.sid, message.builtin, message.logId); return }
     if (message.t === 'wasm-continuation') {
-      this.noteWasmContinuation(message.moduleHash)
-      this.#host.useWasmContinuation(message.moduleHash, message.module)
+      this.#host.useWasmContinuation(message.moduleHash, message.module, this.endpoint)
       return
     }
     const pending = this.#pending.get(message.id)
@@ -917,7 +908,6 @@ class WorkerSandbox implements ReducerSandbox {
     const cid = this.#host.casId(env.cas)
     this.#host.countCall(worker)
     worker.open(this.#sid, this.#options)
-    worker.ensureWasmContinuations()
     const context: HostReadContext = { job: env, builtins: this.#options.builtins }
     const hostReads = hostReadKinds(context)
     const jets = this.#jetsFor(worker)
@@ -1574,16 +1564,19 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
     if (module !== undefined && this.#options.sqliteWasmModule === undefined) this.#sqliteWasm = module
   }
 
-  useWasmContinuation(moduleHash: string, module: WebAssembly.Module): void {
+  useWasmContinuation(moduleHash: string, module: WebAssembly.Module, source?: ReducerWorkerEndpoint): void {
     if (this.#closed || this.#wasmContinuations.has(moduleHash)) return
     this.#wasmContinuations.set(moduleHash, module)
     if (this.#wasmContinuations.size > 8) this.#wasmContinuations.delete(this.#wasmContinuations.keys().next().value!)
-    for (const worker of this.#workers) worker.ensureWasmContinuations()
+    for (const worker of this.#workers) {
+      if (worker.endpoint !== source) worker.shareContinuation(moduleHash, module)
+    }
   }
 
   async close(): Promise<void> {
     if (this.#closed) return
     this.#closed = true
+    this.#wasmContinuations.clear()
     clearTimeout(this.#spare)
     clearTimeout(this.#longTimer)
     const reason = new Error('REDUCER_HOST_CLOSED')

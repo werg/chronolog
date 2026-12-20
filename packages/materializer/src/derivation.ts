@@ -98,7 +98,8 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
   const drvHash = tryParseCasRef(options.drvRefOrHash) ?? options.drvRefOrHash
   if (!/^[0-9a-f]{64}$/u.test(drvHash)) throw new Error(`DRV_HASH_INVALID:${options.drvRefOrHash}`)
   const partition: CasPartition = options.partition ?? 'public'
-  const drvNode = await options.cas.get(drvHash, partition)
+  const readPartition: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
+  const drvNode = await options.cas.get(drvHash, readPartition)
   if (drvNode === null) throw new MissingDependencyError(drvHash, 'cas')
   const drv = decodeDerivationNode(drvNode.bytes, drvNode.links)
   if (!drv.verifiable) throw new DerivationNotVerifiableError(drvHash)
@@ -123,7 +124,7 @@ export async function evaluateDerivation(options: EvaluateDerivationOptions): Pr
     const fnPinnedStdImports: Record<string, string> = {}
     const fnHash = tryParseCasRef(drv.fn)
     if (fnHash !== null) {
-      const fnNode = await options.cas.get(fnHash, partition)
+      const fnNode = await options.cas.get(fnHash, readPartition)
       if (fnNode !== null) {
         try {
           const fnPkg = decodePackageNode(fnNode.bytes)

@@ -787,7 +787,7 @@ export interface AdoptedWasiProcess {
  */
 export async function adoptWasiProcessProof(
   cas: ContentAddressedStore,
-  partition: CasPartition,
+  partition: CasPartition | 'any',
   descriptor: WasiProcV3Descriptor,
   inputs: JsonValue,
   proof: WasiProcessProof,

@@ -122,8 +122,8 @@
   {
     "id": "guests-publication-blocked-by-read",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "this.#own.schedule()\n    this.#publicationDue()",
-    "replace": "this.#own.schedule()\n    this.#kick(0)",
+    "find": "this.#operations.set(id, record)\n    // Start network push/broadcast immediately while own-write tracking persists to IndexedDB.\n    this.#publicationDue()",
+    "replace": "this.#operations.set(id, record)\n    this.#kick(0)",
     "suite": "packages/peer-session/src/log-application-derive.test.ts",
     "test": "publishes while an unrelated pull is blocked and keeps the write pending until acknowledgement"
   },

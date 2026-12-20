@@ -696,3 +696,22 @@ it('bindTopics batches multiple rebinds into a single submitAuthorityFact', asyn
   expect(rebound.every(r => r.ok)).toBe(true)
   expect(authorityCalls).toBe(1)
 })
+
+it('a progress listener does not force another walk of a complete public tree', async () => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const { session, cas } = await device(host, await page(host, owner), owner, traffic())
+  const events: unknown[] = []
+  const off = session.onContentProgress(event => events.push(event))
+  try {
+    const leaf = await cas.put(utf8('cached'), [], 'public')
+    const root = await cas.put(utf8('root'), [leaf], 'public')
+    await session.fetchContent([root])
+    const reads = vi.spyOn(cas, 'getMany')
+    expect(await session.fetchContent([root])).toBe(0)
+    expect(reads).not.toHaveBeenCalled()
+    expect(events).toEqual([])
+    expect(await cas.deleteNodes([leaf], 'public')).toBe(1)
+    await expect(session.fetchContent([root])).rejects.toThrow('CONTENT_MISSING')
+  } finally { off(); await session.close() }
+})

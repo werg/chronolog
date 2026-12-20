@@ -1,3 +1,4 @@
+import type { JsonValue } from '@chronolog/protocol'
 import { TopicPage, TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
@@ -521,7 +522,7 @@ function assertBindConfig(params: { readonly config?: unknown }): void {
 }
 
 /** The content a binding declares (its module, imports, config and initial state). */
-function bindContent(params: BindTopicParams): readonly string[] {
+function bindContent(params: Omit<BindTopicParams, 'domain'>): readonly string[] {
   return contentResourceHashes([params.module, params.imports ?? {}, params.config ?? null, params.initialState ?? null])
 }
 
@@ -1272,6 +1273,21 @@ export class LogSession {
   #deferredFoldTimer: ReturnType<typeof setTimeout> | null = null
   readonly #store: LogSessionStore | null
   readonly #onBindings: (() => void) | undefined
+  #privateContentBridge: {
+    readonly get: (ref: JsonValue) => Promise<Uint8Array | null>
+    readonly seal?: (bytes: Uint8Array, mediaType: string, group?: string, epoch?: number) => Promise<JsonValue | null>
+  } | null = null
+
+  /** Register private-content decryption/sealing callbacks (wired by `LogApplicationSession`). */
+  setPrivateContentBridge(bridge: {
+    readonly get: (ref: JsonValue) => Promise<Uint8Array | null>
+    readonly seal?: (bytes: Uint8Array, mediaType: string, group?: string, epoch?: number) => Promise<JsonValue | null>
+  } | null): void {
+    this.#privateContentBridge = bridge
+  }
+
+  /** @internal */
+  get privateContentBridge() { return this.#privateContentBridge }
 
   constructor(options: LogSessionOptions) {
     assertLogSessionOptions(options)
@@ -1319,21 +1335,35 @@ export class LogSession {
         const descriptors = bindingDerivations(binding)
         if (descriptors === null) return undefined
         const claims = this.#derivationClaims!
+        const label = domainLabel(this.#domainSpecs.get(binding.domain))
+        const isPrivate = label !== 'public'
         const evidence = (e: DerivationEvidence) => { this.#derivationEvidence.push(e) }
         const table: DerivationTable = new this.#derivations!.DerivationTable({
           cas: modules.cas,
-          // Outputs, read sets and checkpoints are stored and published as plain content: a private
-          // domain's would leak, so its derivations are refused until they are sealed
-          ...(domainLabel(this.#domainSpecs.get(binding.domain)) !== 'public' ? { refuse: "DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: derivations aren't available in private domains yet" } : {}),
+          partition: isPrivate ? 'private' : 'public',
+          memoScope: label ?? 'public',
+          epochForFact: factId => {
+            if (factId === undefined) return undefined
+            return this.#knownFacts.get(binding.domain)?.get(factId)?.epoch
+              ?? this.#receivedEnvelopes.get(binding.domain)?.get(factId)?.encryptedEnvelope?.epoch
+          },
+          ...(isPrivate ? {
+            privateContent: {
+              get: ref => this.#privateContentBridge ? this.#privateContentBridge.get(ref) : Promise.resolve(null),
+              seal: (bytes, mediaType, epoch) => this.#privateContentBridge?.seal ? this.#privateContentBridge.seal(bytes, mediaType, label, epoch) : Promise.resolve(null),
+            },
+          } : {}),
           sandbox: modules.sandbox,
           allowed: new Set(descriptors),
+          // Private domains honor configured derive policy (e.g. `derive: 'submitters'` adopts sealed
+          // private execution claims inside encrypted facts and falls back to local execution otherwise).
           policy: derive?.policy ?? { mode: 'execute' },
           ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
           ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
           ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
-          claims: drvHash => claims.claims(drvHash).filter(c => this.#claimAllowed(c)),
+          claims: drvHash => claims.claims(drvHash, label).filter(c => this.#claimAllowed(c)),
           // Another device's step stays unexecuted until claimed or needed (`deferUnclaimedMs`)
-          ...(derive?.deferUnclaimedMs === undefined || derive.policy.mode !== 'trust' ? {} : { defer: {
+          ...(isPrivate || derive?.deferUnclaimedMs === undefined || derive.policy.mode !== 'trust' ? {} : { defer: {
             forMs: derive.deferUnclaimedMs, now: this.#now,
             // Not while the user acts on a topic the table answers for: its steps run as they fold
             applies: (factId: string | undefined): boolean => factId !== undefined && this.#othersFact(binding.domain, factId) &&
@@ -1347,6 +1377,7 @@ export class LogSession {
             if (node !== null) await this.fetchContent(node.links)
           },
           // A run's program, package roots, checkpoint metadata/adaptive memory, and earlier drive files
+          // (DerivationTable restricts private domains to public program/image/package hashes only)
           prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined,
             request?.links === false ? { links: false } : request?.closure !== undefined ? { closure: request.closure } : undefined),
           earlierAnswer: fn => this.#latestAnswer(fn),
@@ -1359,17 +1390,19 @@ export class LogSession {
           onUsage: usage => this.#costs.add('fuel', computeTotalFuel(usage, DEFAULT_COST_SCHEDULE)),
           onVerify: () => this.#costs.add('verifiedSteps'),
           onPending: () => this.#costs.add('pendingSteps'),
-          onResumeAdvice: hotPages => this.#idleAdvice(binding.topic, table, hotPages),
-          onBlindResume: (root, memoryBytes) => this.#idleImage(root, memoryBytes),
+          ...(isPrivate ? {} : {
+            onResumeAdvice: hotPages => this.#idleAdvice(binding.topic, table, hotPages),
+            onBlindResume: (root, memoryBytes) => this.#idleImage(root, memoryBytes),
+          }),
           onAnswer: a => {
             this.#costs.add(a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps')
             // A process this replica follows by claims: its program may come while idle
-            if (a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(binding.topic, a.request.fn)
+            if (!isPrivate && a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(binding.topic, a.request.fn)
             this.#derivationAnswers.set(a.keys.execKey, a)
             this.#latestAnswers.set(a.request.fn, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
             // against the signed fact once authoring completes.
-            if ((derive?.attest === true || derive?.attest === 'deferred') && a.basis === 'executed' && this.#suppressPendingAttestations === 0) {
+            if (!isPrivate && (derive?.attest === true || derive?.attest === 'deferred') && a.basis === 'executed' && this.#suppressPendingAttestations === 0) {
               this.#pendingAttestations.set(JSON.stringify([binding.domain, a.keys.execKey]), { domain: binding.domain, answer: a })
             }
           },
@@ -1384,7 +1417,7 @@ export class LogSession {
               collector.answers.set(a.keys.execKey, a)
               collector.tables.set(a.keys.execKey, table)
             }
-            if (a.basis === 'executed' && this.#suppressPendingAttestations === 0 && factId !== undefined) {
+            if (!isPrivate && a.basis === 'executed' && this.#suppressPendingAttestations === 0 && factId !== undefined) {
               const key = JSON.stringify([binding.domain, a.keys.execKey])
               const shouldQueue = derive?.attest === true || derive?.attest === 'deferred' || this.#deferredAttestFacts.has(factId)
               if (shouldQueue) {
@@ -1839,10 +1872,7 @@ export class LogSession {
       this.#deferredFoldTimer = null
     }
     this.#deferredFoldDomains.clear()
-    this.#completePublicTrees.clear()
-    this.#completePublicTreesCas = null
-    this.#completePublicTreesEpoch = -1n
-    this.#completePublicTreesIdentity = null
+    this.#completePublicTrees = new WeakMap()
     this.#closing = (async () => {
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
@@ -2641,11 +2671,13 @@ export class LogSession {
     /** Best-effort batch (e.g. read-ahead): store every available node without throwing on unavailable neighbours. */
     readonly bestEffort?: true
   }): Promise<number> {
-    const initialRoots = [...new Set(hashes)]
+    const initialRoots = new Set(hashes)
     const want = [...initialRoots]
     const seen = new Set<string>()
     const trackComplete = progress?.links !== false && progress?.bestEffort !== true
-    const completeTrees = trackComplete && shown === null ? this.#completeTreesFor(cas) : null
+    const completeTrees = trackComplete ? this.#completeTreesFor(cas) : null
+    // A fully warm root produces no progress. Inside a cold root the listener
+    // still needs cached leaf sizes to account for a resumed transfer.
     const walkedInterior: string[] = []
     let hadIncomplete = false
     let fetched = 0
@@ -2655,10 +2687,11 @@ export class LogSession {
       const todo: string[] = []
       let roundHits = 0
       const batch: string[] = []
+      const current = completeTrees !== null && completeTrees === this.#completeTreesFor(cas)
       for (const h of want.splice(0, 4096)) {
         if (seen.has(h)) continue
         seen.add(h)
-        if (completeTrees !== null && completeTrees.has(h)) {
+        if (current && (shown === null || initialRoots.has(h)) && completeTrees.has(h)) {
           // Refresh LRU recency; the entire transitive subgraph is already locally verified.
           completeTrees.delete(h)
           completeTrees.add(h)
@@ -2945,8 +2978,9 @@ export class LogSession {
       // An answer stops at its byte budget: ask again for the rest (except unavailable hashes in best-effort mode)
       for (const h of todo) if (!answered.has(h) && !missing.has(h)) { seen.delete(h); want.push(h) }
     }
-    if (trackComplete && !hadIncomplete && initialRoots.length > 0) {
-      const trees = this.#completeTreesFor(cas)
+    // A sweep or rollback can remove nodes we visited before the last await.
+    if (!hadIncomplete && completeTrees !== null && completeTrees === this.#completeTreesFor(cas)) {
+      const trees = completeTrees
       for (const h of walkedInterior) {
         trees.delete(h)
         trees.add(h)
@@ -2960,28 +2994,16 @@ export class LogSession {
     return fetched
   }
 
-  /**
-   * Public CAS roots whose full transitive closure has been verified locally in `#completePublicTreesCas`
-   * at `#completePublicTreesEpoch` / `#completePublicTreesIdentity`. Automatically invalidated if GC,
-   * `deleteNodes`, or a batch rollback changes either token.
-   */
-  readonly #completePublicTrees = new Set<string>()
-  #completePublicTreesCas: ContentAddressedStore | null = null
-  #completePublicTreesEpoch = -1n
-  #completePublicTreesIdentity: object | null = null
+  // Each store (including a scratch overlay) owns a separate generation. Replace
+  // its set on invalidation so an older asynchronous walk cannot repopulate it.
+  #completePublicTrees = new WeakMap<ContentAddressedStore, { epoch: bigint; identity: object; trees: Set<string> }>()
 
   #completeTreesFor(cas: ContentAddressedStore): Set<string> {
-    if (
-      this.#completePublicTreesCas !== cas
-      || this.#completePublicTreesEpoch !== cas.sweepEpoch
-      || this.#completePublicTreesIdentity !== cas.readCacheIdentity
-    ) {
-      this.#completePublicTrees.clear()
-      this.#completePublicTreesCas = cas
-      this.#completePublicTreesEpoch = cas.sweepEpoch
-      this.#completePublicTreesIdentity = cas.readCacheIdentity
-    }
-    return this.#completePublicTrees
+    const cached = this.#completePublicTrees.get(cas)
+    if (cached?.epoch === cas.sweepEpoch && cached.identity === cas.readCacheIdentity) return cached.trees
+    const trees = new Set<string>()
+    this.#completePublicTrees.set(cas, { epoch: cas.sweepEpoch, identity: cas.readCacheIdentity, trees })
+    return trees
   }
 
   /** Timestamp until which demand reads ask connected WebRTC peers before the host. */
@@ -3358,11 +3380,9 @@ export class LogSession {
   }
 
   /**
-   * `bindTopic` for several topics at once: what they name published together, and the new
-   * bindings in as few authority facts as fit a request body (one, usually), each taking effect at
-   * its fact's authority position as one `bindTopic` each would. A topic already bound in its
-   * domain is rebound on its own (`rebindTopic`: nothing submitted when it runs the program
-   * already). Results in the order given; a refused fact refuses every binding it carries.
+   * Publish content for new and changed bindings together. Pack assertions in
+   * input order into as few authority facts as fit. Each fact succeeds or fails
+   * atomically. Unchanged, permitted bindings need no submission.
    */
   async bindTopics(list: readonly BindTopicParams[]): Promise<BindTopicResult[]> {
     this.#assertOpen()
@@ -3377,30 +3397,9 @@ export class LogSession {
     for (const [i, params] of list.entries()) {
       const bound = bindings?.get(params.topic)
       if (bound !== undefined && bound.domain === params.domain) {
-        const program = {
-          module: params.module,
-          exportName: params.exportName ?? 'default',
-          imports: params.imports ?? {},
-          builtins: params.builtins ?? {},
-          ...(params.config === undefined || params.config === null ? {} : { config: params.config }),
-          interpreter: params.interpreter ?? DEFAULT_INTERPRETER,
-        }
-        const interpreterRef = this.#resolveRegistry(program.interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? ''
-        const programHash = bindingProgramHash({ ...program, interpreterRef })
-        const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
-        const mayNoOp = view !== null && view.can(this.identity.publicKeyHex, 'bind', `topic:${params.topic}`, Number.MAX_SAFE_INTEGER) &&
-          !view.isSealed('bind', params.topic, Number.MAX_SAFE_INTEGER)
-        if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState)) {
-          results[i] = { ok: true, submitted: false, programHash }
-          continue
-        }
-        pending.push({
-          kind: 'rebind',
-          index: i,
-          assertion: { relation: 'rebind', topic: params.topic, ...program, ...initialState, from: { programHash: bound.programHash, revision: bound.revision } },
-          hashes: contentResourceHashes([program.module, program.imports, program.config ?? null]),
-          programHash,
-        })
+        const plan = this.#planRebind(params, bound)
+        if ('assertion' in plan) pending.push({ kind: 'rebind', index: i, ...plan })
+        else results[i] = plan
       } else {
         pending.push({
           kind: 'bind',
@@ -3446,23 +3445,21 @@ export class LogSession {
    * `AUTHORITY_UNAUTHORIZED`. `initialState`, when given and different, replaces the binding's
    * recorded initial state; the topic's live state is kept (a rebind never re-seeds a topic).
    */
-  async rebindTopic(params: {
-    readonly topic: string
-    readonly module: string
-    readonly exportName?: string
-    readonly imports?: Readonly<Record<string, string>>
-    readonly builtins?: Readonly<Record<string, string>>
-    /** The program's `ctx.config`; part of its program hash. */
-    readonly config?: unknown
-    /** A new recorded initial state for the binding (the live state is kept). */
-    readonly initialState?: unknown
-    /** The 'interpreter' registry name it runs under; default `DEFAULT_INTERPRETER`. */
-    readonly interpreter?: string
-  }): Promise<RebindTopicResult> {
+  async rebindTopic(params: Omit<BindTopicParams, 'domain'>): Promise<RebindTopicResult> {
     this.#assertOpen()
-    if (params.config !== undefined && params.config !== null && !isBindConfig(params.config)) {
-      throw Object.assign(new Error('BIND_CONFIG_INVALID'), { code: 'BIND_CONFIG_INVALID' })
-    }
+    assertBindConfig(params)
+    const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
+    if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${params.topic} is not bound` }
+    const plan = this.#planRebind(params, bound)
+    if (!('assertion' in plan)) return plan
+    if (this.host) await this.publishContent(plan.hashes)
+    const res = await this.submitAuthority([plan.assertion])
+    return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : res
+  }
+
+  #planRebind(params: Omit<BindTopicParams, 'domain'>, bound: BindRegister):
+    | { ok: true; submitted: false; programHash: string }
+    | { assertion: AuthorityAssertion; hashes: readonly string[]; programHash: string } {
     const program = {
       module: params.module,
       exportName: params.exportName ?? 'default',
@@ -3474,8 +3471,6 @@ export class LogSession {
     // The interpreter as the registry names it now (the fold resolves it again where the fact lands)
     const interpreterRef = this.#resolveRegistry(program.interpreter, Number.MAX_SAFE_INTEGER)?.ref ?? ''
     const programHash = bindingProgramHash({ ...program, interpreterRef })
-    const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
-    if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${params.topic} is not bound` }
     const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
     // A no-op answered here only where the fold would call it one: it checks `bind` on the topic and
     // its seal first, so a caller without `bind`, or a sealed binding, submits and gets the fold's refusal
@@ -3483,9 +3478,11 @@ export class LogSession {
     const mayNoOp = view !== null && view.can(this.identity.publicKeyHex, 'bind', `topic:${params.topic}`, Number.MAX_SAFE_INTEGER) &&
       !view.isSealed('bind', params.topic, Number.MAX_SAFE_INTEGER)
     if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
-    if (this.host) await this.publishContent(contentResourceHashes([program.module, program.imports, program.config ?? null]))
-    const res = await this.submitAuthority([{ relation: 'rebind', topic: params.topic, ...program, ...initialState, from: { programHash: bound.programHash, revision: bound.revision } }])
-    return res.ok ? { ok: true, submitted: true, programHash, factId: res.factId } : res
+    const assertion = {
+      relation: 'rebind', topic: params.topic, ...program, ...initialState,
+      from: { programHash: bound.programHash, revision: bound.revision },
+    } satisfies AuthorityAssertion
+    return { assertion, hashes: bindContent(assertion), programHash }
   }
 
   /** Relay a signed signal frame on the signal stream (the frame authenticates it: no request signature). */
@@ -6849,15 +6846,17 @@ export class LogSession {
       deriveHost: binding => {
         const descriptors = bindingDerivations(binding)
         if (descriptors === null) return undefined
+        const label = domainLabel(this.#domainSpecs.get(binding.domain))
+        const isPrivate = label !== 'public'
         return new this.#derivations!.DerivationTable({
           cas: live.options.cas,
-          ...(domainLabel(this.#domainSpecs.get(binding.domain)) !== 'public' ? { refuse: "DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: derivations aren't available in private domains yet" } : {}),
+          partition: isPrivate ? 'private' : 'public',
           sandbox: live.options.sandbox,
           allowed: new Set(descriptors),
           policy: { mode: 'claims-only', ...trusted },
           ...(derive?.processProofs !== undefined ? { processProofs: derive.processProofs } : {}),
-          claims: hash => claims.claims(hash).filter(c => this.#claimAllowed(c)),
-          fetchClaimNodes: hashes => this.#fetchClaimNodes(hashes),
+          claims: hash => claims.claims(hash, label).filter(c => this.#claimAllowed(c)),
+          ...(isPrivate ? {} : { fetchClaimNodes: hashes => this.#fetchClaimNodes(hashes) }),
           logId: this.logId,
           isDeterministicCode: isDeterministicSandboxCode,
           recorded: execKey => this.#derivationAnswers.get(execKey),
@@ -7794,6 +7793,7 @@ export class LogSession {
       identity: this.identity,
       authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
       get authorityView() { return session.#authorityView },
+      get privateContentBridge() { return session.#privateContentBridge },
       logId: this.logId,
       guestCredentialParts: (...args) => this.#guestCredentialParts(...args),
       declarations: (...args) => this.#declarations(...args),

@@ -108,7 +108,7 @@ export interface MerklePageGraph {
 export async function readMerklePageGraph(
   cas: ContentAddressedStore,
   rootHash: string,
-  partition: CasPartition,
+  partition: CasPartition | 'any',
   options: { readonly maxBytes: number },
 ): Promise<MerklePageGraph> {
   if (!HEX32.test(rootHash)) throw new Error('MERKLE_PAGE_GRAPH_INVALID')
@@ -121,7 +121,7 @@ export async function readMerklePageGraph(
     const previous = nodes.get(hash)
     if (previous !== undefined) return previous
     const node = await cas.get(hash, partition)
-    if (node === null) throw new CasMissingNodeError(hash, partition)
+    if (node === null) throw new CasMissingNodeError(hash, partition === 'any' ? 'private' : partition)
     const size = node.bytes.byteLength + node.links.length * 32 + 64
     if (!Number.isSafeInteger(size) || size > maxBytes - bytes) throw new Error('MERKLE_PAGE_GRAPH_LIMIT_EXCEEDED')
     bytes += size

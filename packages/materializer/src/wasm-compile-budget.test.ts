@@ -1,11 +1,11 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, casRef } from '@chronolog/records'
 import {
   assertWasmCompileBudget, isModuleRejection, moduleRejection, WASM_COMPILE_BUDGET, wasmCompileCost, WasmCompileBudgetError,
 } from './wasm-compile-budget.js'
-import { runWasmContinuationQuantum, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
+import { precompileWasmContinuation, runWasmContinuationQuantum, WASM_CONTINUATION_TRANSFORM, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
 import { continuationRejection } from './wasi-proc-v3-quantum.js'
 import {
   executeWasiProcV3, validateWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3JetInput,
@@ -93,6 +93,23 @@ describe('the compile budget (locals × control constructs of one function)', ()
       .rejects.toBeInstanceOf(WebAssembly.RuntimeError)
   })
 
+  it('retries failed precompilation and shares the successful retry across callers', async () => {
+    const bytes = wideProgram(3, 1)
+    const program: WasmContinuationProgram = {
+      format: WASM_CONTINUATION_TRANSFORM, sourceHash: bytesToHex(sha256Sync(bytes)), moduleHash: bytesToHex(sha256Sync(bytes)), bytes,
+      maxMemoryBytes: 65_536, stackMemoryBytes: 65_536, globals: [], entries: [{ name: '_start', params: [], results: [] }],
+      maxStaticFuelDebit: 1, maxFuelDebit: 1, maxCounterBytes: 32,
+    }
+    const compile = vi.spyOn(WebAssembly, 'compile').mockRejectedValueOnce(new Error('interrupted'))
+    try {
+      await expect(precompileWasmContinuation(program)).rejects.toThrow('interrupted')
+      const [a, b] = await Promise.all([precompileWasmContinuation(program), precompileWasmContinuation(program)])
+      expect(a?.module).toBeInstanceOf(WebAssembly.Module)
+      expect(a?.module).toBe(b?.module)
+      expect(compile).toHaveBeenCalledTimes(2)
+    } finally { compile.mockRestore() }
+  })
+
   it('refuses a continuation program before compiling it', async () => {
     const bytes = wideProgram(40_000, 420)
     const program: WasmContinuationProgram = {
@@ -100,6 +117,7 @@ describe('the compile budget (locals × control constructs of one function)', ()
       maxMemoryBytes: 65_536, stackMemoryBytes: 65_536, globals: [], entries: [{ name: '_start', params: [], results: [] }],
       maxStaticFuelDebit: 1, maxFuelDebit: 1, maxCounterBytes: 32,
     }
+    await expect(precompileWasmContinuation(program)).rejects.toBeInstanceOf(WasmCompileBudgetError)
     const run = runWasmContinuationQuantum(program, { entry: '_start', fuelPolicy: 'lifetime', maxFuel: 1_000, quantumFuel: 1_000 })
     await expect(run).rejects.toBeInstanceOf(WasmCompileBudgetError)
     await expect(run).rejects.toMatchObject({ rejection: 'wasi:module_too_complex:function_0:locals_40000:blocks_420' })

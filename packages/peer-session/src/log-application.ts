@@ -1218,6 +1218,10 @@ export class LogApplicationSession {
         return ref
       },
       get: async (target, getOptions) => {
+        if (target && typeof target === 'object' && !('id' in target) && (target as { visibility?: unknown }).visibility === 'private' && typeof (target as { hash?: unknown }).hash === 'string') {
+          const { readBlobDag } = await import('@chronolog/records')
+          return readBlobDag(cas, (target as { hash: string }).hash, 'private')
+        }
         if (getOptions?.offset !== undefined || getOptions?.length !== undefined) {
           if (isPrivateContentReference(target)) throw new Error('CONTENT_RANGE_PUBLIC_ONLY')
           const offset = getOptions.offset ?? 0
@@ -1267,6 +1271,22 @@ export class LogApplicationSession {
       store,
     }
     const publishCount = () => this.#unpublished.size
+    this.session.setPrivateContentBridge({
+      get: async ref => {
+        if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return null
+        return this.content.get(ref as unknown as Parameters<LogContent['get']>[0])
+      },
+      seal: async (bytes, mediaType, group, epoch) => {
+        const ref = await this.content.put(bytes, {
+          visibility: 'private',
+          deduplicate: true,
+          mediaType,
+          ...(group !== undefined && group !== 'public' ? { group } : {}),
+          ...(epoch !== undefined ? { epoch } : {}),
+        })
+        return JSON.parse(JSON.stringify(ref)) as JsonValue
+      },
+    })
     this.genesis = options.genesis
     this.identity = options.identity
     this.cas = cas

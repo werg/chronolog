@@ -578,8 +578,8 @@
   {
     "id": "lazy-idle-starts-while-busy",
     "source": "packages/peer-session/src/idle-prefetch.ts",
-    "find": "    if (this.#options.busy()) { if (this.#queue.size > 0) this.#later(() => this.poke(), BUSY_RETRY_MS); return }\n",
-    "replace": "",
+    "find": "this.#options = options",
+    "replace": "this.#options = { ...options, busy: () => false }",
     "suite": "packages/peer-session/src/idle-prefetch.test.ts",
     "test": "starts nothing while the session is busy, and a demand read stops the job in flight before its next request"
   },
@@ -682,8 +682,8 @@
   {
     "id": "lazy-idle-hidden-page",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "      busy: () => this.foregroundBusy || !visible(),\n",
-    "replace": "      busy: () => this.foregroundBusy,\n",
+    "find": "      busy: priority => ((priority === 'active' || priority === 'explicit') ? this.#demandReads > 0 : this.foregroundBusy) || !visible(),",
+    "replace": "      busy: priority => ((priority === 'active' || priority === 'explicit') ? this.#demandReads > 0 : this.foregroundBusy),",
     "suite": "packages/peer-session/src/lazy-replicas.test.ts",
     "test": "a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing"
   },
@@ -722,24 +722,24 @@
   {
     "id": "lazy-shared-root-not-held",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "        return (await this.#sharedWhole(hash)) ? hash : null",
-    "replace": "        return null",
+    "find": "if (sharedFlags[i]) isHeld[i] = true",
+    "replace": "if (sharedFlags[i]) isHeld[i] = false",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },
   {
     "id": "lazy-shared-declared-walked",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "          if (held === null) {\n            return { hash, status: (await this.#sharedWhole(hash)) ? ('complete' as const) : ('missing' as const) }",
-    "replace": "          if (held === null) {\n            return { hash, status: 'missing' as const }",
+    "find": "if (sharedComplete.has(hash)) {",
+    "replace": "if (false) {",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },
   {
     "id": "lazy-shared-not-read-through",
     "source": "packages/peer-session/src/log-service-runtime.ts",
-    "find": "            if (other !== undefined) return outcome((await theirs)[other]!)",
-    "replace": "            if (other !== undefined) return null",
+    "find": "if (!item.ok || item.value !== null) sharedOut.set(hash, item)",
+    "replace": "if (!item.ok) sharedOut.set(hash, item)",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "a page binding a shared image stores only its own nodes, a second page uploads none of the image, and a reader fetches one package"
   },
@@ -794,8 +794,8 @@
   {
     "id": "lazy-fallback-node-taken-unchecked",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "        if (!casNodeNamed(n.hash, bytes)) continue\n        left.delete(n.hash)",
-    "replace": "        left.delete(n.hash)",
+    "find": "        if (!casNodeNamed(n.hash, bytes)) continue\n        left.delete(n.hash)\n        out.push({ hash: n.hash, bytes })\n      }\n    }\n    const ask =",
+    "replace": "        left.delete(n.hash)\n        out.push({ hash: n.hash, bytes })\n      }\n    }\n    const ask =",
     "suite": "packages/peer-session/src/log-shared-content.test.ts",
     "test": "with the host down, the read takes the nodes from another host, skipping a source whose bytes do not hash"
   },
@@ -922,8 +922,8 @@
   {
     "id": "lazy-scratchpad-trees-into-the-session",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "          const loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {\n",
-    "replace": "          const loaded = cas && host ? await fetchBoundedContent(this.#modulePrograms?.options.cas ?? cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {\n",
+    "find": "          let loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {",
+    "replace": "          let loaded = cas && host ? await fetchBoundedContent(this.#modulePrograms?.options.cas ?? cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a cold scratchpad's run fetches a library it reads whole in one closure answer, into the scratchpad alone"
   },
@@ -1042,8 +1042,8 @@
   {
     "id": "lazy-run-prefetch-failure-thrown",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "    await Promise.all([program(), roots(), drive(), files()].map(p => p.catch(() => {})))",
-    "replace": "    await Promise.all([program(), roots(), drive(), files()])",
+    "find": "    await Promise.all([program(), roots(), drive(), files(), checkpoint()].map(p => p.catch(() => {})))",
+    "replace": "    await Promise.all([program(), roots(), drive(), files(), checkpoint()])",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a run whose drive file the host lacks faults on it as without the prefetch, and gives the same answer once the host has it"
   },

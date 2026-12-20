@@ -10,7 +10,7 @@ import {
 } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag, putTreeDag } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
-import { admitPrincipal, createLog, createLogIdentity, LogService } from './log-session.js'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -396,5 +396,231 @@ export default {
     await truster.sync()
     expect(await truster.query('tool', null)).toEqual(runs)
     expect(await truster.cas.get(programHash, 'public')).toBeNull()
+  }, 60_000)
+
+  it('executes wasi-proc-v3 inside private encrypted domains (committed, simulate, branch, peer convergence, encrypted checkpoint) without leaking private hashes or plaintext to the host', async (context) => {
+    clearPureWasiProcV3Memo()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const bob = createLogIdentity({ accountId: 'bob' })
+    const group = 'b2'.repeat(32)
+    const epochKey = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: alice,
+      finality: quickFinality(host),
+      domains: [{ domain: 'os', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vfs', 'tool'] }],
+      initialGroups: [groupEpoch(group, epochKey)],
+    })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+
+    // Track every hash sent to host.putContent / host.getContent so we can prove zero private hashes leak
+    const hostPutHashes = new Set<string>()
+    const hostGetHashes = new Set<string>()
+    const origPut = host.putContent.bind(host)
+    const origGet = host.getContent.bind(host)
+    vi.spyOn(host, 'putContent').mockImplementation(async (req, ...rest) => {
+      const nodes = (req as { body?: { nodes?: readonly { hash?: string }[] } })?.body?.nodes ?? []
+      for (const n of nodes) if (typeof n.hash === 'string') hostPutHashes.add(n.hash)
+      return origPut(req, ...rest)
+    })
+    vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, ...rest) => {
+      if (Array.isArray(hashes)) for (const h of hashes) hostGetHashes.add(h)
+      return origGet(logId, hashes, ...rest)
+    })
+
+    const open = async (id: typeof alice) => {
+      const app = await LogApplicationSession.open({
+        genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+        derive: { policy: { mode: 'trust', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }, attest: true },
+      })
+      context.onTestFinished(() => app.close())
+      app.session.setGroupKey(group, 1, epochKey)
+      await app.sync()
+      return app
+    }
+
+    const writer = await open(alice)
+    const peer = await open(bob)
+    const std = await seedStandardModules(writer.cas)
+    const programHash = await writer.cas.put(buildVfsCopyWasm(), [], 'public')
+    const descRef = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(programHash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
+    })
+    const reducer = `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['tool'], intentId: tx.opId }, context: { drive: ctx.topic('vfs') } });
+    if (out.rejected) return { ok: false, code: out.rejected };
+    const runs = [...(state?.runs || []), { stdout: out.stdout, commands: out.commands }];
+    return { ok: true, state: { runs, driveOutput: { opId: tx.opId, commands: out.commands } } };
+  },
+  query(state) { return state; },
+};`
+    const modRef = casRef(await writer.cas.put(utf8(reducer), [], 'public'))
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'vfs', module: std['chronolog/vfs']!, imports: std })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ domain: 'os', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+
+    const secretInput = 'top-secret-payload-99182'
+    const seedOp = await writer.write('vfs', 'writeFile', { command: 'writeFile', arguments: { path: '/in.txt', text: secretInput } })
+    expect((await seedOp.materialized()).outcome).toBe('accepted')
+
+    // 1. Ephemeral simulate in private domain commits nothing
+    const sim = await writer.simulate({ updates: [{ topic: 'tool', command: 'run', input: {} }] })
+    expect(sim.outcomes[0]!.outcome).toBe('accepted')
+    expect((sim.states.tool as { runs: { stdout: string }[] }).runs[0]!.stdout).toBe(secretInput)
+    expect(await writer.query('tool', null)).toBeNull()
+
+    // 2. Isolated branch in private domain runs Wasm OS cleanly and discards on close
+    const branch = await writer.branch({ domain: 'os' })
+    try {
+      const bRun = await branch.submit({
+        updates: [
+          { topic: 'tool', command: 'run', input: {} },
+          { topic: 'vfs', command: 'applyFrom', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
+        ],
+      })
+      expect(bRun.accepted).toBe(true)
+      const bState = await branch.query('tool', null) as { runs: { stdout: string }[] }
+      expect(bState.runs).toHaveLength(1)
+      expect(bState.runs[0]!.stdout).toBe(secretInput)
+      expect(await branch.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
+    } finally {
+      await branch.close()
+    }
+    expect(await writer.query('tool', null)).toBeNull()
+    expect(await writer.query('vfs', { query: 'stat', arguments: { path: '/out.txt' } })).toBeNull()
+
+    // 3. Committed run in private domain executes & writes to private VFS atomically
+    const runOp = await writer.submit({
+      updates: [
+        { topic: 'tool', command: 'run', input: {} },
+        { topic: 'vfs', command: 'applyFrom', input: { command: 'applyFrom', arguments: { topic: 'tool' } } },
+      ],
+    })
+    expect((await runOp.finalized()).outcome).toBe('accepted')
+    const state = await writer.query<{ runs: { stdout: string }[] }>('tool', null)
+    expect(state.runs).toHaveLength(1)
+    expect(state.runs[0]!.stdout).toBe(secretInput)
+    expect(await writer.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
+
+    // Private VFS Prolly root MUST live strictly in 'private' CAS and NEVER in 'public' CAS or on the host
+    const rv = await writer.readView()
+    const vfsState = rv.topic<{ treeRoot?: string }>('vfs')
+    rv.release()
+    expect(vfsState?.treeRoot).toMatch(/^cas:sha256-[0-9a-f]{64}$/u)
+    const vfsRootHash = vfsState!.treeRoot!.slice('cas:sha256-'.length)
+    expect(await writer.cas.get(vfsRootHash, 'private')).not.toBeNull()
+    expect(await writer.cas.get(vfsRootHash, 'public')).toBeNull()
+    expect(hostPutHashes.has(vfsRootHash)).toBe(false)
+    expect(hostGetHashes.has(vfsRootHash)).toBe(false)
+
+    // 4. Second private peer converges via sealed private execution claims with ZERO local Wasm execution!
+    await peer.sync()
+    expect(await peer.query('tool', null)).toEqual(state)
+    expect(await peer.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
+    expect(peer.session.costs().trustedSteps).toBeGreaterThanOrEqual(1)
+    expect(peer.session.costs().executedSteps).toBe(0)
+    expect(await peer.cas.get(programHash, 'public')).toBeNull()
+    expect(hostGetHashes.has(vfsRootHash)).toBe(false)
+
+    // 5. Encrypted checkpoint round-trip: cold peer boots from sealed checkpoint with private CAS intact
+    const ckpt = await writer.publishCheckpoint('os')
+    expect(ckpt).toHaveLength(1)
+    const cold = await open(bob)
+    await cold.caughtUp()
+    expect(await cold.query('tool', null)).toEqual(state)
+    expect(await cold.query('vfs', { query: 'readRange', arguments: { path: '/out.txt', encoding: 'utf8' } })).toMatchObject({ text: 'hello-v3' })
+    expect(await cold.cas.get(vfsRootHash, 'private')).not.toBeNull()
+    expect(await cold.cas.get(vfsRootHash, 'public')).toBeNull()
+    expect(hostPutHashes.has(vfsRootHash)).toBe(false)
+    expect(hostGetHashes.has(vfsRootHash)).toBe(false)
+  }, 60_000)
+
+  it('pins private convergent sealing to the fact epoch across epoch rotation and scopes pure WASI memoization per private group', async (context) => {
+    clearPureWasiProcV3Memo()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const alice = createLogIdentity({ accountId: 'alice' })
+    const bob = createLogIdentity({ accountId: 'bob' })
+    const groupA = 'c3'.repeat(32)
+    const groupB = 'd4'.repeat(32)
+    const keyA1 = generateEpochKey()
+    const keyA2 = generateEpochKey()
+    const keyB1 = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: alice,
+      finality: quickFinality(host),
+      domains: [
+        { domain: 'osA', privacy: { content: { group: groupA } }, isDefaultDomain: true, topics: ['tool'] },
+        { domain: 'osB', privacy: { content: { group: groupB } }, topics: ['toolB'] },
+      ],
+      initialGroups: [groupEpoch(groupA, keyA1), groupEpoch(groupB, keyB1)],
+    })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
+
+    const open = async (id: typeof alice, includeKey2 = false) => {
+      const app = await LogApplicationSession.open({
+        genesis, identity: id, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
+        derive: { policy: { mode: 'execute' }, attest: false },
+      })
+      context.onTestFinished(() => app.close())
+      app.session.setGroupKey(groupA, 1, keyA1)
+      if (includeKey2) app.session.setGroupKey(groupA, 2, keyA2)
+      app.session.setGroupKey(groupB, 1, keyB1)
+      await app.sync()
+      return app
+    }
+
+    const writer = await open(alice, false)
+    // 1. Explicit epoch option on private convergent content.put pins ciphertext & manifest to that epoch
+    const payload = utf8('epoch-pinned-source-file')
+    const refEpoch1First = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
+    const refEpoch1Second = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
+    expect(refEpoch1Second).toEqual(refEpoch1First)
+    if (refEpoch1First.profile !== 'authored-content-v1') throw new Error('expected authored-content-v1')
+    expect(refEpoch1First.epoch).toBe(1)
+
+    // Rotate groupA to epoch 2
+    await writer.session.submitAuthority([{ relation: 'group_epoch', ...groupEpoch(groupA, keyA2, 2) }], {
+      epochKeys: [{ group: groupA, epoch: 2, key: keyA2 }],
+    })
+    const refEpoch2 = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true })
+    if (refEpoch2.profile !== 'authored-content-v1') throw new Error('expected authored-content-v1')
+    expect(refEpoch2.epoch).toBe(2)
+    expect(refEpoch2.id).not.toBe(refEpoch1First.id)
+    // Pinning epoch: 1 AFTER rotation to epoch 2 still reproduces the exact epoch-1 manifest bit-identically!
+    const refEpoch1AfterRotation = await writer.content.put(payload, { mediaType: 'text/plain', group: groupA, deduplicate: true, epoch: 1 })
+    expect(refEpoch1AfterRotation).toEqual(refEpoch1First)
+
+    // 2. Group-scoped pure WASI memoization: pure run in groupA caches under groupA and never collides with groupB
+    const pureWasmHash = await writer.cas.put(buildVfsCopyWasm(), [], 'public')
+    const descRef = await putWasiProcV3Descriptor(writer.cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(pureWasmHash), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
+    })
+    const pureReducer = `
+import { derive } from 'chronolog:derive';
+export default {
+  reduce(state, tx, ctx) {
+    const out = derive({ fn: ctx.config.derive.descriptors[0], inputs: { args: ['pure'], tag: tx.input?.tag ?? 'x' }, context: {} });
+    if (out.rejected) return { ok: false, code: out.rejected };
+    return { ok: true, state: { count: (state?.count ?? 0) + 1, exitCode: out.exitCode } };
+  },
+  query(state) { return state; },
+};`
+    const modRef = casRef(await writer.cas.put(utf8(pureReducer), [], 'public'))
+    expect((await writer.session.bindTopic({ domain: 'osA', topic: 'tool', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+    expect((await writer.session.bindTopic({ domain: 'osB', topic: 'toolB', module: modRef, config: { derive: { descriptors: [descRef] } } })).ok).toBe(true)
+
+    const opA = await writer.write('tool', 'run', { tag: 'same' })
+    expect((await opA.materialized()).outcome).toBe('accepted')
+    const opB = await writer.write('toolB', 'run', { tag: 'same' })
+    expect((await opB.materialized()).outcome).toBe('accepted')
+
+    const cold = await open(bob, true)
+    await cold.sync()
+    expect(await cold.query('tool', null)).toEqual({ count: 1, exitCode: 0 })
+    expect(await cold.query('toolB', null)).toEqual({ count: 1, exitCode: 0 })
   }, 60_000)
 })

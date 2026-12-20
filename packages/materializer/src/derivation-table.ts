@@ -1,8 +1,8 @@
-import { utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
+import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
@@ -94,6 +94,8 @@ export interface DerivationClaim {
   /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
   readonly readsRoot: string | null
   readonly factId: string
+  /** Domain label of the fact carrying this claim (`'public'` or a private key-group id). */
+  readonly label?: string
   /** The author's time of the fact that carried the claim, when it names one. */
   readonly atMs?: number
   /**
@@ -101,6 +103,9 @@ export interface DerivationClaim {
    * runs the step, or the next one, prefetches by. No claim key or output commits to it.
    */
   readonly hotPages?: string
+  /** For private-domain claims: sealed `authored-content-v1` ContentReferences for output and reads JSON. */
+  readonly outputContentRef?: JsonValue
+  readonly readsContentRef?: JsonValue
 }
 
 /** Eligible claims that disagree: two outputs reached the threshold for runs valid in one context. */
@@ -164,6 +169,9 @@ export interface DerivationAnswer {
    * which its claim names beside the read set (`context.hotPages`). Advice, outside every key.
    */
   readonly hotPagesRef?: string
+  /** For private-domain runs: sealed `authored-content-v1` ContentReferences for output and reads JSON. */
+  readonly outputContentRef?: JsonValue
+  readonly readsContentRef?: JsonValue
 }
 
 /** How one answer a table holds was obtained (`DerivationTable.step`). */
@@ -265,6 +273,15 @@ export interface DerivationTableOptions {
    */
   readonly earlierAnswer?: (fn: string) => DerivationAnswer | undefined
   readonly partition?: CasPartition
+  /** Private content decryption/sealing bridge for private-domain `ChronologFs` (`/src`) and sealed claims. */
+  readonly privateContent?: {
+    readonly get: (ref: JsonValue) => Promise<Uint8Array | null>
+    readonly seal?: (bytes: Uint8Array, mediaType: string, epoch?: number) => Promise<JsonValue | null>
+  }
+  /** Envelope epoch of a fact being folded (pins private convergent sealing across epoch rotations). */
+  readonly epochForFact?: (factId: string | undefined) => number | undefined
+  /** RAM memoization scope (`'public'` or private group id) for pure WASI derivations. */
+  readonly memoScope?: string
   readonly logId?: string | null
   /** Called once per answer as it becomes known. */
   readonly onAnswer?: (answer: DerivationAnswer) => void
@@ -494,6 +511,8 @@ export class DerivationTable implements DeriveHost {
   /** Actual content store and partition used for every descriptor, execution and claimed read. */
   get cas(): ContentAddressedStore { return this.#options.cas }
   get partition(): CasPartition { return this.#options.partition ?? 'public' }
+  /** Flow-rule read partition: private domains read public assets (programs, images, packages) and private state. */
+  get #readPartition(): CasPartition | 'any' { return this.partition === 'public' ? 'public' : 'any' }
   get logId(): string | null { return this.#options.logId ?? null }
 
   #refusal(request: DeriveRequest): DeriveRefusal | null {
@@ -542,6 +561,9 @@ export class DerivationTable implements DeriveHost {
     if (refusal !== null) return refusal
     const d = this.#descriptors.get(request.fn)
     if (d === undefined) return undefined
+    if (d.profile === CONTINUATION_PROFILE && this.partition !== 'public') {
+      return { error: "DERIVE_PRIVATE_DOMAIN_UNSUPPORTED: continuation chains aren't available in private domains" }
+    }
     const execKey = this.#keys(request, d).execKey
     const a = this.#answers.get(execKey)
     if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined
@@ -560,7 +582,7 @@ export class DerivationTable implements DeriveHost {
     const a = this.#answers.get(this.#keys(request, d).execKey)
     if (a === undefined || this.#readSets.has(a)) return
     const reads = d.profile === WASI_PROC_V3_PROFILE
-      ? await describeWasiProcV3Reads(this.#options.cas, this.#options.partition ?? 'public', request.context, a.reads)
+      ? await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
       : null
     this.#readSets.set(a, reads)
   }
@@ -587,23 +609,23 @@ export class DerivationTable implements DeriveHost {
     if (d === undefined) {
       const hash = CAS_REF.exec(fn)?.[1]
       if (hash === undefined) throw new Error('DERIVE_DESCRIPTOR_REF_INVALID')
-      const partition = this.#options.partition ?? 'public'
-      let node = await this.#options.cas.get(hash, partition)
+      const readPart = this.#readPartition
+      let node = await this.#options.cas.get(hash, readPart)
       // The descriptor alone: a replica that takes a claim never needs the program it names, so
       // fetch the node by itself before the fold's fault path would fetch all it links. A replica
       // that executes runs the program anyway: the fault path fetches it with the descriptor.
       if (node === null && this.#options.policy.mode !== 'execute' && this.#options.fetchClaimNodes !== undefined) {
         await this.#options.fetchClaimNodes([hash]).catch(() => {})
-        node = await this.#options.cas.get(hash, partition)
+        node = await this.#options.cas.get(hash, readPart)
         if (node !== null) this.#descriptorAlone.add(fn)
       }
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
       if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
-      if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, partition)
-      else if (raw?.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, partition)
-      else if (raw?.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, partition)
-      else d = await readMachineDescriptor(this.#options.cas, fn, partition)
+      if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
+      else if (raw?.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
+      else if (raw?.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
+      else d = await readMachineDescriptor(this.#options.cas, fn, readPart)
       this.#descriptors.set(fn, d)
     }
     return d
@@ -642,6 +664,7 @@ export class DerivationTable implements DeriveHost {
   async #resolve(request: DeriveRequest, view?: DeriveView, factId?: string, run?: DeriveScheduling): Promise<void> {
     if (this.#refusal(request) !== null) return
     const d = await this.#descriptor(request.fn)
+    if (d.profile === CONTINUATION_PROFILE && this.partition !== 'public') return
     const keys = this.#keys(request, d)
     if (!doesQueryLog(d) && this.#options.abortFor?.(factId) === undefined && !this.#defers(keys.execKey, factId)) {
       const existing = this.#inFlight.get(keys.execKey)
@@ -754,7 +777,7 @@ export class DerivationTable implements DeriveHost {
         }
       }
     }
-    const answer = await this.#executed(d, request, keys, view, undefined, signal, run)
+    const answer = await this.#executed(d, request, keys, view, undefined, signal, run, factId)
     this.#learn(answer)
     const observed = this.#observed.get(answer)
     if (candidate !== null && observed !== undefined) remember(this.#quanta, candidate.key, { answer, observed })
@@ -835,12 +858,13 @@ export class DerivationTable implements DeriveHost {
   /** The first proof of this run that binds to the request and reads validly in its context. */
   async #fromProofs(d: WasiProcV3Descriptor, request: DeriveRequest, keys: DeriveKeys, view?: DeriveView, run?: DeriveScheduling): Promise<DerivationAnswer | null> {
     if (isWasiQuantum(request.inputs)) return null
-    const partition = this.#options.partition ?? 'public'
+    const partition = this.partition
+    const readPart = this.#readPartition
     const proofs = this.#options.proofs!(keys.drvHash)
     if (proofs.length > 0) await this.#fetchImage(d)
     for (const proof of proofs) {
       try {
-        const adopted = await adoptWasiProcessProof(this.#options.cas, partition, d, request.inputs, proof, await this.#proofOptions())
+        const adopted = await adoptWasiProcessProof(this.#options.cas, readPart, d, request.inputs, proof, await this.#proofOptions())
         if (!(await this.#valid(d, request, adopted.observed as unknown as JsonValue, view, run))) throw new Error('WASI_PROCESS_READS_STALE')
         const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
         const reads = adopted.reads as unknown as JsonValue
@@ -861,17 +885,42 @@ export class DerivationTable implements DeriveHost {
   readonly #observed = new WeakMap<DerivationAnswer, NonNullable<DerivationJobResult['observed']>>()
 
   async #executed(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys,
-    view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0, signal?: AbortSignal, scheduling?: DeriveScheduling): Promise<DerivationAnswer> {
+    view?: DeriveView, maxReplaySteps = this.#options.maxContinuationReplaySteps ?? 0, signal?: AbortSignal, scheduling?: DeriveScheduling, factId?: string): Promise<DerivationAnswer> {
     // What the run reads at once comes before its first attempt, all of it in parallel
     await Promise.all([this.#fetchImage(d), this.#prefetchProgram(request.fn), this.#prefetchRun(d, request)])
-    const run = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling)
+    const run = await this.#execute(d, request, maxReplaySteps, view, signal, scheduling, factId)
     signal?.throwIfAborted()
     const partition = this.#options.partition ?? 'public'
     // Each node links the content it names (machine checkpoints, drive pages): a claim declares the
     // two roots, so whoever settles it holds, and every replica can fetch, all that its output names
-    const store = (v: JsonValue, reads = false) => this.#options.cas.put(utf8(canonicalJson(v, reads ? READ_SET_LIMITS : undefined)), contentResourceHashes([v]), partition)
-    const outputRoot = `cas:sha256-${await store(run.output)}`
-    const readsRoot = `cas:sha256-${await store(run.reads, true)}`
+    const outputBytes = utf8(canonicalJson(run.output))
+    const readsBytes = utf8(canonicalJson(run.reads, READ_SET_LIMITS))
+    const outputLinks = contentResourceHashes([run.output])
+    const readsLinks = contentResourceHashes([run.reads])
+    const outputRoot = `cas:sha256-${await this.#options.cas.put(outputBytes, outputLinks, partition)}`
+    const readsRoot = `cas:sha256-${await this.#options.cas.put(readsBytes, readsLinks, partition)}`
+    // On private domains, seal output & reads JSON as private content when all linked CAS refs are
+    // already publicly retrievable (e.g. ciphertext manifests or none) so peers with `derive: 'submitters'`
+    // can adopt the encrypted claim without re-executing locally.
+    let outputContentRef: JsonValue | undefined
+    let readsContentRef: JsonValue | undefined
+    if (partition !== 'public' && this.#options.privateContent?.seal !== undefined) {
+      let selfContained = true
+      for (const h of outputLinks) {
+        if ((await this.#options.cas.get(h, 'public')) === null) { selfContained = false; break }
+      }
+      if (selfContained) {
+        const epoch = this.#options.epochForFact?.(factId)
+        const [sealedOut, sealedReads] = await Promise.all([
+          this.#options.privateContent.seal(outputBytes, 'application/json', epoch).catch(() => null),
+          this.#options.privateContent.seal(readsBytes, 'application/json', epoch).catch(() => null),
+        ])
+        if (sealedOut !== null && sealedReads !== null) {
+          outputContentRef = sealedOut
+          readsContentRef = sealedReads
+        }
+      }
+    }
     // What the run's machines touched: this replica holds those pages, and its claim names the node for others
     let hotPagesRef: string | undefined
     if (run.workingSets !== undefined && run.workingSets.length > 0) {
@@ -880,13 +929,15 @@ export class DerivationTable implements DeriveHost {
       if (bytes !== null) hotPagesRef = casRef(await this.#options.cas.put(bytes, [], partition))
     }
     const answer: DerivationAnswer = { profile: d.profile, request, keys, output: run.output, outputRoot, readsRoot, basis: 'executed', claimers: [],
-      reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}) }
+      reads: run.reads, ...(doesQueryLog(d) ? { view } : {}), ...(hotPagesRef !== undefined ? { hotPagesRef } : {}),
+      ...(outputContentRef !== undefined ? { outputContentRef } : {}),
+      ...(readsContentRef !== undefined ? { readsContentRef } : {}) }
     if (run.observed !== undefined) this.#observed.set(answer, run.observed)
     if (d.profile !== CONTINUATION_PROFILE) return answer
     // A reducer can execute without a ContinuationChain. Persist the exact predecessor
     // before making it eligible for a later request, including after a failed write.
     const node = continuationStepNode(run.output as unknown as ContinuationOutput, answer)
-    const continuationStepRef = casRef(await this.cas.put(node.bytes, node.links, 'public'))
+    const continuationStepRef = casRef(await this.cas.put(node.bytes, node.links, partition))
     return { ...answer, continuationStepRef }
   }
 
@@ -898,7 +949,7 @@ export class DerivationTable implements DeriveHost {
     const fetch = this.#options.fetchClaimNodes
     if (fetch === undefined || d.profile !== WASI_PROC_V3_PROFILE || d.image === undefined) return
     const hash = parseCasRef(d.image)
-    if ((await this.#options.cas.get(hash, this.#options.partition ?? 'public')) !== null) return
+    if ((await this.#options.cas.get(hash, this.#readPartition)) !== null) return
     await fetch([hash]).catch(() => {})
   }
 
@@ -913,10 +964,11 @@ export class DerivationTable implements DeriveHost {
     const fetch = this.#options.prefetchRun
     if (fetch === undefined || d.profile !== WASI_PROC_V3_PROFILE) return
     const cas = this.#options.cas
-    const partition = this.#options.partition ?? 'public'
+    const partition = this.partition
+    const readPart = this.#readPartition
     const unheld = async (hashes: Iterable<string>): Promise<string[]> => {
       const out: string[] = []
-      for (const h of new Set(hashes)) if ((await cas.get(h, partition)) === null) out.push(h)
+      for (const h of new Set(hashes)) if ((await cas.get(h, readPart)) === null) out.push(h)
       return out
     }
     const program = async (): Promise<void> => {
@@ -930,9 +982,14 @@ export class DerivationTable implements DeriveHost {
       }
       const record = (v: JsonValue | undefined): Readonly<Record<string, JsonValue>> => v !== null && typeof v === 'object' && !Array.isArray(v) ? v as Readonly<Record<string, JsonValue>> : {}
       const given = record(record(request.inputs).packages)
-      const refs = [...Object.values(await wasiProcV3Packages(cas, d, partition)), ...Object.values(given)]
+      const refs = [...Object.values(await wasiProcV3Packages(cas, d, readPart)), ...Object.values(given)]
       const want = await unheld(refs.filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref)).map(parseCasRef))
       if (want.length > 0) await fetch(want, { links: false })
+    }
+    // Private drive/file/checkpoint hashes live in sealed private CAS only — never ask the public host for them.
+    if (partition !== 'public') {
+      await Promise.all([program(), roots()].map(p => p.catch(() => {})))
+      return
     }
     const files = async (): Promise<void> => {
       const earlier = this.#options.earlierAnswer?.(request.fn)
@@ -1177,9 +1234,40 @@ export class DerivationTable implements DeriveHost {
     }
     // Fetch any missing reads/output JSON nodes for eligible claims in one batch (without pulling
     // linked machine page trees) so a cold `trust` replica takes valid claims instead of re-running.
-    const partition = this.#options.partition ?? 'public'
+    const partition = this.partition
+    const readPart = this.#readPartition
     const sortedReads = [...byRun.keys()].sort()
-    if (this.#options.fetchClaimNodes !== undefined && sortedReads.length > 0) {
+    if (partition !== 'public' && this.#options.privateContent?.get !== undefined && sortedReads.length > 0) {
+      // Decrypt any missing sealed private claim outputs/reads into local `'private'` CAS, verifying CAS hashes.
+      const hydratePrivate = async (expectedRef: string, contentRef: JsonValue | undefined, reads: boolean): Promise<void> => {
+        if (contentRef === undefined) return
+        const m = CAS_REF.exec(expectedRef)
+        if (m === null) return
+        if (await this.#options.cas.get(m[1]!, 'private') !== null) return
+        const bytes = await this.#options.privateContent!.get(contentRef).catch(() => null)
+        if (bytes === null) return
+        let parsed: JsonValue
+        try {
+          parsed = JSON.parse(new TextDecoder().decode(bytes)) as JsonValue
+          canonicalJson(parsed, reads ? READ_SET_LIMITS : undefined)
+        } catch { return }
+        const links = contentResourceHashes([parsed])
+        if (computeCasHash(bytes, links) !== m[1]!) return
+        await this.#options.cas.put(bytes, links, 'private')
+      }
+      const rawClaims = this.#options.claims?.(keys.drvHash) ?? []
+      for (const readsRoot of sortedReads) {
+        const enough = [...byRun.get(readsRoot)!.entries()].filter(([, signers]) => signers.size >= policy.threshold)
+        if (enough.length === 0) continue
+        const readsClaim = rawClaims.find(c => c.readsRoot === readsRoot && c.readsContentRef !== undefined)
+        if (readsClaim !== undefined) await hydratePrivate(readsRoot, readsClaim.readsContentRef, true)
+        for (const [outputRoot] of enough) {
+          const outClaim = rawClaims.find(c => c.readsRoot === readsRoot && c.outputRoot === outputRoot && c.outputContentRef !== undefined)
+          if (outClaim !== undefined) await hydratePrivate(outputRoot, outClaim.outputContentRef, false)
+        }
+      }
+    }
+    if (partition === 'public' && this.#options.fetchClaimNodes !== undefined && sortedReads.length > 0) {
       const missing: string[] = []
       const checked = new Set<string>()
       const checkRef = async (ref: string): Promise<void> => {
@@ -1188,7 +1276,7 @@ export class DerivationTable implements DeriveHost {
         const hash = m[1]!
         if (checked.has(hash)) return
         checked.add(hash)
-        if (await this.#options.cas.get(hash, partition) === null) missing.push(hash)
+        if (await this.#options.cas.get(hash, readPart) === null) missing.push(hash)
       }
       for (const readsRoot of sortedReads) {
         const enough = [...byRun.get(readsRoot)!.entries()].filter(([, signers]) => signers.size >= policy.threshold)
@@ -1263,7 +1351,7 @@ export class DerivationTable implements DeriveHost {
   async #readJson(ref: string, strict = false, reads = false): Promise<JsonValue | undefined> {
     const m = CAS_REF.exec(ref)
     if (m === null) return undefined
-    const node = await this.#options.cas.get(m[1]!, this.#options.partition ?? 'public')
+    const node = await this.#options.cas.get(m[1]!, this.#readPartition)
     if (node === null) {
       if (strict) throw new MissingDependencyError(m[1]!, 'cas')
       return undefined
@@ -1331,8 +1419,8 @@ export class DerivationTable implements DeriveHost {
   /** Prefetch the pages of `resumes` that this run's claims or a claimed answer's advice name; the roots it had advice for. */
   async #prefetchPages(keys: DeriveKeys, resumes: readonly string[]): Promise<ReadonlySet<string>> {
     const fetch = this.#options.fetchClaimNodes
-    if (fetch === undefined) return new Set()
-    const partition = this.#options.partition ?? 'public'
+    const partition = this.partition
+    if (fetch === undefined || partition !== 'public') return new Set()
     const advised = new Set(resumes.filter(h => this.#pagesHeld.has(h)))
     const roots = resumes.filter(h => !this.#pagesHeld.has(h))
     if (roots.length === 0) return advised
@@ -1383,8 +1471,8 @@ export class DerivationTable implements DeriveHost {
    */
   async prefetchAdvised(hotPages: string, fetch: (hashes: readonly string[]) => Promise<void>): Promise<void> {
     const h = CAS_REF.exec(hotPages)?.[1]
-    if (h === undefined) return
-    const partition = this.#options.partition ?? 'public'
+    const partition = this.partition
+    if (h === undefined || partition !== 'public') return
     if (await this.#options.cas.get(h, partition) === null) await fetch([h])
     const node = await this.#options.cas.get(h, partition)
     if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES) return
@@ -1413,12 +1501,13 @@ export class DerivationTable implements DeriveHost {
     const fetch = this.#options.fetchClaimNodes
     const checkpoint = isWasiQuantum(inputs) ? (inputs as { readonly quantum: { readonly checkpointRoot?: unknown } }).quantum.checkpointRoot : undefined
     const hash = typeof checkpoint === 'string' ? CAS_REF.exec(checkpoint)?.[1] : undefined
-    if (hash === undefined || fetch === undefined) return []
-    const partition = this.#options.partition ?? 'public'
-    let node = await this.#options.cas.get(hash, partition)
-    if (node === null) {
+    if (hash === undefined) return []
+    const partition = this.partition
+    const readPart = this.#readPartition
+    let node = await this.#options.cas.get(hash, readPart)
+    if (node === null && partition === 'public' && fetch !== undefined) {
       await fetch([hash]).catch(() => {})
-      node = await this.#options.cas.get(hash, partition)
+      node = await this.#options.cas.get(hash, readPart)
     }
     if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return []
     try {
@@ -1431,12 +1520,30 @@ export class DerivationTable implements DeriveHost {
     }
   }
 
-  #queryTopicFn(view: DeriveView | undefined, maxFuel: number, run?: DeriveScheduling): ProcTopicQueryFn | undefined {
+  #queryTopicFn(view: DeriveView | undefined, maxFuel: number, run?: DeriveScheduling, factId?: string): ProcTopicQueryFn | undefined {
     if (view === undefined) return undefined
     const partition = this.#options.partition ?? 'public'
     return async (topicName: string, query: JsonValue) => {
       if (topicName === '$topics' && !Object.hasOwn(view.topics, '$topics')) {
         return { value: Object.keys(view.topics).sort() }
+      }
+      if (topicName === '$content' && partition !== 'public') {
+        const bridge = this.#options.privateContent
+        if (bridge === undefined || query === null || typeof query !== 'object' || Array.isArray(query)) {
+          return { error: 'content:unavailable' }
+        }
+        const q = query as Record<string, JsonValue>
+        if (q.action === 'get' && q.ref !== undefined) {
+          const bytes = await bridge.get(q.ref).catch(() => null)
+          return bytes !== null ? { value: bytesToBase64(bytes) } : { error: 'content:not_found' }
+        }
+        if (q.action === 'seal' && typeof q.base64 === 'string' && typeof q.mediaType === 'string') {
+          if (bridge.seal === undefined) return { error: 'content:seal_unavailable' }
+          const epoch = this.#options.epochForFact?.(factId)
+          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch(() => null)
+          return ref !== null ? { value: ref } : { error: 'content:seal_unavailable' }
+        }
+        return { error: 'content:invalid_request' }
       }
       const topicState: JsonValue = Object.hasOwn(view.topics, topicName) ? view.topics[topicName]! : null
       const binding = view.topicBindings?.[topicName]
@@ -1486,7 +1593,7 @@ export class DerivationTable implements DeriveHost {
         if ((recorded ?? false) !== mounted) return false
       }
       const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run) : undefined
-      return validateWasiProcV3Reads(this.#options.cas, this.#options.partition ?? 'public', request.context, reads, queryTopic)
+      return validateWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, reads, queryTopic)
     }
     const res = await this.#invoke(d, 'query', request.context, { query: 'valid', inputs: request.inputs, reads }, view, run)
     return res.ok && res.value === true
@@ -1509,8 +1616,8 @@ export class DerivationTable implements DeriveHost {
     return runDerivationJob(job, {
       ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
       ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),
-      // A lazy resume brings the pages it misses without ending the run
-      ...(this.#options.fetchClaimNodes === undefined ? {} : { fetchNodes: this.#options.fetchClaimNodes }),
+      // A lazy resume brings the pages it misses without ending the run (public checkpoints only)
+      ...(this.partition === 'public' && this.#options.fetchClaimNodes !== undefined ? { fetchNodes: this.#options.fetchClaimNodes } : {}),
     })
   }
 
@@ -1519,7 +1626,7 @@ export class DerivationTable implements DeriveHost {
    * the guest is an output too (it fails for everyone); it read nothing anyone can rely on, so its
    * read set is the whole context.
    */
-  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[] }> {
+  async #execute(d: DerivationDescriptor, request: DeriveRequest, maxReplaySteps: number, view?: DeriveView, signal?: AbortSignal, run?: DeriveScheduling, factId?: string): Promise<{ output: JsonValue; reads: JsonValue; observed?: DerivationJobResult['observed']; workingSets?: readonly MachineWorkingSet[] }> {
     if (d.profile === CONTINUATION_PROFILE) {
       const runner = this.#continuationRunners.get(request.fn)
       if (runner === undefined) throw new FoldInterruptedError({
@@ -1542,7 +1649,7 @@ export class DerivationTable implements DeriveHost {
     if (d.profile === WASI_PROC_V3_PROFILE) {
       const sb = this.#options.sandbox as { readonly auditMode?: boolean }
       const keys = this.#keys(request, d)
-      const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run) : undefined
+      const queryTopic = d.queriesLog === true ? this.#queryTopicFn(view, d.maxFuel, run, factId) : undefined
       const resume = await this.#quantumMemoryRoot(request.inputs)
       const advised = await this.#prefetchPages(keys, resume.map(r => r.root))
       // A one-shot run this device may have to stop runs where an abort can end it. A job's step
@@ -1550,7 +1657,7 @@ export class DerivationTable implements DeriveHost {
       const lane = signal !== undefined && !isWasiQuantum(request.inputs) ? this.#options.runLane : undefined
       const res = lane !== undefined ? await lane.run({
         cas: this.#options.cas, descriptor: d, inputs: request.inputs, context: request.context,
-        partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(queryTopic !== undefined ? { queryTopic } : {}),
+        partition: this.#options.partition ?? 'public', drvHash: keys.drvHash, ...(this.#options.memoScope !== undefined ? { memoScope: this.#options.memoScope } : {}), ...(queryTopic !== undefined ? { queryTopic } : {}),
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         // Loaded lazily over the run-lane channel only if the guest invokes `chronolog_proc.zk_verify`.
         ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
@@ -1562,6 +1669,7 @@ export class DerivationTable implements DeriveHost {
         partition: this.#options.partition ?? 'public',
         ...(sb.auditMode !== undefined ? { auditMode: sb.auditMode } : {}),
         drvHash: keys.drvHash,
+        ...(this.#options.memoScope !== undefined ? { memoScope: this.#options.memoScope } : {}),
       }, queryTopic, run)
       const reads = isWasiQuantum(request.inputs) && wasiDriveRoot(request.context) !== null
         ? { ...(res.reads as Record<string, JsonValue>), mountedDrive: true }
@@ -1614,20 +1722,25 @@ export class DerivationClaimIndex {
     for (const c of extractClaimAssertions(fact)) {
       if (c.kind !== 'execution') continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
-      const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown } | null
+      const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown; readonly outputContentRef?: JsonValue; readonly readsContentRef?: JsonValue } | null
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
       const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
-      const key = `${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime ?? ''}`
+      const outputContentRef = ctx !== null && typeof ctx === 'object' && ctx.outputContentRef !== undefined ? ctx.outputContentRef : undefined
+      const readsContentRef = ctx !== null && typeof ctx === 'object' && ctx.readsContentRef !== undefined ? ctx.readsContentRef : undefined
+      const key = `${fact.label}:${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime ?? ''}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)
       if (list === undefined) this.#byDrv.set(drvHash, list = [])
-      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId,
-        ...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}) })
+      list.push({ runtime: c.runtime, signerHex: c.signerHex, outputRoot: c.outputRoot, readsRoot, factId: c.factId, label: fact.label,
+        ...(fact.authorTime !== null ? { atMs: fact.authorTime } : {}), ...(hotPages !== undefined ? { hotPages } : {}),
+        ...(outputContentRef !== undefined ? { outputContentRef } : {}), ...(readsContentRef !== undefined ? { readsContentRef } : {}) })
     }
   }
 
-  claims(drvHash: string): readonly DerivationClaim[] {
-    return this.#byDrv.get(drvHash) ?? []
+  claims(drvHash: string, label?: string): readonly DerivationClaim[] {
+    const list = this.#byDrv.get(drvHash)
+    if (list === undefined) return []
+    return label === undefined ? list : list.filter(c => c.label === label)
   }
 }

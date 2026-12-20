@@ -97,6 +97,10 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['an import the fold does not apply', "ELSE [applied EXCEPT ![f] = @ + 1]\n  /\\ folded'", "ELSE applied\n  /\\ folded'", 'InvTakenApplied'],
     ['an import judged at the command\'s original author time (a closed window loses a final parent write)', 'ImportPlace(f) == now', 'ImportPlace(f) == time[f]', 'InvFamilyNeverLate'],
   ],
+  ContentTreeCache: [
+    ['publishing a walk across a sweep', '(walk = generation)', 'TRUE', 'CompleteIsHeld'],
+    ['keeping a positive hit across a sweep', "/\\ complete' = FALSE", "/\\ complete' = complete", 'CompleteIsHeld'],
+  ],
   ContinuationConsent: [
     ['a signed predecessor', 'parent <= executed', '(parent <= executed \\/ parent = claimed)', 'NoClaimedParent'],
     ['a missing installation', 'granted /\\ installed /\\ public /\\ mayRun', 'granted /\\ public /\\ mayRun', 'LocalConsent'],

@@ -23,6 +23,7 @@ export type DerivationJob =
     readonly context: JsonValue
     readonly partition: CasPartition
     readonly drvHash?: string
+    readonly memoScope?: string
     readonly auditMode?: boolean
     /** The pinned receipt verifier's bytes (`chronolog_proc.zk_verify`). */
     readonly zkVerifier?: WasiProcessVerifierSource
@@ -97,6 +98,7 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
       ...(env.programBuilds === undefined ? {} : { programBuilds: env.programBuilds }),
       ...(env.fetchNodes === undefined ? {} : { fetchNodes: env.fetchNodes }),
       ...(job.drvHash === undefined ? {} : { drvHash: job.drvHash }),
+      ...(job.memoScope === undefined ? {} : { memoScope: job.memoScope }),
     })
     return { ...(observed === undefined ? {} : { observed }), output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }) }
   }

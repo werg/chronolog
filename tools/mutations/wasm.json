@@ -1,5 +1,13 @@
 [
   {
+    "id": "wasm-worker-misses-warm-modules",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "      for (const [hash, module] of this.#host.wasmContinuations) this.shareContinuation(hash, module)\n",
+    "replace": "",
+    "suite": "packages/verify/src/reducer-pool-scheduling.test.ts",
+    "test": "seeds new workers and shares a compiled module again after eviction"
+  },
+  {
     "id": "wasm-inflate-raw-limit-off-by-one",
     "source": "packages/records/src/cas-body-encoding.ts",
     "find": "if (out.byteLength > limit) throw",
@@ -466,16 +474,16 @@
   {
     "id": "wasm-run-lane-preview-not-abortable",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "      if (options.signal !== undefined) session.abortable.set(factId, options.signal)\n",
-    "replace": "",
+    "find": "if (signal) session.abortable.set(factId, signal)",
+    "replace": "if (signal && !policy.wire) session.abortable.set(factId, signal)",
     "suite": "packages/verify/src/wasi-run-lane.test.ts",
     "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
   },
   {
     "id": "wasm-run-lane-preview-abort-reported-as-fault",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "        options.signal?.throwIfAborted()\n        throw error",
-    "replace": "        throw error",
+    "find": "    signal?.throwIfAborted()\n    throw error",
+    "replace": "    if (!policy.wire) signal?.throwIfAborted()\n    throw error",
     "suite": "packages/verify/src/wasi-run-lane.test.ts",
     "test": "stops a runaway program at once, leaves no fact, claim or content, and the next run answers as on the session thread"
   },
@@ -2106,8 +2114,8 @@
   {
     "id": "wasm-continuation-compile-budget-skipped",
     "source": "packages/materializer/src/wasm-continuation-prototype.ts",
-    "find": "    assertWasmCompileBudget(program.bytes)\n    modulePromise = WebAssembly.compile(",
-    "replace": "    modulePromise = WebAssembly.compile(",
+    "find": "  assertWasmCompileBudget(program.bytes)\n  const pending = WebAssembly.compile(",
+    "replace": "  const pending = WebAssembly.compile(",
     "suite": "packages/materializer/src/wasm-compile-budget.test.ts",
     "test": "refuses a continuation program before compiling it"
   },

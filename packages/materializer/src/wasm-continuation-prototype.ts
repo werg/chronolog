@@ -515,11 +515,32 @@ function readCheckpoint(
 const compiled = new Map<string, Promise<WebAssembly.Module>>()
 let onCompiledModule: ((moduleHash: string, module: WebAssembly.Module) => void) | null = null
 
-/** Install a pre-compiled `WebAssembly.Module` into this thread's LRU cache (shared from host/siblings). */
-export function installCompiledWasmContinuation(moduleHash: string, module: WebAssembly.Module): void {
-  if (compiled.has(moduleHash)) return
-  compiled.set(moduleHash, Promise.resolve(module))
+function cacheCompilation(hash: string, pending: Promise<WebAssembly.Module>): void {
+  compiled.set(hash, pending)
   if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
+}
+
+/** Install a pre-compiled module shared by the host or a sibling worker. */
+export function installCompiledWasmContinuation(moduleHash: string, module: WebAssembly.Module): void {
+  if (!compiled.has(moduleHash)) cacheCompilation(moduleHash, Promise.resolve(module))
+}
+
+// Prewarming and execution share the same budget check and in-flight work.
+function compileVerified(program: WasmContinuationProgram): Promise<WebAssembly.Module> {
+  const hash = program.moduleHash
+  const cached = compiled.get(hash)
+  if (cached) return cached
+  assertWasmCompileBudget(program.bytes)
+  const pending = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>).then(module => {
+    try { onCompiledModule?.(hash, module) } catch { /* sharing is optional */ }
+    return module
+  }, (error: unknown) => {
+    // A late failure must not evict a newer attempt.
+    if (compiled.get(hash) === pending) compiled.delete(hash)
+    throw error
+  })
+  cacheCompilation(hash, pending)
+  return pending
 }
 
 /** Observe newly compiled continuation modules on this thread so a worker pool can share them to siblings. */
@@ -586,17 +607,7 @@ export async function precompileWasmContinuation(
     ? suppliedProgram
     : { ...suppliedProgram, bytes: new Uint8Array(suppliedProgram.bytes) }
   if (!(await hasIdentity(program))) return null
-  let modulePromise = compiled.get(program.moduleHash)
-  let fresh = false
-  if (modulePromise === undefined) {
-    fresh = true
-    assertWasmCompileBudget(program.bytes)
-    modulePromise = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>)
-    compiled.set(program.moduleHash, modulePromise)
-    if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
-  }
-  const module = await modulePromise
-  if (fresh) onCompiledModule?.(program.moduleHash, module)
+  const module = await compileVerified(program)
   return { moduleHash: program.moduleHash, module }
 }
 
@@ -643,18 +654,7 @@ export async function runContinuationParts(
   if (entry === undefined) return fail('ENTRY_INVALID')
   const argsImage = encodeArgs(entry.params, args)
   const commitment = programCommitment(program)
-  let modulePromise = compiled.get(program.moduleHash)
-  let freshlyCompiled = false
-  if (modulePromise === undefined) {
-    freshlyCompiled = true
-    // Read once a program, before any engine compiles it (docs/WASI_PROCESSES.md, "The compile budget").
-    assertWasmCompileBudget(program.bytes)
-    modulePromise = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>)
-    compiled.set(program.moduleHash, modulePromise)
-    if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
-  }
-  const module = await modulePromise
-  if (freshlyCompiled) onCompiledModule?.(program.moduleHash, module)
+  const module = await compileVerified(program)
   const linking = WebAssembly.Module.imports(module).some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name))
     ? options.linking : undefined
   const previous = checkpoint === undefined ? undefined

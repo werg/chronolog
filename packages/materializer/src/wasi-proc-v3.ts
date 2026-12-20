@@ -515,7 +515,8 @@ class RunBuilds {
     const root = tryParseCasRef(ref) ?? ref
     if ((lowering === 'side' ? takenSideCache : takenV3Cache).has(root)) return { root }
     try {
-      const bytes = await readBlobDag(this.cas, root, this.partition)
+      const readPart: CasPartition | 'any' = this.partition === 'public' ? 'public' : 'any'
+      const bytes = await readBlobDag(this.cas, root, readPart)
       return bytes === null ? null : { root, bytes }
     } catch { return null }
   }
@@ -538,7 +539,7 @@ class RunBuilds {
  * nothing here (the run builds what it needs). Kept per descriptor once every root was read: a
  * descriptor names its packages by content, so its pins never change.
  */
-async function descriptorPins(cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor, partition: CasPartition): Promise<ReadonlyMap<string, string>> {
+async function descriptorPins(cas: ContentAddressedStore, descriptor: WasiProcV3Descriptor, partition: CasPartition | 'any'): Promise<ReadonlyMap<string, string>> {
   const id = JSON.stringify([descriptor.program, descriptor.image ?? null, descriptor.packages ?? {}])
   const known = descriptorPinsCache.get(id)
   if (known !== undefined) return known
@@ -1416,6 +1417,8 @@ export interface ExecuteWasiProcV3Options {
   readonly jetRegistry?: JetRegistry
   readonly auditMode?: boolean
   readonly drvHash?: string
+  /** Optional RAM memoization scope (`'public'` or a private key-group id) isolating pure derivation hits per group. */
+  readonly memoScope?: string
   readonly observer?: WasiProcV3Observer
   /**
    * The pinned process-proof verifier for `chronolog_proc.zk_verify` (otherwise a call faults), or
@@ -1525,7 +1528,7 @@ function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue
   const key = canonicalJson([topic, query])
   const ans = shared.queryCache.get(key)
   if (ans === undefined) throw new PendingProcQueryError(topic, query)
-  if (!shared.logReadSeen.has(key)) {
+  if (topic !== '$content' && !shared.logReadSeen.has(key)) {
     shared.logReadSeen.add(key)
     shared.logReads.push({ topic, query, answer: digestStr(canonicalJson(ans)) })
   }
@@ -2222,7 +2225,8 @@ function runSingleWasmInstance(
       const hash = tryParseCasRef(rawHash) ?? rawHash
       if (!HEX64_RE.test(hash)) return -2
       if (!shared.admittedCas.has(hash)) return -3
-      const node = shared.cas.getSyncView(hash, shared.partition)
+      const readPart: CasPartition | 'any' = shared.partition === 'public' ? 'public' : 'any'
+      const node = shared.cas.getSyncView(hash, readPart)
       if (node === null) return shared.onMissing(hash)
       for (const link of node.links) shared.admittedCas.add(link)
       chargeHost(node.bytes.byteLength)
@@ -2450,8 +2454,9 @@ function runSingleWasmInstance(
 
 export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Promise<WasiProcV3RunResult> {
   const { cas, descriptor, partition } = options
+  const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   // Only the descriptor's pin vouches for a pinned build: its program and packages, not an input's.
-  const pinned = await descriptorPins(cas, descriptor, partition)
+  const pinned = await descriptorPins(cas, descriptor, readPart)
   // With nothing to ask (no caller's builds, no pin), a run asks nothing and never stops to.
   const builds = options.programBuilds === undefined && pinned.size === 0 ? undefined : new RunBuilds(options.programBuilds, pinned, cas, partition)
   const result = await runWasiProcV3(options, builds)
@@ -2470,22 +2475,25 @@ type WasiProcV3RunResult = {
 
 async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined): Promise<WasiProcV3RunResult> {
   const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode } = options
+  const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const quantumDrive = isRecord(inputs) && isRecord(inputs.quantum) ? wasiDriveRoot(context) : null
   // Quantum output can depend on whether a drive is mounted even without a committed lookup.
   const drvHash = quantumDrive !== null && options.drvHash !== undefined
     ? `${options.drvHash}:${quantumDrive}`
     : options.drvHash
 
-  // Fix 2: global pure-derivation memo hit (context-free!)
-  if (drvHash !== undefined && auditMode !== true) {
-    const memo = lookupPureWasiProcV3Memo(drvHash)
+  // Group-scoped pure-derivation RAM memoization (public or isolated per private group id; never shared across groups).
+  const memoScope = options.memoScope ?? (partition === 'public' ? 'public' : undefined)
+  const memoKey = drvHash !== undefined && memoScope !== undefined ? `${memoScope}:${drvHash}` : undefined
+  if (memoKey !== undefined && auditMode !== true) {
+    const memo = lookupPureWasiProcV3Memo(memoKey)
     if (memo !== undefined) { perfCount('wasi-proc-v3.memo-hit'); return memo }
   }
 
   if (!isRecord(inputs)) {
     return { output: { rejected: 'wasi:invalid_input' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
-  const effectivePackages: Record<string, string> = { ...(await wasiProcV3Packages(cas, descriptor, partition)) }
+  const effectivePackages: Record<string, string> = { ...(await wasiProcV3Packages(cas, descriptor, readPart)) }
   if (isRecord(inputs.packages)) {
     for (const [k, v] of Object.entries(inputs.packages)) {
       if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) effectivePackages[k] = v
@@ -2515,12 +2523,12 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       descriptorMaxMemoryBytes: descriptor.maxMemoryBytes,
       resolveChild(name) {
         if (!Object.hasOwn(effectivePackages, name)) return undefined
-        const exec = resolveExecutableWasm(cas, effectivePackages[name]!, partition, name)
+        const exec = resolveExecutableWasm(cas, effectivePackages[name]!, readPart, name)
         return child(exec.wasmHash, exec.bytes, exec.toolEnv ?? {}, exec.limits)
       },
       compileChild: bytes => child(computeBlobDagHash(bytes), bytes, {}),
       commandBuild: name => Object.hasOwn(effectivePackages, name)
-        ? resolveCommandBuild(cas, effectivePackages[name]!, partition, name) : undefined,
+        ? resolveCommandBuild(cas, effectivePackages[name]!, readPart, name) : undefined,
       quantum: inputs.quantum,
       packages: effectivePackages,
       context,
@@ -2533,7 +2541,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       partition,
       ...(options.builds !== undefined ? { builds: options.builds } : {}),
     })
-    if (drvHash !== undefined && qRes.reads.pure) storePureWasiProcV3Memo(drvHash, qRes)
+    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') storePureWasiProcV3Memo(memoKey, qRes)
     return qRes
   }
   const args = Array.isArray(inputs.args) ? inputs.args.map(String) : []
@@ -2567,7 +2575,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       const key = ref + '\0' + (bin ?? '')
       const cached = programs.get(key)
       if (cached !== undefined) return cached
-      const exec = resolveExecutableWasm(cas, ref, partition, bin)
+      const exec = resolveExecutableWasm(cas, ref, readPart, bin)
       options.observer?.program?.({
         ref, bin: bin ?? '', wasmHash: exec.wasmHash, bytes: exec.bytes, toolEnv: exec.toolEnv ?? {},
         ...(exec.limits === undefined ? {} : { limits: exec.limits }),
@@ -2592,7 +2600,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         ])
         const vfs = new DemandVfs({
           cas,
-          partition,
+          partition: readPart,
           treeRoot,
           packages: effectivePackages,
           pathInodes: inputs.packageInodes === 'path-v1',
@@ -2628,7 +2636,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const cfsHints = isRecord(inputs.chronologFs) ? inputs.chronologFs : {}
           vfs.setChronologFs(new ChronologFs({
             cas,
-            partition,
+            partition: readPart,
+            isPrivate: partition !== 'public',
             timeMs,
             queriesLog: true,
             askTopic: (topic, query) => askSharedTopic(shared, topic, query),
@@ -2690,12 +2699,15 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (res.overflow || !fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }
           for (const blob of blobs) await putBlobDag(cas, blob, partition)
           const result = { output: output as unknown as JsonValue, reads }
-          // A candidate must never enter the shared cache before audit.
-          if (instantiate === undefined && drvHash !== undefined && pure) storePureWasiProcV3Memo(drvHash, result)
+          // A candidate must never enter the shared cache before audit. For private groups, memoize only
+          // blob-free pure runs so a cache hit never references uncopied private CAS nodes.
+          if (memoKey !== undefined && instantiate === undefined && pure && (partition === 'public' || blobs.length === 0)) {
+            storePureWasiProcV3Memo(memoKey, result)
+          }
           return result
         } catch (err) {
           if (err instanceof MissingDependencyError) {
-            if (!await loadWasiFault(cas, err, partition, hydrated)) throw err
+            if (!await loadWasiFault(cas, err, readPart, hydrated)) throw err
             continue
           }
           if (err instanceof ZkVerifierPendingError && zkVerifier === undefined && options.zkVerifier !== undefined) {
@@ -2750,7 +2762,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         return oracle
       }
     }
-    if (drvHash !== undefined && candidate.reads.pure) storePureWasiProcV3Memo(drvHash, candidate)
+    if (memoKey !== undefined && partition === 'public' && candidate.reads.pure) storePureWasiProcV3Memo(memoKey, candidate)
     return candidate
   }
 

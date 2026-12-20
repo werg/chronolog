@@ -73,6 +73,7 @@ export interface LogSessionBranchesAccess {
   readonly identity: LogSession['identity']
   authorityAllowsMe(action: string): boolean
   readonly authorityView: LogAuthorityView | null
+  readonly privateContentBridge: LogSession['privateContentBridge']
   readonly logId: LogSession['logId']
   guestCredentialParts(spec: DomainRecord): readonly FactPart[]
   declarations(fact: Pick<UnsignedFact, 'label' | 'parts'>, extra?: readonly string[]): readonly string[]
@@ -281,9 +282,16 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
         deriveHost: binding => {
           const descriptors = bindingDerivations(binding)
           if (descriptors === null) return undefined
+          const label = domainLabel(spec)
+          const isPrivate = label !== 'public'
           return new session.derivations!.DerivationTable({
-            cas, sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
-            ...(domainLabel(spec) !== 'public' ? { refuse: 'DERIVE_PRIVATE_DOMAIN_UNSUPPORTED' } : {}),
+            cas, partition: isPrivate ? 'private' : 'public', memoScope: label,
+            ...(isPrivate ? {
+              privateContent: {
+                get: ref => session.privateContentBridge ? session.privateContentBridge.get(ref) : Promise.resolve(null),
+              },
+            } : {}),
+            sandbox: parent.sandbox, logId: session.logId, allowed: new Set(descriptors), policy: { mode: 'execute' },
             ...(derive?.continuationRunners === undefined ? {} : { continuationRunners: derive.continuationRunners }),
             ...(derive?.maxContinuationReplaySteps === undefined ? {} : { maxContinuationReplaySteps: derive.maxContinuationReplaySteps }),
             ...(derive?.processProofs === undefined ? {} : { processProofs: derive.processProofs }),
@@ -291,8 +299,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             ...(derive?.runLane === undefined ? {} : { runLane: derive.runLane }),
             abortFor: factId => factId === undefined ? undefined : session.abortable.get(factId),
             isDeterministicCode: isDeterministicSandboxCode,
-            // Into the branch overlay, as its faults are: a run's program, package roots and the drive
-            // files the session's latest answer of its descriptor read, before its first attempt
+            // Into the branch overlay, as its faults are: a run's program, package roots and (on public
+            // domains) the drive files the session's latest answer read, before its first attempt.
             prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, { signal: abort.signal, ...(request?.links === false ? { links: false as const } : {}) }),
             earlierAnswer: fn => session.latestAnswer(fn),
           })
@@ -444,7 +452,8 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     exportCas: async (roots: readonly string[], exportOptions: LogBranchExportCasOptions = {}): Promise<readonly LogBranchExportedCasNode[]> => {
       active()
       abort.signal.throwIfAborted()
-      if (domainLabel(spec) !== 'public') throw new SessionError('BRANCH_EXPORT_PRIVATE_DOMAIN_UNSUPPORTED')
+      const isPrivate = domainLabel(spec) !== 'public'
+      if (isPrivate && exportOptions.allowPrivate !== true) throw new SessionError('BRANCH_EXPORT_PRIVATE_DOMAIN_UNSUPPORTED')
       const cas = overlayPrograms?.options.cas ?? session.modulePrograms?.options.cas
       if (cas === undefined) throw new Error('SESSION_NO_MODULE_PROGRAMS')
       const maxNodes = exportOptions.maxNodes ?? 4096
@@ -465,19 +474,27 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       }
       const out: LogBranchExportedCasNode[] = []
       let totalBytes = 0
+      const readRaw = async (hash: string): Promise<{ readonly bytes: Uint8Array; readonly partition: 'public' | 'private' } | null> => {
+        if (isPrivate) {
+          const priv = await cas.getRaw(hash, 'private')
+          if (priv !== null) return { bytes: priv, partition: 'private' }
+        }
+        const pub = await cas.getRaw(hash, 'public')
+        return pub !== null ? { bytes: pub, partition: 'public' } : null
+      }
       for (const hash of queue) {
         abort.signal.throwIfAborted()
-        let raw = await cas.getRaw(hash, 'public')
-        if (raw === null && overlayPrograms !== null) {
+        let found = await readRaw(hash)
+        if (found === null && overlayPrograms !== null) {
           await fetchOverlay([hash])
           abort.signal.throwIfAborted()
-          raw = await cas.getRaw(hash, 'public')
+          found = await readRaw(hash)
         }
-        if (raw === null) throw new SessionError('BRANCH_EXPORT_MISSING', `BRANCH_EXPORT_MISSING:${hash}`)
-        totalBytes += raw.byteLength
+        if (found === null) throw new SessionError('BRANCH_EXPORT_MISSING', `BRANCH_EXPORT_MISSING:${hash}`)
+        totalBytes += found.bytes.byteLength
         if (totalBytes > maxBytes) throw new SessionError('BRANCH_EXPORT_LIMIT_EXCEEDED')
-        out.push({ hash, bytes: raw, partition: 'public' })
-        for (const link of decodeCasNode(raw).links) enqueue(link)
+        out.push({ hash, bytes: found.bytes, partition: found.partition })
+        for (const link of decodeCasNode(found.bytes).links) enqueue(link)
       }
       return out
     },

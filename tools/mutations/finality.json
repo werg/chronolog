@@ -146,8 +146,8 @@
   {
     "id": "finality-shared-branch-submit-waits-final",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "        const done = await op.materialized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",
-    "replace": "        const done = await op.finalized()\n        const parts = submission.updates.map(u => ({ topic: u.topic, command: branchCommandOfUpdate(u) }))",
+    "find": "const done = await op.materialized()",
+    "replace": "const done = await op.finalized()",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "answers a shared-branch submit from the branch fold, on a log whose writes never become final"
   },
@@ -162,7 +162,7 @@
   {
     "id": "finality-shared-branch-join-unavailable-base",
     "source": "packages/peer-session/src/log-application.ts",
-    "find": "    if (folded.kind === 'missing') throw new Error('BRANCH_BASE_UNAVAILABLE')\n",
+    "find": "    if (folded.kind === 'missing') throw new SessionError('BRANCH_BASE_UNAVAILABLE')\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "never joins a branch from a base it cannot replay: a forged tail, another log's child or a child bound at another state is refused"

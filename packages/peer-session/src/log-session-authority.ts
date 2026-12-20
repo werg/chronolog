@@ -162,7 +162,9 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   }
   const response = await session.withHostClock(bootOnce)
   session.lastBootResponse = response
-  if (Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
+  // Anonymous boot answers can spend minutes in an edge cache. Keep the
+  // current clock estimate until a fresh signed boot or clock sync updates it.
+  if (wantAuth && Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
 
     if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
     // Prewarm anchor signatures in parallel before taking them (no fold yet): entries below are decided against them

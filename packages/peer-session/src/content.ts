@@ -1019,7 +1019,8 @@ export class ApplicationContent {
     const bytes = input.slice()
     const group = options.group
     if (options.releaseKey) await this.#options.authority.ensureReleaseEpoch?.(group ?? 'default')
-    const epoch = this.#options.authority.currentEpoch(group)
+    const epoch = options.epoch ?? this.#options.authority.currentEpoch(group)
+    check(Number.isSafeInteger(epoch) && epoch >= 1, 'CONTENT_EPOCH_INVALID')
     const mediaType = options.mediaType ?? 'application/octet-stream'
     const refBody: Omit<ContentReference, 'id'> = {
       profile: 'authored-content-v1',
@@ -1234,6 +1235,7 @@ export class ApplicationContent {
       mediaType,
       ...(options.releaseKey ? {releaseKey: options.releaseKey} : {}),
       ...(group === undefined ? {} : { group }),
+      ...(options.epoch === undefined ? {} : { epoch: options.epoch }),
       ...(options.signal === undefined ? {} : { signal: options.signal }),
     }
     return options.deduplicate === true ? this.#putPrivateConvergent(bytes, putOpts) : this.#putBytes(bytes, putOpts)

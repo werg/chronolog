@@ -28,17 +28,19 @@ export interface LogBranchConflict {
   readonly outcomes: readonly LogBranchOutcome[]
 }
 
-/** One public CAS node exported from a branch's local CAS overlay for explicit promotion. */
+/** One CAS node exported from a branch's local CAS overlay for explicit promotion or packaging. */
 export interface LogBranchExportedCasNode {
   readonly hash: string
   readonly bytes: Uint8Array
-  readonly partition: 'public'
+  readonly partition: 'public' | 'private'
 }
 
 /** Bounds for `branch.exportCas(roots, options)`. */
 export interface LogBranchExportCasOptions {
   readonly maxNodes?: number
   readonly maxBytes?: number
+  /** Allow reading local overlay CAS nodes on a private domain (preserves `'private'` partition; default false). */
+  readonly allowPrivate?: boolean
 }
 
 /** Outcome of rebasing a local branch onto the parent log's current state. */
@@ -167,10 +169,10 @@ export interface SessionBranchEngine {
   readonly domain: string
   topicState(topic: string): unknown
   query(topic: string, input: unknown): Promise<unknown>
-  apply(
+  apply: (
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
     options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal },
-  ): Promise<{
+  ) => Promise<{
     readonly factId: string
     readonly accepted: boolean
     readonly outcomes: readonly CommandOutcomeRecord[]

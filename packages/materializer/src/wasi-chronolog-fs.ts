@@ -21,7 +21,7 @@
 //            `/sys/topics/<topic>/ctl` (stages `topic_write`), `/sys/topics/<name>.json` shorthand,
 //            and `/sys/cas/<sha256>` (admitted CAS blobs only).
 
-import { bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
   computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef,
@@ -222,6 +222,8 @@ export interface ChronologFsDirEntry {
 export interface ChronologFsHost {
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition | 'any'
+  /** True when executing in a private/encrypted domain (`partition !== 'public'`). */
+  readonly isPrivate?: boolean | undefined
   readonly timeMs: number
   readonly queriesLog: boolean
   readonly askTopic: (topic: string, query: JsonValue) => { readonly value?: JsonValue; readonly error?: string }
@@ -241,6 +243,29 @@ interface SourceTreeEntry {
   readonly hash: string
   readonly bytes: number
   readonly ref: JsonValue
+}
+
+function isPrivateContentRef(ref: unknown): ref is Record<string, JsonValue> & { readonly id: string } {
+  return isRecord(ref) && typeof ref.id === 'string' && HEX64_RE.test(ref.id)
+}
+
+function refCacheKey(ref: JsonValue | null): string | null {
+  if (ref === null) return null
+  if (isPrivateContentRef(ref)) return `id:${ref.id}`
+  const h = extractCasHash(ref)
+  return h !== null ? `h:${h}` : null
+}
+
+function bytesReader(bytes: Uint8Array): CommittedVfsFile {
+  return {
+    byteLength: bytes.byteLength,
+    readInto(offset: number, target: Uint8Array): number {
+      const start = Math.max(0, Math.min(offset, bytes.byteLength))
+      const count = Math.min(target.byteLength, bytes.byteLength - start)
+      if (count > 0) target.set(bytes.subarray(start, start + count), 0)
+      return count
+    },
+  }
 }
 
 interface SrcOverlayFile {
@@ -266,6 +291,7 @@ export class ChronologFs {
     readonly topic: string
     readonly branch: string
     readonly head: string | null
+    readonly treeRef: JsonValue | null
     readonly treeHash: string | null
   } | null = null
 
@@ -327,22 +353,51 @@ export class ChronologFs {
     return isRecord(val) ? val : null
   }
 
-  #commitTreeHash(topic: string, commitSha: string | null): string | null {
-    if (!commitSha || !SHA1_RE.test(commitSha)) return null
+  #commitTreeRef(topic: string, commitSha: string | null): { readonly treeRef: JsonValue | null; readonly treeHash: string | null } {
+    if (!commitSha || !SHA1_RE.test(commitSha)) return { treeRef: null, treeHash: null }
     const ans = this.#askValue(topic, { kind: 'commits', shas: [commitSha] })
-    if (!isRecord(ans) || !Array.isArray(ans.commits) || ans.commits.length === 0) return null
+    if (!isRecord(ans) || !Array.isArray(ans.commits) || ans.commits.length === 0) return { treeRef: null, treeHash: null }
     const commits = ans.commits as unknown[]
     const commit: unknown = commits[0]
-    if (!isRecord(commit)) return null
-    return extractCasHash(commit.treeRef) ?? extractCasHash(commit.treeHash)
+    if (!isRecord(commit)) return { treeRef: null, treeHash: null }
+    const treeRef: JsonValue = commit.treeRef ?? commit.treeHash ?? null
+    const treeHash = isPrivateContentRef(treeRef) ? treeRef.id : (extractCasHash(commit.treeRef) ?? extractCasHash(commit.treeHash))
+    return { treeRef, treeHash }
   }
 
-  #readSourceTreeNode(treeHash: string): SourceTreeEntry[] {
-    const cached = this.#sourceTreeCache.get(treeHash)
-    if (cached !== undefined) return cached
-    const blob = openBlobDagSync(this.#host.cas, treeHash, this.#host.partition, missingInTree(treeHash))
+  #readSourceBytes(ref: JsonValue): Uint8Array | null {
+    if (isPrivateContentRef(ref)) {
+      const b64 = this.#askValue('$content', { action: 'get', ref })
+      if (typeof b64 !== 'string') return null
+      return base64ToBytes(b64)
+    }
+    const hash = extractCasHash(ref)
+    if (!hash) return null
+    const part: CasPartition | 'any' = isRecord(ref) && ref.visibility === 'private' ? 'private' : this.#host.partition
+    const blob = openBlobDagSync(this.#host.cas, hash, part, missingInTree(hash))
     const raw = new Uint8Array(blob.byteLength)
     blob.readInto(0, raw)
+    return raw
+  }
+
+  #openSourceReader(ref: JsonValue): CommittedVfsFile | null {
+    if (isPrivateContentRef(ref)) {
+      const bytes = this.#readSourceBytes(ref)
+      return bytes !== null ? bytesReader(bytes) : null
+    }
+    const hash = extractCasHash(ref)
+    if (!hash) return null
+    const part: CasPartition | 'any' = isRecord(ref) && ref.visibility === 'private' ? 'private' : this.#host.partition
+    return openBlobDagSync(this.#host.cas, hash, part, missingInTree(hash))
+  }
+
+  #readSourceTreeNode(treeRef: JsonValue): SourceTreeEntry[] {
+    const cacheKey = refCacheKey(treeRef)
+    if (cacheKey === null) return []
+    const cached = this.#sourceTreeCache.get(cacheKey)
+    if (cached !== undefined) return cached
+    const raw = this.#readSourceBytes(treeRef)
+    if (raw === null) return []
     let parsed: unknown
     try { parsed = JSON.parse(decodeUtf8(raw)) } catch { return [] }
     if (!isRecord(parsed) || parsed.format !== SOURCE_TREE_FORMAT || !Array.isArray(parsed.entries)) return []
@@ -351,20 +406,20 @@ export class ChronologFs {
       if (!Array.isArray(item) || item.length < 4) continue
       const [name, mode, sha, ref] = item as unknown[]
       if (typeof name !== 'string' || typeof mode !== 'string' || typeof sha !== 'string') continue
-      const hash = extractCasHash(ref)
+      const hash = isPrivateContentRef(ref) ? ref.id : extractCasHash(ref)
       if (!hash) continue
       const bytes = isRecord(ref) && typeof ref.bytes === 'number' ? ref.bytes : 0
       out.push({ name, mode, sha, hash, bytes, ref: ref as JsonValue })
     }
-    this.#sourceTreeCache.set(treeHash, out)
+    this.#sourceTreeCache.set(cacheKey, out)
     return out
   }
 
-  #lookupInSourceTree(rootTreeHash: string | null, relPath: string): { kind: 'dir'; treeHash: string | null } | { kind: 'file'; entry: SourceTreeEntry } | null {
-    if (relPath === '/') return { kind: 'dir', treeHash: rootTreeHash }
-    if (rootTreeHash === null) return null
+  #lookupInSourceTree(rootTreeRef: JsonValue | null, relPath: string): { kind: 'dir'; treeRef: JsonValue | null } | { kind: 'file'; entry: SourceTreeEntry } | null {
+    if (relPath === '/') return { kind: 'dir', treeRef: rootTreeRef }
+    if (rootTreeRef === null) return null
     const parts = relPath.slice(1).split('/')
-    let curTree = rootTreeHash
+    let curTree: JsonValue = rootTreeRef
     for (let i = 0; i < parts.length; i++) {
       const seg = parts[i]!
       const entries = this.#readSourceTreeNode(curTree)
@@ -372,10 +427,10 @@ export class ChronologFs {
       if (!hit) return null
       const isDir = hit.mode === '40000' || hit.mode === '040000'
       if (i === parts.length - 1) {
-        return isDir ? { kind: 'dir', treeHash: hit.hash } : { kind: 'file', entry: hit }
+        return isDir ? { kind: 'dir', treeRef: hit.ref } : { kind: 'file', entry: hit }
       }
       if (!isDir) return null
-      curTree = hit.hash
+      curTree = hit.ref
     }
     return null
   }
@@ -391,15 +446,15 @@ export class ChronologFs {
     return false
   }
 
-  #ensureSrcBase(): { readonly topic: string; readonly branch: string; readonly head: string | null; readonly treeHash: string | null } | null {
+  #ensureSrcBase(): { readonly topic: string; readonly branch: string; readonly head: string | null; readonly treeRef: JsonValue | null; readonly treeHash: string | null } | null {
     if (this.#srcBaseCommit !== null) return this.#srcBaseCommit
     const topic = this.#resolveSourceTopic()
     if (topic === null) return null
     const summary = this.#sourceSummary(topic)
     const branch = summary && typeof summary.defaultBranch === 'string' ? summary.defaultBranch : 'main'
     const head = summary && typeof summary.head === 'string' && SHA1_RE.test(summary.head) ? summary.head : null
-    const treeHash = this.#commitTreeHash(topic, head)
-    this.#srcBaseCommit = { topic, branch, head, treeHash }
+    const { treeRef, treeHash } = this.#commitTreeRef(topic, head)
+    this.#srcBaseCommit = { topic, branch, head, treeRef, treeHash }
     return this.#srcBaseCommit
   }
 
@@ -433,13 +488,14 @@ export class ChronologFs {
       }
     }
     if (this.#srcDeletedAnc(sub)) return null
-    const hit = this.#lookupInSourceTree(base.treeHash, sub)
+    const hit = this.#lookupInSourceTree(base.treeRef, sub)
     if (hit === null) return null
     const ro = !this.#host.canWrite(base.topic)
     if (hit.kind === 'dir') {
       return { kind: 'dir', ino: stableIno('/src' + sub), size: 0, mode: ro ? 0o555 : 0o755, updatedAtMs: this.#host.timeMs, readOnly: ro }
     }
-    const reader = openBlobDagSync(this.#host.cas, hit.entry.hash, this.#host.partition, missingInTree(hit.entry.hash))
+    const reader = this.#openSourceReader(hit.entry.ref)
+    if (reader === null) return null
     const mode = hit.entry.mode === '100755' ? 0o755 : 0o644
     return { kind: 'file', ino: stableIno('/src' + sub), size: reader.byteLength, mode, updatedAtMs: this.#host.timeMs, readOnly: ro, reader }
   }
@@ -452,12 +508,13 @@ export class ChronologFs {
     const branchName = parts[0]!
     const refObj: unknown = refs.find(r => isRecord(r) && r.name === `refs/heads/${branchName}`)
     if (!isRecord(refObj) || typeof refObj.sha !== 'string') return null
-    const treeHash = this.#commitTreeHash(topic, refObj.sha)
+    const { treeRef } = this.#commitTreeRef(topic, refObj.sha)
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
-    const hit = this.#lookupInSourceTree(treeHash, rel)
+    const hit = this.#lookupInSourceTree(treeRef, rel)
     if (hit === null) return null
     if (hit.kind === 'dir') return { kind: 'dir', ino: stableIno('/src/.branches' + rest), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
-    const reader = openBlobDagSync(this.#host.cas, hit.entry.hash, this.#host.partition, missingInTree(hit.entry.hash))
+    const reader = this.#openSourceReader(hit.entry.ref)
+    if (reader === null) return null
     return { kind: 'file', ino: stableIno('/src/.branches' + rest), size: reader.byteLength, mode: 0o444, updatedAtMs: this.#host.timeMs, readOnly: true, reader }
   }
 
@@ -475,9 +532,9 @@ export class ChronologFs {
       map.set('.meta.json', 'file')
     }
     if (!this.#srcDeletedAnc(sub)) {
-      const hit = this.#lookupInSourceTree(base.treeHash, sub)
-      if (hit?.kind === 'dir' && hit.treeHash !== null) {
-        for (const e of this.#readSourceTreeNode(hit.treeHash)) {
+      const hit = this.#lookupInSourceTree(base.treeRef, sub)
+      if (hit?.kind === 'dir' && hit.treeRef !== null) {
+        for (const e of this.#readSourceTreeNode(hit.treeRef)) {
           const child = sub === '/' ? `/${e.name}` : `${sub}/${e.name}`
           if (this.#srcDeleted.has(child) && !this.#srcOverlay.has(child) && !this.#srcDirs.has(child)) continue
           map.set(e.name, e.mode === '40000' || e.mode === '040000' ? 'dir' : 'file')
@@ -518,12 +575,12 @@ export class ChronologFs {
     const branchName = parts[0]!
     const refObj: unknown = refs.find(r => isRecord(r) && r.name === `refs/heads/${branchName}`)
     if (!isRecord(refObj) || typeof refObj.sha !== 'string') return null
-    const treeHash = this.#commitTreeHash(topic, refObj.sha)
+    const { treeRef } = this.#commitTreeRef(topic, refObj.sha)
     const rel = parts.length === 1 ? '/' : '/' + parts.slice(1).join('/')
-    const hit = this.#lookupInSourceTree(treeHash, rel)
+    const hit = this.#lookupInSourceTree(treeRef, rel)
     if (!hit || hit.kind !== 'dir') return null
-    if (hit.treeHash === null) return []
-    return this.#readSourceTreeNode(hit.treeHash)
+    if (hit.treeRef === null) return []
+    return this.#readSourceTreeNode(hit.treeRef)
       .map((e): ChronologFsDirEntry => ({
         name: e.name,
         kind: e.mode === '40000' || e.mode === '040000' ? 'dir' : 'file',
@@ -1189,34 +1246,60 @@ export class ChronologFs {
     type FileRec = { mode: string; sha: string; ref: JsonValue; bytes: number }
     const merged = new Map<string, FileRec>()
 
-    const walkBase = (treeHash: string | null, prefix: string): void => {
-      if (treeHash === null) return
-      for (const e of this.#readSourceTreeNode(treeHash)) {
+    const walkBase = (treeRef: JsonValue | null, prefix: string): void => {
+      if (treeRef === null) return
+      for (const e of this.#readSourceTreeNode(treeRef)) {
         const sub = prefix ? `${prefix}/${e.name}` : `/${e.name}`
         if (this.#srcDeleted.has(sub) && !this.#srcOverlay.has(sub) && !this.#srcDirs.has(sub)) continue
         if (e.mode === '40000' || e.mode === '040000') {
-          walkBase(e.hash, sub)
+          walkBase(e.ref, sub)
         } else {
           merged.set(sub.slice(1), { mode: e.mode, sha: e.sha, ref: e.ref, bytes: e.bytes })
         }
       }
     }
-    walkBase(base.treeHash, '')
+    walkBase(base.treeRef, '')
 
+    const isPrivate = this.#host.isPrivate === true || this.#host.partition !== 'public'
     const pendingBlobs: Uint8Array[] = []
+    const storeBlob = (bytes: Uint8Array, mediaType: string): { ref: JsonValue; hash: string } => {
+      if (isPrivate) {
+        const sealed = this.#askValue('$content', { action: 'seal', base64: bytesToBase64(bytes), mediaType })
+        if (isPrivateContentRef(sealed)) {
+          return { ref: sealed, hash: sealed.id }
+        }
+        const hash = computeBlobDagHash(bytes)
+        pendingBlobs.push(bytes)
+        return {
+          hash,
+          ref: {
+            profile: 'chronolog-blob-v2',
+            visibility: 'private',
+            hash,
+            bytes: bytes.byteLength,
+            mediaType,
+          },
+        }
+      }
+      const hash = computeBlobDagHash(bytes)
+      pendingBlobs.push(bytes)
+      return {
+        hash,
+        ref: {
+          profile: 'chronolog-blob-v2',
+          visibility: 'public',
+          hash,
+          bytes: bytes.byteLength,
+          mediaType,
+        },
+      }
+    }
+
     for (const [sub, ov] of this.#srcOverlay) {
       const mode = (ov.mode & 0o111) ? '100755' : '100644'
       const sha = gitObjectSha('blob', ov.bytes)
-      const hash = computeBlobDagHash(ov.bytes)
-      pendingBlobs.push(ov.bytes)
-      const ref: JsonValue = {
-        profile: 'chronolog-blob-v2',
-        visibility: 'public',
-        hash,
-        bytes: ov.bytes.byteLength,
-        mediaType: 'application/octet-stream',
-      }
-      merged.set(sub.slice(1), { mode, sha, ref, bytes: ov.bytes.byteLength })
+      const stored = storeBlob(ov.bytes, 'application/octet-stream')
+      merged.set(sub.slice(1), { mode, sha, ref: stored.ref, bytes: ov.bytes.byteLength })
     }
 
     // Build nested directory tree structure bottom-up
@@ -1259,16 +1342,8 @@ export class ChronologFs {
         format: SOURCE_TREE_FORMAT,
         entries: rawEntries.map(e => [e.name, e.mode, e.sha, e.ref]),
       }))
-      const treeHash = computeBlobDagHash(treeJson)
-      pendingBlobs.push(treeJson)
-      const ref: JsonValue = {
-        profile: 'chronolog-blob-v2',
-        visibility: 'public',
-        hash: treeHash,
-        bytes: treeJson.byteLength,
-        mediaType: SOURCE_TREE_MEDIA_TYPE,
-      }
-      return { sha: treeSha, hash: treeHash, bytes: treeJson.byteLength, ref }
+      const stored = storeBlob(treeJson, SOURCE_TREE_MEDIA_TYPE)
+      return { sha: treeSha, hash: stored.hash, bytes: treeJson.byteLength, ref: stored.ref }
     }
 
     const built = buildTree(root)

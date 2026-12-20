@@ -197,8 +197,18 @@ export const MAX_PENDING_PASSES = 64
  * machine run the pages it touched (`hotPages`, advice a replica that runs the next step prefetches
  * by; no claim key, output or read set commits to it: docs/LAZY_MEMORY.md, D).
  */
-export function claimContext(a: Pick<DerivationAnswer, 'readsRoot' | 'hotPagesRef'>): { readonly reads: string; readonly hotPages?: string } {
-  return { reads: a.readsRoot, ...(a.hotPagesRef !== undefined ? { hotPages: a.hotPagesRef } : {}) }
+export function claimContext(a: Pick<DerivationAnswer, 'readsRoot' | 'hotPagesRef' | 'outputContentRef' | 'readsContentRef'>): {
+  readonly reads: string
+  readonly hotPages?: string
+  readonly outputContentRef?: unknown
+  readonly readsContentRef?: unknown
+} {
+  return {
+    reads: a.readsRoot,
+    ...(a.hotPagesRef !== undefined ? { hotPages: a.hotPagesRef } : {}),
+    ...(a.outputContentRef !== undefined ? { outputContentRef: a.outputContentRef } : {}),
+    ...(a.readsContentRef !== undefined ? { readsContentRef: a.readsContentRef } : {}),
+  }
 }
 
 /**
@@ -212,8 +222,12 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
   for (const [key, { domain, answer: a, intentId }] of session.pendingAttestations) {
     if (session.derivationUses.has(domain)) continue
     session.pendingAttestations.delete(key)
-    const claimed = session.derivationClaims?.claims(a.keys.drvHash).some(c => c.signerHex === mine && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
-    if (claimed || !session.domainSpecs.has(domain)) continue
+    const spec = session.domainSpecs.get(domain)
+    if (spec === undefined) continue
+    const label = domainLabel(spec)
+    if (label !== 'public' && (a.outputContentRef === undefined || a.readsContentRef === undefined)) continue
+    const claimed = session.derivationClaims?.claims(a.keys.drvHash, label).some(c => c.signerHex === mine && c.runtime === a.profile && c.readsRoot === a.readsRoot && c.outputRoot === a.outputRoot) ?? false
+    if (claimed) continue
     let parts = byDomain.get(domain)
     if (parts === undefined) byDomain.set(domain, parts = [])
     parts.push(buildClaimPart({
@@ -228,8 +242,9 @@ export async function publishAttestations(session: LogSessionDerivationsAccess):
   // A build is a derivation too: its key, the program it gave, the build format
   for (const [key, { domain, programRef, format }] of session.pendingBuildClaims) {
     session.pendingBuildClaims.delete(key)
-    if (!session.domainSpecs.has(domain)) continue
-    if (session.derivationClaims?.claims(key).some(c => c.signerHex === mine && c.runtime === format && c.outputRoot === programRef) === true) continue
+    const spec = session.domainSpecs.get(domain)
+    if (spec === undefined || domainLabel(spec) !== 'public') continue
+    if (session.derivationClaims?.claims(key, 'public').some(c => c.signerHex === mine && c.runtime === format && c.outputRoot === programRef) === true) continue
     let parts = byDomain.get(domain)
     if (parts === undefined) byDomain.set(domain, parts = [])
     parts.push(buildClaimPart({ kind: 'execution', derivationHash: key, outputRoot: programRef, runtime: format }))

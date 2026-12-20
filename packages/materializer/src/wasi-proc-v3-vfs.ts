@@ -276,7 +276,7 @@ export async function prefetchVfsDrive(
   treeRoot: string,
   dirs: readonly string[],
   fetch: (hashes: readonly string[], options?: { readonly links?: false }) => Promise<unknown>,
-  partition: CasPartition = 'public',
+  partition: CasPartition | 'any' = 'public',
   limits: { readonly maxIndexNodes?: number; readonly maxDentries?: number } = {},
 ): Promise<void> {
   const maxIndexNodes = limits.maxIndexNodes ?? 64

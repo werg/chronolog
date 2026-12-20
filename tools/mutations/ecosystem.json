@@ -250,7 +250,7 @@
   {
     "id": "ecosystem-scratch-write-parent",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "const cas = parent.cas.createOverlay({ readThrough: true, compressWrites: false })",
+    "find": "const cas = parent.cas.createOverlay({\n        readThrough: true, compressWrites: usePersistentOverlay,\n        ...(usePersistentOverlay && { persistPrefix: options.casPrefix }),\n      })",
     "replace": "const cas = parent.cas",
     "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
     "test": "runs demand-paged WASI tool in a derivation with atomic vfs.applyFrom, local branch preview, and zero-exec trusting replica sync"

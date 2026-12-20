@@ -162,16 +162,16 @@
   {
     "id": "operations-branch-batch-not-abortable",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "    if (signal !== undefined) session.abortable.set(factId, signal)\n",
-    "replace": "",
+    "find": "if (signal) session.abortable.set(factId, signal)",
+    "replace": "if (signal && !scratch) session.abortable.set(factId, signal)",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
   },
   {
     "id": "operations-branch-abort-reported-as-fault",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "    } catch (error) {\n      // A run the abort stopped fails the fold: the batch rejects with the reason.\n      signal?.throwIfAborted()\n      throw error",
-    "replace": "    } catch (error) {\n      throw error",
+    "find": "    signal?.throwIfAborted()\n    throw error",
+    "replace": "    if (!scratch) signal?.throwIfAborted()\n    throw error",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
   },
@@ -185,9 +185,9 @@
   },
   {
     "id": "operations-branch-preview-not-abortable",
-    "source": "packages/peer-session/src/log-application.ts",
-    "find": "          ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),\n          ...(submission.signal !== undefined ? { signal: submission.signal } : {}),\n        })\n        return { outcomes: mapBranchOutcomes",
-    "replace": "          ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),\n        })\n        return { outcomes: mapBranchOutcomes",
+    "source": "packages/peer-session/src/local-branch.ts",
+    "find": "run(engine.simulate, submission)",
+    "replace": "run(parts => engine.simulate(parts), submission)",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port"
   },
@@ -218,15 +218,15 @@
   {
     "id": "operations-scratchpad-write-fresh-nonce",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "    const kept = key === null ? undefined : simulatedNonces.get(key)\n",
-    "replace": "    const kept = key === null || use === 'apply' ? undefined : simulatedNonces.get(key)\n",
+    "find": "key === null ? undefined : nonces?.get(key)",
+    "replace": "key === null || use === 'apply' ? undefined : nonces?.get(key)",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "a submit takes its identical simulation's nonce: the same fact, step id and state, two simulations agree, and so does the command typed next"
   },
   {
     "id": "operations-scratchpad-simulations-disagree",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "      if (outcomes.length > 0) keep()\n",
+    "find": "      nonces.set(key, nonce)\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "a submit takes its identical simulation's nonce: the same fact, step id and state, two simulations agree, and so does the command typed next"
@@ -234,7 +234,7 @@
   {
     "id": "operations-scratchpad-nonce-taken-twice",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "    if (kept !== undefined && use === 'apply') simulatedNonces.delete(key!)\n",
+    "find": "  if (use === 'apply' && key !== null) nonces?.delete(key)\n",
     "replace": "",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "a write that differs from the simulated one is a fresh fact and leaves it the simulation's nonce, and a repeated write is a fresh fact"
@@ -242,8 +242,8 @@
   {
     "id": "operations-scratchpad-nonce-keyed-on-time",
     "source": "packages/peer-session/src/log-session-branches.ts",
-    "find": "computeIntentId(declared(unsigned(undefined)))\n",
-    "replace": "String(nowMs)\n",
+    "find": "computeIntentId(core)",
+    "replace": "String(nowMs)",
     "suite": "packages/peer-session/src/log-branch.test.ts",
     "test": "a write that differs from the simulated one is a fresh fact and leaves it the simulation's nonce, and a repeated write is a fresh fact"
   },

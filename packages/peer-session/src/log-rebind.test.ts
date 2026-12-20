@@ -56,6 +56,18 @@ describe('rebinding a topic to another pinned program through the authority', ()
     return { host, genesis, owner, admin, writer, a }
   }
 
+  it.each(['single', 'batch'])('publishes the replacement initial state on a %s rebind', async mode => {
+    const { host, genesis, a } = await setup()
+    const module = await put(a.cas, 2)
+    const hash = await a.cas.put(utf8('replacement'), [], 'public')
+    const params = { topic: 'board', module, initialState: ['cas:sha256-' + hash] }
+    const result = mode === 'single' ? await a.session.rebindTopic(params)
+      : (await a.session.bindTopics([{ ...params, domain: 'board' }]))[0]
+    expect(result).toMatchObject({ ok: true, submitted: true })
+    expect(await host.holdsContent(genesis.logId, [hash])).toEqual({ held: [hash] })
+    expect(await a.session.query('board', 'board', null)).toEqual({ v: 2, size: 2 })
+  })
+
   it('keeps the state and initial state, runs the new program from its position, and is a no-op the second time', async () => {
     const { host, genesis, owner, a } = await setup()
     const before = a.session.getEngine('board').getTopicState('board')
@@ -266,7 +278,7 @@ describe('bind on a bound topic', () => {
     expect(reader.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
   })
 
-  it('bindTopics binds new topics in one authority fact, publishes what they name in one round, rebinds a bound one alone, and a refused fact refuses all it carries', async () => {
+  it('bindTopics publishes content together and groups binds and rebinds in one atomic authority fact', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const [owner, writer] = [createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board', 'notes', 'tags'] }] })
@@ -286,8 +298,10 @@ describe('bind on a bound topic', () => {
       { domain: 'board', topic: 'tags', module: v2, initialState: [{ v: 0, text: 'seed' }] },
     ])
     expect(results.map(r => r.ok)).toEqual([true, true, true])
-    // The two new bindings in one fact; the rebind in its own
-    expect(calls.get('submitAuthorityFact')).toBe(2)
+    expect(calls.get('submitAuthorityFact')).toBe(1)
+    const ids = results.map(result => 'factId' in result ? result.factId : undefined)
+    expect(ids[0]).toBeDefined()
+    expect(ids).toEqual([ids[0], ids[0], ids[0]])
     expect(calls.get('holdsContent') ?? 0).toBeLessThanOrEqual(2)
     expect(results[0]).toEqual(results[2])
     expect(a.session.bindings().map(b => b.topic).sort()).toEqual(['board', 'notes', 'tags'])

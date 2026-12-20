@@ -102,7 +102,8 @@ describe('Layer 3 — same-fact attestation isolation', () => {
         expect(extractClaimAssertions(written.fact)).toHaveLength(domain === 'public' ? 1 : 0)
       }
       expect(await writer.query('public', 'public', null)).toEqual({ exitCode: 0 })
-      expect(await writer.query('private', 'private', null)).toMatchObject({ refused: expect.stringContaining('DERIVE_PRIVATE_DOMAIN_UNSUPPORTED') })
+      // Private domains execute derivations locally into `'private'` CAS without emitting unsealed public claims
+      expect(await writer.query('private', 'private', null)).toEqual({ exitCode: 0 })
     } finally { sandbox.dispose() }
   })
 

@@ -15,7 +15,7 @@
  *    comes out identical without a pool, in process, on one worker and on two, with only the
  *    forgeries checked on the session thread when workers run.
  */
-import { afterAll, beforeAll, describe, expect, it } from 'vitest'
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import '@chronolog/materializer'
 import { createWorkerReducerHost, type ReducerSandbox, type ReducerWorkerEndpoint, type ToWorker, type WorkerReducerHost } from '@chronolog/materializer/reducer-host'
@@ -61,6 +61,10 @@ const settles = <T>(promise: Promise<T>, ms = 2_000): Promise<T | typeof STUCK> 
  * one labelled `hold` waits for `answerHeld`.
  */
 class ScriptedWorker {
+  readonly modules: string[] = []
+  compiled(moduleHash: string, module: WebAssembly.Module): void {
+    this.#toHost!({ t: 'wasm-continuation', moduleHash, module })
+  }
   readonly started: unknown[] = []
   readonly held: Extract<ToWorker, { t: 'compute' }>[] = []
   readonly invokes: Extract<ToWorker, { t: 'invoke' }>[] = []
@@ -85,7 +89,8 @@ class ScriptedWorker {
   readonly endpoint: ReducerWorkerEndpoint = {
     postMessage: raw => {
       const message = raw as ToWorker
-      if (message.t === 'compute') {
+      if (message.t === 'wasm-continuation') this.modules.push(message.moduleHash)
+      else if (message.t === 'compute') {
         this.started.push(message.input)
         if (this.hold) this.held.push(message)
         else queueMicrotask(() => { this.#answer(message) })
@@ -170,6 +175,25 @@ async function opened(host: WorkerReducerHost): Promise<ReducerSandbox> {
 }
 
 describe('one pool: scheduling', () => {
+  it('seeds new workers and shares a compiled module again after eviction', async () => {
+    const { host, workers } = scriptedHost({ maxWorkers: 1 })
+    const module = new WebAssembly.Module(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]))
+    host.useWasmContinuation('0', module)
+    await opened(host)
+    expect(workers[0]!.modules).toEqual(['0'])
+    for (let i = 0; i <= 8; i++) host.useWasmContinuation(String(i), module)
+    host.useWasmContinuation('0', module)
+    const worker = workers[0]!
+    worker.compiled('local', module)
+    expect(worker.modules).toEqual(['0', '1', '2', '3', '4', '5', '6', '7', '8', '0'])
+    expect(host.wasmContinuations.has('local')).toBe(true)
+    const send = vi.spyOn(worker.endpoint, 'postMessage').mockImplementationOnce(() => {
+      throw new DOMException('Cannot clone module', 'DataCloneError')
+    })
+    try { expect(() => host.useWasmContinuation('unshareable', module)).not.toThrow() }
+    finally { send.mockRestore() }
+  })
+
   it('caps active workers at hardwareConcurrency − 1, at least one, one on a phone; no spawn means in process', () => {
     expect(computePoolCap({ hardwareConcurrency: 8 })).toBe(7)
     expect(computePoolCap({ hardwareConcurrency: 1 })).toBe(1)

@@ -142,3 +142,25 @@ describe('page-log cold boot: checked shortcuts reach the state the full paths r
     }
   }, 120_000)
 })
+
+it('a sweep during a tree walk cannot leave a deleted root marked complete', async () => {
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['sum'] }] })
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const session = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  try {
+    await session.bootFromHost()
+    const leaf = await cas.put(utf8('leaf'), [], 'public')
+    const root = await cas.put(utf8('root'), [leaf], 'public')
+    const read = cas.getMany.bind(cas)
+    vi.spyOn(cas, 'getMany').mockImplementationOnce(async (...args) => {
+      const nodes = await read(...args)
+      expect(await cas.deleteNodes([root], 'public')).toBe(1)
+      return nodes
+    })
+    await session.fetchContent([root])
+    expect(await cas.get(root, 'public')).toBeNull()
+    await expect(session.fetchContent([root])).rejects.toThrow('CONTENT_MISSING')
+  } finally { await session.close() }
+})

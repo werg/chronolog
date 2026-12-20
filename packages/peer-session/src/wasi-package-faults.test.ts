@@ -319,7 +319,7 @@ describe('a run\'s package faults', () => {
     requests.length = 0
     const scratch = await reader.branch({ domain: 'os', follow: false, scratchpad: true })
     context.onTestFinished(() => scratch.close())
-    expect(await scratch.submit(submission)).toMatchObject({ accepted: true })
+    await expect(scratch.submit(submission)).resolves.toMatchObject({ accepted: true })
     expect(await scratch.query('tool', null)).toEqual(expected)
     // The image node by itself, not with every package it links
     expect(requests.filter(r => r.hashes.includes(image)).map(r => r.closure)).toEqual([false])

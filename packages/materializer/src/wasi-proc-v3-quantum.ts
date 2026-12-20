@@ -330,7 +330,7 @@ export async function putWasmContinuationProgram(
  */
 const readPrograms = new WeakMap<ContentAddressedStore, Map<string, WasmContinuationProgram>>()
 
-function readProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition): WasmContinuationProgram | undefined {
+function readProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition | 'any'): WasmContinuationProgram | undefined {
   const key = `${partition}:${programRef}`
   const programs = readPrograms.get(cas)
   const hit = programs?.get(key)
@@ -341,7 +341,7 @@ function readProgram(cas: ContentAddressedStore, programRef: string, partition: 
   return hit
 }
 
-function keepProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition, program: WasmContinuationProgram): WasmContinuationProgram {
+function keepProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition | 'any', program: WasmContinuationProgram): WasmContinuationProgram {
   let programs = readPrograms.get(cas)
   if (programs === undefined) readPrograms.set(cas, programs = new Map<string, WasmContinuationProgram>())
   programs.set(`${partition}:${programRef}`, program)
@@ -357,7 +357,7 @@ function keepProgram(cas: ContentAddressedStore, programRef: string, partition: 
 export async function warmWasiContinuationProgram(
   cas: ContentAddressedStore,
   programRef: string,
-  partition: CasPartition = 'public',
+  partition: CasPartition | 'any' = 'public',
 ): Promise<{ readonly moduleHash: string; readonly module: WebAssembly.Module } | null> {
   if (!CAS_REF_RE.test(programRef)) return null
   const manifestHash = parseCasRef(programRef)
@@ -370,7 +370,7 @@ export async function warmWasiContinuationProgram(
 async function readContinuationProgram(
   cas: ContentAddressedStore,
   programRef: string,
-  partition: CasPartition,
+  partition: CasPartition | 'any',
 ): Promise<WasmContinuationProgram> {
   return readProgram(cas, programRef, partition) ??
     keepProgram(cas, programRef, partition, await readStoredContinuationProgram(cas, programRef, partition))
@@ -379,7 +379,7 @@ async function readContinuationProgram(
 async function readStoredContinuationProgram(
   cas: ContentAddressedStore,
   programRef: string,
-  partition: CasPartition,
+  partition: CasPartition | 'any',
 ): Promise<WasmContinuationProgram> {
   const manifestHash = parseCasRef(programRef)
   const manifestNode = await cas.get(manifestHash, partition)
@@ -482,7 +482,7 @@ function continuationProfile(value: unknown): ContinuationProfile {
 }
 
 /** A stored side module build, read synchronously inside `dlopen`: a missing node interrupts the step, which runs again once it is fetched. */
-function storedSideBuild(cas: ContentAddressedStore, manifestHash: string, partition: CasPartition): WasmContinuationProgram {
+function storedSideBuild(cas: ContentAddressedStore, manifestHash: string, partition: CasPartition | 'any'): WasmContinuationProgram {
   const missing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
   const node = cas.getSync(manifestHash, partition) ?? missing(manifestHash)
   const parsed = continuationManifest(node)
@@ -514,7 +514,7 @@ export async function buildContinuationProgram(options: {
     const programRef = casRef(stored)
     let program: WasmContinuationProgram | undefined
     for (let tries = 0; program === undefined && tries < 8; tries++) {
-      try { program = await readContinuationProgram(cas, programRef, partition) } catch (error) {
+      try { program = await readContinuationProgram(cas, programRef, partition === 'public' ? 'public' : 'any') } catch (error) {
         if (!(error instanceof MissingDependencyError) || options.fetch === undefined) {
           if (error instanceof MissingDependencyError) throw error
           break
@@ -554,7 +554,7 @@ function buildSide(main: WasmContinuationProgram, side: SideModule, cas: Content
       // A stored build that does not parse, or is another build, is not taken: it never fails the
       // dlopen or stalls the step. Only a node this device has not fetched yet stops it.
       let taken: WasmContinuationProgram | undefined
-      try { taken = storedSideBuild(cas, stored, partition) } catch (error) { if (error instanceof MissingDependencyError) throw error }
+      try { taken = storedSideBuild(cas, stored, partition === 'public' ? 'public' : 'any') } catch (error) { if (error instanceof MissingDependencyError) throw error }
       if (taken !== undefined && isContinuationBuildOf(taken, side.hash, sideCompileOptions(main))) built = taken
     }
     if (built === undefined) {
@@ -587,7 +587,7 @@ function buildSide(main: WasmContinuationProgram, side: SideModule, cas: Content
  * of one restart per missing page. Bounded by the nodes a `memoryBytes` image can have; the first
  * missing node, in level order, is reported as the missing dependency.
  */
-async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string, memoryBytes: number, partition: CasPartition): Promise<void> {
+async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string, memoryBytes: number, partition: CasPartition | 'any'): Promise<void> {
   const pages = Math.ceil(memoryBytes / CHECKPOINT_PAGE_SIZE)
   const maxNodes = 2 * pages + 8
   const seen = new Set<string>([rootHash])
@@ -648,14 +648,15 @@ async function readMerkleMemory(
 ): Promise<Uint8Array> {
   const rootHash = parseCasRef(memoryRootRef)
   if (memoryBytes === 0) return new Uint8Array(0)
+  const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const cacheKey = `${partition}:${rootHash}:${memoryBytes}`
   const cached = getCachedMemoryImage(cas, cacheKey)
-  if (cached !== undefined && (await cas.get(rootHash, partition)) !== null) return cached
+  if (cached !== undefined && (await cas.get(rootHash, readPart)) !== null) return cached
   const release = cas.retainReads()
   try {
     // The previous image is also the base the next checkpoint is written over: while the run
     // holds its reads, its graph stays retained for writeDirtyMerkleMemory.
-    await hydrateMerkleMemory(cas, rootHash, memoryBytes, partition)
+    await hydrateMerkleMemory(cas, rootHash, memoryBytes, readPart)
     for (let attempt = 0; attempt < 256; attempt++) {
       try {
         const pf = new MerklePageFile({
@@ -670,7 +671,7 @@ async function readMerkleMemory(
         return image
       } catch (err) {
         if (err instanceof MissingDependencyError) {
-          const loaded = await cas.ensureLoaded(err.hash, partition)
+          const loaded = await cas.ensureLoaded(err.hash, readPart)
           if (!loaded) throw err
           continue
         }
@@ -721,11 +722,12 @@ function lazyMerkleMemory(
       }
     },
     fetch: async indices => {
+      const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
       await prefetchMerklePages(cas, rootHash, indices, {
         partition,
         fetch: async hashes => {
           // The store first, then the log for what it lacks, one request per tree level
-          const held = await cas.ensureLoadedMany(hashes, partition)
+          const held = await cas.ensureLoadedMany(hashes, readPart)
           const absent = hashes.filter((_, i) => !held[i])
           if (absent.length > 0 && fetchNodes !== undefined) await fetchNodes(absent)
         },
@@ -784,7 +786,7 @@ async function writeDirtyMerkleMemory(
         return { rootRef: casRef(pf.commit()), dirty }
       } catch (err) {
         if (err instanceof MissingDependencyError) {
-          const loaded = await cas.ensureLoaded(err.hash, partition)
+          const loaded = await cas.ensureLoaded(err.hash, partition === 'public' ? 'public' : 'any')
           if (!loaded) throw err
           continue
         }
@@ -839,7 +841,7 @@ interface QuantumVfsReads {
 
 interface QuantumVfs {
   readonly cas: ContentAddressedStore
-  readonly partition: CasPartition
+  readonly partition: CasPartition | 'any'
   readonly treeRoot: string | null
   readonly reads: QuantumVfsReads
 }
@@ -903,7 +905,7 @@ const emptyTmp = (): ProcTmp => ({ files: new Map(), dirs: new Map(), nextIno: T
 const tmpParent = (sub: string): string => sub.slice(0, sub.lastIndexOf('/')) || '/'
 
 /** The `/tmp` a checkpoint links, or null when the node is not one (`wasi:invalid_checkpoint`). Files stay in their blobs until read. */
-async function readProcTmp(cas: ContentAddressedStore, ref: string, partition: CasPartition, cap: number): Promise<ProcTmp | null> {
+async function readProcTmp(cas: ContentAddressedStore, ref: string, partition: CasPartition | 'any', cap: number): Promise<ProcTmp | null> {
   const hash = parseCasRef(ref)
   const node = await cas.get(hash, partition)
   if (node === null) throw new MissingDependencyError(hash, 'cas')
@@ -1354,10 +1356,12 @@ function buildQuantumWasiHost(init: {
     const key = canonicalJson([topic, query])
     const answer = init.queries.answers.get(key)
     if (answer === undefined) throw new PendingProcQueryError(topic, query)
-    reads.pure = false
-    if (!logSeen.has(key)) {
-      logSeen.add(key)
-      reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })
+    if (topic !== '$content') {
+      reads.pure = false
+      if (!logSeen.has(key)) {
+        logSeen.add(key)
+        reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })
+      }
     }
     if (answer.value !== undefined) {
       for (const h of contentResourceHashes([answer.value])) admittedCas.add(h)
@@ -1366,7 +1370,8 @@ function buildQuantumWasiHost(init: {
   }
   const chronologFs: ChronologFs | null = init.queries.allowed ? new ChronologFs({
     cas,
-    partition,
+    partition: partition === 'public' ? 'public' : 'any',
+    isPrivate: partition !== 'public',
     timeMs: init.timeMs,
     queriesLog: true,
     askTopic,
@@ -2998,6 +3003,7 @@ interface QuantumAttempts {
 
 export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
   const { cas, partition } = options
+  const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const treeRoot = wasiDriveRoot(options.context)
   const release = cas.retainReads({ wholeTrees: true })
   const hydrated = new Set<string>()
@@ -3006,7 +3012,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   try {
     for (let attempt = 0; attempt < 256; attempt++) {
       try {
-        return await runQuantum(options, { cas, partition, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, answers, attempts)
+        return await runQuantum(options, { cas, partition: readPart, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, answers, attempts)
       } catch (error) {
         if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); continue }
         // runQuantum fetched the pages already: run the quantum again from its checkpoint
@@ -3016,7 +3022,7 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
           answers.set(canonicalJson([error.topic, error.query]), await options.queryTopic(error.topic, error.query))
           continue
         }
-        if (!(error instanceof MissingDependencyError) || !await loadWasiFault(cas, error, partition, hydrated)) throw error
+        if (!(error instanceof MissingDependencyError) || !await loadWasiFault(cas, error, readPart, hydrated)) throw error
       }
     }
     throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
@@ -3055,7 +3061,7 @@ function procIdsInput(quantum: Record<string, unknown>): { procIds?: QuantumProc
 }
 
 /** A quantum's pipes between processes (`quantum.pipes`), its pipe scope, and a new process's `stdio`. */
-async function sharedPipeInputs(quantum: Record<string, unknown>, first: boolean, cas: ContentAddressedStore, partition: CasPartition): Promise<{ pipes?: SharedPipeState[]; pipeScope?: string; stdio?: SharedStdio[] }> {
+async function sharedPipeInputs(quantum: Record<string, unknown>, first: boolean, cas: ContentAddressedStore, partition: CasPartition | 'any'): Promise<{ pipes?: SharedPipeState[]; pipeScope?: string; stdio?: SharedStdio[] }> {
   const pipes: SharedPipeState[] = []
   for (const raw of Array.isArray(quantum.pipes) ? quantum.pipes.slice(0, 64) as unknown[] : []) {
     const p = raw as Record<string, unknown> | null
@@ -3102,6 +3108,7 @@ async function runQuantum(
   options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs, answers: ReadonlyMap<string, TopicAnswer>, attempts: QuantumAttempts,
 ): Promise<QuantumResult> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
+  const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const { reads } = vfs
   // Observe only reads made by the successful attempt, including the monotonic
   // clock saved in a suspended checkpoint and generated HTTP request ids.
@@ -3109,7 +3116,7 @@ async function runQuantum(
   // A child process of a sliced job runs its command's stoppable build, under the job's descriptor.
   const command = typeof quantum.command === 'string' ? options.commandBuild?.(quantum.command) : undefined
   if (typeof quantum.command === 'string' && command === undefined) return { output: { rejected: 'wasi:command_not_stoppable' }, reads }
-  const program = await readContinuationProgram(cas, command?.programRef ?? programRef, partition)
+  const program = await readContinuationProgram(cas, command?.programRef ?? programRef, readPart)
   if (command !== undefined && program.profile?.polls !== 'io+fuel') return { output: { rejected: 'wasi:command_not_stoppable' }, reads }
   // Before any step: a program over the descriptor's cap is never run, nor its refusal recorded.
   assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)
@@ -3147,7 +3154,7 @@ async function runQuantum(
 
   if (typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)) {
     const ckptHash = parseCasRef(quantum.checkpointRoot)
-    const ckptNode = await cas.get(ckptHash, partition)
+    const ckptNode = await cas.get(ckptHash, readPart)
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
     const ckpt = JSON.parse(decodeUtf8(ckptNode.bytes)) as Partial<StoredMerkleCheckpoint>
     const expectedFormat = ckpt.wasiStateRoot === undefined ? WASM_MERKLE_CHECKPOINT_FORMAT : WASM_LINKED_HOST_CHECKPOINT_FORMAT
@@ -3166,7 +3173,7 @@ async function runQuantum(
       prevCheckpointMemory = image
     }
     const stackHash = parseCasRef(ckpt.stackRoot)
-    const stackNode = await cas.get(stackHash, partition)
+    const stackNode = await cas.get(stackHash, readPart)
     if (stackNode === null) throw new MissingDependencyError(stackHash, 'cas')
     prevStepIndex = Number(BigInt(ckpt.index ?? '0'))
     if (typeof ckpt.cumulativeFuelUsed !== 'string' || !/^[0-9]{1,20}$/u.test(ckpt.cumulativeFuelUsed)) {
@@ -3181,7 +3188,7 @@ async function runQuantum(
       if (!ckptNode.links.includes(root)) return invalid
       let bytes: Uint8Array | null
       try {
-        bytes = await readBlobDag(cas, root, partition, { canonical: true, maxBytes: HOST_STATE_LIMITS.maxBytes })
+        bytes = await readBlobDag(cas, root, readPart, { canonical: true, maxBytes: HOST_STATE_LIMITS.maxBytes })
       } catch (error) {
         if (error instanceof CasMissingNodeError) return missingInTree(root)(error.hash)
         if (error instanceof Error && /^CAS_BLOB_(CANONICAL_INVALID|READ_LIMIT_EXCEEDED)$/u.test(error.message)) return invalid
@@ -3198,7 +3205,7 @@ async function runQuantum(
     }
     if (ckpt.tmpRoot !== undefined) {
       const restored = typeof ckpt.tmpRoot === 'string' && CAS_REF_RE.test(ckpt.tmpRoot)
-        ? await readProcTmp(cas, ckpt.tmpRoot, partition, options.descriptorMaxMemoryBytes) : null
+        ? await readProcTmp(cas, ckpt.tmpRoot, readPart, options.descriptorMaxMemoryBytes) : null
       if (restored === null) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
       prevTmp = restored
     }
@@ -3206,7 +3213,7 @@ async function runQuantum(
     if (ckpt.linkRoot !== undefined) {
       if (typeof ckpt.linkRoot !== 'string' || !CAS_REF_RE.test(ckpt.linkRoot)) return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
       const linkHash = parseCasRef(ckpt.linkRoot)
-      const linkNode = await cas.get(linkHash, partition)
+      const linkNode = await cas.get(linkHash, readPart)
       if (linkNode === null) throw new MissingDependencyError(linkHash, 'cas')
       let row: CborValue
       try {
@@ -3221,7 +3228,7 @@ async function runQuantum(
       }
       link = (row as CborValue[])[0] as Uint8Array
       for (const ref of refs as string[]) {
-        const side = await readContinuationProgram(cas, ref, partition)
+        const side = await readContinuationProgram(cas, ref, readPart)
         storedLibraries.set(side.sourceHash, side)
       }
     }
@@ -3312,7 +3319,7 @@ async function runQuantum(
         ...(nextTty !== undefined ? { tty: nextTty } : {}),
       },
       input: concatBytes(...extraStdin),
-      packages: new PackageMounts({ cas, partition, packages: options.packages ?? {}, pathInodes: true }),
+      packages: new PackageMounts({ cas, partition: readPart, packages: options.packages ?? {}, pathInodes: true }),
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: prevTmp ?? emptyTmp(),
       tmpCap: options.descriptorMaxMemoryBytes,
@@ -3321,7 +3328,7 @@ async function runQuantum(
       get intentId() { observed.intent = true; return options.intentId ?? '0'.repeat(64) },
       ...(program.profile?.polls === 'io+fuel' && options.commandBuild !== undefined ? { processes: options.commandBuild } : {}),
       childOutput: { stdout: concatBytes(...childOutput.stdout), stderr: concatBytes(...childOutput.stderr) },
-      ...await sharedPipeInputs(quantum, prevWasiState === undefined, cas, partition),
+      ...await sharedPipeInputs(quantum, prevWasiState === undefined, cas, readPart),
       ...procIdsInput(quantum),
     })
   }

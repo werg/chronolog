@@ -206,10 +206,11 @@ export function createWasiProcessRunner(options: WasiProcessRunnerOptions = {}):
     consume(utf8(params.intentId).byteLength)
     for (const arg of params.args) consume(utf8(arg).byteLength + 5)
     for (const [key, value] of Object.entries(params.env)) consume(utf8(`${key}=${value}`).byteLength + 5)
+    const readPartition: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
     const loadBlob = async (ref: string, label: string): Promise<Uint8Array> => {
       const hash = parseCasRef(ref)
       let bytes: Uint8Array | null
-      try { bytes = await readBlobDag(cas, hash, partition, { canonical: true, maxBytes: remaining }) } catch (error) {
+      try { bytes = await readBlobDag(cas, hash, readPartition, { canonical: true, maxBytes: remaining }) } catch (error) {
         if (error instanceof Error && error.message === 'CAS_BLOB_READ_LIMIT_EXCEEDED') throw new WasiProcessRejectedError('wasi:input_limit', 'WASI_PROCESS_INPUT_LIMIT', { cause: error })
         if (error instanceof Error && error.message === 'CAS_BLOB_CANONICAL_INVALID') throw new WasiProcessRejectedError('wasi:invalid_input', error.message, { cause: error })
         throw error
@@ -222,7 +223,7 @@ export function createWasiProcessRunner(options: WasiProcessRunnerOptions = {}):
     const stdin = Object.hasOwn(inputs, 'stdin') ? await loadBlob(inputs.stdin!, 'stdin') : new Uint8Array()
     const fileEntries: [string, Uint8Array][] = []
     if (Object.hasOwn(inputs, 'files')) {
-      const treeNode = await cas.get(parseCasRef(inputs.files!), partition)
+      const treeNode = await cas.get(parseCasRef(inputs.files!), readPartition)
       if (treeNode === null) throw new WasiProcessInputMissingError(parseCasRef(inputs.files!), 'files')
       consume(treeNode.bytes.byteLength)
       const { tree, canonicalTree } = (() => {
@@ -256,7 +257,7 @@ export function createWasiProcessRunner(options: WasiProcessRunnerOptions = {}):
         if (stagedRoots.has(hash)) continue
         stagedRoots.add(hash)
         try {
-          const graph = await readMerklePageGraph(cas, hash, partition, { maxBytes: remaining })
+          const graph = await readMerklePageGraph(cas, hash, readPartition, { maxBytes: remaining })
           consume(graph.bytes)
           for (const node of graph.nodes) executionCas.putSync(node.bytes, node.links, partition)
         } catch (error) {

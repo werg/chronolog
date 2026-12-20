@@ -1526,3 +1526,18 @@ it('reads sharedContent before touching per-log casStore in LogService.getConten
   expect(got.nodes.map(n => n.hash).sort()).toEqual([leafHash, rootHash].sort())
   expect(childCasGets).toBe(0)
 })
+
+it('a cached unsigned boot cannot backdate the next signed boot proof', async () => {
+  const identity = createLogIdentity()
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  const genesis = await createLog(host, { creator: identity, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const cached = await host.boot({ logId: genesis.logId })
+  const boot = vi.spyOn(host, 'boot').mockResolvedValueOnce({ ...cached, nowMs: Date.now() - 290_000 })
+  const session = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains })
+  try {
+    await session.bootFromHost({ authenticated: false })
+    await session.bootFromHost()
+    expect(boot).toHaveBeenCalledTimes(2)
+    expect(boot.mock.calls[1]![0].authProof!.issuedAtMs).toBeGreaterThan(Date.now() - 30_000)
+  } finally { await session.close() }
+})
