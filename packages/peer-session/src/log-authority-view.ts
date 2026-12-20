@@ -392,7 +392,8 @@ export class LogAuthorityView {
     }
     const latest = find(this.#latestRegisters())
     if (latest !== undefined) return latest
-    const snapshots = [...(this.#timeline?.snapshots.values() ?? [])]
+    const snapshots: AuthorityRegisters[] = []
+    for (const [, registers] of this.#timeline?.snapshots ?? []) snapshots.push(registers)
     for (let i = snapshots.length - 1; i >= 0; i--) {
       const b = find(snapshots[i]!)
       if (b !== undefined) return b
