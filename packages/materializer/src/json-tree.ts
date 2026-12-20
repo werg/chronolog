@@ -18,7 +18,8 @@ import { normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
  * Merkle definition (CRDT contract §4, `topic` hash). For a primitive `v`, `H(v) =
  * hashDomain('topic', cbor(v))`. For a container, `H(c) = hashDomain('topic', cbor(shallow(c)))`
  * where `shallow(c)` is the canonical JSON-CBOR of `c` (integers as CBOR integers, non-integer
- * numbers as `{ $f: text }`, keys sorted canonically) with every container child replaced by the
+ * numbers as `{ $f: text }`, an object whose only key is `$f` as `{ $f: [value] }`, keys sorted
+ * canonically) with every container child replaced by the
  * 32-byte CBOR byte string of its own hash. JSON never contains byte strings, so the encoding is
  * injective. A container whose children are all primitives hashes exactly as its canonical CBOR.
  * The canonical size is composable the same way: `|cbor(c)| = |cbor(shallow(c))| - 34·k + Σ|cbor(child)|`.
@@ -179,8 +180,12 @@ function containerDigest(value: Readonly<Record<string, JsonValue>> | readonly J
     shallow = (value as readonly JsonValue[]).map(child)
   } else {
     const rec = value as Readonly<Record<string, JsonValue>>
-    // The canonical encoder orders map keys itself.
-    shallow = new Map<CborMapKey, CborValue>(Object.keys(rec).map(k => [k, child(rec[k]!)] as const))
+    const keys = Object.keys(rec)
+    // An object whose only key is `$f` is escaped as `encodeCanonicalJsonCbor` writes it, so it never
+    // hashes as the number `{ $f: text }` stands for. The canonical encoder orders map keys itself.
+    shallow = keys.length === 1 && keys[0] === '$f'
+      ? new Map<CborMapKey, CborValue>([['$f', [child(rec.$f!)]]])
+      : new Map<CborMapKey, CborValue>(keys.map(k => [k, child(rec[k]!)] as const))
   }
   const encoded = encodeCanonicalCbor(shallow)
   const raw = hashDomainSync('topic', encoded)

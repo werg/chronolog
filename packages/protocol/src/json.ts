@@ -113,7 +113,12 @@ export function normalizeJsonValue(value: unknown, limits: JsonTraversalLimits =
   return visit(value, 0)
 }
 
-/** Encode a normalized JsonValue into deterministic CBOR (integers as bigint; non-integer floats as tagged canonical string map). */
+/**
+ * Encode a normalized JsonValue into deterministic CBOR: integers as bigint, a finite non-integer
+ * number as the one-entry map `{ $f: text }`, and an object whose only key is `$f` as
+ * `{ $f: [value] }`, so no object encodes as a number (the map's value is a string for a number,
+ * a one-item array for an object).
+ */
 export function jsonToCbor(value: JsonValue, limits: JsonTraversalLimits = {}): CborValue {
   const normalized = normalizeJsonValue(value, limits)
   const convert = (v: JsonValue): CborValue => {
@@ -124,8 +129,10 @@ export function jsonToCbor(value: JsonValue, limits: JsonTraversalLimits = {}): 
       return new Map<CborMapKey, CborValue>([['$f', JSON.stringify(v)]])
     }
     if (Array.isArray(v)) return v.map(convert)
-    const entries = Object.keys(v).sort().map(k => [k, convert((v as Readonly<Record<string, JsonValue>>)[k]!)] as const)
-    return new Map<CborMapKey, CborValue>(entries)
+    const keys = Object.keys(v).sort()
+    const rec = v as Readonly<Record<string, JsonValue>>
+    if (keys.length === 1 && keys[0] === '$f') return new Map<CborMapKey, CborValue>([['$f', [convert(rec.$f!)]]])
+    return new Map<CborMapKey, CborValue>(keys.map(k => [k, convert(rec[k]!)] as const))
   }
   return convert(normalized)
 }
@@ -139,8 +146,15 @@ export function cborToJson(value: CborValue, limits: JsonTraversalLimits = {}): 
     }
     if (Array.isArray(v)) return v.map(convert)
     if (v instanceof Map) {
-      if (v.size === 1 && v.has('$f') && typeof v.get('$f') === 'string') {
-        const raw = v.get('$f') as string
+      if (v.size === 1 && v.has('$f')) {
+        const raw = (v as ReadonlyMap<CborMapKey, CborValue>).get('$f')
+        if (Array.isArray(raw)) {
+          protocolInvariant(raw.length === 1, 'SCHEMA_INVALID', 'Invalid $f object encoding')
+          const out: Record<string, JsonValue> = {}
+          defineOwnProp(out, '$f', convert(raw[0] as CborValue))
+          return out
+        }
+        protocolInvariant(typeof raw === 'string', 'SCHEMA_INVALID', 'Invalid float encoding')
         const parsed = Number(raw)
         protocolInvariant(Number.isFinite(parsed) && !Number.isSafeInteger(parsed) && JSON.stringify(parsed) === raw, 'SCHEMA_INVALID', 'Invalid float encoding')
         return parsed

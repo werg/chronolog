@@ -118,6 +118,16 @@ describe('json-tree Merkle digests', () => {
     }
   })
 
+  it('never hash an object as a number: an object whose only key is $f is escaped as the codec writes it', () => {
+    expect(jsonDigest({ $f: '1.5' }).hash).not.toBe(jsonDigest(1.5).hash)
+    expect(jsonDigest({ v: { $f: '1.5' } }).hash).not.toBe(jsonDigest({ v: 1.5 }).hash)
+    for (const v of [{ $f: '1.5' }, { $f: { a: [1, 2.5] } }, { $f: [0.5] }, { $f: 'x', y: 1 }] as JsonValue[]) {
+      expect(jsonDigest(v).bytes).toBe(encodeCanonicalJsonCbor(v).length)
+    }
+    // A container whose children are all primitives hashes exactly as its canonical CBOR
+    expect(jsonDigest({ $f: '1.5' }).hash).toBe(bytesToHex(hashDomainSync('topic', encodeCanonicalJsonCbor({ $f: '1.5' }))))
+  })
+
   it('depend on content only: shared subtrees, copies and key order hash identically', () => {
     const { shared, copied } = sharedVariant()
     expect(jsonDigest(shared)).toEqual(jsonDigest(copied))

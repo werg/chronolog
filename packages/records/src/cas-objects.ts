@@ -287,6 +287,9 @@ function unknownToCbor(value: unknown, depth = 0): CborValue {
   if (typeof value === 'object') {
     const rec = value as Record<string, unknown>
     const map = new Map<CborMapKey, CborValue>()
+    const keys = Object.keys(rec).filter(k => rec[k] !== undefined)
+    // `{ $f: text }` is a number: an object whose only key is `$f` is written `{ $f: [value] }`
+    if (keys.length === 1 && keys[0] === '$f') return new Map<CborMapKey, CborValue>([['$f', [unknownToCbor(rec.$f, depth + 1)]]])
     for (const k of Object.keys(rec).sort()) {
       const v = rec[k]
       if (v !== undefined) map.set(k, unknownToCbor(v, depth + 1))
@@ -307,10 +310,18 @@ function cborToUnknown(value: CborValue): unknown {
   if (value instanceof Uint8Array) return value.slice()
   if (Array.isArray(value)) return value.map(cborToUnknown)
   if (value instanceof Map) {
-    if (value.size === 1 && value.has('$f') && typeof value.get('$f') === 'string') {
-      const n = Number(value.get('$f'))
-      if (!Number.isFinite(n)) throw new Error('CAS_OBJECT_NON_FINITE_NUMBER')
-      return n
+    if (value.size === 1 && value.has('$f')) {
+      const raw = (value as ReadonlyMap<CborMapKey, CborValue>).get('$f')
+      if (typeof raw === 'string') {
+        const n = Number(raw)
+        if (!Number.isFinite(n)) throw new Error('CAS_OBJECT_NON_FINITE_NUMBER')
+        if (Number.isSafeInteger(n) || JSON.stringify(n) !== raw) throw new Error('CAS_OBJECT_FLOAT_INVALID')
+        return n
+      }
+      if (Array.isArray(raw)) {
+        if (raw.length !== 1) throw new Error('CAS_OBJECT_FLOAT_INVALID')
+        return { $f: cborToUnknown(raw[0] as CborValue) }
+      }
     }
     return Object.fromEntries([...value as ReadonlyMap<CborMapKey, CborValue>].map(([k, v]) => {
       if (typeof k !== 'string') throw new Error('CAS_OBJECT_KEY_INVALID')

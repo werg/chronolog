@@ -1,9 +1,28 @@
 import { describe, expect, it } from 'vitest'
-import { JSON_MAX_VALUES, normalizeJsonValue } from './json.js'
+import { assertCanonicalCbor, bytesToHex, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor } from '@chronolog/canonical'
+import { cborToJson, encodeCanonicalJsonCbor, JSON_MAX_VALUES, jsonToCbor, normalizeJsonValue } from './json.js'
 import { CONTROL_TOPICS, DEFAULT_GENESIS_LIMITS, isControlTopic } from './reducers.js'
 
 /** Bounded JSON values and the control topics (carried over from the deleted v2 codec suite). */
 describe('JSON values and control topics', () => {
+  it('never encodes an object as a number: an object whose only key is $f is escaped', () => {
+    const hex = (v: Parameters<typeof encodeCanonicalJsonCbor>[0]) => bytesToHex(encodeCanonicalJsonCbor(v))
+    // The number 1.5 and the object {"$f":"1.5"} were the same bytes (and the object decoded as 1.5)
+    expect(hex({ $f: '1.5' })).not.toBe(hex(1.5))
+    expect(hex({ v: { $f: '1.5' } })).not.toBe(hex({ v: 1.5 }))
+    for (const value of [1.5, { $f: '1.5' }, { $f: 2 }, { $f: { $f: '0.25' } }, { $f: [0.5] }, { $f: '1.5', other: 1 }, [{ $f: null }, 2.75]]) {
+      const bytes = encodeCanonicalJsonCbor(value)
+      expect(cborToJson(assertCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS))).toEqual(value)
+    }
+    // Floats keep their encoding; a two-key object with $f is an ordinary map
+    expect(hex(1.5)).toBe(bytesToHex(encodeCanonicalCbor(new Map([['$f', '1.5']]))))
+    expect(jsonToCbor({ $f: '1.5', other: 1 })).toEqual(new Map<string, unknown>([['$f', '1.5'], ['other', 1n]]))
+    // The nearest malformed forms are refused rather than read as a number or an object
+    expect(() => cborToJson(new Map([['$f', ['a', 'b']]]))).toThrow('Invalid $f object encoding')
+    expect(() => cborToJson(new Map([['$f', 2n]]))).toThrow('Invalid float encoding')
+    expect(() => cborToJson(new Map([['$f', '2']]))).toThrow('Invalid float encoding')
+  })
+
   it('rejects non-JSON / non-finite / -0 values cleanly', () => {
     expect(normalizeJsonValue(-0)).toBe(0)
     expect(() => normalizeJsonValue(Number.NaN)).toThrow()

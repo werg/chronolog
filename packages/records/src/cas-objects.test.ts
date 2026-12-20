@@ -290,3 +290,23 @@ describe('blob DAG index (per-leaf verification)', () => {
     expect(() => verifyBlobDagIndex(small.hash, 10, [index.nodes[0]!])).toThrow('CAS_BLOB_INDEX_INVALID')
   })
 })
+
+describe('derivation params codec', () => {
+  it('never reads an object as a number: an object whose only key is $f round-trips and differs from the float', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const program = await putBlobDag(cas, Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0))
+    const put = (params: Record<string, unknown>) => putDerivationNode(cas, {
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(program.hash), inputs: [], params,
+      limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
+    })
+    const asObject = await put({ v: { $f: '1.5' } })
+    const asNumber = await put({ v: 1.5 })
+    // These were one node: the object {"$f":"1.5"} encoded as, and decoded to, the number 1.5
+    expect(asObject.hash).not.toBe(asNumber.hash)
+    expect(decodeDerivationNode((await cas.get(asObject.hash))!.bytes).params).toEqual({ v: { $f: '1.5' } })
+    expect(decodeDerivationNode((await cas.get(asNumber.hash))!.bytes).params).toEqual({ v: 1.5 })
+    for (const params of [{ v: { $f: 2 } }, { v: { $f: { $f: 0.25 } } }, { v: { $f: 'x', w: 1 } }]) {
+      expect(decodeDerivationNode((await cas.get((await put(params)).hash))!.bytes).params).toEqual(params)
+    }
+  })
+})
