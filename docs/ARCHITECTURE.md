@@ -244,7 +244,7 @@ See [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md) for the threat ass
 
 ### Blind hosting
 
-On `privateLog: true`, the control topics (`CONTROL_TOPICS`: `$reducers`, `$admission`, `$keys`, `$publications`, `$builders`) change only through `public` operations, which read only `$*` topics and public CAS; application topics change only through encrypted operations. An untrusted edge server calls `replayBlindHostControl()` from `@chronolog/peer-session/kernel` with zero decryption keys and derives the same control state, `publicPartition` roots, per-group `mailboxVerifyKeys`, `executionState`, `admissionSchedule` and reachable public CAS set as every full replica, using the same control-plane derivation.
+A page log's service is an ordinary participant that holds only the `public` label (`LogService.heldLabels`). It folds public domains exactly as every replica does and stores, sequences and serves a private domain's facts as encrypted envelopes it holds no key for. The flow rule (`flowRulePermitsRead` in `@chronolog/kernel`) lets a fold in label `L` read only `public` and `L`, so the service's public folds match every member's. There is no separate blind-host mode or control replay.
 
 ### Snapshots, views and signals
 
