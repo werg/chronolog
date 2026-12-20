@@ -12,11 +12,6 @@ pnpm tsx bench/pagelog.bench.ts              # crypto, service time per submit c
 pnpm tsx bench/vm.bench.ts                   # cost breakdown of one QuickJS reducer call
 pnpm tsx bench/replay-ci.mjs memory 128 5    # a late-authored fact: time to a query that includes it
 node --import tsx bench/ordered-replay.mjs   # the same, appended vs authored halfway
-
-pnpm tsx bench/content.bench.ts              # blob/content pull: 1 and 16 MiB, 0 and 50 ms RTT
-pnpm tsx bench/coldopen.bench.ts --sizes 400,2000,5000 --json bench/results/coldopen-after.json
-pnpm tsx bench/coldopen.bench.ts --sizes 2000 --stores memory --scenarios reopen --reps 1 --profile /tmp/prof
-pnpm tsx bench/admission.bench.ts --sizes 1,10,30,60,120  # control-op cost as the roster grows
 pnpm tsx bench/page-load.bench.ts --facts 2400 --gap 300 --json out.json [--profile dir]  # page load phases
 pnpm tsx bench/worker-memory.bench.ts        # RSS of a worker with QuickJS + SQLite-wasm loaded
 ```

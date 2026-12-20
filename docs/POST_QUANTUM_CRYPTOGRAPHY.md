@@ -32,11 +32,11 @@ application recipient suite. External standards adapters are explicitly separate
 
 | Surface | Current application construction | Main implementation |
 | --- | --- | --- |
-| Device and agent identity; operation, fork origin, record, checkpoint and attestation signatures | ML-DSA-65, checked by one protocol verification rule | `packages/protocol/src/primitives.ts`, `packages/protocol/src/v2.ts`, `packages/protocol/src/branches.ts`, `packages/authority/src/` |
+| Device and agent identity; operation, fork origin, record, checkpoint and attestation signatures | ML-DSA-65, checked by one protocol verification rule | `packages/protocol/src/primitives.ts`, `packages/kernel/src/codec.ts`, `packages/authority/src/` |
 | Reducer verification and authority policies | `chronolog:crypto` `crypto@5`, `verifyMLDSA65`; signed messages retain their protocol domain and canonical encoding | `packages/materializer/src/quickjs-sandbox.ts`, `packages/materializer/src/std/` |
 | Ephemeral signals and anonymous-envelope mailbox membership | ML-DSA-65 | `packages/peer-session/src/log-signals.ts`, `packages/crypto/src/signatures.ts` |
-| Flat recipient lockboxes, selective sealing and recovery-share transport | ML-KEM-768 with the existing domain-bound HPKE key schedule and AES-256-GCM | `packages/crypto/src/mlkem.ts`, `packages/crypto/src/hpke.ts`, `packages/peer-session/src/social-recovery.ts` |
-| Key-Tagged TreeKEM | ML-KEM-768 copath and recipient boxes | `packages/crypto/src/keytree.ts`, `packages/peer-session/src/key-groups.ts` |
+| Flat recipient lockboxes, selective sealing and recovery-share transport | ML-KEM-768 with the existing domain-bound HPKE key schedule and AES-256-GCM | `packages/crypto/src/mlkem.ts`, `packages/crypto/src/hpke.ts`, `packages/peer-session/src/log-recovery.ts` |
+| Key-Tagged TreeKEM | ML-KEM-768 copath and recipient boxes | `packages/crypto/src/keytree.ts`, `packages/materializer/src/std/programs/groups.mjs` |
 | Operation envelopes and content encryption | HKDF-SHA256 and AES-256-GCM; authenticated log/group/epoch scope | `packages/crypto/src/epoch.ts`, `packages/peer-session/src/` |
 | Merkle/CAS identities, commitments and HMAC | Existing SHA-256/HMAC-SHA256 constructions | `packages/protocol/src/primitives.ts`, `packages/records/src/`, `packages/crypto/src/signatures.ts` |
 | Browser/native device retention and hosted wrap keys | Retained ML-DSA and ML-KEM-768 secret material, handled by the device API | `packages/peer-session/src/device.ts`, `packages/peer-session/src/browser-device.ts`, `packages/peer-session/src/native.ts`, `packages/peer-session/src/wrap-keys.ts` |
