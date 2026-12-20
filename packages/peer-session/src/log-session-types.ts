@@ -355,6 +355,12 @@ export type SubmitEntryResult =
    */
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
   /**
+   * Sealed under a key-group epoch a reader's `until` passed before the fact's author time
+   * (`epochReaderExpired`): the author's session keeps it queued, starts the next epoch and sends it
+   * again under the new key.
+   */
+  | { readonly ok: false; readonly code: 'EPOCH_EXPIRED'; readonly group: string; readonly epoch: number; readonly reason: string }
+  /**
    * Past the log's guest limits in the window of its author time (log-guest-quota.ts), as every
    * replica counts them: refused for good. The author's session writes it again in a later window.
    */

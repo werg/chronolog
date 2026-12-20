@@ -2032,6 +2032,8 @@ interface PendingJoin {
 export interface GroupEpochRegister {
   currentEpoch: number
   minWriteEpoch: number
+  /** The authority time of the fact that started the current epoch (`epochReaderExpired` counts expiries from it). */
+  startedMs: number
   readonly commitments: Map<number, string>
   /** Pseudonym hashes of each epoch: the only keys hidden-author envelopes verify under. */
   readonly pseudonyms: Map<number, ReadonlySet<string>>
@@ -2874,9 +2876,13 @@ export function membersOf(genesis: AuthorityGenesis, regs: AuthorityRegisters, a
   return out
 }
 
-/** Whether `principalHex` holds key group `group`'s keys: `read` on `keys:<group>`. */
-export function groupAdmits(genesis: AuthorityGenesis, regs: AuthorityRegisters, group: string, principalHex: string): boolean {
-  return capable(genesis, regs, principalHex, 'read', `keys:${group}`)
+/**
+ * Whether `principalHex` holds key group `group`'s keys (`read` on `keys:<group>`) at authority time
+ * `at`, the registers' own time by default. A device keying now passes its clock, so a reader whose
+ * `until` passed on a quiet log is not sealed into the next epoch.
+ */
+export function groupAdmits(genesis: AuthorityGenesis, regs: AuthorityRegisters, group: string, principalHex: string, at: number = regs.timeMs): boolean {
+  return capable(genesis, regs, principalHex, 'read', `keys:${group}`, at)
 }
 
 /** The account a device counts for under a quorum: `account:<id>`, or `pk:<device>` for a device without one. */
@@ -3093,7 +3099,7 @@ export class AuthorityRegisters {
     this.timeMs = src.timeMs
     this.groups = new Map()
     for (const [k, v] of src.groups) {
-      this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
+      this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, startedMs: v.startedMs, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
     }
     this.imports = cloneMap(src.imports)
     this.badNotices = cloneMap(src.badNotices)
@@ -3707,6 +3713,52 @@ function namesAccount(state: AuthorityState, device: string, at: number): boolea
   return false
 }
 
+/** Per register snapshot and group: the first expiry after its current epoch started that took a reader's key read away. */
+const EPOCH_EXPIRIES = new WeakMap<AuthorityRegisters, Map<string, number>>()
+
+/**
+ * Whether content authored at `t` under `group`'s epoch `epoch` reaches a reader whose read on the
+ * group's keys expired before `t`. `regs` are the registers in force at `t`, and `stateOf` gives
+ * their authority state (built only when an expiry lies in range). Only the current epoch is judged (an older one is past `minWriteEpoch`, a newer
+ * one started after `t`): it expired when some device that could read the keys when it started
+ * cannot after a grant's or a membership's `until` that came since, however quiet the log was
+ * meanwhile. Revocations mark the group stale instead (`staleGroups`). A writer starts the next
+ * epoch first (any writer may, `group_epoch`), so content sealed under an expired epoch comes only
+ * from a stale client: the service and peers refuse it (`EPOCH_EXPIRED`) and the writer rewraps it.
+ * Costs a search of the sorted expiries unless one lies in range; the roster check is memoized.
+ */
+export function epochReaderExpired(stateOf: () => AuthorityState, regs: AuthorityRegisters, group: string, epoch: number, t: number): boolean {
+  const g = regs.groups.get(group)
+  if (g === undefined || g.currentEpoch !== epoch) return false
+  const expiries = indexesOf(regs).expiries
+  if (!expiryPassed(expiries, g.startedMs, t)) return false
+  let perGroup = EPOCH_EXPIRIES.get(regs)
+  if (perGroup === undefined) EPOCH_EXPIRIES.set(regs, perGroup = new Map())
+  let first = perGroup.get(group)
+  if (first === undefined) {
+    first = Number.POSITIVE_INFINITY
+    const state = stateOf()
+    const target = `keys:${group}`
+    const readers = [...authorityPrincipals(regs)].map(deviceSubjectOf).filter(s => canOn(state, s, 'read', target, g.startedMs))
+    let lo = 0
+    let hi = expiries.length
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1
+      if (expiries[mid]! < g.startedMs) lo = mid + 1
+      else hi = mid
+    }
+    for (let i = lo; i < expiries.length && readers.length > 0; i++) {
+      const u = expiries[i]!
+      if (readers.some(s => !canOn(state, s, 'read', target, u + 1))) {
+        first = u
+        break
+      }
+    }
+    perGroup.set(group, first)
+  }
+  return t > first
+}
+
 /** Whether some expiry `u` in sorted `expiries` passed between authority times `from` and `to`: `from <= u < to`. */
 function expiryPassed(expiries: readonly number[], from: number, to: number): boolean {
   if (from >= to) return false
@@ -4215,10 +4267,13 @@ export function applyAuthorityFact(
           break
         }
         case 'group_epoch': {
-          // A group a removed device still reads (stale) may be rekeyed by any writer it holds too:
-          // a group only writers hold would otherwise keep writing to the removed one
+          // A group a removed device still reads (stale), or whose current epoch a reader's expiry
+          // passed (`epochReaderExpired`), may be rekeyed by any writer it holds too: a group only
+          // writers hold would otherwise keep writing to the removed or expired one
           const target = `keys:${a.group}`
-          const healing = next.staleGroups.has(a.group) && holds('write', target)
+          const head = regs.groups.get(a.group)
+          const healing = (next.staleGroups.has(a.group) || (head !== undefined && !rotated.has(a.group) && epochReaderExpired(() => before, regs, a.group, head.currentEpoch, at))) &&
+            holds('write', target)
           if (!holds('courier', target) && !healing) return reject('AUTHORITY_UNAUTHORIZED', `starting an epoch of ${a.group} needs courier on ${target} (or write, for a stale group)`)
           // Whoever starts an epoch knows its key: only a holder of the group's keys
           if (!canOn(state, me, 'read', target, at)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
@@ -4235,12 +4290,14 @@ export function applyAuthorityFact(
             next.groups.set(a.group, {
               currentEpoch: a.epoch,
               minWriteEpoch: a.epoch,
+              startedMs: at,
               commitments: new Map([[a.epoch, a.keyCommitment]]),
               pseudonyms: new Map([[a.epoch, new Set(a.pseudonyms)]]),
             })
           } else {
             g.currentEpoch = a.epoch
             g.minWriteEpoch = a.epoch
+            g.startedMs = at
             g.commitments.set(a.epoch, a.keyCommitment)
             g.pseudonyms.set(a.epoch, new Set(a.pseudonyms))
           }

@@ -12,7 +12,9 @@ import {
   signHostRequest,
   signJoinAttestation,
   activateForeignImport,
+  admitAs,
   admitPrincipal,
+  deviceSubjectOf,
   createAuthorityFact,
   createLog,
   removeMemberAndRotateGroup,
@@ -434,6 +436,68 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     await aliceSession.syncWithHost()
     const aliceNotes = aliceSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
     expect(aliceNotes.map(n => n.text)).toEqual(['bob-offline-1', 'bob-offline-2'])
+  })
+
+  it('3b. A reader whose grant expired on a quiet page gets nothing written after it: the service refuses the epoch it held, and the queued write goes out under the next', async () => {
+    const host = new LogService({ now: clock.now })
+    const alice = createLogIdentity({ accountId: 'acct:alice' })
+    const dana = createLogIdentity({ accountId: 'acct:dana' })
+    const groupId = bytesToHex(sha256Sync(utf8('group:expiring-reader')))
+    const epoch1Key = generateEpochKey()
+    const epoch2Key = generateEpochKey()
+    const notesProg = createNotesProgram()
+    const genesis = await createLog(host, {
+      creator: alice,
+      domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
+      initialGroups: [groupEpoch(groupId, epoch1Key)],
+    })
+    // Dana reads through `until`; no authority fact follows it
+    const until = 20_000
+    clock.set(1_000)
+    expect((await host.submitAuthorityFact(genesis.logId, createAuthorityFact({
+      logId: genesis.logId, author: alice, authorTimeMs: 1_000,
+      assertions: [...admitAs(dana.publicKeyHex, null), { relation: 'grant', subject: deviceSubjectOf(dana.publicKeyHex), role: 'reader', target: 'page', untilMs: until }],
+    }))).ok).toBe(true)
+    const aliceSession = new LogSession({
+      now: clock.now,
+      logId: genesis.logId,
+      identity: alice,
+      host,
+      domains: genesis.domains,
+      programs: [notesProg],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: notesProg.hash, initialState: [] }],
+    })
+    aliceSession.setGroupKey(groupId, 1, epoch1Key)
+    clock.set(2_000)
+    await aliceSession.syncWithHost()
+
+    // Through the expiry epoch 1 takes content (Dana may read it)
+    clock.set(until)
+    await aliceSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'readable' }, authorTimeMs: until })
+    expect((await aliceSession.syncWithHost()).pushedCount).toBe(1)
+
+    // Past it, a client that did not start the next epoch first is refused, and its write stays queued
+    clock.set(until + 1_000)
+    await aliceSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after' }, authorTimeMs: until + 1_000 })
+    const stale = await aliceSession.syncWithHost()
+    expect(stale.pushedCount).toBe(0)
+    expect(stale.rejected.map(r => r.code)).toContain('EPOCH_EXPIRED')
+    expect(aliceSession.pendingCount).toBe(1)
+
+    // The writer starts epoch 2 sealed to the readers it has now (Dana is none), and the same fact goes out under it
+    clock.set(until + 2_000)
+    const aliceLb2 = await sealGroupLockbox({
+      logId: genesis.logId, group: groupId, epoch: 2, epochKey: epoch2Key,
+      recipientPublicKeyHex: alice.publicKeyHex, recipientWrapPublicKey: alice.wrapPublicKey,
+    })
+    await rotateGroupEpoch(host, genesis.logId, { rotator: alice, next: groupEpoch(groupId, epoch2Key, 2), newLockboxes: [aliceLb2], authorTimeMs: until + 2_000 })
+    aliceSession.setGroupKey(groupId, 2, epoch2Key)
+    const fresh = await aliceSession.syncWithHost()
+    expect(fresh.rejected).toEqual([])
+    expect(fresh.pushedCount).toBe(1)
+    expect(aliceSession.pendingCount).toBe(0)
+    const notes = aliceSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
+    expect(notes.map(n => n.text)).toEqual(['readable', 'after'])
   })
 
   // =========================================================================

@@ -28,7 +28,7 @@ import {
 export const AUTHORITY_INDEX_DOMAIN = 'authority:caps'
 
 /** The derivation function an authority index root is the output of (its entry layout). */
-export const AUTHORITY_INDEX_FUNCTION = 'chronolog/datalog/authority-index/v6'
+export const AUTHORITY_INDEX_FUNCTION = 'chronolog/datalog/authority-index/v7'
 
 /** The index key of a group epoch's on-log keys (`proveGroupEpoch`). */
 export function groupEpochLookupKey(group: string, epoch: number): Uint8Array {
@@ -43,7 +43,7 @@ export function subjectCapLookupKey(subject: string, cap: string, target: string
 
 /**
  * One register row: `m` a map entry, `s` a set member, `v` a scalar field, `g` a key group's head
- * (`currentEpoch`, `minWriteEpoch`), `e` one epoch of a group (its key commitment and pseudonyms,
+ * (`currentEpoch`, `minWriteEpoch`, `startedMs`), `e` one epoch of a group (its key commitment and pseudonyms,
  * null when it lists none), `d` one entry of an import's delegation view cut
  * longer holds) and `p` one change staged for an import's next cut (`{ set }` or `{ removed }`).
  * An import's `m` row holds the rest of it. `value` undefined: the row is gone.
@@ -89,8 +89,8 @@ const NO_GROUPS: ReadonlyMap<string, GroupEpochRegister> = new Map()
 function groupRows(prev: ReadonlyMap<string, GroupEpochRegister>, next: ReadonlyMap<string, GroupEpochRegister>, out: RegisterRow[]): void {
   for (const [group, g] of next) {
     const p = prev.get(group)
-    if (p === undefined || p.currentEpoch !== g.currentEpoch || p.minWriteEpoch !== g.minWriteEpoch) {
-      out.push({ kind: 'g', field: 'groups', key: group, value: { currentEpoch: g.currentEpoch, minWriteEpoch: g.minWriteEpoch } })
+    if (p === undefined || p.currentEpoch !== g.currentEpoch || p.minWriteEpoch !== g.minWriteEpoch || p.startedMs !== g.startedMs) {
+      out.push({ kind: 'g', field: 'groups', key: group, value: { currentEpoch: g.currentEpoch, minWriteEpoch: g.minWriteEpoch, startedMs: g.startedMs } })
     }
     for (const [epoch, keyCommitment] of g.commitments) {
       const pseudonyms = g.pseudonyms.get(epoch)
@@ -311,7 +311,7 @@ export function registersFromRows(rows: Iterable<StoredRegisterRow>): AuthorityR
   const group = (name: string): GroupEpochRegister => {
     let g = groups.get(name)
     if (g === undefined) {
-      g = { currentEpoch: 0, minWriteEpoch: 1, commitments: new Map(), pseudonyms: new Map() }
+      g = { currentEpoch: 0, minWriteEpoch: 1, startedMs: 0, commitments: new Map(), pseudonyms: new Map() }
       groups.set(name, g)
     }
     return g
@@ -327,9 +327,10 @@ export function registersFromRows(rows: Iterable<StoredRegisterRow>): AuthorityR
         break
       case 'g': {
         const g = group(row.key!)
-        const head = row.value as { currentEpoch: number; minWriteEpoch: number }
+        const head = row.value as { currentEpoch: number; minWriteEpoch: number; startedMs: number }
         g.currentEpoch = head.currentEpoch
         g.minWriteEpoch = head.minWriteEpoch
+        g.startedMs = head.startedMs
         break
       }
       case 'e':

@@ -558,5 +558,53 @@
     "replace": "",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "refuses two domains marked default, at creation and when a service opens a hand-built genesis"
+  },
+  {
+    "id": "authority-epoch-reader-expiry-ignored",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  return t > first\n",
+    "replace": "  return false\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "on a quiet log, content sealed under the epoch an expired reader held is refused from its expiry on, and any writer starts the next epoch without it"
+  },
+  {
+    "id": "authority-expired-epoch-not-healable",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "(next.staleGroups.has(a.group) || (head !== undefined && !rotated.has(a.group) && epochReaderExpired(() => before, regs, a.group, head.currentEpoch, at)))",
+    "replace": "next.staleGroups.has(a.group)",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "on a quiet log, content sealed under the epoch an expired reader held is refused from its expiry on, and any writer starts the next epoch without it"
+  },
+  {
+    "id": "authority-epoch-start-not-recorded",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "            g.startedMs = at\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "on a quiet log, content sealed under the epoch an expired reader held is refused from its expiry on, and any writer starts the next epoch without it"
+  },
+  {
+    "id": "authority-keys-sealed-at-stale-time",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "  return capable(genesis, regs, principalHex, 'read', `keys:${group}`, at)\n",
+    "replace": "  return capable(genesis, regs, principalHex, 'read', `keys:${group}`)\n",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "on a quiet log, content sealed under the epoch an expired reader held is refused from its expiry on, and any writer starts the next epoch without it"
+  },
+  {
+    "id": "service-accepts-expired-epoch-envelope",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "      if (epochReaderExpired(stateOf, registers, env.label, env.epoch, judgedAt)) {\n",
+    "replace": "      if (false) {\n",
+    "suite": "packages/verify/src/log-e2e.test.ts",
+    "test": "3b. A reader whose grant expired on a quiet page gets nothing written after it: the service refuses the epoch it held, and the queued write goes out under the next"
+  },
+  {
+    "id": "session-drops-expired-epoch-write",
+    "source": "packages/peer-session/src/log-session-sync.ts",
+    "find": ", 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED'])",
+    "replace": ", 'FACT_FROM_FUTURE'])",
+    "suite": "packages/verify/src/log-e2e.test.ts",
+    "test": "3b. A reader whose grant expired on a quiet page gets nothing written after it: the service refuses the epoch it held, and the queued write goes out under the next"
   }
 ]

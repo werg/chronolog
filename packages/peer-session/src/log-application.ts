@@ -38,7 +38,7 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { ContentProgress } from './log-content-progress.js'
 import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -89,6 +89,7 @@ import type { SignedFact } from '@chronolog/kernel'
 import type { DomainFinality, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { forkStateDigest } from './log-session-branches.js'
+import type { AuthorityAt } from './log-authority-view.js'
 import { DEFAULT_REBASE_ON, OwnWrites, type LogRefusal, type OwnWriteRecord, type OwnWriteState } from './log-own-writes.js'
 import { encodeLogWire, decodeLogWire } from './log-wire.js'
 
@@ -1953,8 +1954,12 @@ export class LogApplicationSession {
     this.#joinOpenPage()
     // A group a removed device still reads is rekeyed before new writes go to it, when this device
     // may (offline, or not allowed: the write goes ahead, and is rewrapped once the group rotates)
-    if (group !== null && this.session.online && this.session.authority?.latest().registers.staleGroups.has(group)) {
-      await this.#rotateStale().catch(() => undefined)
+    // A group whose epoch a reader's `until` passed is rekeyed first the same way: the service and
+    // peers refuse content sealed under it (`EPOCH_EXPIRED`), and a write that went out anyway (offline)
+    // stays queued until the rotation after the next sync
+    const latest = this.session.authority?.latest()
+    if (group !== null && this.session.online && latest !== undefined && (latest.registers.staleGroups.has(group) || this.#epochExpired(group, latest))) {
+      await this.#rotateStale().catch(() => false)
     }
     const commandOf = commandOfUpdate
     // This device's clock, kept above the newest anchor statement (no service clock is trusted)
@@ -2774,7 +2779,21 @@ export class LogApplicationSession {
   holdsGroup(group: string, principalHex: string = this.publicKeyHex): boolean {
     const at = this.session.authority?.latest()
     if (at === undefined) return false
-    return this.can('read', principalHex) && groupAdmits(this.#authorityGenesis, at.registers, group, principalHex)
+    return this.can('read', principalHex) && groupAdmits(this.#authorityGenesis, at.registers, group, principalHex, this.#keyTime(at))
+  }
+
+  /**
+   * The authority time keys are given out at: this device's clock, never before the newest authority
+   * fact. A reader whose `until` passed is no longer entitled, even on a log no fact followed it on.
+   */
+  #keyTime(at: AuthorityAt): number {
+    return Math.max(this.session.nowMs(), at.timeMs + 1)
+  }
+
+  /** Whether a reader's `until` passed since `group`'s current epoch started (`epochReaderExpired`): it is rotated before anything is sealed under it. */
+  #epochExpired(group: string, at: AuthorityAt): boolean {
+    const g = at.registers.groups.get(group)
+    return g !== undefined && epochReaderExpired(() => at.state, at.registers, group, g.currentEpoch, this.#keyTime(at))
   }
 
   /** The key group a topic's domain is encrypted under (null for a public topic). */
@@ -2797,7 +2816,7 @@ export class LogApplicationSession {
           !m.capabilities.includes('read') || !this.holdsGroup(group,m.principalHex)) return false
       // An administrator explicitly admitting or enrolling/repairing a keyring chooses that recipient directly.
       if (explicitRecipient !== null && m.principalHex === explicitRecipient) return true
-      return groupAdmits(this.#authorityGenesis, latest.registers, group, m.principalHex)
+      return groupAdmits(this.#authorityGenesis, latest.registers, group, m.principalHex, this.#keyTime(latest))
     })
   }
 
@@ -2887,15 +2906,18 @@ export class LogApplicationSession {
 
   /**
    * Start a new epoch of every group this device may key that needs one: a declared group with no
-   * epoch yet (an excluded creator could not key it), or a stale group (a member left it).
+   * epoch yet (an excluded creator could not key it), a stale group (a member left it), or one whose
+   * current epoch a reader's `until` passed. Whether it started any.
    */
-  async #rotateStale(): Promise<void> {
+  async #rotateStale(): Promise<boolean> {
     const at = this.session.authority?.latest()
-    if (at === undefined) return
+    if (at === undefined) return false
     const keyer = this.can('admit') || this.can('deliver_keys')
-    // A writer may rekey stale groups only (the log lets it heal a group a removed device reads)
-    if (!keyer && !this.can('write')) return
+    // A writer may rekey stale or expired groups only (the log lets it heal a group a removed or
+    // expired device reads)
+    if (!keyer && !this.can('write')) return false
     const groups = new Set<string>(at.registers.staleGroups)
+    for (const group of at.registers.groups.keys()) if (this.#epochExpired(group, at)) groups.add(group)
     if (keyer) {
       for (const d of this.genesis.domains) {
         if (domainLabel(d) !== 'public' && !at.registers.groups.has(domainLabel(d))) groups.add(domainLabel(d))
@@ -2903,8 +2925,9 @@ export class LogApplicationSession {
     }
     const targets = [...groups].filter(group => this.holdsGroup(group) &&
       (!at.registers.groups.has(group) || this.session.getGroupKey(group, at.registers.groups.get(group)!.currentEpoch) !== null))
-    if (targets.length === 0) return
+    if (targets.length === 0) return false
     await this.#startEpochs(targets, null)
+    return true
   }
 
   /** One authority fact starting the next epoch of `groups`, sealed to their entitled members. */
@@ -4575,7 +4598,8 @@ export class LogApplicationSession {
       }
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
-      await this.#rotateStale()
+      // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
+      if (await this.#rotateStale() && this.session.pendingCount > 0) this.#syncAgain = true
       await this.#deliverKeys()
       // What waited (put offline, or refused) goes in few requests, not one per root
       const waiting = [...this.#unpublished]

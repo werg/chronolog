@@ -20,7 +20,7 @@ import {
 } from '@chronolog/records'
 import { guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaNewKey, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import type { GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { historyRetentionOf, applyAuthorityFact, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { historyRetentionOf, applyAuthorityFact, epochReaderExpired, partToAssertion, prepareAuthorityHooks, AUTHORITY_DOMAIN, domainPrivacyAt, AuthorityRegisters, evaluateAuthority, authorityStateOf, capable, deviceSubjectOf, opensGuestWrites, opensWrites, signsAs, signJoinAttestation, canonicalOrgGroups, validOrgGroups, MAX_ATTESTED_GROUPS, type JoinAttestation, verifyHostRequestSignature, accountBanSubject, guestStanding, guestContentStanding, isJoined, guestLimitsOf, canDecideDerivation, credentialOf, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, guestMaySignal, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { RegisterRowOrder, registerRowAt, registerRowChanges, registerRowPath, registersFromRows } from './authority-index.js'
 import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
@@ -2230,6 +2230,18 @@ export class LogService {
     const skew = this.#maxFutureSkewMs(log.genesis, params.domain)
     if (shown !== null && shown > this.#now() + skew) {
       return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: shown - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${shown - skew}` }
+    }
+    // Sealed under an epoch a reader's `until` passed before the author time (a hidden time: before
+    // now), it would reach that reader: the writer keeps it queued and rewraps it once it has started
+    // the group's next epoch (`epochReaderExpired`)
+    if (params.encryptedEnvelope !== undefined) {
+      const env = params.encryptedEnvelope
+      const judgedAt = shown ?? this.#now()
+      const registers = await this.#registersAt(log, judgedAt, evaluations)
+      const stateOf = () => authorityStateOf(authorityGenesisOf(log.genesis), registers, registers === log.authority ? log.authorityEval : undefined)
+      if (epochReaderExpired(stateOf, registers, env.label, env.epoch, judgedAt)) {
+        return { ok: false, code: 'EPOCH_EXPIRED', group: env.label, epoch: env.epoch, reason: `EPOCH_EXPIRED: a reader of ${env.label}@${env.epoch} lost read before ${judgedAt}; start the next epoch and rewrap` }
+      }
     }
 
     // Named senders need write at the fact's author time (the authored-order authority fold before

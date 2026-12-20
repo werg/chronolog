@@ -5465,6 +5465,9 @@ export class LogSession {
     if (!fact) return { state: 'invalid', factId: entry.factId }
     // Always the id this device computes: a sender-supplied id could overwrite another known fact
     const factId = computeFactId(fact)
+    // A write of this device the service refused on a retry, though an earlier attempt's answer was
+    // lost after it stored it: the log holds it, as every replica will, so it is no refusal here
+    this.#refusedWrites.delete(factId)
     const isNew = !known.has(factId)
     known.set(factId, fact)
     this.#ingestClaims(fact, fact.authorTime ?? 0)

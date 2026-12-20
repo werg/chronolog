@@ -200,7 +200,13 @@ fold, and the authority position's time for programs. It is never a wall clock. 
 compared at lookup, never derived (§10). That is what keeps a write from re-deriving the roster.
 An expiry still narrows `read` like a revocation: the first authority fact whose time passes a
 grant's or membership's `until` marks every key group that reader held as needing a new epoch, the
-same on every replica.
+same on every replica. A quiet log needs no such fact. Each group records when its current epoch
+started (`startedMs`). Content authored at `t` under that epoch is `EPOCH_EXPIRED` once a device
+that could read the keys at the start has lost read through an `until` before `t`
+(`epochReaderExpired`). The service refuses such an envelope when it can see the author time.
+Peers refuse it after they open it. Before it seals, a writer starts the next epoch, and any writer
+may (`group_epoch`'s healing rule). A queued write is wrapped again under the new key, so nothing
+stalls and the expired reader receives nothing written after its `until`.
 
 ### 2.6 Deriving `can`
 
@@ -302,7 +308,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `seal` | `seal` (T) + D |
 | `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
 | `import` (relay), `wrap_key`, `display_name`, `handle` (own), `bad_notice` | `read` (page) |
-| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group (today's healing rule) |
+| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule) |
 | `withdraw`, `bad_notice_confirm` | `moderate` (domain of the facts / page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
@@ -310,7 +316,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 **One encoding per state.** Each relation has one tuple form of fixed arity. `admit` is always
 `[key, account | null, keyring scope | null]`: an account or a scope, never both, and the decoder
 refuses any other arity (`AUTHORITY_MALFORMED`). The committed registers (`toRecord`, the
-`authority-index/v6` rows) hold every register whether it is empty or not. An unset scalar
+`authority-index/v7` rows) hold every register whether it is empty or not. An unset scalar
 (`defaultRole`, `guestLimits`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
 row with its unset value. So a state has exactly one root, whatever the history that reached it,
 and no field is kept out of the root just so that older roots stay the same.

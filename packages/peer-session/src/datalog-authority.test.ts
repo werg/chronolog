@@ -18,6 +18,8 @@ import {
   applyAuthorityFact,
   authorityEvaluationCounters,
   AuthorityRegisters,
+  authorityStateOf,
+  epochReaderExpired,
   canDecideDerivation,
   capable,
   createAuthorityFact,
@@ -305,6 +307,32 @@ describe('authority as signed facts', () => {
     expect(s.regs().staleGroups.has(G)).toBe(false)
     expect(s.submit(s.owner, [name('Owner')], 3_000).ok).toBe(true)
     expect(s.regs().staleGroups.has(G)).toBe(false)
+    expectReplayAgrees(s)
+  })
+
+  it('on a quiet log, content sealed under the epoch an expired reader held is refused from its expiry on, and any writer starts the next epoch without it', () => {
+    const s = setup({ grants: [] })
+    const reader = createLogIdentity()
+    const writer = createLogIdentity()
+    const epoch = (n: number, keyCommitment: string): AuthorityAssertion => ({ relation: 'group_epoch', group: G, epoch: n, keyCommitment, pseudonyms: [] })
+    expect(s.submit(s.owner, [...admitAs(reader.publicKeyHex, null), grant(pidOf(reader), 'reader', PAGE, 2_000), ...admitAs(writer.publicKeyHex, 'writer')], 1_000).ok).toBe(true)
+    expect(s.submit(s.owner, [epoch(1, 'c1')], 1_100).ok).toBe(true)
+    const quiet = s.regs()
+    expect(quiet.groups.get(G)!.startedMs).toBe(1_100)
+    // No authority fact follows the expiry: content through it is the reader's, content after it is not
+    const expired = (n: number, t: number): boolean => epochReaderExpired(() => authorityStateOf(s.genesis, quiet), quiet, G, n, t)
+    expect([expired(1, 1_500), expired(1, 2_000), expired(1, 2_001), expired(1, 9_000)]).toEqual([false, false, true, true])
+    // Only the current epoch is judged here (an older one is past minWriteEpoch, a newer one started later)
+    expect(expired(2, 9_000)).toBe(false)
+    // Keys are given out at the keying device's clock: the expired reader is no recipient after its `until`
+    expect([groupAdmits(s.genesis, quiet, G, reader.publicKeyHex), groupAdmits(s.genesis, quiet, G, reader.publicKeyHex, 2_001)]).toEqual([true, false])
+    // A writer without courier may start the next epoch once the expiry passed, not before
+    expect(s.submit(writer, [epoch(2, 'c2')], 1_900)).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(writer, [epoch(2, 'c2')], 2_500).ok).toBe(true)
+    const rotated = s.regs()
+    expect(rotated.groups.get(G)).toMatchObject({ currentEpoch: 2, minWriteEpoch: 2, startedMs: 2_500 })
+    expect(epochReaderExpired(() => authorityStateOf(s.genesis, rotated), rotated, G, 2, 9_000)).toBe(false)
+    expect(rotated.staleGroups.has(G)).toBe(false)
     expectReplayAgrees(s)
   })
 
