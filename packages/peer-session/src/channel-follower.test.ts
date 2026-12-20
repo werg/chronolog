@@ -235,11 +235,17 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
     })
     const forwarded: Parameters<ReturnType<ChannelFollowerPool['attachPeerGossip']>['onImportCut']>[0][] = []
     const srcBridge = pool.attachPeerGossip({ sendImportCut: msg => forwarded.push(msg) })
-    const dstBridge = peerPool.attachPeerGossip({ sendImportCut: () => {} })
+    const echoed: unknown[] = []
+    const dstBridge = peerPool.attachPeerGossip({ sendImportCut: msg => echoed.push(msg) })
     srcBridge.broadcastCurrent()
     expect(forwarded).toHaveLength(1)
     expect(await dstBridge.onImportCut(forwarded[0]!)).toBe(1)
     expect(peerHandle.snapshot().cut?.viewRoot).toBe(draft.viewRoot)
+    // The cut the link brought is not sent back over it, and a cut already sent is not sent again
+    dstBridge.broadcastCurrent()
+    srcBridge.broadcastCurrent()
+    expect(echoed).toEqual([])
+    expect(forwarded).toHaveLength(1)
     srcBridge.detach()
     dstBridge.detach()
     await peerPool.close()

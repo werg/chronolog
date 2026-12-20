@@ -180,6 +180,8 @@ export class ChannelFollowerPool {
   readonly #entries = new Map<string, PoolEntry>()
   #closed = false
   readonly #connections = new Set<() => void>()
+  /** The cut listeners of attached peer links (`attachPeerGossip`): every entry, current and later, has them. */
+  readonly #gossip = new Set<(snap: ChannelCutSnapshot) => void>()
 
   constructor(options: {
     readonly store?: BytesStore
@@ -227,6 +229,7 @@ export class ChannelFollowerPool {
         inflight: null,
       }
       this.#entries.set(key, entry)
+      for (const gossip of this.#gossip) entry.listeners.add(gossip)
       if (spec.mode === 'poll' && (spec.pollIntervalMs ?? 0) > 0) {
         entry.timer = setInterval(() => { void this.#check(entry!).catch(() => {}) }, Math.max(500, spec.pollIntervalMs!))
         ;(entry.timer as { unref?: () => void }).unref?.()
@@ -500,12 +503,14 @@ export class ChannelFollowerPool {
     readonly detach: () => void
   } {
     const alias = options.alias ?? 'release'
-    const gossipSent = new Set<string>()
+    // The cut last sent per entry: cuts only move forward, so one key per followed channel bounds it
+    const gossipSent = new Map<string, string>()
     const sendEntry = (entry: PoolEntry) => {
       if (entry.spec.privateGroupId !== undefined || entry.cut === null) return
-      const key = `${entry.spec.sourceLogId}|${entry.spec.viewName}|${entry.cut.cutTimeMs}|${entry.cut.viewRoot}`
-      if (gossipSent.has(key)) return
-      gossipSent.add(key)
+      const sent = `${entry.cut.cutTimeMs}|${entry.cut.viewRoot}`
+      if (gossipSent.get(entry.key) === sent) return
+      gossipSent.set(entry.key, sent)
+      if (gossipSent.size > this.#entries.size) for (const key of gossipSent.keys()) if (!this.#entries.has(key)) gossipSent.delete(key)
       try {
         link.sendImportCut({
           alias,
@@ -521,11 +526,9 @@ export class ChannelFollowerPool {
         if (entry.spec.sourceLogId === snap.sourceLogId && entry.spec.viewName === snap.viewName) sendEntry(entry)
       }
     }
-    const unsubs: (() => void)[] = []
-    for (const entry of this.#entries.values()) {
-      entry.listeners.add(listener)
-      unsubs.push(() => { entry.listeners.delete(listener) })
-    }
+    // Channels followed after the link attached are gossiped too (`follow` adds the listener)
+    this.#gossip.add(listener)
+    for (const entry of this.#entries.values()) entry.listeners.add(listener)
     return {
       onImportCut: async payload => {
         let accepted = 0
@@ -533,7 +536,12 @@ export class ChannelFollowerPool {
           if (entry.spec.privateGroupId !== undefined) continue
           if (entry.spec.sourceLogId !== payload.sourceLogId || entry.spec.viewName !== payload.viewName) continue
           await this.#restore(entry)
+          // The link that brought the cut holds it: taking it does not send it back over this link
+          const prior = gossipSent.get(entry.key)
+          gossipSent.set(entry.key, `${payload.cut.cutTimeMs}|${payload.cut.viewRoot}`)
           if (await this.#applyVerifiedCut(entry, payload.cut, payload.proofs)) accepted++
+          else if (prior === undefined) gossipSent.delete(entry.key)
+          else gossipSent.set(entry.key, prior)
         }
         return accepted
       },
@@ -541,7 +549,9 @@ export class ChannelFollowerPool {
         for (const entry of this.#entries.values()) sendEntry(entry)
       },
       detach: () => {
-        for (const u of unsubs) u()
+        this.#gossip.delete(listener)
+        for (const entry of this.#entries.values()) entry.listeners.delete(listener)
+        gossipSent.clear()
       },
     }
   }

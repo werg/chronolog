@@ -1892,7 +1892,7 @@
     "source": "packages/peer-session/src/log-peer-mesh.ts",
     "find": "this.#failures.set(peer, Math.max(this.#failures.get(peer) ?? 0, VIOLATION_FAILURES))\n        this.#hold(peer)",
     "replace": "this.#hold(peer)",
-    "suite": "packages/peer-session/src/log-peer-mesh-violation.test.ts",
+    "suite": "packages/peer-session/src/log-peer-mesh-links.test.ts",
     "test": "holds a violating peer for the violation penalty, not the first backoff step"
   },
   {
@@ -1902,5 +1902,21 @@
     "replace": "if (node === null) void 0",
     "suite": "packages/peer-session/src/log-observations.test.ts",
     "test": "takes a delivery whose content could not be read on a later poll, and keeps a taken one taken"
+  },
+  {
+    "id": "peers-guest-window-unchecked",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "if (until !== null && Number.isFinite(until) && until >= link.since) this.#recheckIn(until - link.since)",
+    "replace": "void until",
+    "suite": "packages/peer-session/src/log-peer-mesh-links.test.ts",
+    "test": "drops the link to a signed-in guest when its sign-in window ends, with no other change"
+  },
+  {
+    "id": "peers-import-cut-unrouted",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "try { await bridge.onImportCut(payload) } catch { /* The source's own failure */ }",
+    "replace": "void bridge",
+    "suite": "packages/peer-session/src/log-peer-mesh-links.test.ts",
+    "test": "sends a source's cuts over a link, hands it the cuts the link brings until detached, and closes a link that sends a malformed cut"
   }
 ]

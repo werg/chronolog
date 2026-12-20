@@ -23,7 +23,7 @@ import { LogBuiltinHints } from './log-builtin-hints.js'
 import { logSignalDomain } from './log-service-runtime.js'
 import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
-import { LogPeerMesh, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
+import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
@@ -587,6 +587,13 @@ export interface LogPeersApi {
   attach(connection: LogPeerLinkConnection, options?: { readonly signal?: AbortSignal }): () => Promise<void>
   /** Resolves once every link's fact exchange is idle. */
   settled(): Promise<void>
+  /**
+   * Gossip a `ChannelFollowerPool`'s verified cross-log cuts (`import-cut`) over every link, open
+   * and later, and give it the cuts linked peers send: the pool verifies each before taking it.
+   * Kept until the returned detach is called; without the `peers` option it applies once a link
+   * is attached.
+   */
+  gossipCuts(source: LogImportCutSource, options?: { readonly alias?: string }): () => void
   /** Dials this device started, dials it made in answer to a peer's hello, and dials that failed. */
   diagnostics(): { readonly dials: number; readonly answered: number; readonly failed: number }
   /**
@@ -610,7 +617,7 @@ export interface LogNetworkApi {
   readonly paused: boolean
 }
 
-export type { LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
+export type { LogImportCut, LogImportCutSource, LogPeerInfo, LogPeerLinkConnection, LogPeersIce, LogPeersOptions } from './log-peer-mesh.js'
 export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
 
 /**
@@ -1476,6 +1483,8 @@ export class LogApplicationSession {
 
   #mesh: LogPeerMesh | null = null
   #peersApi: LogPeersApi | null = null
+  /** Cut sources gossiped over the mesh (`peers.gossipCuts`), kept for a mesh started later. */
+  readonly #cutSources = new Map<LogImportCutSource, { readonly options: { readonly alias?: string }; detach: (() => void) | null }>()
   #ice: LogPeersIce | undefined
 
   /** The ICE configuration for the next dial (a provider is asked each time). */
@@ -1497,6 +1506,7 @@ export class LogApplicationSession {
       lifetime: this.signal,
       now: this.#openOptions.now ?? Date.now,
       isReader: device => app.canPeerLink(device),
+      linkValidUntil: device => app.#peerLinkUntil(device),
       peerMayRead: (device, domain) => {
         const spec = app.session.peerDomain(domain)
         if (spec === undefined) return false
@@ -1524,6 +1534,8 @@ export class LogApplicationSession {
       links = peers.length
       this.#emitStatus()
     })
+    // Cut sources asked for before the mesh started
+    for (const [source, entry] of this.#cutSources) entry.detach ??= this.#mesh.gossipCuts(source, entry.options)
     if (this.#paused) void this.#mesh.pause()
   }
 
@@ -1574,6 +1586,16 @@ export class LogApplicationSession {
         return app.#mesh!.attach(connection, options)
       },
       settled: () => app.#mesh?.settled() ?? Promise.resolve(),
+      gossipCuts: (source, options = {}) => {
+        if (app.#cutSources.has(source)) return () => undefined
+        const entry: { options: { readonly alias?: string }; detach: (() => void) | null } = { options, detach: app.#mesh?.gossipCuts(source, options) ?? null }
+        app.#cutSources.set(source, entry)
+        return () => {
+          if (app.#cutSources.get(source) !== entry) return
+          app.#cutSources.delete(source)
+          entry.detach?.()
+        }
+      },
       diagnostics: () => app.#mesh?.diagnostics() ?? { dials: 0, answered: 0, failed: 0 },
       setIce: ice => {
         if (app.#mesh === null) throw Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })
@@ -2586,6 +2608,18 @@ export class LogApplicationSession {
     const regs = this.session.authority?.latest().registers
     if (regs === undefined || regs.banned.has(principalHex)) return false
     return guestMaySignal(regs, principalHex, this.session.signedInGuest(principalHex), (this.#openOptions.now ?? Date.now)())
+  }
+
+  /**
+   * Until when `principalHex` may stay linked with no change of the log's authority (`canPeerLink`):
+   * the end of a signed-in guest's sign-in window, or null (a reader, a guest where anyone may
+   * write, or one not linkable now: only an authority change moves those).
+   */
+  #peerLinkUntil(principalHex: string): number | null {
+    if (this.isReader(principalHex)) return null
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined || opensWrites(regs, ANYONE)) return null
+    return this.session.signedInGuest(principalHex)?.expiresAtMs ?? null
   }
 
   isMember(principalHex: string = this.publicKeyHex): boolean {
