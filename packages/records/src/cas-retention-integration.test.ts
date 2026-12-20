@@ -169,4 +169,54 @@ describe('CAS retention across shared store owners', () => {
     const catalogue = new CasRetention(store)
     await expect(catalogue.snapshot()).rejects.toThrow('CAS_RETENTION_UNINITIALIZED')
   })
+
+  // A store whose CAS write batches each wait for one more retention commit first: the commit
+  // lands inside the write's window unless it is queued behind the write. Holds and releases
+  // that keep arriving while a page writes (pins, publications, reader views) look like this.
+  class InterveningStore extends MemoryBytesStore {
+    intervene: (() => Promise<unknown>) | undefined
+    readonly interventions: Promise<unknown>[] = []
+    override async conditionalBatch(check: BytesStoreCondition, changes: readonly BytesStoreMutation[], options?: BytesStoreWriteOptions): Promise<boolean> {
+      if (this.intervene !== undefined && changes.some(change => change.key.startsWith('cas/') && change.value !== null)) {
+        const intervention = this.intervene()
+        this.interventions.push(intervention)
+        // Waits for a commit that can run now; one queued behind this write cannot hold it up
+        await Promise.race([intervention, new Promise(resolve => setTimeout(resolve, 0))])
+      }
+      return super.conditionalBatch(check, changes, options)
+    }
+  }
+  const rootOf = (index: number): string => index.toString(16).padStart(64, '0')
+
+  it('commits a CAS write while the same store takes a new hold inside every write window', async () => {
+    const store = new InterveningStore(), cas = new ContentAddressedStore({ store })
+    store.intervene = () => cas.pin(rootOf(store.interventions.length + 1))
+    const bytes = utf8('written while holds keep landing')
+    // Before, the write retried outside the catalogue's lanes: every retry lost to the next hold
+    // and the put failed with CAS_RETENTION_CONTENTION after 128 rounds.
+    const hash = await cas.put(bytes)
+    store.intervene = undefined
+    await Promise.all(store.interventions)
+    // The first attempt lost to the hold that landed; the retry held the lanes and committed.
+    expect(store.interventions).toHaveLength(2)
+    expect((await new ContentAddressedStore({ store }).get(hash))?.bytes).toEqual(bytes)
+    expect((await cas.retention.snapshot()).roots).toEqual([rootOf(1), rootOf(2)])
+    expect(cas.isPinned(rootOf(2))).toBe(true)
+  })
+
+  it('still refuses a CAS write that another handle on the store outruns on every attempt', async () => {
+    const store = new InterveningStore(), cas = new ContentAddressedStore({ store }), other = new CasRetention(store)
+    store.intervene = () => other.commit({ owners: [{ owner: 'log:other', roots: [rootOf(store.interventions.length + 1)] }] })
+    const bytes = utf8('outrun by another device on the same store')
+    await expect(cas.put(bytes)).rejects.toThrow('CAS_RETENTION_CONTENTION')
+    store.intervene = undefined
+    await Promise.all(store.interventions)
+    // Bounded: one attempt in the commit lane and 127 retries, each a definite stale guard
+    expect(store.interventions).toHaveLength(128)
+    expect(await store.get(`cas/priv/${prepareCasNode(bytes).hash}`)).toBeNull()
+    expect((await other.snapshot()).roots).toHaveLength(128)
+    // Once the other handle stops, the same write commits
+    const hash = await cas.put(bytes)
+    expect((await new ContentAddressedStore({ store }).get(hash))?.bytes).toEqual(bytes)
+  })
 })

@@ -586,10 +586,12 @@ export class ContentAddressedStore {
     if (partition === 'private' && this.#scope !== null) this.#privateGrants.add(hash)
   }
 
-  async #prepareWrite(node: WriteNode): Promise<BytesStoreEntry> {
+  /** `bodies` keeps a node's encoded body across a write's guarded attempts: only the private
+   * envelope merge depends on the guard, so a retry never deflates the same node again. */
+  async #prepareWrite(node: WriteNode, bodies?: Map<WriteNode, Uint8Array>): Promise<BytesStoreEntry> {
     const key = this.#key(node.partition, node.hash)
-    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body
-      : this.#compressWrites ? encodeCasBody(node.encoded, this.#compression) : node.encoded
+    const body = bodies?.get(node) ?? this.#encodeBody(node)
+    bodies?.set(node, body)
     if (node.partition === 'public') return { key, value: body === node.encoded ? copyBytes(body) : body }
     const old = await this.#store.get(key)
     const envelope = old === null ? null : decodePrivateCasEnvelope(old, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
@@ -597,6 +599,12 @@ export class ContentAddressedStore {
     // bytes while preserving the separately validated grants attached to this content key.
     const scopes = this.#scope === null ? envelope?.scopes ?? [] : [...envelope?.scopes ?? [], this.#scope]
     return { key, value: encodePrivateCasEnvelope(body, scopes, { maxBodyBytes: this.#maxChunkBytes + 65_536 }) }
+  }
+
+  #encodeBody(node: WriteNode): Uint8Array {
+    const body = node.body !== undefined && this.#compression === 'deflate-raw' ? node.body
+      : this.#compressWrites ? encodeCasBody(node.encoded, this.#compression) : node.encoded
+    return body
   }
 
   #nodeOf(entry: CacheEntry): CasNode {
@@ -807,13 +815,15 @@ export class ContentAddressedStore {
         for (const entry of writes) this.#bytesWritten += entry.value.byteLength
         written += missing.length
       } else {
-        let committed = false
-        for (let attempt = 0; attempt < 128; attempt++) {
-          const revision = await this.retention.revision()
+        // In the catalogue's lanes: holds, releases and publication finishes on this store no
+        // longer win every round against a write's longer window (see CasRetention.commitGuarded).
+        // A guard the store refused can follow a sweep, so presence is re-read on each attempt.
+        const bodies = new Map<WriteNode, Uint8Array>()
+        const done = await this.retention.commitGuarded(async revision => {
           this.#observeRevision(revision)
           const missing = chunk.filter(node => node.force === true || !this.#persisted(node.hash, node.partition))
           const owner = publication?.owner === null || publication === undefined ? null : casRetentionOwner(revision, 'chunks')
-          const writes = await Promise.all(missing.map(node => this.#prepareWrite(node)))
+          const writes = await Promise.all(missing.map(node => this.#prepareWrite(node, bodies)))
           const result = await this.retention.tryCommit(revision, {
             writes,
             ...(owner === null ? {} : {
@@ -821,13 +831,11 @@ export class ContentAddressedStore {
               requireActive: [publication!.owner!],
             }),
           }, { durability: 'relaxed' })
-          if (result !== null) {
-            for (const entry of writes) this.#bytesWritten += entry.value.byteLength
-            if (owner !== null) publication!.children.add(owner)
-            this.#observeRevision(result); written += missing.length; committed = true; break
-          }
-        }
-        if (!committed) throw new Error('CAS_RETENTION_CONTENTION')
+          return result === null ? null : { result, writes, owner, count: missing.length }
+        })
+        for (const entry of done.writes) this.#bytesWritten += entry.value.byteLength
+        if (done.owner !== null) publication!.children.add(done.owner)
+        this.#observeRevision(done.result); written += done.count
       }
       for (const node of chunk) {
         this.#recent?.add(node.hash)
@@ -914,12 +922,9 @@ export class ContentAddressedStore {
   async #prunePublication(data: PublicationData): Promise<void> {
     const children = [...data.children]
     for (let offset = 0; offset < children.length; offset += 127) {
-      let done = false
-      for (let attempt = 0; attempt < 128; attempt++) {
-        const result = await this.retention.prune(await this.retention.revision(), children.slice(offset, offset + 127))
-        if (result !== null) { done = true; break }
-      }
-      if (!done) return
+      // Queued like any other mutation of this catalogue, so pruning after every flush never
+      // invalidates a write's retry (a throw leaves the children to the next collection).
+      await this.retention.commitGuarded(revision => this.retention.prune(revision, children.slice(offset, offset + 127)))
     }
     data.children.clear()
   }

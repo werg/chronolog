@@ -198,5 +198,13 @@
     "replace": "    return this.#readCacheBytes > 0",
     "suite": "packages/records/src/indexeddb-bytes-store.test.ts",
     "test": "caches content-addressed bodies only: any other key is read from the database every time"
+  },
+  {
+    "id": "recovery-cas-write-retry-unqueued",
+    "source": "packages/records/src/cas-retention.ts",
+    "find": "        const committed = await this.#enqueue(async () => attempt(this.#revisionHint ?? await this.revision()), 'allocation')",
+    "replace": "        const committed = await attempt(this.#revisionHint ?? await this.revision())",
+    "suite": "packages/records/src/cas-retention-integration.test.ts",
+    "test": "commits a CAS write while the same store takes a new hold inside every write window"
   }
 ]

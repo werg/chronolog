@@ -285,9 +285,9 @@ export class ApplicationContent {
   /** A durable generation shared by this log's cache readers, retired atomically by discard. */
   async #cacheLease(kind: 'public' | 'private', key: string): Promise<CacheLease> {
     if (!this.#cas.retention.supported) return { kind, key, owner: null }
-    for (let attempt = 0; attempt < CONTENT_RETENTION_RETRIES; attempt++) {
+    // In the catalogue's lanes, so the CAS writes and holds of this store cannot win every round
+    return this.#cas.retention.commitGuarded<CacheLease>(async revision => {
       this.#reader()
-      const revision = await this.#cas.retention.revision()
       const prior = this.#slotOwner(await this.#options.store.get(this.#cacheSlotKey(kind, key)))
       if (prior !== null) return { kind, key, owner: prior }
       const owner = casRetentionOwner(revision, `${this.#prefix}/${kind}/${key}`)
@@ -295,9 +295,8 @@ export class ApplicationContent {
         owners: [{ owner, create: true, roots: [] }],
         writes: [{ key: this.#cacheSlotKey(kind, key), value: encodeRecord({ owner }) }],
       })
-      if (committed !== null) return { kind, key, owner }
-    }
-    throw new Error('CONTENT_CACHE_CONTENTION')
+      return committed === null ? null : { kind, key, owner }
+    })
   }
   /** Check the exact cache generation at the same catalogue revision as its publication. */
   async #commitCache(lease: CacheLease, prepare: () => Promise<readonly BytesStoreMutation[]>, publication?: CasPublication): Promise<void> {
@@ -368,15 +367,13 @@ export class ApplicationContent {
       }
       return
     }
-    for (let attempt = 0; attempt < CONTENT_RETENTION_RETRIES; attempt++) {
-      const revision = await this.#cas.retention.revision()
-      if (options.onlyIfUncached === true && (await this.#options.store.get(this.#cacheEntryKey(kind, key)))?.length) return
+    await this.#cas.retention.commitGuarded(async revision => {
+      if (options.onlyIfUncached === true && (await this.#options.store.get(this.#cacheEntryKey(kind, key)))?.length) return true
       const owner = this.#slotOwner(await this.#options.store.get(this.#cacheSlotKey(kind, key)))
-      if (await this.#cas.retention.tryCommit(revision, {
+      return await this.#cas.retention.tryCommit(revision, {
         owners: owner === null ? [] : [{ owner, release: true }], writes: changes,
-      }) !== null) return
-    }
-    throw new Error('CONTENT_CACHE_CONTENTION')
+      }) === null ? null : true
+    })
   }
   async #pruneEmptyCacheSlots(): Promise<void> {
     if (!this.#cas.retention.supported) return

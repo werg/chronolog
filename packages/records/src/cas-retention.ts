@@ -315,15 +315,39 @@ export class CasRetention {
     }
     return this.#writeRevision(expected, next, mutations, options)
   }
-  /** Convenience retry for fixed writes/root changes; CAS write preparation uses tryCommit. */
+  /** Convenience retry for fixed writes/root changes. */
   async commit(update: CasRetentionUpdate, options?: BytesStoreWriteOptions): Promise<CasRetentionRevision> {
     this.#assertSupported()
     const captured = captureUpdate(update)
     if (captured.owners.some(change => !('release' in change) && ownerGeneration(change.owner) === null && change.mode === 'replace')) throw new Error('CAS_RETENTION_REPLACEMENT_UNGUARDED')
+    return this.#guarded(revision => this.#tryCommit(revision, captured, options))
+  }
+  /**
+   * Retry a guarded transaction whose writes are prepared against the guard (a CAS write merges
+   * stored private envelopes and names its publication child from it). `attempt` returns null
+   * on a definite stale guard and is then called again with a fresh one; a throw (including an
+   * uncertain acknowledgement) ends the retry. The attempt must not wait on this catalogue's
+   * other mutations: a retry holds both lanes.
+   *
+   * The first attempt runs in the commit lane, beside allocations, as every commit does. A lost
+   * attempt retries in the allocation lane too, so no mutation queued on this handle commits
+   * inside the retry's window. Before, CAS writes retried outside both lanes: a write's window
+   * (envelope reads, child owner checks, one batch) is longer than a hold's, so a steady stream
+   * of holds and releases won every round and the write ran out of retries
+   * (CAS_RETENTION_CONTENTION) while the catalogue kept advancing. Now a
+   * retry loses only to another handle or process on the same store, or to an explicit unqueued
+   * guard (`tryCommit`, `prune`, `sweep`): bounded commits that are the catalogue's progress.
+   */
+  async commitGuarded<T>(attempt: (revision: CasRetentionRevision) => Promise<T | null>): Promise<T> {
+    this.#assertSupported()
+    return this.#guarded(attempt)
+  }
+  #guarded<T>(attempt: (revision: CasRetentionRevision) => Promise<T | null>): Promise<T> {
     return this.#enqueue(async () => {
-      for (let attempt = 0; attempt < MAX_RETRIES; attempt++) {
-        const revision = this.#revisionHint ?? await this.revision()
-        const committed = await this.#tryCommit(revision, captured, options)
+      const first = await attempt(this.#revisionHint ?? await this.revision())
+      if (first !== null) return first
+      for (let retry = 1; retry < MAX_RETRIES; retry++) {
+        const committed = await this.#enqueue(async () => attempt(this.#revisionHint ?? await this.revision()), 'allocation')
         if (committed !== null) return committed
       }
       throw new Error('CAS_RETENTION_CONTENTION')
