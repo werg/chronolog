@@ -31,9 +31,13 @@ const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse',
 const sessionDir = join(root, 'packages/peer-session');
 const manifest = JSON.parse(await readFile(join(sessionDir, 'package.json'), 'utf8'));
 // Keep the public name and its actual implementation together, including renamed log modules.
+// Build `./browser` standalone (splitting: false) so browser main threads never inherit
+// shared chunks from worker/Node entries (`index`, `kernel`, `worker`) that live in a
+// separate realm and would otherwise defeat tree-shaking when pages lazy-import `kernel`.
 const portableEntries = Object.fromEntries(Object.entries(manifest.exports)
   .filter(([name, path]) => name !== './webrtc-native' && typeof path === 'string' && path.endsWith('.ts') && !path.endsWith('.d.ts'))
   .map(([name, path]) => [name === '.' ? 'index' : name.slice(2), join(sessionDir, path)]));
+const splitPortableEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => name !== 'browser'));
 
 const entries = {
   ...portableEntries,
@@ -49,24 +53,45 @@ const pureExternals = [
   'binaryen',
 ];
 
-const bundled = await build({
-  entryPoints: portableEntries,
-  outdir: packageRoot,
-  write: false,
-  bundle: true,
-  splitting: true,
-  platform: 'neutral',
-  conditions: ['import', 'default'],
-  mainFields: ['module', 'main'],
-  format: 'esm',
-  target: 'es2022',
-  legalComments: 'inline',
-  metafile: true,
-  absWorkingDir: root,
-  external: pureExternals,
-  outExtension: { '.js': '.mjs' },
-  chunkNames: 'chunks/[name]-[hash]',
-});
+const [bundled, browserBundled] = await Promise.all([
+  build({
+    entryPoints: splitPortableEntries,
+    outdir: packageRoot,
+    write: false,
+    bundle: true,
+    splitting: true,
+    platform: 'neutral',
+    conditions: ['import', 'default'],
+    mainFields: ['module', 'main'],
+    format: 'esm',
+    target: 'es2022',
+    legalComments: 'inline',
+    metafile: true,
+    absWorkingDir: root,
+    external: pureExternals,
+    outExtension: { '.js': '.mjs' },
+    chunkNames: 'chunks/[name]-[hash]',
+  }),
+  portableEntries.browser
+    ? build({
+        entryPoints: { browser: portableEntries.browser },
+        outdir: packageRoot,
+        write: false,
+        bundle: true,
+        splitting: false,
+        platform: 'neutral',
+        conditions: ['import', 'default'],
+        mainFields: ['module', 'main'],
+        format: 'esm',
+        target: 'es2022',
+        legalComments: 'inline',
+        metafile: true,
+        absWorkingDir: root,
+        external: pureExternals,
+        outExtension: { '.js': '.mjs' },
+      })
+    : null,
+]);
 
 let nativeRtcBundled = null;
 if (nativeRtc) {
@@ -104,14 +129,17 @@ if (nativeRtc) {
 
 const allOutputs = {
   ...bundled.metafile.outputs,
+  ...(browserBundled ? browserBundled.metafile.outputs : {}),
   ...(nativeRtcBundled ? nativeRtcBundled.metafile.outputs : {}),
 };
 const allOutputFiles = [
   ...bundled.outputFiles,
+  ...(browserBundled ? browserBundled.outputFiles : []),
   ...(nativeRtcBundled ? nativeRtcBundled.outputFiles : []),
 ];
 const runtimeInputs = [...new Set([
   ...Object.keys(bundled.metafile.inputs),
+  ...(browserBundled ? Object.keys(browserBundled.metafile.inputs) : []),
   ...(nativeRtcBundled ? Object.keys(nativeRtcBundled.metafile.inputs) : []),
 ])].sort();
 assert(
@@ -129,14 +157,14 @@ assert(
 // Verify browser/worker entrypoints never statically pull Node APIs or werift.
 for (const entry of Object.keys(portableEntries)) {
   if (entry === 'native' || entry === 'workerd-plugin') continue;
-  const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
+  const entryOut = Object.entries(allOutputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
   assert(entryOut, `Missing bundled entry: ${entry}`);
   const visited = new Set();
   const inspect = (path) => {
     if (visited.has(path)) return;
     visited.add(path);
-    const metadata = bundled.metafile.outputs[path];
+    const metadata = allOutputs[path];
     assert(metadata, `Missing bundled dependency: ${path}`);
     for (const [source, input] of Object.entries(metadata.inputs)) {
       if (input.bytesInOutput > 0) assert(!/(?:^|\/)werift(?:\/|$)|transport-webrtc\/src\/native\.ts$|\.node$/u.test(source),
@@ -165,7 +193,7 @@ const eagerHeavyImpl = path =>
   /^(?:packages\/peer-session\/src\/(?:browser-capabilities|content)\.ts|packages\/materializer\/src\/(?:quickjs-sandbox|machine-bridge|machine-derivation|derivation-table)\.ts|packages\/sqlite-cas\/|packages\/records\/src\/(?:browser|native|record-envelope|indexeddb-bytes-store)\.ts)/u.test(path);
 
 for (const entry of ['index', 'browser', 'worker']) {
-  const entryOut = Object.entries(bundled.metafile.outputs).find(([, value]) =>
+  const entryOut = Object.entries(allOutputs).find(([, value]) =>
     value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
   assert(entryOut, `Missing protocol entry: ${entry}`);
   const visited = new Set();
