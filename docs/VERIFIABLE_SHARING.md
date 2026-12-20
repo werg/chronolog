@@ -1,7 +1,7 @@
 # Verifiable sharing: replay first, attest at once, prove when it pays
 
-Status: Tier R and Tier A implemented, Tier Z cheap wins in progress (2026-12-14); see "Where it
-stands" at the end. It builds on
+Status: Tier R and Tier A implemented, Tier Z cheap wins in progress (2026-12-14); see each tier's
+"Implemented" list and "Proposed order" at the end. It builds on
 [verified sharing](VERIFIED_SHARING.md), [page observations](PAGE_OBSERVATIONS.md),
 [WASI process proofs](WASI_PROCESS_PROOFS.md) and the kernel `JetRegistry`
 (`packages/kernel/src/contracts.ts`).
@@ -91,8 +91,9 @@ lot where interpretation is the cost (from WASI_PROCESS_PROOFS.md):
 1. **"Replay by default" is right, but it does not cover the poll that motivated the proof.** Replay
    discloses the facts it replays. A secret-ballot tally cannot be replayed by a visitor or another
    page without showing them the ballots. Replay also has two gaps today:
-   - `page-sequence` programs, the poll's proved tally, have no replay form at all
-     (`share(…, { evidence: 'replay' })` throws `PAGE_OBSERVATION_REPLAY_UNAVAILABLE`);
+   - `page-sequence` programs, the poll's proved tally, had no replay form at all (Tier R below
+     closed this gap: they replay as `page-sequence-replay/v1`; only an export declared
+     `evidence: 'proof'` refuses replay, with `PAGE_OBSERVATION_REPLAY_REFUSED`);
    - replay checks the signatures, the fold and the consent, but no finality evidence. A source
      can withhold facts, and the receiver only learns "behind" or "incomparable" relative to what
      it already knows.
