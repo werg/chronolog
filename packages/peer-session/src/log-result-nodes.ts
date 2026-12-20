@@ -11,7 +11,7 @@ export const NOTICE_RESULT_BYTES = 40 * 1024
 export const NOTICE_RESULT_COUNT = 32
 export interface ResultNode { readonly hash: string; readonly bytes: Uint8Array }
 
-export function resultRoots(facts: readonly SignedFact[]): string[] {
+export function resultRoots(facts: readonly SignedFact[], limit = RESULT_COUNT): string[] {
   const roots = new Set<string>()
   for (const fact of facts) {
     if (fact.label !== 'public') continue
@@ -19,7 +19,7 @@ export function resultRoots(facts: readonly SignedFact[]): string[] {
       if (part.kind !== 'assertion' || part.relation !== 'claim' || part.tuple[0] !== 'execution') continue
       for (const hash of contentResourceHashes([part.tuple[2], part.tuple[7]])) {
         roots.add(hash)
-        if (roots.size === RESULT_COUNT) return [...roots]
+        if (roots.size === limit) return [...roots]
       }
     }
   }

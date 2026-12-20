@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, equalBytes, utf8 } from '@chronolog/canonical'
+import { computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'
 import { PAGES_BUILTIN_ID, PROLLY_BUILTIN_ID } from './pages-bridge.js'
@@ -325,6 +326,33 @@ it('writes a tree of files by reference in one command, replacing what stands at
   expect(await bounded.query('stat', { path: '/v' })).toBeNull()
   expect(await bounded.run('writeTree', { path: '/system', tree: await list([['a', beta, 4]]) })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
   expect(await bounded.run('writeTree', { path: '/v', tree: await list([['a', beta, 4]]) })).toMatchObject({ ok: true })
+  // Subtree policy beneath `path` must still be enforced per file.
+  const nestedPolicy = { ...vfsPolicy, adminPaths: ['/v/protected'] }
+  const sub = await vfsHarness({ policy: nestedPolicy, topics: vfsTopics, cas: h.cas })
+  expect(await sub.run('writeTree', { path: '/v', tree: await list([['ok.txt', beta, 4], ['protected/secret.txt', beta, 4]]) })).toMatchObject({ ok: false, code: 'vfs:admin_only' })
+  expect(await sub.query('stat', { path: '/v/ok.txt' })).toBeNull()
+})
+
+it('writes a 300-file nested tree well within the default QuickJS fuel budget', async () => {
+  const h = await vfsHarness()
+  try {
+    const blob = casRef((await putBlobDag(h.cas, utf8('payload'), 'public')).hash)
+    const files: [string, string, number][] = []
+    for (let i = 0; i < 300; i++) {
+      const dir = `pkg${String(i % 15).padStart(2, '0')}/sub${String(i % 5).padStart(2, '0')}`
+      files.push([`${dir}/file-${String(i).padStart(3, '0')}.mjs`, blob, 7])
+    }
+    files.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    const tree = casRef((await putBlobDag(h.cas, driveFileList(files), 'public')).hash)
+    const first = await h.run('writeTree', { path: '/dist', tree })
+    expect(first).toMatchObject({ ok: true })
+    expect(computeTotalFuel(first.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(650_000)
+    expect(await h.query('stat', { path: '/dist/pkg00/sub00/file-000.mjs' })).toMatchObject({ kind: 'file', ref: blob, size: 7, version: 1 })
+    const second = await h.run('writeTree', { path: '/dist', tree })
+    expect(second).toMatchObject({ ok: true })
+    expect(computeTotalFuel(second.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(750_000)
+    expect(await h.query('stat', { path: '/dist/pkg00/sub00/file-000.mjs' })).toMatchObject({ kind: 'file', ref: blob, size: 7, version: 2 })
+  } finally { h.sandbox.dispose() }
 })
 
 describe('files stored by reference keep their bytes when changed in place', () => {

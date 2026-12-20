@@ -163,16 +163,32 @@ const MAX_FILE_LIST_FILES = 65536;
  * a directory of another, each ref a blob of `size` bytes. At most MAX_FILE_LIST_FILES files and
  * MAX_FILE_LIST_BYTES bytes.
  */
+/** Fast normalized relative path check matching `normalizePath('/' + path) === '/' + path`. */
+function isNormalizedRelPath(path) {
+  if (typeof path !== 'string' || path.length === 0 || path.charCodeAt(0) === 47 || path.charCodeAt(path.length - 1) === 47) return false;
+  if (path.includes('\0') || path.includes('\\')) return false;
+  let start = 0;
+  for (let i = 0; i <= path.length; i++) {
+    if (i === path.length || path.charCodeAt(i) === 47) {
+      const len = i - start;
+      if (len === 0 || len > 255) return false;
+      if (len === 1 && path.charCodeAt(start) === 46) return false;
+      if (len === 2 && path.charCodeAt(start) === 46 && path.charCodeAt(start + 1) === 46) return false;
+      start = i + 1;
+    }
+  }
+  return true;
+}
+
 function readFileList(ref) {
   const bytes = blobSize(ref);
   if (typeof bytes !== 'number' || bytes > MAX_FILE_LIST_BYTES) return null;
   const raw = new Uint8Array(blobRead(ref, 0, bytes));
   let text = '';
   for (let at = 0; at < raw.length; at += 8192) {
-    const chunk = raw.subarray(at, at + 8192);
-    for (let i = 0; i < chunk.length; i++) if (chunk[i] >= 0x80) return null;
-    text += String.fromCharCode.apply(null, chunk);
+    text += String.fromCharCode.apply(null, raw.subarray(at, at + 8192));
   }
+  if (/[\u0080-\u00ff]/.test(text)) return null;
   let list;
   try { list = JSON.parse(text); } catch { return null; }
   if (!list || typeof list !== 'object' || Array.isArray(list) || Object.keys(list).length !== 2 ||
@@ -182,7 +198,7 @@ function readFileList(ref) {
   for (const file of list.files) {
     if (!Array.isArray(file) || file.length !== 3) return null;
     const [path, blob, size] = file;
-    if (typeof path !== 'string' || path === '' || normalizePath('/' + path) !== '/' + path) return null;
+    if (!isNormalizedRelPath(path)) return null;
     if (previous !== null && !(previous < path)) return null;
     if (typeof blob !== 'string' || !TREE_ROOT_REF.test(blob) || !Number.isSafeInteger(size) || size < 0) return null;
     // No file is also a directory of another (which sorts after it).
@@ -372,12 +388,38 @@ export const vfsComponent = {
       if (files === null) return { ok: false, code: 'vfs:invalid_tree' };
       const refusal = denied(path);
       if (refusal) return refusal;
+      // Since `denied(path)` already passed, per-file ACL checks are only required if a
+      // protected prefix sits strictly beneath `path` (and the caller is not an admin).
+      const isAdmin = policy.admins === undefined || ctx.can('administrator', tx.author);
+      const hasSubtreeRule = !isAdmin && (
+        policy.admins.some(p => beneath(p, path)) ||
+        policy.locks.some(({ prefix }) => beneath(prefix, path)) ||
+        (policy.home !== undefined && beneath(policy.home, path))
+      );
+      // Read existing subtree below `path/` in a single range scan (or 0 scans for a fresh dir)
+      // instead of O(N * depth) individual Prolly lookups + JSON.parse calls inside QuickJS.
+      const pathPrefix = path + '/';
+      const rootExisting = getEntry(cur.treeRoot, path);
+      const existingRaw = new Map();
+      if (rootExisting && rootExisting.kind === 'dir') {
+        for (const item of prollyRange(cur.treeRoot, { prefix: pathPrefix })) {
+          existingRaw.set(item.key, item.value);
+        }
+      }
+      const lookupEntry = (p) => {
+        if (p === path) return rootExisting;
+        if (p.startsWith(pathPrefix)) {
+          const raw = existingRaw.get(p);
+          return raw === undefined ? null : JSON.parse(raw);
+        }
+        return getEntry(cur.treeRoot, p);
+      };
       // The directories this write has made or found, by path.
       const dirs = new Set();
       const dirAt = (dirPath) => {
         const missing = [];
         for (let p = dirPath; p !== null && !dirs.has(p); p = parentPath(p)) {
-          const existing = getEntry(cur.treeRoot, p);
+          const existing = lookupEntry(p);
           if (existing && existing.kind === 'dir') break;
           missing.push(p);
         }
@@ -391,21 +433,33 @@ export const vfsComponent = {
         dirs.add(dirPath);
       };
       dirAt(path);
+      const hasExisting = existingRaw.size > 0;
       for (const [rel, ref, size] of files) {
-        const target = path + '/' + rel;
-        let existing = getEntry(cur.treeRoot, target);
+        const target = pathPrefix + rel;
+        let existing = null;
+        if (hasExisting) {
+          const raw = existingRaw.get(target);
+          if (raw !== undefined) existing = JSON.parse(raw);
+        }
         if (existing && existing.kind === 'dir') {
-          const code = pathDenial(policy, target, tx, ctx, 'delete');
-          if (code !== null) return { ok: false, code };
-          for (const item of prollyRange(cur.treeRoot, { prefix: target + '/' })) ops.push({ type: 'delete', key: item.key });
+          if (!isAdmin) {
+            const code = pathDenial(policy, target, tx, ctx, 'delete');
+            if (code !== null) return { ok: false, code };
+          }
+          const subPrefix = target + '/';
+          for (const key of existingRaw.keys()) {
+            if (key.startsWith(subPrefix)) ops.push({ type: 'delete', key });
+          }
           existing = null;
-        } else {
+        } else if (hasSubtreeRule) {
           const fileRefusal = denied(target);
           if (fileRefusal) return fileRefusal;
         }
         if (existing && existing.kind !== 'file') existing = null;
         if (policy.max !== undefined && (blobSize(ref) !== size || size > policy.max)) return { ok: false, code: 'vfs:file_too_large', detail: target };
-        dirAt(parentPath(target));
+        const slash = target.lastIndexOf('/');
+        const parent = slash <= 0 ? '/' : target.slice(0, slash);
+        if (!dirs.has(parent)) dirAt(parent);
         ops.push({ type: 'set', key: target, value: JSON.stringify({
           kind: 'file',
           ino: existing ? existing.ino : cur.nextIno++,

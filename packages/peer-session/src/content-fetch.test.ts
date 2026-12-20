@@ -110,17 +110,17 @@ describe('bounded public content retrieval', () => {
       domains: [domainRecordOf({ domain: 'files', isDefaultDomain: true, topics: ['files'] })],
       modules: { cas: source.cas, sandbox: new QuickJsSandbox() },
     })
-    const read = source.cas.get.bind(source.cas)
+    const readMany = source.cas.getMany.bind(source.cas)
     const requests = vi.spyOn(host, 'getContent')
-    for (const stopAfter of [0, 1, 2, 3]) {
+    for (const stopAfter of [0, 1, 2]) {
       const controller = new AbortController()
       const reason = new Error('no longer needed')
       let reads = 0
       if (stopAfter === 0) controller.abort(reason)
-      const spy = vi.spyOn(source.cas, 'get').mockImplementation(async (...args) => {
-        const node = await read(...args)
+      const spy = vi.spyOn(source.cas, 'getMany').mockImplementation(async (...args) => {
+        const nodes = await readMany(...args)
         if (++reads === stopAfter) controller.abort(reason)
-        return node
+        return nodes
       })
       await expect(reader.fetchContent([source.root], undefined, { signal: controller.signal })).rejects.toBe(reason)
       expect(reads).toBe(stopAfter)
@@ -158,6 +158,22 @@ describe('bounded public content retrieval', () => {
     await reader.bootFromHost()
     await reader.fetchContent([next])
     for (const hash of [next, source.left, right]) expect(await readerCas.get(hash, 'public')).not.toBeNull()
+    // A lazy reader that fetched only the root node (links: false) learns its unfetched children
+    // are held by the host, so publishing a CoW sibling root skips holdsContent and uploads only new nodes.
+    const lazyCas = fresh()
+    const lazyReader = new LogSession({
+      logId: genesis.logId, identity, host, domains: genesis.domains,
+      modules: { cas: lazyCas, sandbox: new QuickJsSandbox() },
+    })
+    await lazyReader.bootFromHost()
+    await lazyReader.fetchContent([next], undefined, { links: false })
+    expect(await lazyCas.get(source.left, 'public')).toBeNull()
+    const thirdRight = await lazyCas.put(utf8('third right leaf'), [], 'public')
+    const cowRoot = await lazyCas.put(utf8('cow root'), [source.left, thirdRight], 'public')
+    const probes = vi.spyOn(host, 'holdsContent')
+    expect(await lazyReader.publishContent([cowRoot])).toBe(2)
+    expect(probes).not.toHaveBeenCalled()
+    probes.mockRestore()
   })
 
   it('rejects root, discovered-node and edge overflows before following or storing the offending batch', async () => {

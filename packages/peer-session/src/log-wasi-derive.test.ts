@@ -8,6 +8,7 @@ import {
 import { ContentAddressedStore, MemoryBytesStore, casRef, putBlobDag, putPackageDag } from '@chronolog/records'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { resultRoots } from './log-result-nodes.js'
 import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 
 const REDUCER = `
@@ -150,6 +151,33 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)
       expect(await reader.query('os', 'process', null)).toEqual(expected)
+
+      // Cold latecomer folding many claimed facts batches all shallow claim roots in one `{ links: false }` fetch
+      // instead of issuing one serial HTTP getContent RTT per claimed fact.
+      const claimRootHashes = new Set<string>()
+      for (let i = 0; i < 10; i++) {
+        const res = await writer.authorCommand({ domain: 'os', topic: 'process', command: 'run', input: { stdin: `batch-msg-${i}` }, attest: true })
+        for (const h of resultRoots([res.fact])) claimRootHashes.add(h)
+      }
+      await writer.syncWithHost()
+      const finalExpected = await writer.query('os', 'process', null)
+      const coldLatecomerFetches = vi.spyOn(host, 'getContent')
+      const latecomer = new LogSession({
+        logId: genesis.logId, identity: createLogIdentity({ accountId: 'latecomer' }), host, domains: genesis.domains,
+        modules: {
+          cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
+          sandbox,
+          derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } },
+        },
+      })
+      await latecomer.bootFromHost()
+      expect(latecomer.interruptedFolds.size).toBe(0)
+      expect(await latecomer.query('os', 'process', null)).toEqual(finalExpected)
+      const claimRootCalls = coldLatecomerFetches.mock.calls.filter(([, hashes, opts]) =>
+        opts?.closure !== true && hashes.some(h => claimRootHashes.has(h)))
+      expect(claimRootCalls).toHaveLength(1)
+      expect(claimRootCalls[0]![1].length).toBeGreaterThanOrEqual(claimRootHashes.size)
+      coldLatecomerFetches.mockRestore()
     } finally { sandbox.dispose() }
   })
 })

@@ -2759,8 +2759,8 @@ export class LogSession {
         }
       }
       const eagerPrefetch = isIdle && (progress?.idlePriority === 'active' || progress?.idlePriority === 'explicit')
-      const FETCH_SLICE_HASHES = !isIdle ? 24 : eagerPrefetch ? 16 : 8
-      const FETCH_CONCURRENCY = !isIdle ? 6 : eagerPrefetch ? 4 : 1
+      const FETCH_SLICE_HASHES = !isIdle ? 64 : eagerPrefetch ? 32 : 8
+      const FETCH_CONCURRENCY = !isIdle ? 8 : eagerPrefetch ? 4 : 1
       const slices: string[][] = []
       if (host !== null) {
         for (let i = 0; i < hostTodo.length; i += FETCH_SLICE_HASHES) slices.push(hostTodo.slice(i, i + FETCH_SLICE_HASHES))
@@ -2774,13 +2774,17 @@ export class LogSession {
       // In `adaptive` mode (demand-faulted roots like process checkpoints), single-root headers
       // (depth 0 checkpoint -> depth 1 ramRoot) probe without closure (~2 KiB); once fanout expands,
       // per-round `roundHits` distinguishes cold heaps (stream closure in parallel 2 MiB chunks) from
-      // warm CoW deltas (closure stays off so we fetch only dirty branches).
+      // warm CoW deltas (closure stays off so we fetch only dirty branches). Wide leaf frontiers at
+      // depth >= 2 (`hostTodo.length >= FETCH_SLICE_HASHES`) already fill each 64-hash GET slice
+      // without server-side link decompression.
       const isProbingHeader = progress?.closure === 'adaptive' && currentRound <= 1 && hostTodo.length <= 2
       const isDelta = roundHits >= 2 && roundHits * 2 >= hostTodo.length
+      const isWideFrontier = currentRound >= 2 && hostTodo.length >= FETCH_SLICE_HASHES
       const closure = progress?.links !== false
         && progress?.closure !== false
         && !isDelta
         && !isProbingHeader
+        && !isWideFrontier
       const ingestSlice = async (index: number, got: Awaited<ReturnType<LogServiceApi['getContent']>>, flushImmediately: boolean): Promise<void> => {
         for (const h of got.absent) missing.add(h)
         const inflate = { inflated: 0 }
@@ -2831,7 +2835,11 @@ export class LogSession {
           }
           const cachedNode = cachedNodes.get(at)
           if (cachedNode !== undefined) {
-            if (closure) for (const link of cachedNode.links) allowed.add(link)
+            this.#hostHolds.add(n.hash)
+            for (const link of cachedNode.links) {
+              this.#hostHolds.add(link)
+              if (closure) allowed.add(link)
+            }
             answered.add(n.hash)
             seen.add(n.hash)
             if (progress?.links !== false) for (const link of cachedNode.links) if (!seen.has(link)) want.push(link)
@@ -2844,7 +2852,12 @@ export class LogSession {
             if (requested.has(n.hash)) missing.add(n.hash)
             continue
           }
-          if (closure) for (const link of decodeCasNode(bytes).links) allowed.add(link)
+          const nodeLinks = decodeCasNode(bytes).links
+          this.#hostHolds.add(n.hash)
+          for (const link of nodeLinks) {
+            this.#hostHolds.add(link)
+            if (closure) allowed.add(link)
+          }
           if (answered.has(n.hash)) continue
           answered.add(n.hash)
           seen.add(n.hash)
@@ -3306,7 +3319,7 @@ export class LogSession {
     if (cas === undefined || !this.host) return { kind: 'none' }
     const roots = await unpublishedDeclaredRoots(this.#authoringAccess, facts)
     if (roots.length === 0) return { kind: 'none' }
-    const MAX_INLINE_NODES = 256
+    const MAX_INLINE_NODES = 512
     const MAX_INLINE_BYTES = 512 * 1024
     const order: string[] = []
     const seen = new Set<string>()
@@ -3964,7 +3977,14 @@ export class LogSession {
             return answer
           }, 'tree', {
             closure: true,
-            ...(shown !== null ? { onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => shown.node(h, bytes, links, fetched), onAnswer: () => shown.flush() } : {}),
+            onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
+              if (fetched) {
+                this.#hostHolds.add(h)
+                for (const link of links) this.#hostHolds.add(link)
+              }
+              shown?.node(h, bytes, links, fetched)
+            },
+            ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
           }).then(() => true, () => false) : false
           if (!loaded && cas && host && this.#hasContentFallback()) {
             loaded = await this.#fetchNodesInto(cas, host, trees, shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)
@@ -6741,6 +6761,13 @@ export class LogSession {
     const tried = new Set<string>()
     let interruption: FoldInterruptedError | null = null
     const apply = async (engine: DomainFoldEngine, items: typeof rows, settled: boolean, onApplied?: (n: number) => void) => {
+      // Cold/multi-fact replay on a trusting replica: prefetch all shallow claim JSON nodes
+      // (`outputRoot` & `readsRoot`, never RAM checkpoints or program closures) in one batched
+      // `{ links: false }` round instead of one serial 2-hash HTTP RTT per claimed fact.
+      if (items.length > 1 && domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.host !== null && this.#deriveOptions?.policy?.mode !== 'execute') {
+        const claimRoots = resultRoots(items.map(r => r.fact), 1024)
+        if (claimRoots.length > 0) await this.fetchContent(claimRoots, undefined, { links: false }).catch(() => undefined)
+      }
       let applied = 0
       for (const r of items) {
         try { await this.#foldRow(engine, domain, r, settled, tried) } catch (err) { if (!(err instanceof FoldInterruptedError)) throw err; interruption = err; break }
