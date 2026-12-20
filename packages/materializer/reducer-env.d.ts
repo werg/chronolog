@@ -143,6 +143,22 @@ declare module 'chronolog:prolly' {
    * Roots are `cas:sha256-` references (a bare hash is accepted too). A value naming a
    * `cas:sha256-` reference links it, so the tree's CAS closure (GC, export, sync) includes it.
    */
+  export interface ProllySpliceTreeSpec {
+    readonly path: string
+    readonly tree: string
+    readonly nextIno: number
+    readonly author: string
+    readonly opId: string
+    readonly nowMs: number
+    readonly maxFileBytes?: number
+    readonly adminPrefixes?: readonly string[]
+    readonly lockedPrefixes?: readonly string[]
+    readonly homePrefix?: string | null
+    readonly homeUserPrefix?: string | null
+  }
+  export type ProllySpliceTreeResult =
+    | { readonly ok: true; readonly treeRoot: string; readonly nextIno: number; readonly files: number }
+    | { readonly ok: false; readonly code: string; readonly detail?: string }
   export function createEmpty(options?: ProllyCreateOptions): string
   export function get(root: string, key: string): string | null
   export function set(root: string, key: string, value: string): string
@@ -150,6 +166,7 @@ declare module 'chronolog:prolly' {
   export function mutate(root: string, ops: readonly ProllyStringMutation[]): string
   export function range(root: string, options?: ProllyRangeQueryOptions): readonly ProllyStringEntry[]
   export function count(root: string): number
+  export function spliceTree(root: string, spec: ProllySpliceTreeSpec): ProllySpliceTreeResult
 }
 
 declare module 'chronolog/reducer' {

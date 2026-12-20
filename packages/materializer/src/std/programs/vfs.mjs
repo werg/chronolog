@@ -5,6 +5,7 @@ import {
   get as prollyGet,
   mutate as prollyMutate,
   range as prollyRange,
+  spliceTree as prollySpliceTree,
 } from 'chronolog:prolly';
 import { sha256 } from 'chronolog:crypto';
 import { componentProgram } from 'chronolog/reducer';
@@ -149,64 +150,6 @@ function planEnsureParents(cur, path, nowMs, author, ops) {
     ops.push({ type: 'set', key: dirPath, value: JSON.stringify(entry) });
   }
   return true;
-}
-
-/** The format of the file list a `writeTree` names (see `readFileList`). */
-const FILE_LIST_FORMAT = 'chronolog-file-list/v1';
-const MAX_FILE_LIST_BYTES = 8 * 1024 * 1024;
-const MAX_FILE_LIST_FILES = 65536;
-
-/**
- * The files of the list at `ref`, or null when it is not one: a blob of ASCII JSON
- * `{ "format": "chronolog-file-list/v1", "files": [[path, ref, size], ...] }`, each path relative
- * and normalized, in strictly increasing order (UTF-16 code units, as JS compares strings), none
- * a directory of another, each ref a blob of `size` bytes. At most MAX_FILE_LIST_FILES files and
- * MAX_FILE_LIST_BYTES bytes.
- */
-/** Fast normalized relative path check matching `normalizePath('/' + path) === '/' + path`. */
-function isNormalizedRelPath(path) {
-  if (typeof path !== 'string' || path.length === 0 || path.charCodeAt(0) === 47 || path.charCodeAt(path.length - 1) === 47) return false;
-  if (path.includes('\0') || path.includes('\\')) return false;
-  let start = 0;
-  for (let i = 0; i <= path.length; i++) {
-    if (i === path.length || path.charCodeAt(i) === 47) {
-      const len = i - start;
-      if (len === 0 || len > 255) return false;
-      if (len === 1 && path.charCodeAt(start) === 46) return false;
-      if (len === 2 && path.charCodeAt(start) === 46 && path.charCodeAt(start + 1) === 46) return false;
-      start = i + 1;
-    }
-  }
-  return true;
-}
-
-function readFileList(ref) {
-  const bytes = blobSize(ref);
-  if (typeof bytes !== 'number' || bytes > MAX_FILE_LIST_BYTES) return null;
-  const raw = new Uint8Array(blobRead(ref, 0, bytes));
-  let text = '';
-  for (let at = 0; at < raw.length; at += 8192) {
-    text += String.fromCharCode.apply(null, raw.subarray(at, at + 8192));
-  }
-  if (/[\u0080-\u00ff]/.test(text)) return null;
-  let list;
-  try { list = JSON.parse(text); } catch { return null; }
-  if (!list || typeof list !== 'object' || Array.isArray(list) || Object.keys(list).length !== 2 ||
-      list.format !== FILE_LIST_FORMAT || !Array.isArray(list.files) || list.files.length > MAX_FILE_LIST_FILES) return null;
-  let previous = null;
-  const paths = new Set();
-  for (const file of list.files) {
-    if (!Array.isArray(file) || file.length !== 3) return null;
-    const [path, blob, size] = file;
-    if (!isNormalizedRelPath(path)) return null;
-    if (previous !== null && !(previous < path)) return null;
-    if (typeof blob !== 'string' || !TREE_ROOT_REF.test(blob) || !Number.isSafeInteger(size) || size < 0) return null;
-    // No file is also a directory of another (which sorts after it).
-    for (let at = path.indexOf('/'); at > 0; at = path.indexOf('/', at + 1)) if (paths.has(path.slice(0, at))) return null;
-    paths.add(path);
-    previous = path;
-  }
-  return list.files;
 }
 
 /** True when `path` has at least one entry below it. */
@@ -378,110 +321,53 @@ export const vfsComponent = {
     if (action === 'writeTree') {
       // Many files by reference in one write: each file of the list `tree` names becomes
       // `path/<its path>`, holding the blob the list names, as a `writeFile { ref, size }` would.
-      // No byte crosses, and no blob is read unless the policy bounds file sizes. The write
-      // replaces whatever stands at its paths: a file where it needs a directory, a directory
-      // (with everything below it) where it puts a file.
+      // Uses the native host `chronolog:prolly` `spliceTree` builtin for O(log N + K) subtree
+      // insertion without QuickJS per-file bytecode overhead (so 1,000-10,000+ file installs
+      // commit in 1 fact well within the default 1M fuel budget).
       const path = normalizePath(input.path);
       if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
       if (typeof input.tree !== 'string' || !TREE_ROOT_REF.test(input.tree)) return { ok: false, code: 'vfs:invalid_ref' };
-      const files = readFileList(input.tree);
-      if (files === null) return { ok: false, code: 'vfs:invalid_tree' };
       const refusal = denied(path);
       if (refusal) return refusal;
-      // Since `denied(path)` already passed, per-file ACL checks are only required if a
-      // protected prefix sits strictly beneath `path` (and the caller is not an admin).
       const isAdmin = policy.admins === undefined || ctx.can('administrator', tx.author);
-      const hasSubtreeRule = !isAdmin && (
-        policy.admins.some(p => beneath(p, path)) ||
-        policy.locks.some(({ prefix }) => beneath(prefix, path)) ||
-        (policy.home !== undefined && beneath(policy.home, path))
-      );
-      // Read existing subtree below `path/` in a single range scan (or 0 scans for a fresh dir)
-      // instead of O(N * depth) individual Prolly lookups + JSON.parse calls inside QuickJS.
-      const pathPrefix = path + '/';
-      const rootExisting = getEntry(cur.treeRoot, path);
-      const existingRaw = new Map();
-      if (rootExisting && rootExisting.kind === 'dir') {
-        for (const item of prollyRange(cur.treeRoot, { prefix: pathPrefix })) {
-          existingRaw.set(item.key, item.value);
+      const adminPrefixes = isAdmin ? [] : policy.admins.filter(p => beneath(p, path));
+      const lockedPrefixes = isAdmin ? [] : policy.locks
+        .filter(({ prefix, topic, flag }) => {
+          if (!beneath(prefix, path)) return false;
+          const source = ctx.topic(topic);
+          return source != null && Object.hasOwn(source, flag) && Boolean(source[flag]);
+        })
+        .map(l => l.prefix);
+      let homePrefix = null;
+      let homeUserPrefix = null;
+      if (!isAdmin && policy.home !== undefined && beneath(policy.home, path)) {
+        homePrefix = policy.home;
+        const id = typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
+        const principal = /^[A-Za-z0-9_.-]{1,128}$/.test(id) ? id : 'sha256-' + sha256(id);
+        const accounts = ctx.topic(policy.accountsTopic)?.accounts;
+        const user = accounts && Object.hasOwn(accounts, principal) ? accounts[principal]?.user : null;
+        if (typeof user === 'string' && user && normalizePath('/' + user) === '/' + user && !user.includes('/')) {
+          homeUserPrefix = policy.home + '/' + user;
         }
       }
-      const lookupEntry = (p) => {
-        if (p === path) return rootExisting;
-        if (p.startsWith(pathPrefix)) {
-          const raw = existingRaw.get(p);
-          return raw === undefined ? null : JSON.parse(raw);
-        }
-        return getEntry(cur.treeRoot, p);
-      };
-      // The directories this write has made or found, by path.
-      const dirs = new Set();
-      const dirAt = (dirPath) => {
-        const missing = [];
-        for (let p = dirPath; p !== null && !dirs.has(p); p = parentPath(p)) {
-          const existing = lookupEntry(p);
-          if (existing && existing.kind === 'dir') break;
-          missing.push(p);
-        }
-        for (let i = missing.length - 1; i >= 0; i--) {
-          dirs.add(missing[i]);
-          ops.push({ type: 'set', key: missing[i], value: JSON.stringify({
-            kind: 'dir', ino: cur.nextIno++, path: missing[i], mode: 0o755, version: 1,
-            createdBy: tx.author, createdAtMs: nowMs, updatedBy: tx.author, updatedAtMs: nowMs,
-          }) });
-        }
-        dirs.add(dirPath);
-      };
-      dirAt(path);
-      const hasExisting = existingRaw.size > 0;
-      for (const [rel, ref, size] of files) {
-        const target = pathPrefix + rel;
-        let existing = null;
-        if (hasExisting) {
-          const raw = existingRaw.get(target);
-          if (raw !== undefined) existing = JSON.parse(raw);
-        }
-        if (existing && existing.kind === 'dir') {
-          if (!isAdmin) {
-            const code = pathDenial(policy, target, tx, ctx, 'delete');
-            if (code !== null) return { ok: false, code };
-          }
-          const subPrefix = target + '/';
-          for (const key of existingRaw.keys()) {
-            if (key.startsWith(subPrefix)) ops.push({ type: 'delete', key });
-          }
-          existing = null;
-        } else if (hasSubtreeRule) {
-          const fileRefusal = denied(target);
-          if (fileRefusal) return fileRefusal;
-        }
-        if (existing && existing.kind !== 'file') existing = null;
-        if (policy.max !== undefined && (blobSize(ref) !== size || size > policy.max)) return { ok: false, code: 'vfs:file_too_large', detail: target };
-        const slash = target.lastIndexOf('/');
-        const parent = slash <= 0 ? '/' : target.slice(0, slash);
-        if (!dirs.has(parent)) dirAt(parent);
-        ops.push({ type: 'set', key: target, value: JSON.stringify({
-          kind: 'file',
-          ino: existing ? existing.ino : cur.nextIno++,
-          path: target,
-          ref,
-          pageRoot: null,
-          pageSize: existing?.pageSize ?? 4096,
-          size,
-          mode: existing?.mode ?? 0o644,
-          concurrency: existing && VALID_CONCURRENCY.has(existing.concurrency) ? existing.concurrency : 'conflict-fork',
-          label: existing?.label ?? null,
-          mediaType: existing?.mediaType ?? 'application/octet-stream',
-          version: (existing ? Number(existing.version) || 0 : 0) + 1,
-          opId: tx.opId,
-          createdBy: existing ? existing.createdBy : tx.author,
-          createdAtMs: existing ? existing.createdAtMs : nowMs,
-          updatedBy: tx.author,
-          updatedAtMs: nowMs,
-        }) });
+      const res = prollySpliceTree(cur.treeRoot, {
+        path,
+        tree: input.tree,
+        nextIno: cur.nextIno,
+        author: tx.author,
+        opId: tx.opId,
+        nowMs,
+        ...(policy.max !== undefined ? { maxFileBytes: policy.max } : {}),
+        ...(adminPrefixes.length > 0 ? { adminPrefixes } : {}),
+        ...(lockedPrefixes.length > 0 ? { lockedPrefixes } : {}),
+        ...(homePrefix !== null ? { homePrefix, homeUserPrefix } : {}),
+      });
+      if (!res || !res.ok) {
+        return { ok: false, code: res?.code ?? 'vfs:invalid_tree', ...(res?.detail !== undefined ? { detail: res.detail } : {}) };
       }
-      if (ops.length > 0) cur.treeRoot = prollyMutate(cur.treeRoot, ops);
-      return { ok: true, state: cur, events: [{ type: 'vfs.write_tree', payload: { path, tree: input.tree, files: files.length, treeRoot: cur.treeRoot } }] };
+      cur.treeRoot = res.treeRoot;
+      cur.nextIno = res.nextIno;
+      return { ok: true, state: cur, events: [{ type: 'vfs.write_tree', payload: { path, tree: input.tree, files: res.files, treeRoot: cur.treeRoot } }] };
     }
 
     if (action === 'writeFile' || action === 'writeRange' || action === 'append' || action === 'truncate') {
