@@ -257,6 +257,8 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
     hash: binding.programHash,
     parallel: true,
+    // Its runs are derivations the host memoizes by inputs and read set: folding it again is cheap
+    ...(derive !== undefined ? { memoized: true } : {}),
     binding,
     async reduce(state, command, input, ctx) {
       if (unrunnable !== null) throw unrunnable
@@ -316,7 +318,12 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
         throw new ProgramRejectedError(typeof rec['code'] === 'string' && rec['code'].length > 0 ? rec['code'] : 'reducer:rejected',
           typeof rec['detail'] === 'string' ? rec['detail'] : undefined)
       }
-      return { state: rec['state'] === undefined ? null : rec['state'] }
+      // `applies`: the topics whose `applyFrom` the fold runs right after this part (derived applies)
+      const applies = rec['applies']
+      if (applies !== undefined && (!Array.isArray(applies) || !applies.every(t => typeof t === 'string'))) {
+        throw new ProgramRejectedError('vm:invalid_reducer_return', 'applies')
+      }
+      return { state: rec['state'] === undefined ? null : rec['state'], ...(applies !== undefined && applies.length > 0 ? { applies: applies as string[] } : {}) }
     },
     async query(state, input, queryOptions) {
       if (unrunnable !== null) throw unrunnable

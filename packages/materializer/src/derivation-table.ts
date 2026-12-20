@@ -385,6 +385,9 @@ function jetStaysHere(job: DerivationJob, registry: JetRegistry | undefined, run
   return jet !== undefined && !registry.isQuarantined(jet.jetId) && !runsOnWorkers(jet)
 }
 
+/** How many contexts' answers of one derivation a table keeps for `#sameRun`. */
+const SAME_RUN_KEPT = 4
+
 function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
 }
@@ -459,6 +462,8 @@ export class DerivationTable implements DeriveHost {
   readonly #options: DerivationTableOptions
   readonly #descriptors = new Map<string, DerivationDescriptor>()
   readonly #answers = new Map<string, DerivationAnswer>()
+  /** Answers run here by derivation hash, newest last (`SAME_RUN_KEPT` each): `#sameRun` looks there. */
+  readonly #byDerivation = new Map<string, DerivationAnswer[]>()
   /** Read sets asked for (`DeriveRequest.reads`), per answer: made once, from the answer and its request. */
   readonly #readSets = new WeakMap<DerivationAnswer, DeriveReadSet | null>()
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
@@ -754,6 +759,15 @@ export class DerivationTable implements DeriveHost {
       this.#answers.delete(keys.execKey)
       this.#validIn.delete(keys.execKey)
       break
+    }
+    // The same run in another context (docs/PARALLEL_FOLDS.md): a run is its derivation and its
+    // read set, as claims name it, so an earlier answer of this derivation whose reads hold here is
+    // this request's answer. A write folded again after unrelated drive writes, a stale parallel
+    // trial's rerun, and a submit after its simulation run the program once.
+    const same = await this.#sameRun(d, request, keys, view, run)
+    if (same !== null) {
+      this.#learn(same)
+      return
     }
     const recorded = this.#options.recorded?.(keys.execKey)
     if (recorded !== undefined && recorded.basis !== 'claimed' && recorded.keys.drvHash === keys.drvHash &&
@@ -1379,7 +1393,33 @@ export class DerivationTable implements DeriveHost {
     }
   }
 
+  /**
+   * The newest answer this table executed for `request`'s derivation in another context whose read
+   * set is valid in this one, as the answer here; null when none is. One-shot `wasi-proc-v3` runs
+   * only: a quantum resumes a process, claims keep their quorum, and a proof can fail its re-check.
+   */
+  async #sameRun(d: DerivationDescriptor, request: DeriveRequest, keys: DeriveKeys, view?: DeriveView, run?: DeriveScheduling): Promise<DerivationAnswer | null> {
+    if (d.profile !== WASI_PROC_V3_PROFILE || isWasiQuantum(request.inputs) || (doesQueryLog(d) && view === undefined)) return null
+    const earlier = this.#byDerivation.get(keys.drvHash)
+    if (earlier === undefined) return null
+    for (let i = earlier.length - 1; i >= 0; i--) {
+      const a = earlier[i]!
+      if (a.keys.execKey === keys.execKey || this.#disprovedSince(a)) continue
+      if (!(await this.#valid(d, request, a.reads, view, run))) continue
+      return { ...a, request, keys, view: doesQueryLog(d) ? view : undefined }
+    }
+    return null
+  }
+
   #learn(a: DerivationAnswer): void {
+    if (a.basis === 'executed' && a.profile === WASI_PROC_V3_PROFILE && !isWasiQuantum(a.request.inputs)) {
+      const kept = this.#byDerivation.get(a.keys.drvHash) ?? []
+      if (!kept.some(k => k.keys.execKey === a.keys.execKey)) {
+        kept.push(a)
+        if (kept.length > SAME_RUN_KEPT) kept.shift()
+        this.#byDerivation.set(a.keys.drvHash, kept)
+      }
+    }
     if (a.profile === CONTINUATION_PROFILE) {
       if (a.basis !== 'executed' || a.continuationStepRef === undefined) throw new Error('CONTINUATION_EXECUTION_REQUIRED')
       this.#executedSteps.add(a.continuationStepRef)

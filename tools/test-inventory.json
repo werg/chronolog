@@ -75,7 +75,7 @@
   "packages/materializer/src/wasi-proc-v3-run-io.test.ts": 6,
   "packages/materializer/src/wasi-proc-v3-terminal.test.ts": 3,
   "packages/materializer/src/wasi-proc-v3-tmp.test.ts": 8,
-  "packages/materializer/src/wasi-proc-v3.test.ts": 24,
+  "packages/materializer/src/wasi-proc-v3.test.ts": 25,
   "packages/materializer/src/wasi-process-derive.test.ts": 34,
   "packages/materializer/src/wasi-process-jet-sources.test.ts": 1,
   "packages/materializer/src/wasi-process-proof.test.ts": 59,

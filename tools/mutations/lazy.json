@@ -1118,5 +1118,21 @@
     "replace": "return this.#requested(() => ((_: ReadSource, read: () => Promise<unknown>) => read())(source, () => program.query(captured.states.get(topic)",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "carries public content by reference: a cold reader fetches none of it until it reads it"
+  },
+  {
+    "id": "lazy-same-run-not-reused",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "const same = await this.#sameRun(d, request, keys, view, run)",
+    "replace": "const same = null as DerivationAnswer | null",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "runs a step once: a drive changed only where the run did not read reuses its answer, a changed read runs it again"
+  },
+  {
+    "id": "lazy-same-run-reads-unchecked",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (!(await this.#valid(d, request, a.reads, view, run))) continue\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
+    "test": "runs a step once: a drive changed only where the run did not read reuses its answer, a changed read runs it again"
   }
 ]

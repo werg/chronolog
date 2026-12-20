@@ -518,6 +518,47 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect(() => validateWasiProcV3Descriptor({ ...base, image: 'not-a-ref' })).toThrow('WASI_PROC_V3_DESCRIPTOR_IMAGE_INVALID')
   })
 
+  it('runs a step once: a drive changed only where the run did not read reuses its answer, a changed read runs it again', async () => {
+    // docs/PARALLEL_FOLDS.md: a run is its derivation and its read set, so a write folded again on
+    // another drive (a rebase, a stale parallel trial, a submit after its simulation) runs once
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const mainWasm = buildProcHostTestWasm({
+      readPath: '/mnt/hello.txt', writePath: '/mnt/out.txt', writeContent: 'written-from-wasm-v3',
+      queryTopic: 'meta', queryJson: JSON.stringify({ key: 'version' }),
+      spawnJson: JSON.stringify({ package: 'child', args: ['child'] }), hashInput: 'chronolog-native-v3', exceptions: false,
+    })
+    const fn = await putWasiProcV3Descriptor(cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      program: casRef(await cas.put(mainWasm, [], 'public')),
+      packages: { child: casRef(await cas.put(buildHelloWasm('hello-from-child-pkg'), [], 'public')) },
+      queriesLog: true, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
+    })
+    let runs = 0
+    const table = new DerivationTable({ cas, sandbox: { invoke: () => Promise.reject(new Error('unexpected reducer')) }, allowed: new Set([fn]),
+      policy: { mode: 'execute' }, partition: 'public', logId: 'a'.repeat(64), onRun: () => { runs++ } })
+    const view = { topics: { meta: 42 }, imports: {} }
+    const ask = async (files: Record<string, string>) => {
+      const request = { fn, inputs: { args: ['main'], timeMs: 1_700_000_000_000, intentId: '7'.repeat(64) }, context: { drive: await seedVfsTree(cas, files) } }
+      await table.resolve(request, view)
+      return table.known(request)!
+    }
+    const first = await ask({ '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v1' })
+    expect(runs).toBe(1)
+    expect((first.output as unknown as WasiProcV3Output).stdout.split('\n')[0]).toBe('from-prolly-vfs')
+    const unrelated = await ask({ '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v2-changed' })
+    expect(runs).toBe(1)
+    expect(unrelated.keys.execKey).not.toBe(first.keys.execKey)
+    expect(unrelated.output).toEqual(first.output)
+    expect(unrelated.readsRoot).toBe(first.readsRoot)
+    expect(unrelated.outputRoot).toBe(first.outputRoot)
+    // What it read changed: another run
+    const changed = await ask({ '/hello.txt': 'changed!', '/unrelated.txt': 'v2-changed' })
+    expect(runs).toBe(2)
+    expect((changed.output as unknown as WasiProcV3Output).stdout.split('\n')[0]).toBe('changed!')
+    expect(changed.readsRoot).not.toBe(first.readsRoot)
+  })
+
   it('memoizes pure tool invocations globally across logs (Fix 2) and dispatches/quarantines jets', async () => {
     clearPureWasiProcV3Memo()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
