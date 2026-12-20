@@ -438,5 +438,13 @@
     "replace": "    if (stored !== undefined && stored.label === group && stored.epoch === epoch && stored.v < 0) {",
     "suite": "packages/peer-session/src/log-session-robustness.test.ts",
     "test": "sends a write sealed before a reopen as the same envelope: a service that stored it, its answer lost, holds it once"
+  },
+  {
+    "id": "hosts-outbox-stored-envelope-not-tried",
+    "source": "packages/peer-session/src/log-session-sync.ts",
+    "find": "minWriteEpoch !== undefined && stored.epoch < minWriteEpoch && !triedStoredEnvelopes.has(item)",
+    "replace": "minWriteEpoch !== undefined && stored.epoch < 0 && !triedStoredEnvelopes.has(item)",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "sends a write sealed before a rotation as its stored bytes once: held, it settles; not held, it is sealed again under the new epoch; the service holds each once"
   }
 ]

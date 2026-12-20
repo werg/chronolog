@@ -18,6 +18,7 @@ import {
   sealGroupLockbox,
   type LogPrincipalIdentity,
   metadataHiddenAt,
+  rotateGroupEpoch,
 } from './log-session.js'
 import { PAGE } from '@chronolog/authority'
 import { deviceSubjectOf, signHostRequest } from './datalog-authority.js'
@@ -131,6 +132,45 @@ describe('log session robustness', () => {
     })
     expect(page.entries.filter(e => e.encryptedEnvelope !== undefined)).toHaveLength(1)
     expect(texts(second)).toEqual(['once'])
+    await second.close()
+  })
+
+  it('sends a write sealed before a rotation as its stored bytes once: held, it settles; not held, it is sealed again under the new epoch; the service holds each once', async () => {
+    const { host, owner, member, group, genesis, session } = await teamLog()
+    const store = new MemoryBytesStore()
+    const first = session(member, store)
+    await first.bootFromHost()
+    // One request with both writes: the service stores the first, the second never arrives, and the answer is lost
+    const submit = host.submitEntries.bind(host)
+    let lose = true
+    host.submitEntries = async (logId, params) => {
+      if (lose && params.domain === 'team') {
+        lose = false
+        await submit(logId, { ...params, items: params.items.slice(0, 1) })
+        throw new Error('NETWORK_LOST')
+      }
+      return submit(logId, params)
+    }
+    await first.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'stored' } })
+    await first.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'dropped' } })
+    await first.syncWithHost()
+    expect(first.pendingCount).toBe(2)
+    await first.flush()
+    await first.close()
+    // The group rotates while the device is closed: epoch 1 may no longer be written
+    const key2 = generateEpochKey()
+    const seal = (who: LogPrincipalIdentity) => sealGroupLockbox({ logId: genesis.logId, group, epoch: 2, epochKey: key2, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
+    await rotateGroupEpoch(host, genesis.logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: [await seal(member), await seal(owner)] })
+    const second = session(member, store)
+    await second.bootFromHost()
+    await second.syncWithHost()
+    expect(second.pendingCount).toBe(0)
+    const page = await host.pullAfter(genesis.logId, 'team', '', {
+      reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
+    })
+    // The stored one once, under epoch 1 as it was taken; the dropped one sealed again under epoch 2
+    expect(page.entries.filter(e => e.encryptedEnvelope !== undefined).map(e => e.encryptedEnvelope!.epoch).sort()).toEqual([1, 2])
+    expect(texts(second)).toEqual(['stored', 'dropped'])
     await second.close()
   })
 

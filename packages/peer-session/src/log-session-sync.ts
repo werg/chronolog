@@ -16,6 +16,12 @@ import type { LogSession } from './log-session.js'
 // after a sync), then wrapped under the new key
 const RETRYABLE_SUBMIT_CODES: ReadonlySet<string> = new Set(['RATE_LIMITED', 'INGRESS_RATE_LIMITED', 'EPOCH_ROTATION_REQUIRED', 'FACT_FROM_FUTURE', 'EPOCH_EXPIRED'])
 
+/**
+ * Outbox items whose stored envelope (sealed before a rotation barred its epoch) went out once as
+ * it was: the next attempt seals the write under the current epoch.
+ */
+const triedStoredEnvelopes = new WeakSet<PendingOutboxItem>()
+
 /** The code of a failed service request (`CODE:detail` messages), for the sync result. */
 function submitErrorCode(err: unknown): string {
   const message = errorMessage(err)
@@ -121,6 +127,17 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
             // rotation this device already knows of goes out under the new key at once
             const newest = session.getGroupKey(domainLabel(spec))
             const epoch = Math.max(item.authoredEpoch ?? 1, newest?.epoch ?? 1)
+            // Sealed before a rotation that now bars its epoch (a reopened session's stored envelope):
+            // its bytes go once first. A service that stored them before its answer was lost answers
+            // with that entry; one that did not refuses them below the write epoch, and the write is
+            // sealed again then (the rewrap below), so the service never holds the fact twice
+            const stored = item.envelope
+            const minWriteEpoch = session.authorityView?.latest().registers.groups.get(domainLabel(spec))?.minWriteEpoch
+            if (stored !== undefined && stored.label === domainLabel(spec) && minWriteEpoch !== undefined && stored.epoch < minWriteEpoch && !triedStoredEnvelopes.has(item)) {
+              triedStoredEnvelopes.add(item)
+              chunk.push({ item, encryptedEnvelope: stored })
+              continue
+            }
             const key = session.getGroupKey(domainLabel(spec), epoch)?.key
             if (!key) {
               rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${domainLabel(spec)}@${epoch}` })
