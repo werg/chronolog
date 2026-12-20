@@ -1,5 +1,5 @@
 import { perfCount, sha256Sync } from '@chronolog/canonical'
-import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
+import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Traps, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
 export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa65.js'
 
 import { concatBytes, utf8 } from './bytes.js'
@@ -266,9 +266,12 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
   }
   const start = perfNow()
   const before = mldsa65KeyExpansions()
+  const trapsBefore = mldsa65Traps()
   const ok = mldsa65Verify(publicKey, message, signature, signingContext)
   countExpansions(before)
   countMLDSA65('verify', message, start)
+  // A trap refuses (fail closed) but says nothing about the signature: not remembered
+  if (mldsa65Traps() !== trapsBefore) return false
   if (ok) receipts?.push(key)
   verifyMemo.set(key, ok)
   if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)

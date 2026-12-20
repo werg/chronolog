@@ -52,7 +52,12 @@ function decodeBase64(text: string): Uint8Array<ArrayBuffer> {
   return out
 }
 
+/** The compiled module the current instance came from: a trapped instance is replaced from it. */
+let compiled: WebAssembly.Module | null = null
+let traps = 0
+
 function instantiate(module: WebAssembly.Module): Loaded {
+  compiled = module
   const exports = instantiateWasm(module).exports as unknown as MLDSA65Exports
   return { exports, io: exports.io_ptr(), chunk: exports.chunk_ptr() }
 }
@@ -81,8 +86,30 @@ export function preloadMLDSA65(): Promise<void> {
 /** The loaded module; before any `preloadMLDSA65` finished, compiled here (counted as a sync compile). */
 function load(): Loaded {
   if (loaded !== null) return loaded
-  loaded = instantiate(installed ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65'))
+  loaded = instantiate(installed ?? compiled ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65'))
   return loaded
+}
+
+/**
+ * Run one verification fail-closed: a trap refuses the signature and discards the instance (a
+ * trap mid-call can leave its state borrowed, which would trap every later call); the next call
+ * gets a fresh instance of the same compiled module. `mldsa65Traps` counts them.
+ */
+function refuseOnTrap(run: (m: Loaded) => boolean): boolean {
+  const m = load()
+  try {
+    return run(m)
+  } catch (error) {
+    if (!(error instanceof WebAssembly.RuntimeError) && !(error instanceof RangeError)) throw error
+    if (loaded === m) loaded = null
+    traps++
+    return false
+  }
+}
+
+/** Verifications refused because the module trapped (their result is not a verdict on the signature). */
+export function mldsa65Traps(): number {
+  return traps
 }
 
 function memory(m: Loaded): Uint8Array {
@@ -138,24 +165,26 @@ export function mldsa65Sign(seed: Uint8Array, message: Uint8Array, context: Uint
 /** FIPS 204 ML-DSA.Verify of `signature` over `message` under `context`. Any malformed input is refused. */
 export function mldsa65Verify(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array, context: Uint8Array): boolean {
   if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES || context.length > 255) return false
-  const m = load()
-  writeContext(m, context)
-  memory(m).set(publicKey, m.io + PUB)
-  if (m.exports.verify_begin(context.length) !== 1) return false
-  absorbMessage(m, message)
-  memory(m).set(signature, m.io + SIG)
-  return m.exports.verify_end() === 1
+  return refuseOnTrap(m => {
+    writeContext(m, context)
+    memory(m).set(publicKey, m.io + PUB)
+    if (m.exports.verify_begin(context.length) !== 1) return false
+    absorbMessage(m, message)
+    memory(m).set(signature, m.io + SIG)
+    return m.exports.verify_end() === 1
+  })
 }
 
 /** FIPS 204 ML-DSA.Verify with an externally computed 64-byte µ. */
 export function mldsa65VerifyMu(publicKey: Uint8Array, mu: Uint8Array, signature: Uint8Array): boolean {
   if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES || mu.length !== 64) return false
-  const m = load()
-  const mem = memory(m)
-  mem.set(publicKey, m.io + PUB)
-  mem.set(mu, m.io + MU)
-  mem.set(signature, m.io + SIG)
-  return m.exports.verify_mu() === 1
+  return refuseOnTrap(m => {
+    const mem = memory(m)
+    mem.set(publicKey, m.io + PUB)
+    mem.set(mu, m.io + MU)
+    mem.set(signature, m.io + SIG)
+    return m.exports.verify_mu() === 1
+  })
 }
 
 /** Drop (and zeroize) the module's expanded signing key for `seed`, if it holds one. */

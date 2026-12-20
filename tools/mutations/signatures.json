@@ -150,5 +150,21 @@
     "replace": "      setTimeout(() => {",
     "suite": "packages/peer-session/src/log-batching.test.ts",
     "test": "the writes of one turn share one signature; each fact verifies alone; a lone write, or one after an await, is signed plainly"
+  },
+  {
+    "id": "signatures-mldsa65-trap-throws",
+    "source": "packages/protocol/src/mldsa65.ts",
+    "find": "    if (loaded === m) loaded = null\n    traps++\n    return false\n",
+    "replace": "    throw error\n",
+    "suite": "packages/protocol/src/mldsa65-trap.test.ts",
+    "test": "refuses on a trap, never remembers it, and replaces the instance"
+  },
+  {
+    "id": "signatures-mldsa65-trap-memoized",
+    "source": "packages/protocol/src/primitives.ts",
+    "find": "  if (mldsa65Traps() !== trapsBefore) return false\n",
+    "replace": "",
+    "suite": "packages/protocol/src/mldsa65-trap.test.ts",
+    "test": "refuses on a trap, never remembers it, and replaces the instance"
   }
 ]

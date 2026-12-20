@@ -236,6 +236,7 @@
   "packages/protocol/src/mldsa65-differential.test.ts": 2,
   "packages/protocol/src/mldsa65-load.test.ts": 2,
   "packages/protocol/src/mldsa65-noble.test.ts": 6,
+  "packages/protocol/src/mldsa65-trap.test.ts": 1,
   "packages/protocol/src/primitives.test.ts": 6,
   "packages/protocol/src/signing-key-bundles.test.ts": 1,
   "packages/protocol/src/version.test.ts": 3,
