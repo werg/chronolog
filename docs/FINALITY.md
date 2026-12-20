@@ -636,14 +636,14 @@ Each feature, the clock it read before, and what it needs now. "Fold" means ever
 | Authority order and permission positions | `log-authority-view.ts`, `domain-fold.ts` | Notary receipt | Fold | Author time, with anchors bounding backdating (the revocation window) |
 | Finality (watermark), `queryFinal`, settled history | `log-session.ts` | Service clock − 5 s | Fold boundary | The final cut from anchors |
 | Arrival-order domains | `log-session.ts` | Notary receipt | Fold | Removed |
-| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts`, `presets.ts` | Receipt time vs issuer clock | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and anchors bound expiry stretching to `slackMs` |
+| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Receipt time vs issuer clock | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and anchors bound expiry stretching to `slackMs` |
 | Guest attestation (`guestStanding`, 30 s PoP skew) | `datalog-authority.ts` | Author time (data fold), receipt time (service) | Fold | Author time in both. Anchors bound expiry |
 | Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Receipt time | Fold | Author time with anchors. Use counts are order-only |
 | Proposals (expiry, lapse) | `datalog-authority.ts` | Receipt time | Fold | Author time with anchors |
 | Recovery delay (`requestedAtMs + delayMs`) | `datalog-authority.ts` | Receipt time | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
 | Delegation `expiresAtMs`, `maxStalenessMs` | `datalog-authority.ts` | Target receipt time vs source cut | Fold | Author time with anchors. The source cut must be final (signed exported cut at `F`) |
 | Key epochs, `minWriteEpoch` | `datalog-authority.ts` | Receipt position | Fold | Authored position with anchors. `maxOpsPerEpoch` counts facts and needs no clock |
-| Token-bucket quotas | `log-session-quota.ts` | Author time | Fold | Author time with anchors and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
+| Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Author time | Fold | Author time with anchors and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
 | Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Author time | Fold | Unchanged |
 | Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Author time | Fold | Author time with anchors. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |
 | Proc timers (fire when `authorTime >= nextDeadlineMs`) | proc-tree std program | Author time | Fold | Author time and the hold rule. Firing early is bounded by `maxFutureSkewMs` |
