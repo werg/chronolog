@@ -4,9 +4,10 @@ import type { FoldSnapshotPart, FoldWrite, LogFoldSnapshot } from './log-session
 import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
-import type { SignedFact, TopicPage } from '@chronolog/kernel'
+import type { EncryptedFactEnvelope, SignedFact, TopicPage } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
 import { writeBytesMany, type BytesStore } from '@chronolog/records'
+import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
@@ -18,6 +19,18 @@ export interface StoredOutboxItem {
   readonly factId: string
   readonly fact: SignedFact
   readonly authoredEpoch?: number
+  /**
+   * The envelope a private write was last sealed in (`putOutboxEnvelope`): sent again as the same
+   * bytes after a reopen, so a service that stored it before its answer was lost knows it again.
+   * Read back only while it hashes to `envelopeDigest`.
+   */
+  readonly envelope?: EncryptedFactEnvelope
+  readonly envelopeDigest?: string
+}
+
+/** The digest a stored outbox envelope is read back against (`StoredOutboxItem.envelopeDigest`). */
+export function outboxEnvelopeDigest(envelope: EncryptedFactEnvelope): string {
+  return bytesToHex(sha256Sync(encodeKernelCbor(envelope)))
 }
 
 /**
@@ -253,6 +266,19 @@ export class LogSessionStore {
     this.#del(`o/${factId}`)
   }
 
+  /**
+   * Keep the envelope an outbox item was sealed in with it (`StoredOutboxItem.envelope`). The
+   * caller puts it only while the item is still in the outbox, so a write that already left it is
+   * never put back.
+   */
+  putOutboxEnvelope(item: { readonly domain: string; readonly factId: string; readonly fact: SignedFact; readonly seq: number; readonly authoredEpoch?: number }, envelope: EncryptedFactEnvelope): void {
+    this.#put(`o/${item.factId}`, {
+      domain: item.domain, factId: item.factId, fact: encodeSignedFact(item.fact), seq: item.seq,
+      ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
+      envelope, envelopeDigest: outboxEnvelopeDigest(envelope),
+    })
+  }
+
   putGroupKey(group: string, epoch: number, key: Uint8Array, pseudonymSeed?: Uint8Array): void {
     this.#put(`k/${seg(group)}/${pad(epoch)}`, { group, epoch, key, ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}) })
   }
@@ -303,9 +329,13 @@ export class LogSessionStore {
           m.set(parts[2]!, decodeSignedFact(value as Uint8Array))
           break
         }
-        case 'o':
-          outbox.push({ ...(value as StoredOutboxItem), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
+        case 'o': {
+          const { envelope, envelopeDigest, ...rest } = value as StoredOutboxItem
+          // An envelope that no longer hashes to its digest is dropped: the write is sealed again
+          const intact = envelope !== undefined && typeof envelopeDigest === 'string' && (() => { try { return outboxEnvelopeDigest(envelope) === envelopeDigest } catch { return false } })()
+          outbox.push({ ...rest, fact: decodeSignedFact((value as { fact: Uint8Array }).fact), ...(intact ? { envelope, envelopeDigest } : {}) })
           break
+        }
         case 'q':
           quotaRefusals.push({ ...(value as StoredQuotaRefusal), fact: decodeSignedFact((value as { fact: Uint8Array }).fact) })
           break

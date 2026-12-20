@@ -103,6 +103,56 @@ describe('log session robustness', () => {
     expect(reader.invalidEntries()).toHaveLength(1)
   })
 
+  it('sends a write sealed before a reopen as the same envelope: a service that stored it, its answer lost, holds it once', async () => {
+    const { host, member, genesis, session } = await teamLog()
+    const store = new MemoryBytesStore()
+    const first = session(member, store)
+    await first.bootFromHost()
+    // The service stores the write and its answer is lost (the connection dropped)
+    const submit = host.submitEntries.bind(host)
+    let lose = true
+    host.submitEntries = async (logId, params) => {
+      const res = await submit(logId, params)
+      if (lose && params.domain === 'team') { lose = false; throw new Error('NETWORK_LOST') }
+      return res
+    }
+    await first.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'once' } })
+    await first.syncWithHost()
+    expect(first.pendingCount).toBe(1)
+    await first.flush()
+    await first.close()
+    // Reopened: the write goes again as the bytes the service holds, which it answers with
+    const second = session(member, store)
+    await second.bootFromHost()
+    await second.syncWithHost()
+    expect(second.pendingCount).toBe(0)
+    const page = await host.pullAfter(genesis.logId, 'team', '', {
+      reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
+    })
+    expect(page.entries.filter(e => e.encryptedEnvelope !== undefined)).toHaveLength(1)
+    expect(texts(second)).toEqual(['once'])
+    await second.close()
+  })
+
+  it('finds a write by its command id however it came: authored here, and a sibling tab\'s through the shared store', async () => {
+    const { member, session } = await teamLog()
+    const store = new MemoryBytesStore()
+    const tab = session(member, store)
+    const sibling = session(member, store)
+    await tab.bootFromHost()
+    await sibling.bootFromHost()
+    // Looked up before the write exists: nothing, and nothing kept that hides it later
+    expect(sibling.ownFactOfCommand('op-sibling-1')).toBeNull()
+    const { factId } = await tab.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'tab' }, commandId: 'op-sibling-1' })
+    expect(tab.ownFactOfCommand('op-sibling-1')?.factId).toBe(factId)
+    await tab.flush()
+    await sibling.syncFromStore()
+    expect(sibling.ownFactOfCommand('op-sibling-1')).toMatchObject({ domain: 'team', factId })
+    // Nearest other: another command id is not this write
+    expect(sibling.ownFactOfCommand('op-sibling-2')).toBeNull()
+    await Promise.all([tab.close(), sibling.close()])
+  })
+
   it('does not pull a domain again while it waits for the key the domain stopped at, and reads it once the key comes', async () => {
     const { host, owner, member, group, key, genesis, session } = await teamLog()
     const writer = session(member)

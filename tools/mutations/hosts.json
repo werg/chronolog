@@ -430,5 +430,13 @@
     "replace": "    const entry = await this.#stored(logId, params.domain, factId)\n    if (entry !== null && !this.#isSuspended(log, senderHex)) return { ok: true, entry }",
     "suite": "packages/peer-session/src/log-service.test.ts",
     "test": "answers a retry of a fact it holds with that entry, though the author was suspended since"
+  },
+  {
+    "id": "hosts-outbox-envelope-sealed-again",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (stored !== undefined && stored.label === group && stored.epoch === epoch) {",
+    "replace": "    if (stored !== undefined && stored.label === group && stored.epoch === epoch && stored.v < 0) {",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "sends a write sealed before a reopen as the same envelope: a service that stored it, its answer lost, holds it once"
   }
 ]

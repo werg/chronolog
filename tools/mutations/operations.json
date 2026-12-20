@@ -318,5 +318,13 @@
     "replace": "if (lost === undefined) return this.#recoverOperation(operationId, lost, submission)",
     "suite": "packages/peer-session/src/log-application.test.ts",
     "test": "a retry under an operation id whose write was stored without its record is that write, not a second"
+  },
+  {
+    "id": "operations-own-command-index-stale",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "    if (held === undefined || held.t <= t) this.#ownCommands.set(fact.commandId, { domain, factId, t })",
+    "replace": "    if (held === undefined && this.#ownCommands.size < 0) this.#ownCommands.set(fact.commandId, { domain, factId, t })",
+    "suite": "packages/peer-session/src/log-session-robustness.test.ts",
+    "test": "finds a write by its command id however it came: authored here, and a sibling tab's through the shared store"
   }
 ]

@@ -2166,6 +2166,12 @@ export class LogService {
       const minWriteEpoch = epochs.minWriteEpoch
       // Min-write-epoch ingress gating: reject writes encrypted under exposed pre-rotation epochs!
       if (env.epoch < minWriteEpoch) {
+        // Unless it is the very envelope this log stored before the rotation (its id is the hash of
+        // these bytes): a retry whose first answer was lost settles, and is not sealed and stored again
+        if (env.outerNoticeHeader === undefined) {
+          const held = await this.#stored(logId, params.domain, bytesToHex(sha256Sync(encodeKernelCbor(env))))
+          if (held !== null) return { ok: true, entry: held }
+        }
         return {
           ok: false,
           code: 'EPOCH_ROTATION_REQUIRED',

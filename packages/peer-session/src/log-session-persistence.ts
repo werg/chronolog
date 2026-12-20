@@ -140,6 +140,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       factId: item.factId,
       seq: item.seq,
       ...(item.authoredEpoch !== undefined ? { authoredEpoch: item.authoredEpoch } : {}),
+      ...(item.envelope !== undefined ? { envelope: item.envelope } : {}),
     })
   }
   for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q.domain, q.factId, q.fact, q.requeued)

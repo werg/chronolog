@@ -33,7 +33,7 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { assertKnownOptions, bytesToHex, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
@@ -500,16 +500,19 @@ const sameJsonValue = (a: unknown, b: unknown): boolean => bytesToHex(encodeKern
 /** Lockboxes from links kept while their epoch is not on this device's authority yet. */
 const MAX_HELD_PEER_LOCKBOXES = 256
 
-/** A public domain's facts by id, which notes each new id (`LogSession.#holdTag`) as it is first set. */
+/**
+ * A domain's facts by id, telling `onNew` of each fact the first time it is set, however it came:
+ * a public domain notes its id (`LogSession.#holdTag`), every domain indexes this device's command ids.
+ */
 class TaggedFacts extends Map<string, SignedFact> {
-  readonly #onNew: (id: string) => void
-  constructor(onNew: (id: string) => void) {
+  readonly #onNew: (id: string, fact: SignedFact) => void
+  constructor(onNew: (id: string, fact: SignedFact) => void) {
     super()
     this.#onNew = onNew
   }
 
   override set(id: string, fact: SignedFact): this {
-    if (!super.has(id)) this.#onNew(id)
+    if (!super.has(id)) this.#onNew(id, fact)
     return super.set(id, fact)
   }
 }
@@ -1483,7 +1486,12 @@ export class LogSession {
       }
       this.#engines.set(spec.domain, engine)
       // A public fact's id is the one the service keeps; a private fact's envelope id is noted apart
-      this.#knownFacts.set(spec.domain, domainLabel(spec) === 'public' ? new TaggedFacts(id => this.#holdTag(spec.domain, id)) : new Map<string, SignedFact>())
+      // Every fact held, however it came (authored here, the service, the store, a sibling tab, a
+      // peer), is indexed by its command id when this device signed it (`ownFactOfCommand`)
+      const domain = spec.domain
+      this.#knownFacts.set(domain, domainLabel(spec) === 'public'
+        ? new TaggedFacts((id, fact) => { this.#holdTag(domain, id); this.#noteOwnCommand(domain, id, fact) })
+        : new TaggedFacts((id, fact) => this.#noteOwnCommand(domain, id, fact)))
       this.#settledHistory.set(spec.domain, [])
       this.#settledFactIds.set(spec.domain, new Set())
     }
@@ -4833,9 +4841,24 @@ export class LogSession {
     // (`holdsTag`), and a change notice of it asks none of them to sync
     const kept = this.#wrapped.get(item)
     if (kept !== undefined && kept.group === group && kept.epoch === epoch) return kept.envelope
+    // Sealed before this session opened (kept with the outbox item): the same bytes, so a service
+    // that stored them before its answer was lost knows them again; under another epoch (a
+    // rotation since), sealed again below
+    const stored = item.envelope
+    if (stored !== undefined && stored.label === group && stored.epoch === epoch) {
+      const same = Promise.resolve(stored)
+      this.#wrapped.set(item, { group, epoch, envelope: same })
+      return same
+    }
     const envelope = wrapFactForEpoch(this.#authoringAccess, item, group, epoch, epochKey)
     this.#wrapped.set(item, { group, epoch, envelope })
-    envelope.catch(() => { if (this.#wrapped.get(item)?.envelope === envelope) this.#wrapped.delete(item) })
+    envelope.then(sealed => {
+      // Kept with the item while it is still queued (never putting back one that already left)
+      const seq = item.seq
+      if (seq !== undefined && this.#wrapped.get(item)?.envelope === envelope && this.#pendingOutbox.includes(item)) {
+        this.#store?.putOutboxEnvelope({ ...item, seq }, sealed)
+      }
+    }, () => { if (this.#wrapped.get(item)?.envelope === envelope) this.#wrapped.delete(item) })
     return envelope
   }
 
@@ -4877,33 +4900,28 @@ export class LogSession {
    */
   readonly #hostHolds = new Set<string>()
 
-  /** This device's facts by the command id signed into them (`ownFactOfCommand`), built on first use. */
-  #ownCommands: Map<string, { readonly domain: string; readonly factId: string }> | null = null
+  /** This device's facts by the command id signed into them, the newest per id (`ownFactOfCommand`). */
+  readonly #ownCommands = new Map<string, { readonly domain: string; readonly factId: string; readonly t: number }>()
+
+  #noteOwnCommand(domain: string, factId: string, fact: SignedFact): void {
+    if (fact.commandId === undefined || !equalBytes(fact.author, this.identity.publicKey)) return
+    const t = fact.authorTime ?? 0
+    const held = this.#ownCommands.get(fact.commandId)
+    if (held === undefined || held.t <= t) this.#ownCommands.set(fact.commandId, { domain, factId, t })
+  }
 
   /**
    * The newest fact this device holds that it signed with `commandId` (`UnsignedFact.commandId`,
    * the caller's operation id), or null. A write is stored before its operation record is (the
    * app's index): one stored when the page closed between the two has no record, and a retry under
-   * its operation id finds it here instead of signing the request a second time. The index is
-   * built once, from what this device holds, the first time a lookup misses its records.
+   * its operation id finds it here instead of signing the request a second time. The index is kept
+   * as facts are first held, whichever way they come (restored, authored, pulled, a sibling tab's
+   * through the shared store, a peer's): one map lookup, never a scan.
    */
   ownFactOfCommand(commandId: string): { readonly domain: string; readonly factId: string; readonly fact: SignedFact } | null {
-    if (this.#ownCommands === null) {
-      const index = new Map<string, { domain: string; factId: string; t: number }>()
-      const me = this.identity.publicKeyHex
-      for (const [domain, facts] of this.#knownFacts) {
-        for (const [factId, f] of facts) {
-          if (f.commandId === undefined || bytesToHex(f.author) !== me) continue
-          const t = f.authorTime ?? 0
-          const held = index.get(f.commandId)
-          if (held === undefined || held.t < t) index.set(f.commandId, { domain, factId, t })
-        }
-      }
-      this.#ownCommands = new Map([...index].map(([id, { domain, factId }]) => [id, { domain, factId }]))
-    }
     const found = this.#ownCommands.get(commandId)
     const fact = found === undefined ? undefined : this.#knownFacts.get(found.domain)?.get(found.factId)
-    return found === undefined || fact === undefined || this.#refusedWrites.has(found.factId) ? null : { ...found, fact }
+    return found === undefined || fact === undefined || this.#refusedWrites.has(found.factId) ? null : { domain: found.domain, factId: found.factId, fact }
   }
 
   /** Why the service refused this device's write `factId` for good, if it did. */
