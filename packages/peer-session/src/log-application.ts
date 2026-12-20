@@ -1370,8 +1370,8 @@ export class LogApplicationSession {
       import('@chronolog/materializer'),
       preloadMLDSA65(),
       import('./content.js'),
-      import(/*! @chronolog-lazy */ './content-mirror.js'),
-      import(/*! @chronolog-lazy */ './machine-provider.js'),
+      import('./content-mirror.js'),
+      import('./machine-provider.js'),
     ])
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
@@ -1486,7 +1486,7 @@ export class LogApplicationSession {
       },
       selfReads: domain => app.#readable(domain) && !app.session.heldForCheckpoint(domain),
       connect: async (peer, peerSession, signal) => {
-        const { connectLogPeer, connectWorkerLogPeer } = await import(/*! @chronolog-lazy */ './log-rtc.js')
+        const { connectLogPeer, connectWorkerLogPeer } = await import('./log-rtc.js')
         const configuration = await app.#iceConfiguration()
         const common = {
           peer, peerSession, signal,

@@ -33,7 +33,7 @@ export type DerivationModule = typeof DerivationTableModule
 let derivationModule: Promise<DerivationModule> | null = null
 
 const loadDerivationModule = (): Promise<DerivationModule> => {
-  derivationModule ??= import(/*! @chronolog-lazy */ '@chronolog/materializer/derivation-table')
+  derivationModule ??= import('@chronolog/materializer/derivation-table')
   derivationModule.catch(() => { derivationModule = null })
   return derivationModule
 }

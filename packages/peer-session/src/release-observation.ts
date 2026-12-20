@@ -231,7 +231,7 @@ export async function verifyReleaseObservation(
     nodes: subgraph.map(n => ({ hash: n.hash, bytes: n.bytes })),
   }
   // The passive SDK must not load a reducer sandbox until a replay is requested.
-  const { verifyPageObservation } = await import(/*! @chronolog-lazy */ './page-observation.js')
+  const { verifyPageObservation } = await import('./page-observation.js')
   const verdict = await verifyPageObservation(packet, {
     ...(options.sandbox !== undefined ? { sandbox: options.sandbox } : {}),
   })

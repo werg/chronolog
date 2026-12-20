@@ -843,7 +843,7 @@ async function verifyConsent(cas: ContentAddressedStore, c: PageObservationCerti
  * standing follows from them, so none may be left out).
  */
 async function checkFinality(cas: ContentAddressedStore, genesisRef: string, domain: string, ref: string, ids: readonly string[], authority: readonly SignedFact[] | null): Promise<{ readonly certificate: string; readonly cut: number }> {
-  const { readFinalityCertificate, verifyFinalityCertificate } = await import(/*! @chronolog-lazy */ './finality-certificate.js')
+  const { readFinalityCertificate, verifyFinalityCertificate } = await import('./finality-certificate.js')
   const f = await readFinalityCertificate(cas, ref)
   if (f.genesis !== genesisRef || f.domain !== domain || f.cut.lane !== 'authored-order' || f.authority === null) throw new Error('PAGE_OBSERVATION_FINALITY_MISMATCH')
   const decided = await verifyFinalityCertificate(f, cas)

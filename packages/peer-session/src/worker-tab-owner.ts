@@ -102,7 +102,7 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
   if (isReducerWorkerScope(scope)) {
     // A failed load (a dropped or truncated chunk) is thrown from a task, so it reaches the owner as
     // the Worker's `error` event at once rather than as a startup timeout.
-    void import(/*! @chronolog-lazy */ './reducer-worker-serve.js').then(m => { m.serveReducerWorkerScope(scope as unknown as ReducerWorkerScope) },
+    void import('./reducer-worker-serve.js').then(m => { m.serveReducerWorkerScope(scope as unknown as ReducerWorkerScope) },
       (error: unknown) => { setTimeout(() => { throw error }, 0) })
     return { owner: undefined, wake: () => undefined, close: async () => undefined }
   }

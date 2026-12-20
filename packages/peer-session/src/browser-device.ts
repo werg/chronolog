@@ -18,7 +18,7 @@ export async function openBrowserDevice(options: OpenBrowserDeviceOptions): Prom
       store: metadata,
       ...(options.create === undefined ? {} : { create: options.create }),
       async openStorage() {
-        const { IndexedDbBytesStore } = await import(/*! @chronolog-lazy */ '@chronolog/records/indexeddb-browser')
+        const { IndexedDbBytesStore } = await import('@chronolog/records/indexeddb-browser')
         const store = await IndexedDbBytesStore.open(options.name, { create: true })
         return {
           store,

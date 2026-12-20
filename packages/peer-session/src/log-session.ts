@@ -2476,7 +2476,7 @@ export class LogSession {
       priority,
       run: async fetch => {
         if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
-        const { prefetchVfsDrive, readWasiProcV3Descriptor, wasiProcV3Packages } = await import(/*! @chronolog-lazy */ '@chronolog/materializer/derivation-table')
+        const { prefetchVfsDrive, readWasiProcV3Descriptor, wasiProcV3Packages } = await import('@chronolog/materializer/derivation-table')
         const desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public')
         const tasks: Promise<unknown>[] = []
         const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
@@ -2520,7 +2520,7 @@ export class LogSession {
     if (cas === undefined || h === undefined) return
     this.#idleEnqueue({ key: `program:${h}`, priority: 'programs', run: async fetch => {
       if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
-      const { readWasiProcV3Descriptor } = await import(/*! @chronolog-lazy */ '@chronolog/materializer/derivation-table')
+      const { readWasiProcV3Descriptor } = await import('@chronolog/materializer/derivation-table')
       let desc: Awaited<ReturnType<typeof readWasiProcV3Descriptor>> | null
       try { desc = await readWasiProcV3Descriptor(cas, `cas:sha256-${h}`, 'public') } catch { desc = null }
       if (desc !== null) {
@@ -2546,7 +2546,7 @@ export class LogSession {
     if (mp === null) return
     this.#warmedWasiPrograms.add(programRef)
     try {
-      const { warmWasiContinuationProgram } = await import(/*! @chronolog-lazy */ '@chronolog/materializer/derivation-table')
+      const { warmWasiContinuationProgram } = await import('@chronolog/materializer/derivation-table')
       const compiled = await warmWasiContinuationProgram(mp.options.cas, programRef, 'public')
       if (compiled !== null && this.#closing === null) {
         const sb = mp.options.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void }

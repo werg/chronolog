@@ -80,7 +80,7 @@ export function resetDerivationJobRunners(): void {
 /** Run `job` against `env` (on whichever thread calls it). */
 export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult> {
   if (job.kind === 'wasi-proc-v3') {
-    const { executeWasiProcV3 } = await import(/*! @chronolog-lazy */ './wasi-proc-v3.js')
+    const { executeWasiProcV3 } = await import('./wasi-proc-v3.js')
     let observed: QuantumObservations | undefined
     const res = await executeWasiProcV3({
       onQuantumObservations: value => { observed = value },
@@ -101,7 +101,7 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
     return { ...(observed === undefined ? {} : { observed }), output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }) }
   }
   if (job.kind === 'warm-wasi-program') {
-    const { warmWasiContinuationProgram } = await import(/*! @chronolog-lazy */ './wasi-proc-v3-quantum.js')
+    const { warmWasiContinuationProgram } = await import('./wasi-proc-v3-quantum.js')
     const warmed = await warmWasiContinuationProgram(env.cas, job.programRef, job.partition)
     return { output: warmed !== null }
   }
