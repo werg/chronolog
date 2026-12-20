@@ -65,7 +65,7 @@ export interface TopicBinding {
    */
   readonly closedImports?: boolean
   /**
-   * Verification provenance keyed by spec id (`$seals.specs[topic][specId]` or advisory id):
+   * Verification provenance keyed by spec id (a seal-ratchet spec or an advisory id):
    * each entry names the verification derivation and its `chronolog-verify-result/v1` output ref.
    */
   readonly verifications?: Readonly<Record<string, TopicVerificationRef>>
