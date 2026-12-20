@@ -1375,8 +1375,10 @@ export class LogApplicationSession {
       if (event.source === 'peer' && event.domain === AUTHORITY_DOMAIN) this.#authorityFromLink()
     })
     const stopKeys = session.onPeerKeys(() => this.#emitStatus())
+    // A dropped authority checkpoint shows in the status at once (`authorityCheckpointWarnings`), not at the next sync
+    const stopChecked = session.onAuthorityCheckpointChecked(outcome => { if (outcome === 'replayed' && !this.#closed) this.#emitStatus() })
     const stopChanges = this.#unsubscribe
-    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys() }
+    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopChecked() }
   }
 
   /**

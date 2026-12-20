@@ -2005,6 +2005,23 @@ export class LogSession {
   /** Why this device dropped an authority checkpoint it had started from, oldest first. */
   get authorityCheckpointWarnings(): readonly string[] { return this.#authorityWarnings }
 
+  readonly #authorityCheckListeners = new Set<(outcome: 'verified' | 'replayed') => void>()
+  /**
+   * Call `listener` when a background check of the authority checkpoint ends: `verified` when the
+   * history folds to its registers, `replayed` once a mismatch was dropped and folded again from
+   * the history (`authorityCheckpointWarnings` has grown).
+   */
+  onAuthorityCheckpointChecked(listener: (outcome: 'verified' | 'replayed') => void): () => void {
+    this.#authorityCheckListeners.add(listener)
+    return () => this.#authorityCheckListeners.delete(listener)
+  }
+
+  #authorityChecked(outcome: 'verified' | 'replayed'): void {
+    for (const listener of [...this.#authorityCheckListeners]) {
+      try { listener(outcome) } catch { /* a listener's failure is its own */ }
+    }
+  }
+
   /** Settles once the check of the authority base this device started from (if any) has run. */
   async authorityCheckpointChecked(): Promise<void> {
     this.#checkAuthorityBase()
@@ -2043,10 +2060,12 @@ export class LogSession {
     if (authorityRegistersDigest(history) === authorityRegistersDigest(AuthorityRegisters.fromRecord(base.authority.registers))) {
       this.#authorityBaseChecked = base.stateRoot
       perfCount('session.checkpoint.authority.verified')
+      this.#authorityChecked('verified')
       return
     }
     perfCount('session.checkpoint.authority.mismatch')
     await this.#replayFromHistory(`AUTHORITY_CHECKPOINT_MISMATCH: the authority checkpoint ${base.stateRoot} through ${base.throughMs} is not what the authority history folds to; started over from the history`)
+    this.#authorityChecked('replayed')
   }
 
   /**

@@ -166,10 +166,13 @@ describe('authority checkpointing & partial boot reuse', () => {
     expect(bootAfterAdmin.bestCheckpoints[AUTHORITY_DOMAIN]?.claim.signer).toEqual(admin.publicKey)
     const bare = () => new LogSession({ logId: genesis.logId, identity: reader, host, domains: genesis.domains, now })
     const probe = bare()
+    const probeChecks: string[] = []
+    probe.onAuthorityCheckpointChecked(outcome => probeChecks.push(outcome))
     const installRes = await probe.installCheckpoints([{ checkpoint: adminClaim, bundle: adminBytes }])
     expect(installRes).toEqual({ installed: [AUTHORITY_DOMAIN], refused: [] })
     await probe.authorityCheckpointChecked()
     expect(probe.authorityCheckpointWarnings).toEqual([])
+    expect(probeChecks).toEqual(['verified'])
     expect(probe.checkpointBaseOf(AUTHORITY_DOMAIN)?.stateRoot).toBe(adminBundle!.stateRoot)
 
     // The same registers signed by a key that does not anchor the page in them are refused outright
@@ -190,9 +193,13 @@ describe('authority checkpointing & partial boot reuse', () => {
     const forged = { throughMs: header.throughMs, stateRoot: forgedRoot,
       claim: signCheckpointClaim(admin, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, throughMs: header.throughMs, stateRoot: forgedRoot }) }
     const fooled = bare()
+    const fooledChecks: string[] = []
+    fooled.onAuthorityCheckpointChecked(outcome => fooledChecks.push(outcome))
     expect((await fooled.installCheckpoints([{ checkpoint: forged, bundle: encodeCheckpointBundle({ header: forgedHeader, stateRoot: forgedRoot, nodes: [] }) }])).installed).toEqual([AUTHORITY_DOMAIN])
     await fooled.authorityCheckpointChecked()
     expect(fooled.authorityCheckpointWarnings).toHaveLength(1)
+    // Said when it happens (an app pushes its status on it), not at the next sync
+    expect(fooledChecks).toEqual(['replayed'])
     expect(fooled.authorityCheckpointWarnings[0]).toMatch(/^AUTHORITY_CHECKPOINT_MISMATCH/u)
     expect(fooled.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeUndefined()
     expect(fooled.authority!.latest().registers.displayNames.get(`pid:${reader.publicKeyHex}`)).toBeUndefined()
