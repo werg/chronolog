@@ -63,7 +63,16 @@ const MAX_PRESENCE_TOPICS = 64
 const MAX_PRESENCE_LINKS = 64
 /** Above this many unreachable group members, a sender's relay copy is one broadcast instead of one per member. */
 const MAX_ADDRESSED_RELAY_COPIES = 16
-const MAX_REMEMBERED_FRAMES = 100_000
+/**
+ * The replay window (`#remember`): a session's frame is taken once while its sequence is within
+ * this many of the newest one taken from that session (68 s of a 60 Hz sender); one further behind
+ * is refused. One bit per sequence: memory goes by sessions, not by frames.
+ */
+const SEQ_WINDOW = 4096
+/** Sessions remembered at once: past this, a new session's frames wait for one to lapse. */
+const MAX_REMEMBERED_SESSIONS = 16_384
+/** A session's presence frames remembered by sequence (a presence snapshot hands over an anchor older than the window). */
+const PRESENCE_SEQS_KEPT = 8
 const LINK_DIGEST_CHARS = 16
 const MAX_PARKED_FRAMES = 256
 /**
@@ -128,6 +137,8 @@ export interface LogSignalDiagnostics {
     readonly undecryptable: number
     readonly notJoined: number
     readonly notForMe: number
+    /** Frames that trail a newer frame of their session by more than the clock allowance: held back on the way. */
+    readonly late: number
   }
 }
 
@@ -244,8 +255,9 @@ export class LogSignals {
   readonly #selfDigest: string
   readonly #selfKeyId: string
   #seq = 0
-  readonly #seen = new Map<string, number>()
-  /** When `#seen` next forgets the frames no clock offset could take again (`#remember`). */
+  /** The replay cache, by session (`#remember`). */
+  readonly #seen = new Map<string, SeenSession>()
+  /** When `#seen` next forgets the sessions none of whose frames any clock offset could take again. */
   #pruneAt = 0
   readonly #subscribers = new Set<Subscriber>()
   readonly #joins = new Map<string, number>()
@@ -258,7 +270,7 @@ export class LogSignals {
   readonly #heldBack = new Map<string, { readonly bytes: Uint8Array; readonly claimed: readonly string[]; readonly untilMs: number }[]>()
   readonly #diag: Mutable<LogSignalDiagnostics> = {
     sent: 0, signed: 0, linkOnly: 0, ticks: 0, delivered: 0, rendezvous: 0, viaPeer: 0, viaRelay: 0, viaTab: 0, forwarded: 0, relayed: 0,
-    dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, unknownAuthor: 0, unknownChain: 0, undecryptable: 0, notJoined: 0, notForMe: 0 },
+    dropped: { invalid: 0, forged: 0, duplicate: 0, expired: 0, unauthorized: 0, unknownAuthor: 0, unknownChain: 0, undecryptable: 0, notJoined: 0, notForMe: 0, late: 0 },
   }
   readonly presence: LogPresence
   readonly #siblings: LogSignalSiblings | null
@@ -705,26 +717,70 @@ export class LogSignals {
   }
 
   /**
-   * The replay cache, keyed by the frame id (author, session, sequence; signed, or bound to the link
-   * that authenticated it). Remembered until no copy of it could be taken again: a copy is read as
-   * from a device whose clock is off (`signalClockOffset`) until `LOG_SIGNAL_MAX_CLOCK_OFFSET_MS`
-   * past its issue time as sent, however long its own time to live, and whatever time it was read
-   * at. Forgotten by time (at most every `LOG_SIGNAL_MAX_SKEW_MS`) and when full; full of frames
-   * that could still come again, it takes no new one (dropped as a duplicate, never readmitting an
-   * old one).
+   * Whether a frame of an established session would be taken again: `duplicate` (taken already, or
+   * further behind the session's newest than `SEQ_WINDOW`), `late`, or null (take it). A frame
+   * behind the newest of its session is late when it took longer on the way than that one by more
+   * than the clock allowance: the sender's clock moved no more between them, so a relay or
+   * forwarder held it back, and the allowance for a clock that is off (`signalClockOffset`) must not
+   * take it as fresh. Reordered frames, which overtook each other by less, are taken. Presence
+   * frames go by their own sequences: presence refuses an older one itself, and a snapshot hands
+   * over an anchor as old as its chain.
    */
-  #remember(frame: LogSignalFrame, sentIssuedAtMs: number): boolean {
-    if (this.#seen.has(frame.id)) return false
+  #replayed(frame: Pick<LogSignalFrame, 'id' | 'seq' | 'topic'>, sentIssuedAtMs: number, now: number): 'duplicate' | 'late' | null {
+    const seen = this.#seen.get(seenSession(frame.id))
+    if (seen === undefined) return null
+    if (frame.topic === LOG_PRESENCE_TOPIC) {
+      return seen.presence.includes(frame.seq) || (seen.presence.length >= PRESENCE_SEQS_KEPT && frame.seq < seen.presence[0]!) ? 'duplicate' : null
+    }
+    if (frame.seq > seen.high) return null
+    if (frame.seq <= seen.high - SEQ_WINDOW || windowHas(seen.window, frame.seq)) return 'duplicate'
+    return sentIssuedAtMs - now < seen.ahead - LOG_SIGNAL_MAX_SKEW_MS ? 'late' : null
+  }
+
+  /**
+   * Remember a frame as taken (`#replayed` first: what it refuses is not remembered). Its session
+   * is remembered until no copy of any frame of it could be taken again: a copy is read as from a
+   * device whose clock is off until `LOG_SIGNAL_MAX_CLOCK_OFFSET_MS` past its issue time as sent.
+   * Sessions are forgotten by time (at most every `LOG_SIGNAL_MAX_SKEW_MS`) and when there are too
+   * many; with too many that could still come again, a new session's frame is not taken (dropped as
+   * a duplicate, never readmitting an old one).
+   */
+  #remember(frame: LogSignalFrame, sentIssuedAtMs: number): 'duplicate' | 'late' | null {
     const now = this.#host.now()
-    if (this.#seen.size >= MAX_REMEMBERED_FRAMES || now >= this.#pruneAt) this.#prune(now)
-    if (this.#seen.size >= MAX_REMEMBERED_FRAMES) return false
-    this.#seen.set(frame.id, Math.max(frame.expiresAtMs, sentIssuedAtMs + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS))
-    return true
+    const refused = this.#replayed(frame, sentIssuedAtMs, now)
+    if (refused !== null) return refused
+    if (now >= this.#pruneAt) this.#prune(now)
+    const key = seenSession(frame.id)
+    let seen = this.#seen.get(key)
+    if (seen === undefined) {
+      if (this.#seen.size >= MAX_REMEMBERED_SESSIONS) this.#prune(now)
+      if (this.#seen.size >= MAX_REMEMBERED_SESSIONS) return 'duplicate'
+      seen = { high: -1, ahead: 0, window: new Uint32Array(SEQ_WINDOW / 32), presence: [], until: 0 }
+      this.#seen.set(key, seen)
+    }
+    if (frame.topic === LOG_PRESENCE_TOPIC) {
+      // The newest PRESENCE_SEQS_KEPT, ascending: an older one not among them is refused
+      const at = seen.presence.findIndex(seq => seq > frame.seq)
+      seen.presence.splice(at === -1 ? seen.presence.length : at, 0, frame.seq)
+      if (seen.presence.length > PRESENCE_SEQS_KEPT) seen.presence.shift()
+    } else {
+      if (frame.seq > seen.high) {
+        // The window slides: the sequences it newly covers are not taken yet
+        if (seen.high < 0 || frame.seq - seen.high >= SEQ_WINDOW) seen.window.fill(0)
+        else for (let seq = seen.high + 1; seq < frame.seq; seq++) windowSet(seen.window, seq, false)
+        seen.high = frame.seq
+        // The sender's clock against this one's, less this frame's time on the way
+        seen.ahead = sentIssuedAtMs - now
+      }
+      windowSet(seen.window, frame.seq, true)
+    }
+    seen.until = Math.max(seen.until, frame.expiresAtMs, sentIssuedAtMs + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS)
+    return null
   }
 
   #prune(now: number): void {
     this.#pruneAt = now + LOG_SIGNAL_MAX_SKEW_MS
-    for (const [id, expires] of this.#seen) if (expires <= now - LOG_SIGNAL_MAX_SKEW_MS) this.#seen.delete(id)
+    for (const [key, seen] of this.#seen) if (seen.until <= now - LOG_SIGNAL_MAX_SKEW_MS) this.#seen.delete(key)
   }
 
   /**
@@ -749,9 +805,11 @@ export class LogSignals {
     }
     const unchecked = decoded.frame
     if (unchecked.author === this.#host.publicKeyHex && unchecked.session === this.#session) { this.#diag.dropped.duplicate += 1; return false }
-    const offset = signalClockOffset(unchecked, this.#host.now())
+    const now = this.#host.now()
+    const offset = signalClockOffset(unchecked, now)
     if (offset === null) { this.#diag.dropped.expired += 1; return false }
-    if (this.#seen.has(unchecked.id)) { this.#diag.dropped.duplicate += 1; return false }
+    const replayed = this.#replayed(unchecked, unchecked.issuedAtMs, now)
+    if (replayed !== null) { this.#diag.dropped[replayed] += 1; return false }
     if (unchecked.to !== null && unchecked.to !== this.#selfDigest) { this.#diag.dropped.notForMe += 1; return false }
     let frame: LogSignalFrame
     try {
@@ -789,7 +847,8 @@ export class LogSignals {
 
   /** A frame whose author is established (its signature, or its link): remembered, then taken if its author may signal. */
   #admit(frame: LogSignalFrame, source: FrameSource, sentIssuedAtMs: number): Promise<boolean> | boolean {
-    if (!this.#remember(frame, sentIssuedAtMs)) { this.#diag.dropped.duplicate += 1; return false }
+    const replayed = this.#remember(frame, sentIssuedAtMs)
+    if (replayed !== null) { this.#diag.dropped[replayed] += 1; return false }
     if (!this.#host.mayUseSignals(frame.author)) {
       // The authority this device folded may lag the sender's admission (or not be pulled yet):
       // hold the frame until it expires, and look again when the authority changes
@@ -892,6 +951,36 @@ export class LogSignals {
       },
     }
   }
+}
+
+/** What `LogSignals` remembers of a session whose frames it took (`#remember`). */
+interface SeenSession {
+  /** The newest sequence taken (-1: none but presence). */
+  high: number
+  /** That frame's issue time as sent less its arrival time on this device's clock. */
+  ahead: number
+  /** Bit `seq % SEQ_WINDOW`: taken, for the sequences after `high - SEQ_WINDOW` up to `high`. */
+  readonly window: Uint32Array
+  /** Presence frames' sequences taken: the newest `PRESENCE_SEQS_KEPT`, ascending. */
+  readonly presence: number[]
+  /** Until when a copy of a frame taken could still be read (`signalClockOffset`). */
+  until: number
+}
+
+/** The session a frame id names: `author-digest:session` (a tick's id carries its anchor's). */
+function seenSession(id: string): string {
+  return id.slice(0, id.lastIndexOf(':'))
+}
+
+function windowHas(window: Uint32Array, seq: number): boolean {
+  const bit = seq % SEQ_WINDOW
+  return (window[bit >>> 5]! & (1 << (bit & 31))) !== 0
+}
+
+function windowSet(window: Uint32Array, seq: number, taken: boolean): void {
+  const bit = seq % SEQ_WINDOW
+  if (taken) window[bit >>> 5]! |= 1 << (bit & 31)
+  else window[bit >>> 5]! &= ~(1 << (bit & 31))
 }
 
 function assertAppTopic(topic: string): void {

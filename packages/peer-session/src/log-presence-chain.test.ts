@@ -2,7 +2,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import {
-  checkPresenceChain, createPresenceChain, decodePresenceTick, encodePresenceTick, isPresenceTick, signLogSignalFrame, signalKeyId,
+  checkPresenceChain, createPresenceChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame, signalKeyId,
   type PresenceChain,
 } from './log-signal-frame.js'
 import { LOG_PRESENCE_TOPIC, LogSignals, type LogSignalsHost } from './log-signals.js'
@@ -257,6 +257,84 @@ describe('signal replay', () => {
     expect(p.engines.b.diagnostics().dropped.expired - expired).toBe(1)
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(got).toEqual(['first', 'second'])
+    stop.abort()
+    p.stop()
+  })
+
+  it('a fast sender\'s frames are each taken once, however many and however reordered on the way, and a copy of any is dropped', async () => {
+    const skew = { a: 0, b: 0 }
+    const p = pair(undefined, skew)
+    p.engines.b.join('cursor')
+    const author = p.ids.a.publicKeyHex
+    const session = 'ab'.repeat(16)
+    const start = Date.now()
+    // A 60 Hz cursor over its link: five times the replay window, past the cache's time-based pruning
+    const count = 5 * 4096
+    const bytes = (seq: number) => encodeLinkSignalFrame({
+      logId: LOG_ID, author, session, seq, issuedAtMs: start + seq * 16, expiresAtMs: start + seq * 16 + 10_000, topic: 'cursor', to: null,
+      body: { kind: 'clear', text: encodeLogWire({ seq }) },
+    }).bytes
+    const frames = Array.from({ length: count }, (_, seq) => bytes(seq))
+    // Each four frames overtake each other: the newest so far skips one, which comes after it
+    const order = Array.from({ length: count }, (_, i) => i - (i % 4) + [1, 3, 0, 2][i % 4]!)
+    let taken = 0
+    for (const seq of order) {
+      skew.b = start + seq * 16 + 5 - Date.now()
+      if (await p.engines.b.receiveFromLink(frames[seq]!, author, session)) taken += 1
+    }
+    expect(taken).toBe(count)
+    const d = p.engines.b.diagnostics()
+    expect(d.delivered).toBe(count)
+    expect(d.dropped.duplicate).toBe(0)
+    expect(d.dropped.late).toBe(0)
+    // A copy of each of the last 100 frames, and of one further behind than the window (its time
+    // still one a clock off could have): all dropped
+    for (const seq of [...Array.from({ length: 100 }, (_, i) => count - 1 - i), count - 1 - 5_000]) {
+      expect(await p.engines.b.receiveFromLink(frames[seq]!, author, session)).toBe(false)
+    }
+    expect(p.engines.b.diagnostics().dropped.duplicate).toBe(101)
+    expect(p.engines.b.diagnostics().delivered).toBe(count)
+    p.stop()
+  }, 60_000)
+
+  it('a frame the relay held back is refused once a newer frame of its session came by more than the clock allowance sooner; one reordered by less is taken', async () => {
+    const skew = { a: 0, b: 0 }
+    let hold = false
+    const held: Uint8Array[] = []
+    const p = pair((bytes, to) => {
+      if (to === 'b' && hold) { held.push(bytes); return [] }
+      return [bytes]
+    }, skew)
+    const got: unknown[] = []
+    const stop = new AbortController()
+    void (async () => { for await (const s of p.engines.b.subscribe({ topics: ['chat'], signal: stop.signal })) got.push(s.payload) })()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    hold = true
+    await p.engines.a.send('chat', 'one')
+    hold = false
+    await p.engines.a.send('chat', 'two')
+    await until(() => got.length === 1, 5_000)
+    // Overtaken by moments: taken after the newer one
+    hold = true
+    await p.engines.a.send('chat', 'three')
+    hold = false
+    await p.engines.a.send('chat', 'four')
+    await until(() => got.length === 2, 5_000)
+    expect(held).toHaveLength(2)
+    expect(await p.engines.b.receiveRelayed({ f: held[1] })).toBe(true)
+    await until(() => got.length === 3, 5_000)
+    expect(got).toEqual(['two', 'four', 'three'])
+    // 'one' handed over 45 s later: past its time to live, but within the allowance for a clock that
+    // is off. 'four' came 45 s sooner on the same sender clock: held back, refused
+    skew.b = 45_000
+    const before = p.engines.b.diagnostics().dropped
+    expect(await p.engines.b.receiveRelayed({ f: held[0] })).toBe(false)
+    expect(p.engines.b.diagnostics().dropped.late - before.late).toBe(1)
+    expect(p.engines.b.diagnostics().dropped.duplicate - before.duplicate).toBe(0)
+    // The sender's clock now reads 45 s behind: its next frame is taken, as issued on arrival
+    await p.engines.a.send('chat', 'five')
+    await until(() => got.length === 4, 5_000)
+    expect(got).toEqual(['two', 'four', 'three', 'five'])
     stop.abort()
     p.stop()
   })

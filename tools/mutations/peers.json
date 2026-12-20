@@ -1930,9 +1930,25 @@
   {
     "id": "peers-signal-replay-forgotten-early",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "this.#seen.set(frame.id, Math.max(frame.expiresAtMs, sentIssuedAtMs + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS))",
-    "replace": "this.#seen.set(frame.id, frame.expiresAtMs)",
+    "find": "seen.until = Math.max(seen.until, frame.expiresAtMs, sentIssuedAtMs + LOG_SIGNAL_MAX_CLOCK_OFFSET_MS)",
+    "replace": "seen.until = Math.max(seen.until, frame.expiresAtMs)",
     "suite": "packages/peer-session/src/log-presence-chain.test.ts",
     "test": "a signal taken once is dropped when the relay hands it over again, for as long as any clock offset would still take it; a fresh one is delivered"
+  },
+  {
+    "id": "peers-signal-window-not-cleared",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "else for (let seq = seen.high + 1; seq < frame.seq; seq++) windowSet(seen.window, seq, false)",
+    "replace": "else void 0",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "a fast sender's frames are each taken once, however many and however reordered on the way, and a copy of any is dropped"
+  },
+  {
+    "id": "peers-signal-held-back-taken",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "return sentIssuedAtMs - now < seen.ahead - LOG_SIGNAL_MAX_SKEW_MS ? 'late' : null",
+    "replace": "return null",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "a frame the relay held back is refused once a newer frame of its session came by more than the clock allowance sooner; one reordered by less is taken"
   }
 ]
