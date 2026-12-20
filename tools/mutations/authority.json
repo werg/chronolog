@@ -606,5 +606,21 @@
     "replace": ", 'FACT_FROM_FUTURE'])",
     "suite": "packages/verify/src/log-e2e.test.ts",
     "test": "3b. A reader whose grant expired on a quiet page gets nothing written after it: the service refuses the epoch it held, and the queued write goes out under the next"
+  },
+  {
+    "id": "peer-accepts-closed-epoch-envelope",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "        if (minWriteEpoch !== undefined && env.epoch < minWriteEpoch) { rejected += 1; continue }\n",
+    "replace": "",
+    "suite": "packages/verify/src/log-e2e.test.ts",
+    "test": "3c. Peers refuse a stale writer's envelope under an epoch a rotation closed, keep passing on history written before it, and take the write once its writer seals it again"
+  },
+  {
+    "id": "peer-resends-closed-epoch-envelope",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "      if (sealed !== undefined && sealed.epoch >= epoch) { envelopes.push(sealed); continue }\n",
+    "replace": "      if (sealed !== undefined) { envelopes.push(sealed); continue }\n",
+    "suite": "packages/verify/src/log-e2e.test.ts",
+    "test": "3c. Peers refuse a stale writer's envelope under an epoch a rotation closed, keep passing on history written before it, and take the write once its writer seals it again"
   }
 ]

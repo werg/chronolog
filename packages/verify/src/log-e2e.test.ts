@@ -500,6 +500,79 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(notes.map(n => n.text)).toEqual(['readable', 'after'])
   })
 
+  it('3c. Peers refuse a stale writer\'s envelope under an epoch a rotation closed, keep passing on history written before it, and take the write once its writer seals it again', async () => {
+    const host = new LogService({ now: clock.now })
+    const alice = createLogIdentity({ accountId: 'acct:alice' })
+    const bob = createLogIdentity({ accountId: 'acct:bob' })
+    const carol = createLogIdentity({ accountId: 'acct:carol' })
+    const groupId = bytesToHex(sha256Sync(utf8('group:peer-min-write')))
+    const epoch1Key = generateEpochKey()
+    const epoch2Key = generateEpochKey()
+    const notesProg = createNotesProgram()
+    const genesis = await createLog(host, {
+      creator: alice,
+      domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
+      initialGroups: [groupEpoch(groupId, epoch1Key)],
+    })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: carol.publicKeyHex, role: 'writer' })
+    const makePeer = (id: ReturnType<typeof createLogIdentity>) => {
+      const s = new LogSession({
+        now: clock.now,
+        logId: genesis.logId,
+        identity: id,
+        host,
+        domains: genesis.domains,
+        programs: [notesProg],
+        initialBindings: [{ domain: 'team', topic: 'notes', programHash: notesProg.hash, initialState: [] }],
+      })
+      s.setGroupKey(groupId, 1, epoch1Key)
+      return s
+    }
+    const aliceSession = makePeer(alice)
+    const bobSession = makePeer(bob)
+    clock.set(5_000)
+    await aliceSession.syncWithHost()
+    await bobSession.syncWithHost()
+
+    // Bob, offline, writes before the rotation and again after it, both under epoch 1
+    bobSession.setOnline(false)
+    clock.set(10_000)
+    const early = await bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'before-rotation' }, authorTimeMs: 10_000 })
+    clock.set(11_000)
+    const aliceLb2 = await sealGroupLockbox({
+      logId: genesis.logId, group: groupId, epoch: 2, epochKey: epoch2Key,
+      recipientPublicKeyHex: alice.publicKeyHex, recipientWrapPublicKey: alice.wrapPublicKey,
+    })
+    const bobLb2 = await sealGroupLockbox({
+      logId: genesis.logId, group: groupId, epoch: 2, epochKey: epoch2Key,
+      recipientPublicKeyHex: bob.publicKeyHex, recipientWrapPublicKey: bob.wrapPublicKey,
+    })
+    expect((await removeMemberAndRotateGroup(host, genesis.logId, {
+      remover: alice, removedPrincipalHex: carol.publicKeyHex, next: groupEpoch(groupId, epoch2Key, 2), newLockboxes: [aliceLb2, bobLb2],
+    })).minWriteEpoch).toBe(2)
+    aliceSession.setGroupKey(groupId, 2, epoch2Key)
+    clock.set(11_500)
+    await aliceSession.syncWithHost()
+    const late = await bobSession.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'after-rotation' }, authorTimeMs: 11_500 })
+
+    // Alice, who folded the rotation, refuses the epoch-1 envelope written after it and takes the one written before
+    const stale = await bobSession.peerFacts('team', [early.factId, late.factId])
+    expect(stale.envelopes.map(e => e.epoch)).toEqual([1, 1])
+    const refused = await aliceSession.ingestPeerEnvelopes('team', stale.envelopes)
+    expect(refused.rejected).toBe(1)
+    expect(refused.accepted).toEqual([early.factId])
+
+    // Once Bob holds the new key, his unsettled write goes out to peers sealed again under epoch 2
+    bobSession.setGroupKey(groupId, 2, epoch2Key)
+    const fresh = await bobSession.peerFacts('team', [late.factId])
+    expect(fresh.envelopes.map(e => e.epoch)).toEqual([2])
+    const taken = await aliceSession.ingestPeerEnvelopes('team', fresh.envelopes)
+    expect([taken.rejected, taken.accepted]).toEqual([0, [late.factId]])
+    const notes = aliceSession.getEngine('team').getTopicState('notes') as Array<{ text: string }>
+    expect(notes.map(n => n.text)).toEqual(['before-rotation', 'after-rotation'])
+  })
+
   // =========================================================================
   // 4. Notifications: Layer-2 opaque tags, Layer-1 epoch-rotation fallback,
   //    honest older-view protection, and bad_notice K-confirmation revocation

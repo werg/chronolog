@@ -207,6 +207,11 @@ that could read the keys at the start has lost read through an `until` before `t
 Peers refuse it after they open it. Before it seals, a writer starts the next epoch, and any writer
 may (`group_epoch`'s healing rule). A queued write is wrapped again under the new key, so nothing
 stalls and the expired reader receives nothing written after its `until`.
+Peers also check `minWriteEpoch`, as the service does, but at the fact's author time. They refuse an
+envelope under an epoch that a rotation closed before the fact was written. History written before
+the rotation still passes from peer to peer. The writer seals its unsettled write again under the
+current epoch when it next sends it (`peerFacts`), so a revoked reader receives nothing new from a
+stale client, whether through the service or through peers.
 
 ### 2.6 Deriving `can`
 
