@@ -126,7 +126,7 @@ export async function openLocalBranch(engine: SessionBranchEngine, parent: Local
       }
     },
     submit: (submission) => mutate(async () => {
-      const res = await run(sub => engine.apply(sub), submission)
+      const res = await run((parts, options) => engine.apply(parts, options), submission)
       if (res.accepted) {
         pending.push(branchEntry(submission, res))
         await persistState()

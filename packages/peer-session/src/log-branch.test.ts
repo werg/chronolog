@@ -815,4 +815,58 @@ describe('LogApplicationSession.branch', () => {
     expect(await alice.query('counter', null)).toBe(9)
     expect(await alice.query('counter', 'log')).toEqual(['from-bob'])
   }, 30_000)
+
+  it('guestElevate on private persisted branches admits instanceCommands child topics on read-only logs and still rejects unbound topics', async context => {
+    const { host, owner, genesis, app: ownerApp } = await setupCounter(context)
+    const mod = await putPackageDag(ownerApp.cas, {
+      name: 'jobs-template',
+      version: '1.0.0',
+      runtime: 'esm-quickjs',
+      files: {
+        'index.mjs': `export default {
+          reduce(state, tx) {
+            const items = Array.isArray(state?.items) ? state.items : []
+            if (tx.payload?.id) return { ok: true, state: { items: [...items, tx.payload.id] } }
+            return { ok: false, code: 'UNKNOWN' }
+          },
+          query(state) { return state ?? { items: [] } },
+        }`,
+      },
+      exports: { '.': 'index.mjs' },
+    }, 'public')
+    const bound = await ownerApp.session.bindTopic({
+      domain: 'app',
+      topic: 'jobs',
+      module: mod.ref,
+      config: { instanceCommands: ['spawn'] },
+    })
+    expect(bound.ok).toBe(true)
+    await ownerApp.sync()
+
+    // Non-writer reader (no writer grant on the parent log) opens a persisted private branch.
+    const guestId = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: guestId.publicKeyHex, role: 'reader' })
+    const guestStore = new MemoryBytesStore()
+    const guestApp = await LogApplicationSession.open({ genesis, identity: guestId, host, store: guestStore, syncIntervalMs: 0 })
+    context.onTestFinished(() => guestApp.close())
+    await guestApp.sync()
+
+    const branch = await guestApp.branch({ domain: 'app', persist: 'guest-inst' })
+    context.onTestFinished(() => branch.close())
+    const ok = await branch.submit({ updates: [{ topic: 'jobs/job-1', command: 'spawn', input: { id: 'job-1' } }] })
+    expect(ok.accepted, JSON.stringify(ok.outcomes)).toBe(true)
+    expect(await branch.query('jobs/job-1', null)).toEqual({ items: ['job-1'] })
+
+    // Unbound prefix is rejected and disallowed commands on the template prefix are still refused.
+    await expect(branch.submit({ updates: [{ topic: 'unbound/job-1', command: 'spawn', input: { id: 'bad' } }] })).rejects.toThrow(/CROSS_DOMAIN_WRITE/u)
+    const badCmd = await branch.submit({ updates: [{ topic: 'jobs/job-2', command: 'forbidden', input: { id: 'job-2' } }] })
+    expect(badCmd.accepted).toBe(false)
+    expect(badCmd.outcomes[0]?.reason).toBe('UNAUTHORIZED_DYNAMIC_TOPIC_BIND:jobs/job-2')
+
+    // Survives reopening the persisted private branch.
+    await branch.close()
+    const reopened = await guestApp.branch({ domain: 'app', persist: 'guest-inst' })
+    context.onTestFinished(() => reopened.close())
+    expect(await reopened.query('jobs/job-1', null)).toEqual({ items: ['job-1'] })
+  }, 30_000)
 })

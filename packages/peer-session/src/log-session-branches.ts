@@ -351,9 +351,13 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     const authority: AuthorityOracle = !guestElevate ? base : {
       ...base,
       // Local writes are admitted as guests without granting any ctx.can capability. Existing
-      // membership and role checks, path seals and program policy still apply.
+      // membership and role checks, path seals and program policy still apply. Include
+      // instance-template children (e.g. proc-tree/<pid>) and prefix-bound dynamic topics so
+      // private persisted branches can spawn processes on read-only logs.
       guest: (request, topic, position, timeMs) => base.guest?.(request, topic, position, timeMs) ??
-        (engine.getBinding(topic) === undefined ? undefined : { account: base.account?.(session.identity.publicKeyHex, position) ?? null }),
+        (engine.getBinding(topic) !== undefined || engine.instanceTemplate(topic) !== undefined || engine.resolvePrefixBinding(topic) !== undefined
+          ? { account: base.account?.(session.identity.publicKeyHex, position) ?? null }
+          : undefined),
     }
     // Branch commands always target this log. A caller cannot supply a
     // family target or a parent operation id through a branch submission.
