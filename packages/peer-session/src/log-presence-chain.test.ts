@@ -19,8 +19,8 @@ const until = async (check: () => boolean, ms: number) => {
   while (!check() && Date.now() < end) await new Promise(resolve => setTimeout(resolve, 25))
 }
 
-/** Two sessions whose only path is a relay that runs `filter` over each frame. */
-function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes => [bytes]) {
+/** Two sessions whose only path is a relay that runs `filter` over each frame; `skew` sets each one's clock off. */
+function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes => [bytes], skew: Record<'a' | 'b', number> = { a: 0, b: 0 }, presenceTtlMs = 1_500) {
   const ids = { a: createLogIdentity(), b: createLogIdentity() }
   const keys = new Map(Object.values(ids).map(id => [signalKeyId(id.publicKeyHex), id.publicKeyHex]))
   const lifetime = new AbortController()
@@ -29,7 +29,7 @@ function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes
   for (const name of ['a', 'b'] as const) {
     const other = name === 'a' ? 'b' : 'a'
     const host: LogSignalsHost = {
-      logId: LOG_ID, publicKeyHex: ids[name].publicKeyHex, signingSeed: ids[name].signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      logId: LOG_ID, publicKeyHex: ids[name].publicKeyHex, signingSeed: ids[name].signingSeed, lifetime: lifetime.signal, now: () => Date.now() + skew[name],
       mayUseSignals: () => true, isReader: () => true, resolveKey: keyId => keys.get(keyId) ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async (_topic, bytes) => {
@@ -38,7 +38,7 @@ function pair(filter: (bytes: Uint8Array, to: 'a' | 'b') => Uint8Array[] = bytes
       },
       wakeRelay: () => undefined,
     }
-    engines[name] = new LogSignals(host, { presenceTtlMs: 1_500 })
+    engines[name] = new LogSignals(host, { presenceTtlMs })
   }
   return { ids, engines, relayed, stop: () => lifetime.abort() }
 }
@@ -198,5 +198,29 @@ describe('presence hash chains', () => {
     // Step 4 is due 1.5 s from now: inside the freshness window; step 5 is past the chain
     await expect(service.relaySignalFrame(logId, tick(4))).resolves.toMatchObject({ seq: 3 })
     await expect(service.relaySignalFrame(logId, tick(2), owner.publicKeyHex)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
+  })
+
+  it('an older presence frame of a session, held back by the relay and read on the receiver\'s clock, does not replace a newer one', async () => {
+    let hold = true
+    const heldBack: Uint8Array[] = []
+    const skew = { a: 0, b: 0 }
+    const p = pair((bytes, to) => {
+      if (to === 'b' && hold) { if (!isPresenceTick(bytes)) heldBack.push(bytes); return [] }
+      return [bytes]
+    }, skew, 20_000)
+    await p.engines.a.presence.set({ v: 1 })
+    await until(() => heldBack.length > 0, 5_000)
+    const old = heldBack[heldBack.length - 1]!
+    hold = false
+    await p.engines.a.presence.set({ v: 2 })
+    await until(() => (p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state as { v?: number } | undefined)?.v === 2, 5_000)
+    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state).toEqual({ v: 2 })
+    // The relay hands b the old frame a minute later (as b reads time): beyond the agreed skew, it is
+    // read as from a clock that is behind, issued on arrival. Its session number is older: refused
+    skew.b = 60_000
+    expect(await p.engines.b.receiveRelayed({ f: old })).toBe(false)
+    skew.b = 0
+    expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state).toEqual({ v: 2 })
+    p.stop()
   })
 })

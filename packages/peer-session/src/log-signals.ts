@@ -1123,7 +1123,10 @@ export class LogPresence {
     if (entry === null) return false
     const member = signalMember(frame.author, frame.session)
     const held = this.#held.get(member)
-    if (held !== undefined && (held.entry.issuedAtMs > entry.issuedAtMs || (held.entry.issuedAtMs === entry.issuedAtMs && held.frame.seq >= frame.seq))) return false
+    // A session's frames are numbered in the order it sent them: a lower number is older, whatever
+    // its time says. (A frame read on the receiver's clock, `signalClockOffset`, takes its arrival
+    // as its issue time, so an old frame an untrusted relay held back would otherwise look newest.)
+    if (held !== undefined && (held.frame.seq > frame.seq || held.entry.issuedAtMs > entry.issuedAtMs || (held.entry.issuedAtMs === entry.issuedAtMs && held.frame.seq >= frame.seq))) return false
     const fresh = held === undefined || (!held.entry.online && entry.online) || held.entry.expiresAtMs <= this.#host.now()
     this.#held.set(member, { entry, frame })
     // A newer signed frame replaces the session's chain (with its own, or none); a link frame

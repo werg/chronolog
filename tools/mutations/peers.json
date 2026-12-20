@@ -1918,5 +1918,13 @@
     "replace": "void bridge",
     "suite": "packages/peer-session/src/log-peer-mesh-links.test.ts",
     "test": "sends a source's cuts over a link, hands it the cuts the link brings until detached, and closes a link that sends a malformed cut"
+  },
+  {
+    "id": "peers-presence-replay-by-clock",
+    "source": "packages/peer-session/src/log-signals.ts",
+    "find": "if (held !== undefined && (held.frame.seq > frame.seq || held.entry.issuedAtMs",
+    "replace": "if (held !== undefined && (held.entry.issuedAtMs",
+    "suite": "packages/peer-session/src/log-presence-chain.test.ts",
+    "test": "an older presence frame of a session, held back by the relay and read on the receiver's clock, does not replace a newer one"
   }
 ]
