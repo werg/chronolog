@@ -526,5 +526,21 @@
     "replace": "genesisDomainOf(topic)",
     "suite": "packages/peer-session/src/domain-records.test.ts",
     "test": "a topic bound after genesis is under the domain its binding names: that domain's cut and grants decide it"
+  },
+  {
+    "id": "authority-unban-without-dominance",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "const undom = dominate(subject, `lifting the ban on ${a.subject}`, lifted)",
+    "replace": "const undom = null as AuthorityRejected | null",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "lifting a ban needs dominance over the banned principal, as banning does"
+  },
+  {
+    "id": "authority-expiry-never-marks-group-stale",
+    "source": "packages/peer-session/src/datalog-authority.ts",
+    "find": "(ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(indexesOf(regs).expiries, beforeAt, at))",
+    "replace": "ruled.some(a => NARROWING.has(a.relation))",
+    "suite": "packages/peer-session/src/datalog-authority.test.ts",
+    "test": "marks a key group stale at the first fact past a reader's grant expiry, and its next epoch clears it"
   }
 ]

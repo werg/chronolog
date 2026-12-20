@@ -262,6 +262,50 @@ describe('authority as signed facts', () => {
     expectReplayAgrees(s)
   })
 
+  it('lifting a ban needs dominance over the banned principal, as banning does', () => {
+    const s = setup()
+    const [mod, admin, writer] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.owner, [{ relation: 'role', name: 'mod', label: 'Moderator', caps: ['decide', 'moderate', 'read', 'write'] }]).ok).toBe(true)
+    expect(s.submit(s.owner, [
+      ...admitAs(mod.publicKeyHex, 'mod'),
+      ...admitAs(admin.publicKeyHex, 'admin'),
+      ...admitAs(writer.publicKeyHex, 'writer'),
+    ]).ok).toBe(true)
+    // A moderator bans and lifts the ban on a principal it dominates
+    expect(s.submit(mod, [{ relation: 'ban', subject: writer.publicKeyHex, banned: true }]).ok).toBe(true)
+    expect(s.can(writer, 'write')).toBe(false)
+    expect(s.submit(mod, [{ relation: 'ban', subject: writer.publicKeyHex, banned: false }]).ok).toBe(true)
+    expect(s.can(writer, 'write')).toBe(true)
+    // It cannot lift the owner's ban on an administrator (admit, bind, courier, anchor are not its own)
+    expect(s.submit(s.owner, [{ relation: 'ban', subject: admin.publicKeyHex, banned: true }]).ok).toBe(true)
+    expect(s.submit(mod, [{ relation: 'ban', subject: admin.publicKeyHex, banned: false }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect([s.regs().banned.has(admin.publicKeyHex), s.can(admin, 'admit')]).toEqual([true, false])
+    expect(s.submit(s.owner, [{ relation: 'ban', subject: admin.publicKeyHex, banned: false }]).ok).toBe(true)
+    expect(s.can(admin, 'admit')).toBe(true)
+    expectReplayAgrees(s)
+  })
+
+  it('marks a key group stale at the first fact past a reader\'s grant expiry, and its next epoch clears it', () => {
+    const s = setup({ grants: [] })
+    const reader = createLogIdentity()
+    const name = (displayName: string): AuthorityAssertion => ({ relation: 'display_name', displayName })
+    expect(s.submit(s.owner, [...admitAs(reader.publicKeyHex, null), grant(pidOf(reader), 'reader', PAGE, 2_000)], 1_000).ok).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: G, epoch: 1, keyCommitment: 'c1', pseudonyms: [] }], 1_100).ok).toBe(true)
+    expect(s.can(reader, 'read', KEYS)).toBe(true)
+    // Before the expiry nothing narrows read
+    expect(s.submit(s.owner, [name('Owner')], 1_500).ok).toBe(true)
+    expect(s.regs().staleGroups.has(G)).toBe(false)
+    // The first fact past it marks the group, as revoking the grant would have
+    expect(s.submit(s.owner, [name('Owner again')], 2_500).ok).toBe(true)
+    expect([s.can(reader, 'read', KEYS), s.regs().staleGroups.has(G)]).toEqual([false, true])
+    // The next epoch goes only to current readers and clears the mark; later facts do not set it again
+    expect(s.submit(s.owner, [{ relation: 'group_epoch', group: G, epoch: 2, keyCommitment: 'c2', pseudonyms: [] }], 2_600).ok).toBe(true)
+    expect(s.regs().staleGroups.has(G)).toBe(false)
+    expect(s.submit(s.owner, [name('Owner')], 3_000).ok).toBe(true)
+    expect(s.regs().staleGroups.has(G)).toBe(false)
+    expectReplayAgrees(s)
+  })
+
   it('self-admits with a fresh trusted attestation; the page\'s grants, not the device, decide what it holds', () => {
     const { owner, submit, can, join } = setup()
     const rogue = createLogIdentity()

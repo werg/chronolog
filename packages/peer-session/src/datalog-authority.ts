@@ -2617,6 +2617,8 @@ interface RegisterIndexes {
   readonly grantsBySubjectTarget: ReadonlyMap<string, readonly Until[]>
   /** Device keys the page knows other than joined ones, by subject: delegation-listed and banned keys. */
   readonly otherKeys: ReadonlyMap<string, string>
+  /** Every finite expiry of a grant (delegated ones too) or a group membership, sorted and distinct. */
+  readonly expiries: readonly number[]
 }
 const INDEXES = new WeakMap<AuthorityRegisters, RegisterIndexes>()
 function indexesOf(regs: AuthorityRegisters): RegisterIndexes {
@@ -2640,7 +2642,11 @@ function indexesOf(regs: AuthorityRegisters): RegisterIndexes {
     const otherKeys = new Map<string, string>()
     for (const hex of delegatedDevices(regs)) otherKeys.set(deviceSubjectOf(hex), hex)
     for (const b of regs.banned) if (!b.startsWith('account:')) otherKeys.set(deviceSubjectOf(b), b)
-    ix = { devicesByAccount, devicesByKeyring, membersByGroup, grantsBySubjectTarget, otherKeys }
+    const untils = new Set<number>()
+    for (const [, , , until] of grantTuples(regs)) if (until !== NEVER) untils.add(until)
+    for (const m of regs.groupMembers.values()) if (m.untilMs !== undefined && m.untilMs !== NEVER) untils.add(m.untilMs)
+    const expiries = [...untils].sort((a, b) => a - b)
+    ix = { devicesByAccount, devicesByKeyring, membersByGroup, grantsBySubjectTarget, otherKeys, expiries }
     INDEXES.set(regs, ix)
   }
   return ix
@@ -3693,6 +3699,19 @@ function namesAccount(state: AuthorityState, device: string, at: number): boolea
   return false
 }
 
+/** Whether some expiry `u` in sorted `expiries` passed between authority times `from` and `to`: `from <= u < to`. */
+function expiryPassed(expiries: readonly number[], from: number, to: number): boolean {
+  if (from >= to) return false
+  let lo = 0
+  let hi = expiries.length
+  while (lo < hi) {
+    const mid = (lo + hi) >>> 1
+    if (expiries[mid]! < from) lo = mid + 1
+    else hi = mid
+  }
+  return lo < expiries.length && expiries[lo]! < to
+}
+
 /** Assertions that can take `read` away from someone (then key groups may need a new epoch). */
 const NARROWING: ReadonlySet<string> = new Set([
   'admit', 'revoke_device', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban', 'delegate', 'import',
@@ -3915,10 +3934,10 @@ export function applyAuthorityFact(
     // Dominance counts only what the author may exercise now: under a quorum, a gated capability
     // is a proposal's (`holds` says so), even for a holder
     const gated = regs.quorum?.gated ?? []
-    const dominate = (subject: string, what: string): AuthorityRejected | null => {
-      const missing = undominated(state, me, subject, at)
+    const dominate = (subject: string, what: string, judged: AuthorityState = state): AuthorityRejected | null => {
+      const missing = undominated(judged, me, subject, at)
       if (missing !== null) return reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}, which ${subject} holds`)
-      for (const cap of gated) if (canOn(state, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
+      for (const cap of gated) if (canOn(judged, subject, cap, PAGE, at)) { const r = need(cap, PAGE, what); if (r !== null) return r }
       return null
     }
     /** A grant's dominance verdict, with each gated capability of the role judged by `holds`. */
@@ -4706,7 +4725,17 @@ export function applyAuthorityFact(
             const undom = dominate(subject, `banning ${a.subject}`)
             if (undom !== null) return undom
             next.banned.add(a.subject)
-          } else next.banned.delete(a.subject)
+          } else {
+            // Lifting a ban gives back everything the principal holds: the moderator must dominate it,
+            // judged as if the ban were already lifted (a banned principal acts as nothing)
+            if (next.banned.has(a.subject)) {
+              const subject = a.subject.startsWith('account:') ? `acct:${a.subject.slice('account:'.length)}` : deviceSubjectOf(a.subject)
+              const lifted: AuthorityState = { ...state, isBanned: s => s !== subject && state.isBanned(s) }
+              const undom = dominate(subject, `lifting the ban on ${a.subject}`, lifted)
+              if (undom !== null) return undom
+            }
+            next.banned.delete(a.subject)
+          }
           break
         }
         case 'withdraw': {
@@ -5037,7 +5066,11 @@ export function applyAuthorityFact(
   // Precompute pre-advance `before` queries while `fold.liveLookup` still reflects `regs`.
   const wasGovernable = !governSealed() && governable(before)
   for (const group of rotated) next.staleGroups.delete(group)
-  const checkNarrowingGroups = ruled.some(a => NARROWING.has(a.relation)) && next.groups.size > 0
+  // Readers before this fact are judged at the authority time of the last accepted one: a grant or
+  // membership whose `until` passed since then narrowed read as a revocation does, and the first
+  // fact past it marks the group, the same on every replica
+  const beforeAt = Math.min(regs.timeMs, at)
+  const checkNarrowingGroups = next.groups.size > 0 && (ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(indexesOf(regs).expiries, beforeAt, at))
   let priorGroupReaders: Map<string, string[]> | undefined
   if (checkNarrowingGroups && fold !== undefined) {
     priorGroupReaders = new Map()
@@ -5048,7 +5081,7 @@ export function applyAuthorityFact(
       const readers: string[] = []
       for (const hex of principals) {
         const subject = deviceSubjectOf(hex)
-        if (canOn(before, subject, 'read', target, at)) readers.push(subject)
+        if (canOn(before, subject, 'read', target, beforeAt)) readers.push(subject)
       }
       if (readers.length > 0) priorGroupReaders.set(group, readers)
     }
@@ -5108,8 +5141,8 @@ export function applyAuthorityFact(
     }
   }
   // A group whose current key a member held before this fact and does not now (removed, a grant
-  // revoked, a group left) needs a new epoch, unless this fact started one. Only a fact that can
-  // narrow read looks: a write never pays for the roster.
+  // revoked or expired, a group left) needs a new epoch, unless this fact started one. Only a fact
+  // that can narrow read, or the first one past an expiry, looks: a write never pays for the roster.
   if (checkNarrowingGroups) {
     if (priorGroupReaders !== undefined) {
       for (const [group, readers] of priorGroupReaders) {
@@ -5127,7 +5160,7 @@ export function applyAuthorityFact(
         const target = `keys:${group}`
         for (const hex of authorityPrincipals(regs)) {
           const subject = deviceSubjectOf(hex)
-          if (canOn(before, subject, 'read', target, at) && !canOn(after, subject, 'read', target, at)) {
+          if (canOn(before, subject, 'read', target, beforeAt) && !canOn(after, subject, 'read', target, at)) {
             next.staleGroups.add(group)
             break
           }

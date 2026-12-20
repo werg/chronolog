@@ -176,7 +176,8 @@ There is one grant per (subject, role, target). Granting again replaces `until`.
 
 **Dominance.** To grant, change or revoke role `R` on target `T`, the author must hold `admit` on
 `T` and every capability in `R` on `T`. Revoking a device or banning a principal is a whole-subject
-action: the author must hold every capability the subject holds anywhere. Adding a member to
+action: the author must hold every capability the subject holds anywhere. Lifting a ban is the
+same action, judged as if the ban were lifted (a banned principal acts as nothing). Adding a member to
 group `G` means holding every capability `G` holds (`subject_cap(G, …)`, which is small).
 Invites (`invite` with role, target, `maxUses`, expiry) and join approval follow the same rule
 when they are created.
@@ -197,6 +198,9 @@ Widening admission (approval mode → attested, `approval_scope` every → unnam
 **Expiry** is judged by authority time: the sequenced clock of the fact being judged for the
 fold, and the authority position's time for programs. It is never a wall clock. Expiry is
 compared at lookup, never derived (§10). That is what keeps a write from re-deriving the roster.
+An expiry still narrows `read` like a revocation: the first authority fact whose time passes a
+grant's or membership's `until` marks every key group that reader held as needing a new epoch, the
+same on every replica.
 
 ### 2.6 Deriving `can`
 
