@@ -202,8 +202,8 @@
   {
     "id": "peers-signal-replay-checked",
     "source": "packages/peer-session/src/log-signals.ts",
-    "find": "    if (this.#seen.has(unchecked.id)) { this.#diag.dropped.duplicate += 1; return false }\n",
-    "replace": "",
+    "find": "    if (replayed !== null) { this.#diag.dropped[replayed] += 1; return false }\n    if (unchecked.to !== null",
+    "replace": "    if (unchecked.to !== null",
     "suite": "packages/peer-session/src/log-signals.test.ts",
     "test": "a forged copy ahead of the genuine frame does not shadow it, and a replay is dropped before its signature is checked"
   },
