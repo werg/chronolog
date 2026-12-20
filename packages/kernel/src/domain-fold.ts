@@ -83,12 +83,27 @@ export interface CommandOutcomeRecord {
 /** A value, or a promise of one: sandboxed programs (QuickJS, WASM, SQLite-CAS) answer asynchronously. */
 export type MaybePromise<T> = T | Promise<T>
 
+/** A fact of a parallel window run ahead of its turn, from the state at the start of the window. */
 interface TopicTrial {
+  /** The topics its parts command. */
   readonly topics: readonly string[]
+  /** The topics it read (and the topics its derived applies ran on). */
   readonly reads: Set<string>
+  /** The topics its commit writes: its parts' and their derived applies' (`commit` sets it). */
+  writes: readonly string[]
+  /** Whether it read the fold heads (any earlier commit then makes it stale). */
   heads: boolean
+  /**
+   * The largest `fuel of its earlier parts + part budget` among the statement gas checks it
+   * passed: committed at statement fuel `F`, it folds as serially iff `F + need` stays in budget.
+   */
+  need: number
   commit?: () => void
 }
+
+/** How many trials, and facts, one parallel window holds (memory bounds: no result depends on them). */
+const WINDOW_TRIALS = 32
+const WINDOW_FACTS = 128
 
 export interface DomainProgram {
   /** Commands the on-log binding permits to create a direct child using
@@ -97,6 +112,12 @@ export interface DomainProgram {
   /** A pure, reentrant reducer whose result can be discarded and retried.
    * Bindings with effectful hosts or derivation evidence must leave this off. */
   readonly parallel?: boolean
+  /**
+   * A `parallel` reducer whose expensive work is a derivation memoized by its inputs and read set
+   * (a page-log program with a derive host): running it again costs a reducer call, so the fold
+   * tries it ahead of its turn even behind an earlier write to its topic (docs/PARALLEL_FOLDS.md).
+   */
+  readonly memoized?: boolean
   readonly hash: string
   reduce(
     state: unknown,
@@ -106,6 +127,12 @@ export interface DomainProgram {
   ): MaybePromise<{
     readonly state: unknown
     readonly continuation?: DurableContinuation
+    /**
+     * Topics of this domain to run `applyFrom { topic: <this part's topic> }` on right after this
+     * part, as the same author in the same fact (derived applies): the writes it staged for them.
+     * The part's outcome covers them, and a refused apply refuses the part.
+     */
+    readonly applies?: readonly string[]
   }>
   migrate?(
     prevState: unknown,
@@ -537,6 +564,17 @@ export function flowRulePermitsRead(readerLabel: FactLabel, targetLabel: FactLab
   return readerLabel === targetLabel
 }
 
+/** How many topics one part may apply to (`applies`). */
+const MAX_APPLIES = 64
+
+/** A part's derived applies as the fold takes them: distinct topics other than its own, else it is refused. */
+function appliesOf(applies: unknown, source: string): readonly string[] {
+  if (applies === undefined) return []
+  if (!Array.isArray(applies) || applies.length > MAX_APPLIES || applies.some(t => typeof t !== 'string' || t.length === 0 || t === source) ||
+    new Set(applies).size !== applies.length) throw new ProgramRejectedError('APPLY_INVALID', source)
+  return applies as readonly string[]
+}
+
 /**
  * Core Domain Fold Engine (§3.3, §3.4, §6.1–§6.5).
  *
@@ -875,36 +913,48 @@ export class DomainFoldEngine {
     return null
   }
 
-  // Already-bound, independent command facts (single-part AND multi-part, e.g. `os/desktop` + `vfs`)
-  // enter a speculative parallel window as long as their write target sets are disjoint. An
-  // assumption, import, upgrade, or dynamic binding is a barrier. Bound outstanding snapshots to 8.
-  #window(facts: readonly SignedFact[], at: number, fuel: number): TopicTrial[] {
-    const trials: TopicTrial[] = []
+  /**
+   * The parallel window from `at` (docs/PARALLEL_FOLDS.md): the plain command facts up to a barrier
+   * (an upgrade, import or assertion part, an unbound or template topic, a fact without parts).
+   * Each is a trial, run at once from the state at the start of the window, when every program it
+   * calls is `parallel`, it assumes nothing and no earlier fact of the window claimed one of its
+   * topics (a `memoized` program is tried behind such a fact too); else `null`, folded at its turn
+   * while later trials go on. A conflicting fact no longer ends the window. Facts after the last
+   * trial are left out (they fold as usual).
+   */
+  #window(facts: readonly SignedFact[], at: number): (TopicTrial | null)[] {
+    const window: (TopicTrial | null)[] = []
     const claimed = new Set<string>()
-    for (let i = at; i < facts.length && trials.length < 8; i++) {
-      if (fuel + (trials.length + 1) * this.#costSchedule.perFactMaxFuel > this.#costSchedule.perStatementMaxFuel) break
+    let trials = 0
+    for (let i = at; i < facts.length && window.length < WINDOW_FACTS && trials < WINDOW_TRIALS; i++) {
       const f = facts[i]!
-      if (f.assumes?.length || f.parts.length === 0) break
-      const factTopics: string[] = []
-      let ok = true
+      if (f.parts.length === 0) break
+      const topics: string[] = []
+      let plain = true, parallel = true, memoized = true
       for (const part of f.parts) {
-        if (part.kind !== 'command') { ok = false; break }
-        const topic = part.topic
-        const hash = this.#bindings.get(topic)
-        if (!hash || !this.topics.has(topic) || this.#programs.get(hash)?.parallel !== true || claimed.has(topic)) {
-          ok = false
-          break
-        }
-        if (!factTopics.includes(topic)) factTopics.push(topic)
+        if (part.kind !== 'command' || !this.topics.has(part.topic)) { plain = false; break }
+        const hash = this.#bindings.get(part.topic)
+        const program = hash === undefined ? undefined : this.#programs.get(hash)
+        if (program === undefined) { plain = false; break }
+        if (program.parallel !== true) parallel = false
+        if (program.memoized !== true) memoized = false
+        if (!topics.includes(part.topic)) topics.push(part.topic)
       }
-      if (!ok || factTopics.length === 0) break
-      for (const t of factTopics) claimed.add(t)
-      trials.push({ topics: factTopics, reads: new Set(), heads: false })
+      if (!plain) break
+      const ahead = parallel && !f.assumes?.length && (memoized || !topics.some(t => claimed.has(t)))
+      for (const t of topics) claimed.add(t)
+      if (!ahead) {
+        window.push(null)
+        continue
+      }
+      window.push({ topics, reads: new Set(), writes: topics, heads: false, need: 0 })
+      trials++
     }
-    return trials
+    while (window.length > 0 && window[window.length - 1] === null) window.pop()
+    return window
   }
 
-  async #applyBatch(params: ApplyBatchParams, trial?: TopicTrial, nested = false): Promise<ApplyBatchResult> {
+  async #applyBatch(params: ApplyBatchParams, trial?: TopicTrial, nested = false, wrote?: Set<string>): Promise<ApplyBatchResult> {
     const outcomes: CommandOutcomeRecord[] = []
     let statementFuelUsed = params.statementFuelUsed ?? 0
     let lastAuthor: Uint8Array | null = null
@@ -914,45 +964,45 @@ export class DomainFoldEngine {
 
     for (let factIndex = 0; factIndex < params.facts.length; factIndex++) {
       if (!trial && factIndex + 1 < params.facts.length) {
-        const window = this.#window(params.facts, factIndex, statementFuelUsed)
+        const window = this.#window(params.facts, factIndex)
         if (window.length > 1) {
-          // No writes while tasks run. Commit in log order, validating reads
-          // even on refusals and faults. Only the canonical attempt is charged.
-          const options = { ...params, statementFuelUsed }
-          const results = await Promise.allSettled(window.map((task, i) =>
-            this.#applyBatch({ ...options, facts: [params.facts[factIndex + i]!] }, task)))
+          // Trials run at once and only their canonical attempt is charged. Facts commit in log
+          // order: a trial whose reads or writes an earlier commit changed, or whose gas checks
+          // would not pass on the statement's fuel at its turn, folds again then, as does each
+          // `null` fact. Later trials go on meanwhile; their reads of what commits are checked.
+          const base = statementFuelUsed
+          const runs = window.map((task, i) => task === null ? null : this.#applyBatch({ ...params, statementFuelUsed: base, facts: [params.facts[factIndex + i]!] }, task)
+            .then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error })))
           const changed = new Set<string>()
-          for (let i = 0; i < window.length; i++) {
-            const task = window[i]!, result = results[i]!, fact = params.facts[factIndex + i]!
-            const stale = changed.size > 0 && (task.heads || [...task.reads].some(t => changed.has(t)))
-            const extraPartsFuel = fact.parts.length > 1
-              ? (result.status === 'fulfilled'
-                ? result.value.statementFuelUsed - options.statementFuelUsed
-                : (fact.parts.length - 1) * this.#costSchedule.perFactMaxFuel)
-              : 0
-            try {
-              if (stale || statementFuelUsed + extraPartsFuel + this.#costSchedule.perFactMaxFuel > this.#costSchedule.perStatementMaxFuel) {
-                const retry = await this.#applyBatch({ ...params, facts: [fact], statementFuelUsed }, undefined, true)
-                statementFuelUsed = retry.statementFuelUsed
-                outcomes.push(...retry.outcomes)
-                if (retry.outcomes.some(o => o.status === 'accepted' || o.status === 'yielded')) {
-                  for (const t of task.topics) changed.add(t)
+          try {
+            for (let i = 0; i < window.length; i++) {
+              const task = window[i]!, run = runs[i]!, fact = params.facts[factIndex + i]!
+              try {
+                const result = run === null ? null : await run
+                const stale = task !== null && changed.size > 0 && (task.heads || [...task.reads, ...task.writes].some(t => changed.has(t)))
+                if (task === null || result === null || stale || statementFuelUsed + task.need > this.#costSchedule.perStatementMaxFuel) {
+                  const serial = await this.#applyBatch({ ...params, facts: [fact], statementFuelUsed }, undefined, true, changed)
+                  statementFuelUsed = serial.statementFuelUsed
+                  outcomes.push(...serial.outcomes)
+                } else {
+                  if (!result.ok) throw result.error
+                  if (task.commit) {
+                    task.commit()
+                    for (const t of task.writes) changed.add(t)
+                  }
+                  for (const rec of result.value.outcomes) {
+                    this.#outcomes.set(`${rec.factId}:${rec.partIndex}`, rec)
+                    outcomes.push(rec)
+                  }
+                  statementFuelUsed += result.value.statementFuelUsed - base
                 }
-              } else {
-                if (result.status === 'rejected') throw result.reason
-                if (task.commit) {
-                  task.commit()
-                  for (const t of task.topics) changed.add(t)
-                }
-                for (const rec of result.value.outcomes) {
-                  this.#outcomes.set(`${rec.factId}:${rec.partIndex}`, rec)
-                  outcomes.push(rec)
-                }
-                statementFuelUsed += result.value.statementFuelUsed - options.statementFuelUsed
+              } catch (error) {
+                throw interruptionOf(error, computeFactId(fact), { facts: factIndex + i, outcomes, statementFuelUsed })
               }
-            } catch (error) {
-              throw interruptionOf(error, computeFactId(fact), { facts: factIndex + i, outcomes, statementFuelUsed })
             }
+          } finally {
+            // Nothing of a trial commits after an interruption, and none runs on past the batch
+            await Promise.all(runs)
           }
           factIndex += window.length - 1
           continue
@@ -1168,6 +1218,8 @@ export class DomainFoldEngine {
             factFailed = true
             continue
           }
+          // What this check needs of the statement's fuel, beyond what the fact's earlier parts used
+          if (trial) trial.need = Math.max(trial.need, statementFuelUsed - (params.statementFuelUsed ?? 0) + rawBudget)
 
           const meter = new SovereignFuelMeter({
             budget: rawBudget,
@@ -1313,6 +1365,73 @@ export class DomainFoldEngine {
                 throw new ProgramRejectedError(`POSTCONDITION_FAILED:${part.topic}`)
               }
               stagedState.set(part.topic, res.state)
+              // Derived applies (docs/PARALLEL_FOLDS.md): the writes this part staged for other topics
+              // of the domain, applied right after it by their own programs, as its author, on its
+              // meter. They are part of this part: its outcome covers them, and one refused refuses it.
+              const applies = appliesOf(res.applies, part.topic)
+              if (applies.length > 0 && res.continuation !== undefined) throw new ProgramRejectedError('APPLY_YIELDED', part.topic)
+              const applyUpdates = [...ctx.updates]
+              for (const target of applies) {
+                if (!this.topics.has(target) && !stagedDynamicTopics.has(target)) throw new ProgramRejectedError(`UNKNOWN_TOPIC_IN_DOMAIN:${target}`)
+                const targetStanding = params.authority.guest?.(standingOf, target, params.authorityPosition, effectiveTimeMs)
+                const targetJoins = targetStanding?.joins
+                const targetGuest = targetJoins !== undefined ? undefined : targetStanding
+                if (targetJoins === undefined && targetGuest === undefined && !params.authority.can(authorHex, 'write', target, params.authorityPosition)) {
+                  throw new ProgramRejectedError(`UNAUTHORIZED_WRITE:${target}`)
+                }
+                const targetSince = stagedBindings.has(target) ? undefined : this.#boundSince.get(target)
+                if (targetSince !== undefined && effectiveTimeMs < targetSince) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
+                const targetHash = getStagedBinding(target)
+                const targetProg = targetHash ? this.#programs.get(targetHash) : undefined
+                if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
+                // A refusal reads the target too: a trial's commit checks it
+                trial?.reads.add(target)
+                const before = getStagedState(target)
+                const applyInput = { command: 'applyFrom', arguments: { topic: part.topic } }
+                applyUpdates.push({ topic: target, command: 'applyFrom', input: applyInput })
+                const targetAccount = targetStanding !== undefined ? (targetStanding.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
+                const applyCtx: DomainFoldContext = {
+                  author: ctx.author,
+                  authorHex: ctx.authorHex,
+                  authorPrincipalIdHex: ctx.authorPrincipalIdHex,
+                  factId: ctx.factId,
+                  intentId: ctx.intentId,
+                  commandId: ctx.commandId,
+                  updates: [...applyUpdates],
+                  updateIndex: applyUpdates.length - 1,
+                  content: ctx.content,
+                  effectiveTimeMs: ctx.effectiveTimeMs,
+                  domain: ctx.domain,
+                  label: ctx.label,
+                  topic: target,
+                  settled: ctx.settled,
+                  meter,
+                  authorityGrants: () => {
+                    const table = params.authority.grants?.(params.authorityPosition)
+                    return targetJoins === undefined || targetJoins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: targetJoins.words }
+                  },
+                  foldHeads: () => ctx.foldHeads(),
+                  topicPrograms: () => ctx.topicPrograms(),
+                  readableTopics: () => ctx.readableTopics(),
+                  can: (action, resource, pHex) => ctx.can(action, resource, pHex),
+                  ...(targetGuest !== undefined ? { guest: targetGuest } : {}),
+                  ...(targetAccount !== undefined ? { account: targetAccount } : {}),
+                  readTopic: topic => ctx.readTopic(topic),
+                  importLocalView: (d, v, k) => ctx.importLocalView(d, v, k),
+                }
+                meter.charge('jsTicks', 5)
+                const applied = await targetProg.reduce(cloneTopicState(before), 'applyFrom', applyInput, applyCtx)
+                // An apply is final: it neither yields nor applies further
+                if (applied.continuation !== undefined || (applied.applies?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
+                if (hasPathSeals) {
+                  const sealCheck = checkPathSeals(target, before, applied.state, this.#pathSeals)
+                  if (!sealCheck.ok) throw new ProgramRejectedError(sealCheck.reason)
+                }
+                if (targetProg.verify && !(await targetProg.verify(cloneTopicState(before), applied.state, applyCtx))) {
+                  throw new ProgramRejectedError(`POSTCONDITION_FAILED:${target}`)
+                }
+                stagedState.set(target, applied.state)
+              }
               outcome = {
                 factId,
                 partIndex,
@@ -1355,19 +1474,19 @@ export class DomainFoldEngine {
         }
 
         if (!factFailed) {
+          // What the fact writes: its parts' topics and their derived applies' (every one staged)
+          const written = [...stagedState.keys()]
           const commit = () => {
             // Commit all staged dynamic topics, topic states and bindings atomically
             for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
             for (const [t, nextVal] of stagedState) this.#state.set(t, nextVal)
             for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
-            let wrote = false
-            for (const part of writing.parts) {
-              if (part.kind === 'assertion' || part.kind === 'import') continue
-              this.#lastOps.set(part.topic, factId)
-              this.#commitment.topic(part.topic)
-              wrote = true
+            for (const t of written) {
+              this.#lastOps.set(t, factId)
+              this.#commitment.topic(t)
+              wrote?.add(t)
             }
-            if (wrote) {
+            if (written.length > 0) {
               this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
               this.#commitment.author(authorPrincipalIdHex)
             }
@@ -1376,8 +1495,10 @@ export class DomainFoldEngine {
               this.#commitment.imported(importedId)
             }
           }
-          if (trial) trial.commit = commit
-          else commit()
+          if (trial) {
+            trial.writes = written
+            trial.commit = commit
+          } else commit()
         }
 
         for (const rec of stagedOutcomes) {
