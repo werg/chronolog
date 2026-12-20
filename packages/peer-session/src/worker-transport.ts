@@ -5,7 +5,7 @@ import {
   type RtcPeerConnection, type RtcSignalMessage, type WebRtcOptions, type WebRtcRoute,
 } from '@chronolog/transport-webrtc'
 import type { FramedPeerConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
-import { isSigningPublicKeyHex } from '@chronolog/protocol'
+import { isSigningPublicKeyHex } from '@chronolog/protocol/primitives'
 import { awaitOwnedTask } from './lifetime.js'
 import { sealStreams, type LinkLaneKeys } from './log-link.js'
 import { workerRtcLanes, type Lane } from './worker-transport-lanes.js'

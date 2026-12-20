@@ -46,5 +46,11 @@ export {
   type TopicGroupSignalsSurface,
 } from './log-topic-group.js'
 export type { LogTopicInterestsApi, TopicAffinityMode, TopicAffinityOptions } from './log-topic-affinity.js'
+export {
+  serveWorkerWebRtcConnections,
+  type ApplicationWorkerEndpoint,
+  type PagePeerHandle,
+  type WorkerWebRtcServer,
+} from './worker-transport.js'
 export * from './application-binding.js'
 

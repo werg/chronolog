@@ -31,13 +31,15 @@ const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse',
 const sessionDir = join(root, 'packages/peer-session');
 const manifest = JSON.parse(await readFile(join(sessionDir, 'package.json'), 'utf8'));
 // Keep the public name and its actual implementation together, including renamed log modules.
-// Build `./browser` standalone (splitting: false) so browser main threads never inherit
-// shared chunks from worker/Node entries (`index`, `kernel`, `worker`) that live in a
-// separate realm and would otherwise defeat tree-shaking when pages lazy-import `kernel`.
+// Build browser main-thread entries (`./browser`, `./webrtc`) in their own isolated group so
+// browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
+// `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
 const portableEntries = Object.fromEntries(Object.entries(manifest.exports)
   .filter(([name, path]) => name !== './webrtc-native' && typeof path === 'string' && path.endsWith('.ts') && !path.endsWith('.d.ts'))
   .map(([name, path]) => [name === '.' ? 'index' : name.slice(2), join(sessionDir, path)]));
-const splitPortableEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => name !== 'browser'));
+const browserThreadNames = new Set(['browser']);
+const splitPortableEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => !browserThreadNames.has(name)));
+const browserThreadEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => browserThreadNames.has(name)));
 
 const entries = {
   ...portableEntries,
@@ -72,9 +74,9 @@ const [bundled, browserBundled] = await Promise.all([
     outExtension: { '.js': '.mjs' },
     chunkNames: 'chunks/[name]-[hash]',
   }),
-  portableEntries.browser
+  Object.keys(browserThreadEntries).length > 0
     ? build({
-        entryPoints: { browser: portableEntries.browser },
+        entryPoints: browserThreadEntries,
         outdir: packageRoot,
         write: false,
         bundle: true,
@@ -89,6 +91,7 @@ const [bundled, browserBundled] = await Promise.all([
         absWorkingDir: root,
         external: pureExternals,
         outExtension: { '.js': '.mjs' },
+        chunkNames: 'chunks/browser-[name]-[hash]',
       })
     : null,
 ]);
