@@ -74,7 +74,7 @@
   {
     "id": "reducer-proc-consumed-steps-key-order",
     "source": "packages/materializer/src/std-programs.generated.ts",
-    "find": "rememberStep(cur.consumedSteps, fence.consumedStepId, MAX_REMEMBERED);",
+    "find": "rememberConsumedStep(cur.consumedSteps, fence.consumedStepId, MAX_REMEMBERED);",
     "replace": "cur.consumedSteps[fence.consumedStepId] = true; const consumed = Object.keys(cur.consumedSteps); for (let i = 0; i < consumed.length - MAX_REMEMBERED; i++) delete cur.consumedSteps[consumed[i]];",
     "suite": "packages/materializer/src/proc-consumed-steps.test.ts",
     "test": "forgets the same oldest consumed steps whatever order the state lists them in, and still fences a remembered one"

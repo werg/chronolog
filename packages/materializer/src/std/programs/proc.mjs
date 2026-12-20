@@ -18,7 +18,7 @@ const MAX_REMEMBERED = 256;
  * differently, and must forget the same steps. A step remembered as `true` (older states) is
  * older than every numbered one.
  */
-function rememberStep(steps, id, max) {
+function rememberConsumedStep(steps, id, max) {
   let last = 0;
   for (const key of Object.keys(steps)) if (typeof steps[key] === 'number' && steps[key] > last) last = steps[key];
   steps[id] = last + 1;
@@ -190,7 +190,7 @@ export const procComponent = {
       ) {
         return { ok: false, code: 'proc:continuation_fenced', detail: String(fence.consumedStepId ?? '') };
       }
-      rememberStep(cur.consumedSteps, fence.consumedStepId, MAX_REMEMBERED);
+      rememberConsumedStep(cur.consumedSteps, fence.consumedStepId, MAX_REMEMBERED);
       cur.pendingContinuation = null;
       cur.status = input.exited === true ? 'exited' : 'running';
       if (typeof input.checkpointRoot === 'string') cur.checkpointRoot = input.checkpointRoot;
