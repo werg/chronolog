@@ -997,7 +997,7 @@ describe('guest limits in the fold', () => {
   }, 60_000)
 
   // Every way a device reaches its fold (log-session.ts): onto the live fold at its tip, again from
-  // a kept engine at most 64 facts back, from the start, or from the fold kept across reopen. Each
+  // a kept copy (one every 8 facts over the last 64), from the start, or from the fold kept across reopen. Each
   // must decide the guest limits the same: the same fold, the same refusals.
   describe('on every fold path', () => {
     const counter = (name: string) => perfCounters()[`session.${name}`] ?? 0

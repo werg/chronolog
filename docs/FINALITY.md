@@ -300,8 +300,8 @@ decisions. A change in the provisional count folds the other public domains agai
 
 The quota decision is made before any fold and only removes facts from what folds, so every way a
 device reaches its fold agrees: a fact folded at the tip of the live fold (this device's own write
-past a limit is shown at once, then folded out and written again), a fold again from an engine kept
-at most 64 facts back (a late, earlier-authored guest fact that displaces a later one changes the
+past a limit is shown at once, then folded out and written again), a fold again from a kept copy of
+the engine (one every 8 facts over the last 64; a late, earlier-authored guest fact that displaces a later one changes the
 facts from its place on), and a fold kept across reopen (restored only while the facts held begin
 with exactly those it folded).
 

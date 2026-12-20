@@ -78,18 +78,21 @@ The pre-release wire formats are updated together: encrypted operations require 
 and snapshots use v6 with explicit execution state and derivation-backed checkpoint evidence. Readers reject retired
 formats; there is no legacy decoding or root-only checkpoint signature fallback.
 
-## 2. Two-Way Public/Encrypted Control Partition
+## 2. Public and Private Labels
 
-On chains with `privateLog: true`:
-- Control topics (`CONTROL_TOPICS`: `$reducers`, `$admission`, `$keys`, `$publications`, `$builders`) may ONLY be mutated by `visibility: 'public'` operations.
-- Public operations can ONLY read `$*` topics and `public` CAS nodes.
-- Application (non-`$`) topics may ONLY be mutated by `visibility: 'encrypted'` operations (wrapped in `EncryptedOperationEnvelope` under an epoch key).
-- Every encrypted operation signs `encryptionContext: { group, epoch }`; public operations cannot carry it. A transport envelope can rewrap the original bytes under a newer epoch without changing this authored context.
-- Each application topic belongs to exactly one key group: `$reducers.topics[t].group` (an opaque 64-hex id), or `default` when unset. An encrypted op's signed group `g` may only write topics of `g` (`group:mismatch`) and observes only `$*` plus the topics, outcomes and last-op ids of `g`. Transport group identity is authenticated by AEAD and must agree. On private logs a topic's group binding is immutable: a bound topic is never unbound or moved (`reducers:group_binding_immutable`). A topic that names its group (`g.<group>.*`, `chronolog.{reducers,seals,publications}.<group>`) can only be bound to that group (`reducers:self_named_group_mismatch`). A group's encrypted `chronolog.reducers.<group>` only adds import specifiers and topic bindings: public `$reducers` entries win, so a public (`$seals`-pinned) topic runs the same code for every partition.
-- Idempotency handles preserve the signed request identity within its visibility partition; accepted effects also preserve their original operation identity. These are ordinary persistent maps in each partition's explicit execution state, alongside outcome receipts, topic revisions, stamped author heads, source-prefix coverage and epoch counters. Their roots contribute to `stateRoot` on every transition and travel with checkpoints and snapshots.
-- A successful `onConflict` handler is an accepted alternative with `conflictRecorded: true`, advances the committed component's revision and records its effect footprint. Unexecuted secondary updates create no effects. An ordinary rejected operation changes no application values or new effect intentions.
+A page log's domains are `public` or private: a private domain's label names its key group, and
+its facts travel as `EncryptedFactEnvelope`s sealed under the group's epoch key. The flow rule
+(`flowRulePermitsRead` in `@chronolog/kernel`) lets a fold in label `L` read only `public` and `L`,
+so a group's state never depends on the keys of another group, and every replica holding a
+label's keys folds that label to the same state.
 
-**Guarantee:** A blind host (`blindHostMode: true`) with the same public facts and history policy inputs as a full replica derives identical control topics, public execution state and `public` partition root (§4). Idempotency is partition-scoped, and history policy receives only the public operation references on private logs. Public control evidence cannot close or finalize encrypted application operations.
+The service is an ordinary participant holding only the `public` label (`LogService.heldLabels`).
+It folds public domains as every replica does, and stores, orders and serves private domains'
+envelopes without opening them. There is no separate blind-host mode or control-topic replay.
+
+**Guarantee:** a replica holding the `public` label and the same public facts as a full replica
+derives the same public fold, authority and bindings. Public evidence never finalizes or reads a
+private domain's facts.
 
 ## 3. Hash-Pinned Packages, Scoped Import Maps & Pure WASM (`$reducers`)
 
