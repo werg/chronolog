@@ -73,9 +73,10 @@ export interface CasOptions {
   readonly maxCacheBytes?: number
   /**
    * Byte bound of the nodes a reader that loads whole trees (`retainReads({ wholeTrees: true })`,
-   * `hydrateTree`) keeps in memory while it runs (default 512 MiB): a WASI run holds the packages
-   * and drive files it reads, such as a 150-300 MB compiler toolchain, so it does not restart once
-   * per node. Other readers keep at most `maxCacheBytes`. The nodes are dropped when the last
+   * `hydrateTree`) keeps in memory while it runs (default 128 MiB, `DEFAULT_CAS_RETAINED_BYTES`):
+   * a WASI run holds the packages and drive files it reads, so it does not restart once per node.
+   * A tree past the bound (a 150-300 MB compiler toolchain at the default) is not hydrated and
+   * faults per node instead; pass a larger bound to hold it. Other readers keep at most `maxCacheBytes`. The nodes are dropped when the last
    * reader releases, or when the last whole-tree reader does and they exceed `maxCacheBytes`.
    */
   readonly maxRetainedBytes?: number
