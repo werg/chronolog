@@ -199,6 +199,36 @@ describe('authority checkpointing & partial boot reuse', () => {
     expect(uncpBoot.bootPages?.[AUTHORITY_DOMAIN]).toBeDefined()
     expect(typeof uncpBoot.anchorCursors?.[AUTHORITY_DOMAIN]).toBe('string')
 
-    await Promise.all([ownerApp.close(), fastReader.close(), fullReader.close(), adminApp.close(), probeReader.close(), reopenSecond.close()])
+    // Legacy host rejecting authority checkpoints with CHECKPOINT_CLAIM_INVALID:
+    // publishCheckpoint() skips authority gracefully and still publishes data domains.
+    const legacyHost: typeof host = new Proxy(host, {
+      get(target, prop) {
+        if (prop === 'publishCheckpoint') {
+          return async (logIdArg: string, req: Parameters<typeof host.publishCheckpoint>[1]) => {
+            if (req.domain === AUTHORITY_DOMAIN) throw new Error('CHECKPOINT_CLAIM_INVALID')
+            return target.publishCheckpoint(logIdArg, req)
+          }
+        }
+        const value = Reflect.get(target, prop, target) as unknown
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value
+      },
+    })
+    const legacyOwner = await LogApplicationSession.open({
+      genesis,
+      identity: owner,
+      host: legacyHost,
+      store: new MemoryBytesStore(),
+      syncIntervalMs: 0,
+      now,
+      checkpoints: { trust: 'none' },
+    })
+    await legacyOwner.caughtUp()
+    const dataDomain = genesis.domains[0]!.domain
+    const legacyPublished = await legacyOwner.publishCheckpoint()
+    expect(legacyPublished.some(c => c.claim.domain === dataDomain)).toBe(true)
+    expect(legacyPublished.some(c => c.claim.domain === AUTHORITY_DOMAIN)).toBe(false)
+    expect(legacyOwner.checkpointNotes.get(AUTHORITY_DOMAIN)).toContain('CHECKPOINT_CLAIM_INVALID')
+
+    await Promise.all([ownerApp.close(), fastReader.close(), fullReader.close(), adminApp.close(), probeReader.close(), reopenSecond.close(), legacyOwner.close()])
   }, 60_000)
 })

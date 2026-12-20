@@ -4723,13 +4723,25 @@ export class LogApplicationSession {
         refs.push(ref)
         if (bytes.byteLength === 0) break
       }
-      const published = await publishCheckpointClaim(host, this.logId, {
-        domain: d,
-        throughMs: bundle.header.throughMs,
-        stateRoot: bundle.stateRoot,
-        signer: this.identity,
-        bundle: { roots, refs },
-      })
+      let published: BootCheckpoint
+      try {
+        published = await publishCheckpointClaim(host, this.logId, {
+          domain: d,
+          throughMs: bundle.header.throughMs,
+          stateRoot: bundle.stateRoot,
+          signer: this.identity,
+          bundle: { roots, refs },
+        })
+      } catch (err) {
+        // Older log-service hosts predate authority checkpoints and return CHECKPOINT_CLAIM_INVALID.
+        // When publishing all domains, note the skip and still publish regular data-domain checkpoints.
+        const msg = err instanceof Error ? err.message : String(err)
+        if (domain === undefined && isAuthority && msg.includes('CHECKPOINT_CLAIM_INVALID')) {
+          this.checkpointNotes.set(AUTHORITY_DOMAIN, msg)
+          continue
+        }
+        throw err
+      }
       // Offered to linked peers too: a device that cannot reach the service starts from it
       this.session.notePeerCheckpoint(published)
       out.push(published)
