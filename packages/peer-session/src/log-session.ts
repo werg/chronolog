@@ -5399,7 +5399,34 @@ export class LogSession {
       }
     }
     perfTime('checkpoint.import', () => this.#importCheckpointState(engine, cp))
+    await this.#registerStatePrograms(engine, domain)
     return engine
+  }
+
+  /**
+   * Register the programs an imported state (a checkpoint's, a kept fold's) names that the
+   * bindings at its cut no longer do: a template's instance (`proc-tree/<pid>`) or a prefix-bound
+   * topic keeps the program it was created with after the template is bound again, and a device
+   * that kept running still holds that program. Each comes from the binding that named it
+   * (`LogAuthorityView.bindingOfProgram`); its module loads on first use, as any program's, so a
+   * restore fetches nothing more. A program no binding the authority view holds names stays
+   * missing (`TOPIC_PROGRAM_MISSING` when a command reaches its topic).
+   */
+  async #registerStatePrograms(engine: DomainFoldEngine, domain: string, programs = this.#modulePrograms): Promise<void> {
+    const view = this.#authorityView
+    if (view === null || programs === null) return
+    const hashes = new Set<string>()
+    for (const topic of engine.topics) {
+      const hash = engine.getBinding(topic)
+      if (hash !== undefined && !engine.hasProgram(hash)) hashes.add(hash)
+    }
+    for (const hash of engine.listPrefixBindings().values()) if (!engine.hasProgram(hash)) hashes.add(hash)
+    for (const hash of hashes) {
+      const binding = view.bindingOfProgram(domain, hash)
+      if (binding === undefined) continue
+      if (bindingDerivations(binding) !== null) await this.#ensureDerivations()
+      engine.registerProgram(programs.forBinding(binding))
+    }
   }
 
   /** The log a fold engine belongs to: this log, and its family root once the genesis is held. */
@@ -6456,6 +6483,7 @@ export class LogSession {
       if (!restored) return null
       engine.importState(restored.state)
       engine.restoreHistory(restored)
+      await this.#registerStatePrograms(engine, domain)
       return engine
     }
     const settled = await engineAt(s, final.slice(0, s.count))
@@ -6755,7 +6783,11 @@ export class LogSession {
     const final = through === null ? [] : rows.filter(r => r.t <= through)
     const fresh = async () => {
       const engine = this.#freshEngine(domain)
-      if (base) { await this.#syncBindings(engine, domain, base.throughMs, this.#modulePrograms, true); this.#importCheckpointState(engine, base) }
+      if (base) {
+        await this.#syncBindings(engine, domain, base.throughMs, this.#modulePrograms, true)
+        this.#importCheckpointState(engine, base)
+        await this.#registerStatePrograms(engine, domain)
+      }
       return engine
     }
     const tried = new Set<string>()
@@ -6961,7 +6993,11 @@ export class LogSession {
     const covered = start === undefined ? 0 : after < 0 ? rows.length : after
     const from: { readonly count: number; readonly engine: DomainFoldEngine } = best.start !== null && best.start.count >= covered ? best.start : { count: covered, engine: await (async () => {
       const engine = this.#freshEngine(domain)
-      if (start) { await this.#syncBindings(engine, domain, start.throughMs, past, true); this.#importCheckpointState(engine, start) }
+      if (start) {
+        await this.#syncBindings(engine, domain, start.throughMs, past, true)
+        this.#importCheckpointState(engine, start)
+        await this.#registerStatePrograms(engine, domain, past)
+      }
       return engine
     })() }
     const engine = from.engine

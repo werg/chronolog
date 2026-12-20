@@ -134,5 +134,13 @@
     "replace": "const promote = false && startAt < final.length",
     "suite": "packages/peer-session/src/log-live-fold.test.ts",
     "test": "a replica finalizes an unchanged live tip without replay and skips unchanged snapshot exports"
+  },
+  {
+    "id": "checkpoint-instance-program-dropped",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "const binding = view.bindingOfProgram(domain, hash)",
+    "replace": "const binding = undefined as ReturnType<typeof view.bindingOfProgram>",
+    "suite": "packages/peer-session/src/log-template-rebind-checkpoint.test.ts",
+    "test": "a device starting from a checkpoint runs an instance created before the rebind with its own program, and a new instance with the new one"
   }
 ]

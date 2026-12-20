@@ -1,0 +1,86 @@
+import { describe, expect, it } from 'vitest'
+import { QuickJsSandbox } from '@chronolog/materializer'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
+
+// A template's instance (`tpl/<id>`) keeps the program it was created with when the template is
+// bound again (chronolog-os `upgradeOs` rebinds `proc-tree`). A device that kept running holds
+// that program; one that starts from a checkpoint (or a kept fold) imports a state naming it while
+// the bindings at the cut name only the new one. It must still run the old instance's commands
+// with the old program instead of interrupting the domain's fold (TOPIC_PROGRAM_MISSING).
+const counter = (factor: number) => `
+export default {
+  reduce(state, tx) {
+    const cur = state && typeof state === 'object' ? state : { n: 0 }
+    return { ok: true, state: { n: cur.n + (tx.payload?.delta ?? 1) * ${factor} } }
+  },
+  query(state) { return state },
+}
+`
+const SLACK = 1_000
+
+describe('template instances across a rebind and a checkpoint', () => {
+  it('a device starting from a checkpoint runs an instance created before the rebind with its own program, and a new instance with the new one', async context => {
+    const notary = createLogIdentity()
+    const clock = { offsetMs: 0 }
+    const now = () => 1_700_000_000_000 + clock.offsetMs
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, {
+      creator: owner,
+      finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['tpl'] }],
+    })
+    const settle = async (...apps: readonly LogApplicationSession[]) => {
+      for (const app of apps) await app.caughtUp()
+      await host.anchor()
+      clock.offsetMs += SLACK + 5_000
+      await host.anchor()
+      for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
+    }
+
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
+    context.onTestFinished(() => setup.close())
+    await setup.bootFromHost()
+    const bind = async (factor: number) => {
+      const module = `cas:sha256-${await cas.put(new TextEncoder().encode(counter(factor)), [], 'public')}`
+      return setup.bindTopic({ domain: 'app', topic: 'tpl', module, initialState: { n: 0 }, config: { instanceCommands: ['add'] } })
+    }
+    expect((await bind(1)).ok).toBe(true)
+
+    const writer = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 }, now })
+    context.onTestFinished(() => writer.close())
+    await writer.caughtUp()
+    clock.offsetMs += 100
+    expect((await (await writer.write('tpl/old', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+
+    // The template is bound again: the instance made before keeps the first program
+    clock.offsetMs += 100
+    await setup.syncWithHost()
+    expect((await bind(100)).ok).toBe(true)
+    await writer.caughtUp()
+    clock.offsetMs += 100
+    expect((await (await writer.write('tpl/old', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+    expect(writer.topic('tpl/old')).toEqual({ n: 2 })
+    await settle(writer)
+    const published = await writer.publishCheckpoint('app')
+    expect(published.map(cp => cp.claim.domain)).toEqual(['app'])
+
+    // A device of the owner that starts from that checkpoint
+    const reader = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 }, now })
+    context.onTestFinished(() => reader.close())
+    await reader.caughtUp()
+    expect(reader.session.checkpointBaseOf('app')).toBeDefined()
+    expect(reader.topic('tpl/old')).toEqual({ n: 2 })
+    clock.offsetMs += 100
+    expect((await (await reader.write('tpl/old', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+    expect(reader.session.interruptedFolds.size).toBe(0)
+    // The old program (x1), not the template's current one (x100)
+    expect(reader.topic('tpl/old')).toEqual({ n: 3 })
+    // An instance made after the rebind runs the current program
+    clock.offsetMs += 100
+    expect((await (await reader.write('tpl/new', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+    expect(reader.topic('tpl/new')).toEqual({ n: 100 })
+  }, 60_000)
+})

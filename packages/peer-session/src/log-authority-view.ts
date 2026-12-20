@@ -379,6 +379,27 @@ export class LogAuthorityView {
     return this.atTime(cutTimeMs).registers.bindings
   }
 
+  /**
+   * A binding of `domain` that named program `programHash` at any time this view folded, newest
+   * first: a template's instance (`proc-tree/<pid>`) or a prefix-bound topic keeps the program it
+   * was created with after its template is bound again, so a state restored from a checkpoint or a
+   * kept fold names programs the bindings at its cut no longer do.
+   */
+  bindingOfProgram(domain: string, programHash: string): BindRegister | undefined {
+    const find = (registers: AuthorityRegisters) => {
+      for (const b of registers.bindings.values()) if (b.domain === domain && b.programHash === programHash) return b
+      return undefined
+    }
+    const latest = find(this.#latestRegisters())
+    if (latest !== undefined) return latest
+    const snapshots = [...(this.#timeline?.snapshots.values() ?? [])]
+    for (let i = snapshots.length - 1; i >= 0; i--) {
+      const b = find(snapshots[i]!)
+      if (b !== undefined) return b
+    }
+    return find(this.#startRegisters()) ?? find(this.#initial)
+  }
+
   #boundSince: { readonly version: number; readonly byDomain: ReadonlyMap<string, ReadonlyMap<string, number>> } | null = null
 
   /**
