@@ -1,7 +1,6 @@
 # Order and finality without a trusted clock
 
-Status: design for page logs (`LogSession`, `LogApplicationSession`, `LogService`), implemented on
-the `optional-notary` branch. It replaces the timestamp-receipt notary (`a070a4d6`).
+Status: implemented for page logs (`LogSession`, `LogApplicationSession`, `LogService`).
 
 A page log needs no server to order, fold or finalize its facts. The order is the one the authors
 sign. Finality is optional evidence from signers that the log names in its genesis. A service can
@@ -12,8 +11,7 @@ store and relay facts, and it can be one of those signers, but no rule of the lo
 - **Order.** Every domain folds in authored order: `(authorTime, factId)`, where `authorTime` is the
   author's signed clock and `factId` breaks ties. Facts can come from any peer or from a service, in
   any order. A late fact is folded at its own place and the facts after it are folded again (suffix
-  replay), so every replica holding the same facts holds the same state. `order: 'arrival'` is
-  gone.
+  replay), so every replica holding the same facts holds the same state.
 - **Anchors.** A signer named by the log signs occasional *anchor statements*: "at my time `T` I
   hold these facts". It signs only when the log changed, at most once per `intervalMs` (default one
   minute). Each signer keeps its own hash chain of statements, so a statement can't be reordered or
@@ -35,21 +33,9 @@ store and relay facts, and it can be one of those signers, but no rule of the lo
   cursor, serves them over plain HTTP, and can sign anchors when the genesis names its key. It signs
   no receipts and keeps no watermark.
 
-## Why the notary goes
+## What server time is for
 
-The notary gave every fact a signed receipt time and folded arrival-ordered domains by it. It
-decided finality with an unsigned watermark: a fact was final once its receipt time was more than
-`watermarkLagMs` (5 s) behind the service's clock. Three problems follow.
-
-1. The service was trusted for order, finality and authority positions. A member couldn't settle,
-   check a permission at its place or start from a checkpoint without the service's receipts.
-2. Facts that peers carried (`PAGE_PEERS.md`) still waited for the service's watermark. A log
-   without a service never settled anything.
-3. Even with the notary, authored-order finality was not final. A fact authored long ago and
-   receipted late sorted before facts that were already final, and the settled fold was rebuilt.
-   The checkpoint `lastAuthorKey` check existed to detect this.
-
-The only real job of server time is the one the owner names: to stop a bug or an attacker from
+The only job server time has is the one the owner names: to stop a bug or an attacker from
 bringing in a grossly backdated fact that rewrites a log's whole history. Anchors do that job with
 one signature per log and domain per minute, from any signer the log trusts. A service can be one
 of them, but doesn't have to be.
@@ -87,7 +73,7 @@ again on a later sync.
 needed a trusted clock by definition. Anchors already bound backdating, which is what arrival order
 was used for. A domain that needs an order agreed by others, not the order its authors signed, needs
 consensus on a sequence: a `settled-sequence` lane ([sovereign domains](SOVEREIGN_DOMAINS.md#2-ordering-lanes)),
-not arrival order. `DomainSpec.order` is deleted.
+not arrival order.
 
 ## Anchor statements
 
@@ -407,30 +393,10 @@ and a log creator who wants it puts that key in the policy.
   accepted only if a quorum lists them before `r + slackMs` on its clocks. This is the bounded
   rewrite window. Domains whose writes must stop at once use a small `slackMs`.
 
-### Evaluating the proposed design
-
-The owner proposed debounced anchors `(logId, domain, T, frontierDigest)` signed by a notary or a
-quorum of members, facts citing the latest anchor they saw, refusal of uncovered facts once an anchor
-is older than a slack window, and refusal of facts dated too far ahead. This design keeps the core of
-it and refines four points.
-
-1. **Per-signer chains instead of multi-signed statements.** A statement that needs `k` identical
-   signatures needs `k` signers holding identical sets, which is consensus on a set. Two honest
-   quorums can certify different sets for the same `T`. Per-signer chains with per-fact votes need no
-   agreement. Each decision is binary, and the accept and refuse quorums intersect. The format is the
-   same for a notary (one chain), a committee or the admins.
-2. **The slack window is per fact.** "Facts before `T` that anchor `A` doesn't cover are refused once
-   `A` is older than the slack" depends on which anchors a replica has seen. The deadline rule
-   ("listed no later than the first statement dated `t + slackMs`") makes the same cut a function of
-   each signer's chain alone.
-3. **No citation field.** A signed citation of the latest anchor proves only that the fact was
-   written after that anchor. A dishonest author can cite any old anchor, so the citation adds nothing
-   to the deadline rule. For honest authors, the clock clamp above gives the same causal order without
-   a wire field to validate.
-4. **Future-dated facts are held, not refused.** See [Order](#order).
+### Server load
 
 Server load is one statement per log and domain per `intervalMs`, only while the log changes, plus
-one closing statement. That replaces one signature per fact.
+one closing statement, not one signature per fact.
 
 ## The authority domain
 
@@ -460,24 +426,24 @@ Admission, roles, key epochs and bindings live in the authority domain. It has n
   checks (recovery delays) can only be stretched by future dating, which the hold rule bounds by
   `maxFutureSkewMs`.
 
-## Everything else that used receipts
+## What each area uses
 
-| Area | Before | Now |
-| --- | --- | --- |
-| Pull cursor | `(receivedAtMs, factId)`, signed by the notary | The service's opaque, unsigned `cursor`. It only pages |
-| Settled history (`settledCommands`, `familyFacts`, `history()`) | Ordered by receipt time | Final facts in authored order. Cursor `{ authorTimeMs, factId }`. `history()` also lists the provisional commands of the current fold, each with `final: false` and its current outcome (`final: true` lists final commands only) |
-| Settled fold | Receipted and at or before the watermark | Accepted and at or before the final cut |
-| `isSettled`, `isFinal`, `queryFinal` | Watermark | `factStatus` and `queryFinal` at the final cut (`FinalCut.throughMs = F`) |
-| Checkpoints | `NotaryCheckpoint` at a receipt cut, plus `lastAuthorKey` to detect reinsertion | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen and `lastAuthorKey` is gone |
-| Persistence | Receipted entries, notary cursors and bases | Facts, anchor statements, service cursors and checkpoint bases |
-| Recovery (`restoreHost`) | Notary identity required, receipts replayed | An owner or admin pushes the facts and statements it holds to an empty service, each signer's latest statement with the opening (`completeRestore`), so a service that signs for the log resumes its own chain after it and never signs a position twice. A device that boots hands the service each signer's latest statement it lacks, which a restored service also resumes after. A device with a service signs nothing before it has read the service's statements once (a boot or a pull), so the same key on an emptied store resumes its chain too |
-| Family imports (`importFamilyFacts`) | Folded at receipt time, so an author admitted before the import could write | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
-| Peer fact protocol | Two Negentropy sets (receipted, unreceipted) | One set of facts per domain, items `(authorTime, id)`, plus anchor statements |
-| Guest attestation clock | Authority fold at receipt time, data fold at author time | Author time in both. Expiry is bounded by the open window |
-| Exported views and foreign imports | Cut signed by the source's notary at service time | Cut `(logId, domain, viewName, cutTimeMs, viewRoot)` signed by the source log's creator (the key its genesis names, so an importer checks it without the source's authority). The service computes the root (`draftExportedView`), the creator signs it, and the service stores the signed cut |
-| Notices | `receivedAtMs` | The service's unsigned `atMs`: a wake-up hint only |
-| Pruning | Behind the checkpoint, at the watermark | Behind a checkpoint at a final cut |
-| sql-dbsp, read views | Final view at the watermark | Final view at the final cut. Provisional view as before |
+| Area | Now |
+| --- | --- |
+| Pull cursor | The service's opaque, unsigned `cursor`. It only pages |
+| Settled history (`finalCommands`, `familyFacts`, `history()`) | Final facts in authored order. Cursor `{ authorTimeMs, factId }`. `history()` also lists the provisional commands of the current fold, each with `final: false` and its current outcome (`final: true` lists final commands only) |
+| Settled fold | Accepted and at or before the final cut |
+| `factStatus`, `queryFinal` | Read at the final cut (`FinalCut.throughMs = F`) |
+| Checkpoints | `LogCheckpoint` at the final cut `F`, signed by an owner or admin device. Facts dated `<= F` can't appear later, so reinsertion can't happen |
+| Persistence | Facts, anchor statements, service cursors and checkpoint bases |
+| Recovery (`restoreHost`) | An owner or admin pushes the facts and statements it holds to an empty service, each signer's latest statement with the opening (`completeRestore`), so a service that signs for the log resumes its own chain after it and never signs a position twice. A device that boots hands the service each signer's latest statement it lacks, which a restored service also resumes after. A device with a service signs nothing before it has read the service's statements once (a boot or a pull), so the same key on an emptied store resumes its chain too |
+| Family imports (`importFamilyFacts`) | Carried by an import a copy device signs now and folded at the import's place, the command's author judged as writing there (a guest counted in the import's window). No closed window refuses it, so a write final on the parent is never lost to a copy. `admitAuthors: role` admits each author that does not write as a member, authored now, before its imports. A command folds once per log however many imports carry it (`DomainFoldState.imported`); the fold refuses an import of the log's own command and a family command outside its home |
+| Peer fact protocol | One set of facts per domain, items `(authorTime, id)`, plus anchor statements |
+| Guest attestation clock | Author time in both. Expiry is bounded by the open window |
+| Exported views and foreign imports | Cut `(logId, domain, viewName, cutTimeMs, viewRoot)` signed by the source log's creator (the key its genesis names, so an importer checks it without the source's authority). The service computes the root (`draftExportedView`), the creator signs it, and the service stores the signed cut |
+| Notices | The service's unsigned `atMs`: a wake-up hint only |
+| Pruning | Behind a checkpoint at a final cut |
+| sql-dbsp, read views | Final view at the final cut. Provisional view as before |
 
 ## The service's role
 
@@ -647,19 +613,17 @@ Each feature, the clock it read before, and what it needs now. "Fold" means ever
 | Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Author time | Fold | Unchanged |
 | Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Author time | Fold | Author time with anchors. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |
 | Proc timers (fire when `authorTime >= nextDeadlineMs`) | proc-tree std program | Author time | Fold | Author time and the hold rule. Firing early is bounded by `maxFutureSkewMs` |
-| Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` | `queryFinal` (watermark) | Fold read | The final cut. Its domain should use a small `slackMs` |
-| Tendriller key delivery (`latestTimeMs + watermarkLagMs`) | `server/src/log-service.ts` | Watermark | Local | Authority finality: trigger on a new final cut |
+| Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` | `queryFinal` | Fold read | The final cut. Its domain should use a small `slackMs` |
+| Tendriller key delivery | `server/src/log-service.ts` | Watermark | Local | Authority finality: trigger on a new final cut |
 | Checkpoint claims | `log-service-runtime.ts` | Watermark | Fold-relevant | The final cut `F`. When to publish stays local |
 | Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Service clock and watermark | Local | Behind a checkpoint at a final cut. The age floor stays local |
 | Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Notary-signed service time | Fold | Exporter-signed cut at `F` |
-| Notices `receivedAtMs` | `log-session-notices.ts` | Service clock | Local | Unsigned hint |
+| Notices | `log-session-notices.ts` | Service clock | Local | Unsigned hint |
 | Request freshness, boot proofs, signal nonces | `log-service-runtime.ts`, `log-session-identity.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
 | Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Service clock (in-memory windows) | Local | Author-time windows in authored order, decided in the fold; refused as `quota` ([guest limits](#guest-limits)) |
 | Guest limits on content uploads | `log-service-runtime.ts` | Service clock | Local | Unchanged, with the window's guest facts counted |
 | Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Issuer vs receiver clock | Local | Read on the receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`). Devices further apart than 30 s used to drop each other's frames and never linked |
-| `serviceNowMs` / skew correction | `log-session.ts` | Service clock | Local | Removed. Authors use their own clock with the anchor clamp |
-| `watermarkLagMs` | genesis | | | Removed. `slackMs` and `intervalMs` replace it |
 | Game simulation ticks | none found | | | A reducer tick is a fact. It reads author time like proc timers |
 
 Nothing on this list needs trusted time. Expiries need anchors to bound backdating, not-before checks
@@ -673,11 +637,11 @@ need the hold rule, and the rest is local.
 | --- | --- |
 | `factStatus(domain, factId)` | `'provisional' \| 'accepted' \| 'final' \| 'refused' \| 'unknown'` |
 | `finality(domain)` | `{ policy, finalThroughMs, signers, waitingOn, refused, equivocations }`. `waitingOn` lists the signers whose statements would move the cut |
-| `queryFinal(domain, topic, input)` | As before, at the final cut. `cut.throughMs` is `F` |
-| `finalCommands(domain, { after, limit })` | Replaces `settledCommands`. Cursor `{ authorTimeMs, factId }` |
+| `queryFinal(domain, topic, input)` | Query at the final cut. `cut.throughMs` is `F` |
+| `finalCommands(domain, { after, limit })` | Cursor `{ authorTimeMs, factId }` |
 | `anchorStatements(domain)` / `ingestAnchors(statements)` | The statements held, and taking statements from any source (validated) |
 | `publishAnchors()` | Sign the statements this device owes as a signer (also run on every sync and on peer facts) |
-| `refusalOf(factId)` | Now also `{ code: 'late' }` |
+| `refusalOf(factId)` | Why a fact was refused, including `{ code: 'late' }` |
 | `unfinalFacts(domain)`, `holdsFacts(domain)` | How many held facts are neither final nor refused; whether any is held |
 | `peerItems`, `peerFacts`, `peerAnchorItems`, `peerAnchors`, `ingestPeerAnchors`, `onAnchors` | What the peer fabric reconciles and pushes (facts and statements) |
 
@@ -689,7 +653,7 @@ need the hold rule, and the rest is local.
 | `app.whenFinal(domain?, { signal })` | Resolves once everything this device holds in the domain is final or refused |
 | `operation.finalized()` | Resolves with the final outcome, or the refusal (`late` included) |
 | `inspect().status` | `'provisional' \| 'accepted' \| 'final' \| 'refused'` |
-| `LogEvent.final` | Replaces `settlement: { receivedAtMs }` |
+| `LogEvent.final` | Whether the event is in the final cut |
 
 A session opens without a service: `LogSession.open({ genesis, identity, store, … })` takes the
 genesis directly (`buildLogGenesis` makes one), and `host` is optional. Facts and statements come from `ingestPeerFacts`,
@@ -709,41 +673,6 @@ the observation covers. An anchor statement's `covers` list is itself such a cov
 by a signer of the domain's finality policy. A verifier that wants finality checks the domain's policy and the statements
 as `LogSession.finality` does. A verifier that only wants coverage checks the fact ids or the
 frontier digest.
-
-## Breaking changes for downstream
-
-Chronolog OS and Tendriller migrate as follows.
-
-| Removed or changed | Replacement |
-| --- | --- |
-| `DomainLogGenesis.notaryPublicKeyHex`, `watermarkLagMs` | `authorityFinality` and each `DomainRecord.finality` (`VerifierBinding`), rotated by `domain_finality` |
-| `CreateDomainLogOptions.watermarkLagMs` | `finality` (and `DomainOptions.finality`) |
-| `DomainLogGenesis.settlement`, `DomainSpec.settlement`, `settlementOf` | `authorityFinality`, `DomainRecord.finality`, `finalityOf(registers, domain)` |
-| `DomainLogGenesis.admissionPreset`, `CreateDomainLogOptions.admissionPreset` | `authorityRules` (a `STANDARD_RULES` ref), `CreateDomainLogOptions.rules` |
-| `DomainLogGenesis.trustAxes`, `LogSessionOptions.trustAxes` and `hideMetadata`, `LogSession.trustAxes` | `DomainRecord.privacy` (`authorTime: 'sealed'`, `author: 'pseudonym'`, `hostView`), `metadataHiddenAt`, `LogSession.privacyAt` |
-| `DomainSpec` (`label`) | `DomainRecord` (`privacy.content`), `domainLabel(record)` |
-| `DomainSpec.order` (`'arrival'` and `'authored'`) | Removed: every domain is authored |
-| `LogServiceInfo.notaryPublicKeyHex` | `anchorKeyHex?` (a service's anchoring key) and `issuerPublicKeyHex?` (guest join attestations). `trustedIssuers` defaults to the service's issuer key |
-| `NotaryReceipt`, `signNotaryReceipt`, `verifyNotaryReceipt`, `compareReceipt`, `validReceiptedEntry`, `evaluateNotaryAuthority`, `notaryTimeKey`, `DEFAULT_NOTARY_WATERMARK_LAG_MS` | `AnchorStatement`, `signAnchorStatement`, `verifyAnchorStatement`, `validLogEntry`, `evaluateLogAuthority` (authored order), `logTimeKey`, `DEFAULT_SETTLEMENT`, `notaryPolicy`, `committeePolicy` |
-| `NotaryCheckpoint`, `NotaryCheckpointClaim`, `signNotaryCheckpoint`, `verifyNotaryCheckpoint` | `LogCheckpoint`, `LogCheckpointClaim`, `signCheckpointClaim`, `verifyCheckpointClaim` (claim fields `throughMs`, `stateRoot`. `authorityThroughMs` and `lastAuthorKey` are gone) |
-| `NotaryExportedViewSignature`, `signNotaryExportedView`, `verifyNotaryExportedView` | `ExportedViewCut`, `signExportedViewCut`, `verifyExportedViewCut` (signed by the source's creator). `publishExportedView` requests carry the signed `cut`; `draftExportedView` returns the root to sign; the helper `publishExportedView(service, logId, creator, body)` does both. `SourceGenesis.notaryPublicKeyHex` → `creatorPublicKeyHex`, `ImportRegister.notaryPublicKeyHex` → `exporterHex` |
-| `StoredLogEntry.receipt` | Removed. Entries are `{ domain, label, factId, authorTime, publicFact? \| encryptedEnvelope? }` |
-| `LogServiceApi.pullAfter(logId, domain, afterMs, { afterFactId })` | `pullAfter(logId, domain, cursor, { limit, reader })` → `{ entries, anchors, next, more }` |
-| `PullAfterResponse.throughMs`, `BootResponse.throughMs`, `deltaAfter`, `BootRequest.knownTimes` | `BootRequest.cursors`, `BootResponse.cursors`, `BootResponse.anchors` |
-| `LogSession.watermarkOf`, `isSettled`, `settledCommands`, `settledCommand`, `serviceNowMs` | `finality`, `factStatus`, `finalCommands`, `finalCommand`, `nowMs()` (this device's clock) and `nextAuthorTime(domain)` |
-| `LogSession.familyFacts` / `fetchFamilyFacts` cursors `{ receivedAtMs, factId }`, `LogApplicationSession.familyFacts` places | `{ authorTimeMs, factId }` |
-| `LogHistoryExport` format `chronolog-notary-history/v1`, `VerifiedLogEntry.receivedAtMs` | `chronolog-log-history/v2` with optional `anchors`; `receivedAtMs` removed; ranges are author-time ranges |
-| Checkpoint format `chronolog-notary-checkpoint/v1`, `NotaryCheckpointBase`, `checkpointBaseOf().authorityThroughMs` | `chronolog-log-checkpoint/v2`, `LogCheckpointBase`; the cut is the domain's final cut |
-| `publishCheckpointClaim(..., { authorityThroughMs, lastAuthorKey })` | `publishCheckpointClaim(service, logId, { domain, throughMs, stateRoot, signer, bundle? })` |
-| `effect-release`: effects need an `'arrival'` domain | Effects need a domain with signers (policy not `'none'`); `effect-domain-never-final` otherwise |
-| `LogSession.isFinal` | `factStatus(...) === 'final'` |
-| `SettledCommand.receivedAtMs`, `FoldedCommand.settlement`, `SettledCommandRecord.receivedAtMs` | Removed (author time orders). `FoldedCommand.final: boolean` |
-| `LogEvent.settlement`, history cursor `{ receivedAtMs, factId }` | `LogEvent.final`, cursor `{ authorTimeMs, factId }` |
-| `PeerFactEvent.receipted`, `peerReceiptedItems`, `peerReceiptedEntries`, `ingestPeerEntries`, `peerUnreceiptedItems`, `peerUnreceiptedFacts` | `peerItems`, `peerFacts`, plus `ingestAnchors`. The wire's `neg.s` and the `entries` message are gone, and an `anchors` message is added (`PEER_FACT_PROTOCOL_VERSION = 2`) |
-| `AuthorityChange.receivedAtMs`, `DeliveredNotice.receivedAtMs` | `authorTimeMs`, `atMs` (unsigned hint) |
-| `LogService({ identity })` as notary | `LogService({ identity, autoAnchor? })`: one key, used to sign guest join attestations and, only for logs whose policy lists it (`notaryPolicy(info.anchorKeyHex)`), anchor statements. `anchor(logId?)` runs its signer duty (also on a timer after writes unless `autoAnchor: false`). New methods `putAnchors`, `anchorsAfter`, `draftExportedView` |
-| (none) | `buildLogGenesis(options, info?)` builds a genesis and the creator's first facts with no service; `LogSession({ genesis })` opens with no `host`; `submitAuthority` works without a service (checked locally, passed to peers) |
-| `beginRestore` requires the notary | Requires an owner or admin of the log |
 
 ## Verification
 
