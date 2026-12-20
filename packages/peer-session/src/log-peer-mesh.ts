@@ -36,6 +36,8 @@ export const DEFAULT_MAX_NEIGHBOURS = 8
 export const DEFAULT_MAX_GROUP_NEIGHBOURS = 8
 export const DEFAULT_MAX_LINKS = 16
 export const DEFAULT_DIAL_CONCURRENCY = 3
+/** Failures a protocol violation counts as: the violating peer is held `retry.baseMs · 2^5` (capped at `retry.maxMs`, less up to a quarter). */
+const VIOLATION_FAILURES = 5
 
 /**
  * The ICE input of the peer mesh: an `RTCConfiguration` (ICE servers and transport policy), or a
@@ -647,11 +649,16 @@ export class LogPeerMesh {
       signal,
       peerKey: device,
       onPresence: frames => { for (const frame of frames) void host.signals.receiveFromLink(frame, device, session) },
-      // A peer that sends invalid facts or breaks the protocol loses its link for a while
+      // A peer that sends invalid facts or breaks the protocol loses its link for a while: the hold
+      // is taken with the penalty before the link is retired (`#closed` would otherwise hold it for
+      // the first step of the backoff only, as the successful dial cleared its failures), and also
+      // when this device does not want the link (the peer dialed): its hellos are then answered
+      // once per hold, not at once
       onViolation: () => {
+        this.#failures.set(peer, Math.max(this.#failures.get(peer) ?? 0, VIOLATION_FAILURES))
+        this.#hold(peer)
         const held = this.#links.get(peer)
         if (held !== undefined) this.#retire(peer, held)
-        this.#failures.set(peer, Math.max(this.#failures.get(peer) ?? 0, 5))
       },
     })
     const detach = host.signals.attachRoute({

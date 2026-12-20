@@ -1886,5 +1886,13 @@
     "replace": "leaf !== null",
     "suite": "packages/records/src/cas-verification.test.ts",
     "test": "checks a bare leaf once, reuses verified bytes and refuses a changed payload"
+  },
+  {
+    "id": "peers-violation-hold-penalty",
+    "source": "packages/peer-session/src/log-peer-mesh.ts",
+    "find": "this.#failures.set(peer, Math.max(this.#failures.get(peer) ?? 0, VIOLATION_FAILURES))\n        this.#hold(peer)",
+    "replace": "this.#hold(peer)",
+    "suite": "packages/peer-session/src/log-peer-mesh-violation.test.ts",
+    "test": "holds a violating peer for the violation penalty, not the first backoff step"
   }
 ]
