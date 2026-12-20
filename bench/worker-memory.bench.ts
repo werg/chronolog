@@ -1,6 +1,6 @@
 /**
  * Memory one compute worker costs: a worker thread holding a QuickJS sandbox with the SQLite-wasm
- * driver, after it ran reducers (a KV reducer, the standard admission module's query, and a SQL
+ * driver, after it ran reducers (a KV reducer, the standard `chronolog/crdt` module's query, and a SQL
  * reducer that inserted `--rows` rows), against a worker that loaded nothing.
  *
  *   pnpm tsx bench/worker-memory.bench.ts [--workers 1,2,4] [--rows 2000]
@@ -22,7 +22,7 @@ const MB = (n: number) => Math.round(n / 2 ** 20 * 10) / 10
 if (!isMainThread) {
   const { load, rows } = workerData as { load: boolean; rows: number }
   if (load) {
-    const { QuickJsSandbox, CRYPTO_BUILTIN_ID } = await import('../packages/materializer/src/quickjs-sandbox.js')
+    const { QuickJsSandbox } = await import('../packages/materializer/src/quickjs-sandbox.js')
     const { standardProgramSource } = await import('../packages/materializer/src/std-modules.js')
     const { createSqliteCasDriver, SQLITE_CAS_BUILTIN_ID } = await import('../packages/sqlite-cas/src/index.js')
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -34,7 +34,8 @@ export default { reduce(state, tx) {
   db.exec('INSERT INTO notes (id, body) VALUES (?, ?)', [tx.payload.key, tx.payload.body], { mode: 'admin' });
   return { ok: true, state: db.commit() };
 } }`), [], 'private')
-    const perm = await cas.put(utf8(standardProgramSource('chronolog/admission')), [], 'public')
+    const std = await cas.put(utf8(standardProgramSource('chronolog/crdt')), [], 'public')
+    const reducer = await cas.put(utf8(standardProgramSource('chronolog/reducer')), [], 'public')
     const base = {
       builtins: {}, exportName: 'default', logId: 'ab'.repeat(32), topics: {}, cas, casPartition: 'private' as const, readOnly: false,
       executionState: null, publicOnly: false, maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 2_000_000,
@@ -43,7 +44,7 @@ export default { reduce(state, tx) {
     const sandbox = new QuickJsSandbox({ sqliteDriver: await createSqliteCasDriver() })
     let kvState: never = {} as never
     for (let i = 0; i < 50; i++) kvState = ((await sandbox.invoke({ ...base, imports: { 'app/kv': `cas:sha256-${kv}` }, moduleSpecifier: 'app/kv', method: 'reduce', state: kvState, payload: { key: `k${i}`, value: i } })) as unknown as { state: never }).state
-    await sandbox.invoke({ ...base, imports: { 'chronolog/admission': `cas:sha256-${perm}` }, moduleSpecifier: 'chronolog/admission', exportName: 'attestedAdmission', builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, method: 'query', state: null, payload: { kind: 'roster' }, casPartition: 'public', readOnly: true })
+    await sandbox.invoke({ ...base, imports: { 'chronolog/crdt': `cas:sha256-${std}`, 'chronolog/reducer': `cas:sha256-${reducer}` }, moduleSpecifier: 'chronolog/crdt', exportName: 'lwwMap', method: 'query', state: { entries: { a: { value: 1, ts: 1, author: '1'.repeat(64) } } }, payload: { key: 'a' }, casPartition: 'public', readOnly: true })
     let sqlState: never = null as never
     for (let i = 0; i < rows; i++) {
       const out = await sandbox.invoke({ ...base, imports: { 'app/sql': `cas:sha256-${sql}` }, moduleSpecifier: 'app/sql', builtins: { 'chronolog:sqlite': SQLITE_CAS_BUILTIN_ID }, method: 'reduce', state: sqlState, payload: { key: `n${i}`, body: `note ${i} ${'lorem ipsum '.repeat(8)}` } }) as unknown as { ok: boolean; state: never }
