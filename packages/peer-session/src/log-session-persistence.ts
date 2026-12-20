@@ -94,6 +94,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
               entryCount: b.entryCount,
               registers,
               ...(b.authority.inlineBodies !== undefined ? { inlineBodies: b.authority.inlineBodies } : {}),
+              ...(Array.isArray(b.authority.programBindings) ? { programBindings: b.authority.programBindings } : {}),
             })
           } catch {
             session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d); continue

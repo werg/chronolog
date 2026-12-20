@@ -158,5 +158,13 @@
     "replace": "if (history !== null) {",
     "suite": "packages/peer-session/src/authority-checkpoint.test.ts",
     "test": "cold-boots in O(1) from a creator-signed authority checkpoint with exact register parity, and refuses untrusted signers"
+  },
+  {
+    "id": "checkpoint-authority-program-bindings-dropped",
+    "source": "packages/peer-session/src/log-session-checkpoints.ts",
+    "find": "if (binding !== undefined) kept.set(key, binding)",
+    "replace": "if (binding !== undefined && key === '') kept.set(key, binding)",
+    "suite": "packages/peer-session/src/log-template-rebind-checkpoint.test.ts",
+    "test": "a device starting from a checkpoint runs an instance created before the rebind with its own program, and a new instance with the new one"
   }
 ]

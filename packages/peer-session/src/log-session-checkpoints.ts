@@ -5,7 +5,7 @@ import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDe
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import { encodeKernelCbor, TopicPage, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, capable } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { PAGE } from '@chronolog/authority'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -80,6 +80,22 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
     const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)
     const inlineBodies = view.programs.snapshot()
+    // Programs topics still run that the bindings at the cut no longer name (a template's instances
+    // made before it was bound again): a reader restoring those topics takes them from here
+    const atCut = new Set([...at.registers.bindings.values()].map(b => `${b.domain}\0${b.programHash}`))
+    const kept = new Map<string, BindRegister>()
+    for (const domain of session.domainSpecs.keys()) {
+      if (!session.settledEngines.has(domain)) await session.rebuildDomainEngine(domain)
+      const engine = session.settledEngines.get(domain)?.engine
+      if (engine === undefined) continue
+      for (const hash of [...engine.topicPrograms().values(), ...engine.listPrefixBindings().values()]) {
+        const key = `${domain}\0${hash}`
+        if (atCut.has(key) || kept.has(key)) continue
+        const binding = view.bindingOfProgram(domain, hash)
+        if (binding !== undefined) kept.set(key, binding)
+      }
+    }
+    const programBindings = [...kept].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, b]) => b)
     const header: LogCheckpointHeader = {
       format: LOG_CHECKPOINT_FORMAT,
       logId: session.logId,
@@ -93,6 +109,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       authority: {
         registers: at.registers.toRecord(),
         ...(Object.keys(inlineBodies).length > 0 ? { inlineBodies } : {}),
+        ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     }
     return { header, stateRoot: checkpointStateRoot(header), nodes: [], externalPublicRoots: [] }
@@ -362,6 +379,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
             entryCount: header.entryCount,
             registers,
             ...(header.authority.inlineBodies !== undefined ? { inlineBodies: header.authority.inlineBodies } : {}),
+            ...(Array.isArray(header.authority.programBindings) ? { programBindings: header.authority.programBindings } : {}),
           })
           session.checkpointBases.set(AUTHORITY_DOMAIN, base)
           session.store?.putCheckpointBase(AUTHORITY_DOMAIN, checkpointBaseRecord(claim.stateRoot, headerText))

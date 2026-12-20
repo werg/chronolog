@@ -12,6 +12,7 @@ import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@ch
 import {
   AuthorityRegisters,
   applyAuthorityFact,
+  bindingProgramHash,
   authorityPrincipals,
   authorityStateOf,
   canDecideDerivation,
@@ -74,6 +75,8 @@ export interface AuthorityCheckpointBase {
   readonly entryCount: number
   readonly registers: AuthorityRegisters
   readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
+  /** Bindings before the cut whose programs topics still run (`LogCheckpointHeader.authority.programBindings`). */
+  readonly programBindings?: readonly BindRegister[]
 }
 
 export class LogAuthorityView {
@@ -398,7 +401,13 @@ export class LogAuthorityView {
       const b = find(snapshots[i]!)
       if (b !== undefined) return b
     }
-    return find(this.#startRegisters()) ?? find(this.#initial)
+    const before = find(this.#startRegisters()) ?? find(this.#initial)
+    if (before !== undefined) return before
+    // Before an installed base's cut: the bindings it carries, each checked against its program hash
+    for (const b of this.#base?.programBindings ?? []) {
+      if (b.domain === domain && b.programHash === programHash && bindingProgramHash(b) === programHash) return b
+    }
+    return undefined
   }
 
   #boundSince: { readonly version: number; readonly byDomain: ReadonlyMap<string, ReadonlyMap<string, number>> } | null = null

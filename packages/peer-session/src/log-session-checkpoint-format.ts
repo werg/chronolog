@@ -3,7 +3,7 @@ import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState, type TopicPag
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { TransferredCasNode } from './log-session-types.js'
 import type { AnchorChainHead } from './log-anchors.js'
-import type { AuthorityRegistersRecord } from './datalog-authority.js'
+import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
 
 /**
  * Public topic states at or above this CBOR byte length are segmented into independent public CAS
@@ -75,6 +75,13 @@ export interface LogCheckpointHeader {
   readonly authority?: {
     readonly registers: AuthorityRegistersRecord
     readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
+    /**
+     * Bindings of programs the bindings at the cut no longer name but a topic still runs: a
+     * template's instance keeps the program it was made with after the template is bound again.
+     * Each is checked against its program hash; a reader restoring such a topic takes its program
+     * from here (`LogAuthorityView.bindingOfProgram`), as it would from the history before the cut.
+     */
+    readonly programBindings?: readonly BindRegister[]
   }
 }
 

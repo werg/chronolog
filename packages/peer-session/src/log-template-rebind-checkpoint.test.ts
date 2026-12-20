@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
+import { AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy } from './index.js'
 
 // A template's instance (`tpl/<id>`) keeps the program it was created with when the template is
 // bound again (chronolog-os `upgradeOs` rebinds `proc-tree`). A device that kept running holds
@@ -82,5 +82,22 @@ describe('template instances across a rebind and a checkpoint', () => {
     clock.offsetMs += 100
     expect((await (await reader.write('tpl/new', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
     expect(reader.topic('tpl/new')).toEqual({ n: 100 })
+
+    // Started from an authority checkpoint as well, the device reads no history before its cut (the
+    // first binding): the checkpoint carries the binding of the program the old instance still runs
+    await settle(writer, reader)
+    expect((await writer.publishCheckpoint()).some(cp => cp.claim.domain === AUTHORITY_DOMAIN)).toBe(true)
+    const cold = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 }, now })
+    context.onTestFinished(() => cold.close())
+    await cold.caughtUp()
+    expect(cold.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
+    expect(cold.session.checkpointBaseOf('app')).toBeDefined()
+    const before = (cold.topic('tpl/old') as { n: number }).n
+    clock.offsetMs += 100
+    expect((await (await cold.write('tpl/old', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+    expect(cold.session.interruptedFolds.size).toBe(0)
+    expect(cold.topic('tpl/old')).toEqual({ n: before + 1 })
+    await cold.session.authorityCheckpointChecked()
+    expect(cold.session.authorityCheckpointWarnings).toEqual([])
   }, 60_000)
 })
