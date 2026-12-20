@@ -208,7 +208,7 @@ deleted. Where it does not, the piece is ported onto page-log facts.
 | Kernel settlement-statement codec (`codec.ts`) | Deleted in CR-1. `CrossLogLink.statementHash` stays, because page-log family imports use it. |
 | `chronolog-device-checkpoint-v2` (`checkpoint*.ts`) | Kept for now. It is an encrypted backup of any device `BytesStore`, and `device.ts` uses its retirement key. It is not tied to v2 sessions. Renaming the format is left to the cleanup. |
 | `http-sync*.ts` | Deleted in CR-1. Page logs sync through the log service and peer facts. |
-| `@chronolog/signals` (`SignalChannel`) | Deleted in CR-1 if nothing but `ApplicationSession` uses it. Page logs use `log-signals.ts`. |
+| `@chronolog/signals` (`SignalChannel`) | Deleted in CR-1 (879019a0). Page logs use `log-signals.ts`. |
 | `transport-webrtc/src/http.ts` (second rendezvous path, tests only) | Deleted in CR-1. Page logs relay signal frames through the log service. |
 
 ## Questions for the owner

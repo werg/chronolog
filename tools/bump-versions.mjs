@@ -1,5 +1,5 @@
 /**
- * Coordinated version bumper for Chronolog's 14 publishable packages,
+ * Coordinated version bumper for Chronolog's package manifests (11 publishable, plus the private authority one),
  * `CHRONOLOG_VERSION`, and `CHANGELOG.md` (Outer Shell vs On-Log split).
  *
  * Usage:
