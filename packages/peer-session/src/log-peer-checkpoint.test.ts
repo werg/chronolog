@@ -58,7 +58,7 @@ describe('checkpoints from peers', () => {
     await write(owner, 'notes', 10, 'before')
     await finalAt(owner, 'feed', 40)
     await finalAt(owner, 'secret', 10)
-    expect((await owner.publishCheckpoint()).map(c => c.claim.domain).sort()).toEqual(['feed', 'secret'])
+    expect((await owner.publishCheckpoint()).map(c => c.claim.domain).sort()).toEqual(['authority', 'feed', 'secret'])
     await write(owner, 'feed', 5, 'after')
     await write(owner, 'notes', 5, 'after')
     await finalAt(owner, 'feed', 45)

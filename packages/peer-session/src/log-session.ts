@@ -225,7 +225,7 @@ import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
 /** The live fold keeps a copy of its engine every this many facts, and the last LIVE_KEPT_COPIES copies. */
-const LIVE_KEEP_EVERY = 64
+const LIVE_KEEP_EVERY = 8
 /** Read-ahead on a content fault of a public fold: requests per fold, nodes per request, nodes per fault. */
 const READ_AHEAD_WINDOWS = 256
 const READ_AHEAD_REQUEST_NODES = 24
@@ -6710,11 +6710,26 @@ export class LogSession {
 
   async #foldDomainEngine(domain: string): Promise<void> {
     const view = this.#authorityView
+    const known = this.#knownFacts.get(domain)!
+    const cached = this.#settledEngines.get(domain)
+    const tip = this.#liveFolds.get(domain)
+    if (
+      known.size === 0 &&
+      cached !== undefined &&
+      cached.applied === 0 &&
+      tip !== undefined &&
+      tip.items.length === 0 &&
+      tip.authorityVersion === (view?.version ?? -1) &&
+      !this.#interrupted.has(domain) &&
+      this.#engines.has(domain)
+    ) {
+      return
+    }
     const decided = this.#decide(domain)
     const decisions = decided?.decisions
     const through = decided?.finalThroughMs ?? null
     const base = this.#checkpointBases.get(domain)
-    const rows = [...this.#knownFacts.get(domain)!]
+    const rows = [...known]
       .map(([id, fact]) => ({ id, fact, t: fact.authorTime ?? 0 }))
       // A guest fact past the limits is out of the fold, provisionally while past the cut
       .filter(r => decisions?.get(r.id) !== 'refused' && !this.#quotaRefused.has(r.id) && !(base && r.t <= base.throughMs))
@@ -6737,17 +6752,17 @@ export class LogSession {
       }
       return applied
     }
-    const cached = this.#settledEngines.get(domain)
     const previous = this.#settledHistory.get(domain) ?? []
-    let startAt = cached && cached.applied <= final.length && previous.slice(0, cached.applied).every((e, i) => e.factId === final[i]?.id) ? cached.applied : 0
+    const reuseCached = cached !== undefined && cached.applied <= final.length &&
+      previous.slice(0, cached.applied).every((e, i) => e.factId === final[i]?.id)
+    let startAt = reuseCached ? cached.applied : 0
     // A first fold since reopening starts from this device's own fold when it still holds
-    const kept = startAt === 0 ? await this.#restoreFold(domain, base, final, rows.slice(final.length), fresh) : null
+    const kept = !reuseCached ? await this.#restoreFold(domain, base, final, rows.slice(final.length), fresh) : null
     if (kept !== null) startAt = kept.applied
     // When the cut reaches the live tip, that exact fold can become the settled prefix.
     // Reuse the usual checkpoint, authority, binding and ordered-prefix checks. Custom
     // DomainPrograms can observe ctx.settled, unlike log modules. Keep the two engines
     // independent so subsequent provisional writes cannot leak into a checkpoint.
-    const tip = this.#liveFolds.get(domain)
     const promote = startAt < final.length && tip?.items.length === final.length &&
       this.#programs.size === 0 && !this.#interrupted.has(domain) &&
       this.#resumeLive(domain, final, final.length)?.whole === true
@@ -6755,7 +6770,7 @@ export class LogSession {
       perfCount('session.live-fold.promoted', final.length - startAt)
       startAt = final.length
     }
-    const settled = promote ? tip.engine.clone() : kept?.settled ?? (startAt ? cached!.engine : await fresh())
+    const settled = promote ? tip.engine.clone() : kept?.settled ?? (reuseCached ? cached.engine : await fresh())
     const applied = startAt + await apply(settled, final.slice(startAt), true)
     this.#settledEngines.set(domain, { engine: settled, applied })
     this.#settledFactIds.set(domain, new Set(final.slice(0, applied).map(r => r.id)))
