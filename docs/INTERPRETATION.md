@@ -19,48 +19,16 @@ on a page log and reads a total and the commands that produced it from the same 
 Its `add` command and `total` query schemas execute inside the pinned program and in the SDK.
 There is no host-side command handler or query projection with independent application meaning.
 
-## Interpreter modes: fast-path incremental and full-cut derivation
+## Ordering
 
-Every pinned interpreter declares one of three algebraic modes on `InterpretationBinding` (defaulting to `'derive'`):
+A domain folds its facts in canonical `(authorTime, factId)` order through `DomainFoldEngine` (`packages/kernel/src/domain-fold.ts`): a late earlier fact replays the affected suffix, and arrival order and physical caches never change the result. A program has no ordering mode or selection hook of its own; reducer topics bind to pinned programs through the authority.
 
-| Mode | Exported hook | Execution & scaling | Prefix stability (`on-log`) |
-| --- | --- | --- | --- |
-| `'order-key'` | `orderKey(fact, ctx)` → canonical sort-key tuple or `null` (omit) | Pure per-fact key cached O(1) by `opId` into `SortedInputIndex`; incremental binary insertion, suffix-only rewinds, checkpoint folding. | `'prefix'` when `primary: 'authorTimestampMs'` (first tuple element equals `fact.authorTimestampMs` decimal); `'membership'` otherwise (e.g., Lamport/priority ordering). |
-| `'append-only'` | `orderBatch(facts, ctx)` (optional) | Height-monotonic SMR execution: each accepted settlement height strictly appends after earlier heights with zero rewinds of settled heights, O(1) incremental per batch, and checkpoint folding. | `'prefix'` (every settled height is an immutable prefix regardless of later timestamps). |
-| `'derive'` | `derive(input, ctx)` → `{ commands, context, requirements? }` | General full-cut retrospective program evaluated over the complete visible input cut. | `'membership'` (new inputs can retroactively revise earlier ordering or context). |
-
-## The interpretation contract
-
-`derive(input, ctx)` receives canonical, immutable input:
-
-| Field | Meaning |
-| --- | --- |
-| `input.facts` | Original facts in canonical ID order: signed fields, ID, decimal timestamp, canonical logical `requestKey`, semantic `intent`, visibility and updates. Discovery order is absent. |
-| `input.views` | Explicit named dependency values whose commitments enter the input cut. |
-| `input.observations` | Independently verified observation values and the current source's domain-indexed authenticated knowledge. Plain host views do not acquire this provenance. |
-| `input.proposalContext` | Explicit proposal data, such as a requested command sequence. |
-| `ctx.config` | The interpretation binding's pinned configuration. |
-
-It returns `{ commands, context, requirements? }`. Each command is an available fact ID and may appear
-once. Selection may omit facts; omitted originals remain part of the retained cut when needed for
-future interpretation. `context` becomes immutable `ctx.views` during application execution and
-queries. `requirements`, when present, is a sorted, unique list of missing original fact IDs.
-The kernel reports these as `history/<id>` dependencies and refuses to certify a frontier until
-they arrive. It still installs the interpreter's conservative provisional context, so a missing
-revocation cannot leave previously materialized rights active. Invalid results fail before an
-authoritative state is installed.
-
-A proposal sequence (`proposalContext.commands`) supplies an input, not its own authority: the
-selected program, command admission and evidence policy still apply.
+## Dependencies and authority
 
 A committed dependency value establishes exactly which bytes were used. Authorization additionally
 requires an authenticated authority relationship. Use the supported observation verifier for
 observation references, or have a pinned program verify its declared signed authority inputs.
 Never treat an arbitrary host-supplied JSON value as a verified permission merely because it has a hash.
-
-A context change may change every command's meaning. Chronolog reexecutes when that context changes;
-a physical cache or fold does not silently substitute the previous context. Programs promising
-retrospective behavior retain the original inputs required by that promise.
 
 ## Identity and acceptance
 
@@ -78,7 +46,7 @@ One log currently supplies one atomic application owner, `application`. Named re
 components within it. A transaction can inspect immutable `tx.request`, `tx.requestKey`, `tx.intent`,
 `tx.updates`, its zero-based `tx.updateIndex`, and the
 working state of earlier component updates. Rejection discards all application writes and new intentions. A
-successful conflict-recording alternative is accepted with `conflictRecorded: true`.
+successful alternative conflict handler (`onConflict`) produces an accepted result.
 
 A logical request has a signed log/owner, immutable public or encrypted-group scope, author and command ID. Receipts preserve its canonical key across fork partition projections. Equivalent retries do not duplicate
 effects; conflicting semantic input under the same key is rejected. Effect IDs use that logical
@@ -103,16 +71,9 @@ Their signing journals are independent of rewindable application state. See
 
 ## Supported boundaries
 
-- Private custom interpreters use explicit public and group inputs, closed CAS views and per-domain
-  contexts. Every group preserves the independently computed public subsequence, including nested
-  public control queries. See [scoped interpretation](OWNER_SPACES.md).
 - Independent logs are independent owners. Inside one page log, each domain writes and reads only
   its own topics, under its own content label and finality policy. See
   [sovereign domains](SOVEREIGN_DOMAINS.md).
-- General `mode: 'derive'` continuation conservatively retains original facts. It does not claim
-  that arbitrary retrospective programs can discard their inputs. Programs needing incremental
-  O(1) append, checkpoint folding, or prefix-stable effects use `mode: 'order-key'` or
-  `mode: 'append-only'`.
 - Nothing deploys a committee automatically. A member device supplies durable safety storage, the
   pinned engine artifact, delivery and timer scheduling.
 - Portable certificate verification states its fault-model assumptions. A certificate for ordering

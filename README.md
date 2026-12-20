@@ -85,7 +85,7 @@ Unless a section says otherwise, the behavior it describes is the default of a s
 
 A log is an **unordered set** of standalone signed operations. A root log is identified by the hash of its genesis; a fork extends that identity with a chain of signed fork origins. Ordinary operations carry no causal parent links.
 
-Peers merge their sets by union. For a page domain, compare signed author time first and fact ID second. Devices with the same accepted facts derive the same order. The [kernel interpretation contract](docs/INTERPRETATION.md) also covers other programs, including an explicit proposed sequence with agreement and execution evidence.
+Peers merge their sets by union. For a page domain, compare signed author time first and fact ID second. Devices with the same accepted facts derive the same order. [Pinned interpretation](docs/INTERPRETATION.md) covers command identity, effects and acceptance.
 
 Because every replica executes in the same order, transitions need not commute: a reducer may depend on what came before it. In the reservation example, SQLite checks that the seat is free inside the same transaction that claims it. See the [CRDT contract](docs/CRDT_CONTRACT.md).
 
