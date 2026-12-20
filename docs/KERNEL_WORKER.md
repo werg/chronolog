@@ -122,7 +122,10 @@ Session to worker:
 - `init { quickjs?: WebAssembly.Module }` once per worker; `sqlite { module?: WebAssembly.Module }`
   when a kernel first needs `chronolog:sqlite` (a compiled module, posted, never recompiled). The
   session's `BuiltinRuntime` loads it once and hands the same module to the worker
-  (`ReducerHost.useSqliteWasm`), so it is never downloaded or compiled twice.
+  (`ReducerHost.useSqliteWasm`), so it is never downloaded or compiled twice: a worker sandbox
+  whose session runtime provides SQLite (`open.options.sessionSqlite`) asks for it with a
+  `builtin` host read, and the session posts `sqlite` before the answer (the worker takes that
+  message at once, not behind the running call).
 - `open { sid, options }` / `close { sid }`: one sandbox per kernel (engine options only).
 - `invoke { id, sid, cid, input, topics, capTopics }`: the invocation input without its `cas`
   object and callbacks; `cid` names the session CAS it reads and writes. A callback the session

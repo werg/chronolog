@@ -128,6 +128,11 @@ export interface WireSandboxOptions {
   readonly builtins?: boolean
   /** The session's runtime has a `chronolog:machine` provider: the worker loads the machine through it (a `builtin` host read). */
   readonly machine?: boolean
+  /**
+   * The session's runtime has a `chronolog:sqlite` provider: the worker takes SQLite's compiled
+   * module from it (a `builtin` host read, answered after the module is posted), never its own.
+   */
+  readonly sessionSqlite?: boolean
   readonly auditMode?: boolean
   readonly watchdogMs?: number
   readonly unmeteredWatchdogMs?: number
@@ -226,7 +231,9 @@ export type FromWorker =
  *   are among the job's durable writes, stored when it answers; a build whose bytes never arrived
  *   cannot be read, so it is not taken but built again.
  * - `builtin`: the worker loads `chronolog:machine` through the session's runtime
- *   (`builtins.load`), so its state and load progress show where the application looks.
+ *   (`builtins.load`), so its state and load progress show where the application looks; and
+ *   `chronolog:sqlite`, whose compiled module the session posts to the worker before it answers
+ *   (one download and compile per device, `PoolWorker.ensureSqlite`).
  * The worker keeps each answer for the rest of the call. Only the final attempt's meter and result
  * are reported, so outcome, state and fuel are those of the in-process sandbox. To add a kind, add
  * its payload here, its handler to `HOST_READS` and its proxy to `HOST_READ_PROXIES` (worker side).
@@ -238,7 +245,7 @@ export interface HostReadPayloads {
   readonly topicQuery: { readonly topic: string; readonly query: JsonValue }
   readonly programBuild: { readonly key: string; readonly pinned?: string; readonly programRef?: string }
   readonly zkVerifier: Record<string, never>
-  readonly builtin: { readonly builtin: 'chronolog:machine' }
+  readonly builtin: { readonly builtin: 'chronolog:machine' | 'chronolog:sqlite' }
 }
 export type HostReadKind = keyof HostReadPayloads
 export type HostRead = { readonly [K in HostReadKind]: { readonly kind: K; readonly payload: HostReadPayloads[K] } }[HostReadKind]
@@ -332,7 +339,8 @@ export const HOST_READS: { readonly [K in HostReadKind]: HostReadHandler<K> } = 
     },
   },
   builtin: {
-    offered: (context: HostReadContext): boolean => context.builtins?.provider('chronolog:machine') !== undefined,
+    offered: (context: HostReadContext): boolean =>
+      context.builtins?.provider('chronolog:machine') !== undefined || context.builtins?.provider('chronolog:sqlite') !== undefined,
     async serve({ input, builtins }: HostReadContext, { builtin }: HostReadPayloads['builtin']): Promise<unknown> {
       if (builtins === undefined) throw new Error(`BUILTIN_PROVIDER_MISSING:${builtin}`)
       const driver = await builtins.load(builtin, { logId: input?.logId ?? null })
@@ -572,6 +580,11 @@ class PoolWorker {
       this.#send({ t: 'open', sid, options: wireOptions(options), loopback: options })
     } else {
       if (options.sqliteDriver !== undefined) this.ensureSqlite()
+      else {
+        // The session's runtime already loaded SQLite: the worker gets that module with the open
+        const loaded = options.builtins?.ready('chronolog:sqlite')?.wasmModule
+        if (loaded !== undefined) { this.#host.useSqliteWasm(loaded); this.ensureSqlite() }
+      }
       this.#send({ t: 'open', sid, options: wireOptions(options), ...this.quickjsFor(options.wasmModule) })
     }
     const mirror = emptyMirror()
@@ -693,10 +706,18 @@ class PoolWorker {
       // A read that runs nested work leaves this worker waiting: it stops counting toward the cap
       const nesting = NESTING_READS.has(message.read.kind)
       if (nesting) { this.suspended++; this.#host.capacityChanged() }
-      void serveHostRead(this.#waiting(message.id), message.read)
+      const pending = this.#waiting(message.id)
+      void serveHostRead(pending, message.read)
         .then(reply => {
           if (nesting) this.suspended--
-          if (!this.#dead) this.endpoint.postMessage({ t: 'read', rid: message.rid, reply } satisfies ToWorker)
+          if (this.#dead) return
+          // SQLite loaded through the session's runtime: its compiled module goes first (the
+          // worker takes it before the answer), so no worker compiles its own
+          if (message.read.kind === 'builtin' && message.read.payload.builtin === 'chronolog:sqlite' && 'value' in reply) {
+            this.#host.useSqliteWasm(pending?.context.builtins?.ready('chronolog:sqlite')?.wasmModule)
+            this.ensureSqlite()
+          }
+          this.endpoint.postMessage({ t: 'read', rid: message.rid, reply } satisfies ToWorker)
         })
       return
     }
@@ -763,6 +784,7 @@ function wireOptions(options: QuickJsSandboxOptions): WireSandboxOptions {
     sqlite: options.sqliteDriver !== undefined,
     ...(options.builtins === undefined ? {} : { builtins: true }),
     ...(options.builtins?.provider('chronolog:machine') === undefined ? {} : { machine: true }),
+    ...(options.builtins?.provider('chronolog:sqlite') === undefined ? {} : { sessionSqlite: true }),
     ...(options.auditMode === undefined ? {} : { auditMode: options.auditMode }),
     ...(options.watchdogMs === undefined ? {} : { watchdogMs: options.watchdogMs }),
     ...(options.unmeteredWatchdogMs === undefined ? {} : { unmeteredWatchdogMs: options.unmeteredWatchdogMs }),

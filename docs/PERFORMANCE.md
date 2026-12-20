@@ -314,8 +314,10 @@ worker.
   the call again on its next pass.
 - **Same bytes for workers.** A reducer worker host posts a compiled SQLite-CAS module to each
   worker once (`sqliteWasmModule`, or `useSqliteWasm` after the host was made); a worker given one
-  never downloads or compiles it again. A page-log session does not forward the module its
-  builtin runtime compiled, so without that option each worker loads its own.
+  never downloads or compiles it again. A page-log session's workers take the module its builtin
+  runtime compiled: a worker that needs SQLite asks the session (a `builtin` host read), which
+  loads it once per device and posts the module before answering; a worker opened after that gets
+  it with its open.
 - **Providers.** `sqliteProvider()` reads the installed file (Node, Deno, Bun) or lets the glue
   fetch it. The other sources are:
   - `{ url }`: fetched with byte progress, then compiled;

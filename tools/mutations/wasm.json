@@ -2606,5 +2606,13 @@
     "replace": "if (false) {",
     "suite": "packages/materializer/src/wasi-proc-v3.test.ts",
     "test": "waits for an epoch key this device lacks (a device fault, the fact stays pending) and answers not_found only for content nobody holds"
+  },
+  {
+    "id": "wasm-worker-compiles-own-sqlite",
+    "source": "packages/materializer/src/reducer-host.ts",
+    "find": "if (message.read.kind === 'builtin' && message.read.payload.builtin === 'chronolog:sqlite' && 'value' in reply) {",
+    "replace": "if (false) {",
+    "suite": "packages/materializer/src/reducer-host-sqlite.test.ts",
+    "test": "hands every reducer worker the session runtime's compiled SQLite module: before the answer to the first, with the open to the next"
   }
 ]

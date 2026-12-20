@@ -239,6 +239,19 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
   }
 
   /**
+   * SQLite through the session's runtime: it loads the driver once per device and posts its
+   * compiled module before answering (`ensureSqlite`), so this worker instantiates that module and
+   * never downloads or compiles its own. A module already posted skips the round trip.
+   */
+  const sessionDriver = async (): Promise<SqliteBuiltinDriver> => {
+    if (sqliteModule === null && sqlite === null) {
+      const reply = await ask(current)({ kind: 'builtin', payload: { builtin: 'chronolog:sqlite' } })
+      if ('error' in reply) throw fromWireError(reply.error)
+    }
+    return driver()
+  }
+
+  /**
    * Heavy builtins a sandbox loads on demand, as the session's would: `chronolog:sqlite` here, and
    * `chronolog:machine` through the session's runtime (a `builtin` host read of the running call),
    * so the machine's state and load progress show there. Uses are reported to the session (`use`).
@@ -246,7 +259,7 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
   const sandboxBuiltins = (sid: number, wire: WireSandboxOptions): BuiltinRuntime => {
     const providers: BuiltinProvider[] = []
     if (options.loadSqliteDriver !== undefined) {
-      providers.push({ builtin: 'chronolog:sqlite', id: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']!, label: 'SQLite', load: () => driver() })
+      providers.push({ builtin: 'chronolog:sqlite', id: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']!, label: 'SQLite', load: () => wire.sessionSqlite === true ? sessionDriver() : driver() })
     }
     if (wire.machine === true) {
       providers.push({
@@ -457,6 +470,8 @@ export function serveReducerWorker(port: ReducerWorkerPort, options: ServeReduce
       resolve?.(message.reply)
       return
     }
+    // Taken at once, not behind the running call: a call that asked for SQLite waits on this module
+    if (message.t === 'sqlite') { void handle(message); return }
     // In process, calls run concurrently, as on a bare sandbox; messages are still taken in order
     if (loopback) { void handle(message).catch(() => undefined); return }
     tail = tail.then(() => handle(message)).catch(() => undefined)
