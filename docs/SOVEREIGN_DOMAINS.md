@@ -60,16 +60,17 @@ interface DomainRecord {
 }
 ```
 
-New authority relations, each needing `admin` and each sealable (like `bind`) so a log can freeze
-a choice for good:
+New authority relations, each needing `govern` (docs/AUTHORITY_MODEL.md §2.3) and each sealable
+(like `bind`) so a log can freeze a choice for good:
 
 | Relation | Sets | Seal action |
 | --- | --- | --- |
 | `domain_lane` | `{ domain, lane }` | `lane` |
 | `domain_finality` | `{ domain, verifier: VerifierBinding }` | `finality` |
 | `domain_privacy` | `{ domain, privacy: DomainPrivacy }` | `privacy` |
-| `registry_entry` | `{ registry: 'interpreter' \| 'proof', name, ref, profile }` | `registry:<name>` |
-| `authority_rules` | `{ rules: cas ref, hooks? }` (§5) | `authority_rules` |
+| `domain_uses` | `{ domain, uses: registry names }` (§4) | `uses` |
+| `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality' \| 'rules' \| 'hook', name, ref, profile, body? }` | `registry:<name>` |
+| `authority_rules` | `{ rules: cas ref, source?, hooks? }` (§5) | `authority_rules` |
 
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
@@ -301,16 +302,24 @@ list, and `finality` on a domain its binding.
 ## 5. Programmable authority
 
 The authority domain keeps its Datalog engine and analyzer, but the rule set becomes data:
-- `authority_rules` binds a CAS-pinned rule set;
-- `attestedAdmission` and `openAdmission` become the two standard rule sets, stored in CAS with
-  their analyses;
-- a log can bind its own rule set, which must pass the same analyzer the presets pass (stratified
-  negation, bounded recursion, the required output relations, the immutability guarantees of seals
-  and the creator's ownership). A rule set the analyzer refuses is refused as a fact.
+- `authority_rules` binds a CAS-pinned rule set; a set other than the standard one carries its
+  source inline;
+- every page starts under the one standard rule set (`STANDARD_AUTHORITY_RULES`,
+  docs/AUTHORITY_MODEL.md §2.6); open, signed-in and invitation-only pages differ in their genesis
+  grants, not their rules;
+- a log can bind its own rule set, which must pass the same analyzer the standard set passes
+  (syntax, safety, stratified negation, bounded recursion, the ingress profile, the runtime input
+  arities and the required outputs `subject_cap/4` and `group_closure/3`). A rule set the analyzer
+  refuses, or under which no one would govern the page, is refused as a fact. Seals, dominance and
+  the creator's ownership are the runtime's to keep, whatever the set derives.
 
-Optional pinned hooks, each a metered wasm or QuickJS program from the interpreter registry:
+Optional pinned hooks, each a WebAssembly body carried inline in the `authority_rules` fact,
+compiled under the pinned float-free profile and metered by instruction count:
 - `authorize(registers, fact) -> allow | deny`: runs after the rules allow, never instead of them;
-- `post(registersBefore, registersAfter) -> ok | refuse`: post-conditions on authority state.
+- `post(registersBefore, registersAfter, fact) -> ok | refuse`: post-conditions on authority state.
+
+Running out of instructions, trapping or answering anything but 1 refuses the fact
+(`AUTHORITY_HOOK_REFUSED`) on every replica alike.
 
 Hooks can only narrow what the rules allow. The fold of the authority domain itself stays in
 TypeScript Datalog on the incremental engine (§3 explains why it has no jet).

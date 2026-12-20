@@ -640,9 +640,12 @@ export type TrackAssertion =
   /**
    * Explicit deterministic activation transition for a previously imported cut whose `delayMs` soak
    * window has now elapsed (relayable by any `read`-capable peer once the target authority domain's
-   * finalized cut reaches `entry.publishedAtMs + rule.delayMs`; idempotent and coalesced).
+   * finalized cut reaches `entry.publishedAtMs + rule.delayMs`; idempotent and coalesced). It
+   * carries `finality`, signed evidence that the target authority is final through a time at or
+   * past that point and not past the fact's own time; without it the fact is refused
+   * (`TRACK_SOAK_NOT_ELAPSED`).
    */
-  | { readonly relation: 'track_activate'; readonly trackId: string; readonly key: string; readonly seq: number }
+  | { readonly relation: 'track_activate'; readonly trackId: string; readonly key: string; readonly seq: number; readonly finality?: ReleaseEvidence }
 ```
 
 ### 6.1 Governed alias pinning (preventing `bind` redirection)
@@ -700,7 +703,7 @@ environments):
        domain’s `maxFutureSkewMs`).
      * If an `import` cut arrives *before* soak maturity, the entry is staged in `soaking`. Once
        `authorityFinalThroughMs` crosses `entry.publishedAtMs + rule.delayMs`, any `read`-capable
-       peer submits the idempotent, host-coalesced `track_activate(trackId, key, seq)` fact,
+       peer submits the idempotent, host-coalesced `track_activate(trackId, key, seq, finality)` fact,
        providing a clean deterministic activation transition even if no newer channel cut arrives.
 4. **Interpreter & migration gates:**
    * If `entry.requiredInterpreter` does not equal the domain’s embedded interpreter ref, the entry
