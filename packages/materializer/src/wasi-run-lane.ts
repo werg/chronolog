@@ -8,7 +8,9 @@
  * store, asks the session the run's topic queries, and hands back what it wrote with its answer.
  * (Local jets, which only make a run faster, stay on the session's thread.) A terminated worker
  * leaves nothing behind: it never wrote to the session's store, and the next run starts on a new
- * one. A run that ends gives its worker back for the next.
+ * one. A run that ends gives its worker back for the next, with the content the run read held and
+ * checked: the worker's runs share one store while the session's store is the same and has deleted
+ * nothing, so a program or package one run loaded is neither fetched nor checked again.
  */
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, type BytesStore, type BytesStoreEntry, type CasPartition } from '@chronolog/records'
@@ -63,106 +65,42 @@ type FromRunWorker =
   | { readonly t: 'zk-verifier'; readonly rid: number }
   | { readonly t: 'done'; readonly writes: readonly BytesStoreEntry[]; readonly value?: WasiRunResult; readonly error?: WireError }
 
-const MAX_LANE_CAS_CACHE_BYTES = 16 * 1024 * 1024
 const DEFAULT_RUN_LANE_IDLE_MS = 45_000
-const PUBLIC_CAS_KEY = /^cas\/pub\/[0-9a-f]{64}$/u
 
 /**
- * Bounded LRU cache of verified immutable public CAS raw bodies held inside an idle run-lane
- * worker across runs. Invalidated automatically whenever the owner's `cas.sweepEpoch` advances
- * (GC / node deletion), and terminated outright if a run aborts — so warm runs (`ls`, `cat`, `rg`,
- * `jq`, `js`, `git`) skip repeated `postMessage` fetches of `chronolog-shell.wasm` and VFS nodes.
+ * The worker's store: reads go to the session's store; writes are buffered for one batched flush
+ * at the end of each run (`takeWrites`). The worker's content store over it keeps what runs read
+ * in memory, checked, as the session's own store does.
  */
-class LaneCasCache {
-  readonly #map = new Map<string, Uint8Array>()
-  #bytes = 0
-  #storeId = -1
-  #sweepEpoch = -1n
-
-  syncEpoch(storeId: number, epoch: bigint): void {
-    if (storeId !== this.#storeId || epoch !== this.#sweepEpoch) {
-      this.#storeId = storeId
-      this.#map.clear()
-      this.#bytes = 0
-      this.#sweepEpoch = epoch
-    }
-  }
-
-  get(key: string): Uint8Array | undefined {
-    const hit = this.#map.get(key)
-    if (hit === undefined) return undefined
-    this.#map.delete(key)
-    this.#map.set(key, hit)
-    return hit
-  }
-
-  set(key: string, value: Uint8Array): void {
-    if (!PUBLIC_CAS_KEY.test(key)) return
-    const size = value.byteLength + 128
-    if (size > MAX_LANE_CAS_CACHE_BYTES) return
-    const existing = this.#map.get(key)
-    if (existing !== undefined) {
-      this.#bytes -= existing.byteLength + 128
-      this.#map.delete(key)
-    }
-    while (this.#bytes + size > MAX_LANE_CAS_CACHE_BYTES && this.#map.size > 0) {
-      const oldest = this.#map.keys().next().value!
-      this.#bytes -= this.#map.get(oldest)!.byteLength + 128
-      this.#map.delete(oldest)
-    }
-    this.#map.set(key, value)
-    this.#bytes += size
-  }
-}
-
-/** The worker's store for one run: reads hit the immutable public CAS LRU first, else go to the session; writes are buffered for one batched flush. */
 class LaneStore implements BytesStore {
-  readonly writes: BytesStoreEntry[] = []
+  #writes: BytesStoreEntry[] = []
   readonly #fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>
-  readonly #cache: LaneCasCache
-  constructor(fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>, cache: LaneCasCache) {
+  constructor(fetch: (keys: readonly string[]) => Promise<readonly (Uint8Array | null)[]>) {
     this.#fetch = fetch
-    this.#cache = cache
   }
-  async get(key: string): Promise<Uint8Array | null> {
-    const cached = this.#cache.get(key)
-    if (cached !== undefined) return cached
-    const val = (await this.#fetch([key]))[0] ?? null
-    if (val !== null) this.#cache.set(key, val)
-    return val
+  async get(key: string): Promise<Uint8Array | null> { return (await this.#fetch([key]))[0] ?? null }
+  async getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> { return this.#fetch(keys) }
+  async put(key: string, value: Uint8Array): Promise<void> { this.#writes.push({ key, value: value.slice() }) }
+  async putMany(entries: readonly BytesStoreEntry[]): Promise<void> { for (const e of entries) this.#writes.push({ key: e.key, value: e.value.slice() }) }
+  /** What the run wrote since the last call. */
+  takeWrites(): BytesStoreEntry[] {
+    const writes = this.#writes
+    this.#writes = []
+    return writes
   }
-  async getMany(keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> {
-    const out: (Uint8Array | null)[] = Array.from({ length: keys.length }, () => null)
-    const missingKeys: string[] = []
-    const missingIdx: number[] = []
-    for (let i = 0; i < keys.length; i++) {
-      const k = keys[i]!
-      const cached = this.#cache.get(k)
-      if (cached !== undefined) out[i] = cached
-      else { missingKeys.push(k); missingIdx.push(i) }
-    }
-    if (missingKeys.length > 0) {
-      const fetched = await this.#fetch(missingKeys)
-      for (let j = 0; j < missingKeys.length; j++) {
-        const val = fetched[j] ?? null
-        if (val !== null) this.#cache.set(missingKeys[j]!, val)
-        out[missingIdx[j]!] = val
-      }
-    }
-    return out
-  }
-  async put(key: string, value: Uint8Array): Promise<void> { this.writes.push({ key, value: value.slice() }) }
-  async putMany(entries: readonly BytesStoreEntry[]): Promise<void> { for (const e of entries) this.writes.push({ key: e.key, value: e.value.slice() }) }
 }
 
 /**
- * The worker's side: answer each `run`, one at a time. Each run gets a store of its own (it reads
- * what the session's store holds, nothing an earlier run left); compiled programs and immutable
- * public CAS bodies stay cached until the owner's `sweepEpoch` advances.
+ * The worker's side: answer each `run`, one at a time. Runs share one content store, which reads
+ * what the session's store holds, for as long as that is the same store (`storeId`: the session's
+ * read cache identity, which a discarded batch renews) and it has deleted nothing (`sweepEpoch`);
+ * otherwise, and after a run that failed, the next run starts on a new one. What a run wrote is
+ * in the session's store before the next run starts (the session stores it, or ends this worker),
+ * so a run reads exactly what it would read on the session's thread.
  */
 export function serveWasiRunWorker(port: ReducerWorkerPort): void {
   const pending = new Map<number, (message: ToRunWorker) => void>()
-  const casCache = new LaneCasCache()
+  let shared: { readonly storeId: number; readonly sweepEpoch: bigint; readonly store: LaneStore; readonly cas: ContentAddressedStore } | null = null
   let verifierId = 0
   let cachedZkVerifier: Promise<WasiProcessVerifierSource> | undefined
   let nextRid = 0
@@ -183,19 +121,26 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
     req.catch(() => { if (cachedZkVerifier === req) cachedZkVerifier = undefined })
     return req
   }
+  const fetch = async (keys: readonly string[]): Promise<readonly (Uint8Array | null)[]> => {
+    const reply = await ask({ t: 'get', rid: ++nextRid, keys })
+    if (reply.t !== 'cas' || reply.values.length !== keys.length) throw new Error('WASI_RUN_LANE_INVALID_CAS_REPLY')
+    return reply.values
+  }
   const run = async (message: Extract<ToRunWorker, { t: 'run' }>): Promise<FromRunWorker> => {
-    casCache.syncEpoch(message.storeId, message.sweepEpoch)
     if (verifierId !== message.verifierId) {
       cachedZkVerifier = undefined
       verifierId = message.verifierId
     }
-    const store = new LaneStore(async keys => {
-      const reply = await ask({ t: 'get', rid: ++nextRid, keys })
-      if (reply.t !== 'cas' || reply.values.length !== keys.length) throw new Error('WASI_RUN_LANE_INVALID_CAS_REPLY')
-      return reply.values
-    }, casCache)
-    // Not partial: a node is absent exactly when the session's store lacks it, as on its thread.
-    const cas = new ContentAddressedStore({ store })
+    if (shared === null || shared.storeId !== message.storeId || shared.sweepEpoch !== message.sweepEpoch) {
+      const store = new LaneStore(fetch)
+      // Not partial: a node is absent exactly when the session's store lacks it, as on its thread.
+      const cas = new ContentAddressedStore({ store })
+      // Held for the store's life: what each run loads (the trees it reads whole included) stays,
+      // checked, for the next, up to the store's cache bound (`maxCacheBytes`) after a run.
+      cas.retainReads()
+      shared = { storeId: message.storeId, sweepEpoch: message.sweepEpoch, store, cas }
+    }
+    const { store, cas } = shared
     const queryTopic: ProcTopicQueryFn | undefined = message.queries ? async (topic, query) => {
       const reply = await ask({ t: 'query', rid: ++nextRid, topic, query })
       if (reply.t !== 'answer') throw new Error('WASI_RUN_LANE_QUERY')
@@ -212,10 +157,11 @@ export function serveWasiRunWorker(port: ReducerWorkerPort): void {
       })
       await cas.flushBatch(batch)
       await cas.looseSettled
-      for (const entry of store.writes) casCache.set(entry.key, entry.value)
-      return { t: 'done', writes: store.writes, value }
+      return { t: 'done', writes: store.takeWrites(), value }
     } catch (error) {
       cas.rollbackBatch(batch)
+      // What it held may include writes the session never receives
+      shared = null
       return { t: 'done', writes: [], error: toWireError(error) }
     }
   }
@@ -353,10 +299,11 @@ export function createWasiRunLane(spawn: () => ReducerWorkerEndpoint, options: W
           if (finished) return
           if (message.t === 'get') {
             void (async () => {
-              const values = await Promise.all(message.keys.map(key => {
-                const parsed = parseCasStoreKey(key)
-                return parsed === null ? Promise.resolve(null) : cas.getRaw(parsed.hash, parsed.partition)
-              }))
+              const parsed = message.keys.map(parseCasStoreKey)
+              const requests = parsed.filter(key => key !== null)
+              const found = await cas.getRawMany(requests)
+              let at = 0
+              const values = parsed.map(key => (key === null ? null : found[at++] ?? null))
               if (!finished) worker.endpoint.postMessage({ t: 'cas', rid: message.rid, values } satisfies ToRunWorker)
             })().catch(fail)
           } else if (message.t === 'query') {

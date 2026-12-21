@@ -734,7 +734,9 @@ Every runaway program must be stoppable, so no page waits on a run it cannot sto
   worker: the write rejects at once, and the run leaves nothing behind, since the worker writes
   to the session's store only when the run ends. The next run starts on a new worker. A run that
   ends gives its worker back, and the lane keeps one idle worker warm, its compiled programs
-  cached. A branch's `submit` and `simulate` (`LogBranch`, also through a page's owner port)
+  cached and the content its runs loaded held and checked (up to the store's `maxCacheBytes`)
+  while the session's store is the same one and has deleted nothing: the next run fetches none
+  of it again (`materializer/src/wasi-run-lane.test.ts`). A branch's `submit` and `simulate` (`LogBranch`, also through a page's owner port)
   take a signal the same way: an aborted batch rejects with the signal's reason, and the branch
   keeps nothing of it (no pending entry, no state change). Without a lane, or without a signal, a
   one-shot run runs on the session's thread and an abort takes effect when it ends. A sliced job step runs on the session's thread too: its slice

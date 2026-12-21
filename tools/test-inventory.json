@@ -82,6 +82,7 @@
   "packages/materializer/src/wasi-process-runner.test.ts": 13,
   "packages/materializer/src/wasi-process-signatures.test.ts": 3,
   "packages/materializer/src/wasi-process-stores.test.ts": 1,
+  "packages/materializer/src/wasi-run-lane.test.ts": 1,
   "packages/materializer/src/wasi-tty.test.ts": 6,
   "packages/materializer/src/wasm-compile-budget.test.ts": 3,
   "packages/materializer/src/wasm-continuation-compiler.test.ts": 5,
