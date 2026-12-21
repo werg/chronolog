@@ -587,10 +587,13 @@ fails.
 ## Loading packages and drive files
 
 A run reads its store synchronously and restarts on a node the store does not hold yet. A fault
-inside a content tree the run reads whole (a mounted package with its files, a drive file's pages
-or blob, the program, an HTTP response body) loads that whole tree breadth first, 128 nodes at a time, before the run
+inside a content tree the run reads whole (a package's library, a package file it reads, a drive
+file's pages or blob, the program, an HTTP response body) loads that whole tree breadth first, 128 nodes at a time, before the run
 starts again, so a cold run restarts about once per tree instead of once per node; a resident
-process does the same for each step. The loaded nodes are retained for the run (beyond the
+process does the same for each step. A lookup of a package file outside its `/lib` (a `stat`, or
+an open for its size: CPython resolving `sys.executable`) loads only the file's root node, with the
+roots of the files beside it, each alone; a read of the file then loads that file, never the rest of
+the package (`wasi-proc-v3-pkg-lookup.test.ts`). The loaded nodes are retained for the run (beyond the
 store's LRU cache) up to the store's `maxRetainedBytes` (`DEFAULT_CAS_RETAINED_BYTES`, 512 MiB),
 and released when the run ends. Size it for the largest toolchain a device runs: clang with
 libc++ headers and CPython with its standard library are 150 to 300 MB. A tree past the bound is
