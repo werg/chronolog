@@ -261,14 +261,15 @@ describe('the live fold goes on from itself', () => {
     const app = await open(store)
     const times = await writes(app, 0, 300)
     await app.sync()
-    // The dense copies cover the last 64 facts (from 240 on); the sparse ones are at 128 and 256.
-    // One authored between the 140th and 141st write folds again from the copy at 128: 300 - 128 + 1
-    // folds, where without the sparse copy it folds all 301 from the start (nothing is final here)
-    const behind = 140
+    // The dense copies cover the last 64 facts (from 240 on); the sparse ones are every 64 (64, 128,
+    // 192). One authored between the 200th and 201st write folds again from the copy at 192:
+    // 300 - 192 + 1 folds, where 128-fact spacing folds from 128 and no sparse copy folds all 301
+    // from the start (nothing is final here)
+    const behind = 200
     const r = reduces()
     await app.write('ledger', 'add', { v: -1 }, { authorTimeMs: times[behind - 1]! + STEP_MS / 2 })
     expect(reduces() - r).toBeGreaterThanOrEqual(300 - behind + 1)
-    expect(reduces() - r).toBeLessThanOrEqual(300 - 128 + 1)
+    expect(reduces() - r).toBeLessThanOrEqual(300 - 192 + 1)
     await app.sync()
     await app.session.flush()
     await expectSameFold(app, store, open, 301)

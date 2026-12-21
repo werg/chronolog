@@ -234,11 +234,13 @@ const READ_AHEAD_NODES = 64
 const LIVE_KEPT_COPIES = 8
 /**
  * Older copies the live fold keeps beside those: one every LIVE_SPARSE_EVERY facts over the last
- * LIVE_SPARSE_SPAN (at most LIVE_SPARSE_SPAN / LIVE_SPARSE_EVERY = 4), so a fact dated up to that
+ * LIVE_SPARSE_SPAN (at most LIVE_SPARSE_SPAN / LIVE_SPARSE_EVERY = 8), so a fact dated up to that
  * far back folds again from at most LIVE_SPARSE_EVERY facts before it, not from the settled engine.
- * 12 copies in all.
+ * The spacing matches the dense copies' reach (LIVE_KEPT_COPIES × LIVE_KEEP_EVERY = 64): a fact just
+ * behind them, as on a short page of ~130 facts, finds a sparse copy before it instead of folding
+ * everything from the start. 16 copies in all.
  */
-const LIVE_SPARSE_EVERY = 128
+const LIVE_SPARSE_EVERY = 64
 const LIVE_SPARSE_SPAN = 512
 
 /** Whether the live fold keeps its copy at `count` once it holds `total` facts (`keptLiveCopies`). */
