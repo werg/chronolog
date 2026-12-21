@@ -1,0 +1,95 @@
+import binaryen from 'binaryen'
+import { describe, expect, it } from 'vitest'
+import { utf8 } from '@chronolog/canonical'
+import { CAS_BLOB_CHUNK_BYTES, casRef, ContentAddressedStore, MemoryBytesStore, putPackageDag, putTreeDag, type BytesStore } from '@chronolog/records'
+import { clearPureWasiProcV3Memo, executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
+
+// A lookup in a mounted package loads what the lookup needs (docs/WASI_PROCESSES.md): CPython
+// resolves `sys.executable` (a stat of /pkg/python3/bin/python3.wasm) before it imports a line of
+// its library, and that stat once loaded the whole python3 package (its 9 MB executable, its C
+// headers and its library) on a cold device. Now it loads the executable's root node, a read of the
+// library loads the library, and nothing else of the package is fetched.
+
+const BIG = CAS_BLOB_CHUNK_BYTES * 4 + 123
+
+/** Stats /pkg/tool/bin/big.wasm (prints `size-ok` when its size is BIG), then prints /pkg/tool/lib/x.py. */
+const PROGRAM = (() => {
+  const module = binaryen.parseText(`(module
+    (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_read" (func $read (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+    (import "wasi_snapshot_preview1" "path_filestat_get" (func $stat (param i32 i32 i32 i32 i32) (result i32)))
+    (memory (export "memory") 1)
+    (data (i32.const 100) "pkg/tool/bin/big.wasm")
+    (data (i32.const 140) "pkg/tool/lib/x.py")
+    (data (i32.const 180) "size-ok|")
+    (func $ok (param $rc i32) (if (local.get $rc) (then (unreachable))))
+    (func $print (param $ptr i32) (param $len i32)
+      (i32.store (i32.const 8) (local.get $ptr)) (i32.store (i32.const 12) (local.get $len))
+      (call $ok (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16))))
+    (func (export "_start")
+      (call $ok (call $stat (i32.const 3) (i32.const 0) (i32.const 100) (i32.const 21) (i32.const 256)))
+      (if (i64.eq (i64.load (i32.const 288)) (i64.const ${BIG})) (then (call $print (i32.const 180) (i32.const 8))))
+      (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 140) (i32.const 17) (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))
+      (i32.store (i32.const 8) (i32.const 512)) (i32.store (i32.const 12) (i32.const 64))
+      (call $ok (call $read (i32.load (i32.const 0)) (i32.const 8) (i32.const 1) (i32.const 16)))
+      (call $print (i32.const 512) (i32.load (i32.const 16)))))`)
+  const bytes = module.emitBinary()
+  module.dispose()
+  return bytes
+})()
+
+/** A store that counts the nodes and bytes read from it (what a device fetches from its host). */
+function countingStore(inner: BytesStore): { store: BytesStore; reads: Map<string, number> } {
+  const reads = new Map<string, number>()
+  const seen = (key: string, value: Uint8Array | null) => {
+    if (value !== null) reads.set(key.slice(-64), (reads.get(key.slice(-64)) ?? 0) + value.byteLength)
+    return value
+  }
+  const store: BytesStore = {
+    get: async key => seen(key, await inner.get(key)),
+    getMany: async keys => Promise.all(keys.map(async key => seen(key, await inner.get(key)))),
+    put: (key, value) => inner.put(key, value),
+  }
+  return { store, reads }
+}
+
+describe('wasi-proc-v3: a lookup in a mounted package', () => {
+  it('stats a package file by its root node alone and reads the library whole, never the rest of the package', async () => {
+    clearPureWasiProcV3Memo()
+    const backing = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store: backing, compression: 'none' })
+    const big = new Uint8Array(BIG).map((_, i) => (Math.imul(i, 2654435761) >>> 24) ^ (i >>> 16))
+    const lib = await putTreeDag(writer, { 'x.py': utf8('print("hi")\n') }, 'public')
+    const pkg = await putPackageDag(writer, {
+      runtime: 'wasi-proc-v3',
+      files: { 'bin/big.wasm': big, 'include/a.h': utf8('#define A 1\n'.repeat(400)) },
+      tool: { libRoot: lib.ref },
+    })
+    const bigRoot = pkg.manifest.files['bin/big.wasm']!.slice('cas:sha256-'.length)
+    const header = pkg.manifest.files['include/a.h']!.slice('cas:sha256-'.length)
+    const bigNodes = await writer.reachable([bigRoot])
+    expect(bigNodes.size).toBeGreaterThan(4)
+    const program = casRef(await writer.put(PROGRAM, [], 'public'))
+    const packageNodes = await writer.reachable([pkg.hash])
+
+    const { store, reads } = countingStore(backing)
+    const cas = new ContentAddressedStore({ store, maxCacheEntries: 32 })
+    cas.markPartial()
+    const result = await executeWasiProcV3({
+      cas, partition: 'public', inputs: {}, context: {},
+      descriptor: {
+        format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program,
+        packages: { tool: pkg.ref }, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
+      },
+    })
+    expect(result.output).toMatchObject({ stdout: 'size-ok|print("hi")\n', exitCode: 0 })
+    const fetched = [...reads].filter(([hash]) => packageNodes.has(hash))
+    // The package's root, the executable's root, the library's index and x.py: nothing more
+    expect(fetched.map(([hash]) => hash).sort()).toEqual([pkg.hash, bigRoot, lib.hash, ...[...packageNodes].filter(h =>
+      h !== pkg.hash && h !== lib.hash && !bigNodes.has(h) && h !== header)].sort())
+    expect(reads.has(header)).toBe(false)
+    expect([...bigNodes].filter(hash => hash !== bigRoot && reads.has(hash))).toEqual([])
+    expect(fetched.reduce((n, [, bytes]) => n + bytes, 0)).toBeLessThan(CAS_BLOB_CHUNK_BYTES / 4)
+  })
+})

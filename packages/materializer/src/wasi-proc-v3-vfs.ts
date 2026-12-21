@@ -405,7 +405,8 @@ export function isWasmMagic(bytes: Uint8Array): boolean {
  * `maxRetainedBytes`): a cold run restarts once per tree instead of once per node. A tree larger
  * than the bound is loaded up to it, and a later fault in it loads that node and its read-ahead.
  * A fault on a node the run reads alone (`MissingContentNodesError`: a package's root, its library's
- * index) loads that node and the others it names, each alone, and never what they link: the run
+ * index, the root of a package file a lookup opens) loads that node and the others it names, each
+ * alone and in one request, and never what they link: the run
  * restarts once they are held, and goes on if the one it faulted on is. Any other fault loads the
  * node and its read-ahead. Loading never changes what a run reads, so its output and read set are
  * the same however warm the store is.
@@ -414,7 +415,7 @@ export async function loadWasiFault(
   cas: ContentAddressedStore, error: MissingDependencyError, partition: CasPartition | 'any', hydrated: Set<string>,
 ): Promise<boolean> {
   if (error instanceof MissingContentNodesError) {
-    const held = await Promise.all(error.nodes.map(hash => cas.ensureLoaded(hash, partition)))
+    const held = await cas.ensureLoadedMany(error.nodes, partition)
     return held[error.nodes.indexOf(error.hash)] === true
   }
   if (error instanceof MissingContentTreeError && !hydrated.has(error.treeRoot)) {
@@ -433,8 +434,6 @@ function parentDir(p: string): string {
 }
 
 interface PkgFileIndex {
-  /** The mounted ref's hash: every node a read of this package faults on is in its tree. */
-  readonly root: string
   readonly files: Map<string, string>
   readonly dirs: Set<string>
   /** The library's tree (`tool.libRoot`): a file below `/lib` faults in it, not in the whole package. */
@@ -455,12 +454,15 @@ function indexFiles(idx: PkgFileIndex, entries: Readonly<Record<string, string>>
 /** Whether a package path is its library directory or below it. */
 const inLib = (rel: string): boolean => rel === '/lib' || rel.startsWith('/lib/')
 
+/** Whether a fault on the file at `rel` loads the package's library whole: a file below its `/lib`. */
+const inLibTree = (idx: PkgFileIndex, rel: string): boolean => idx.lib !== undefined && rel.startsWith('/lib/')
+
 /**
- * The tree a read of the file at `rel` loads whole when it faults: the package's library for a
- * file below `/lib`, otherwise the package. (A file the package node itself names below `/lib`
- * is not in the library's tree: its next fault fetches it alone.)
+ * Most file roots one lookup fault loads (`MissingContentNodesError`): the file's own and those of
+ * the files beside it that the run does not hold, in path order, so a program that looks through a
+ * directory (a compiler's headers) restarts once per directory, not once per file.
  */
-const treeOf = (idx: PkgFileIndex, rel: string): string => idx.lib !== undefined && rel.startsWith('/lib/') ? idx.lib : idx.root
+export const PACKAGE_LOOKUP_FAULT_NODES = 64
 
 export type PackageMountNode =
   | { readonly kind: 'dir'; readonly ino: number }
@@ -543,7 +545,7 @@ export class PackageMounts {
       if (node === null) return this.#unheldRoots(hash)
       const pkg = tryDecodePackageNode(node.bytes)
       const lib = pkg?.tool?.libRoot === undefined ? undefined : parseCasRef(pkg.tool.libRoot)
-      idx = { root: hash, files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}) }
+      idx = { files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}) }
       if (pkg !== null) {
         indexFiles(idx, pkg.files)
         if (lib !== undefined) idx.dirs.add('/lib')
@@ -579,7 +581,37 @@ export class PackageMounts {
     if (idx.dirs.has(rel)) return { kind: 'dir', ino: this.#inode(sub, 4) }
     const hash = idx.files.get(rel)
     if (hash === undefined) return null
-    return { kind: 'file', ino: this.#inode(sub, 5), reader: openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(treeOf(idx, rel))) }
+    return { kind: 'file', ino: this.#inode(sub, 5), reader: this.#open(idx, rel, hash, rel) }
+  }
+
+  /**
+   * The reader of the file at `rel` (blob `hash`). A file below the package's `/lib` faults in the
+   * library, which it loads whole: an import system reads many of its files. Any other file is
+   * read alone. Opening it, which a lookup does for its size, needs its blob's root node only: a
+   * fault there loads that node and the unheld roots of the files beside `near` (a path in the
+   * directory looked at), each alone. A read of its content then loads the file whole, never the
+   * rest of the package: a program that only looks at its executable (CPython resolving
+   * `sys.executable`) loads one node of it.
+   */
+  #open(idx: PkgFileIndex, rel: string, hash: string, near: string): BlobDagReader {
+    if (inLibTree(idx, rel)) return openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(idx.lib!))
+    return openBlobDagSync(this.#cas, hash, this.#partition, missing => {
+      if (missing !== hash) throw new MissingContentTreeError(missing, hash)
+      throw new MissingContentNodesError(hash, this.#unheldBeside(idx, near))
+    })
+  }
+
+  /** The roots of the files in the directory of `near` (outside the library) that the store does not hold. */
+  #unheldBeside(idx: PkgFileIndex, near: string): string[] {
+    const dir = parentDir(near)
+    const prefix = dir === '/' ? '/' : `${dir}/`
+    const out: string[] = []
+    for (const [file, hash] of [...idx.files].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
+      if (out.length >= PACKAGE_LOOKUP_FAULT_NODES) break
+      if (!file.startsWith(prefix) || file.slice(prefix.length).includes('/') || inLibTree(idx, file)) continue
+      if (this.#cas.getSyncView(hash, this.#partition) === null) out.push(hash)
+    }
+    return out
   }
 
   /**
@@ -597,7 +629,7 @@ export class PackageMounts {
     const out: { path: string; hash: string; size: number }[] = []
     for (const [file, hash] of idx.files) {
       if (!file.startsWith(prefix)) continue
-      const size = openBlobDagSync(this.#cas, hash, this.#partition, missingInTree(treeOf(idx, file))).byteLength
+      const size = this.#open(idx, file, hash, file).byteLength
       out.push({ path: file.slice(prefix.length), hash, size })
     }
     return out.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0))
