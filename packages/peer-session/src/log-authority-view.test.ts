@@ -40,7 +40,8 @@ describe('the authority view', () => {
       expect(encodeLogWire(view.latest().registers.toRecord())).toBe(encodeLogWire(full.latest().registers.toRecord()))
       expect(view.latestTimeMs).toBe(full.latestTimeMs)
       for (const at of [t - 30, t - 7, t]) expect(encodeLogWire(view.atTime(at).registers.toRecord())).toBe(encodeLogWire(full.atTime(at).registers.toRecord()))
-      expect(view.signerSegments(['owner', 'admin'], [])).toEqual(full.signerSegments(['owner', 'admin'], []))
+      const roles = { roles: ['owner', 'admin'] as const, keys: [], weights: new Map<string, number>() }
+      expect(view.signerSegments(roles)).toEqual(full.signerSegments(roles))
     }
     same()
     // A fact dated inside the history is folded from the start, and agrees too

@@ -11,6 +11,8 @@ import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 
 export const I64_MIN = -(2n ** 63n)
 export const I64_MAX = 2n ** 63n - 1n
+/** The u64 that stands for "none" (`ByteWriter.u64`). */
+export const U64_MAX = 0xffff_ffff_ffff_ffffn
 const HEX32 = /^[0-9a-f]{64}$/u
 
 /** A growable little-endian byte writer. */
@@ -33,6 +35,12 @@ export class ByteWriter {
   u32(v: number): this {
     if (!Number.isSafeInteger(v) || v < 0 || v > 0xffff_ffff) throw new Error('FINALITY_CALL_INVALID: u32')
     this.#room(4); this.#view.setUint32(this.#len, v, true); this.#len += 4; return this
+  }
+  /** A u64 below 2^53 (a weight or a weight quorum), or `U64_MAX` for "none". */
+  u64(v: number | typeof U64_MAX): this {
+    const b = v === U64_MAX ? U64_MAX : Number.isSafeInteger(v) && v >= 0 ? BigInt(v) : null
+    if (b === null) throw new Error('FINALITY_CALL_INVALID: u64')
+    this.#room(8); this.#view.setBigUint64(this.#len, b, true); this.#len += 8; return this
   }
   /** A time: an integer, or ±Infinity. */
   time(v: number): this {

@@ -420,11 +420,14 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     // The anchor-quorum instance (mode "aq"): AnchorFinality's mutations, with the same verdicts
     // A signer's listing counted after its window closed: a backdated fact injected late is accepted
     ['coverage counted after the deadline', 'ELSE IF f \\in L THEN (IF Last(s) >= AT[f] + Slack THEN "veto" ELSE "accept")\n       ELSE IF now >= AT[f] + Slack THEN "veto"', 'ELSE IF f \\in L THEN "accept"', 'BoundedBackdating'],
-    ['refusal with fewer than R vetoes', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= R', 'Refused(f, sn) == Cardinality({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= 1', 'DecisionAgreement'],
-    // The refusal quorum n - q + 1 meets an accepting quorum in one signer: an equivocator decides both ways
-    ['a refusal quorum that ignores the tolerated equivocators', 'R == Cardinality(Signers) - Q + 1 + E', 'R == Cardinality(Signers) - Q + 1', 'DecisionAgreement'],
+    ['refusal with fewer than R vetoes', 'Refused(f, sn) == Wt({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= R', 'Refused(f, sn) == Wt({s \\in Signers : VoteSeen(s, f, sn) = "veto"}) >= 1', 'DecisionAgreement'],
+    // The refusal quorum W - q + 1 meets an accepting quorum in weight 1: an equivocator decides both ways
+    ['a refusal quorum that ignores the tolerated equivocators', 'R == Wt(Signers) - Q + 1 + E', 'R == Wt(Signers) - Q + 1', 'DecisionAgreement'],
+    // Counted in members, the refusal quorum of [2,1,1] is 3, not 4: the heavy signer's veto with Byz's
+    // refuses on one replica what the light signer's accept with Byz's accepts on another
+    ['a refusal quorum counted in signers instead of weight', 'R == Wt(Signers) - Q + 1 + E', 'R == Cardinality(Signers) - Q + 1 + E', 'DecisionAgreement'],
     ['a final cut past an undecided fact', '/\\ (Accepted(f, sn) \\/ Refused(f, sn) \\/ (~Listed(f, sn) /\\ f \\notin h))', '/\\ TRUE', 'FinalStable'],
-    ['a final cut sealed by fewer than R signers', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= R', 'Sealed(t, sn) == Cardinality({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= 1', 'FinalStable'],
+    ['a final cut sealed by less than weight R', 'Sealed(t, sn) == Wt({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= R', 'Sealed(t, sn) == Wt({s \\in Signers : LastSeen(s, sn) >= t + Slack}) >= 1', 'FinalStable'],
     // A late minority listing of a refused fact the replica never fetched pulls the cut back
     ['a refused fact\'s listing that holds the cut', '/\\ ((Listed(f, sn) /\\ ~Refused(f, sn)) => f \\in h)', '/\\ (Listed(f, sn) => f \\in h)', 'CutMonotone'],
     // The refinement: an evaluation whose acceptances are not applied leaves a record that is not the view
@@ -471,8 +474,9 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   QuantumSignals: { maxStates: 100_000, maxDepth: 48, minStates: 100 },
   SealRatchet: { maxStates: 100_000, maxDepth: 48, minStates: 1_800 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
-  // AnchorFinality's 113,088 anchor-quorum states (one equivocator tolerated) plus the abstract guard's
-  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 100_000 },
+  // AnchorFinality's anchor-quorum states (one equivocator tolerated), equal weights and signer 1
+  // weighing 2, plus the abstract guard's: 226,620 states
+  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 220_000 },
 }
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {

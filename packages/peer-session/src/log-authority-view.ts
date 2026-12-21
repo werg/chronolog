@@ -2,7 +2,7 @@ import { perfTime } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
-import type { SettlementSignerRole, SignerSegment } from './log-anchors.js'
+import { staticSignerSegments, withWeights, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 /** Replay verified authority facts in authored order (authorTime, factId); index registers by author time. */
 import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/kernel'
@@ -245,25 +245,28 @@ export class LogAuthorityView {
 
   /**
    * The signers of a settlement policy per author time: its keys and every principal holding one of
-   * `roles` in the state before that time. Segments start where the set changes.
+   * its roles in the state before that time, each with its weight (a named key's, else 1). Segments
+   * start where the set changes.
    */
-  signerSegments(roles: readonly SettlementSignerRole[], keys: readonly string[]): SignerSegment[] {
+  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights'>): SignerSegment[] {
+    const { roles, keys } = policy
+    if (roles.length === 0) return staticSignerSegments(policy)
     const genesis = authorityGenesisOf(this.#genesis)
     // A role names the anchor holders whose capabilities on the page include all of it (`signsAs`)
-    const setOf = (regs: AuthorityRegisters, at: number): string[] => {
+    const setOf = (regs: AuthorityRegisters, at: number): SignerSegment => {
       const out = new Set(keys)
-      if (roles.length > 0) for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
-      return [...out].sort()
+      for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
+      return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy.weights)
     }
-    const segments: SignerSegment[] = [{ from: Number.NEGATIVE_INFINITY, signers: setOf(this.#startRegisters(), this.#base?.throughMs ?? 0) }]
-    if (roles.length === 0) return segments
+    const segments: SignerSegment[] = [setOf(this.#startRegisters(), this.#base?.throughMs ?? 0)]
     for (const [ms, regs] of this.#timeline?.snapshots ?? []) {
-      const signers = setOf(regs, ms)
+      const { signers, weights } = setOf(regs, ms)
       const last = segments.at(-1)!
       if (signers.length === last.signers.length && signers.every((s, i) => s === last.signers[i])) continue
       // The state after the facts at `ms` holds for author times after it
-      if (last.from === ms + 1) segments[segments.length - 1] = { from: ms + 1, signers }
-      else segments.push({ from: ms + 1, signers })
+      const next = { from: ms + 1, signers, ...(weights !== undefined ? { weights } : {}) }
+      if (last.from === ms + 1) segments[segments.length - 1] = next
+      else segments.push(next)
     }
     return segments
   }

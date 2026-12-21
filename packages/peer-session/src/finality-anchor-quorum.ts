@@ -5,10 +5,10 @@
  *
  * Signers are named by 64-hex ids here (the runtime uses the SHA-256 of a signer's public key).
  */
-import { ByteReader, ByteWriter } from './finality-call.js'
+import { ByteReader, ByteWriter, U64_MAX } from './finality-call.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import { verifierJet, type VerifierJet, type VerifierProgram } from './finality-runtime.js'
-import { AnchorChains, decideDomain, type AnchorCover, type AnchorEvidence, type SettlementQuorum, type SignerSegment } from './log-anchors.js'
+import { AnchorChains, decideDomain, signerWeight, type AnchorCover, type AnchorEvidence, type SettlementQuorum, type SignerSegment } from './log-anchors.js'
 
 export { ANCHOR_QUORUM_PROGRAM_REF }
 
@@ -85,10 +85,12 @@ export function encodeAnchorEvidence(e: AnchorEvidence): Uint8Array {
 
 /** What the anchor-quorum verifier is told beside its evidence, in its own terms (signer ids). */
 export interface AnchorQuorumCallContext {
+  /** The accepting weight (`SettlementPolicy.quorum`). */
   readonly quorum: SettlementQuorum
-  /** Declared tolerated equivocators (`SettlementPolicy.equivocators`; null: none declared). */
+  /** Declared tolerated equivocating weight (`SettlementPolicy.equivocators`; null: none declared). */
   readonly equivocators: number | null
   readonly slackMs: number
+  /** The signers per author time, each with its weight (`SignerSegment.weights`; absent: 1 each). */
   readonly segments: readonly SignerSegment[]
   readonly signersKnownThrough: number
   readonly selfDetermined: boolean
@@ -101,16 +103,15 @@ export interface AnchorQuorumCallContext {
 export function encodeAnchorContext(ctx: AnchorQuorumCallContext): Uint8Array {
   const q = ctx.quorum
   const w = new ByteWriter()
-  if (typeof q === 'number') w.u8(0).u32(q)
-  else w.u8(q === 'majority' ? 1 : q === 'all' ? 2 : 3).u32(0)
-  // Capped below the "none" marker (equivocatorsOf caps it at q - 1 anyway)
-  w.u32(ctx.equivocators === null ? 0xffff_ffff : Math.min(ctx.equivocators, 0xffff_fffe))
+  if (typeof q === 'number') w.u8(0).u64(q)
+  else w.u8(q === 'majority' ? 1 : q === 'all' ? 2 : 3).u64(0)
+  w.u64(ctx.equivocators === null ? U64_MAX : ctx.equivocators)
   w.time(ctx.slackMs).time(ctx.signersKnownThrough).u8(ctx.selfDetermined ? 1 : 0)
   w.time(ctx.floor ?? Number.NEGATIVE_INFINITY).time(ctx.genesisMs ?? Number.NEGATIVE_INFINITY)
   w.u32(ctx.segments.length)
   for (const s of ctx.segments) {
     w.time(s.from).u32(s.signers.length)
-    for (const signer of s.signers) w.id(signer)
+    s.signers.forEach((signer, i) => w.id(signer).u64(signerWeight(s, i)))
   }
   return w.done()
 }

@@ -11,13 +11,13 @@ import {
   type AnchorQuorumCallContext,
 } from '../../peer-session/src/finality-anchor-quorum.js'
 import { FinalityRuntime, VERIFIER_MEMORY_BYTES, type BindingSegmentInput, type VerifierJet } from '../../peer-session/src/finality-runtime.js'
-import type { AnchorEvidence } from '../../peer-session/src/log-anchors.js'
+import type { AnchorEvidence, SignerSegment } from '../../peer-session/src/log-anchors.js'
 
 /**
  * The anchor-quorum verifier two ways (docs/SOVEREIGN_DOMAINS.md §3, Jets): the pinned wasm program
  * (rust/finality-verifiers) against its jet (`decideDomain`), call for call, over random statement
- * books, held-fact sets, signer segments, declared equivocators, genesis times, late injections,
- * hidden times and forks. Both must answer the same
+ * books, held-fact sets, signer segments, signer weights, declared equivocators, genesis times,
+ * late injections, hidden times and forks. Both must answer the same
  * bytes: the same decision and the same verifier state.
  */
 
@@ -36,6 +36,8 @@ type Step =
 
 interface Scenario {
   readonly signers: number
+  /** Each signer's weight (by index), or null: 1 each. */
+  readonly weights: readonly number[] | null
   readonly quorum: AnchorQuorumCallContext['quorum']
   readonly slackMs: number
   /** Second signer segment: from this time, the signers in `mask`. */
@@ -55,14 +57,16 @@ interface Scenario {
 const FACTS = 8
 const scenario: fc.Arbitrary<Scenario> = fc.record({
   signers: fc.integer({ min: 1, max: 5 }),
-  quorum: fc.oneof(fc.constantFrom('majority' as const, 'all' as const, 'any' as const), fc.integer({ min: 1, max: 5 })),
+  // Mostly small weights, now and then one past 2^32 (the ABI's u64)
+  weights: fc.option(fc.array(fc.oneof({ weight: 6, arbitrary: fc.integer({ min: 1, max: 5 }) }, { weight: 1, arbitrary: fc.constantFrom(2 ** 33, 2 ** 40 + 1) }), { minLength: 6, maxLength: 6 }), { nil: null }),
+  quorum: fc.oneof(fc.constantFrom('majority' as const, 'all' as const, 'any' as const), fc.integer({ min: 1, max: 5 }), fc.integer({ min: 6, max: 30 }), fc.constant(2 ** 34)),
   slackMs: fc.constantFrom(0, 3, 10, 25, 40),
   rotation: fc.option(fc.record({ at: fc.integer({ min: 0, max: 60 }), mask: fc.integer({ min: 1, max: 31 }) }), { nil: null }),
   knownThrough: fc.oneof(fc.constant(Number.POSITIVE_INFINITY), fc.integer({ min: 0, max: 80 })),
   ceiling: fc.oneof(fc.constant(Number.POSITIVE_INFINITY), fc.integer({ min: 0, max: 80 })),
   selfDetermined: fc.boolean(),
   floor: fc.option(fc.integer({ min: 0, max: 30 }), { nil: null }),
-  equivocators: fc.option(fc.integer({ min: 0, max: 3 }), { nil: null }),
+  equivocators: fc.option(fc.oneof(fc.integer({ min: 0, max: 3 }), fc.integer({ min: 4, max: 12 }), fc.constant(2 ** 35)), { nil: null }),
   genesisMs: fc.option(fc.integer({ min: 0, max: 30 }), { nil: null }),
   times: fc.array(fc.integer({ min: 0, max: 60 }), { minLength: FACTS, maxLength: FACTS }),
   steps: fc.array(fc.oneof(
@@ -83,8 +87,10 @@ const seen = { accepted: 0, refused: 0, cuts: 0 }
 /** Run a scenario through both paths; returns how many calls agreed, or throws at the first mismatch. */
 function differential(s: Scenario, jetCall = anchorQuorumJetCall): number {
   const signers = Array.from({ length: s.signers }, (_, i) => signerId(i)).sort()
-  const segments = [{ from: Number.NEGATIVE_INFINITY, signers }]
-  if (s.rotation !== null) segments.push({ from: s.rotation.at, signers: signers.filter((_, i) => (s.rotation!.mask >> i) & 1) })
+  const weightOf = new Map(Array.from({ length: s.signers }, (_, i) => [signerId(i), s.weights?.[i] ?? 1]))
+  const segment = (from: number, list: readonly string[]): SignerSegment => (s.weights === null ? { from, signers: list } : { from, signers: list, weights: list.map(x => weightOf.get(x)!) })
+  const segments = [segment(Number.NEGATIVE_INFINITY, signers)]
+  if (s.rotation !== null) segments.push(segment(s.rotation.at, signers.filter((_, i) => (s.rotation!.mask >> i) & 1)))
   const context: AnchorQuorumCallContext = {
     quorum: s.quorum, equivocators: s.equivocators, slackMs: s.slackMs, segments, signersKnownThrough: s.knownThrough, selfDetermined: s.selfDetermined,
     ...(s.floor !== null ? { floor: s.floor } : {}), ...(s.genesisMs !== null ? { genesisMs: s.genesisMs } : {}),

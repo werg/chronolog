@@ -456,11 +456,14 @@ export function deriveInitialQuorumFromGenesis(sourceGenesis: {
     return { authoritySeq: 0, signers: [sourceGenesis.creatorPublicKeyHex], threshold: 1 }
   }
   const rawPolicy = (sourceGenesis.authorityFinality?.policy ?? sourceGenesis.settlement) as
-    | { readonly signers?: { readonly keys?: readonly string[] }; readonly quorum?: number | 'majority' }
+    | { readonly signers?: { readonly keys?: readonly unknown[] }; readonly quorum?: number | 'majority' }
     | 'none'
     | undefined
-  if (rawPolicy && typeof rawPolicy === 'object' && Array.isArray(rawPolicy.signers?.keys) && rawPolicy.signers.keys.length > 0) {
-    const validKeys = rawPolicy.signers.keys.filter(k => typeof k === 'string' && PUBKEY_HEX.test(k))
+  // A quorum here counts signers: a weighted committee is not one, and goes to the creator as a
+  // roles-only policy does (never to a count over some of its keys)
+  const counted = rawPolicy && typeof rawPolicy === 'object' && Array.isArray(rawPolicy.signers?.keys) && rawPolicy.signers.keys.every(k => typeof k === 'string')
+  if (counted && rawPolicy.signers.keys.length > 0) {
+    const validKeys = rawPolicy.signers.keys.filter((k): k is string => typeof k === 'string' && PUBKEY_HEX.test(k))
     if (validKeys.length > 0) {
       const unique = [...new Set(validKeys)].sort()
       const threshold = typeof rawPolicy.quorum === 'number' && Number.isSafeInteger(rawPolicy.quorum)

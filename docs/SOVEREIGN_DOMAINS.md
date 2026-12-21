@@ -169,8 +169,7 @@ source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 | Program | Replaces | Evidence |
 | --- | --- | --- |
 | `chronolog/finality/none` | `'none'` | none (nothing is ever final) |
-| `chronolog/finality/anchor-quorum` | notary, owners/admins, committee (`decideDomain`) | anchor statements; signer sets come from the authority context |
-| `chronolog/finality/weighted-anchors` | the Codex worker's u64-weighted anchors | anchor statements, weights in config |
+| `chronolog/finality/anchor-quorum` | notary, owners/admins, committee, weighted committee (`decideDomain`) | anchor statements; signer sets and their weights come from the authority context |
 | `chronolog/finality/bft-qc` | Malachite committees | `SettlementQC` (2f + 1 weighted precommits over the batch hash) |
 | `chronolog/finality/crash-quorum` | Raft committees (one organization's servers) | node-signed commits: each node signs `(height, batch digest)` it commits; a batch is accepted with a majority of the named nodes |
 | `chronolog/finality/sequencer` | a single sequencer | signed batches |
@@ -519,7 +518,7 @@ stay opt-in.
 
 | Work | Fit | Action |
 | --- | --- | --- |
-| u64 weighted anchors (`log-anchors.ts`) | the weighting logic fits; the TypeScript policy shape does not | becomes the `weighted-anchors` verifier, with the TS as its jet |
+| u64 weighted anchors (`log-anchors.ts`) | the weighting logic fits; the TypeScript policy shape does not | landed in `anchor-quorum` itself (one verifier, not a second): a policy key may be `{ key, weight }`, and every quorum counts weight ([FINALITY.md](FINALITY.md#weighted-signers)) |
 | `DomainReadEvidence`, `evidenceForDomain`, removal of `revision.basis` | fits; the owner's API mandate | kept; read evidence reads the per-domain decision record (§3) |
 | `chronolog-checkpoint/v3` header fields | fits | kept; the decision record added (§8) |
 | forbidFloats, proof-cert/v2, nanoda and `crl.rs` | independent | reviewed and committed separately; nanoda rebuilt with `build-lean-checker.mjs` |

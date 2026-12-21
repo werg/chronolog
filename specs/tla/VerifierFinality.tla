@@ -24,8 +24,11 @@
 \*   `at + Slack`, and vetoes one not listed by then. Authors may inject a fact long after its
 \*   author time. The signers in Byz equivocate: the chain modelled is the one shown to this
 \*   replica, and any other replica may be shown another, so a Byz signer's vote there is anything.
-\*   The replica accepts a fact with Q accepting signers and refuses it with R = |Signers| - Q + 1 + E
-\*   vetoing ones (E the equivocators the policy tolerates). It holds some facts and a prefix of each
+\*   Each signer has a weight (`wt`, fixed at Init: all 1, or signer 1 weighing 2, the three-signer
+\*   case of a committee such as [4,1,1,1] whose heavy signer is a quorum alone). The replica accepts
+\*   a fact once its accepting signers weigh Q and refuses it once its vetoing ones weigh
+\*   R = W - Q + 1 + E (W the total weight, E the equivocating weight the policy tolerates); the cut
+\*   passes a time once signers weighing R closed its window. It holds some facts and a prefix of each
 \*   chain, delivered in any order, and evaluates the verifier on each delivery (proposing exactly
 \*   what its view decides) through the guard. Each invariant compares the replica with what the
 \*   chains allow (every view another replica could reach). Refinement: the guard never drops an
@@ -47,7 +50,9 @@ Signers == {1, 2, 3}
 Honest == Signers \ Byz
 Facts == {1}
 AT == [f \in Facts |-> 1]
-R == Cardinality(Signers) - Q + 1 + E
+\* The signers' weights: equal, or signer 1 heavy (weight 2: a quorum alone, and its veto with Byz's
+\* refuses, where counting members would take a light signer too)
+Weightings == {<<1, 1, 1>>, <<2, 1, 1>>}
 Votes == {"none", "accept", "veto"}
 
 \* --- The abstract verifier (mode "abs") ---
@@ -58,6 +63,7 @@ AAT == [f \in AFacts |-> IF f = 1 THEN Rot ELSE Rot + 1]
 
 VARIABLES
   mode,
+  wt,       \* aq: each signer's weight (fixed for a run)
   \* aq: the signers' chains and the replica's view
   now,      \* Real time (no replica reads it; signers stamp statements with it)
   created,  \* Facts injected so far
@@ -83,10 +89,15 @@ VARIABLES
 
 aqVars == <<now, created, nstmt, stmtAt, vote, vidx, lst, held, seen, lateSet, prevFT, rcut, racc, rref, aqDropped>>
 absVars == <<acut, applied, aheld, cut, acc, ref, maxCut, everRef>>
-vars == <<mode, aqVars, absVars>>
+vars == <<mode, wt, aqVars, absVars>>
+
+\* What the signers in S weigh together, and the refusal quorum
+Wt(S) == (IF 1 \in S THEN wt[1] ELSE 0) + (IF 2 \in S THEN wt[2] ELSE 0) + (IF 3 \in S THEN wt[3] ELSE 0)
+R == Wt(Signers) - Q + 1 + E
 
 Init ==
   /\ mode \in {"aq", "abs"}
+  /\ wt \in (IF mode = "aq" THEN Weightings ELSE {<<1, 1, 1>>})
   /\ now = 1
   /\ created = {}
   /\ nstmt = [s \in Signers |-> 0]
@@ -124,15 +135,15 @@ Guard(c0, a0, r0, h, range, ceil, at, c, A, Rf) ==
 \* Mode "aq": the anchor-quorum verifier
 
 Last(s) == IF nstmt[s] = 0 THEN 0 ELSE stmtAt[s][nstmt[s]]
-Closed(f) == Cardinality({s \in Signers : Last(s) >= AT[f] + Slack}) >= R
+Closed(f) == Wt({s \in Signers : Last(s) >= AT[f] + Slack}) >= R
 
 \* What a replica holding `sn` statements of each chain and facts `h` decides
 VoteSeen(s, f, sn) == IF vidx[s][f] # 0 /\ vidx[s][f] <= sn[s] THEN vote[s][f] ELSE "none"
 LastSeen(s, sn) == IF sn[s] = 0 THEN 0 ELSE stmtAt[s][sn[s]]
-Accepted(f, sn) == Cardinality({s \in Signers : VoteSeen(s, f, sn) = "accept"}) >= Q
-Refused(f, sn) == Cardinality({s \in Signers : VoteSeen(s, f, sn) = "veto"}) >= R
+Accepted(f, sn) == Wt({s \in Signers : VoteSeen(s, f, sn) = "accept"}) >= Q
+Refused(f, sn) == Wt({s \in Signers : VoteSeen(s, f, sn) = "veto"}) >= R
 Listed(f, sn) == \E s \in Signers : lst[s][f] # 0 /\ lst[s][f] <= sn[s]
-Sealed(t, sn) == Cardinality({s \in Signers : LastSeen(s, sn) >= t + Slack}) >= R
+Sealed(t, sn) == Wt({s \in Signers : LastSeen(s, sn) >= t + Slack}) >= R
 \* Every fact at or before t is decided, and every listed one not refused is held (a late minority
 \* listing of a refused fact the replica does not hold never moves the cut back)
 Complete(t, sn, h) == \A f \in Facts : AT[f] <= t =>
@@ -243,17 +254,18 @@ AbsNext ==
      \/ \E s \in Segs, c \in 0..AMax, A \in SUBSET AFacts, Rf \in SUBSET AFacts : Propose(s, c, A, Rf)
   /\ UNCHANGED <<mode, aqVars>>
 
-Next == AQNext \/ AbsNext
+Next == (AQNext \/ AbsNext) /\ wt' = wt
 
 \* ---------------------------------------------------------------------------------------------
 \* What the chains decide, whatever this replica holds
-GlobalAccepted(f) == Cardinality({s \in Signers : vote[s][f] = "accept"}) >= Q
+GlobalAccepted(f) == Wt({s \in Signers : vote[s][f] = "accept"}) >= Q
 \* What another replica may decide: the honest votes as they stand (or will), and each Byz vote either way
-ElsewhereAccepted(f) == Cardinality({s \in Honest : vote[s][f] = "accept"}) + Cardinality(Byz) >= Q
-ElsewhereRefused(f) == Cardinality({s \in Honest : vote[s][f] = "veto"}) + Cardinality(Byz) >= R
+ElsewhereAccepted(f) == Wt({s \in Honest : vote[s][f] = "accept"}) + Wt(Byz) >= Q
+ElsewhereRefused(f) == Wt({s \in Honest : vote[s][f] = "veto"}) + Wt(Byz) >= R
 
 TypeOK ==
   /\ mode \in {"aq", "abs"}
+  /\ wt \in Weightings
   /\ now \in 1..Tmax
   /\ created \subseteq Facts
   /\ \A s \in Signers : nstmt[s] \in 0..Tmax /\ seen[s] \in 0..nstmt[s]

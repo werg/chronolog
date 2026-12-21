@@ -627,6 +627,43 @@ describe('the cut and equivocating signers', () => {
     expect(finalTexts(again)).toEqual(['x'])
   }, 120_000)
 
+  it('a weighted committee: the heavy member alone accepts and seals, and its veto refuses what the two light members of three accepted', async () => {
+    const clock = { t: 190_000 }
+    const owner = createLogIdentity()
+    const k = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    // k0 weighs 3, k1 and k2 1 each: W = 5, q = 3, no equivocators, so refusing and sealing take 3
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN],
+      finality: committeePolicy([{ key: k[0]!.publicKeyHex, weight: 3 }, k[1]!.publicKeyHex, k[2]!.publicKeyHex], 3, { slackMs: SLACK, intervalMs: 0, equivocators: 0 }),
+    })
+    const a = open(genesis, owner, clock)
+    const [s0, s1, s2] = k.map(x => open(genesis, x, clock)) as [LogSession, LogSession, LogSession]
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, s0, s1, s2)
+    clock.t += 10
+    // Only the heavy member hears of it: it lists it in its window, then closes the window
+    const heavy = await write(a, 'h')
+    await gossip(a, s0)
+    await settle(clock, 0, s0)
+    await settle(clock, SLACK + 10, s0)
+    await gossip(a, s0)
+    expect(a.factStatus('notes', heavy)).toBe('final')
+    // Two light members of three list the next one in its window (weight 2 < q). The heavy member
+    // never hears of it: its next statement, past that window, lists only its own later write and
+    // so vetoes this one with weight 3
+    const light = await write(a, 'l')
+    await gossip(a, s1, s2)
+    await settle(clock, 0, s1, s2)
+    clock.t += SLACK + 10
+    const later = await write(s0, 'm')
+    await settle(clock, 0, s0)
+    await settle(clock, SLACK + 10, s0)
+    await gossip(a, s0, s1, s2)
+    expect(a.factStatus('notes', light)).toBe('refused')
+    expect(a.factStatus('notes', later)).toBe('final')
+    expect(finalTexts(a)).toEqual(['h', 'm'])
+  }, 120_000)
+
   it('with four members tolerating one equivocator, a fact whose votes split two and two stays pending for good, shown provisionally, and the cut waits before it', async () => {
     const clock = { t: 170_000 }
     const owner = createLogIdentity()

@@ -230,5 +230,21 @@
     "replace": "",
     "suite": "packages/kernel/src/contracts.test.ts",
     "test": "audits a proving-form jet on the prover side and quarantines it on a wrong verdict"
+  },
+  {
+    "id": "verifiers-context-weights-dropped",
+    "source": "packages/peer-session/src/finality-anchor-quorum.ts",
+    "find": "s.signers.forEach((signer, i) => w.id(signer).u64(signerWeight(s, i)))",
+    "replace": "s.signers.forEach(signer => w.id(signer).u64(1))",
+    "suite": "packages/verify/src/finality-differential.test.ts",
+    "test": "agree decision for decision and byte for byte on the verifier state"
+  },
+  {
+    "id": "verifiers-jet-weighs-vetoes-by-member",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "else if (vote === 'veto') vetoes += signerWeight(seg, i)",
+    "replace": "else if (vote === 'veto') vetoes += Math.min(1, signerWeight(seg, i))",
+    "suite": "packages/verify/src/finality-differential.test.ts",
+    "test": "agree decision for decision and byte for byte on the verifier state"
   }
 ]

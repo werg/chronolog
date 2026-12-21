@@ -289,9 +289,10 @@ export async function readHeldFacts(cas: ContentAddressedStore, root: string): P
 
 // ── The reference decision (anchor-quorum, authored-order) ──
 
-/** The binding the reference recognizes: the domain's settlement as an `anchor-quorum` verifier. */
+/** The binding the reference recognizes: the domain's settlement as an `anchor-quorum` verifier (keys weighing more than 1 as `{ key, weight }`). */
 export function anchorQuorumBinding(policy: ResolvedSettlement): unknown {
-  return { verifier: 'anchor-quorum', policy: { roles: [...policy.roles], keys: [...policy.keys], quorum: policy.quorum, slackMs: policy.slackMs, intervalMs: policy.intervalMs, maxFutureSkewMs: policy.maxFutureSkewMs } }
+  const keys = policy.keys.map(key => { const weight = policy.weights.get(key) ?? 1; return weight === 1 ? key : { key, weight } })
+  return { verifier: 'anchor-quorum', policy: { roles: [...policy.roles], keys, quorum: policy.quorum, slackMs: policy.slackMs, intervalMs: policy.intervalMs, maxFutureSkewMs: policy.maxFutureSkewMs } }
 }
 
 interface DecisionInput {
@@ -337,7 +338,7 @@ function decide(input: DecisionInput): Decision {
     // decides to a fixpoint (a refused fact leaves the fold).
     for (let round = 0; round < 8; round++) {
       const result = decideDomain({
-        book, policy, facts, segments: view.signerSegments(policy.roles, policy.keys), decidedElsewhere, genesisMs: input.genesis.createdAtMs,
+        book, policy, facts, segments: view.signerSegments(policy), decidedElsewhere, genesisMs: input.genesis.createdAtMs,
         signersKnownThrough: authority || policy.roles.length === 0 ? Number.POSITIVE_INFINITY : ceiling,
         ...(authority ? { selfDetermined: policy.roles.length > 0 } : { ceiling }),
       })

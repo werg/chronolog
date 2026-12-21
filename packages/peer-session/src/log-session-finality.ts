@@ -140,7 +140,7 @@ export class SessionFinality {
       const program = policy === null ? null : this.#programFor(b.verifier.verifier, input.resolve(b.verifier.verifier, b.from))
       const context = (range: { readonly from: number }): AnchorQuorumCallContext => {
         const p = policy!
-        const segments = input.segmentsOf(p).map(s => ({ from: s.from, signers: s.signers.map(k => this.signerId(k)) }))
+        const segments = input.segmentsOf(p).map(s => ({ from: s.from, signers: s.signers.map(k => this.signerId(k)), ...(s.weights !== undefined ? { weights: s.weights } : {}) }))
         const floors = [input.floor, Number.isFinite(range.from) ? range.from - 1 : undefined].filter((x): x is number => x !== undefined)
         const floor = floors.length === 0 ? undefined : Math.max(...floors)
         return {

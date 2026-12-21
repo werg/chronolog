@@ -1,6 +1,6 @@
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
-import { AnchorBook, AnchorChains, anchorHeadsAt, anchorStatementHash, settledTailAt, validAnchorHeads, validSettledTail, committeePolicy, decideDomain as decideBook, equivocatorsOf, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
+import { AnchorBook, AnchorChains, anchorHeadsAt, anchorStatementHash, settledTailAt, validAnchorHeads, validSettledTail, committeePolicy, decideDomain as decideBook, equivocatorsOf, MAX_SETTLEMENT_WEIGHT, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, staticSignerSegments, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
 
 const logId = 'a'.repeat(64)
@@ -192,6 +192,65 @@ describe('decisions and the final cut', () => {
     expect(other.decisions.get(id(1))).toBe('undecided')
     // Undecided, it holds the cut before it (a pending fact, never a refusal)
     expect(other.finalThroughMs).toBeLessThan(10)
+  })
+
+  it('a weighted committee: keys weigh 1 or { key, weight } of at least 2, distinct, at most MAX_SETTLEMENT_WEIGHT together', () => {
+    const [k1, k2, k3, k4] = [alice, bob, carol, createLogIdentity()].map(x => x.publicKeyHex)
+    // A weight of 1 is written as the bare key; the committee tolerates floor((W - 1) / 3) of weight
+    const p = committeePolicy([{ key: k1!, weight: 4 }, { key: k2!, weight: 1 }, k3!, k4!], 'majority')
+    expect(p).toMatchObject({ signers: { keys: [{ key: k1, weight: 4 }, k2, k3, k4] }, equivocators: 2 })
+    expect(settlementPolicyProblem(p)).toBeNull()
+    const resolved = resolveSettlement(p)!
+    expect(resolved.keys).toEqual([k1, k2, k3, k4])
+    expect([...resolved.weights]).toEqual([[k1, 4], [k2, 1], [k3, 1], [k4, 1]])
+    expect(staticSignerSegments(resolved)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: [k1, k2, k3, k4].sort(), weights: [k1, k2, k3, k4].sort().map(k => (k === k1 ? 4 : 1)) }])
+    // The majority of W = 7 is 4: the heavy key alone
+    expect(quorumOf('majority', 7)).toBe(4)
+    const bad = (keys: readonly unknown[]) => settlementPolicyProblem({ signers: { keys: keys as never }, quorum: 1 })
+    for (const weight of [1, 0, -2, 2.5, '2', Number.MAX_SAFE_INTEGER + 2]) expect(bad([{ key: k1, weight }])).toEqual(expect.stringMatching(/weight of at least 2/u))
+    expect(bad([{ key: k1, weight: 2, extra: 1 }])).toEqual(expect.stringMatching(/weight of at least 2/u))
+    expect(bad([{ key: 'ab', weight: 2 }])).toEqual(expect.stringMatching(/public keys/u))
+    // The same key twice, bare and weighted, is one signer named twice
+    expect(bad([k1, { key: k1, weight: 2 }])).toEqual(expect.stringMatching(/distinct/u))
+    expect(bad([{ key: k1, weight: MAX_SETTLEMENT_WEIGHT - 1 }, k2])).toBeNull()
+    expect(bad([{ key: k1, weight: MAX_SETTLEMENT_WEIGHT }, k2])).toEqual(expect.stringMatching(/at most/u))
+    // Unweighted policies are unchanged: bare keys, each 1
+    expect(staticSignerSegments(resolveSettlement(committeePolicy([k2!, k1!], 1))!)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: [k1, k2].sort() }])
+  })
+
+  it('weighted signers: a fact is accepted at weight q, not one below it, and refused by weight, not by members; an unknown or repeated signer adds nothing', () => {
+    const dave = createLogIdentity(), erin = createLogIdentity()
+    // Dave weighs 3, alice, bob and carol 1 each: W = 6, q = 4, no equivocators, so refusing takes 6 - 4 + 1 = 3
+    const p = resolveSettlement(committeePolicy([{ key: dave.publicKeyHex, weight: 3 }, alice.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex], 4, { equivocators: 0, slackMs: 100 }))!
+    expect(refuseQuorumOf(p, 6)).toBe(3)
+    const segments = staticSignerSegments(p)
+    const book = new AnchorBook(logId, domain)
+    const [d, a, b, c, e] = [chain(dave), chain(alice), chain(bob), chain(carol), chain(erin)]
+    // Fact 1 (t=10): dave alone, listed twice, and erin, who is no signer. Fact 2 (t=20): dave and alice.
+    // Fact 3 (t=30): alice, bob and carol, three members of four but weight 3
+    for (const st of [d.next(50, [[id(1), 10], [id(2), 20]]), d.next(90, [[id(1), 10]]), d.next(200)]) book.add(st)
+    for (const st of [a.next(60, [[id(2), 20], [id(3), 30]]), a.next(210)]) book.add(st)
+    for (const st of [b.next(70, [[id(3), 30]]), b.next(220)]) book.add(st)
+    for (const st of [c.next(80, [[id(3), 30]]), c.next(230)]) book.add(st)
+    book.add(e.next(55, [[id(1), 10]]))
+    const r = decideDomain({ book, policy: p, facts: [fact(1, 10), fact(2, 20), fact(3, 30)], segments, signersKnownThrough: Number.POSITIVE_INFINITY })
+    // 3 accepting (q - 1) against alice, bob and carol's 3 vetoes: refused
+    expect(r.decisions.get(id(1))).toBe('refused')
+    // 3 + 1 = q: accepted
+    expect(r.decisions.get(id(2))).toBe('accepted')
+    // Three members accept but weigh 3 < q; dave's veto weighs the refusal quorum alone
+    expect(r.decisions.get(id(3))).toBe('refused')
+    // Alice, bob and carol (weight 3, the refusal quorum) closed their windows through 210 - 100
+    expect(r.finalThroughMs).toBe(110)
+
+    // The cut passes a time once signers weighing the refusal quorum closed its window: a light
+    // signer alone does not seal it, the heavy one does
+    const light = new AnchorBook(logId, domain)
+    light.add(chain(carol).next(300))
+    expect(decideDomain({ book: light, policy: p, facts: [], segments, signersKnownThrough: Number.POSITIVE_INFINITY }).finalThroughMs).toBeNull()
+    const heavy = new AnchorBook(logId, domain)
+    heavy.add(chain(dave).next(300))
+    expect(decideDomain({ book: heavy, policy: p, facts: [], segments, signersKnownThrough: Number.POSITIVE_INFINITY }).finalThroughMs).toBe(200)
   })
 
   it('a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was', () => {

@@ -4,11 +4,13 @@
  * A signer named by the log's settlement policy keeps one hash chain of statements per domain:
  * "at my time `atMs` I hold these entries". Each signer votes on each fact through its own chain:
  * it accepts a fact it listed no later than its first statement dated `slackMs` after the fact's
- * author time, and vetoes a fact it had not listed by then. A fact is accepted with `q` accepting
- * signers and refused (`late`) with `n - q + 1 + e` vetoing ones, `e` the equivocating signers the
- * policy tolerates: an accepting and a refusing quorum share `e + 1` signers, at least one honest, so
- * no fact is both on two replicas even when `e` signers show them different chains, and every
- * replica holding the same statements decides the same. Nothing here reads a clock.
+ * author time, and vetoes a fact it had not listed by then. Each signer weighs a positive integer
+ * (1 unless the policy weighs its key; `W` the segment's total). A fact is accepted once its
+ * accepting signers weigh `q` and refused (`late`) once its vetoing ones weigh `W - q + 1 + e`, `e`
+ * the equivocating weight the policy tolerates: an accepting and a refusing quorum share weight
+ * `e + 1`, at least one honest signer, so no fact is both on two replicas even when signers of
+ * weight `e` show them different chains, and every replica holding the same statements decides the
+ * same. Nothing here reads a clock.
  */
 import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -17,11 +19,30 @@ import { encodeKernelCbor } from '@chronolog/kernel'
 export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
 
+/**
+ * A signer key a policy names: its public key (hex), weighing 1, or `{ key, weight }` for any other
+ * positive integer weight (a weight of 1 is written as the bare key: one encoding per policy).
+ */
+export type SettlementKey = string | WeightedSigner
+
+/** A key that weighs `weight` (a positive integer) in a policy's quorums (`committeePolicy`). */
+export interface WeightedSigner {
+  readonly key: string
+  readonly weight: number
+}
+
+/**
+ * The most the keys of one policy may weigh together. Weights are JSON numbers in the genesis and
+ * the authority registers, so sums stay exact integers below 2^53 with room for the role holders,
+ * who weigh 1 each; the verifier's byte ABI carries them as u64.
+ */
+export const MAX_SETTLEMENT_WEIGHT = 2 ** 52
+
 /** Who anchors a log or domain, and how its windows close (genesis `settlement`, `DomainRecord.settlement`). */
 export type SettlementPolicy =
   | 'none'
   | {
-      readonly signers: { readonly roles?: readonly SettlementSignerRole[]; readonly keys?: readonly string[] }
+      readonly signers: { readonly roles?: readonly SettlementSignerRole[]; readonly keys?: readonly SettlementKey[] }
       readonly quorum?: SettlementQuorum
       /** How long after a fact's author time signers may still list it (the bounded rewrite window). */
       readonly slackMs?: number
@@ -30,12 +51,12 @@ export type SettlementPolicy =
       /** Facts and statements dated further ahead of a replica's clock are held until due. */
       readonly maxFutureSkewMs?: number
       /**
-       * Signers that may equivocate (show two replicas different chains) without the replicas
-       * deciding a fact differently (`equivocatorsOf`; default 0, `committeePolicy` declares
-       * `floor((n - 1) / 3)`). Each one tolerated raises the refusal quorum by one: a fact needs
-       * more vetoes to be refused, the cut needs more signers past its windows, and a fact whose
-       * votes split with fewer than `q` accepts and fewer than the refusal quorum of vetoes stays
-       * undecided for good (votes never change), holding the cut before it
+       * The weight of signers that may equivocate (show two replicas different chains) without the
+       * replicas deciding a fact differently (`equivocatorsOf`; default 0, `committeePolicy`
+       * declares `floor((W - 1) / 3)`). Each unit tolerated raises the refusal quorum by one: a fact
+       * needs more vetoing weight to be refused, the cut needs more weight past its windows, and a
+       * fact whose votes split with less than `q` accepting and less than the refusal quorum of
+       * vetoing weight stays undecided for good (votes never change), holding the cut before it
        * (docs/FINALITY.md#equivocating-signers).
        */
       readonly equivocators?: number
@@ -54,7 +75,10 @@ export function assertSettlementOptions(policy: SettlementPolicy | undefined, wh
 
 export interface ResolvedSettlement {
   readonly roles: readonly SettlementSignerRole[]
+  /** The keys the policy names (public keys, hex). */
   readonly keys: readonly string[]
+  /** Each named key's weight (a role holder not named weighs 1). */
+  readonly weights: ReadonlyMap<string, number>
   readonly quorum: SettlementQuorum
   readonly slackMs: number
   readonly intervalMs: number
@@ -82,17 +106,30 @@ export function notaryPolicy(keyHex: string, options: SettlementTimingOptions = 
 }
 
 /**
- * A fixed committee of keys with a quorum of them. It tolerates `floor((n - 1) / 3)` equivocating
- * members unless `options.equivocators` says otherwise (as a consensus engine's validators do;
- * capped at `q - 1` by `equivocatorsOf`).
+ * A fixed committee of keys with a quorum of their weight: each signer a key (weighing 1) or
+ * `{ key, weight }`, and `quorum` the weight that accepts (`'majority'`: more than half the total).
+ * It tolerates equivocating weight `floor((W - 1) / 3)` unless `options.equivocators` says otherwise
+ * (as a consensus engine's validators do; capped at `q - 1` by `equivocatorsOf`).
  */
-export function committeePolicy(keys: readonly string[], quorum: SettlementQuorum, options: SettlementTimingOptions = {}): SettlementPolicy {
+export function committeePolicy(signers: readonly SettlementKey[], quorum: SettlementQuorum, options: SettlementTimingOptions = {}): SettlementPolicy {
   assertKnownOptions(options, SETTLEMENT_TIMING_OPTIONS, 'committeePolicy')
-  return { equivocators: Math.floor((keys.length - 1) / 3), ...options, signers: { keys: [...keys] }, quorum }
+  const keys = signers.map(s => typeof s === 'string' || s?.weight !== 1 ? s : s.key)
+  const total = keys.reduce((w, s) => w + (typeof s === 'string' ? 1 : s.weight), 0)
+  return { equivocators: Math.floor((total - 1) / 3), ...options, signers: { keys }, quorum }
 }
 
 const HEX_KEY = /^[0-9a-f]{3904}$/u
 const HASH = /^[0-9a-f]{64}$/u
+
+/** A policy key's public key and weight, or null when it is neither a key nor a canonical `{ key, weight }`. */
+function settlementKeyOf(k: unknown): { readonly key: string; readonly weight: number } | null {
+  if (typeof k === 'string') return HEX_KEY.test(k) ? { key: k, weight: 1 } : null
+  if (k === null || typeof k !== 'object' || Array.isArray(k)) return null
+  const { key, weight } = k as Record<string, unknown>
+  if (Object.keys(k).some(f => f !== 'key' && f !== 'weight') || typeof key !== 'string' || !HEX_KEY.test(key)) return null
+  if (typeof weight !== 'number' || !Number.isSafeInteger(weight) || weight < 2) return null
+  return { key, weight }
+}
 
 /** Why `policy` cannot be used, or null. */
 export function settlementPolicyProblem(policy: SettlementPolicy): string | null {
@@ -101,8 +138,11 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
   const roles = policy.signers.roles ?? []
   const keys = policy.signers.keys ?? []
   if (!Array.isArray(roles) || !roles.every(r => r === 'owner' || r === 'admin')) return 'roles must be owner or admin'
-  if (!Array.isArray(keys) || !keys.every(k => typeof k === 'string' && HEX_KEY.test(k))) return 'keys must be ML-DSA-65 public keys (hex)'
-  if (new Set(keys).size !== keys.length) return 'keys must be distinct'
+  if (!Array.isArray(keys)) return 'keys must be a list'
+  const named = keys.map(settlementKeyOf)
+  if (!named.every(k => k !== null)) return 'keys must be ML-DSA-65 public keys (hex), or { key, weight } with an integer weight of at least 2'
+  if (new Set(named.map(k => k.key)).size !== keys.length) return 'keys must be distinct'
+  if (named.reduce((w, k) => w + k.weight, 0) > MAX_SETTLEMENT_WEIGHT) return `keys may weigh at most ${MAX_SETTLEMENT_WEIGHT} together`
   if (roles.length === 0 && keys.length === 0) return 'at least one signer role or key'
   const q = policy.quorum ?? 'majority'
   if (typeof q === 'number' ? !Number.isSafeInteger(q) || q < 1 : !['majority', 'all', 'any'].includes(q)) return 'quorum must be a positive integer, majority, all or any'
@@ -118,9 +158,11 @@ export function resolveSettlement(policy: SettlementPolicy | undefined): Resolve
   if (p === 'none') return null
   const problem = settlementPolicyProblem(p)
   if (problem !== null) throw new Error(`SETTLEMENT_POLICY_INVALID: ${problem}`)
+  const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!)
   return {
     roles: [...(p.signers.roles ?? [])],
-    keys: [...(p.signers.keys ?? [])],
+    keys: named.map(k => k.key),
+    weights: new Map(named.map(k => [k.key, k.weight])),
     quorum: p.quorum ?? 'majority',
     slackMs: p.slackMs ?? DEFAULT_SETTLEMENT.slackMs,
     intervalMs: p.intervalMs ?? DEFAULT_SETTLEMENT.intervalMs,
@@ -129,35 +171,35 @@ export function resolveSettlement(policy: SettlementPolicy | undefined): Resolve
   }
 }
 
-/** The accept quorum `q` among `n` signers (`refuseQuorumOf` vetoes refuse). */
-export function quorumOf(quorum: SettlementQuorum, n: number): number {
-  if (n <= 0) return 1
-  if (quorum === 'all') return n
+/** The accepting weight `q` among signers weighing `w` in all (`refuseQuorumOf` vetoes refuse). */
+export function quorumOf(quorum: SettlementQuorum, w: number): number {
+  if (w <= 0) return 1
+  if (quorum === 'all') return w
   if (quorum === 'any') return 1
-  if (quorum === 'majority') return Math.floor(n / 2) + 1
-  return Math.min(quorum, n)
+  if (quorum === 'majority') return Math.floor(w / 2) + 1
+  return Math.min(quorum, w)
 }
 
 /**
- * The equivocating signers `e` among `n` that the policy tolerates: as declared, else none (a notary
- * and the default owners-and-admins policy; `committeePolicy` declares `floor((n - 1) / 3)`). At most
- * `q - 1`, so that a fact no signer listed can still be refused. With none tolerated, one signer
- * showing two replicas different chains can have them decide a fact two ways (it is detected once
- * both chains meet, and that signer's later statements are ignored).
+ * The equivocating weight `e` among signers weighing `w` that the policy tolerates: as declared,
+ * else none (a notary and the default owners-and-admins policy; `committeePolicy` declares
+ * `floor((W - 1) / 3)`). At most `q - 1`, so that a fact no signer listed can still be refused. With
+ * none tolerated, one signer showing two replicas different chains can have them decide a fact two
+ * ways (it is detected once both chains meet, and that signer's later statements are ignored).
  */
-export function equivocatorsOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, n: number): number {
-  if (n <= 0) return 0
+export function equivocatorsOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, w: number): number {
+  if (w <= 0) return 0
   const declared = policy.equivocators ?? 0
-  return Math.max(0, Math.min(declared, quorumOf(policy.quorum, n) - 1))
+  return Math.max(0, Math.min(declared, quorumOf(policy.quorum, w) - 1))
 }
 
 /**
- * The refusal quorum among `n` signers: `n - q + 1 + e`. An accepting quorum (`q`) and a refusing
- * one share at least `e + 1` signers, so `e` equivocators cannot have two replicas decide a fact two
- * ways. It is also how many signers must be past a time's window for the cut to pass it.
+ * The refusal quorum among signers weighing `w`: `w - q + 1 + e`. An accepting quorum (`q`) and a
+ * refusing one share weight at least `e + 1`, so signers weighing `e` cannot have two replicas decide
+ * a fact two ways. It is also the weight that must be past a time's window for the cut to pass it.
  */
-export function refuseQuorumOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, n: number): number {
-  return n - quorumOf(policy.quorum, n) + 1 + equivocatorsOf(policy, n)
+export function refuseQuorumOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, w: number): number {
+  return w - quorumOf(policy.quorum, w) + 1 + equivocatorsOf(policy, w)
 }
 
 // --- Statements ---
@@ -815,8 +857,8 @@ function hiddenRefusedThrough(input: Parameters<typeof decideDomain>[0], slack: 
     for (let i = 0; i < segments.length; i++) {
       const seg = segments[i]!
       const end = i + 1 < segments.length ? segments[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
-      const n = seg.signers.length
-      const bound = n === 0 ? Number.NEGATIVE_INFINITY : seg.signers.map(s => book.vetoesThrough(s, id, slack)).sort((a, b) => b - a)[refuseQuorumOf(policy, n) - 1]!
+      const w = segmentWeight(seg)
+      const bound = w === 0 ? Number.NEGATIVE_INFINITY : weightedAt(seg, s => book.vetoesThrough(s, id, slack), refuseQuorumOf(policy, w))
       if (Math.max(bound, free) < end) { through = Math.max(bound, seg.from - 1); break }
       through = end
     }
@@ -835,6 +877,46 @@ export interface HeldFact {
 export interface SignerSegment {
   readonly from: number
   readonly signers: readonly string[]
+  /** Each signer's weight, in `signers` order (positive integers); absent, each weighs 1. */
+  readonly weights?: readonly number[]
+}
+
+/** A segment of `signers` (sorted) weighed by `weights` (a signer not in it weighs 1). */
+export function withWeights(from: number, signers: readonly string[], weights: ReadonlyMap<string, number>): SignerSegment {
+  const w = signers.map(s => weights.get(s) ?? 1)
+  return w.every(x => x === 1) ? { from, signers } : { from, signers, weights: w }
+}
+
+/** The one segment of a policy that names keys only (its signers never change). */
+export function staticSignerSegments(policy: Pick<ResolvedSettlement, 'keys' | 'weights'>): SignerSegment[] {
+  return [withWeights(Number.NEGATIVE_INFINITY, [...policy.keys].sort(), policy.weights)]
+}
+
+/** The weight of the `i`-th signer of `seg`. */
+export function signerWeight(seg: SignerSegment, i: number): number {
+  return seg.weights?.[i] ?? 1
+}
+
+/** What a segment's signers weigh together (`W`). */
+export function segmentWeight(seg: SignerSegment): number {
+  if (seg.weights === undefined) return seg.signers.length
+  let w = 0
+  for (let i = 0; i < seg.signers.length; i++) w += signerWeight(seg, i)
+  return w
+}
+
+/**
+ * The greatest value `v` such that the signers of `seg` with `valueOf(signer) >= v` weigh at least
+ * `need` (the `need`-th largest value, counted by weight); -Infinity when they never do.
+ */
+function weightedAt(seg: SignerSegment, valueOf: (signer: string) => number, need: number): number {
+  const ranked = seg.signers.map((s, i) => [valueOf(s), signerWeight(seg, i)] as const).sort((a, b) => b[0] - a[0])
+  let w = 0
+  for (const [value, weight] of ranked) {
+    w += weight
+    if (w >= need) return value
+  }
+  return Number.NEGATIVE_INFINITY
 }
 
 export type FactDecision = 'accepted' | 'refused' | 'undecided'
@@ -888,15 +970,13 @@ export function decideDomain(input: {
     for (const s of segments) { if (s.from <= t) found = s; else break }
     return found
   }
-  // Each segment's sealed bound: through which time `v` of its signers closed their windows
+  // Each segment's sealed bound: through which time signers weighing the refusal quorum closed their windows
   const sealedBound = (seg: SignerSegment): number => {
-    const n = seg.signers.length
-    if (n === 0) return Number.NEGATIVE_INFINITY
-    const v = refuseQuorumOf(policy, n)
-    const latest = seg.signers.map(s => book.latestAtMs(s)).sort((a, b) => b - a)
-    return latest[v - 1]! - slack
+    const w = segmentWeight(seg)
+    if (w === 0) return Number.NEGATIVE_INFINITY
+    return weightedAt(seg, s => book.latestAtMs(s), refuseQuorumOf(policy, w)) - slack
   }
-  // The cut condition (ii): every time up to it is sealed by `v` signers of its segment
+  // The cut condition (ii): every time up to it is sealed by signers of its segment weighing the refusal quorum
   let sealedThrough = Math.min(input.ceiling ?? Number.POSITIVE_INFINITY, input.signersKnownThrough)
   for (let i = 0; i < segments.length; i++) {
     const seg = segments[i]!
@@ -906,12 +986,13 @@ export function decideDomain(input: {
     if (bound < end) { sealedThrough = Math.min(sealedThrough, Math.max(bound, seg.from - 1)); break }
   }
 
+  // The weight accepting and vetoing: each signer of the segment counts once, with its weight
   const tally = (seg: SignerSegment, aliases: readonly string[], t: number) => {
     let accepts = 0, vetoes = 0
-    for (const s of seg.signers) {
-      const vote = book.vote(s, aliases, t, slack)
-      if (vote === 'accept') accepts++
-      else if (vote === 'veto') vetoes++
+    for (let i = 0; i < seg.signers.length; i++) {
+      const vote = book.vote(seg.signers[i]!, aliases, t, slack)
+      if (vote === 'accept') accepts += signerWeight(seg, i)
+      else if (vote === 'veto') vetoes += signerWeight(seg, i)
     }
     return { accepts, vetoes }
   }
@@ -925,10 +1006,10 @@ export function decideDomain(input: {
     const seg = segmentAt(f.t)
     const determined = seg !== null && (!input.selfDetermined || (prefixDecided && f.t - 1 <= sealedThrough))
     if (determined) {
-      const n = seg.signers.length
+      const w = segmentWeight(seg)
       const { accepts, vetoes } = tally(seg, f.aliases, f.t)
-      if (n > 0 && accepts >= quorumOf(policy.quorum, n)) decision = 'accepted'
-      else if (n > 0 && vetoes >= refuseQuorumOf(policy, n)) decision = 'refused'
+      if (w > 0 && accepts >= quorumOf(policy.quorum, w)) decision = 'accepted'
+      else if (w > 0 && vetoes >= refuseQuorumOf(policy, w)) decision = 'refused'
     }
     decisions.set(f.id, decision)
     if (decision === 'undecided') {
@@ -952,7 +1033,7 @@ export function decideDomain(input: {
       if (input.floor !== undefined && t <= input.floor) continue
       if (beforeGenesis(t)) continue
       const seg = segmentAt(t)
-      if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue
+      if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, segmentWeight(seg))) continue
       cut = Math.min(cut, t - 1)
     }
   }

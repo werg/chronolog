@@ -10,8 +10,8 @@
   {
     "id": "finality-refusal-without-quorum",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "else if (n > 0 && vetoes >= refuseQuorumOf(policy, n)) decision = 'refused'",
-    "replace": "else if (n > 0 && vetoes >= 1) decision = 'refused'",
+    "find": "else if (w > 0 && vetoes >= refuseQuorumOf(policy, w)) decision = 'refused'",
+    "replace": "else if (w > 0 && vetoes >= 1) decision = 'refused'",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a majority accepts, a majority refuses, and the cut stops before an undecided fact"
   },
@@ -26,7 +26,7 @@
   {
     "id": "finality-refused-listing-holds-cut",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, seg.signers.length)) continue",
+    "find": "if (seg !== null && seg.signers.length > 0 && tally(seg, [id], t).vetoes >= refuseQuorumOf(policy, segmentWeight(seg))) continue",
     "replace": "",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was"
@@ -42,8 +42,8 @@
   {
     "id": "finality-refusal-ignores-equivocators",
     "source": "packages/peer-session/src/log-anchors.ts",
-    "find": "return n - quorumOf(policy.quorum, n) + 1 + equivocatorsOf(policy, n)",
-    "replace": "return n - quorumOf(policy.quorum, n) + 1",
+    "find": "return w - quorumOf(policy.quorum, w) + 1 + equivocatorsOf(policy, w)",
+    "replace": "return w - quorumOf(policy.quorum, w) + 1",
     "suite": "packages/peer-session/src/log-anchors.test.ts",
     "test": "one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided"
   },
@@ -486,5 +486,69 @@
     "replace": ") continue",
     "suite": "packages/peer-session/src/log-checkpoint.test.ts",
     "test": "a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running"
+  },
+  {
+    "id": "finality-weight-accepts-by-member",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (vote === 'accept') accepts += signerWeight(seg, i)",
+    "replace": "if (vote === 'accept') accepts += 1",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "weighted signers: a fact is accepted at weight q, not one below it, and refused by weight, not by members; an unknown or repeated signer adds nothing"
+  },
+  {
+    "id": "finality-weight-vetoes-by-member",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "else if (vote === 'veto') vetoes += signerWeight(seg, i)",
+    "replace": "else if (vote === 'veto') vetoes += 1",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "weighted signers: a fact is accepted at weight q, not one below it, and refused by weight, not by members; an unknown or repeated signer adds nothing"
+  },
+  {
+    "id": "finality-weight-seal-by-member",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "return weightedAt(seg, s => book.latestAtMs(s), refuseQuorumOf(policy, w)) - slack",
+    "replace": "return weightedAt(seg, s => book.latestAtMs(s), refuseQuorumOf(policy, seg.signers.length)) - slack",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "weighted signers: a fact is accepted at weight q, not one below it, and refused by weight, not by members; an unknown or repeated signer adds nothing"
+  },
+  {
+    "id": "finality-weight-one-not-canonical",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (typeof weight !== 'number' || !Number.isSafeInteger(weight) || weight < 2) return null",
+    "replace": "if (typeof weight !== 'number' || !Number.isSafeInteger(weight) || weight < 1) return null",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a weighted committee: keys weigh 1 or { key, weight } of at least 2, distinct, at most MAX_SETTLEMENT_WEIGHT together"
+  },
+  {
+    "id": "finality-weight-sum-unbounded",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "if (named.reduce((w, k) => w + k.weight, 0) > MAX_SETTLEMENT_WEIGHT) return",
+    "replace": "if (false) return",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a weighted committee: keys weigh 1 or { key, weight } of at least 2, distinct, at most MAX_SETTLEMENT_WEIGHT together"
+  },
+  {
+    "id": "finality-committee-equivocators-by-member",
+    "source": "packages/peer-session/src/log-anchors.ts",
+    "find": "return { equivocators: Math.floor((total - 1) / 3), ...options, signers: { keys }, quorum }",
+    "replace": "return { equivocators: Math.floor((keys.length - 1) / 3), ...options, signers: { keys }, quorum }",
+    "suite": "packages/peer-session/src/log-anchors.test.ts",
+    "test": "a weighted committee: keys weigh 1 or { key, weight } of at least 2, distinct, at most MAX_SETTLEMENT_WEIGHT together"
+  },
+  {
+    "id": "finality-session-drops-weights",
+    "source": "packages/peer-session/src/log-session-finality.ts",
+    "find": ", ...(s.weights !== undefined ? { weights: s.weights } : {}) }))",
+    "replace": " }))",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "a weighted committee: the heavy member alone accepts and seals, and its veto refuses what the two light members of three accepted"
+  },
+  {
+    "id": "finality-release-track-counts-weighted",
+    "source": "packages/peer-session/src/release-track.ts",
+    "find": "&& rawPolicy.signers.keys.every(k => typeof k === 'string')",
+    "replace": "",
+    "suite": "packages/peer-session/src/release-track.test.ts",
+    "test": "derives a channel quorum by count from a key committee only: a weighted committee goes to the creator, as a roles-only policy does"
   }
 ]

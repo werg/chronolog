@@ -10,7 +10,7 @@ import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_PO
 import { checkPullProgress, compareAuthored, entryFactId, foldLogAuthority, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
 import { GUEST_QUOTA_CODE, guestQuotaExcluded, guestQuotaItem, guestQuotaLookBackMs, guestQuotaWindow, type GuestQuotaItem } from './log-guest-quota.js'
 import { registerCheckpointTopicPage, type GuestQuotaCarried } from './log-session-checkpoint-format.js'
-import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
@@ -6068,7 +6068,7 @@ export class LogSession {
     const result = this.#verifiers.decide(domain, {
       resolve: (name, position) => this.#resolveRegistry(name, position),
       bindings, isAuthority: false, authorityFinal, held: facts, seed: () => book.evidence(),
-      segmentsOf: policy => view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }],
+      segmentsOf: policy => view?.signerSegments(policy) ?? staticSignerSegments(policy),
       ...(base ? { floor: base.throughMs } : {}),
       ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       ...(decidedHere !== null ? { excluded: decidedHere } : {}),
@@ -6533,7 +6533,7 @@ export class LogSession {
       const trial = this.#verifiers.decide(AUTHORITY_DOMAIN, {
         resolve: (name, position) => this.#resolveRegistry(name, position),
         bindings, isAuthority: true, authorityFinal: Number.POSITIVE_INFINITY, held: facts, seed: () => book.evidence(),
-        segmentsOf: policy => view.signerSegments(policy.roles, policy.keys), commit: false,
+        segmentsOf: policy => view.signerSegments(policy), commit: false,
         ...(base ? { floor: base.throughMs } : {}),
         ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       })
@@ -6589,7 +6589,7 @@ export class LogSession {
     const policy = this.#settlement(domain)
     const decided = this.#decisions.get(domain)
     const view = this.#authorityView
-    const segments = policy === null ? [] : view?.signerSegments(policy.roles, policy.keys) ?? [{ from: Number.NEGATIVE_INFINITY, signers: [...policy.keys] }]
+    const segments = policy === null ? [] : view?.signerSegments(policy) ?? staticSignerSegments(policy)
     const at = (decided?.finalThroughMs ?? Number.NEGATIVE_INFINITY) + 1
     let signers: readonly string[] = []
     for (const s of segments) if (s.from <= at) signers = s.signers
@@ -6747,7 +6747,7 @@ export class LogSession {
     const me = this.identity.publicKeyHex
     if (policy.keys.includes(me)) return true
     if (policy.roles.length === 0 || this.#authorityView === null) return false
-    const segments = this.#authorityView.signerSegments(policy.roles, policy.keys)
+    const segments = this.#authorityView.signerSegments(policy)
     return segments.at(-1)!.signers.includes(me)
   }
 

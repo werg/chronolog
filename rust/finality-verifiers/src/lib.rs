@@ -46,12 +46,15 @@
 //! `i64 atMs, u32 c, covers`. The runtime links statements and finds forks (`AnchorBook`); a
 //! statement extends a chain only at its next seq, and a fork only moves earlier.
 //!
-//! Context: `u8 quorumKind (0 number, 1 majority, 2 all, 3 any), u32 quorum, u32 equivocators
-//! (u32::MAX: none declared), i64 slackMs, i64 signersKnownThrough, u8 selfDetermined, i64 floor
-//! (i64::MIN: none), i64 genesisMs (i64::MIN: none), u32 s, s * (i64 from, u32 n, [32] * n signers)`.
+//! Context: `u8 quorumKind (0 number, 1 majority, 2 all, 3 any), u64 quorum, u64 equivocators
+//! (u64::MAX: none declared), i64 slackMs, i64 signersKnownThrough, u8 selfDetermined, i64 floor
+//! (i64::MIN: none), i64 genesisMs (i64::MIN: none), u32 s, s * (i64 from, u32 n, n * ([32] signer,
+//! u64 weight))`. A weight is positive, and a segment's weights sum below 2^64.
 //!
-//! Rules (docs/FINALITY.md, `decideDomain`): accept with `q` accepting signers; refuse with
-//! `n - q + 1 + e` vetoes, `e` the declared equivocators capped at `q - 1`; a fact dated before the
+//! Rules (docs/FINALITY.md, `decideDomain`): with `W` the weight of the fact's segment, accept once
+//! the accepting signers weigh `q`; refuse once the vetoing ones weigh `W - q + 1 + e`, `e` the
+//! declared equivocating weight capped at `q - 1`; the cut passes a time once signers weighing the
+//! refusal quorum closed its window; a fact dated before the
 //! genesis is refused (`before_genesis`) whatever its votes. The cut blocks on held facts not
 //! decided and on listed entries not held and not refused (an entry listed with a hidden time:
 //! past the times at which it is refused whatever its time), never passes the ceiling, where the
@@ -115,6 +118,10 @@ impl<'a> Reader<'a> {
     fn u32(&mut self) -> u32 {
         let b = self.take(4);
         u32::from_le_bytes([b[0], b[1], b[2], b[3]])
+    }
+    fn u64(&mut self) -> u64 {
+        let b = self.take(8);
+        u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]])
     }
     fn i64(&mut self) -> i64 {
         let b = self.take(8);
@@ -487,7 +494,7 @@ impl AnchorState {
 // --- anchor-quorum: context and decision ---
 
 pub enum Quorum {
-    Number(u32),
+    Number(u64),
     Majority,
     All,
     Any,
@@ -496,12 +503,16 @@ pub enum Quorum {
 pub struct Segment {
     pub from: i64,
     pub signers: Vec<Id>,
+    /// Each signer's weight, in `signers` order.
+    pub weights: Vec<u64>,
+    /// What the signers weigh together (`W`).
+    pub total: u64,
 }
 
 pub struct AnchorContext {
     pub quorum: Quorum,
-    /// Declared tolerated equivocators (None: none declared).
-    pub equivocators: Option<u32>,
+    /// Declared tolerated equivocating weight (None: none declared).
+    pub equivocators: Option<u64>,
     pub slack: i64,
     pub known_through: i64,
     pub self_determined: bool,
@@ -514,7 +525,7 @@ impl AnchorContext {
     pub fn parse(bytes: &[u8]) -> Self {
         let mut r = Reader::new(bytes);
         let kind = r.u8();
-        let number = r.u32();
+        let number = r.u64();
         let quorum = match kind {
             0 if number >= 1 => Quorum::Number(number),
             1 => Quorum::Majority,
@@ -522,7 +533,7 @@ impl AnchorContext {
             3 => Quorum::Any,
             _ => trap(),
         };
-        let equivocators = r.u32();
+        let equivocators = r.u64();
         let slack = r.i64();
         let known_through = r.i64();
         let self_determined = match r.u8() {
@@ -536,17 +547,28 @@ impl AnchorContext {
         let mut segments = Vec::with_capacity(s);
         for _ in 0..s {
             let from = r.i64();
-            let n = r.count(32);
+            let n = r.count(40);
             let mut signers = Vec::with_capacity(n);
+            let mut weights = Vec::with_capacity(n);
+            let mut total = 0u64;
             for _ in 0..n {
                 signers.push(r.id());
+                let weight = r.u64();
+                if weight == 0 {
+                    trap()
+                }
+                total = match total.checked_add(weight) {
+                    Some(t) => t,
+                    None => trap(),
+                };
+                weights.push(weight);
             }
-            segments.push(Segment { from, signers });
+            segments.push(Segment { from, signers, weights, total });
         }
         r.done();
         AnchorContext {
             quorum,
-            equivocators: if equivocators == u32::MAX { None } else { Some(equivocators) },
+            equivocators: if equivocators == u64::MAX { None } else { Some(equivocators) },
             slack,
             known_through,
             self_determined,
@@ -556,30 +578,31 @@ impl AnchorContext {
         }
     }
 
-    fn quorum_of(&self, n: usize) -> usize {
-        if n == 0 {
+    /// `quorumOf`: the accepting weight among signers weighing `w`.
+    fn quorum_of(&self, w: u64) -> u64 {
+        if w == 0 {
             return 1;
         }
         match self.quorum {
-            Quorum::All => n,
+            Quorum::All => w,
             Quorum::Any => 1,
-            Quorum::Majority => n / 2 + 1,
-            Quorum::Number(q) => core::cmp::min(q as usize, n),
+            Quorum::Majority => w / 2 + 1,
+            Quorum::Number(q) => core::cmp::min(q, w),
         }
     }
 
     /// `equivocatorsOf`: as declared, at most `q - 1`.
-    fn equivocators_of(&self, n: usize) -> usize {
-        if n == 0 {
+    fn equivocators_of(&self, w: u64) -> u64 {
+        if w == 0 {
             return 0;
         }
-        let declared = self.equivocators.unwrap_or(0) as usize;
-        core::cmp::min(declared, self.quorum_of(n) - 1)
+        let declared = self.equivocators.unwrap_or(0);
+        core::cmp::min(declared, self.quorum_of(w) - 1)
     }
 
-    /// `refuseQuorumOf`: `n - q + 1 + e`.
-    pub fn refuse_quorum_of(&self, n: usize) -> usize {
-        n + 1 + self.equivocators_of(n) - self.quorum_of(n)
+    /// `refuseQuorumOf`: `w - q + 1 + e` (at most `w`, as `e < q`).
+    pub fn refuse_quorum_of(&self, w: u64) -> u64 {
+        w - self.quorum_of(w) + 1 + self.equivocators_of(w)
     }
 
     fn before_genesis(&self, t: i64) -> bool {
@@ -602,9 +625,19 @@ impl AnchorContext {
     }
 }
 
-fn desc_at(mut values: Vec<i64>, k: usize) -> i64 {
-    values.sort_unstable_by(|a, b| b.cmp(a));
-    values[k - 1]
+/// `weightedAt`: the greatest value `v` such that the signers whose value is at least `v` weigh
+/// at least `need` (i64::MIN when they never do).
+fn weighted_at(seg: &Segment, value_of: impl Fn(&Id) -> i64, need: u64) -> i64 {
+    let mut ranked: Vec<(i64, u64)> = seg.signers.iter().zip(seg.weights.iter()).map(|(s, w)| (value_of(s), *w)).collect();
+    ranked.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+    let mut w = 0u64;
+    for (value, weight) in ranked {
+        w += weight;
+        if w >= need {
+            return value;
+        }
+    }
+    NEG
 }
 
 /// `hiddenRefusedThrough`: through which time an entry listed with a hidden time is refused
@@ -619,11 +652,10 @@ fn hidden_refused_through(state: &AnchorState, ctx: &AnchorContext, id: &Id) -> 
     let mut through = NEG;
     for (i, seg) in ctx.segments.iter().enumerate() {
         let end = if i + 1 < ctx.segments.len() { sub(ctx.segments[i + 1].from, 1) } else { POS };
-        let n = seg.signers.len();
-        let bound = if n == 0 {
+        let bound = if seg.total == 0 {
             NEG
         } else {
-            desc_at(seg.signers.iter().map(|s| state.vetoes_through(s, id, ctx.slack)).collect(), ctx.refuse_quorum_of(n))
+            weighted_at(seg, |s| state.vetoes_through(s, id, ctx.slack), ctx.refuse_quorum_of(seg.total))
         };
         if core::cmp::max(bound, free) < end {
             through = core::cmp::max(bound, sub(seg.from, 1));
@@ -642,11 +674,10 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
     let mut facts: Vec<&HeldFact> = held_in.iter().filter(|f| proposal.contains(&f.id)).collect();
     facts.sort_unstable_by(|a, b| a.t.cmp(&b.t).then_with(|| a.id.cmp(&b.id)));
     let sealed_bound = |seg: &Segment| -> i64 {
-        let n = seg.signers.len();
-        if n == 0 {
+        if seg.total == 0 {
             return NEG;
         }
-        sub(desc_at(seg.signers.iter().map(|s| state.latest(s)).collect(), ctx.refuse_quorum_of(n)), slack)
+        sub(weighted_at(seg, |s| state.latest(s), ctx.refuse_quorum_of(seg.total)), slack)
     };
     let mut sealed = core::cmp::min(ceiling, ctx.known_through);
     for (i, seg) in ctx.segments.iter().enumerate() {
@@ -660,12 +691,13 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
             break;
         }
     }
-    let tally = |seg: &Segment, aliases: &[Id], t: i64| -> (usize, usize) {
-        let (mut accepts, mut vetoes) = (0usize, 0usize);
-        for s in seg.signers.iter() {
+    // The weight accepting and vetoing: each signer of the segment counts once, with its weight
+    let tally = |seg: &Segment, aliases: &[Id], t: i64| -> (u64, u64) {
+        let (mut accepts, mut vetoes) = (0u64, 0u64);
+        for (s, w) in seg.signers.iter().zip(seg.weights.iter()) {
             match state.vote(s, aliases, t, slack) {
-                1 => accepts += 1,
-                -1 => vetoes += 1,
+                1 => accepts += w,
+                -1 => vetoes += w,
                 _ => {}
             }
         }
@@ -686,11 +718,11 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
         let seg = ctx.segment_at(f.t);
         if let Some(seg) = seg {
             if !ctx.self_determined || (prefix_decided && sub(f.t, 1) <= sealed) {
-                let n = seg.signers.len();
+                let w = seg.total;
                 let (accepts, vetoes) = tally(seg, &f.aliases, f.t);
-                if n > 0 && accepts >= ctx.quorum_of(n) {
+                if w > 0 && accepts >= ctx.quorum_of(w) {
                     decision = 1
-                } else if n > 0 && vetoes >= ctx.refuse_quorum_of(n) {
+                } else if w > 0 && vetoes >= ctx.refuse_quorum_of(w) {
                     decision = 2
                 }
             }
@@ -743,8 +775,7 @@ pub fn decide(state: &AnchorState, ctx: &AnchorContext, ceiling: i64, held_in: &
                 continue;
             }
             if let Some(seg) = ctx.segment_at(t) {
-                let n = seg.signers.len();
-                if n > 0 && tally(seg, core::slice::from_ref(id), t).1 >= ctx.refuse_quorum_of(n) {
+                if seg.total > 0 && tally(seg, core::slice::from_ref(id), t).1 >= ctx.refuse_quorum_of(seg.total) {
                     continue;
                 }
             }

@@ -28,6 +28,7 @@ import {
   type ImportProofBundle,
   type ReleaseChannelEntry,
 } from './index.js'
+import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { ContentAddressedStore } from '@chronolog/records'
 
 const jsonBytes = (v: unknown) => utf8(JSON.stringify(v))
@@ -398,6 +399,16 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     }))
     expect(dupAct.ok).toBe(true)
     if (dupAct.ok) expect(dupAct.deduplicated).toBe(true)
+  })
+
+  it('derives a channel quorum by count from a key committee only: a weighted committee goes to the creator, as a roles-only policy does', () => {
+    const [owner, m1, m2, m3] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    const genesis = (keys: readonly unknown[]) => ({ creatorPublicKeyHex: owner.publicKeyHex, settlement: { signers: { keys }, quorum: 2 } })
+    const keys = [m1, m2, m3].map(m => m.publicKeyHex)
+    expect(deriveInitialQuorumFromGenesis(genesis(keys), 'channel/main')).toEqual({ authoritySeq: 0, signers: [...keys].sort(), threshold: 2 })
+    // One key weighs 3: two of three by count is not this committee's quorum
+    expect(deriveInitialQuorumFromGenesis(genesis([{ key: keys[0], weight: 3 }, keys[1], keys[2]]), 'channel/main'))
+      .toEqual({ authoritySeq: 0, signers: [owner.publicKeyHex], threshold: 1 })
   })
 
   it('enforces private-channel confidentiality boundary and schema-safe migration / rollback decisions', () => {

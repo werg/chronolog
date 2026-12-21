@@ -90,11 +90,21 @@ The upstream v3 header carries notary fields (`notaryClaim`, `authorityThroughMs
 
 | Piece | Verdict | Notes |
 | :-- | :-- | :-- |
-| Weighted u64 committee | redesign as an anchor policy | `committeePolicy` takes `{ key, weight }` signers. `decideDomain` accepts a fact once the weight of its accepting signers reaches `q`, and refuses it once the vetoing weight reaches `RefuseAt`, with `q + RefuseAt > W + f` for `f` the equivocating weight tolerated. Refusing at `W - q` alone is unsafe under one equivocating signer (TLC, chronolog-ledger 1f21272). The cut blocks only on unrefused facts not yet held, and ratchets: a refused fact that is listed late and not held never moves it backwards. Validation: positive u64 weights, `W < 2^64`, distinct keys. TLA+ `AnchorFinality` gets weights (the `[4,1,1,1]` case), with mutations for a non-intersecting quorum and for counting vetoes by members instead of weight. Native test: none, because no Rust engine is involved. |
+| Weighted u64 committee | redesign as an anchor policy (**done**, see below) | `committeePolicy` takes `{ key, weight }` signers. `decideDomain` accepts a fact once the weight of its accepting signers reaches `q`, and refuses it once the vetoing weight reaches `RefuseAt`, with `q + RefuseAt > W + f` for `f` the equivocating weight tolerated. Refusing at `W - q` alone is unsafe under one equivocating signer (TLC, chronolog-ledger 1f21272). The cut blocks only on unrefused facts not yet held, and ratchets: a refused fact that is listed late and not held never moves it backwards. Validation: positive u64 weights, `W < 2^64`, distinct keys. TLA+ `AnchorFinality` gets weights (the `[4,1,1,1]` case), with mutations for a non-intersecting quorum and for counting vetoes by members instead of weight. Native test: none, because no Rust engine is involved. |
 | Binary CBOR `SettlementQC` (bitmap plus signatures over one preimage) | refuse in this form | Committee anchor signers each sign their own hash-chained statement, so there is no single preimage to co-sign. A portable proof that a fact is final is the set of anchor statements that decide it. If wanted, it can be a CBOR "finality certificate" (`chronolog-anchor-cert/v1`: roster hash plus the deciding statements). Owner decision (question 5). |
 | `settlement-cbor-rpc.ts`, the `application/cbor` endpoint | refuse | A parallel server RPC. Anchors travel over the existing peer and fact paths. |
 | Weighted Malachite in `protocols/` (`bft.rs`, `bft_wire.rs`) and `consensus-driver.ts` | redesign | The Malachite core becomes a settled-sequence driver (owner decision 1). `consensus-driver.ts` is deleted. |
 | `DomainSettlementTracker` weights and `applyCertifiedStatement` | refuse | The tracker has no runtime caller. |
+
+Landed on main (2026-12-21): the weights live in the one `anchor-quorum` verifier, not a separate
+`weighted-anchors` program. A policy key is a key (weight 1) or `{ key, weight }` (at least 2, so
+each policy has one encoding), `quorum` and `equivocators` are weights, and `decideDomain`, its
+pinned Rust program and the finality certificate's binding all count weight
+([FINALITY.md](FINALITY.md#weighted-signers)). Weights are JSON numbers in the genesis and the
+authority registers, so the keys of one policy weigh at most 2^52 together (inside the u64 the
+verifier's byte ABI carries). The `[4,1,1,1]` case is checked in its three-signer form: TLA+
+`VerifierFinality` runs the anchor-quorum instance with equal weights and with signer 1 weighing 2,
+and refutes a refusal quorum without the tolerated equivocators and one counted in members.
 
 ### 74b51f4c PR-D1
 

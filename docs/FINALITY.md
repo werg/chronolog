@@ -143,13 +143,17 @@ For a signer `s` and a fact `f` with author time `t`:
 A vote never changes once cast. Statements only extend a chain, and a fact is listed or not at each
 position.
 
-Let `S(t)` be the signers for time `t` (see [Policies](#policies)), `n = |S(t)|` and `q` the quorum.
-`f` is **accepted** when at least `q` signers of `S(t)` accept it, and **refused** (`late`) when at least
-`v = n - q + 1 + e` veto it, where `e` is the number of equivocating signers the policy tolerates
-(see [Equivocating signers](#equivocating-signers)). Since `q + v > n + e`, an accepting and a refusing
-quorum share at least `e + 1` signers, so no fact can be both, even on two replicas that `e` signers
-showed different chains. Each decision is a function of the signed statements, so it is the same on
-every replica that holds them, and it never changes.
+Let `S(t)` be the signers for time `t` (see [Policies](#policies)). Each signer has a weight: a
+positive integer, 1 unless the policy weighs its key (see [Weighted signers](#weighted-signers)).
+Let `n` be the weight of `S(t)` (its size when every weight is 1) and `q` the quorum, a weight.
+`f` is **accepted** when signers of `S(t)` weighing at least `q` accept it, and **refused** (`late`)
+when signers weighing at least `v = n - q + 1 + e` veto it, where `e` is the equivocating weight the
+policy tolerates (see [Equivocating signers](#equivocating-signers)). Since `q + v > n + e`, an
+accepting and a refusing quorum share signers weighing at least `e + 1`, so no fact can be both, even
+on two replicas that signers weighing `e` showed different chains. Each decision is a function of the
+signed statements, so it is the same on every replica that holds them, and it never changes. Each
+signer counts once, however many of its statements list a fact; a key outside `S(t)` counts for
+nothing.
 
 A fact authored before the genesis (`authorTime < genesis.createdAtMs`, a missing time counting as 0)
 is **refused** (`before_genesis`) with no vote at all: it is no fact of this log, every replica
@@ -186,7 +190,7 @@ equivocator could have one replica accept a fact (it listed it in time there) an
 | --- | --- |
 | `notaryPolicy(key)` | 0. One signer: equivocating would only fork its own chain |
 | default (owners and admins) | 0. The signers are the log's own admin devices, which can already change its authority |
-| `committeePolicy(keys, q)` | `floor((n - 1) / 3)`, as for a consensus engine's validators |
+| `committeePolicy(signers, q)` | `floor((n - 1) / 3)` of its weight `n`, as for a consensus engine's validators |
 | any policy | `equivocators: e`, capped at `q - 1` so that a fact no signer listed can still be refused |
 
 **The liveness cost.** Refusal takes `e` more vetoes, and the cut takes `e` more signers past each
@@ -341,12 +345,13 @@ authority domain and of every domain that names none of its own (`DomainOptions.
 type SettlementPolicy =
   | 'none'
   | {
-      readonly signers: { readonly roles?: readonly ('owner' | 'admin')[]; readonly keys?: readonly string[] }
-      readonly quorum?: number | 'majority' | 'all' | 'any'   // default 'majority' (floor(n/2) + 1)
+      // A key weighs 1; { key, weight } any other positive integer (at least 2)
+      readonly signers: { readonly roles?: readonly ('owner' | 'admin')[]; readonly keys?: readonly (string | { key: string; weight: number })[] }
+      readonly quorum?: number | 'majority' | 'all' | 'any'   // a weight; default 'majority' (floor(n/2) + 1)
       readonly slackMs?: number                               // default 600_000
       readonly intervalMs?: number                            // default 60_000
       readonly maxFutureSkewMs?: number                       // default 60_000
-      readonly equivocators?: number                          // default 0 (committeePolicy: floor((n - 1) / 3))
+      readonly equivocators?: number                          // a weight; default 0 (committeePolicy: floor((n - 1) / 3))
     }
 ```
 
@@ -354,7 +359,7 @@ type SettlementPolicy =
 | --- | --- | --- |
 | default | `{ roles: ['owner', 'admin'] }`, majority | The log's admin devices anchor it. No server is needed |
 | `notaryPolicy(key)` | `{ keys: [key] }`, quorum 1 | One key anchors, typically a service's. It keeps sparsely populated logs bounded |
-| `committeePolicy(keys, q)` | `{ keys }`, quorum `q` | A fixed committee, for example the validators of a consensus engine |
+| `committeePolicy(signers, q)` | `{ keys }`, quorum `q` (a weight) | A fixed committee, for example the validators of a consensus engine, each a key or `{ key, weight }` |
 | mixed | `{ roles: ['owner', 'admin'], keys: [service] }` | Admins and a service. With a majority quorum, neither can decide alone once there are two admins |
 | `'none'` | none | Eventual consistency only. Nothing is ever final, and backdating is unbounded |
 
@@ -363,6 +368,23 @@ the authority state just before `t`. The authority domain is decided in time ord
 at `t` is decided with `S(t)` from the accepted authority facts before it. Signer sets therefore
 change as admins are admitted and removed, and every replica derives the same set for every `t` up to
 the authority domain's final cut. A numeric quorum larger than `n` is capped at `n`.
+
+### Weighted signers
+
+A policy may weigh its keys: `committeePolicy([{ key: a, weight: 4 }, b, c, d], q)` names four
+signers of total weight 7, as a consensus engine's validators with voting power would. Every rule
+above counts weight: `q` accepting weight accepts, `v = n - q + 1 + e` vetoing weight refuses, and the
+cut passes a time once signers weighing `v` closed its window. With `q = 5` and `e = 1` here, `a`
+and any one other signer accept, `a` alone refuses (`v = 4`), and three light signers can do neither.
+Counted in members, the three light signers (three of four) could refuse a fact that `a` and an
+equivocating light signer accepted on another replica.
+
+- A weight is a positive integer. A weight of 1 is written as the bare key, so each policy has one
+  encoding (`committeePolicy` writes it so). A role holder the policy does not name weighs 1.
+- Keys are distinct and weigh at most `MAX_SETTLEMENT_WEIGHT` (2^52) together: weights are JSON
+  numbers in the genesis and the authority registers, and the sums stay exact. The verifier's byte
+  ABI carries weights and quorums as u64.
+- `committeePolicy` tolerates `floor((n - 1) / 3)` of equivocating weight unless told otherwise.
 
 A key listed in the policy needs no membership. It only signs statements. The genesis names no
 notary key. A service that offers anchoring publishes its key (`LogService.info().anchorKeyHex`),
@@ -685,22 +707,24 @@ frontier digest.
   `AnchorFinality.tla`, whole), a refinement check. It models signers' chains, facts with author
   times, delivery in any order to a replica and late injection. One signer equivocates (`Byz`,
   tolerated with `E = 1`): the replica sees one chain of it, and any other replica may see that
-  signer vote either way. The replica evaluates the verifier on each delivery through the guard.
+  signer vote either way. The signers weigh 1 each, or the first weighs 2 (the three-signer case of
+  a committee such as `[4,1,1,1]` whose heavy signer is a quorum alone); both are checked. The replica evaluates the verifier on each delivery through the guard.
   Decisions agree with what any other replica may decide, final prefixes never change and are held,
   a fact injected after `v` signers passed its window is accepted nowhere, no fact is both accepted
   and refused, and the cut never moves back (`CutMonotone`). The guard never drops the proposal and
   the record is the replica's view (`RecordIsView`).
   - Named mutations of the anchor-quorum instance: coverage counted after the deadline, refusal with
-    fewer than `v` vetoes, a refusal quorum without the tolerated equivocators (`DecisionAgreement`),
-    a final cut past an undecided fact, a cut sealed by fewer than `v` signers, a refused fact's late
+    less than `v` of vetoing weight, a refusal quorum without the tolerated equivocators, a refusal
+    quorum counted in signers instead of weight (`DecisionAgreement`), a final cut past an undecided
+    fact, a cut sealed by less than weight `v`, a refused fact's late
     listing holding the cut (`CutMonotone`), and an evaluation that applies no acceptance
     (`RecordIsView`).
   - Named mutations of the guard: a cut moving back or passing the authority cut, an accepted fact
     refused, a fact not held decided, the old binding deciding past a rotation not final yet, and a
     rotation applied ahead of the authority cut.
   - Bound: the `aq` mode checks one replica against what the chains allow elsewhere with 1 fact,
-    3 signers and quorum 2 (2 facts would exceed the checker's state bound); at least 100,000
-    states. `before_genesis` is a function of the fact alone and adds no transition.
+    3 signers and quorum 2 (2 facts would exceed the checker's state bound), under both weightings;
+    226,620 states. `before_genesis` is a function of the fact alone and adds no transition.
   - `PeerFactDelivery.tla` has no notary or watermark: peers carry facts and statements, and a
     member's final cut comes from the statements it holds.
   - [`GuestQuota.tla`](../specs/tla/GuestQuota.tla) models guest limits with the service as signer:
