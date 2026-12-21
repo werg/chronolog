@@ -16,7 +16,7 @@ import {
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
-import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
+import { CAS_COMPRESSED_MAX_PLAIN_BYTES, CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -338,14 +338,17 @@ export async function plainCasTransferBodies(
   items: readonly { readonly hash: string; readonly body: Uint8Array }[], maxPlainBytes: number,
   budget: { inflated: number; readonly max?: number } = { inflated: 0 },
 ): Promise<Uint8Array[]> {
-  const plains = items.map(({ body }) => {
-    if (!isCompressedCasBody(body)) return null
-    let plain: Uint8Array
-    try { plain = decodeCasBody(body, maxPlainBytes) } catch { return null }
-    budget.inflated += plain.byteLength
+  // Each frame's declared length counts against the budget before anything inflates
+  for (const { body } of items) {
+    const declared = compressedCasBodyPlainLength(body)
+    if (declared === null || declared > Math.min(maxPlainBytes, CAS_COMPRESSED_MAX_PLAIN_BYTES)) continue
+    budget.inflated += declared
     if (budget.inflated > (budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES)) throw new Error('CAS_TRANSFER_TOO_LARGE')
-    return plain
-  })
+  }
+  const plains = await Promise.all(items.map(async ({ body }) => {
+    if (!isCompressedCasBody(body)) return null
+    try { return await decodeCasBodyAsync(body, maxPlainBytes) } catch { return null }
+  }))
   // Every candidate encoding at once: a plain body, and what a frame inflates to
   await hashCasNodes(items.map(({ body }, index) => plains[index] ?? body))
   return items.map(({ hash, body }, index) => {
@@ -606,17 +609,29 @@ export class ContentAddressedStore {
    * hash differs (`CAS_CORRUPT`); callers still verify the hash of what this returns.
    */
   #readBody(raw: Uint8Array, partition: CasPartition, hash: string): Uint8Array | null {
-    let body: Uint8Array
-    if (partition === 'public') body = raw
-    else {
-      const envelope = decodePrivateCasEnvelope(raw, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
-      if (this.#scope !== null && !envelope.scopes.includes(this.#scope)) return null
-      body = envelope.body
-    }
+    const body = this.#storedBody(raw, partition)
+    if (body === null) return null
     let plain: Uint8Array
     try { plain = decodeCasBody(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
     // A plain public body is the store's buffer: copy it, as before. Inflated and envelope bodies are fresh.
     return plain === raw ? copyBytes(raw) : plain
+  }
+
+  /** `#readBody`, inflating with the platform's native inflate where only an asynchronous one exists (`decodeCasBodyAsync`). */
+  async #readBodyAsync(raw: Uint8Array, partition: CasPartition, hash: string): Promise<Uint8Array | null> {
+    const body = this.#storedBody(raw, partition)
+    if (body === null) return null
+    let plain: Uint8Array
+    try { plain = await decodeCasBodyAsync(body, this.#maxChunkBytes + 65_536) } catch { throw new Error(`CAS_CORRUPT: ${hash}`) }
+    return plain === raw ? copyBytes(raw) : plain
+  }
+
+  /** The body a stored value frames: itself in public, its envelope's body in private, or null when this scope may not read it. */
+  #storedBody(raw: Uint8Array, partition: CasPartition): Uint8Array | null {
+    if (partition === 'public') return raw
+    const envelope = decodePrivateCasEnvelope(raw, { maxBodyBytes: this.#maxChunkBytes + 65_536 })
+    if (this.#scope !== null && !envelope.scopes.includes(this.#scope)) return null
+    return envelope.body
   }
 
   #grantRead(hash: string, partition: CasPartition): void {
@@ -1447,18 +1462,20 @@ export class ContentAddressedStore {
       perfCount('cas.prefetch.nodes', batch.length)
       const keys = batch.map(b => this.#key(b.partition, b.hash))
       const raws = this.#store.getMany !== undefined ? await this.#store.getMany(keys) : await Promise.all(keys.map(k => this.#store.get(k)))
-      for (let i = 0; i < batch.length; i++) {
-        const { hash } = batch[i]!
-        let { partition } = batch[i]!
-        let stored = raws[i] ?? null
-        let raw = stored === null ? null : this.#readBody(stored, partition, hash)
+      // The batch's bodies inflated at once, then hashed in one batch (`assertCasHashesMatch`)
+      const read = await Promise.all(batch.map(async ({ hash, partition }, i) => {
+        const stored = raws[i] ?? null
+        let raw = stored === null ? null : await this.#readBodyAsync(stored, partition, hash)
         if (raw === null && allowedPartition === 'any') {
           partition = partition === 'public' ? 'private' : 'public'
-          stored = await this.#store.get(this.#key(partition, hash))
-          raw = stored === null ? null : this.#readBody(stored, partition, hash)
+          const other = await this.#store.get(this.#key(partition, hash))
+          raw = other === null ? null : await this.#readBodyAsync(other, partition, hash)
         }
-        if (raw === null) continue
-        if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
+        return raw === null ? null : { hash, partition, raw }
+      }))
+      const held = read.filter(item => item !== null)
+      await assertCasHashesMatch(held)
+      for (const { hash, partition, raw } of held) {
         const node = decodeCasNode(raw)
         const known = this.#known.get(hash) ?? new Set<CasPartition>()
         known.add(partition)
@@ -1583,9 +1600,10 @@ export class ContentAddressedStore {
       const stored = await this.#readStored(partition, hash)
       if (epoch !== this.#sweepEpoch) return this.get(hash, allowedPartition, options)
       if (stored === null) continue
-      const raw = this.#readBody(stored, partition, hash)
+      const raw = await this.#readBodyAsync(stored, partition, hash)
       if (raw === null) continue
-      if (hashAgainstExpected(hash, raw) !== hash) throw new Error(`CAS_CORRUPT: ${hash}`)
+      await assertCasHashesMatch([{ hash, raw }])
+      if (epoch !== this.#sweepEpoch) return this.get(hash, allowedPartition, options)
       const node = decodeCasNode(raw)
       const parts = this.#known.get(hash) ?? new Set<CasPartition>()
       parts.add(partition)
@@ -1641,10 +1659,14 @@ export class ContentAddressedStore {
         const chunk = remaining.slice(at, at + CAS_GET_MANY_CHUNK)
         const stored = await readBytesMany(this.#store, chunk.map(h => this.#key(partition, h)))
         if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
+        const raws = await Promise.all(chunk.map((hash, i) => {
+          const bytes = stored[i] ?? null
+          return bytes === null ? Promise.resolve(null) : this.#readBodyAsync(bytes, partition, hash)
+        }))
+        if (epoch !== this.#sweepEpoch) return this.getMany(hashes, allowedPartition, options)
         for (let i = 0; i < chunk.length; i++) {
           const hash = chunk[i]!
-          const bytes = stored[i] ?? null
-          const raw = bytes === null ? null : this.#readBody(bytes, partition, hash)
+          const raw = raws[i] ?? null
           if (raw === null) nextRemaining.push(hash)
           else fetched.push({ hash, partition, raw })
         }
@@ -1731,11 +1753,14 @@ export class ContentAddressedStore {
     for (let at = 0; at < publicHashes.length; at += CAS_GET_MANY_CHUNK) {
       const chunk = publicHashes.slice(at, at + CAS_GET_MANY_CHUNK)
       const stored = await readBytesMany(this.#store, chunk.map(h => this.#key('public', h)))
+      const raws = await Promise.all(chunk.map((hash, i) => {
+        const bytes = stored[i] ?? null
+        return bytes === null ? Promise.resolve(null) : this.#readBodyAsync(bytes, 'public', hash)
+      }))
       if (epoch !== this.#sweepEpoch) return this.getRawMany(requests)
       for (let i = 0; i < chunk.length; i++) {
         const hash = chunk[i]!
-        const bytes = stored[i] ?? null
-        const raw = bytes === null ? null : this.#readBody(bytes, 'public', hash)
+        const raw = raws[i] ?? null
         if (raw !== null) {
           byPublic.set(hash, raw)
           fetched.push({ hash, partition: 'public', raw })
@@ -1751,11 +1776,14 @@ export class ContentAddressedStore {
     for (let at = 0; at < privateHashes.length; at += CAS_GET_MANY_CHUNK) {
       const chunk = privateHashes.slice(at, at + CAS_GET_MANY_CHUNK)
       const stored = await readBytesMany(this.#store, chunk.map(h => this.#key('private', h)))
+      const raws = await Promise.all(chunk.map((hash, i) => {
+        const bytes = stored[i] ?? null
+        return bytes === null ? Promise.resolve(null) : this.#readBodyAsync(bytes, 'private', hash)
+      }))
       if (epoch !== this.#sweepEpoch) return this.getRawMany(requests)
       for (let i = 0; i < chunk.length; i++) {
         const hash = chunk[i]!
-        const bytes = stored[i] ?? null
-        const raw = bytes === null ? null : this.#readBody(bytes, 'private', hash)
+        const raw = raws[i] ?? null
         if (raw !== null) {
           byPrivate.set(hash, raw)
           fetched.push({ hash, partition: 'private', raw })
