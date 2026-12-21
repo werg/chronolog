@@ -224,6 +224,14 @@
     "test": "a finality certificate excludes guest facts only up to the shared cut of the public domains and agrees with the session's committed decisions while one domain lags"
   },
   {
+    "id": "finality-certificate-binding-drops-equivocators",
+    "source": "packages/peer-session/src/finality-certificate.ts",
+    "find": "quorum: policy.quorum, equivocators: policy.equivocators ?? 0, slackMs",
+    "replace": "quorum: policy.quorum, slackMs",
+    "suite": "packages/peer-session/src/finality-certificate.test.ts",
+    "test": "binds the equivocators its policy tolerates: a binding made under another bound is refused"
+  },
+  {
     "id": "finality-peer-body-not-kept",
     "source": "packages/peer-session/src/log-session.ts",
     "find": "    if (cas !== undefined) await putBlobDag(cas, bytes, 'public')\n",

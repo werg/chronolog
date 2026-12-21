@@ -123,7 +123,7 @@
   "packages/peer-session/src/event-forwarder.test.ts": 3,
   "packages/peer-session/src/family-imports.test.ts": 12,
   "packages/peer-session/src/finality-budget.test.ts": 2,
-  "packages/peer-session/src/finality-certificate.test.ts": 3,
+  "packages/peer-session/src/finality-certificate.test.ts": 5,
   "packages/peer-session/src/finality-runtime.test.ts": 14,
   "packages/peer-session/src/finality-verifiers.test.ts": 5,
   "packages/peer-session/src/idle-prefetch.test.ts": 8,

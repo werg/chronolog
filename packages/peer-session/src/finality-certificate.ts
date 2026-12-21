@@ -289,10 +289,15 @@ export async function readHeldFacts(cas: ContentAddressedStore, root: string): P
 
 // ── The reference decision (anchor-quorum, authored-order) ──
 
-/** The binding the reference recognizes: the domain's settlement as an `anchor-quorum` verifier (keys weighing more than 1 as `{ key, weight }`). */
+/**
+ * The binding the reference recognizes: the domain's settlement as an `anchor-quorum` verifier (keys
+ * weighing more than 1 as `{ key, weight }`), with the equivocating weight it tolerates as declared
+ * (none declared counts as 0, as `equivocatorsOf` and the verifier count it): the refusal quorum
+ * `W - q + 1 + e` depends on it, so policies that differ only there bind differently.
+ */
 export function anchorQuorumBinding(policy: ResolvedSettlement): unknown {
   const keys = policy.keys.map(key => { const weight = policy.weights.get(key) ?? 1; return weight === 1 ? key : { key, weight } })
-  return { verifier: 'anchor-quorum', policy: { roles: [...policy.roles], keys, quorum: policy.quorum, slackMs: policy.slackMs, intervalMs: policy.intervalMs, maxFutureSkewMs: policy.maxFutureSkewMs } }
+  return { verifier: 'anchor-quorum', policy: { roles: [...policy.roles], keys, quorum: policy.quorum, equivocators: policy.equivocators ?? 0, slackMs: policy.slackMs, intervalMs: policy.intervalMs, maxFutureSkewMs: policy.maxFutureSkewMs } }
 }
 
 interface DecisionInput {

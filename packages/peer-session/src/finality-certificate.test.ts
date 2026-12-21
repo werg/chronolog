@@ -5,10 +5,10 @@ import { computeFactId, encodeKernelCbor, type DomainProgram, type SignedFact } 
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import {
-  certifyDomain, decodeFinalityCertificate, encodeFinalityCertificate, putDecidedSet, putFinalityCertificate, readFinalityCertificate,
+  anchorQuorumBinding, certifyDomain, decodeFinalityCertificate, encodeFinalityCertificate, putDecidedSet, putFinalityCertificate, readFinalityCertificate,
   verifyFinalityCertificate, type FinalityCertificate,
 } from './finality-certificate.js'
-import type { SettlementPolicy } from './log-anchors.js'
+import { resolveSettlement, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
@@ -44,11 +44,11 @@ async function settle(clock: { t: number }, ms: number, ...sessions: LogSession[
   await gossip(...sessions)
 }
 
-async function finalLog() {
+async function finalLog(finality: SettlementPolicy = POLICY) {
   const clock = { t: 10_000 }
   const owner = createLogIdentity(), admin = createLogIdentity(), writer = createLogIdentity()
   const { genesis, facts } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality, domains: [DOMAIN],
     initialAuthority: [
       ...admitAs(admin.publicKeyHex, 'admin'),
       ...admitAs(writer.publicKeyHex, 'writer'),
@@ -138,6 +138,22 @@ describe('finality certificates (chronolog-finality-certificate/v2)', () => {
     // An extra field, or an application domain without its authority certificate
     expect(() => decodeFinalityCertificate(encodeKernelCbor({ ...c, extra: 1 }))).toThrow('FINALITY_CERTIFICATE_INVALID:shape')
     expect(() => decodeFinalityCertificate(encodeKernelCbor({ ...c, authority: null }))).toThrow('FINALITY_CERTIFICATE_INVALID:authority')
+  }, 120_000)
+
+  it('binds the equivocators its policy tolerates: a binding made under another bound is refused', async () => {
+    // Same roles, quorum and timing; only the declared equivocating weight differs (W = 2, q = 2,
+    // so e = 1 raises the refusal quorum W - q + 1 + e from 1 to 2)
+    for (const [stated, other] of [[0, 1], [1, 0]] as const) {
+      const { genesis, replica } = await finalLog({ ...POLICY, equivocators: stated })
+      const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+      const { notes } = await certify(genesis, replica, cas)
+      const c = notes.certificate
+      const verify = async (changed: FinalityCertificate) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
+      expect(c.segments[0]!.binding).toMatchObject({ verifier: 'anchor-quorum', policy: { equivocators: stated } })
+      expect((await verify(c)).cut).toEqual(c.cut)
+      const binding = anchorQuorumBinding(resolveSettlement({ ...POLICY, equivocators: other })!)
+      await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
+    }
   }, 120_000)
 
   it('makes a page-sequence replay complete through the cut, and refuses one that covers more or less than the accepted facts', async () => {

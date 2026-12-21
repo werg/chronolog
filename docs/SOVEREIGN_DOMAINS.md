@@ -425,7 +425,10 @@ application domain's signer sets come from the authority domain's final cut:
   - `genesis`, `domain`, and `cut` (`{ lane: 'authored-order', finalThroughMs }` or
     `{ lane: 'settled-sequence', height }`);
   - `segments: [{ from, binding, authority: [factRef] }]`, where `binding` is the canonical
-    `VerifierBinding` the authority facts fix (read `ref` and `profile`);
+    `VerifierBinding` the authority facts fix (read `ref` and `profile`). An `anchor-quorum`
+    binding states its policy resolved: roles, keys (`{ key, weight }` past weight 1), quorum,
+    `equivocators` (0 when none is declared) and timing, so two policies that differ only in the
+    equivocating weight they tolerate (and so in their refusal quorum) bind differently;
   - `authority`: `null` for the authority domain itself, otherwise a nested certificate for the
     authority domain. Every segment's authority facts must be in its accepted set, none in its
     refused set, and this certificate's cut is at most the nested cut (the runtime's ceiling);
