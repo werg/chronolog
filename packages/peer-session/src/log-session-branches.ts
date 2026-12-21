@@ -138,9 +138,10 @@ function buildIsolatedCore(
     ...(commandId !== undefined && { commandId }),
     ...(assumes?.length ? { assumes } : {}),
   }
-  // Declarations depend on the label and parts alone. Compute them once,
-  // before choosing the nonce, so a preview and its write share an intent.
-  const content = session.declarations(unsigned)
+  // Declarations depend on the label, the parts and the content the caller declares (as a log
+  // write's `content`). Compute them once, before choosing the nonce, so a preview and its write
+  // share an intent.
+  const content = session.declarations(unsigned, options.content)
   const core = content.length > 0 ? { ...unsigned, content } : unsigned
   return { core, nowMs }
 }
@@ -407,10 +408,11 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     }
     // Branch commands always target this log. A caller cannot supply a
     // family target or a parent operation id through a branch submission.
-    const { authorTimeMs, assumes, signal } = options ?? {}
+    const { authorTimeMs, assumes, content, signal } = options ?? {}
     return foldIsolated(session, spec, engine, parts, {
       ...(authorTimeMs !== undefined && { authorTimeMs }),
       ...(assumes !== undefined && { assumes }),
+      ...(content !== undefined && { content }),
       ...(signal !== undefined && { signal }),
     }, {
       nonces: simulatedNonces, use, authority,
@@ -430,6 +432,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       const { core } = buildIsolatedCore(session, spec, parts, {
         authorTimeMs: options.authorTimeMs,
         ...(options.assumes !== undefined && { assumes: options.assumes }),
+        ...(options.content !== undefined && { content: options.content }),
       })
       const intentKey = computeIntentId(core)
       if (lastSimulation.key === intentKey) {

@@ -576,6 +576,8 @@ export interface CandidateSimulationOptions {
   readonly commandId?: string
   readonly target?: FactTarget
   readonly assumes?: readonly FactAssumption[]
+  /** Content ids the write declares beyond its parts' references (`LogSubmission.content`): what its programs may read. */
+  readonly content?: readonly string[]
   /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
   readonly signal?: AbortSignal
 }

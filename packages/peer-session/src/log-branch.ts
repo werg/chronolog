@@ -10,7 +10,7 @@ export interface LogBranchEntry {
   /** Original branch fact, retained when replay produces a new fact ID. */
   readonly originalFactId?: string
   readonly factId: string
-  readonly submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes'>
+  readonly submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'content'>
   readonly outcomes: readonly LogBranchOutcome[]
 }
 
@@ -116,9 +116,10 @@ export interface LogBranch {
    * Run an update batch on the branch using the real reducers, derivations, and `applyFrom`. With
    * `signal`, as for `LogApplicationSession.submit`: an abort rejects it with the signal's reason, at
    * once for a one-shot run on a run lane (`derive.runLane`), and the branch keeps nothing of the
-   * batch (no pending entry, no state change).
+   * batch (no pending entry, no state change). `content` declares what its programs may read beyond
+   * the references its updates carry, as for a log write (a CAS-staged `writeTree` names its files so).
    */
-  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
+  submit(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'content' | 'attest' | 'signal'>): Promise<LogBranchSubmitResult>
   /** Convenience single-topic write on the branch (mirrors `app.write`). */
   write(topic: string, command: string, input: unknown, options?: { readonly attest?: boolean; readonly authorTimeMs?: number }): Promise<LogBranchSubmitResult>
   /** Query a topic against the branch's current state. */
@@ -130,7 +131,7 @@ export interface LogBranch {
    * On a local branch, with an `authorTimeMs`, the identical `submit` that follows is the fact this ran (its nonce is kept, once), so its
    * run, step ids and state are the ones previewed, and a second preview of it agrees.
    */
-  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation>
+  simulate(submission: Pick<LogSubmission, 'updates' | 'authorTimeMs' | 'assumes' | 'content' | 'signal'>): Promise<LogSimulation>
   /** Local only. Successive previews build on accepted batches at one snapshot.
    * Close the preview to release the snapshot. No journal or notifications. */
   openPreview?(): Promise<Pick<LogBranch, 'submit' | 'close'>>
@@ -171,7 +172,7 @@ export interface SessionBranchEngine {
   query(topic: string, input: unknown): Promise<unknown>
   apply: (
     parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[],
-    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly signal?: AbortSignal },
+    options?: { readonly authorTimeMs?: number; readonly assumes?: readonly FactAssumption[]; readonly content?: readonly string[]; readonly signal?: AbortSignal },
   ) => Promise<{
     readonly factId: string
     readonly accepted: boolean

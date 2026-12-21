@@ -2220,7 +2220,7 @@ export class LogApplicationSession {
    * an abort rejects it with the signal's reason: at once for a one-shot run on a run lane
    * (`derive.runLane`), otherwise once the run in progress returns.
    */
-  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes' | 'signal'>): Promise<LogSimulation> {
+  async simulate(submission: Pick<LogSubmission, 'updates' | 'operationId' | 'authorTimeMs' | 'assumes' | 'content' | 'signal'>): Promise<LogSimulation> {
     if (this.#closed) throw new Error('SESSION_CLOSED')
     submission.signal?.throwIfAborted()
     if (submission.operationId !== undefined && !COMMAND_ID_RE.test(submission.operationId)) {
@@ -2245,6 +2245,7 @@ export class LogApplicationSession {
       ...(this.#writeTarget === 'family' && domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public'
         ? { target: familyTarget(this.genesis) } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+      ...(submission.content !== undefined && submission.content.length > 0 ? { content: submission.content } : {}),
       ...(submission.signal !== undefined ? { signal: submission.signal } : {}),
     })
     submission.signal?.throwIfAborted()

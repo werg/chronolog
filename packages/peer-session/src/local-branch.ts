@@ -61,7 +61,7 @@ export async function openLocalBranch(engine: SessionBranchEngine, parent: Local
     const previous = pending.splice(0, pending.length)
     const conflicts: LogBranchConflict[] = []
     for (const entry of previous) {
-      const result = await run(sub => engine.apply(sub), entry.submission)
+      const result = await run((parts, options) => engine.apply(parts, options), entry.submission)
       if (result.accepted) pending.push(branchEntry(entry.submission, result, entry))
       else conflicts.push({ entry, outcomes: result.outcomes })
     }

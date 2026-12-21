@@ -23,6 +23,8 @@ export function branchEntry(
       updates: submission.updates,
       ...(submission.authorTimeMs !== undefined ? { authorTimeMs: submission.authorTimeMs } : {}),
       ...(submission.assumes !== undefined ? { assumes: submission.assumes } : {}),
+      // A rebase and a publish declare what the write declared
+      ...(submission.content !== undefined && submission.content.length > 0 ? { content: [...submission.content] } : {}),
     },
     outcomes: result.outcomes,
   }

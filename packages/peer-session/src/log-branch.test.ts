@@ -909,3 +909,81 @@ describe('LogApplicationSession.branch', () => {
     expect(await branch.query('counter', null)).toBe(12)
   }, 30_000)
 })
+
+/** Reads the CAS node whose plain hash (no `cas:` reference, so the parts declare nothing) the input names. */
+const READ_MODULE = `
+import { get } from 'chronolog:cas';
+export default {
+  reduce(state, tx) {
+    const node = JSON.parse(get(tx.payload.hash));
+    let text = '';
+    for (let i = 0; i < node.bytesHex.length; i += 2) text += String.fromCharCode(parseInt(node.bytesHex.slice(i, i + 2), 16));
+    return { ok: true, state: { reads: [...(state?.reads ?? []), text] } };
+  },
+  query(state) { return state ?? null; },
+};
+`
+
+describe('a branch write declares content as a log write does', () => {
+  for (const variant of ['public', 'sealed'] as const) it(`a local branch submit, simulate and rebase declare \`content\`, and so does its publish; without it the read is content:undeclared on the branch and on the log alike (${variant} domain)`, async context => {
+    const sealed = variant === 'sealed'
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity({ accountId: 'owner' })
+    const { generateEpochKey, groupEpoch } = await import('./log-session.js')
+    const group = 'cd'.repeat(32), secret = generateEpochKey()
+    const genesis = await createLog(host, { finality: quickFinality(host),
+      creator: owner,
+      ...(sealed ? { initialGroups: [groupEpoch(group, secret)] } : {}),
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['reader'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
+    })
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    context.onTestFinished(() => app.close())
+    if (sealed) app.session.setGroupKey(group, 1, secret)
+    await app.sync()
+    const pkg = await putPackageDag(app.cas, {
+      name: 'test/branch-reader',
+      version: '1.0.0',
+      runtime: 'esm-quickjs',
+      files: { 'index.mjs': READ_MODULE },
+      exports: { '.': 'index.mjs' },
+      builtins: ['chronolog:cas'],
+    }, 'public')
+    expect((await app.session.bindTopic({ domain: 'app', topic: 'reader', module: pkg.ref, imports: {} })).ok).toBe(true)
+    await app.sync()
+    // A sealed domain's programs read the private partition
+    const { hash } = await putBlobDag(app.cas, utf8('staged-bytes'), sealed ? 'private' : 'public')
+    const updates = [{ topic: 'reader', command: 'read', input: { hash } }]
+
+    const branch = await app.branch({ domain: 'app' })
+    context.onTestFinished(() => branch.close())
+
+    // Undeclared: refused on the branch, exactly as the log refuses it
+    const bare = await branch.submit({ updates })
+    expect(bare.accepted).toBe(false)
+    expect(bare.outcomes[0]?.reason).toBe(`content:undeclared: ${hash}`)
+    expect(branch.pending).toHaveLength(0)
+    const bareOp = await app.submit({ operationId: 'read.bare', updates })
+    expect((await bareOp.materialized()).rejectionCode).toBe(`content:undeclared: ${hash}`)
+
+    // Declared: a preview and the write read it, and the entry keeps the declaration
+    const sim = await branch.simulate({ updates, content: [hash] })
+    expect(sim.outcomes[0]?.outcome).toBe('accepted')
+    expect(sim.states.reader).toEqual({ reads: ['staged-bytes'] })
+    const declared = await branch.submit({ updates, content: [hash] })
+    expect(declared.accepted).toBe(true)
+    expect(await branch.query('reader', null)).toEqual({ reads: ['staged-bytes'] })
+    expect(branch.pending[0]?.submission.content).toEqual([hash])
+
+    // A rebase replays the entry with its declaration
+    expect(await branch.rebase()).toEqual({ rebased: 1, conflicts: [] })
+    expect(await branch.query('reader', null)).toEqual({ reads: ['staged-bytes'] })
+
+    // Publishing declares it on the log too (a sealed write declares content the host stores
+    // encrypted, which a plaintext blob is not: that is the log's rule, not the branch's)
+    if (sealed) return
+    const [published] = await branch.publish()
+    await app.sync()
+    expect((await published!.finalized()).outcome).toBe('accepted')
+    expect(await app.query('reader', null)).toEqual({ reads: ['staged-bytes'] })
+  }, 30_000)
+})
