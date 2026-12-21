@@ -32,9 +32,9 @@ relation dentry(Path, Ino, Hash) base proof_key(order-keyed: Path);
 describe('Phase 4B: IncrementalDatalogViews wired into LogApplicationSession + QuickJsSandbox importLocalView', () => {
   it('fires subscribeView deltas for registered views, and refuses durable reducers reading them', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'alice' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'alice',
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['reader'] }],
     })
 

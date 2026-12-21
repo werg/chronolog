@@ -136,10 +136,10 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
   it('runs demand-paged WASI tool in a derivation with atomic vfs.applyFrom, local branch preview, and zero-exec trusting replica sync', async context => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const alice = createLogIdentity({ accountId: 'alice' })
-    const bob = createLogIdentity({ accountId: 'bob' })
+    const alice = createLogIdentity()
+    const bob = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: alice,
+      creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
@@ -264,8 +264,8 @@ describe('wasi-proc-v3 end-to-end on LogApplicationSession', () => {
   it('fetches a cold executing replica\'s program and package in a few closure answers, not one request per tree level', async context => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const alice = createLogIdentity({ accountId: 'alice' })
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice,
+    const alice = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }],
     })
     const writer = await LogApplicationSession.open({ genesis, identity: alice, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -326,9 +326,9 @@ export default {
   it('answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content', async context => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const alice = createLogIdentity({ accountId: 'alice' })
-    const bob = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice,
+    const alice = createLogIdentity()
+    const bob = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'tool', 'plain'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer', accountId: 'bob' })
@@ -401,12 +401,12 @@ export default {
   it('executes wasi-proc-v3 inside private encrypted domains (committed, simulate, branch, peer convergence, encrypted checkpoint) without leaking private hashes or plaintext to the host', async (context) => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const alice = createLogIdentity({ accountId: 'alice' })
-    const bob = createLogIdentity({ accountId: 'bob' })
+    const alice = createLogIdentity()
+    const bob = createLogIdentity()
     const group = 'b2'.repeat(32)
     const epochKey = generateEpochKey()
     const genesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'alice',
       finality: quickFinality(host),
       domains: [{ domain: 'os', privacy: { content: { group } }, isDefaultDomain: true, topics: ['vfs', 'tool'] }],
       initialGroups: [groupEpoch(group, epochKey)],
@@ -541,15 +541,15 @@ export default {
   it('pins private convergent sealing to the fact epoch across epoch rotation and scopes pure WASI memoization per private group', async (context) => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const alice = createLogIdentity({ accountId: 'alice' })
-    const bob = createLogIdentity({ accountId: 'bob' })
+    const alice = createLogIdentity()
+    const bob = createLogIdentity()
     const groupA = 'c3'.repeat(32)
     const groupB = 'd4'.repeat(32)
     const keyA1 = generateEpochKey()
     const keyA2 = generateEpochKey()
     const keyB1 = generateEpochKey()
     const genesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'alice',
       finality: quickFinality(host),
       domains: [
         { domain: 'osA', privacy: { content: { group: groupA } }, isDefaultDomain: true, topics: ['tool'] },

@@ -186,10 +186,10 @@ describe('members name themselves', () => {
 
   it('names an account once for all its devices', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const laptop = createLogIdentity({ accountId: 'user:ada' })
-    const phone = createLogIdentity({ accountId: 'user:ada' })
+    const laptop = createLogIdentity()
+    const phone = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: laptop,
+      creator: laptop, creatorAccountId: 'user:ada',
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: laptop, principalHex: phone.publicKeyHex, role: 'writer', accountId: 'user:ada' })

@@ -29,11 +29,11 @@ const expected = new Map<string, { id: string; ms: number }[]>()
 beforeAll(async () => {
   const clock = { ms: Date.now() }
   const now = () => clock.ms
-  const service = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore(), now })
-  const owner = createLogIdentity({ accountId: 'acct:owner' })
-  const member = createLogIdentity({ accountId: 'acct:member' })
+  const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
+  const owner = createLogIdentity()
+  const member = createLogIdentity()
   const key = generateEpochKey()
-  genesis = await createLog(service, { creator: owner,
+  genesis = await createLog(service, { creator: owner, creatorAccountId: 'acct:owner',
     domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
       { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },

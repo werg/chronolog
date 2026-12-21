@@ -111,10 +111,10 @@ function buildWorkerWasm(): Uint8Array {
 describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle + liveRuntime + claims + effects)', () => {
   it('runs a full deterministic WASI workflow with VFS read-set guards, continuation fencing, anchored preview, stale-vs-fraud claims, and verified effect delivery', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'alice' })
-    const peer = createLogIdentity({ accountId: 'bob' })
+    const owner = createLogIdentity()
+    const peer = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'alice',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'proc/1'] }],
     })
 

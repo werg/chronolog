@@ -53,10 +53,10 @@ describe('verifying a process proof inside a reducer', () => {
         files: { 'index.mjs': REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'],
       }, 'public')
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-      const owner = createLogIdentity({ accountId: 'owner' })
-      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['shell'] }] })
-      const replica = (accountId: string, withVerifier: boolean) => new LogSession({
-        logId: genesis.logId, identity: accountId === 'owner' ? owner : createLogIdentity({ accountId }), host, domains: genesis.domains,
+      const owner = createLogIdentity()
+      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['shell'] }] })
+      const replica = (who: string, withVerifier: boolean) => new LogSession({
+        logId: genesis.logId, identity: who === 'owner' ? owner : createLogIdentity(), host, domains: genesis.domains,
         modules: { cas, sandbox, derive: { policy: { mode: 'execute' }, ...(withVerifier ? { processProofs: { verifierWasm } } : {}) } },
       })
       const writer = replica('owner', true)

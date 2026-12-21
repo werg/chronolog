@@ -131,8 +131,8 @@ describe('object-bytes-store', () => {
     clearObjectStoreCaches()
     const mem = createMemoryBucket()
     const prefix = 'logs/service-1/'
-    const hostIdentity = createLogIdentity({ accountId: 'host' })
-    const alice = createLogIdentity({ accountId: 'alice' })
+    const hostIdentity = createLogIdentity()
+    const alice = createLogIdentity()
 
     const openService = () => new LogService({
       identity: hostIdentity,
@@ -143,7 +143,7 @@ describe('object-bytes-store', () => {
     const host1 = openService()
     const genesis = await createLog(host1, {
       finality: notaryPolicy(hostIdentity.publicKeyHex, { slackMs: 20, intervalMs: 0 }),
-      creator: alice,
+      creator: alice, creatorAccountId: 'alice',
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     const writer = await LogApplicationSession.open({
@@ -169,7 +169,7 @@ describe('object-bytes-store', () => {
     const host2 = openService()
     const reader = await LogApplicationSession.open({
       genesis,
-      identity: createLogIdentity({ accountId: 'bob' }),
+      identity: createLogIdentity(),
       host: host2,
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,

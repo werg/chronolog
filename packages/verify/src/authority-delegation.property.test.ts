@@ -42,7 +42,7 @@ const CAPS = ['read', 'write', 'decide', 'courier', 'admit', 'bind', 'anchor', '
 
 // Keys and cuts are slow to make: one pool for every run
 const issuer = createLogIdentity()
-const owner = createLogIdentity({ accountId: 'acct:owner' })
+const owner = createLogIdentity()
 /** Devices the Home lists by key (native apps, agents). */
 const keyed = Array.from({ length: 3 }, () => createLogIdentity())
 /** Page devices: each its own key on this log, signed in as a Home account. */

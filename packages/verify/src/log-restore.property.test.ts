@@ -86,14 +86,14 @@ describe('restoring a log from a replica (Layer 3)', () => {
       fc.asyncProperty(fc.array(fc.tuple(opArb, fc.boolean()), { minLength: 1, maxLength: 8 }), async steps => {
         const clock = { ms: Date.now() }
         const now = () => clock.ms
-        const serviceKey = createLogIdentity({ accountId: 'svc' })
-        const owner = createLogIdentity({ accountId: 'acct:owner' })
-        const member = createLogIdentity({ accountId: 'acct:member' })
+        const serviceKey = createLogIdentity()
+        const owner = createLogIdentity()
+        const member = createLogIdentity()
         const original = new LogService({ identity: serviceKey, store: new MemoryBytesStore(), now })
         const host = swappable(original)
         const keys = [generateEpochKey()]
         const genesis = await createLog(original, {
-          creator: owner,
+          creator: owner, creatorAccountId: 'acct:owner',
           domains: [
             { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
             { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },

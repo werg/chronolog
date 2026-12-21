@@ -902,7 +902,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
     // The 6 identities are shared by the traces, for speed
     let ids: ReturnType<typeof createLogIdentity>[] = []
     beforeAll(() => {
-      ids = Array.from({ length: 6 }, (_, i) => createLogIdentity({ accountId: `acct:u${i}` }))
+      ids = Array.from({ length: 6 }, () => createLogIdentity())
     })
 
     for (const { trial, off1Count, off2Count, removalsCount } of traces) it(`trace ${trial} (${off1Count}+${off2Count} offline writes, ${removalsCount} removals): preserves 100% of honest offline writes across concurrent multi-epoch member removals while blocking removed members from all post-removal epochs`, async () => {
@@ -921,7 +921,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       // one per member (each a signed fact, statement and claim, and a height every session
       // replays). The trial is about removal and rewrap, not admission.
       const genesis = await createLog(host, {
-        creator: admin,
+        creator: admin, creatorAccountId: 'acct:u0',
         domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
         initialGroups: [groupEpoch(groupId, epoch1Key)],
         initialAuthority: ids.slice(1).flatMap(member => admitAs(member.publicKeyHex, 'writer')),
@@ -1636,7 +1636,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
     it('converges a 5-peer LogSession mesh with sealed author times (authorTime=0) over direct P2P Negentropy reconciliation', async () => {
       const rng = mulberry32(0x705e_5510)
       const host = new LogService({ now: clock.now })
-      const ids = Array.from({ length: 5 }, (_, i) => createLogIdentity({ accountId: `acct:mesh-${i}` }))
+      const ids = Array.from({ length: 5 }, () => createLogIdentity())
       const notesProg: DomainProgram = {
         hash: bytesToHex(sha256Sync(utf8('chaos/mesh-notes/v1'))),
         reduce(state, cmd, input, ctx) {
@@ -1651,7 +1651,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       }
 
       const genesis = await createLog(host, {
-        creator: ids[0]!,
+        creator: ids[0]!, creatorAccountId: 'acct:mesh-0',
         // Author times sealed: sync items carry time 0
         domains: [{ domain: 'mesh', isDefaultDomain: true, topics: ['notes'], privacy: { authorTime: 'sealed', author: 'pseudonym' } }],
       })

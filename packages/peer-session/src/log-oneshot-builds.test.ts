@@ -39,8 +39,8 @@ type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '
 
 async function page(context: TestContext, pin?: Uint8Array) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const owner = createLogIdentity({ accountId: 'owner' })
-  const { logId, domains } = await createLog(host, { creator: owner, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['proc'] }] })
+  const owner = createLogIdentity()
+  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['proc'] }] })
   const sandboxes: QuickJsSandbox[] = []
   context.onTestFinished(() => { for (const s of sandboxes) s.dispose() })
   /** A device with its own content store and local store (reopened when `stores` are given). */
@@ -58,8 +58,8 @@ async function page(context: TestContext, pin?: Uint8Array) {
     }
     return { session, cas, kept, stores }
   }
-  const writer = async (accountId: string) => {
-    const identity = createLogIdentity({ accountId })
+  const writer = async () => {
+    const identity = createLogIdentity()
     await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
     return identity
   }
@@ -121,15 +121,15 @@ describe('one-shot program builds', () => {
     const { a, device, writer, run, claim } = await page(context)
     const { out } = await run(a.session, 'ab')
     await a.session.syncWithHost()
-    const mallory = await writer('mallory')
+    const mallory = await writer()
     // Mallory claims a build that is another program (metered for another memory cap)
     const wrong = await claim(mallory, meter(lowerWasmExceptions(program), 2 * MEMORY))
     // B executes: it takes neither the owner's build nor Mallory's, builds its own and keeps it
-    const b = await device(await writer('b'), { policy: { mode: 'execute' } })
+    const b = await device(await writer(), { policy: { mode: 'execute' } })
     expect(await run(b.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await b.kept()).toEqual([KEY])
     // C trusts Mallory alone, but verifies builds: it builds, keeps its own, and reports Mallory's claim
-    const c = await device(await writer('c'), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 }, verify: 'always' })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 }, verify: 'always' })
     expect(await run(c.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await c.kept()).toEqual([KEY])
     const right = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), meter(lowerWasmExceptions(program), MEMORY), 'public')).hash)
@@ -142,15 +142,15 @@ describe('one-shot program builds', () => {
     const { a, device, writer, run, claim } = await page(context)
     const { out } = await run(a.session, 'ab')
     await a.session.syncWithHost()
-    const mallory = await writer('mallory')
+    const mallory = await writer()
     await claim(mallory, meter(lowerWasmExceptions(program), 2 * MEMORY))
     // C trusts Mallory and does not verify: it takes Mallory's build
-    const c = await device(await writer('c'), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
     expect((await run(c.session, 'ab')).taken).toBe(1)
     expect(await c.kept()).toEqual([])
     // B, in the same process with C's run still in memory, executes: it neither takes nor is served
     // Mallory's build, but builds and keeps its own
-    const b = await device(await writer('b'), { policy: { mode: 'execute' } })
+    const b = await device(await writer(), { policy: { mode: 'execute' } })
     expect(await run(b.session, 'ab', { warm: true })).toEqual({ out, taken: 0 })
     expect(await b.kept()).toEqual([KEY])
   }, 120_000)
@@ -164,14 +164,14 @@ describe('one-shot program builds', () => {
     expect(first.taken).toBe(1)
     expect(await a.kept()).toEqual([])
     // B executes, with its own content store: it fetches the pinned build and takes it
-    const b = await device(await writer('b'), { policy: { mode: 'execute' } })
+    const b = await device(await writer(), { policy: { mode: 'execute' } })
     expect(await run(b.session, 'ab')).toEqual({ out: first.out, taken: 1 })
     expect(b.session.derivationEvidence).toEqual([])
     // A pin that lies (the build for another memory cap): a device that verifies builds its own,
     // with the right outcome, and reports the pin
     const wrong = meter(lowerWasmExceptions(program), 2 * MEMORY)
     const liar = await page(context, wrong)
-    const c = await liar.device(await liar.writer('c'), { policy: { mode: 'execute' }, verify: 'always' })
+    const c = await liar.device(await liar.writer(), { policy: { mode: 'execute' }, verify: 'always' })
     expect(await liar.run(c.session, 'ab')).toEqual({ out: first.out, taken: 0 })
     expect(await c.kept()).toEqual([KEY])
     const made = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), right, 'public')).hash)

@@ -422,7 +422,7 @@ export class LogService {
     this.#prefetch = options?.prefetch ?? null
     this.#batchWindowMs = Math.max(0, Math.min(10_000, Math.floor(options?.batchWindowMs ?? 0)))
     this.#suspendedAccount = options?.suspendedAccount ?? null
-    this.identity = options?.identity ?? createLogIdentity({ accountId: 'log-service' })
+    this.identity = options?.identity ?? createLogIdentity()
     this.store = options?.store ?? new MemoryBytesStore()
     this.#casStore = options?.casStore ?? this.store
     if (this.#casStore !== this.store && !this.#casStore.delete && !this.#casStore.deleteMany) {

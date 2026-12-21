@@ -49,8 +49,8 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         files: { 'index.mjs': REDUCER }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive', 'chronolog:cas'],
       }, 'public')
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-      const owner = createLogIdentity({ accountId: 'owner' })
-      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }] })
+      const owner = createLogIdentity()
+      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['process'] }] })
       const writer = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox } })
       await writer.bootFromHost()
       expect((await writer.bindTopic({ domain: 'os', topic: 'process', module: module.ref, imports: {}, config: { derive: { descriptors: [descriptor] } } })).ok).toBe(true)
@@ -145,7 +145,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
 
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
       const reader = new LogSession({
-        logId: genesis.logId, identity: createLogIdentity({ accountId: 'reader' }), host, domains: genesis.domains,
+        logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
         modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } } },
       })
       await reader.bootFromHost()
@@ -163,7 +163,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const finalExpected = await writer.query('os', 'process', null)
       const coldLatecomerFetches = vi.spyOn(host, 'getContent')
       const latecomer = new LogSession({
-        logId: genesis.logId, identity: createLogIdentity({ accountId: 'latecomer' }), host, domains: genesis.domains,
+        logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
         modules: {
           cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
           sandbox,

@@ -45,7 +45,7 @@ function deviceHex(seed: string): string {
 }
 const sha = (s: string): string => bytesToHex(sha256Sync(utf8(s)))
 
-const owner = createLogIdentity({ accountId: 'acct:owner' })
+const owner = createLogIdentity()
 const DEVICES = Array.from({ length: 10 }, (_, i) => deviceHex(`authority-index:device:${i}`))
 const GROUPS = ['a'.repeat(64), 'b'.repeat(64)]
 

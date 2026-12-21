@@ -74,8 +74,8 @@ describe('content progress', () => {
 
   it('a cold blob read reports up to its declared size, a held one nothing, and a page client hears the owner\'s reads while it listens', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['files'] }] })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['files'] }] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => app.close())
     const file = new Uint8Array(3 * 1024 * 1024)

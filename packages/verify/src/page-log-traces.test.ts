@@ -301,8 +301,8 @@ describe('live page-log traces against the TLA+ specifications', () => {
     let ms = Date.now()
     const now = () => ms
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
-    const identity = createLogIdentity({ accountId: 'writer' })
-    const { logId, domains } = await createLog(host, { creator: identity, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    const identity = createLogIdentity()
+    const { logId, domains } = await createLog(host, { creator: identity, creatorAccountId: 'writer', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       domains: [{ domain: 'd', isDefaultDomain: true, topics: ['calc'] }] })
     // The writer's device answers the derivation dishonestly (99 where execution gives 1)
     const run = writerBox.invoke.bind(writerBox)

@@ -90,11 +90,11 @@ const slotOf = (lb: GroupLockbox) => `${lb.group}@${lb.epoch}:${lb.recipientHex}
 
 async function teamLog() {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const owner = createLogIdentity({ accountId: 'acct:owner' })
-  const admin = createLogIdentity({ accountId: 'acct:admin' })
+  const owner = createLogIdentity()
+  const admin = createLogIdentity()
   const key = generateEpochKey()
   const genesis = await createLog(host, {
-    creator: owner,
+    creator: owner, creatorAccountId: 'acct:owner',
     // The service anchors alone with a short window: keys go out once admissions are final
     finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }),
     domains: [{ domain: 'notes', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],

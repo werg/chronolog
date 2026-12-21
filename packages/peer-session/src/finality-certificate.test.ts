@@ -46,9 +46,9 @@ async function settle(clock: { t: number }, ms: number, ...sessions: LogSession[
 
 async function finalLog() {
   const clock = { t: 10_000 }
-  const owner = createLogIdentity({ accountId: 'owner' }), admin = createLogIdentity({ accountId: 'admin' }), writer = createLogIdentity({ accountId: 'writer' })
+  const owner = createLogIdentity(), admin = createLogIdentity(), writer = createLogIdentity()
   const { genesis, facts } = buildLogGenesis({
-    creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
+    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
     initialAuthority: [
       ...admitAs(admin.publicKeyHex, 'admin'),
       ...admitAs(writer.publicKeyHex, 'writer'),

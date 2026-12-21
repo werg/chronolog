@@ -39,15 +39,15 @@ const slowNotes: DomainProgram = {
 
 async function teamLog(program: DomainProgram = notes) {
   const serviceStore = new MemoryBytesStore()
-  const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: serviceStore })
-  const owner = createLogIdentity({ accountId: 'acct:owner' })
+  const host = new LogService({ identity: createLogIdentity(), store: serviceStore })
+  const owner = createLogIdentity()
   const member = createLogIdentity()
   const group = 'e'.repeat(64)
   const key = generateEpochKey()
   const box = (logId: string, who: LogPrincipalIdentity) =>
     sealGroupLockbox({ logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
   const genesis = await createLog(host, {
-    creator: owner,
+    creator: owner, creatorAccountId: 'acct:owner',
     domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(group, key, 1)],
   })
@@ -511,8 +511,8 @@ describe('log session robustness', () => {
   })
 
   it('folds no write by a principal the log does not let write, even when the sender is hidden', async () => {
-    const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
     const reader = createLogIdentity()
     const group = 'f'.repeat(64)
     const key = generateEpochKey()
@@ -521,7 +521,7 @@ describe('log session robustness', () => {
     const ownerPseudonym = createPseudonym()
     const readerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key, 1, [ownerPseudonym.publicKey, readerPseudonym.publicKey])],
     })
@@ -580,11 +580,11 @@ describe('log session robustness', () => {
   })
 
   it('opens a log whose genesis was built a day before (offline), but not one dated ahead', async () => {
-    const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
     const domains = [{ domain: 'team', isDefaultDomain: true, topics: ['notes'] }]
     const day = 24 * 60 * 60 * 1000
-    const genesis = await createLog(host, { creator: owner, domains, createdAtMs: Date.now() - day })
+    const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:owner', domains, createdAtMs: Date.now() - day })
     const writer = new LogSession({
       logId: genesis.logId, identity: owner, host, domains: genesis.domains, programs: [notes],
       initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
@@ -593,7 +593,7 @@ describe('log session robustness', () => {
     await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'late' } })
     await writer.syncWithHost()
     expect(texts(writer)).toEqual(['late'])
-    await expect(createLog(host, { creator: owner, domains, createdAtMs: Date.now() + day })).rejects.toThrow('GENESIS_FROM_FUTURE')
+    await expect(createLog(host, { creator: owner, creatorAccountId: 'acct:owner', domains, createdAtMs: Date.now() + day })).rejects.toThrow('GENESIS_FROM_FUTURE')
   })
 
   it('works from a device whose clock is off, or jumps: every signed request resyncs once', async () => {
@@ -627,14 +627,14 @@ describe('log session robustness', () => {
   })
 
   it('in a log that hides metadata, answers lockbox requests only for the recipient or a key courier, and its sessions hide metadata unasked', async () => {
-    const host = new LogService({ identity: createLogIdentity({ accountId: 'svc' }), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
     const member = createLogIdentity()
     const stranger = createLogIdentity()
     const group = 'd'.repeat(64)
     const key = generateEpochKey()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key, 1)],
     })

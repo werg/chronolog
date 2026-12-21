@@ -163,6 +163,11 @@ export interface CreateDomainLogOptions {
    */
   readonly finality?: SettlementPolicy
   readonly creator: LogPrincipalIdentity
+  /**
+   * The account the creator signs in as (`genesis.creatorAccountId`): the account owns the log
+   * with the creator's key, so its other devices join as owners.
+   */
+  readonly creatorAccountId?: string
   readonly createdAtMs?: number
   /** Default: one public domain `public` with topic `app`. */
   readonly domains?: readonly DomainOptions[]

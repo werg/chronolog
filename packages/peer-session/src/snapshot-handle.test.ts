@@ -50,9 +50,9 @@ function makePortPair(): readonly [LogOwnerPort, LogOwnerPort] {
 describe('Phase 2B: immutable SnapshotHandle isolation in LogApplicationSession and LogOwnerPort', () => {
   it('isolates view.query() and view.topic() from subsequent live mutations both locally and over LogOwnerPort', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'alice' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'alice',
       domains: [{ domain: 'counter', isDefaultDomain: true, topics: ['counter', 'other'] }],
     })
 

@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A log identity is keys alone; `createLog` takes the creator's account.** `LogPrincipalIdentity` held an optional `accountId` that no session read: only `createLog` did, as the genesis's `creatorAccountId`, and a session's fork read it the same way through its own identity. An app that learned its account after opening a session had to set it on the identity object the session held. Breaking: `createLogIdentity`, `deriveLogPrincipal` and `LogPrincipalIdentity` no longer take or carry `accountId`; pass `createLog({ creator, creatorAccountId })` (also `buildLogGenesis`). A shared or persistent branch's child log is created under the account the parent log's authority binds the device's key to (`registers.accounts`), and under none when it binds none. Tests: datalog-authority, "names the creator's account only as createLog's creatorAccountId"; log-branch, "creates a shared branch under the account the page knows its device by".
+
 ### On-log modules
 
 ## [0.2.2] - 2026-12-16

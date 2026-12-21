@@ -13,11 +13,11 @@ import {
   type SignedFact,
 } from '@chronolog/peer-session'
 
-const owner = createLogIdentity({ accountId: 'acct:owner' })
+const owner = createLogIdentity()
 const issuer = createLogIdentity()
 let genesis: DomainLogGenesis
 beforeAll(async () => {
-  genesis = await createLog(new LogService({ identity: issuer }), { creator: owner, trustedIssuers: [issuer.publicKeyHex] })
+  genesis = await createLog(new LogService({ identity: issuer }), { creator: owner, creatorAccountId: 'acct:owner', trustedIssuers: [issuer.publicKeyHex] })
 })
 
 /** A device key as long as an ML-DSA-65 one (1952 bytes, 3904 hex). */

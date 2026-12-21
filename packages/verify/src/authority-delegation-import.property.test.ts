@@ -62,8 +62,8 @@ const DELEGABLE: readonly string[] = ['reader', 'writer', 'courier', 'admin']
 /** Each source role as the same role here, capped at admin. */
 const DELEGATION = { map: { admin: 'admin', courier: 'courier', reader: 'reader', writer: 'writer' }, max: 'admin' }
 
-const owner = createLogIdentity({ accountId: 'acct:owner' })
-const relayer = createLogIdentity({ accountId: 'acct:relayer' })
+const owner = createLogIdentity()
+const relayer = createLogIdentity()
 const ACCOUNTS = Array.from({ length: 120 }, (_, i) => `acct:u${i}`)
 // Device keys a Home lists (any 1952-byte key: the page never checks it signs)
 const DEVICES = Array.from({ length: 4 }, (_, d) => Array.from({ length: 61 }, (_, k) => sha(`device:${d}:${k}`)).join(''))
@@ -88,8 +88,8 @@ const cuts: { readonly view: PublishedExportView; readonly grants: DelegationGra
 
 beforeAll(async () => {
   const host = new LogService()
-  const homeOwner = createLogIdentity({ accountId: 'acct:home' })
-  homeGenesis = await createLog(host, { creator: homeOwner })
+  const homeOwner = createLogIdentity()
+  homeGenesis = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home' })
   for (let k = 0; k < CUTS; k++) {
     const grants = listing(k)
     const view = await publishExportedView(host, homeGenesis.logId, homeOwner, { domain: 'public', viewName: 'delegation', entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const })

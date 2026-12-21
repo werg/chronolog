@@ -83,11 +83,13 @@ async function main() {
   const wire = () => connectLogService(host.base, { signals: false })
   const dir = mkdtempSync(join(process.env['TMPDIR'] ?? tmpdir(), 'page-load-'))
   try {
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const writers = [1, 2, 3].map(i => createLogIdentity({ accountId: `w${i}` }))
+    const owner = createLogIdentity()
+    const writers = [1, 2, 3].map(() => createLogIdentity())
+    // Who each key signs in as: the writers' joins name it, and each write records it
+    const accountOf = new Map<string, string>([[owner.publicKeyHex, 'owner'], ...writers.map((w, i) => [w.publicKeyHex, `w${i + 1}`] as const)])
     const member = writers[2]!
     const genesis = await createLog(wire(), {
-      creator: owner,
+      creator: owner, creatorAccountId: 'owner',
       finality: notaryPolicy(host.anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       domains: [
         { domain: 'notes', isDefaultDomain: true, topics: ['notes'] },
@@ -107,7 +109,7 @@ async function main() {
     const open = (identity: typeof owner) => LogApplicationSession.open({ genesis, identity, host: wire(), store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const ownerApp = await open(owner)
     await ownerApp.sync()
-    for (const w of writers) await ownerApp.admitMember({ principalHex: w.publicKeyHex, role: 'writer', accountId: w.accountId!, wrapKeyHex: bytesToHex(w.wrapPublicKey) })
+    for (const w of writers) await ownerApp.admitMember({ principalHex: w.publicKeyHex, role: 'writer', accountId: accountOf.get(w.publicKeyHex)!, wrapKeyHex: bytesToHex(w.wrapPublicKey) })
     await ownerApp.write('notes', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'CREATE TABLE notes (id TEXT PRIMARY KEY, author TEXT NOT NULL, body TEXT NOT NULL)', params: [] }] } })
     // The writers' keys go out on the provisional admissions in this sync: no wait for finality
     await ownerApp.sync()
@@ -120,11 +122,11 @@ async function main() {
       const k = i % 20
       const text = `entry ${i} ${'lorem ipsum dolor sit amet '.repeat(1 + (i % 5))}`
       const [topic, op] = k < 8
-        ? ['notes' as const, await app.write('notes', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO notes (id, author, body) VALUES (?, ?, ?)', params: [`n${i}`, app.identity.accountId ?? '', text] }] } })]
+        ? ['notes' as const, await app.write('notes', 'exec', { command: 'exec', arguments: { statements: [{ sql: 'INSERT INTO notes (id, author, body) VALUES (?, ?, ?)', params: [`n${i}`, accountOf.get(app.publicKeyHex) ?? '', text] }] } })]
         : k < 15 ? ['chat' as const, await app.write('chat', 'post', { text })] : ['team' as const, await app.write('team', 'post', { text })]
       const m = await op.materialized()
       if (m.outcome === 'accepted') counts[topic]++
-      else { const key = `${app.identity.accountId}:${topic}:${m.rejectionCode}`; rejected[key] = (rejected[key] ?? 0) + 1 }
+      else { const key = `${accountOf.get(app.publicKeyHex)}:${topic}:${m.rejectionCode}`; rejected[key] = (rejected[key] ?? 0) + 1 }
     }
     const seed = async (n: number, from: number, writersOf: readonly LogApplicationSession[]) => {
       for (let i = 0; i < n; i++) {
@@ -136,7 +138,7 @@ async function main() {
       const t = Date.now()
       for (const a of writersOf) {
         while (a.session.pendingCount > 0 && Date.now() - t < 300_000) { await a.sync(); if (a.session.pendingCount > 0) await new Promise(r => setTimeout(r, 500)) }
-        if (a.session.pendingCount > 0) throw new Error(`${a.identity.accountId}: ${a.session.pendingCount} writes not delivered`)
+        if (a.session.pendingCount > 0) throw new Error(`${accountOf.get(a.publicKeyHex)}: ${a.session.pendingCount} writes not delivered`)
       }
       if (Date.now() - t > 2_000) log(`delivering the last writes took ${Date.now() - t} ms`)
       for (const a of writersOf) await a.sync()

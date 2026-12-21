@@ -28,7 +28,7 @@ import {
 } from '@chronolog/peer-session'
 
 const GROUPS = ['a'.repeat(64), 'b'.repeat(64)] as const
-const owner = createLogIdentity({ accountId: 'acct:owner' })
+const owner = createLogIdentity()
 const writer = createLogIdentity()
 const outsider = createLogIdentity()
 const members = Array.from({ length: 4 }, () => createLogIdentity())
@@ -53,7 +53,7 @@ beforeAll(async () => {
 async function teamLog() {
   const host = new LogService()
   const genesis = await createLog(host, {
-    creator: owner,
+    creator: owner, creatorAccountId: 'acct:owner',
     // Each domain's content is sealed under its own key group, whose epochs the lockboxes carry
     domains: GROUPS.map((group, i) => ({ domain: `d${i}`, privacy: { content: { group } }, isDefaultDomain: i === 0, topics: [`t${i}`] })),
     initialGroups: [groupEpoch(GROUPS[0], keys.a1), groupEpoch(GROUPS[1], keys.b1)],

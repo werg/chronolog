@@ -30,9 +30,9 @@ const notes: DomainProgram = {
 
 const clock = { ms: Date.now() }
 const now = () => clock.ms
-const sequencer = createLogIdentity({ accountId: 'svc' })
-const owner = createLogIdentity({ accountId: 'acct:owner' })
-const member = createLogIdentity({ accountId: 'acct:member' })
+const sequencer = createLogIdentity()
+const owner = createLogIdentity()
+const member = createLogIdentity()
 const group = 'e'.repeat(64)
 const key1 = generateEpochKey()
 
@@ -67,7 +67,7 @@ const codeOf = async (p: Promise<unknown>) => p.then(() => 'verified', (err: { c
 beforeAll(async () => {
   service = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now })
   genesis = await createLog(service, {
-    creator: owner,
+    creator: owner, creatorAccountId: 'acct:owner',
     domains: [
       { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
       { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },

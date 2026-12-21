@@ -55,9 +55,9 @@ const names = (list: unknown) => ((list as { entries: { path: string }[] }).entr
 describe('reading the machine at a past moment', () => {
   it('shows each moment as the live view showed it, before and after an rm -rf, without running a step', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const alice = createLogIdentity({ accountId: 'alice' })
-    const bob = createLogIdentity({ accountId: 'bob' })
-    const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'process'] }] })
+    const alice = createLogIdentity()
+    const bob = createLogIdentity()
+    const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['vfs', 'process'] }] })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'reader', accountId: 'bob' })
     type Policy = { readonly mode: 'execute' } | { readonly mode: 'claims-only'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
     const open = async (identity: typeof alice, policy: Policy, store = new MemoryBytesStore()) => {
@@ -149,7 +149,7 @@ describe('reading the machine at a past moment', () => {
 
     // A replica that trusts no claim of this step never runs it: the step shows as pending, the
     // moment before it as it was
-    const stranger = createLogIdentity({ accountId: 'stranger' }).publicKeyHex
+    const stranger = createLogIdentity().publicKeyHex
     const doubter = await open(bob, { mode: 'claims-only', trustedSigners: new Set([stranger]), threshold: 1 })
     const before = await doubter.readViewAt({ factId: moments[1]!.id })
     expect(before.at.pending).toEqual([])
@@ -164,12 +164,12 @@ describe('reading the machine at a past moment', () => {
 
   it('refuses a private write this device could not read then or cannot now, and leaves out the domains it cannot read', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const bob = createLogIdentity({ accountId: 'bob' })
+    const owner = createLogIdentity()
+    const bob = createLogIdentity()
     const group = 'b2'.repeat(32)
     const key = generateEpochKey()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'owner',
       domains: [{ domain: 'pub', isDefaultDomain: true, topics: ['open'] }, { domain: 'team', privacy: { content: { group } }, isDefaultDomain: false, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
     })
@@ -249,8 +249,8 @@ describe('reading the machine at a past moment', () => {
       maxRamBytes: 1 << 20, maxFuel: 1_000_000,
     })
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const alice = createLogIdentity({ accountId: 'alice' })
-    const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
+    const alice = createLogIdentity()
+    const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
     const session = new LogSession({ logId: genesis.logId, identity: alice, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy: { mode: 'execute' } } } })
     await session.bootFromHost()
     expect((await session.bindTopic({ domain: 'd', topic: 'kv', module: await pkg('test/kv', COUNTER, []), imports: {} })).ok).toBe(true)
@@ -279,9 +279,9 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     const now = () => Date.now() + clock.offsetMs
     const notary = createLogIdentity()
     const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
-    const owner = createLogIdentity({ accountId: 'owner' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner, finality: notaryPolicy(notary.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+      creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(notary.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
     })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })

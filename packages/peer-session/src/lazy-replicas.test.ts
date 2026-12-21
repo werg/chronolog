@@ -58,8 +58,8 @@ export default {
 /** A log with one public domain whose `process` topic runs `reducer`, and an owner writing to it. */
 async function pageLog(context: TestContext, reducer: string, descriptorOf: (app: LogApplicationSession) => Promise<string>, ownerSandbox?: QuickJsSandbox) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
     { domain: 'os', isDefaultDomain: true, topics: ['process'] },
   ] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -267,8 +267,8 @@ describe('lazy against eager replicas', () => {
 
   it('a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['files'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -305,8 +305,8 @@ describe('lazy against eager replicas', () => {
 
   it('a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['chat', 'pipe'] },
       { domain: 'misc', isDefaultDomain: false, topics: ['other'] },
     ] })
@@ -386,8 +386,8 @@ describe('lazy against eager replicas', () => {
 
   it('a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -442,8 +442,8 @@ describe('lazy against eager replicas', () => {
 
   it('a write for the fork family takes its preview in a log-targeted companion, signed in the same batch, that readers list under the write', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['windows', 'other', 'third'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
@@ -501,8 +501,8 @@ describe('lazy against eager replicas', () => {
 
   it('never retries an older offline edit over a newer on-time write on the same topic', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['windows', 'notes'] },
     ] })
     const store = new MemoryBytesStore()
@@ -540,8 +540,8 @@ describe('lazy against eager replicas', () => {
 
   it('rewrites late offline commands in author order after reopening a hash-keyed store', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
     ] })
     const store = new MemoryBytesStore()
@@ -577,8 +577,8 @@ describe('lazy against eager replicas', () => {
 
   it('a write for the fork family refused as late is written again with its preview: a new companion names the new write', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })

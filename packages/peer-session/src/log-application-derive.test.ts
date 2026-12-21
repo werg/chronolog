@@ -44,8 +44,8 @@ export default {
 
 async function setup(context: TestContext, publish: boolean | 'own' = false) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner', domains: [
     { domain: 'os', isDefaultDomain: true, topics: ['process', 'publication'] },
   ] })
   const store = new MemoryBytesStore()
@@ -71,7 +71,7 @@ async function setup(context: TestContext, publish: boolean | 'own' = false) {
 
 async function coldWriter(context: TestContext, fixture: Awaited<ReturnType<typeof setup>>) {
   const { genesis, owner, host, descriptor, programHash } = fixture
-  const identity = createLogIdentity({ accountId: 'cold-writer' })
+  const identity = createLogIdentity()
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
   const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
     syncIntervalMs: 0, prefetch: false, derive: { policy: { mode: 'execute' }, attest: false },

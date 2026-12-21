@@ -51,10 +51,10 @@ async function rows(store: MemoryBytesStore): Promise<Map<string, string>> {
 
 /** A log on `store` with an owner and a writer, each of whom wrote one note, and their device stores. */
 async function twoWriters(store: MemoryBytesStore) {
-  const owner = createLogIdentity({ accountId: 'acct:owner' })
-  const maya = createLogIdentity({ accountId: 'acct:maya' })
+  const owner = createLogIdentity()
+  const maya = createLogIdentity()
   const host = new LogService({ identity: createLogIdentity(), store, autoAnchor: false })
-  const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:owner', domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }] })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: maya.publicKeyHex, role: 'writer', accountId: 'acct:maya' })
   const open = (service: LogService, identity: typeof owner, device: MemoryBytesStore) => LogSession.open({
     logId: genesis.logId, identity, host: service, domains: genesis.domains, programs: [notes], store: device,

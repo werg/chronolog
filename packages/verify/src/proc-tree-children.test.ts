@@ -111,9 +111,9 @@ const MANY = wasm(`(module
 async function fixture(context: TestContext) {
   clearPureWasiProcV3Memo()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const identity = createLogIdentity({ accountId: 'owner' })
+  const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,

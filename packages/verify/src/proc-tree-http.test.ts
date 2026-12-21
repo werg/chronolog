@@ -60,10 +60,10 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   const memory = { maxMemoryBytes: options.maxMemoryBytes ?? 256 * 1024, stackMemoryBytes: 64 * 1024 }
   const program = await compileWasmContinuation(bytes, { ...memory, allowWasi: true })
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const identity = createLogIdentity({ accountId: 'observer' })
+  const identity = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
+    creator: identity, creatorAccountId: 'observer', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs', 'other'] }],
   })
   const app = await LogApplicationSession.open({
     genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -109,7 +109,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     return sign({ id: request.id, requestDigest: requestDigest(payload), origin: 'https://example.org', approval: 'denied', error: 'denied', fetchedAtMs: 10 }, signer)
   }
   /** Admit another device as a writer and open its replica of the same log. */
-  async function member(accountId: string, who = createLogIdentity({ accountId })) {
+  async function member(accountId: string, who = createLogIdentity()) {
     await admitPrincipal(host, genesis.logId, { admitter: identity, principalHex: who.publicKeyHex, role: 'writer', accountId })
     const replica = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -206,7 +206,7 @@ describe('proc-tree observations', () => {
   it('accepts an HTTP observation only from a device of the owning account, never from an administrator', async context => {
     const { app, get, send, witness, member, reopen } = await fixture(context, httpGuest(JSON.stringify(request)))
     const owner = await member('owner')
-    const laptop = await member('owner', createLogIdentity({ accountId: 'owner' }))
+    const laptop = await member('owner', createLogIdentity())
     const stranger = await member('stranger')
     expect(await owner.submit('spawn')).toMatchObject({ outcome: 'accepted' })
     await app.sync()

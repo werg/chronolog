@@ -372,8 +372,8 @@ describe('hosted log service', () => {
   it('transports one full-sized artifact intact, keeps the batch cap and honors explicit HTTP limits', async () => {
     const service = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { client } = overHttp(service)
-    const owner = createLogIdentity({ accountId: 'artifact-owner' })
-    const { logId } = await createLog(client, { creator: owner, domains: [
+    const owner = createLogIdentity()
+    const { logId } = await createLog(client, { creator: owner, creatorAccountId: 'artifact-owner', domains: [
       { domain: 'd', isDefaultDomain: true, topics: ['t'] },
     ] })
     const node = (data: Uint8Array) => ({ hash: computeCasHash(data), encoded: encodeCasNode(data, []), partition: 'public' as const })
@@ -391,12 +391,12 @@ describe('hosted log service', () => {
   })
 
   it('serves sessions over HTTP and goes on from its store after a restart, without replaying anything', async () => {
-    const identity = createLogIdentity({ accountId: 'log-service' })
+    const identity = createLogIdentity()
     const store = new MemoryBytesStore()
     const first = openLogServiceHost({ identity, store })
     const { client } = overHttp(first)
 
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const member = createLogIdentity()
     const group = 'd'.repeat(64)
     const key = generateEpochKey()
@@ -413,7 +413,7 @@ describe('hosted log service', () => {
         pseudonymSeed,
       })
     const genesis = await createLog(client, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [
         { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
         { domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, topics: ['notes'] },
@@ -1050,12 +1050,12 @@ describe('hosted log service', () => {
       identity: createLogIdentity(), store: new MemoryBytesStore(),
       suspendedAccount: (_logId, account) => suspended && account === 'owner',
     })
-    const owner = createLogIdentity({ accountId: 'owner' })
+    const owner = createLogIdentity()
     const signer = suspended ? owner : createLogIdentity()
     // Guests write to the public topic (a grant on it, not on the page: it gives no read of the page)
     const topic = privateDefault ? 'topic:feed' : 'topic:app'
     const { logId } = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'owner',
       grants: who === null ? [] : [{ subject: who === 'anyone' ? ANYONE : SIGNED_IN, role: 'writer', target: topic }],
       ...(privateDefault ? { domains: [
         { domain: 'feed', isDefaultDomain: false, topics: ['feed'] },
@@ -1161,16 +1161,16 @@ describe('hosted log service', () => {
   it('stops serving a suspended account at once: no pulls, no writes, until the host lifts it', async () => {
     const suspended = new Set<string>()
     const host = openLogServiceHost({
-      identity: createLogIdentity({ accountId: 'log-service' }),
+      identity: createLogIdentity(),
       store: new MemoryBytesStore(),
       suspendedAccount: (_logId, accountId) => suspended.has(accountId),
     })
-    const owner = createLogIdentity({ accountId: 'agent:a1' })
+    const owner = createLogIdentity()
     const group = 'e'.repeat(64)
     const key = generateEpochKey()
     const pseudonym = createPseudonym()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'agent:a1',
       domains: [
         { domain: 'feed', isDefaultDomain: true, topics: ['feed'] },
         { domain: 'team', privacy: { content: { group } }, topics: ['notes'] },
@@ -1199,12 +1199,12 @@ describe('hosted log service', () => {
   it('answers a retry of a fact it holds with that entry, though the author was suspended since', async () => {
     const suspended = new Set<string>()
     const host = openLogServiceHost({
-      identity: createLogIdentity({ accountId: 'log-service' }),
+      identity: createLogIdentity(),
       store: new MemoryBytesStore(),
       suspendedAccount: (_logId, accountId) => suspended.has(accountId),
     })
-    const owner = createLogIdentity({ accountId: 'agent:a2' })
-    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, creatorAccountId: 'agent:a2', domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
     const fact = (n: number) => signFact(
       { v: 1, author: owner.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: { n } }] },
       owner.signingSeed,
@@ -1398,7 +1398,7 @@ it('marks internal Merkle subtrees complete so a cold CoW writer only uploads di
 })
 
 it('reads prior CAS keys in parallel via getMany during #commitWithCas instead of sequential get calls', async () => {
-  const owner = createLogIdentity({ accountId: 'owner' })
+  const owner = createLogIdentity()
   const store = new MemoryBytesStore()
   const rawCas = new MemoryBytesStore()
   let getManyCalls = 0
@@ -1410,7 +1410,7 @@ it('reads prior CAS keys in parallel via getMany during #commitWithCas instead o
   }
   const host = new LogService({ identity: createLogIdentity(), store, casStore: rawCas })
   const { logId } = await createLog(host, {
-    creator: owner,
+    creator: owner, creatorAccountId: 'owner',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }],
   })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -1436,12 +1436,12 @@ it('reads prior CAS keys in parallel via getMany during #commitWithCas instead o
 
 it('skips authorityRows and authority-history scans across stateless LogService instances via authorityCache and timeMs fast path', async () => {
   const { createLogAuthorityCache } = await import('./log-service.js')
-  const owner = createLogIdentity({ accountId: 'owner' })
+  const owner = createLogIdentity()
   const store = new MemoryBytesStore()
   const authorityCache = createLogAuthorityCache()
   const host1 = new LogService({ identity: createLogIdentity(), store, authorityCache })
   const { logId } = await createLog(host1, {
-    creator: owner,
+    creator: owner, creatorAccountId: 'owner',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }],
   })
   const authPrefix = LogStoreKeys.domain(logId, 'authority') + '/e/'

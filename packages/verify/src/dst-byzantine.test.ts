@@ -45,12 +45,12 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
       const cluster = new DstCluster(seed, { network: { dropRate: 0.15, duplicateRate: 0.2, maxDelayTicks: 2 } })
       clusters.push(cluster)
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
-      const [admin, peerB, peerC, blind] = ['admin', 'b', 'c', 'blind'].map(name => createLogIdentity({ accountId: `acct:dst-${name}` }))
+      const [admin, peerB, peerC, blind] = Array.from({ length: 4 }, () => createLogIdentity())
       const group = 'ab'.repeat(32), key = generateEpochKey()
       const skews = { admin: -250, peerB: 0, peerC: 350, blind: 0 } as const
       // The log is created no later than the slowest clock reads, so no peer writes before its genesis
       const genesis = await createLog(host, {
-        creator: admin!,
+        creator: admin!, creatorAccountId: 'acct:dst-admin',
         createdAtMs: cluster.virtualTimeMs + Math.min(...Object.values(skews)),
         initialGroups: [groupEpoch(group, key)],
         domains: [{ domain: 'app', privacy: { content: { group } }, isDefaultDomain: true, topics: ['counter'] }],

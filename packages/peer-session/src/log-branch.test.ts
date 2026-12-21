@@ -62,11 +62,11 @@ export default {
 
 async function setupCounter(context: TestContext, options: { readonly finality?: 'none' | 'host-notary' } = {}) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const owner = createLogIdentity({ accountId: 'owner' })
+  const owner = createLogIdentity()
   // `host-notary`: a deployed page's notary window, so a write stays provisional for minutes
   const finality = options.finality === 'none' ? 'none' : options.finality === 'host-notary' ? notaryPolicy(host.info().anchorKeyHex, { slackMs: 300_000 }) : quickFinality(host)
   const genesis = await createLog(host, { finality,
-    creator: owner,
+    creator: owner, creatorAccountId: 'owner',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
   })
   const store = new MemoryBytesStore()
@@ -129,8 +129,8 @@ describe('LogBranch with an AbortSignal', () => {
   it('stops a runaway one-shot run on a scratchpad branch at once and keeps nothing of the aborted batch, here and over the owner port', async context => {
     clearPureWasiProcV3Memo()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner,
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }] })
     let started = 0
     const code = runLaneWorkerCode()
@@ -217,8 +217,8 @@ export default {
 
 async function stepScratchpad(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['steps'] }] })
+  const owner = createLogIdentity()
+  const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', isDefaultDomain: true, topics: ['steps'] }] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   context.onTestFinished(() => app.close())
   await app.sync()
@@ -322,9 +322,9 @@ describe('LogApplicationSession.branch', () => {
 
   it('runs real chronolog:derive on a local branch without leaking attestations onto the parent log', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'owner',
       domains: [{ domain: 'os', isDefaultDomain: true, topics: ['proc'] }],
     })
     const app = await LogApplicationSession.open({
@@ -380,7 +380,7 @@ describe('LogApplicationSession.branch', () => {
 
   it('creates a shared branch backed by a child log that another participant joins and publishes back', async context => {
     const { host, owner, genesis, app: alice } = await setupCounter(context)
-    const bobId = createLogIdentity({ accountId: 'bob' })
+    const bobId = createLogIdentity()
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
     const bob = await LogApplicationSession.open({
       genesis,
@@ -459,7 +459,7 @@ describe('LogApplicationSession.branch', () => {
 
   it('starts a shared branch from what its creator shows now, a write inside the notary window included, and a participant joins from that base', async context => {
     const { host, owner, genesis, app: alice } = await setupCounter(context, { finality: 'host-notary' })
-    const bobId = createLogIdentity({ accountId: 'bob' })
+    const bobId = createLogIdentity()
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
     // Bob's page gets no pushed notices, so it holds only what it pulled
     const quiet = new Proxy(host, {
@@ -503,13 +503,31 @@ describe('LogApplicationSession.branch', () => {
     expect(shared.genesis!.origin!.base).toMatchObject({ domain: 'app', finalThroughMs: null, tailCount: 2 })
   }, 30_000)
 
+  it('creates a shared branch under the account the page knows its device by, and under none when it knows none', async context => {
+    const { host, owner, genesis, app } = await setupCounter(context, { finality: 'none' })
+    const owned = await app.branch({ domain: 'app', shared: true })
+    context.onTestFinished(() => owned.close())
+    expect(owned.genesis!.creatorAccountId).toBe('owner')
+    const carol = createLogIdentity(), dave = createLogIdentity()
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: carol.publicKeyHex, role: 'writer', accountId: 'acct:carol' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: dave.publicKeyHex, role: 'writer' })
+    for (const [identity, account] of [[carol, 'acct:carol'], [dave, undefined]] as const) {
+      const member = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      context.onTestFinished(() => member.close())
+      await member.sync()
+      const branch = await member.branch({ domain: 'app', shared: true })
+      context.onTestFinished(() => branch.close())
+      expect(branch.genesis!.creatorAccountId).toBe(account)
+    }
+  }, 30_000)
+
   it('never joins a branch from a base it cannot replay: a forged tail, another log\'s child or a child bound at another state is refused', async context => {
     const { host, owner, genesis, app } = await setupCounter(context, { finality: 'none' })
     await app.write('counter', 'add', { delta: 4, tag: 'base' })
     const shared = await app.branch({ domain: 'app', shared: true })
     context.onTestFinished(() => shared.close())
     const origin = shared.genesis!.origin!
-    const child = (o: typeof origin) => createLog(host, { creator: owner, finality: 'none', domains: genesis.domains.map(domainOptionsOf), origin: o })
+    const child = (o: typeof origin) => createLog(host, { creator: owner, creatorAccountId: 'owner', finality: 'none', domains: genesis.domains.map(domainOptionsOf), origin: o })
 
     await expect(app.joinBranch(await child({ ...origin, base: { ...origin.base!, tailDigest: 'f'.repeat(64) } }))).rejects.toThrow('BRANCH_BASE_UNAVAILABLE')
     await expect(app.joinBranch(await child({ ...origin, parentLogId: 'a'.repeat(64) }))).rejects.toThrow('BRANCH_BASE_MISSING')
@@ -928,11 +946,11 @@ describe('a branch write declares content as a log write does', () => {
   for (const variant of ['public', 'sealed'] as const) it(`a local branch submit, simulate and rebase declare \`content\`, and so does its publish; without it the read is content:undeclared on the branch and on the log alike (${variant} domain)`, async context => {
     const sealed = variant === 'sealed'
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'owner' })
+    const owner = createLogIdentity()
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const group = 'cd'.repeat(32), secret = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'owner',
       ...(sealed ? { initialGroups: [groupEpoch(group, secret)] } : {}),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['reader'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
     })

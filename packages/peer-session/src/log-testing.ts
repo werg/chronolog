@@ -85,7 +85,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
   }
 
   const host = new LogService({ now })
-  const identities = peerNames.map(name => createLogIdentity({ accountId: `acct:${name}` }))
+  const identities = peerNames.map(() => createLogIdentity())
   const hasPrivate = options.privateDomain === true || options.bindings.some(b => b.domain === 'private')
   const privateGroupId = hasPrivate ? bytesToHex(sha256Sync(utf8('group:test-private'))) : null
   const epoch1Key = hasPrivate ? generateEpochKey() : null
@@ -103,6 +103,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
 
   const genesis = await createLog(host, {
     creator: identities[0]!,
+    creatorAccountId: `acct:${peerNames[0]!}`,
     createdAtMs,
     ...(options.grants !== undefined ? { grants: options.grants } : {}),
     trustedIssuers: [host.identity.publicKeyHex],

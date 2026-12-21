@@ -798,8 +798,11 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   let childGenesis: DomainLogGenesis | undefined
   if (session.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
     const parent = await session.logGenesis()
+    // The child's creator is this device under the account the parent log knows it as, if any
+    const account = session.authorityView?.latest().registers.accounts.get(session.identity.publicKeyHex)
     childGenesis = await createLog(session.host, {
       creator: session.identity,
+      ...(account !== undefined ? { creatorAccountId: account } : {}),
       // The child settles, orders and seals as its parent started (the same signers, window and quorum)
       finality: parent.authorityFinality.policy,
       grants: parent.grants,

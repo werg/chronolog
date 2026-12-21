@@ -177,9 +177,9 @@ it('stages the commands before each rename, then a move, and sees the moved entr
 
 it('replays the moves on a fresh peer, which reaches the same drive with the moved file\'s pages', async context => {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const identity = createLogIdentity({ accountId: 'mover' })
+  const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
+    creator: identity, creatorAccountId: 'mover', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'vfs'] }],
   })
   const open = async (who: typeof identity, trust = false) => {
     const app = await LogApplicationSession.open({
@@ -227,7 +227,7 @@ it('replays the moves on a fresh peer, which reaches the same drive with the mov
   expect(done).toMatchObject({ status: 'exited', stdout: expect.stringMatching(/\|A$/u) })
   // A fresh peer that executes each step, and one that takes the attested answers, replay the log
   // to the same drive and process
-  for (const peer of [await open(createLogIdentity({ accountId: 'fresh' })), await open(createLogIdentity({ accountId: 'trusting' }), true)]) {
+  for (const peer of [await open(createLogIdentity()), await open(createLogIdentity(), true)]) {
     for (const path of ['/note/a', '/note/e', '/note/d/a', '/note/d/f', '/note/d/g', '/note/full/x']) {
       expect(await stat(peer, path), path).toEqual(await stat(app, path))
     }

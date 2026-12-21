@@ -32,8 +32,8 @@ function delta<T>(fn: () => Promise<T>): Promise<{ value: T; counts: Record<(typ
 
 async function openLog(domains: readonly DomainOptions[]) {
   const clock = { t: 1_000_000 }
-  const owner = createLogIdentity({ accountId: 'owner' })
-  const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: AUTHORITY_POLICY, domains: domains.map(d => ({ finality: POLICY, ...d })) })
+  const owner = createLogIdentity()
+  const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: AUTHORITY_POLICY, domains: domains.map(d => ({ finality: POLICY, ...d })) })
   const session = new LogSession({
     logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [LIST],
     initialBindings: genesis.domains.map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),

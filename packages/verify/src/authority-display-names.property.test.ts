@@ -28,7 +28,7 @@ const NAMES = ['Ada', 'Bob', 'Zed'] as const
 
 // Keys are slow to make: one pool for every run
 const issuer = createLogIdentity()
-const owner = createLogIdentity({ accountId: 'acct:owner' })
+const owner = createLogIdentity()
 const devices = Array.from({ length: 4 }, () => createLogIdentity())
 
 /** Registers as comparable data, with every display name (the registers' and the join requests') left out. */

@@ -21,8 +21,8 @@ import { programRef } from './program-bodies.js'
  * placeholders): every registry check comes before the receipt verifier, which then refuses.
  */
 const T0 = 1_000_000
-const owner = createLogIdentity({ accountId: 'owner' })
-const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: T0, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+const owner = createLogIdentity()
+const { genesis } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: T0, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
 const PROGRAM: PageSequenceProgram = { profile: { kind: 'signed-updates' }, filter: { op: 'literal', value: true }, output: { kind: 'count' } }
 const fact = (t: number) => signFact({ v: 1, author: owner.publicKey, authorTime: t, target: { kind: 'log', logId: genesis.logId }, label: 'public',
   parts: [{ kind: 'command', topic: 'list', command: 'add', input: t }] }, owner.signingSeed)

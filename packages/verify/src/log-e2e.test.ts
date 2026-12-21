@@ -64,8 +64,8 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   it('1. A new device self-admits after public boot; a returning principal verifies authority and gets checkpoint and private deltas', async () => {
     const host = new LogService({ now: clock.now })
-    const owner = createLogIdentity({ accountId: 'acct:alice' })
-    const newDevice = createLogIdentity({ accountId: 'acct:bob' })
+    const owner = createLogIdentity()
+    const newDevice = createLogIdentity()
     const groupId = bytesToHex(sha256Sync(utf8('group:private-notes')))
     const epoch1Key = generateEpochKey()
     const notesProg = createNotesProgram()
@@ -88,7 +88,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     clock.set(1_700_000_000_000)
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:alice',
       trustedIssuers: [host.identity.publicKeyHex],
       domains: [
         { domain: 'public', isDefaultDomain: true, topics: ['feed'] },
@@ -252,13 +252,13 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   it('2. Multi-peer convergence over cursor-based catch-up + content-intrinsic Negentropy after network partition', async () => {
     const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity({ accountId: 'acct:alice' })
-    const bob = createLogIdentity({ accountId: 'acct:bob' })
-    const carol = createLogIdentity({ accountId: 'acct:carol' })
+    const alice = createLogIdentity()
+    const bob = createLogIdentity()
+    const carol = createLogIdentity()
     const notesProg = createNotesProgram()
 
     const genesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })
@@ -346,16 +346,16 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   it('3. Honest offline-writer rewrap retry across member removal & minWriteEpoch rotation (zero offline edits lost; removed member blocked)', async () => {
     const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity({ accountId: 'acct:alice' })
-    const bob = createLogIdentity({ accountId: 'acct:bob' })
-    const charlie = createLogIdentity({ accountId: 'acct:charlie' })
+    const alice = createLogIdentity()
+    const bob = createLogIdentity()
+    const charlie = createLogIdentity()
     const groupId = bytesToHex(sha256Sync(utf8('group:engineering')))
     const epoch1Key = generateEpochKey()
     const epoch2Key = generateEpochKey()
     const notesProg = createNotesProgram()
 
     const genesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
@@ -440,14 +440,14 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
   it('3b. A reader whose grant expired on a quiet page gets nothing written after it: the service refuses the epoch it held, and the queued write goes out under the next', async () => {
     const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity({ accountId: 'acct:alice' })
-    const dana = createLogIdentity({ accountId: 'acct:dana' })
+    const alice = createLogIdentity()
+    const dana = createLogIdentity()
     const groupId = bytesToHex(sha256Sync(utf8('group:expiring-reader')))
     const epoch1Key = generateEpochKey()
     const epoch2Key = generateEpochKey()
     const notesProg = createNotesProgram()
     const genesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
@@ -502,15 +502,15 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
   it('3c. Peers refuse a stale writer\'s envelope under an epoch a rotation closed, keep passing on history written before it, and take the write once its writer seals it again', async () => {
     const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity({ accountId: 'acct:alice' })
-    const bob = createLogIdentity({ accountId: 'acct:bob' })
-    const carol = createLogIdentity({ accountId: 'acct:carol' })
+    const alice = createLogIdentity()
+    const bob = createLogIdentity()
+    const carol = createLogIdentity()
     const groupId = bytesToHex(sha256Sync(utf8('group:peer-min-write')))
     const epoch1Key = generateEpochKey()
     const epoch2Key = generateEpochKey()
     const notesProg = createNotesProgram()
     const genesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       domains: [{ domain: 'team', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
@@ -579,10 +579,10 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   it('4. Notifications: Layer-2 opaque tags, Layer-1 epoch-rotation wakeup, older-view protection, and bad_notice K-confirmation revocation', async () => {
     const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity({ accountId: 'acct:alice' })
-    const reviewPilot = createLogIdentity({ accountId: 'acct:review-pilot' })
-    const releaseCaptain = createLogIdentity({ accountId: 'acct:release-captain' })
-    const spammer = createLogIdentity({ accountId: 'acct:spammer' })
+    const alice = createLogIdentity()
+    const reviewPilot = createLogIdentity()
+    const releaseCaptain = createLogIdentity()
+    const spammer = createLogIdentity()
     const groupId = bytesToHex(sha256Sync(utf8('group:hub-chat')))
     const epoch1Key = generateEpochKey()
     const epoch2Key = generateEpochKey()
@@ -606,7 +606,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     })
 
     const genesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       badNoticeThreshold: 2, // K = 2 confirmed bad notices revokes `notify`
       domains: [{ domain: 'chat', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['messages'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
@@ -797,7 +797,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     // Hardened Metadata (Paranoid) disables Layer-2 opaque tags completely (Layer-1 wakeups only)
     const paranoidGenesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       domains: [{ domain: 'chat', privacy: { content: { group: groupId }, authorTime: 'sealed', author: 'pseudonym', hostView: 'opaque' }, isDefaultDomain: true, topics: ['messages'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
@@ -818,19 +818,19 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   it('5. Cross-log export/import push delivery: later source revocation denies future commands WITHOUT rewriting earlier settled prefix', async () => {
     // The service signs the project's anchors: it finalizes the commands once their window closes
     const host = new LogService({ now: clock.now, autoAnchor: false })
-    const orgAdmin = createLogIdentity({ accountId: 'acct:org-admin' })
-    const alice = createLogIdentity({ accountId: 'acct:alice' })
+    const orgAdmin = createLogIdentity()
+    const alice = createLogIdentity()
     const guardedNotesProg = createNotesProgram({ requireCanWrite: true })
 
     // Source log: TeamHome exporting `members` lookup view
     const teamHomeGenesis = await createLog(host, {
-      creator: orgAdmin,
+      creator: orgAdmin, creatorAccountId: 'acct:org-admin',
       domains: [{ domain: 'directory', isDefaultDomain: true, topics: ['members'] }],
     })
 
     // Target log: ProjectLog whose write authority depends on imported `team` view at exact committed cut
     const projectGenesis = await createLog(host, {
-      creator: orgAdmin,
+      creator: orgAdmin, creatorAccountId: 'acct:org-admin',
       finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 100, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
@@ -932,13 +932,13 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   it('6. Per-log reference-counted retention, settled forks from the replayed state (never a checkpoint claim), and a local provisional fork', async () => {
     const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity({ accountId: 'acct:alice' })
+    const alice = createLogIdentity()
     const groupId = bytesToHex(sha256Sync(utf8('group:private-repo')))
     const epoch1Key = generateEpochKey()
     const notesProg = createNotesProgram()
 
     const parentGenesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       domains: [{ domain: 'repo', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['commits'] }],
       initialGroups: [groupEpoch(groupId, epoch1Key)],
     })
@@ -1018,7 +1018,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     const sqliteDriver = await createSqliteCasDriver()
     const cleanHost = new LogService({ now: clock.now })
     const cleanParentGenesis = await createLog(cleanHost, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       domains: [{ domain: 'repo', isDefaultDomain: true, topics: ['commits'] }],
     })
     const cleanParentSession = new LogSession({
@@ -1073,11 +1073,11 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   it('7. chronolog/quotas continuous token-bucket burst rejection works alongside Datalog tumbling ingress rate windows', async () => {
     const host = new LogService({ now: clock.now })
-    const alice = createLogIdentity({ accountId: 'acct:alice' })
+    const alice = createLogIdentity()
 
     // Authority ingress: coarse O(1) Datalog tumbling window (5 facts per 60,000 ms bucket)
     const genesis = await createLog(host, {
-      creator: alice,
+      creator: alice, creatorAccountId: 'acct:alice',
       ingressRateLimit: { maxPerWindow: 5 },
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['quotas'] }],
     })

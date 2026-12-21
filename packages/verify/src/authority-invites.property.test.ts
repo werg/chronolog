@@ -45,7 +45,7 @@ const genesisWith = (grants: GenesisGrant[]): AuthorityGenesis => ({
 
 // Keys are slow to make: one pool for every run
 const issuer = createLogIdentity()
-const owner = createLogIdentity({ accountId: 'acct:owner' })
+const owner = createLogIdentity()
 const inviteKey = createLogIdentity()
 const devices = Array.from({ length: 3 }, () => createLogIdentity())
 

@@ -29,7 +29,7 @@ async function settleAuthorityFact(
  * facts over the peer fabric (`ingestPeerFacts`), or open it on a service (`openLog`).
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
-  'finality', 'creator', 'createdAtMs', 'domains', 'badNoticeThreshold', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
+  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'badNoticeThreshold', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
@@ -65,7 +65,7 @@ export function buildLogGenesis(
     domains: (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality)),
     badNoticeThreshold: options.badNoticeThreshold ?? 2,
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
-    ...(options.creator.accountId !== undefined ? { creatorAccountId: options.creator.accountId } : {}),
+    ...(options.creatorAccountId !== undefined ? { creatorAccountId: options.creatorAccountId } : {}),
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
     ...(options.ingressRateLimit !== undefined ? { ingressRateLimit: options.ingressRateLimit } : {}),
     ...(options.origin !== undefined ? { origin: options.origin } : {}),

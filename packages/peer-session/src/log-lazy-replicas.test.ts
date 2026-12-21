@@ -41,8 +41,8 @@ async function page(context: TestContext) {
   let ms = Date.now()
   const now = () => ms
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
-  const owner = createLogIdentity({ accountId: 'owner' })
-  const { logId, domains } = await createLog(host, { creator: owner, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
+  const owner = createLogIdentity()
+  const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
     { domain: 'd', isDefaultDomain: true, topics: ['calc', 'plain', 'files'] },
   ] })
   const sandboxes: QuickJsSandbox[] = []
@@ -68,8 +68,8 @@ async function page(context: TestContext) {
     await session.syncWithHost()
     return { session, cas, runs, reduced }
   }
-  const writer = async (accountId: string) => {
-    const identity = createLogIdentity({ accountId })
+  const writer = async () => {
+    const identity = createLogIdentity()
     await admitPrincipal(host, logId, { admitter: owner, principalHex: identity.publicKeyHex, role: 'writer' })
     return identity
   }
@@ -123,7 +123,7 @@ describe('lazy replicas', () => {
     // B trusts the page's signers and leaves unclaimed steps pending: the fold stops before the
     // first, shown as pending, and nothing runs
     const bStore = { bytes: new MemoryBytesStore(), cas: new ContentAddressedStore({ store: new MemoryBytesStore() }) }
-    const bob = await writer('bob')
+    const bob = await writer()
     const b = await device(bob, { policy: TRUST, attest: true, deferUnclaimedMs: Infinity }, bStore)
     expect(b.runs).toEqual([])
     expect(await states(b.session)).toEqual([null, null])
@@ -132,7 +132,7 @@ describe('lazy replicas', () => {
     expect(b.session.pendingDerivations('d')).toEqual([stop!.derivation])
 
     // C executes everything and claims it: B takes the claims and folds on, running nothing
-    const c = await device(await writer('carol'), { policy: { mode: 'execute' }, attest: true })
+    const c = await device(await writer(), { policy: { mode: 'execute' }, attest: true })
     await c.session.syncWithHost()
     await b.session.syncWithHost()
     await vi.waitFor(async () => expect(await states(b.session)).toEqual([{ x: 12 }, { y: 5 }]))
@@ -192,7 +192,7 @@ describe('lazy replicas', () => {
     const { a, device, writer, write, settle, states, advance } = await page(context)
     await write(a.session, 'plain', 'y', 5)
     await write(a.session, 'plain', 'z', 7)
-    const b = await device(await writer('bob'), { policy: TRUST, deferUnclaimedMs: 60_000 })
+    const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: 60_000 })
     expect(b.runs).toEqual([])
     // A final read leaves the replica: what it rests on runs first
     await settle(a.session, b.session)
@@ -203,7 +203,7 @@ describe('lazy replicas', () => {
     expect(await states(b.session)).toEqual(await states(a.session))
 
     // Without a release, each step waits out the grace from when the fold met it, then a sync runs it
-    const c = await device(await writer('carol'), { policy: TRUST, deferUnclaimedMs: 5_000 })
+    const c = await device(await writer(), { policy: TRUST, deferUnclaimedMs: 5_000 })
     expect(c.runs).toEqual([])
     advance(4_999)
     await c.session.syncWithHost()
@@ -217,7 +217,7 @@ describe('lazy replicas', () => {
     expect(await states(c.session)).toEqual(await states(a.session))
 
     // No grace: it runs at once
-    const e = await device(await writer('erin'), { policy: TRUST, deferUnclaimedMs: 0 }, undefined, session => {
+    const e = await device(await writer(), { policy: TRUST, deferUnclaimedMs: 0 }, undefined, session => {
       // A subsequent sync can discharge even a mistaken zero-length deferral.
       expect(session.pendingDerivations('d')).toEqual([])
     })
@@ -227,7 +227,7 @@ describe('lazy replicas', () => {
 
   it('verifies claimed results before a final read by default, not before a checkpoint, and as the policy says per topic', async context => {
     const { a, device, writer, write, settle, states } = await page(context)
-    const attester = await device(await writer('carol'), { policy: { mode: 'execute' }, attest: true })
+    const attester = await device(await writer(), { policy: { mode: 'execute' }, attest: true })
     for (let n = 1; n <= 6; n++) await write(attester.session, 'plain', `k${n}`, n, true)
     await settle(a.session, attester.session)
     const expected = await a.session.queryFinal('d', 'plain', null)
@@ -364,7 +364,7 @@ describe('lazy replicas', () => {
       return withhold ? { nodes: answer.nodes.filter(n => !named.includes(n.hash)), absent: [...answer.absent, ...hashes.filter(h => named.includes(h))] } : answer
     })
     context.onTestFinished(() => spy.mockRestore())
-    const b = await device(await writer('bob'), { policy: TRUST, deferUnclaimedMs: Infinity })
+    const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
     const pending = b.session.pendingDerivations('d')
     expect(pending).toHaveLength(1)
     // The run stops for the missing module: the step stays pending, to be asked again
@@ -384,7 +384,7 @@ describe('lazy replicas', () => {
     const leaves = await Promise.all([1, 2, 3].map(i => a.cas.put(utf8(`leaf ${i}`), [], 'public')))
     const root = await a.cas.put(utf8('root'), [...leaves].sort(), 'public')
     await a.session.publishContent([root])
-    const b = await device(await writer('bob'), { policy: TRUST })
+    const b = await device(await writer(), { policy: TRUST })
     const requests = vi.spyOn(host, 'getContent')
     context.onTestFinished(() => requests.mockRestore())
     // A closure fetch of the tree and a fetch of the root alone, at once: the second joins the first,
@@ -397,7 +397,7 @@ describe('lazy replicas', () => {
   it('runs the steps a topic rests on when its user acts on it, and later ones as they fold, until the lease is released', async context => {
     const { a, device, writer, write, states } = await page(context)
     await write(a.session, 'plain', 'y', 5)
-    const b = await device(await writer('bob'), { policy: TRUST, deferUnclaimedMs: Infinity })
+    const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
     expect(b.session.pendingDerivations('d')).toHaveLength(1)
     // Observing runs nothing
     const lease = b.session.demand.observe({ topic: 'plain' })
@@ -437,7 +437,7 @@ describe('lazy replicas', () => {
 
   it('badges each fact by how its result was obtained, verifies one fact alone with the fuel it used, and counts pending steps', async context => {
     const { a, device, writer, write, settle, states } = await page(context)
-    const carol = await writer('carol')
+    const carol = await writer()
     const attester = await device(carol, { policy: { mode: 'execute' }, attest: true })
     const first = await write(attester.session, 'plain', 'k1', 1, true)
     const second = await write(attester.session, 'plain', 'k2', 2, true)
@@ -476,7 +476,7 @@ describe('lazy replicas', () => {
 
   it('keeps each fact\'s badge with the fold across a reopen, and folds again to verify one of them', async context => {
     const { device, writer, write } = await page(context)
-    const carol = await writer('carol')
+    const carol = await writer()
     const attester = await device(carol, { policy: { mode: 'execute' }, attest: true })
     const facts: string[] = []
     for (let n = 1; n <= 33; n++) facts.push(await write(attester.session, 'plain', `k${n}`, n, true))

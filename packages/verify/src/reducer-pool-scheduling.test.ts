@@ -601,8 +601,8 @@ describe('one pool: compute tasks on worker threads', () => {
 
   beforeAll(async () => {
     const clock = { t: 10_000 }
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const built = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
+    const owner = createLogIdentity()
+    const built = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN] })
     genesis = built.genesis
     authorityFacts = built.facts
     const writer = new LogSession(sessionOptions(genesis, owner, clock))
@@ -669,7 +669,7 @@ describe('one pool: compute tasks on worker threads', () => {
       const pool = await make()
       clearMLDSA65Memo()
       resetPerfCounters()
-      const reader = new LogSession(sessionOptions(genesis, createLogIdentity({ accountId: 'reader' }), { t: readAt }, pool))
+      const reader = new LogSession(sessionOptions(genesis, createLogIdentity(), { t: readAt }, pool))
       const authority = await reader.ingestPeerFacts('authority', authorityFacts)
       const facts = await reader.ingestPeerFacts('notes', [...notes, forged(notes[3]!)])
       const anchored = await reader.ingestPeerAnchors('notes', [...anchors, forged(anchors[0]!)])

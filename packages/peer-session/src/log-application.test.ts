@@ -321,10 +321,10 @@ describe('the application session over a log service', () => {
 
   it('tells programs which writers are agents (ctx.can(\'agent\')): an agent account\'s devices, not people', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'user:owner' })
+    const owner = createLogIdentity()
     const agent = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'user:owner',
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
     })
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: agent.publicKeyHex, role: 'writer', accountId: 'agent:helper' })
@@ -1425,11 +1425,11 @@ describe('keyrings', () => {
       const { utf8, hexToBytes } = await import('@chronolog/canonical')
       const { generateEpochKey, groupEpoch, deriveLogPrincipal } = await import('./log-session.js')
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-      const owner = createLogIdentity({ accountId: 'acct:owner' })
+      const owner = createLogIdentity()
       const group = 'f'.repeat(64)
       const key = generateEpochKey()
       const genesis = await createLog(host, {
-        finality: quickFinality(host), creator: owner, trustedIssuers: [host.identity.publicKeyHex],
+        finality: quickFinality(host), creator: owner, creatorAccountId: 'acct:owner', trustedIssuers: [host.identity.publicKeyHex],
         domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)],
       })
       const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -1628,11 +1628,11 @@ describe('guardian recovery', () => {
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'acct:owner' }), carol = createLogIdentity(), stranger = createLogIdentity()
+    const owner = createLogIdentity(), carol = createLogIdentity(), stranger = createLogIdentity()
     const guardians = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const group = 'e'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
+    const genesis = await createLog(host, { finality: quickFinality(host), creator: owner, creatorAccountId: 'acct:owner', domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }], initialGroups: [groupEpoch(group, key)] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -1972,9 +1972,9 @@ describe('joining a log', () => {
 describe('approval mode and the owner account', () => {
   it('binds a device to an account that carries grants only as verified, or by the owner', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
       trustedIssuers: [host.identity.publicKeyHex],
     })
@@ -2000,9 +2000,9 @@ describe('approval mode and the owner account', () => {
 
   it('turns signed-in devices into requests an admitter approves or declines, and lowers the owner account devices grant', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
       trustedIssuers: [host.identity.publicKeyHex],
     })
@@ -2087,9 +2087,9 @@ describe('approval mode and the owner account', () => {
 
   it('lets an agent require approval but not lift it', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
       trustedIssuers: [host.identity.publicKeyHex],
     })
@@ -2113,9 +2113,9 @@ describe('approval mode and the owner account', () => {
 
   it('governs by quorum once its administrators turn it on: a direct change becomes a proposal', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
       trustedIssuers: [host.identity.publicKeyHex],
     })
@@ -2163,10 +2163,10 @@ describe('approval mode and the owner account', () => {
 describe('delegation from a Home log', () => {
   it('gives the devices a Home lists roles on a page log, and takes them back when it drops them', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity({ accountId: 'acct:ada' })
+    const person = createLogIdentity()
     const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
+    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
     const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
       LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const home = await open(homeGenesis, person)
@@ -2212,10 +2212,10 @@ describe('delegation from a Home log', () => {
   it('close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again', async () => {
     const serviceStore = new MemoryBytesStore()
     const host = new LogService({ identity: createLogIdentity(), store: serviceStore })
-    const person = createLogIdentity({ accountId: 'acct:ada' })
+    const person = createLogIdentity()
     const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
+    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
     const pageStore = new MemoryBytesStore()
     const open = (genesis: typeof homeGenesis, store = new MemoryBytesStore()) =>
       LogApplicationSession.open({ genesis, identity: person, host, store, syncIntervalMs: 0 })
@@ -2267,10 +2267,10 @@ describe('delegation from a Home log', () => {
   }, 120_000)
   it('follows a roster of thousands: read in pages, imported in parts, then only what changed', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity({ accountId: 'acct:ada' })
+    const person = createLogIdentity()
     const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
-    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
+    const pageGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
     const open = (genesis: typeof homeGenesis) =>
       LogApplicationSession.open({ genesis, identity: person, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const home = await open(homeGenesis)
@@ -2309,11 +2309,11 @@ describe('delegation from a Home log', () => {
   }, 300_000)
   it('with no grant to signed-in accounts, a Home drop takes a signed-in account\'s role away entirely', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const person = createLogIdentity({ accountId: 'acct:ada' })
+    const person = createLogIdentity()
     const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, domains })
+    const homeGenesis = await createLog(host, { finality: quickFinality(host), creator: person, creatorAccountId: 'acct:ada', domains })
     const pageGenesis = await createLog(host, { finality: quickFinality(host),
-      creator: person, domains, trustedIssuers: [host.identity.publicKeyHex],
+      creator: person, creatorAccountId: 'acct:ada', domains, trustedIssuers: [host.identity.publicKeyHex],
     })
     const open = (genesis: typeof homeGenesis, identity: ReturnType<typeof createLogIdentity>) =>
       LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -2795,7 +2795,7 @@ describe('releases and routes on the log', () => {
 })
 
 describe('who holds a key group: an inheritance cut on keys:<g> and read grants there', () => {
-  const setupLog = async (creator: ReturnType<typeof createLogIdentity>, opts: { keyPersonal: boolean; handOverTo?: string }) => {
+  const setupLog = async (creator: ReturnType<typeof createLogIdentity>, creatorAccountId: string, opts: { keyPersonal: boolean; handOverTo?: string }) => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
     const { utf8 } = await import('@chronolog/canonical')
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
@@ -2803,7 +2803,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     const shared = 'a'.repeat(64), personal = 'b'.repeat(64)
     const sharedKey = generateEpochKey(), personalKey = generateEpochKey()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator,
+      creator, creatorAccountId,
       domains: [
         { domain: 'shared', privacy: { content: { group: shared } }, isDefaultDomain: true, topics: ['notes'] },
         { domain: 'personal', privacy: { content: { group: personal } }, isDefaultDomain: false, topics: ['diary'] },
@@ -2815,8 +2815,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
         // A creator making the page for someone else hands it over at genesis and stays an admin
         ...(opts.handOverTo === undefined ? [] : [
           { relation: 'grant' as const, subject: `acct:${opts.handOverTo}`, role: 'owner', target: 'page' },
-          { relation: 'grant' as const, subject: `acct:${creator.accountId!}`, role: 'admin', target: 'page' },
-          { relation: 'revoke_grant' as const, subject: `acct:${creator.accountId!}`, role: 'owner', target: 'page' },
+          { relation: 'grant' as const, subject: `acct:${creatorAccountId}`, role: 'admin', target: 'page' },
+          { relation: 'revoke_grant' as const, subject: `acct:${creatorAccountId}`, role: 'owner', target: 'page' },
         ]),
       ],
       initialGroups: [groupEpoch(shared, sharedKey), ...(opts.keyPersonal ? [groupEpoch(personal, personalKey)] : [])],
@@ -2837,8 +2837,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
   }
 
   it('keys a group to the accounts granted it; removing one of their devices rotates it at once, since whoever may remove a holder holds it too', async () => {
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, { keyPersonal: true })
+    const owner = createLogIdentity()
+    const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, 'acct:owner', { keyPersonal: true })
     const a = await open(owner)
     a.session.setGroupKey(shared, 1, sharedKey)
     a.session.setGroupKey(personal, 1, personalKey)
@@ -2879,8 +2879,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
   }, 120_000)
 
   it('keys a group to the one device a grant names by its key, whatever account it signs in as', async () => {
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, { keyPersonal: true })
+    const owner = createLogIdentity()
+    const { personal, personalKey, sharedKey, shared, open, attested } = await setupLog(owner, 'acct:owner', { keyPersonal: true })
     const a = await open(owner)
     a.session.setGroupKey(shared, 1, sharedKey)
     a.session.setGroupKey(personal, 1, personalKey)
@@ -2906,8 +2906,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
   }, 120_000)
 
   it('delivers a group only to the members its grants admit; others read the rest and are refused its writes', async () => {
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
-    const { genesis, shared, personal, sharedKey, personalKey, open, attested } = await setupLog(owner, { keyPersonal: true })
+    const owner = createLogIdentity()
+    const { genesis, shared, personal, sharedKey, personalKey, open, attested } = await setupLog(owner, 'acct:owner', { keyPersonal: true })
     const a = await open(owner)
     a.session.setGroupKey(shared, 1, sharedKey)
     a.session.setGroupKey(personal, 1, personalKey)
@@ -2918,7 +2918,7 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
     expect(a.holdsGroup(personal)).toBe(true)
 
     // An agent (an admin) and a guest account: the shared group, not the personal one
-    const agent = createLogIdentity({ accountId: 'agent:helper' }), guest = createLogIdentity(), phone = createLogIdentity()
+    const agent = createLogIdentity(), guest = createLogIdentity(), phone = createLogIdentity()
     await a.admitMember({ principalHex: agent.publicKeyHex, role: 'admin', accountId: 'agent:helper' })
     const ag = await open(agent)
     await ag.sync()
@@ -2970,8 +2970,8 @@ describe('who holds a key group: an inheritance cut on keys:<g> and read grants 
   }, 60_000)
 
   it('an agent that creates the log for a person leaves the owner-only group unkeyed; the owner device keys it on its first sync', async () => {
-    const agent = createLogIdentity({ accountId: 'agent:maker' })
-    const { personal, shared, sharedKey, open, attested } = await setupLog(agent, { keyPersonal: false, handOverTo: 'acct:owner' })
+    const agent = createLogIdentity()
+    const { personal, shared, sharedKey, open, attested } = await setupLog(agent, 'agent:maker', { keyPersonal: false, handOverTo: 'acct:owner' })
     const ag = await open(agent)
     ag.session.setGroupKey(shared, 1, sharedKey)
     await ag.sync()

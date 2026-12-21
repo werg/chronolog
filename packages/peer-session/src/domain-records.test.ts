@@ -38,14 +38,14 @@ import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, RE
  */
 
 const T0 = 1_000_000
-const owner = createLogIdentity({ accountId: 'owner' })
-const writer = createLogIdentity({ accountId: 'writer' })
+const owner = createLogIdentity()
+const writer = createLogIdentity()
 const SEALED: DomainPrivacy = { ...DEFAULT_DOMAIN_PRIVACY, authorTime: 'sealed', author: 'pseudonym' }
 const NOTARY: VerifierBinding = { verifier: 'anchor-quorum', policy: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }) }
 
 function genesisOf(): DomainLogGenesis {
   return buildLogGenesis({
-    creator: owner,
+    creator: owner, creatorAccountId: 'owner',
     createdAtMs: T0,
     domains: [
       { domain: 'notes', topics: ['list'], isDefaultDomain: true },
@@ -122,13 +122,13 @@ describe('genesis v2', () => {
     const notary = notaryPolicy(owner.publicKeyHex)
     const open = [{ subject: ANYONE, role: 'writer', target: PAGE }, { subject: ANYONE, role: 'reader', target: PAGE }]
     const { genesis } = buildLogGenesis({
-      creator: owner, createdAtMs: T0, grants: open, finality: notary,
+      creator: owner, creatorAccountId: 'owner', createdAtMs: T0, grants: open, finality: notary,
       domains: [{ domain: 'a', topics: ['x'], isDefaultDomain: true }, { domain: 'b', topics: ['y'], finality: 'none' }],
     })
     expect(genesis.authorityRules).toBe(STANDARD_AUTHORITY_RULES_REF)
     expect(STANDARD_AUTHORITY_RULES_REF).toBe(programRef(utf8(STANDARD_AUTHORITY_RULES)))
     expect(genesis.grants).toEqual(open)
-    expect(buildLogGenesis({ creator: owner, createdAtMs: T0, grants: [] }).genesis.grants).toEqual([])
+    expect(buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: T0, grants: [] }).genesis.grants).toEqual([])
     // The creator owns the page (its account), and the genesis grants hold from the start
     const initial = AuthorityRegisters.initial(authorityGenesisOf(genesis))
     expect([...initial.grants.values()].map(g => [g.subject, g.role, g.target]).sort()).toEqual([
@@ -144,7 +144,7 @@ describe('genesis v2', () => {
 
   it('refuses an unknown or unsupported lane, an invalid fact fuel and a malformed privacy, at creation and in the genesis check', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const base = { creator: owner, domains: [{ domain: 'app', topics: ['t'], isDefaultDomain: true }] }
+    const base = { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', topics: ['t'], isDefaultDomain: true }] }
     await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'sideways' as never }] })).rejects.toThrow('DOMAIN_LANE_INVALID')
     await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'settled-sequence' }] })).rejects.toThrow('DOMAIN_LANE_UNSUPPORTED')
     for (const factFuel of [0, -5, 1.5, MAX_FACT_FUEL + 1]) {
@@ -173,9 +173,9 @@ describe('genesis v2', () => {
   it('refuses two domains marked default, at creation and when a service opens a hand-built genesis', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const two = [{ domain: 'a', topics: ['x'], isDefaultDomain: true }, { domain: 'b', topics: ['y'], isDefaultDomain: true }]
-    await expect(createLog(service, { creator: owner, domains: two })).rejects.toThrow('DOMAIN_RECORD_INVALID: domains a and b are both marked default')
-    expect(() => buildLogGenesis({ creator: owner, domains: two, createdAtMs: Date.now() })).toThrow('DOMAIN_RECORD_INVALID')
-    const { genesis } = buildLogGenesis({ creator: owner, domains: [two[0]!, { ...two[1]!, isDefaultDomain: false }], createdAtMs: Date.now() })
+    await expect(createLog(service, { creator: owner, creatorAccountId: 'owner', domains: two })).rejects.toThrow('DOMAIN_RECORD_INVALID: domains a and b are both marked default')
+    expect(() => buildLogGenesis({ creator: owner, creatorAccountId: 'owner', domains: two, createdAtMs: Date.now() })).toThrow('DOMAIN_RECORD_INVALID')
+    const { genesis } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', domains: [two[0]!, { ...two[1]!, isDefaultDomain: false }], createdAtMs: Date.now() })
     const body = { ...genesis, domains: genesis.domains.map(d => ({ ...d, isDefaultDomain: true })) }
     await expect(service.openLog({ genesis: { ...body, logId: computeGenesisLogId(body) } })).rejects.toThrow('both marked default')
     // One marked, or none, still opens
@@ -496,7 +496,7 @@ describe('per-domain fact fuel', () => {
   }
   const outcomeWith = async (factFuel: number | undefined): Promise<string | undefined> => {
     const { genesis } = buildLogGenesis({
-      creator: owner, createdAtMs: T0, finality: 'none',
+      creator: owner, creatorAccountId: 'owner', createdAtMs: T0, finality: 'none',
       domains: [{ domain: 'app', topics: ['heavy'], isDefaultDomain: true, ...(factFuel !== undefined ? { factFuel } : {}) }],
     })
     const session = new LogSession({
@@ -534,7 +534,7 @@ export default { reduce(state, tx) { return { ok: true, state: invoke(tx.payload
   const wasmFact = async (factFuel: number | undefined, n: number) => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const genesis = await createLog(host, {
-      creator: owner, finality: 'none',
+      creator: owner, creatorAccountId: 'owner', finality: 'none',
       domains: [{ domain: 'app', topics: ['spin'], isDefaultDomain: true, ...(factFuel !== undefined ? { factFuel } : {}) }],
     })
     const device = async () => {

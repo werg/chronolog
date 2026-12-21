@@ -262,7 +262,7 @@ async function checkDatalogO1DeltaAndSemiNaive(): Promise<Record<string, number>
  * ML-DSA-65 devices do.
  */
 function measureAuthorityAdmission(members: number, samples: number): { readonly medianMs: number; readonly fuel: number; readonly replayMs: number } {
-  const owner = createLogIdentity({ accountId: 'acct:owner' })
+  const owner = createLogIdentity()
   const logId = bytesToHex(sha256Sync(utf8(`bench:authority-admission:${members}`)))
   const genesis: AuthorityGenesis = {
     logId,
@@ -348,15 +348,15 @@ async function measureDelegationImport(size: number): Promise<{
   readonly changeMs: number
 }> {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const homeOwner = createLogIdentity({ accountId: 'acct:home' })
+  const homeOwner = createLogIdentity()
   const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
-  const home = await createLog(host, { creator: homeOwner, domains })
+  const home = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home', domains })
   const publish = (body: { entries: [string, Uint8Array][] } | { changes: { set: [string, Uint8Array][]; removed: string[] } }) =>
     publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body })
   const roster: DelegationGrant[] = Array.from({ length: size }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
   await publish({ entries: delegationViewEntries(roster) })
 
-  const owner = createLogIdentity({ accountId: 'acct:owner' })
+  const owner = createLogIdentity()
   const logId = bytesToHex(sha256Sync(utf8(`bench:delegation-import:${size}`)))
   const genesis: AuthorityGenesis = {
     logId, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',

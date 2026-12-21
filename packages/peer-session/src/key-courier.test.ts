@@ -36,13 +36,13 @@ export default {
 describe('Milestone 3: narrow courier role', () => {
   it('lets an always-on agent deliver encrypted group keys without granting admin, bind, or admit powers', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const issuer = createLogIdentity({ accountId: 'issuer' })
-    const owner = createLogIdentity({ accountId: 'owner' })
-    const agent = createLogIdentity({ accountId: 'agent:helper' })
-    const newcomer = createLogIdentity({ accountId: 'bob' })
+    const issuer = createLogIdentity()
+    const owner = createLogIdentity()
+    const agent = createLogIdentity()
+    const newcomer = createLogIdentity()
 
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'owner',
       trustedIssuers: [issuer.publicKeyHex],
       domains: [{ domain: 'notes', privacy: { content: { group: 'default' } }, isDefaultDomain: true, topics: ['notes'] }],
     })
@@ -148,12 +148,12 @@ describe('Milestone 3: narrow courier role', () => {
   })
   it('admits a keyring that is not online with its wrap key: members seal it keys once its admission is seen, and it later opens them and seals them to a new device with nobody else online', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-    const issuer = createLogIdentity({ accountId: 'issuer' })
-    const owner = createLogIdentity({ accountId: 'owner' })
+    const issuer = createLogIdentity()
+    const owner = createLogIdentity()
     const keyring = createLogIdentity()
-    const newcomer = createLogIdentity({ accountId: 'owner' })
+    const newcomer = createLogIdentity()
     const genesis = await createLog(host, { finality: quickFinality(host),
-      creator: owner,
+      creator: owner, creatorAccountId: 'owner',
       trustedIssuers: [issuer.publicKeyHex],
       domains: [{ domain: 'notes', privacy: { content: { group: 'default' } }, isDefaultDomain: true, topics: ['notes'] }],
     })

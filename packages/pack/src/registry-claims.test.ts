@@ -5,8 +5,8 @@ import { RegistryClient, createAuditClaimFact, createBuildClaimFact, verifyRegis
 
 describe('Milestone 3: @chronolog/pack single-signed SignedFact build & audit claims', () => {
   it('verifies single-signed build claims and audit verdicts without double-signing and detects tampering/revocation', () => {
-    const builder = createLogIdentity({ accountId: 'builder-1' })
-    const auditor = createLogIdentity({ accountId: 'auditor-1' })
+    const builder = createLogIdentity()
+    const auditor = createLogIdentity()
     const logId = 'a'.repeat(64)
     const drvRef = `cas:sha256-${'b'.repeat(64)}`
     const pkgRef = `cas:sha256-${'c'.repeat(64)}`
@@ -88,9 +88,9 @@ describe('Milestone 3: @chronolog/pack single-signed SignedFact build & audit cl
     const logId = 'a'.repeat(64)
     const drvRef = `cas:sha256-${'b'.repeat(64)}`
     const pkgRef = `cas:sha256-${'c'.repeat(64)}`
-    const builder = createLogIdentity({ accountId: 'builder-1' })
-    const auditor = createLogIdentity({ accountId: 'auditor-1' })
-    const stranger = createLogIdentity({ accountId: 'stranger' })
+    const builder = createLogIdentity()
+    const auditor = createLogIdentity()
+    const stranger = createLogIdentity()
     const build = (who: ReturnType<typeof createLogIdentity>, over: { logId?: string; drvRef?: string; outputRef?: string } = {}) =>
       createBuildClaimFact({
         logId: over.logId ?? logId, drvRef: over.drvRef ?? drvRef, outputRef: over.outputRef ?? pkgRef, runtime: 'esm-quickjs',
@@ -151,7 +151,7 @@ describe('Milestone 3: @chronolog/pack single-signed SignedFact build & audit cl
 
     it('drops a builder that signed two different outputs for one derivation', () => {
       const other = `cas:sha256-${'9'.repeat(64)}`
-      const second = createLogIdentity({ accountId: 'builder-2' })
+      const second = createLogIdentity()
       const verified = verifyRegistryClaimFacts({
         ...base, facts: [build(builder), build(builder, { outputRef: other }), build(second)],
         trustedBuilders: [builder.publicKeyHex, second.publicKeyHex], minBuildAttestations: 2,

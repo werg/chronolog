@@ -37,10 +37,10 @@ async function waitUntil(pred: () => boolean, timeoutMs = 2000): Promise<void> {
 
 async function setupKvLog(topics: readonly string[] = ['wm', 'win/a', 'win/b']) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const alice = createLogIdentity({ accountId: 'alice' })
-  const bob = createLogIdentity({ accountId: 'bob' })
+  const alice = createLogIdentity()
+  const bob = createLogIdentity()
   const genesis = await createLog(host, {
-    creator: alice,
+    creator: alice, creatorAccountId: 'alice',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: [...topics] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, role: 'writer' })

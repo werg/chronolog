@@ -53,10 +53,10 @@ const stepArb: fc.Arbitrary<Step> = fc.oneof(
 async function keyringLog() {
   const hostStore = new MemoryBytesStore()
   const host = new LogService({ identity: createLogIdentity(), store: hostStore })
-  const owner = createLogIdentity({ accountId: 'acct:owner' })
+  const owner = createLogIdentity()
   const key = generateEpochKey()
   const genesis = await createLog(host, {
-    creator: owner,
+    creator: owner, creatorAccountId: 'acct:owner',
     domains: [{ domain: 'notes', privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(GROUP, key)],
   })

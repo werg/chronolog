@@ -27,19 +27,22 @@ import {
   type SignedFact,
 } from '@chronolog/kernel'
 
+/**
+ * A principal's keys (a device's, a keyring's, a service's): its ML-DSA-65 signing key and its
+ * ML-KEM-768 wrap key. It names no account: a log learns a device's account from its sign-in
+ * (`join`, a guest write's credential) and its creator's from `createLog({ creatorAccountId })`.
+ */
 export interface LogPrincipalIdentity {
   readonly publicKey: Uint8Array
   readonly publicKeyHex: string
   readonly signingSeed: Uint8Array
   readonly wrapPublicKey: Uint8Array
   readonly wrapSecretKey: Uint8Array
-  readonly accountId?: string
 }
 
 export function createLogIdentity(options?: {
   readonly signingSeed?: Uint8Array
   readonly wrapSeed?: Uint8Array
-  readonly accountId?: string
 }): LogPrincipalIdentity {
   const signingSeed = options?.signingSeed
     ? Uint8Array.from(options.signingSeed)
@@ -52,7 +55,6 @@ export function createLogIdentity(options?: {
     signingSeed,
     wrapPublicKey: kem.publicKey,
     wrapSecretKey: kem.secretKey,
-    ...(options?.accountId !== undefined ? { accountId: options.accountId } : {}),
   }
 }
 
@@ -66,7 +68,7 @@ export function createLogIdentity(options?: {
 export function deriveLogPrincipal(
   secret: Uint8Array,
   info: string,
-  options: { readonly salt?: Uint8Array; readonly accountId?: string } = {},
+  options: { readonly salt?: Uint8Array } = {},
 ): LogPrincipalIdentity {
   if (!(secret instanceof Uint8Array) || secret.byteLength < 32) throw new Error('PRINCIPAL_SECRET_INVALID: a principal secret has at least 32 bytes')
   if (info.length === 0) throw new Error('PRINCIPAL_INFO_INVALID: name what the principal is for')
@@ -74,7 +76,7 @@ export function deriveLogPrincipal(
   const signingSeed = hkdfSha256(seed, new Uint8Array(0), utf8(`${info}/ML-DSA-65`), 32)
   const wrapSeed = hkdfSha256(seed, new Uint8Array(0), utf8(`${info}/ML-KEM-768`), 64)
   try {
-    return createLogIdentity({ signingSeed, wrapSeed, ...(options.accountId !== undefined ? { accountId: options.accountId } : {}) })
+    return createLogIdentity({ signingSeed, wrapSeed })
   } finally {
     seed.fill(0)
     signingSeed.fill(0)

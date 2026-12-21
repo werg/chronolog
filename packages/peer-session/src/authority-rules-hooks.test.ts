@@ -30,9 +30,9 @@ import { programRef } from './program-bodies.js'
  */
 
 const T0 = 1_000_000
-const owner = createLogIdentity({ accountId: 'owner' })
-const writer = createLogIdentity({ accountId: 'writer' })
-const outsider = createLogIdentity({ accountId: 'outsider' })
+const owner = createLogIdentity()
+const writer = createLogIdentity()
+const outsider = createLogIdentity()
 
 function wat(text: string): Uint8Array {
   const module = binaryen.parseText(text)
@@ -66,7 +66,7 @@ const answersTwo = hook('authorize', '(i32.const 2)')
 const spins = hook('authorize', '(loop $forever (br $forever)) (i32.const 1)')
 
 function setup() {
-  const genesis = buildLogGenesis({ creator: owner, createdAtMs: T0, domains: [{ domain: 'notes', topics: ['list'], isDefaultDomain: true }] }).genesis
+  const genesis = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: T0, domains: [{ domain: 'notes', topics: ['list'], isDefaultDomain: true }] }).genesis
   const rules = authorityGenesisOf(genesis)
   const step = (regs: AuthorityRegisters, by: typeof owner, t: number, assertions: readonly AuthorityAssertion[]): AuthorityApplyResult =>
     applyAuthorityFact(rules, regs, evaluationOf(rules, regs), createAuthorityFact({ logId: genesis.logId, author: by, authorTimeMs: t, assertions }), t)
@@ -151,7 +151,7 @@ describe('pinned authority hooks', () => {
       fact(owner, T0 + 10, [{ relation: 'authority_rules', rules: STANDARD_AUTHORITY_RULES_REF, hooks: { authorize: denyHook, post: denyPost } }]),
       fact(owner, T0 + 20, denied()),
       fact(owner, T0 + 30, allowed()),
-      fact(writer, T0 + 40, admitAs(createLogIdentity({ accountId: 'x' }).publicKeyHex, 'reader', 'deny')),
+      fact(writer, T0 + 40, admitAs(createLogIdentity().publicKeyHex, 'reader', 'deny')),
     ]
     const a = replayAuthority(rules, facts)
     const b = replayAuthority(rules, facts)
@@ -160,7 +160,7 @@ describe('pinned authority hooks', () => {
     expect(encodeKernelCbor(b.registers.toRecord() as never)).toEqual(encodeKernelCbor(a.registers.toRecord() as never))
     // Restored from its record, a replica runs the same hooks without fetching a body
     const restored = AuthorityRegisters.fromRecord(a.registers.toRecord())
-    const late = fact(owner, T0 + 50, admitAs(createLogIdentity({ accountId: 'y' }).publicKeyHex, 'reader', 'deny-2'))
+    const late = fact(owner, T0 + 50, admitAs(createLogIdentity().publicKeyHex, 'reader', 'deny-2'))
     expect(code(applyAuthorityFact(rules, restored, evaluationOf(rules, restored), late.fact, late.timeMs))).toBe('AUTHORITY_HOOK_REFUSED')
   })
 })
@@ -245,7 +245,7 @@ describe('pinned authority hooks compile asynchronously before the fold', () => 
       let t = base
       const now = () => (t += 1)
       const host = new LogService({ identity: service, store: new MemoryBytesStore(), autoAnchor: false, now })
-      const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
+      const genesis = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
       const open = async (who: typeof owner) => {
         const session = new LogSession({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox: new QuickJsSandbox() }, now })
         await session.bootFromHost({ checkpoints: false })

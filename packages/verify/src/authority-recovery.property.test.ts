@@ -28,7 +28,7 @@ const LOG = 'c'.repeat(64)
 const OPS = 'f'.repeat(64)
 
 // Keys are slow to make: one pool for every run
-const owner = createLogIdentity({ accountId: 'acct:owner' })
+const owner = createLogIdentity()
 const stranger = createLogIdentity()
 const issuer = createLogIdentity()
 const guardianKeys = Array.from({ length: 4 }, () => createLogIdentity())

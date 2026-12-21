@@ -590,8 +590,8 @@ async function benchBootCatchupAndNegentropy() {
   // 5a. End-to-end 1-RTT boot & catch-up on LogService + LogSession
   //     (200 real ML-DSA-65-signed entries, checkpoint after 100 receipts -> 100 delta entries in RTT #1)
   const host = new LogService()
-  const alice = createLogIdentity({ accountId: 'acct:alice' })
-  const bob = createLogIdentity({ accountId: 'acct:bob' })
+  const alice = createLogIdentity()
+  const bob = createLogIdentity()
   const groupId = bytesToHex(sha256Sync(utf8('bench:group:main')))
   const epoch1Key = generateEpochKey()
 
@@ -605,7 +605,7 @@ async function benchBootCatchupAndNegentropy() {
   }
 
   const genesis = await createLog(host, {
-    creator: alice,
+    creator: alice, creatorAccountId: 'acct:alice',
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
     initialGroups: [groupEpoch(groupId, epoch1Key)],
   })

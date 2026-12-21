@@ -33,8 +33,8 @@ import {
 // 1. 1-RTT Boot, Datalog Authority, and Prolly-Tree Proof Verification
 // ---------------------------------------------------------------------------
 const host = new LogService()
-const alice = createLogIdentity({ accountId: 'acct:alice' })
-const bob = createLogIdentity({ accountId: 'acct:bob' })
+const alice = createLogIdentity()
+const bob = createLogIdentity()
 const privateGroupId = bytesToHex(sha256Sync(utf8('group:demo-private')))
 const epoch1Key = generateEpochKey()
 
@@ -52,7 +52,7 @@ const notesProgram = {
 }
 
 const genesis = await createLog(host, {
-  creator: alice,
+  creator: alice, creatorAccountId: 'acct:alice',
   trustedIssuers: [host.identity.publicKeyHex],
   domains: [
     { domain: 'public', isDefaultDomain: true, topics: ['feed'] },

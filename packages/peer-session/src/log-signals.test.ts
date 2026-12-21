@@ -782,9 +782,9 @@ it('pushes one signal with one authority evaluation, isolating listener failures
       return false
     },
   })
-  const owner = createLogIdentity({ accountId: 'owner' })
+  const owner = createLogIdentity()
   const guest = createLogIdentity()
-  const { logId } = await createLog(host, { creator: owner, grants: [] })
+  const { logId } = await createLog(host, { creator: owner, creatorAccountId: 'owner', grants: [] })
   const signal: RelayedSignal = { topic: LOG_CHANGED_SIGNAL, from: 'host', to: null, seq: 1, sentAtMs: 1,
     payload: { mark: 'mark', entries: ['public'], sealed: [['private', ['hidden']]], lockboxes: true } }
   const filtered = { ...signal, payload: { mark: 'mark', entries: ['public'] } }

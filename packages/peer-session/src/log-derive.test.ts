@@ -64,9 +64,9 @@ describe('chronolog:derive in a log session', () => {
       })
 
       const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-      const alice = createLogIdentity({ accountId: 'alice' })
-      const erin = createLogIdentity({ accountId: 'erin' })
-      const genesis = await createLog(host, { creator: alice, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
+      const alice = createLogIdentity()
+      const erin = createLogIdentity()
+      const genesis = await createLog(host, { creator: alice, creatorAccountId: 'alice', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['kv', 'calc'] }] })
       const session = async (identity: typeof alice, policy: DerivePolicy, attest = false) => {
         const { sandbox, counter } = counting(quickjs)
         const s = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains, modules: { cas, sandbox, derive: { policy, attest } } })
@@ -90,7 +90,7 @@ describe('chronolog:derive in a log session', () => {
       await submitter.s.syncWithHost()
 
       const trusted = new Set([bytesToHex(alice.publicKey), bytesToHex(erin.publicKey)])
-      const reader = await session(createLogIdentity({ accountId: 'dave' }), { mode: 'claims-only', trustedSigners: trusted, threshold: 1 })
+      const reader = await session(createLogIdentity(), { mode: 'claims-only', trustedSigners: trusted, threshold: 1 })
       expect(await out(reader.s)).toBe(3)
       expect(reader.s.interruptedFolds.size).toBe(0)
 

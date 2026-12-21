@@ -32,7 +32,7 @@ function deviceHex(seed: string): string {
   return hex
 }
 
-const owner = createLogIdentity({ accountId: 'acct:owner' })
+const owner = createLogIdentity()
 const issuer = createLogIdentity()
 /** Devices that join themselves with an attestation (signed facts need real keys). */
 const JOINERS = Array.from({ length: 3 }, () => createLogIdentity())

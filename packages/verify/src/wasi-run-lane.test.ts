@@ -65,9 +65,9 @@ function workerCode(): string {
 async function fixture(context: TestContext, onStart?: () => void) {
   clearPureWasiProcV3Memo()
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const identity = createLogIdentity({ accountId: 'owner' })
+  const identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: identity, domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }],
+    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['tool'] }],
   })
   // Count the runs on the lane, and the workers it starts and terminates.
   let started = 0, ended = 0, spawned = 0, terminated = 0

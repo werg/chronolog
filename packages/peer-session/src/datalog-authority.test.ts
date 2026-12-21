@@ -96,7 +96,7 @@ function changesOf(base: ReadonlyMap<string, DelegationGrant> | null, grants: re
 /** A page under the standard rule set and roles: the creator (account `acct:owner`) owns it, and `writer` goes to every sign-in. */
 function setup(overrides?: Partial<AuthorityGenesis>) {
   const issuer = createLogIdentity()
-  const owner = createLogIdentity({ accountId: 'acct:owner' })
+  const owner = createLogIdentity()
   const genesis: AuthorityGenesis = {
     logId: LOG,
     creatorPublicKeyHex: owner.publicKeyHex,
@@ -521,9 +521,9 @@ describe('authority facts on the service', () => {
 
   it('stores authority facts on the authority domain, and derives grants from the signed facts alone', async () => {
     const host = new LogService()
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const writer = createLogIdentity()
-    const genesis = await createLog(host, { creator: owner })
+    const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:owner' })
 
     const forged = createAuthorityFact({
       logId: genesis.logId,
@@ -554,7 +554,7 @@ describe('authority facts on the service', () => {
 describe('host intake of encrypted envelopes', () => {
   async function privateLog(extra?: { readonly ingressRateLimit?: { readonly maxPerWindow: number; readonly windowMs?: number } }) {
     const host = new LogService()
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const writer = createLogIdentity()
     const group = 'a'.repeat(64)
     const groupKey = generateEpochKey()
@@ -562,7 +562,7 @@ describe('host intake of encrypted envelopes', () => {
     const ownerPseudonym = createPseudonym()
     const writerPseudonym = createPseudonym()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'private', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, groupKey, 1, [ownerPseudonym.publicKey, writerPseudonym.publicKey])],
       ...extra,
@@ -650,9 +650,9 @@ describe('host intake of encrypted envelopes', () => {
   it('rate-limits by the window the log names', async () => {
     const clock = { ms: 1_000_000 }
     const host = new LogService({ now: () => clock.ms })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'pub', isDefaultDomain: true, topics: ['notes'] }],
       ingressRateLimit: { maxPerWindow: 2, windowMs: 10_000 },
     })
@@ -680,7 +680,7 @@ describe('host intake of encrypted envelopes', () => {
     clock.ms += 10_000 // the next 10 s window
     expect((await post()).ok).toBe(true)
     await expect(
-      createLog(host, { creator: owner, ingressRateLimit: { maxPerWindow: 2, windowMs: 0 } }),
+      createLog(host, { creator: owner, creatorAccountId: 'acct:owner', ingressRateLimit: { maxPerWindow: 2, windowMs: 0 } }),
     ).rejects.toThrow(/INGRESS_WINDOW_INVALID/u)
   })
 
@@ -706,13 +706,13 @@ describe('host actions need signed facts or signed requests', () => {
   async function teamLog() {
     const clock = { ms: Date.now() }
     const host = new LogService({ now: () => clock.ms })
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const writer = createLogIdentity()
     const outsider = createLogIdentity()
     const group = 'b'.repeat(64)
     const key1 = generateEpochKey()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key1)],
     })
@@ -784,13 +784,13 @@ describe('host actions need signed facts or signed requests', () => {
       }
     }
     const host = new LyingService()
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const member = createLogIdentity()
     const group = 'c'.repeat(64)
     const key1 = generateEpochKey()
     const pseudonym = createPseudonym()
     const genesis = await createLog(host, {
-      creator: owner,
+      creator: owner, creatorAccountId: 'acct:owner',
       domains: [{ domain: 'team', privacy: { content: { group }, authorTime: 'sealed', author: 'pseudonym' }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key1, 1, [pseudonym.publicKey])],
     })
@@ -1013,11 +1013,23 @@ describe('open grants, organization groups and join requests', () => {
     expectReplayAgrees(s)
   })
 
+  it('names the creator\'s account only as createLog\'s creatorAccountId: an identity is keys alone', async () => {
+    const service = new LogService()
+    const creator = createLogIdentity()
+    expect(Object.keys(creator).sort()).toEqual(['publicKey', 'publicKeyHex', 'signingSeed', 'wrapPublicKey', 'wrapSecretKey'])
+    const owned = await createLog(service, { creator, creatorAccountId: 'acct:owner' })
+    expect(owned.creatorAccountId).toBe('acct:owner')
+    expect(AuthorityRegisters.initial(owned).grants.has(grantKey('acct:acct:owner', 'owner', PAGE))).toBe(true)
+    // A creator object that carries an account names none: only the option does
+    const labelled = { ...creator, accountId: 'acct:owner' } as typeof creator
+    expect((await createLog(service, { creator: labelled })).creatorAccountId).toBeUndefined()
+  })
+
   it('creates pages open to every sign-in by default, and to anyone only when the genesis grants @anyone', async () => {
     const service = new LogService()
-    const creator = createLogIdentity({ accountId: 'acct:owner' })
-    const attested = await createLog(service, { creator })
-    const open = await createLog(service, { creator, grants: OPEN })
+    const creator = createLogIdentity()
+    const attested = await createLog(service, { creator, creatorAccountId: 'acct:owner' })
+    const open = await createLog(service, { creator, creatorAccountId: 'acct:owner', grants: OPEN })
     expect(attested.grants).toEqual([{ subject: SIGNED_IN, role: 'writer', target: PAGE }])
     expect(open.grants).toEqual(OPEN)
     const visitor = createLogIdentity()
@@ -1415,8 +1427,8 @@ describe('delegation: grants a source log (a Home) lists', () => {
   /** A Home log on its own service, publishing delegation views (each a new cut its creator signs). */
   async function home() {
     const host = new LogService()
-    const owner = createLogIdentity({ accountId: 'acct:home' })
-    const genesis = await createLog(host, { creator: owner })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:home' })
     const publish = (grants: DelegationGrant[], viewName = 'delegation') =>
       publishExportedView(host, genesis.logId, owner, { domain: 'public', viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const })
     return { host, owner, genesis, publish }
@@ -1635,8 +1647,8 @@ describe('delegation and quorum votes', () => {
   // source would mint votes by listing keys
   it('casts no vote for a device key a source lists: it holds the grant, not a vote', async () => {
     const host = new LogService()
-    const homeOwner = createLogIdentity({ accountId: 'acct:home' })
-    const homeGenesis = await createLog(host, { creator: homeOwner })
+    const homeOwner = createLogIdentity()
+    const homeGenesis = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home' })
     const s = setup()
     const [a, keyed] = [createLogIdentity(), createLogIdentity()]
     const grants: DelegationGrant[] = [{ deviceHex: keyed.publicKeyHex, role: 'admin' }]
@@ -1781,15 +1793,12 @@ describe('keyrings', () => {
     expect(scalars).toEqual(expect.arrayContaining(['defaultRole', 'guestLimits', 'approvalScope', 'quorum', 'guardians', 'historyRetention']))
   })
 
-  it('derives the same keyring from a recovery code whatever account label the identity carries, pinned', () => {
+  it('derives a keyring from a recovery code, pinned', () => {
     // A fixed recovery code: existing codes keep opening what they opened (the digests are the ones
     // Tendriller's shipping pin, 59b7c6a5, derives)
     const code = Uint8Array.from({ length: 32 }, (_, i) => i)
     const salt = Buffer.from('0123456789abcdef'.repeat(4), 'hex')
-    const labelled = deriveLogPrincipal(code, 'tendriller/keyring/v1', { salt, accountId: 'keyring:recovery' })
     const bare = deriveLogPrincipal(code, 'tendriller/keyring/v1', { salt })
-    expect(bare.publicKeyHex).toBe(labelled.publicKeyHex)
-    expect(bare.wrapPublicKey).toEqual(labelled.wrapPublicKey)
     const digest = (b: Uint8Array) => createHash('sha256').update(b).digest('hex')
     expect(digest(bare.publicKey)).toBe('5e32815530d07812a9850c8bc4f3449b3b3bb6a134f178f03895de140b4a829d')
     expect(digest(bare.wrapPublicKey)).toBe('9b90a413dd2501dceb4bf5243648d0f5b82ef60816b2c1d520ce51a706cdbec8')
@@ -2037,8 +2046,8 @@ describe('the decide capability', () => {
   it('lets holders of decide on the page decide derivations: members by role, keys and accounts by grant, any key through @anyone, never the banned', () => {
     // An invitation-only page: no sign-in decides by itself
     const s = setup({ grants: [] })
-    const writer = createLogIdentity({ accountId: 'acct:writer' })
-    const reader = createLogIdentity({ accountId: 'acct:reader' })
+    const writer = createLogIdentity()
+    const reader = createLogIdentity()
     const worker = createLogIdentity()
     const anon = createLogIdentity()
     expect(s.submit(s.owner, [...admitAs(writer.publicKeyHex, 'writer', 'acct:writer'), ...admitAs(reader.publicKeyHex, 'reader', 'acct:reader')]).ok).toBe(true)
@@ -2238,7 +2247,7 @@ describe('grants, cuts and seals', () => {
 
 describe('evaluation work', () => {
   it('admits one member with the same derivation work and lookups at 1,000 and 10,000 members', () => {
-    const owner = createLogIdentity({ accountId: 'acct:owner' })
+    const owner = createLogIdentity()
     const newcomer = createLogIdentity()
     const measure = (n: number) => {
       // A page of its own (the engine is kept per page), with n writers already in it
@@ -2279,7 +2288,7 @@ describe('evaluation work', () => {
   })
 
   it('replayAuthority folds mixed admissions, grants, revocations, binds, and rejected ungovernable facts identically to step-by-step applyAuthorityFact in O(A) base tuples', () => {
-    const owner = createLogIdentity({ accountId: 'owner' })
+    const owner = createLogIdentity()
     const logId = 'c'.repeat(64)
     const genesis: AuthorityGenesis = {
       logId,

@@ -73,8 +73,8 @@ async function waitFor(check: () => boolean, what: string, timeoutMs = 60_000, d
 
 async function logSetup() {
   const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
-  const owner = createLogIdentity({ accountId: 'owner' })
-  const genesis = await createLog(service, { creator: owner, domains: [
+  const owner = createLogIdentity()
+  const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', domains: [
     { domain: 'fast', isDefaultDomain: true, topics: ['counter'] },
     { domain: 'slow', topics: ['calc', 'wasi'] },
   ] })

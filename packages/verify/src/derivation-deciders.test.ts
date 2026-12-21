@@ -53,11 +53,11 @@ export default {
 async function setup(context: TestContext) {
   const issuer = createLogIdentity()
   const host = new LogService({ identity: issuer, store: new MemoryBytesStore() })
-  const owner = createLogIdentity({ accountId: 'owner' })
+  const owner = createLogIdentity()
   // The service signs the anchors: writes are final SLACK_MS after their author time. Invitation
   // only: every grant (and so every decider) below is explicit
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
-    creator: owner,
+    creator: owner, creatorAccountId: 'owner',
     grants: [],
     trustedIssuers: [issuer.publicKeyHex],
     domains: [
@@ -137,7 +137,7 @@ describe('who decides derivations (the decide capability), end to end', () => {
   it('blocks claims of guests without decide at ingress and on claims-only replicas, while honoring a writer losing decide and bans', async context => {
     const fixture = await setup(context)
     const { app, genesis, host, owner } = fixture
-    const writer = createLogIdentity({ accountId: 'acct:writer' })
+    const writer = createLogIdentity()
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer', accountId: 'acct:writer' })
     // Anyone writes the process topic: a guest holds write there, never decide on the page
     await app.grant({ subject: '@anyone', role: 'writer', target: 'topic:process' })
