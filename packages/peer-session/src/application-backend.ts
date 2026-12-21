@@ -11,6 +11,7 @@ export type BackendSession = Pick<LogApplicationSession,
   describe?(): Promise<ApplicationDescription>
   changes?(options?: { readonly signal?: AbortSignal }): AsyncIterable<LogChange>
   query(name: string, input?: unknown): Promise<unknown>
+  queryFinal?(topic: string, input?: unknown): ReturnType<LogApplicationSession['queryFinal']>
 }
 
 /** Bind local or message-port log methods to their owner without exposing a signing key. */
@@ -28,6 +29,7 @@ export function createApplicationBackend(session: BackendSession) {
     submit: session.submit.bind(session),
     command: session.command?.bind(session),
     query: session.query.bind(session),
+    queryFinal: session.queryFinal?.bind(session),
     topic: session.topic.bind(session),
     describe: session.describe?.bind(session),
     readView: (): Promise<LogReadView> => session.readView(),

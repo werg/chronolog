@@ -304,6 +304,7 @@ export function serveLogApplication(
       }
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
+    queryFinal: (topic: string, input: unknown) => session.queryFinal(topic, input),
     jetDiagnostics: () => session.jetDiagnostics(),
     // Starting points for reads of the past: kept on this device only, the newest few per domain
     'pastCheckpoints.keep': (checkpoints: readonly BootCheckpoint[]) => session.keepPastCheckpoints(checkpoints),
@@ -693,6 +694,7 @@ export interface RemoteLogApplication {
   /** The fact id of `topic`'s last accepted write (`LogApplicationSession.topicLastOpId`). */
   topicLastOpId(topic: string): string | null
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  queryFinal(topic: string, input?: unknown): ReturnType<LogApplicationSession['queryFinal']>
   readView(): Promise<LogReadView>
   /** `LogApplicationSession.readViewAt`, served by the owner. */
   readViewAt(target: LogMomentTarget): Promise<LogMomentView>
@@ -1236,6 +1238,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       return lastOps[name] ?? null
     },
     query,
+    queryFinal: (topic, input = null) => call<Awaited<ReturnType<LogApplicationSession['queryFinal']>>>('queryFinal', topic, input),
     jetDiagnostics: () => call<ReturnType<LogApplicationSession['jetDiagnostics']>>('jetDiagnostics'),
     readView: () => openView(),
     readViewAt: target => openView(target) as Promise<LogMomentView>,

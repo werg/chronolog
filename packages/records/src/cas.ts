@@ -30,13 +30,15 @@ const BATCH = Symbol('chronolog.casBatch')
 export interface CasBatch { readonly [BATCH]: true }
 interface StagedNode { readonly encoded: Uint8Array; readonly node: CasNode; readonly partitions: Set<CasPartition> }
 interface BatchData { readonly items: Map<string, StagedNode>; readonly publication?: PublicationData; flushing: boolean }
-interface PublicationData { readonly owner: string | null; readonly children: Set<string>; active: boolean; closing: boolean; finishing: Promise<boolean> | null; pending: number }
+interface PublicationData { readonly owner: string | null; readonly children: Set<string>; active: boolean; closing: boolean; finishing: Promise<unknown> | null; pending: number }
 export interface CasPublication {
   /** A scoped writer sharing the original store's read cache and partition checks. */
   readonly cas: ContentAddressedStore
   readonly owner: string | null
   /** False leaves the hold active: reread the reference record before retrying its revision. */
   finish(update?: CasRetentionUpdate, options?: { readonly revision?: CasRetentionRevision }): Promise<boolean>
+  /** Run `prepare` and the atomic finish inside the retention guard, then prune outside the lane. */
+  finishGuarded(prepare: (revision: CasRetentionRevision | undefined) => Promise<CasRetentionUpdate>): Promise<void>
   abort(): Promise<void>
 }
 /** `body`: a compressed frame that inflates to `encoded` (a transferred one), stored as it came instead of compressing `encoded` again. */
@@ -939,7 +941,44 @@ export class ContentAddressedStore {
       data.finishing = task
       return task.finally(() => { if (data.finishing === task) data.finishing = null })
     }
-    const publication: CasPublication = Object.freeze({ cas, owner: data.owner, finish, abort: async () => {
+    const finishGuarded = (prepare: (revision: CasRetentionRevision | undefined) => Promise<CasRetentionUpdate>): Promise<void> => {
+      if (!data.active || data.closing) return Promise.reject(new Error('CAS_PUBLICATION_CLOSED'))
+      if (data.pending !== 0) return Promise.reject(new Error('CAS_PUBLICATION_BUSY'))
+      // Seal before the first await: a late write must not sneak behind the final root set.
+      data.closing = true
+      const task = (async (): Promise<void> => {
+        try {
+          if (data.owner === null) {
+            const update = await prepare(undefined)
+            const writes = (update.writes ?? []).map(write => ({ key: write.key, value: write.value === null ? null : copyBytes(write.value) }))
+            for (const write of writes) {
+              if (write.value === null) await deleteBytesMany(this.#store, [write.key], { durability: 'relaxed' })
+              else await this.#store.put(write.key, copyBytes(write.value), { durability: 'relaxed' })
+            }
+          } else {
+            const owner = data.owner
+            const committed = await this.retention.commitGuarded(async revision => {
+              const update = await prepare(revision)
+              const changes: CasRetentionUpdate = { ...update,
+                owners: [...update.owners ?? [], { owner, release: true }],
+                requireActive: [...update.requireActive ?? [], owner],
+              }
+              return this.retention.tryCommit(revision, changes)
+            })
+            this.#observeRevision(committed)
+          }
+        } catch (error) {
+          data.closing = false
+          throw error
+        }
+        data.active = false
+        // Prune outside `commitGuarded` so the lane never nests onto itself.
+        await this.#prunePublication(data).catch(() => {})
+      })()
+      data.finishing = task
+      return task.finally(() => { if (data.finishing === task) data.finishing = null })
+    }
+    const publication: CasPublication = Object.freeze({ cas, owner: data.owner, finish, finishGuarded, abort: async () => {
       if (data.finishing !== null) await data.finishing.catch(() => {})
       if (!data.active) return
       if (data.pending !== 0) throw new Error('CAS_PUBLICATION_BUSY')

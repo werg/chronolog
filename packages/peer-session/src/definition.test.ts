@@ -51,6 +51,8 @@ describe('declarative application interfaces', () => {
       await expect(bound.command('post', 9)).rejects.toThrow()
       const backend = createApplicationBackend(bound)
       expect((await backend.events.read()).events).toHaveLength(1)
+      expect(await backend.queryFinal?.('messages', { query: 'messages', arguments: null }))
+        .toEqual(await session.queryFinal('messages', { query: 'messages', arguments: null }))
       const allowed = ['post']
       const tools = createScopedApplicationTools(session, { definition: bound.definition, commands: allowed })
       allowed.push('anything')

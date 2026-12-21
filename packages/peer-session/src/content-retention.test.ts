@@ -125,4 +125,19 @@ describe('shared content retention', () => {
     expect(await collector.get(reference.id, 'public')).toBeNull()
     await iterator.return?.()
   })
+
+  it('serializes concurrent puts and reads on the same retention store without CONTENT_CACHE_CONTENTION', async () => {
+    const store = new MemoryBytesStore(), writer = await content(store, '2'.repeat(64))
+    const blobs = Array.from({ length: 24 }, (_, i) => payload(1024 + i * 37))
+    const refs = await Promise.all(blobs.map((bytes, i) =>
+      writer.put(bytes, i % 2 === 0 ? { visibility: 'private' } : { visibility: 'public' }),
+    ))
+    const readBack = await Promise.all(refs.map(ref => writer.get(ref)))
+    for (let i = 0; i < blobs.length; i++) expect(readBack[i]).toEqual(blobs[i])
+    // Concurrent reads on a fresh instance fetching from a peer source also serialize cleanly.
+    const reader = await content(new MemoryBytesStore(), '2'.repeat(64))
+    reader.attachSource('peer', writer.source())
+    const peerReadBack = await Promise.all(refs.map(ref => reader.get(ref)))
+    for (let i = 0; i < blobs.length; i++) expect(peerReadBack[i]).toEqual(blobs[i])
+  })
 })

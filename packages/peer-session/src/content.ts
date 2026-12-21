@@ -220,7 +220,6 @@ interface CacheEntry {
   readonly retentionOwner?: string
 }
 interface CacheLease { readonly kind: 'public' | 'private'; readonly key: string; readonly owner: string | null }
-const CONTENT_RETENTION_RETRIES = 32
 
 /** Durable unified CAS-backed content (public chronolog-blob/v1 + epoch-encrypted chronolog-enc-blob/v1). */
 export class ApplicationContent {
@@ -300,30 +299,43 @@ export class ApplicationContent {
   }
   /** Check the exact cache generation at the same catalogue revision as its publication. */
   async #commitCache(lease: CacheLease, prepare: () => Promise<readonly BytesStoreMutation[]>, publication?: CasPublication): Promise<void> {
-    for (let attempt = 0; attempt < CONTENT_RETENTION_RETRIES; attempt++) {
+    const buildUpdate = async (): Promise<CasRetentionUpdate> => {
       this.#reader()
-      const revision = this.#cas.retention.supported ? await this.#cas.retention.revision() : undefined
       if (lease.owner !== null) {
         const current = this.#slotOwner(await this.#options.store.get(this.#cacheSlotKey(lease.kind, lease.key)))
         check(current === lease.owner, 'CONTENT_DISCARDED')
       }
       const writes = await prepare()
-      const update: CasRetentionUpdate = { writes, ...(lease.owner === null ? {} : {
-        owners: [{ owner: lease.owner, roots: [lease.key] }], requireActive: [lease.owner],
-      }) }
-      if (publication !== undefined) {
-        if (await publication.finish(update, revision === undefined ? undefined : { revision })) return
-      } else if (revision !== undefined) {
-        if (await this.#cas.retention.tryCommit(revision, update) !== null) return
-      } else {
-        for (const write of writes) {
-          if (write.value === null) await this.#remove(write.key)
-          else await this.#options.store.put(write.key, write.value)
-        }
-        return
+      return {
+        writes,
+        ...(lease.owner === null ? {} : {
+          owners: [{ owner: lease.owner, roots: [lease.key] }], requireActive: [lease.owner],
+        }),
       }
     }
-    throw new Error('CONTENT_CACHE_CONTENTION')
+    try {
+      if (publication !== undefined) {
+        await publication.finishGuarded(buildUpdate)
+        return
+      }
+      if (this.#cas.retention.supported) {
+        await this.#cas.retention.commitGuarded(async revision => {
+          const update = await buildUpdate()
+          return await this.#cas.retention.tryCommit(revision, update) === null ? null : true
+        })
+        return
+      }
+      const update = await buildUpdate()
+      for (const write of update.writes ?? []) {
+        if (write.value === null) await this.#remove(write.key)
+        else await this.#options.store.put(write.key, write.value)
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message === 'CAS_RETENTION_CONTENTION') {
+        throw new Error('CONTENT_CACHE_CONTENTION', { cause: error })
+      }
+      throw error
+    }
   }
   async #cacheWrites(lease: CacheLease, bytes: number, reference?: ContentReference, pinned?: boolean): Promise<readonly BytesStoreMutation[]> {
     const key = this.#cacheEntryKey(lease.kind, lease.key)
