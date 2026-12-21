@@ -17,9 +17,11 @@
  * warm (reopen the cold device's store, twice), catchup (`--gap` writes by the other members while
  * the device was closed, then reopen).
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { spawn, type ChildProcess } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from '../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { serialize } from 'node:v8'
 import { bytesToHex, utf8 } from '@chronolog/canonical'
@@ -81,7 +83,7 @@ async function main() {
   const host = await startHost()
   const control = async (what: string) => (await fetch(`${host.control}/${what}`, { method: what === 'counters' ? 'GET' : 'POST' })).text()
   const wire = () => connectLogService(host.base, { signals: false })
-  const dir = mkdtempSync(join(process.env['TMPDIR'] ?? tmpdir(), 'page-load-'))
+  const dir = ownedTempDir('page-load-')
   try {
     const owner = createLogIdentity()
     const writers = [1, 2, 3].map(() => createLogIdentity())

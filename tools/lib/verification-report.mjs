@@ -1,7 +1,7 @@
 import inventory from '../test-inventory.json' with { type: 'json' }
 import { spawnSync } from 'node:child_process'
-import { mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readdirSync, readFileSync, rmSync } from 'node:fs'
+import { ownedTempDir } from './owned-temp.mjs'
 import process from 'node:process'
 import { join, relative, resolve, sep } from 'node:path'
 
@@ -11,7 +11,7 @@ const prefix = 'packages/verify/src/'
 // Each invocation gets a fresh directory so a stale report can never qualify
 // the run. Stream Vitest output even while slow model suites are running.
 export function runVitest(args) {
-  const dir = mkdtempSync(join(tmpdir(), 'chronolog-verify-'))
+  const dir = ownedTempDir('chronolog-verify-')
   try {
     const path = join(dir, 'results.json')
     const result = spawnSync(process.execPath, [

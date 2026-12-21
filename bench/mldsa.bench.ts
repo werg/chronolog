@@ -16,6 +16,8 @@
  * - What the alternatives cost instead: SHA-256 of a fact-sized message, HMAC-SHA256 and
  *   AES-256-GCM of a frame, ML-KEM-768 keygen/encapsulate/decapsulate (a link handshake).
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { createHash, createHmac, createCipheriv, randomBytes } from 'node:crypto'
 import { performance } from 'node:perf_hooks'
 import { writeFile } from 'node:fs/promises'

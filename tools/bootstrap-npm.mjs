@@ -11,6 +11,8 @@
  *   node tools/bootstrap-npm.mjs
  */
 
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { execNpmSync } from './lib/npm-cli.mjs'
 import { execFileSync } from 'node:child_process'
 import { readdir, stat } from 'node:fs/promises'

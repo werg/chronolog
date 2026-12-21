@@ -1,13 +1,13 @@
 import { spawn } from 'node:child_process'
 import { once } from 'node:events'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { rm } from 'node:fs/promises'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { NativeBytesStore } from './native.js'
 
 it('accounts incremental writes, replacements and failures under exclusive ownership across reopen', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'chronolog-bytes-')), path = join(directory, 'peer.sqlite')
+  const directory = ownedTempDir('chronolog-bytes-'), path = join(directory, 'peer.sqlite')
   let store = await NativeBytesStore.open(path, { quotaBytes: 1024 })
   try {
     for (let index = 0; index < 64; index++) await store.put(`record/${index}`, new Uint8Array(16))
@@ -60,7 +60,7 @@ it('runs SQLite work outside the caller event loop and rolls back interrupted st
 })
 
 it('releases the durable SQLite fence when its owning process is killed', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'chronolog-worker-crash-')), path = join(directory, 'peer.sqlite')
+  const directory = ownedTempDir('chronolog-worker-crash-'), path = join(directory, 'peer.sqlite')
   const moduleUrl = new URL('./native.ts', import.meta.url).href
   const code = `import { NativeBytesStore } from ${JSON.stringify(moduleUrl)};
     const store = await NativeBytesStore.open(${JSON.stringify(path)});
@@ -82,7 +82,7 @@ it('releases the durable SQLite fence when its owning process is killed', async 
 
 
 it('deletes durable local bytes, reclaims quota, and preserves absent keys on reopen', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'chronolog-prune-')), path = join(directory, 'peer.sqlite')
+  const directory = ownedTempDir('chronolog-prune-'), path = join(directory, 'peer.sqlite')
   let store = await NativeBytesStore.open(path, { quotaBytes: 4 })
   try {
     await store.put('discard', Uint8Array.of(1, 2, 3, 4))
@@ -97,7 +97,7 @@ it('deletes durable local bytes, reclaims quota, and preserves absent keys on re
 })
 
 it('deletes many keys in batched transactions: absent and repeated keys, quota and reopen', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'chronolog-delete-many-')), path = join(directory, 'peer.sqlite')
+  const directory = ownedTempDir('chronolog-delete-many-'), path = join(directory, 'peer.sqlite')
   let store = await NativeBytesStore.open(path)
   try {
     const keys = Array.from({ length: 2_500 }, (_, i) => `k/${String(i).padStart(5, '0')}`)
@@ -115,7 +115,7 @@ it('deletes many keys in batched transactions: absent and repeated keys, quota a
 })
 
 it('serves many separate SQLite files from one pool worker that exits after the last close', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'chronolog-pool-'))
+  const directory = ownedTempDir('chronolog-pool-')
   const stores: NativeBytesStore[] = []
   try {
     expect(NativeBytesStore.poolStatus()).toEqual({ threadId: null, stores: 0 })

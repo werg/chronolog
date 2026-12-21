@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { readdirSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'

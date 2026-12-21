@@ -13,6 +13,8 @@
  * Usage:
  *   pnpm exec tsx bench/kernel.bench.ts [--json artifacts/kernel-bench.json]
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { mkdir, writeFile } from 'node:fs/promises'
 import { dirname } from 'node:path'
 import { performance } from 'node:perf_hooks'

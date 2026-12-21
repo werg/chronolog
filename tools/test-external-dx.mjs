@@ -13,11 +13,13 @@
  *    (verifying `@chronolog/pack/reducer-env`), `node --test`, and live execution.
  */
 
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { execNpmSync } from './lib/npm-cli.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readdir, rm, stat, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { copyFile, mkdir, readdir, rm, stat, writeFile } from 'node:fs/promises'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
@@ -46,7 +48,7 @@ const sessionTarball = await latestTarball(values['session-dir'])
 const packTarball = await latestTarball(values['pack-dir'])
 const tscBin = join(root, 'node_modules/.bin/tsc')
 
-const work = await mkdtemp(join(tmpdir(), 'chronolog-external-dx-e2e-'))
+const work = ownedTempDir('chronolog-external-dx-e2e-')
 try {
   // -------------------------------------------------------------------------
   // 1. Multi-package à la carte combo & cross-bundle instanceof verification

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { copyFile, mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { copyFile, mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 import test from 'node:test'
@@ -9,7 +9,7 @@ import test from 'node:test'
 const root = resolve(import.meta.dirname, '..')
 
 test('sync-local-downstream copies latest tarballs, updates pins, and prunes old archives in target repo', async () => {
-  const targetDir = await mkdtemp(join(tmpdir(), 'chronolog-sync-downstream-'))
+  const targetDir = ownedTempDir('chronolog-sync-downstream-')
   try {
     // Exercise --skip-build from a clean checkout without depending on the
     // caller's artifacts or changing a real package under development.
@@ -17,7 +17,9 @@ test('sync-local-downstream copies latest tarballs, updates pins, and prunes old
     const scriptPath = join(sourceDir, 'tools/sync-local-downstream.mjs')
     await mkdir(join(sourceDir, 'tools/lib'), { recursive: true })
     await copyFile(join(root, 'tools/sync-local-downstream.mjs'), scriptPath)
-    await copyFile(join(root, 'tools/lib/npm-cli.mjs'), join(sourceDir, 'tools/lib/npm-cli.mjs'))
+    for (const lib of ['npm-cli.mjs', 'owned-temp.mjs', 'contain-tmp.mjs']) {
+      await copyFile(join(root, 'tools/lib', lib), join(sourceDir, 'tools/lib', lib))
+    }
     // Builders write artifacts/<key>; standalone packages (kernel) artifacts/standalone/<key>
     for (const [key, dir] of [['peer-session', 'artifacts/peer-session'], ['kernel', 'artifacts/standalone/kernel'], ['pack', 'artifacts/pack']]) {
       await mkdir(join(sourceDir, dir), { recursive: true })

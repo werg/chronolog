@@ -1,13 +1,13 @@
 import assert from 'node:assert/strict'
-import { cpSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { trackedConflictMarkers } from './check-conflict-markers.mjs'
 import { mergeMutationReports, mutationShards, applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, selectCases, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 test('the checked-in inventory contains every group and only unique, applicable edits', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'mutation-inventory-'))
+  const dir = ownedTempDir('mutation-inventory-')
   try {
     assert.throws(() => inventory(dir), /Missing mutation group/u)
     cpSync(join(import.meta.dirname, 'mutations'), dir, { recursive: true })

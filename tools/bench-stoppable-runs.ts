@@ -12,6 +12,8 @@
  *   steps it took.
  * and each one's fuel (a sliced run's summed over its steps), to compare with the one-shot run's.
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { readFileSync } from 'node:fs'
 import { createRequire } from 'node:module'
 import { pathToFileURL } from 'node:url'

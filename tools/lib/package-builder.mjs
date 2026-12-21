@@ -3,8 +3,8 @@ import { execNpmSync } from './npm-cli.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises'
+import { ownedTempDir } from './owned-temp.mjs'
 import { dirname, join, relative, resolve } from 'node:path'
 
 import { build } from 'esbuild'
@@ -290,7 +290,7 @@ export async function buildStandalonePackage(spec, cliOptions = {}) {
 }
 
 async function runConsumerSmokeTest(tarball, spec) {
-  const dir = await mkdtemp(join(tmpdir(), `chronolog-smoke-${spec.slug}-`))
+  const dir = ownedTempDir(`chronolog-smoke-${spec.slug}-`)
   try {
     await writeFile(join(dir, 'package.json'), JSON.stringify({ name: `smoke-${spec.slug}`, private: true, type: 'module' }))
     execNpmSync(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline', '--legacy-peer-deps', tarball], {

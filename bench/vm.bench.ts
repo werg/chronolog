@@ -11,6 +11,8 @@
  * Every figure is the minimum over interleaved rounds (`--rounds`, default 15), which is far more
  * stable than a single mean on a loaded machine. `--n` sets iterations per round.
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { performance } from 'node:perf_hooks'
 import { MemoryBytesStore, ContentAddressedStore } from '@chronolog/records'
 import { utf8 } from '@chronolog/canonical'

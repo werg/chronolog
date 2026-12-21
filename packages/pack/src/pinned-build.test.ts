@@ -1,5 +1,5 @@
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { ContentAddressedStore, decodeDerivationNode, MemoryBytesStore, parseCasRef } from '@chronolog/records'
@@ -10,7 +10,7 @@ const dirs: string[] = []
 afterEach(async () => { for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true }) })
 
 async function workspace(prefix: string): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix))
+  const dir = ownedTempDir(prefix)
   dirs.push(dir)
   await mkdir(join(dir, 'src', 'lib'), { recursive: true })
   await mkdir(join(dir, 'node_modules', 'tiny-math'), { recursive: true })

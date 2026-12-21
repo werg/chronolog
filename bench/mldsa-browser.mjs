@@ -4,6 +4,8 @@
  *   nice -n 5 node bench/mldsa-browser.mjs [--rounds 5] [--ms 1000]
  *     [--browsers chromium,firefox,webkit] [--chrome-channel chrome]   (an installed Google Chrome too)
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { build } from 'esbuild'
 import { chromium, firefox, webkit } from '@playwright/test'
 

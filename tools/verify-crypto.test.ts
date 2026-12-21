@@ -1,6 +1,6 @@
 import { spawnSync } from 'node:child_process'
-import { cpSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { cpSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join, resolve } from 'node:path'
 import { expect, it } from 'vitest'
 
@@ -25,7 +25,7 @@ const proofs = {
 }
 
 function run(mode: string) {
-  const dir = mkdtempSync(join(tmpdir(), 'crypto-runner-'))
+  const dir = ownedTempDir('crypto-runner-')
   try {
     writeFileSync(join(dir, 'package.json'), '{"type":"commonjs"}\n')
     const stub = `#!${process.execPath}
@@ -94,11 +94,12 @@ it.skipIf(process.platform === 'win32').each(Object.entries({
 })
 
 it('detects missing and unregistered models even in diagnostic mode', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'crypto-inventory-'))
+  const dir = ownedTempDir('crypto-inventory-')
   try {
     const script = join(dir, 'tools/verify-crypto.mjs')
-    mkdirSync(join(dir, 'tools'))
+    mkdirSync(join(dir, 'tools/lib'), { recursive: true })
     cpSync('tools/verify-crypto.mjs', script)
+    for (const lib of ['owned-temp.mjs', 'contain-tmp.mjs']) cpSync(join('tools/lib', lib), join(dir, 'tools/lib', lib))
     cpSync('specs/crypto', join(dir, 'specs/crypto'), { recursive: true })
     const runDiagnostic = () => spawnSync(process.execPath, [script, '--allow-missing-tools'], {
       env: { ...process.env, PATH: '' }, encoding: 'utf8',

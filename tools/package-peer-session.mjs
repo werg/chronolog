@@ -1,3 +1,5 @@
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs';
 import { bundledNpmNotices } from './lib/bundled-notices.mjs';
 import { execNpmSync } from './lib/npm-cli.mjs';
 import assert from 'node:assert/strict';

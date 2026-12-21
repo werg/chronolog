@@ -1,7 +1,7 @@
 import { spawn } from 'node:child_process'
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { existsSync, rmSync, writeFileSync } from 'node:fs'
 import { createServer } from 'node:net'
-import { tmpdir } from 'node:os'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
@@ -10,7 +10,7 @@ import { connectNativeIpc, openExclusiveSqliteFence, startNativeIpcServer, type 
 let dir: string
 const socketIn = (directory: string): string => process.platform === 'win32'
   ? `\\\\.\\pipe\\${basename(directory)}` : join(directory, 'ipc.sock')
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'chronolog-native-sup-')) })
+beforeEach(() => { dir = ownedTempDir('chronolog-native-sup-') })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 /** Hold the fence from a separate OS process, like a second agent on the same state directory. */

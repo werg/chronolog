@@ -1,9 +1,11 @@
 #!/usr/bin/env node
 /** Run every off-log protocol proof. Only --allow-missing-tools permits an incomplete run. */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { spawnSync } from 'node:child_process'
 import console from 'node:console'
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
 
@@ -131,7 +133,7 @@ for (const model of models) {
     const control = controls[model]
     if (control) {
       console.log(`[${tool}] negative control for ${model}: expect ${control.refuted} to fail`)
-      const dir = mkdtempSync(join(tmpdir(), 'crypto-control-'))
+      const dir = ownedTempDir('crypto-control-')
       try {
         const mutated = join(dir, model)
         if (source.split(control.replace).length !== 2) throw new Error('expected exactly one negative-control edit')

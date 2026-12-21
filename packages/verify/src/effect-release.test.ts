@@ -1,5 +1,5 @@
-import { mkdtempSync, rmSync, lstatSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync, lstatSync } from 'node:fs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import fc from 'fast-check'
@@ -180,7 +180,7 @@ describe('effect delivery of final page-log releases', () => {
 
   it('lists delivery records over NativeBytesStore without deadlocking iteratePrefix and enforces 0600 permissions', async () => {
     const f = await effectFixture()
-    const dir = mkdtempSync(join(tmpdir(), 'chronolog-effect-native-'))
+    const dir = ownedTempDir('chronolog-effect-native-')
     const path = join(dir, 'delivery.sqlite')
     const store = await NativeBytesStore.open(path)
     try {

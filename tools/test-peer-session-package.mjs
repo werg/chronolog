@@ -1,3 +1,5 @@
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs';
 import { execNpmSync } from './lib/npm-cli.mjs';
 // Verify the Chronolog zero-native-build archive as a normal npm consumer (including offline reopen + SQLite-CAS + native RTC).
 import assert from 'node:assert/strict';

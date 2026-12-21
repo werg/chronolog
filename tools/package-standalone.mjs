@@ -1,3 +1,5 @@
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { buildStandalonePackage, REPO_ROOT } from './lib/package-builder.mjs'
 import { cargoNotices } from './lib/cargo-notices.mjs'
 import { execFileSync } from 'node:child_process'

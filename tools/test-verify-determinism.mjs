@@ -20,6 +20,8 @@
  * Fails unless EVERY host produces identical verification hashes, application observations,
  * and experimental continuation checkpoint/memory/global-image hashes.
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { execFileSync } from 'node:child_process'
 import console from 'node:console'
 import { existsSync, readdirSync, readFileSync } from 'node:fs'

@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join } from 'node:path'
 import test from 'node:test'
 import { changedPaths, requirements } from './verify-changes.mjs'
@@ -35,7 +35,7 @@ test('requires all applicable layers and distinguishes runnable variants from un
 })
 
 test('includes committed, staged, untracked and removed paths, without credit for deleting tests', () => {
-  const dir = mkdtempSync(join(tmpdir(), 'verification-diff-'))
+  const dir = ownedTempDir('verification-diff-')
   const git = (...args) => execFileSync('git', ['-c', 'user.name=test', '-c', 'user.email=test@example.org', ...args], { cwd: dir })
   try {
     git('init', '-q')

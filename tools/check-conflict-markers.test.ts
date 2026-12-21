@@ -1,6 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 // @ts-expect-error: a plain .mjs tool without declarations
@@ -27,7 +27,7 @@ describe('conflict markers', () => {
   })
 
   it('finds them in the tracked text files of a checkout, skipping binary files', () => {
-    const dir = mkdtempSync(join(tmpdir(), 'conflict-markers-'))
+    const dir = ownedTempDir('conflict-markers-')
     try {
       const git = (...args: string[]) => execFileSync('git', args, { cwd: dir, stdio: 'pipe' })
       git('init', '-q')

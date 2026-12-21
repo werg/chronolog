@@ -1,10 +1,11 @@
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import assert from 'node:assert/strict'
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 import { randomUUID } from 'node:crypto'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { rm } from 'node:fs/promises'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { chromium, webkit, type BrowserContext } from '@playwright/test'
 import { build } from 'esbuild'
 
@@ -18,7 +19,7 @@ const server = createServer((request, response) => {
   response.end(path === '/worker.js' ? workerCode :
     '<!doctype html><meta charset="utf-8"><title>Record storage qualification</title>')
 })
-const profile = await mkdtemp(join(tmpdir(), 'chronolog-storage-profile-'))
+const profile = ownedTempDir('chronolog-storage-profile-')
 server.listen(0, '127.0.0.1')
 await once(server, 'listening')
 const address = server.address()

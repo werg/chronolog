@@ -18,8 +18,8 @@
 import { Buffer } from 'node:buffer'
 import { createHash } from 'node:crypto'
 import { spawnSync } from 'node:child_process'
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { copyFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join, resolve } from 'node:path'
 import console from 'node:console'
 import process from 'node:process'
@@ -204,7 +204,7 @@ async function build() {
   const sources = sourceFiles()
   checkVendor(sources)
   const toolchain = await installEmscripten()
-  const dir = mkdtempSync(join(tmpdir(), 'chronolog-sqlite-cas-'))
+  const dir = ownedTempDir('chronolog-sqlite-cas-')
   try {
     for (const { path } of sources) {
       mkdirSync(join(dir, path, '..'), { recursive: true })

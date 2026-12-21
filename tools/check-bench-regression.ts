@@ -16,6 +16,8 @@
  *   7. Page-log authority: an admission fact costs the same incremental Datalog fuel at 250 and 500
  *      members (counter), and its wall time stays flat (ratio < 2.5, generous absolute ceiling).
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { readFile } from 'node:fs/promises'
 import { performance } from 'node:perf_hooks'
 import { createSqliteCasDriver } from 'chronolog-db'

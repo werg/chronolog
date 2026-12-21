@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 /** Bidirectional ML-DSA-65 / ML-KEM-768 interoperability in Node, Chromium and workerd. */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import assert from 'node:assert/strict'
 import { Buffer } from 'node:buffer'
 import { execFileSync, spawn } from 'node:child_process'

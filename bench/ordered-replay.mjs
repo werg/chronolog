@@ -1,6 +1,8 @@
 // How long a device takes to fold one fact that arrives late in authored order: appended after
 // everything it holds ("append"), or authored halfway through ("halfway", so half the domain refolds).
 //   node --import tsx bench/ordered-replay.mjs [priorInserts=32] [repeats=5]
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import assert from 'node:assert/strict'
 import { cpus } from 'node:os'
 import process from 'node:process'

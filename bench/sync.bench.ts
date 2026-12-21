@@ -15,6 +15,8 @@
  *
  * Nothing here waits for finality: a device reads its own fold as soon as a write is folded.
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { performance } from 'node:perf_hooks'
 import { writeFile } from 'node:fs/promises'
 import { utf8 } from '@chronolog/canonical'

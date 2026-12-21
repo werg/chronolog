@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { execFileSync } from 'node:child_process'
 import console from 'node:console'
-import { mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { dirname, join, resolve } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -44,7 +46,7 @@ if (mode === '--inventory') {
 } else {
   const checking = mode === '--check'
   const prefix = execFileSync('lean', ['--print-prefix'], { encoding: 'utf8' }).trim()
-  const work = await mkdtemp(join(tmpdir(), 'chronolog-lean-export-'))
+  const work = ownedTempDir('chronolog-lean-export-')
   try {
     for (const { name, target, namespace, cwd, constants } of modules) {
       const source = join(directory, `${name}.lean`)

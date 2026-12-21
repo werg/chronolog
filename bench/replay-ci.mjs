@@ -1,7 +1,10 @@
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { fork } from 'node:child_process'
 import { once } from 'node:events'
-import { appendFile, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { cpus, tmpdir } from 'node:os'
+import { appendFile, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { cpus } from 'node:os'
+import { ownedTempDir } from '../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import process from 'node:process'
 import { fileURLToPath } from 'node:url'
@@ -75,7 +78,7 @@ async function browserRun() {
   } finally { meter.close(); await browserServer.close(); await build.dispose() }
 }
 async function nodeChild() {
-  const dir = await mkdtemp(join(tmpdir(), 'chronolog-replay-'))
+  const dir = ownedTempDir('chronolog-replay-')
   let index = 0
   async function measure(action) {
     const response = once(process, 'message')

@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { spawnSync } from 'node:child_process'
 import console from 'node:console'
-import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { cpSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { basename, dirname, join, resolve } from 'node:path'
 import { performance } from 'node:perf_hooks'
 import process from 'node:process'
@@ -11,7 +13,7 @@ import { applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, 
 
 const { values } = parseArgs({ options: { json: { type: 'string' }, group: { type: 'string' }, ids: { type: 'string' } } })
 const root = resolve(import.meta.dirname, '..')
-const dir = mkdtempSync(join(tmpdir(), 'chronolog-mutations-'))
+const dir = ownedTempDir('chronolog-mutations-')
 const output = values.json === undefined ? null : resolve(root, values.json)
 const summary = { ok: false, complete: false, total: 0, killed: 0, survived: 0, invalid: 0, baselines: {}, cases: [] }
 const baselines = new Map()

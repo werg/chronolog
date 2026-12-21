@@ -26,6 +26,8 @@
  * `--wasm <file>` adds a compile-only comparison for a real program, such as CPython's
  * `python3.wasm`: code size and compile time with and without the check.
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { readFileSync } from 'node:fs'
 import { performance } from 'node:perf_hooks'
 import binaryen from 'binaryen'

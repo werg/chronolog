@@ -1,5 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { rm } from 'node:fs/promises'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { deflateSync } from 'fflate'
 import { describe, expect, it } from 'vitest'
@@ -84,7 +84,7 @@ describe('CAS body encoding', () => {
 async function withStores(run: (name: string, open: () => Promise<BytesStore>) => Promise<void>): Promise<void> {
   const memory = new MemoryBytesStore()
   await run('memory', async () => memory)
-  const directory = await mkdtemp(join(tmpdir(), 'chronolog-cas-compress-'))
+  const directory = ownedTempDir('chronolog-cas-compress-')
   let native: NativeBytesStore | undefined
   try {
     await run('native', async () => {

@@ -1,12 +1,12 @@
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { build } from 'esbuild'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { createWorkerdWasmPlugin } from './workerd-plugin.js'
 
 let dir: string
-beforeEach(() => { dir = mkdtempSync(join(tmpdir(), 'chronolog-workerd-plugin-')) })
+beforeEach(() => { dir = ownedTempDir('chronolog-workerd-plugin-') })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 function write(path: string, contents: string | Uint8Array): string {

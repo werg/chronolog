@@ -16,6 +16,8 @@
  *   4. --peers: time a new write through independent warm readers with one reader offline.
  *      Uses explicit sync and loopback HTTP on one event loop, with no network or push delay.
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { DatabaseSync } from 'node:sqlite'
 import { performance } from 'node:perf_hooks'
 import { writeFileSync } from 'node:fs'

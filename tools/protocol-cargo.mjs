@@ -1,6 +1,8 @@
 #!/usr/bin/env node
 // System cargo may bypass rustup entirely. Resolve the one checked-in toolchain pin
 // explicitly so root-invoked builds and CI cannot silently use a different compiler.
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'

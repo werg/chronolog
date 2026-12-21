@@ -27,7 +27,7 @@
     "verify:crypto": "node tools/verify-crypto.mjs",
     "verify:lean": "lean specs/lean/ChronologCore.lean",
     "test:mutations": "node tools/test-mutations.mjs",
-    "test:tools": "node --import tsx --test tools/*.test.mjs",
+    "test:tools": "node --import ./tools/lib/contain-tmp.mjs --import tsx --test tools/*.test.mjs",
     "verify:changes": "node tools/verify-changes.mjs",
     "verify:all": "pnpm verify:changes && pnpm check:commit && pnpm test:tools && pnpm test:mutations && pnpm verify:formal && pnpm test:strict && pnpm test:protocols && pnpm test:verify-determinism --require-browser && pnpm test:quickjs-stack --require-all && pnpm test:session-webrtc && pnpm build && pnpm docs:check",
     "verify:formal": "node tools/verify-formal.mjs",

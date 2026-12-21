@@ -1,5 +1,5 @@
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { rm } from 'node:fs/promises'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from './bytes-store.js'
@@ -90,7 +90,7 @@ it('publishes one memory changelog entry for a successful swap and none for a mi
 })
 
 it('persists only the winning native swap and its quota accounting across reopen', async () => {
-  const directory = await mkdtemp(join(tmpdir(), 'chronolog-store-cas-')), path = join(directory, 'records.sqlite')
+  const directory = ownedTempDir('chronolog-store-cas-'), path = join(directory, 'records.sqlite')
   let store = await NativeBytesStore.open(path, { quotaBytes: 4 })
   try {
     expect(await store.compareAndSwap('index', null, Uint8Array.of(1, 2), { durability: 'strict' })).toBe(true)

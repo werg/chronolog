@@ -1,6 +1,6 @@
 import { createHash } from 'node:crypto'
-import { mkdtemp, mkdir, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, rm, writeFile } from 'node:fs/promises'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { gzipSync } from 'node:zlib'
 import { describe, expect, it } from 'vitest'
@@ -74,7 +74,7 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
   })
 
   it('packs real TypeScript reducers importing a CommonJS npm package (with dead node:fs branch) and runs them in a private log', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'chronolog-pack-test-'))
+    const dir = ownedTempDir('chronolog-pack-test-')
     try {
       // Simulate a real npm ESM package in node_modules with a dead dev-only Date.now() branch (tree-shaken away!)
       await mkdir(join(dir, 'node_modules/mini-zod'), { recursive: true })
@@ -189,7 +189,7 @@ describe('@chronolog/pack — determinism linter, npm tarball ingester, lockfile
   })
 
   it('auto-verifies a reducer importing standard chronolog/reducer under default packReducers()', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'chronolog-pack-std-'))
+    const dir = ownedTempDir('chronolog-pack-std-')
     try {
       await writeFile(
         join(dir, 'std-counter.ts'),

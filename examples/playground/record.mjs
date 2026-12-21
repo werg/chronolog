@@ -1,7 +1,9 @@
 /* global document */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../../tools/lib/contain-tmp.mjs'
 import { chromium } from '@playwright/test'
-import { mkdtemp, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { writeFile } from 'node:fs/promises'
+import { ownedTempDir } from '../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import process from 'node:process'
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -9,7 +11,7 @@ import { setTimeout } from 'node:timers/promises'
 
 const url = process.argv[2]
 if (!url) throw new Error('Pass the playground URL printed by pnpm demo')
-const dir = await mkdtemp(join(tmpdir(), 'chronolog-film-'))
+const dir = ownedTempDir('chronolog-film-')
 const media = join(import.meta.dirname, 'media')
 const browser = await chromium.launch()
 const width = 1152, height = 900

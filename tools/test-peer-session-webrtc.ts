@@ -1,11 +1,13 @@
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import assert from 'node:assert/strict'
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
 import { once } from 'node:events'
-import { copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { createRequire } from 'node:module'
-import { tmpdir } from 'node:os'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { dirname, join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 
@@ -66,7 +68,7 @@ let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined
 let context: Awaited<ReturnType<NonNullable<typeof browser>['newContext']>> | undefined
 let page: Awaited<ReturnType<NonNullable<typeof context>['newPage']>> | undefined
 const nativeSignals: string[] = []
-const directory = await mkdtemp(join(tmpdir(), 'peer-session-rtc-'))
+const directory = ownedTempDir('peer-session-rtc-')
 const server = createServer((request, response) => {
   host.requests++; response.setHeader('Cache-Control', 'no-store')
   const path = new URL(request.url ?? '/', 'http://localhost').pathname

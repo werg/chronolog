@@ -1,3 +1,5 @@
+// First: the run's temporary files (its browsers' profiles included) live in an owned run directory
+import '../../tools/lib/contain-tmp.mjs'
 import { defineConfig } from '@playwright/test'
 import process from 'node:process'
 import { resolve } from 'node:path'

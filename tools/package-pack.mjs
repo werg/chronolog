@@ -1,10 +1,12 @@
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs';
 import { bundledNpmNotices } from './lib/bundled-notices.mjs';
 import { execNpmSync } from './lib/npm-cli.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { mkdir, mkdtemp, readFile, rename, rm, writeFile } from 'node:fs/promises';
-import { tmpdir } from 'node:os';
+import { mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
+import { ownedTempDir } from './lib/owned-temp.mjs';
 import { dirname, join, relative, resolve } from 'node:path';
 import process from 'node:process';
 import { parseArgs } from 'node:util';
@@ -184,7 +186,7 @@ function declarations(entryPoints) {
 }
 /** Install the tarball alone in an empty directory and pack a reducer with it once. */
 async function smokeTest(tarball) {
-  const dir = await mkdtemp(join(tmpdir(), 'chronolog-pack-smoke-'));
+  const dir = ownedTempDir('chronolog-pack-smoke-');
   try {
     await writeFile(join(dir, 'package.json'), JSON.stringify({ name: 'pack-smoke', private: true, type: 'module' }));
     execNpmSync(['install', '--ignore-scripts', '--no-audit', '--no-fund', '--prefer-offline', '--legacy-peer-deps', tarball], {

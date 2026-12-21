@@ -1,7 +1,6 @@
 import { execFileSync } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { rmSync } from 'node:fs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import {
@@ -25,7 +24,7 @@ describe('git-source canonical Git SHA-1 compatibility', () => {
   })
 
   it('produces bit-identical blob, nested tree (with Git sort rules), executable, symlink, and merge commit SHAs vs real git', async () => {
-    const dir = mkdtempSync(join(tmpdir(), 'chronolog-git-sha-'))
+    const dir = ownedTempDir('chronolog-git-sha-')
     try {
       git(dir, ['init', '-b', 'main'])
       // Test Git's subtle directory sorting: 'foo-bar' < 'foo/' < 'foo0' because '-' (45) < '/' (47) < '0' (48)

@@ -1,10 +1,10 @@
-import { mkdtempSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { rmSync } from 'node:fs'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { expect, it } from 'vitest'
 import { NativeBytesStore } from './native.js'
 it('atomically initializes a fresh native store and accounts for its quota',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'chronolog-atomic-'))
+ const dir=ownedTempDir('chronolog-atomic-')
  const store=await NativeBytesStore.open(join(dir,'device.sqlite'),{quotaBytes:4,maxValueBytes:4})
  try{
   expect(await store.putAllIfEmpty([{key:'a',value:new Uint8Array([1,2])},{key:'b',value:new Uint8Array([3])}])).toBe(true)
@@ -15,7 +15,7 @@ it('atomically initializes a fresh native store and accounts for its quota',asyn
  }finally{await store.close();rmSync(dir,{recursive:true,force:true})}
 })
 it('invalid or over-quota restore writes leave native identity entirely absent',async()=>{
- const dir=mkdtempSync(join(tmpdir(),'chronolog-atomic-')),store=await NativeBytesStore.open(join(dir,'device.sqlite'),{quotaBytes:2,maxValueBytes:2})
+ const dir=ownedTempDir('chronolog-atomic-'),store=await NativeBytesStore.open(join(dir,'device.sqlite'),{quotaBytes:2,maxValueBytes:2})
  try{
   await expect(store.putAllIfEmpty([{key:'identity',value:new Uint8Array([1,2])},{key:'binding',value:new Uint8Array([3])}])).rejects.toThrow('QUOTA')
   expect(await store.entries()).toEqual([])

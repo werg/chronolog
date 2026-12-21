@@ -12,10 +12,12 @@
  * content), and `mix` (the first five in RAM-like proportions). Hashes are checked equal across
  * modes on every run.
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import '../tools/lib/contain-tmp.mjs'
 import { performance } from 'node:perf_hooks'
-import { mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promises'
+import { readFile, readdir, rm, writeFile } from 'node:fs/promises'
 import { existsSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { ownedTempDir } from '../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { randomBytes } from 'node:crypto'
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore, type CasCompression } from '../packages/records/src/index.js'
@@ -106,7 +108,7 @@ workloads.mix = Array.from({ length: PAGES }, (_, i) => {
   return pick < 5 ? workloads.ram![i]! : pick < 7 ? workloads.heap![i]! : pick < 9 && workloads.code !== undefined ? workloads.code[i]! : workloads.text![i]!
 })
 
-const directory = await mkdtemp(join(tmpdir(), 'chronolog-cas-compress-bench-'))
+const directory = ownedTempDir('chronolog-cas-compress-bench-')
 const results: Result[] = []
 try {
   let fileIndex = 0

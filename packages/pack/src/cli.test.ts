@@ -1,5 +1,5 @@
-import { mkdir, mkdtemp, readdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, readdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { join } from 'node:path'
 import { pathToFileURL } from 'node:url'
 import { describe, expect, it } from 'vitest'
@@ -47,7 +47,7 @@ function captureCli(cwd: string, argv: readonly string[], signal?: AbortSignal) 
 
 describe('@chronolog/pack bundle format & chronolog CLI', () => {
   it('round-trips serialized bundles and emits universal ESM + d.ts modules', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'chronolog-pack-fmt-'))
+    const dir = ownedTempDir('chronolog-pack-fmt-')
     try {
       const packed = await packReducers({
         cwd: dir,
@@ -84,7 +84,7 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
   })
 
   it('scaffolds, checks, packs, verifies, plans upgrades, and inspects a standalone project via runCli', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'chronolog-cli-init-'))
+    const dir = ownedTempDir('chronolog-cli-init-')
     try {
       const initRes = await captureCli(dir, ['init', 'my-app', '--template', 'counter'])
       expect(initRes.code, initRes.stderr).toBe(0)
@@ -161,7 +161,7 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
   })
 
   it('init checks every target before writing so a collision leaves the directory untouched', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'chronolog-cli-init-collision-'))
+    const dir = ownedTempDir('chronolog-cli-init-collision-')
     try {
       // The colliding file sorts after every other scaffold file, so a check-while-writing loop
       // would already have written package.json, tsconfig.json and the reducer.
@@ -186,7 +186,7 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
   })
 
   it('the private template seals its domain under its key group; the counter and sql templates leave it public', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'chronolog-cli-init-privacy-'))
+    const dir = ownedTempDir('chronolog-cli-init-privacy-')
     try {
       const group = 'ab'.repeat(32)
       const key = generateEpochKey()
@@ -210,7 +210,7 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
   })
 
   it('scaffolds the worker blind-host template and inspects a local SQLite device file', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'chronolog-cli-worker-'))
+    const dir = ownedTempDir('chronolog-cli-worker-')
     try {
       const initWorker = await captureCli(dir, ['init', 'edge-host', '--template', 'worker'])
       expect(initWorker.code, initWorker.stderr).toBe(0)
@@ -252,7 +252,7 @@ describe('@chronolog/pack bundle format & chronolog CLI', () => {
   })
 
   it('packs an npm tarball via `chronolog pack-npm` and fails check on nondeterministic code', async () => {
-    const dir = await mkdtemp(join(tmpdir(), 'chronolog-cli-npm-'))
+    const dir = ownedTempDir('chronolog-cli-npm-')
     try {
       const tgz = createDeterministicTar({
         'package.json': JSON.stringify({ name: 'pure-math', version: '1.0.0', module: 'index.js' }),

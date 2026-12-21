@@ -1,8 +1,7 @@
 // Copied into each isolated consumer. All imports must resolve from the installed archive.
 import assert from 'node:assert/strict'
 import console from 'node:console'
-import { mkdtemp, rm } from 'node:fs/promises'
-import { tmpdir } from 'node:os'
+import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   bindApplicationSession, createLiveView, createLog, createLogIdentity, createSessionEffects,
@@ -11,7 +10,10 @@ import {
 import { bindLogEffects, effectPayloadDigest } from '@chronolog/peer-session/effects'
 import { NativeBytesStore } from '@chronolog/peer-session/native'
 
-const directory = await mkdtemp(join(tmpdir(), 'chronolog-consumer-'))
+// In the consumer its runner made, not a temp dir of the probe's own that a killed run would leak
+const directory = join(import.meta.dirname, 'probe-store')
+await rm(directory, { recursive: true, force: true })
+await mkdir(directory)
 let clock = 1_700_000_000_000
 const now = () => clock
 const host = new LogService({ now, autoAnchor: false })

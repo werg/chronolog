@@ -8,6 +8,8 @@
  *   pnpm dev:sync-downstream ../my-app --release --prune
  */
 
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { execNpmSync } from './lib/npm-cli.mjs'
 import { execFileSync } from 'node:child_process'
 import { copyFile, mkdir, readdir, readFile, stat, unlink, writeFile } from 'node:fs/promises'

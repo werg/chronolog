@@ -9,10 +9,12 @@
  *   pnpm test:quickjs-stack --require-all        # Node + all three browsers + workerd
  *   WORKERD=/path/to/workerd node tools/...      # workerd binary (default: resolved from node_modules)
  */
+// First: this run's temporary files (its tools' included) live in an owned run directory
+import './lib/contain-tmp.mjs'
 import { spawn } from 'node:child_process'
 import { createRequire } from 'node:module'
-import { mkdtempSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
-import { tmpdir } from 'node:os'
+import { readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs'
+import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join, resolve } from 'node:path'
 import { parseArgs } from 'node:util'
 import { build } from 'esbuild'
@@ -30,7 +32,7 @@ const probe = join(workspace, 'packages/materializer/src/quickjs-stack-probe.ts'
 const require = createRequire(join(workspace, 'packages/materializer/package.json'))
 const wasmPath = join(require.resolve('@jitl/quickjs-ng-wasmfile-release-sync/package.json'), '../dist/emscripten-module.wasm')
 const wasm = readFileSync(wasmPath)
-const dir = mkdtempSync(join(tmpdir(), 'qjs-stack-'))
+const dir = ownedTempDir('qjs-stack-')
 
 async function bundle(contents, platform, external = []) {
   const out = await build({
