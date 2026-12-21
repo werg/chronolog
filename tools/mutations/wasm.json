@@ -2654,5 +2654,13 @@
     "replace": "if (plain === null) throw new Error('CAS_BODY_INVALID: corrupt deflate stream')\n  return checkedPlain(plain, declared)",
     "suite": "packages/records/src/cas-native-inflate.test.ts",
     "test": "decodes a transferred batch natively to the bytes Node decodes, and any frame Node takes"
+  },
+  {
+    "id": "wasm-checkpoint-skip-first-word",
+    "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
+    "find": "for (let w = 0; w < wordsPerPage; w++) {",
+    "replace": "for (let w = 1; w < wordsPerPage; w++) {",
+    "suite": "packages/verify/src/wasi-proc-v3-phase4.test.ts",
+    "test": "matches full-scan RAM roots and exact cold codec fuel across retained loop steps"
   }
 ]

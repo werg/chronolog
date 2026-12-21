@@ -25,8 +25,9 @@ import {
   notaryPolicy,
 } from '@chronolog/peer-session'
 import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putTreeDag } from '@chronolog/records'
 import { compileWasmContinuation } from '../../materializer/src/wasm-continuation-compiler.js'
+import { runWasmContinuationQuantum } from '../../materializer/src/wasm-continuation-prototype.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
 const SLACK_MS = 2_500
@@ -157,6 +158,39 @@ const LOOP_SUM_WAT = `(module
     (local.get $sum)))`
 
 describe('Phase 4: resumable proc/<id> continuations, O(1) CoW fork, and cross-log pure memoization', () => {
+  it('matches full-scan RAM roots and exact cold codec fuel across retained loop steps', async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const maxMemoryBytes = 256 * 1024, maxFuel = 10_000
+    const compiled = await compileWasmContinuation(wasmFromWat(LOOP_SUM_WAT), { maxMemoryBytes, stackMemoryBytes: 65_536 })
+    const program = await putWasmContinuationProgram(cas, compiled)
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, maxMemoryBytes, maxFuel }
+    let checkpoint: Uint8Array | undefined, checkpointRoot: string | undefined
+    for (let step = 0; step < 32; step++) {
+      const opts = { entry: 'run', args: [25], fuelPolicy: 'per-transition' as const, maxFuel, quantumFuel: 30 + step }
+      // The cold run decodes its checkpoint through the codec and takes the whole image; the paged
+      // run compares the retained image with the next one word by word and writes the changed pages
+      const cold = await runWasmContinuationQuantum(compiled, opts, checkpoint)
+      const file = new MerklePageFile({ dbRoot: null, cas, partition: 'public', pageSize: 4096,
+        onMissingCas: hash => { throw new Error(hash) } })
+      file.writeFrom(0, cold.memory)
+      const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {},
+        inputs: { quantum: { ...opts, ...(checkpointRoot ? { checkpointRoot } : {}) } } })
+      expect(output).toMatchObject({ memoryRoot: casRef(file.commit()), stepIndex: step + 1,
+        quantumFuelUsed: cold.quantumFuelUsed, cumulativeFuelUsed: cold.cumulativeFuelUsed.toString(),
+        usage: { wasmOps: cold.quantumFuelUsed } })
+      if (cold.status === 'returned') {
+        expect(step).toBeGreaterThan(2)
+        expect(output).toMatchObject({ status: 'exited', value: cold.value })
+        return
+      }
+      expect(output).toMatchObject({ status: 'suspended', checkpointRoot: expect.any(String) })
+      checkpointRoot = (output as { checkpointRoot: string }).checkpointRoot
+      checkpoint = cold.checkpoint
+    }
+    throw new Error('continuation did not return')
+  })
+
   it('reuses pure wasi-proc-v3 derivations across completely independent logs via global memoization', async context => {
     clearPureWasiProcV3Memo()
     const wasmBytes = buildPureWasm()
