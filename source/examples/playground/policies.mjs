@@ -1,32 +1,29 @@
-// Both experiments execute identical reservation bytes. Only this SQL view in the
-// signed schema migration differs between the two independent histories.
+import { createLiveView } from '@chronolog/peer-session'
+import { initializeSeats, seatHolder } from '../seat-log.mjs'
+
+// The UI shows milliseconds relative to the beginning of the experiment.
+export const start = 10_000
 export const admissionQuery = {
   strict: 'SELECT holder IS NULL AS allowed FROM seats',
   waitlist: 'SELECT 1 AS allowed FROM seats',
 }
-export async function initializePolicy(session, policy) {
-  const operation = await session.submit({ authorTimestampMs: 1n, updates: [{
-    topic: 'seats', input: { action: 'migrate', statements: [
-      'CREATE TABLE seats(id INTEGER PRIMARY KEY, holder TEXT)',
-      'INSERT INTO seats VALUES(1, NULL)',
-      'CREATE TABLE waitlist(name TEXT PRIMARY KEY)',
-      'CREATE VIEW admission AS ' + admissionQuery[policy],
-    ] },
-  }] })
-  const result = await operation.materialized()
-  if (result.outcome !== 'accepted') throw new Error(result.rejectionCode)
+
+export function initializePolicy(app, policy) {
+  return initializeSeats(app, start + 1, admissionQuery[policy])
 }
 
-export async function requestSeat(session, name, time) {
-  const operation = await session.submit({ authorTimestampMs: BigInt(time), updates: [{
-    topic: 'seats', input: {
-      preconditions: [{ sql: 'SELECT allowed FROM admission', code: 'already_reserved' }],
-      statements: [
-        { sql: 'INSERT INTO waitlist SELECT ? FROM seats WHERE holder IS NOT NULL', params: [name] },
-        { sql: 'UPDATE seats SET holder = ? WHERE holder IS NULL', params: [name] },
-      ],
-    },
-  }] })
-  await operation.materialized()
-  return operation
+export function reservationView(app) {
+  return createLiveView(app, async view => {
+    const holder = await seatHolder(view)
+    const { rows } = await view.query('seats', {
+      query: 'sql', arguments: { sql: 'SELECT name FROM waitlist ORDER BY name', format: 'objects' },
+    })
+    const { events } = await view.readEvents({ topics: ['seats'] })
+    const requests = events.filter(event => event.command === 'exec').map(event => ({
+      id: event.opId, name: event.payload.arguments.statements[0].params[0],
+      // A rejection reason reads 'code: detail'; the table shows the code.
+      time: event.authorTimeMs - start, outcome: event.reason?.split(':')[0] ?? event.outcome,
+    }))
+    return { holder, waitlist: rows.map(row => row.name), requests, root: view.stateRoot }
+  }, { signal: app.signal })
 }

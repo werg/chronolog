@@ -1,0 +1,1 @@
+function v(e,d){return e.throwIfAborted(),new Promise((s,t)=>{let n=()=>e.removeEventListener("abort",o),o=()=>{n(),t(e.reason)};e.addEventListener("abort",o,{once:!0});let r;try{r=d()}catch(i){n(),t(i);return}Promise.resolve(r).then(i=>{n(),e.aborted?t(e.reason):s(i)},i=>{n(),t(i)})})}export{v as a};

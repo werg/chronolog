@@ -26,9 +26,12 @@ header {
   border-bottom: 1px solid #acbdb4;
   padding-bottom: 1rem;
 }
-header strong {
+header .brand {
   letter-spacing: -0.04em;
   font-size: 1.45rem;
+  font-weight: 700;
+  color: inherit;
+  text-decoration: none;
 }
 h1 {
   font-size: clamp(2.4rem, 6vw, 4.2rem);
@@ -136,4 +139,12 @@ details { margin:1rem 0 } summary { cursor:pointer; color:#175b49 }
 .result { justify-content:space-between; align-items:baseline }
 pre { overflow:auto; background:#e5ebe4; padding:1rem; border-radius:4px; max-width:100% }
 .reading { max-width:800px } .reading h2 { margin:2rem 0 .4rem } video { width:100%; background:#162b25 }
-@media(max-width:600px){header { align-items:flex-start } nav { justify-content:flex-end; font-size:.85rem; gap:.3rem .8rem } }
+nav a[aria-current="page"] { color:#142d30; text-decoration:none; font-weight:600 }
+.intro { margin-bottom:2.5rem }
+.lede { font-size:1.2rem; max-width:62ch }
+.install { display:flex; flex-wrap:wrap; align-items:center; gap:.4rem 1rem; color:#46615b; font-size:.9rem }
+.install code { font:.9rem/1.4 monospace; background:#e5ebe4; color:#142d30; padding:.55rem .8rem; border-radius:4px; max-width:100% }
+.links { font-weight:600 }
+.built { border-left:3px solid #1e6955; padding-left:1rem }
+.demo-title { font-size:clamp(1.8rem, 4.5vw, 2.6rem); letter-spacing:-0.05em; line-height:1.1; border-top:1px solid #acbdb4; padding-top:2rem; margin:0 0 .75rem }
+@media(max-width:600px){header { flex-wrap:wrap; gap:.4rem } nav { font-size:.88rem; gap:.3rem .9rem } .lede { font-size:1.08rem } .install code { font-size:.78rem } }

@@ -1,27 +1,34 @@
 export const seatTopics = { seats: { module: 'chronolog/sql' } }
 
-export async function initializeSeats(session) {
-  const operation = await session.submit({ authorTimestampMs: 1n, updates: [{
-    topic: 'seats', input: { action: 'migrate', statements: [
-      'CREATE TABLE seats(id INTEGER PRIMARY KEY, holder TEXT, reservation TEXT)', 'INSERT INTO seats VALUES(1, NULL, NULL)',
+export async function initializeSeats(app, authorTimeMs, admission = 'SELECT holder IS NULL AS allowed FROM seats') {
+  const operation = await app.write('seats', 'migrate', {
+    command: 'migrate', arguments: { statements: [
+      'CREATE TABLE seats(id INTEGER PRIMARY KEY, holder TEXT)',
+      'INSERT INTO seats VALUES(1, NULL)',
+      'CREATE TABLE waitlist(name TEXT PRIMARY KEY)',
+      'CREATE VIEW admission AS ' + admission,
     ] },
-  }] })
+  }, { authorTimeMs })
   const result = await operation.materialized()
   if (result.outcome !== 'accepted') throw new Error(result.rejectionCode)
+  return operation
 }
 
-export async function reserveSeat(session, name, authorTimestampMs) {
-  const operation = await session.submit({ authorTimestampMs, updates: [{
-    topic: 'seats', input: {
-      preconditions: [{ sql: 'SELECT holder IS NULL FROM seats WHERE id = 1', code: 'already_reserved' }],
-      statements: [{ sql: 'UPDATE seats SET holder = ?, reservation = op_id() WHERE id = 1', params: [name] }],
+export async function reserveSeat(app, name, authorTimeMs) {
+  const operation = await app.write('seats', 'exec', {
+    command: 'exec', arguments: {
+      preconditions: [{ sql: 'SELECT allowed FROM admission', code: 'already_reserved' }],
+      statements: [
+        { sql: 'INSERT INTO waitlist SELECT ? FROM seats WHERE holder IS NOT NULL', params: [name] },
+        { sql: 'UPDATE seats SET holder = ? WHERE holder IS NULL', params: [name] },
+      ],
     },
-  }] })
+  }, { authorTimeMs })
   await operation.materialized()
   return operation
 }
 
-export async function seatHolder(session) {
-  const result = await session.query('seats', { sql: 'SELECT holder FROM seats WHERE id = 1', format: 'objects' })
-  return result.value.rows[0].holder
+export async function seatHolder(view) {
+  const result = await view.query('seats', { query: 'sql', arguments: { sql: 'SELECT holder FROM seats', format: 'objects' } })
+  return result.rows[0].holder
 }
