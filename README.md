@@ -1,160 +1,90 @@
 # Chronolog
 
-Chronolog is a **local-first runtime for programmable interpretation and deterministic applications**. A log retains signed facts. A pinned program selects their execution sequence and derives an immutable context; one application executor produces a complete revision. A separate evidence policy determines when that revision may become authoritative.
+Chronolog turns ordinary application logic into shared state that many devices can edit, offline and without a central server.
 
-Page domains fold facts in order of signed author time and fact ID. Late arrivals trigger deterministic rollback and replay, so ordinary sequential programs converge while devices work offline. Public logs can pin other interpretation programs, including a protocol-selected sequence. Native hosts integrate **raft-rs** for crash-fault agreement and **Malachite** for Tendermint-family Byzantine agreement with the same application executor, durable signing journals and portable certificates.
+Every write is a signed operation in a log. Peers replicate the log and run the same deterministic code (a **reducer**) over the operations in the same order: signed author time first, operation ID second. Because every replica computes the same result from the same operations, plain sequential logic converges like a CRDT. A reducer can be a SQL transaction that checks a seat is free before claiming it, or code that checks a balance before spending it. You do not have to redesign your data as commutative types.
 
-SQLite transactions, pure WebAssembly and JavaScript applications share this model. Code, original facts, database pages, encrypted data and continuation resources live in one content-addressed graph.
+- **Peer-to-peer:** devices sign and store their writes locally, then sync directly over WebRTC or through an HTTP service. A service is an untrusted store and relay: the order comes from the authors' signatures, and private data stays encrypted.
+- **Offline first:** a device applies its own writes at once. When an earlier operation arrives late, the replica rewinds to the preceding snapshot and replays only the affected suffix.
+- **Fast cold reads:** a new reader starts from a signed checkpoint of the state and folds only the operations after it. Full replay from the start is opt-in.
+- **Verifiable history:** the code, operations and state live in one content-addressed graph. Anyone with the operations (and the keys, for private data) can recompute a result and check it, and results can be shared between logs with that check (or a proof) attached.
 
-- **Pinned meaning:** interpretation programs, application commands, queries and their input schemas are executable content. SDK discovery reads those descriptions and routes the same named ABI that executes inside the sandbox.
-- **Complete computation identity:** exact facts, dependencies, selected commands, immutable context, state, outcomes and effect intentions contribute to a revision. Additional acceptance evidence leaves that revision's identity unchanged.
-- **One atomic application owner:** component topics, SQL updates, request receipts and effect intentions commit together. Simulations, historical reads, replay, candidate verification and native protocols use the production kernel.
-- **Explicit trust:** local convergence, certified closure, Raft agreement and BFT agreement have distinct evidence requirements. Persisted certificates and ready local continuation state are checked before an atomic frontier adoption.
-- **One content-addressed store:** code packages, directory trees, public and encrypted blobs, SQLite pages, key trees, build derivations and attestations share Merkle-DAG transport and untrusted mirrors.
-- **Portable application execution:** QuickJS-NG and pure WebAssembly use deterministic resource limits. Private chronological logs preserve public control parity and isolation between key groups.
+**[Try it in your browser](https://werg.github.io/chronolog/)** · [Write a two-peer reducer](https://werg.github.io/chronolog/tutorial.html) · [Getting started](docs/GETTING_STARTED.md) · [Documentation index](docs/README.md)
 
-Start with [pinned interpretation and complete revisions](docs/INTERPRETATION.md) for a runnable custom program and the current capability boundaries.
+## Quick start
 
-## Getting started
-
-Use Chronolog as an npm library. With Node.js 22.15 or newer, install the runtime in a project and run the counter example it ships with:
+Install the runtime with Node.js 22.15 or newer and run the counter example it ships with. It prints `Counter: 3`.
 
 ```sh
 npm install @chronolog/peer-session
 node node_modules/@chronolog/peer-session/examples/reducer.mjs
 ```
 
-Continue with [Getting started](docs/GETTING_STARTED.md) or [Building on Chronolog (External DX)](docs/EXTERNAL_DX.md) for the `chronolog` CLI, TypeScript reducer types, npm package catalog (umbrella vs à la carte), and testing harness.
+The same example, written out: create a log, bind a reducer to a topic, write to it and read the result.
 
-## Transactional eventual consistency
+```js
+import { createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore } from '@chronolog/peer-session'
 
-**[Try it in your browser](https://werg.github.io/chronolog/)** · [Write a two-peer reducer](https://werg.github.io/chronolog/tutorial.html)
+// A reducer: (state, operation) -> state. It runs in a deterministic sandbox on every replica.
+const counter = `export default {
+  reduce(total, tx) { return { ok: true, state: total + tx.payload } },
+  query(total) { return total },
+}`
 
-In the browser demo, Alice and Bob both book the last seat while offline, and each sees their own booking succeed. You then deliver each signed request to the other replica by hand. Both replicas end up agreeing on who holds the seat, even though each applied its own request first. Switch the SQL policy, and the request that was rejected puts Bob on the waitlist instead. Change the timestamps in a fresh run, and the winner changes. [How the experiment works](https://werg.github.io/chronolog/article.html)
+const host = new LogService()          // an in-memory service; in production, any untrusted host
+const identity = createLogIdentity()   // this device's signing and encryption keys
+const genesis = await createLog(host, {
+  creator: identity,
+  domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }],
+})
+const app = await LogApplicationSession.open({ host, genesis, identity, store: new MemoryBytesStore() })
+
+// The reducer's code is itself content in the log, addressed by its hash.
+const module = 'cas:sha256-' + await app.cas.put(new TextEncoder().encode(counter), [], 'public')
+await app.bindTopic({ topic: 'counter', module, initialState: 0 })
+
+const op = await app.submit({ updates: [{ topic: 'counter', input: 3 }] })
+console.log((await op.materialized()).outcome)  // 'accepted'
+console.log(await app.query('counter', null))   // 3
+await app.close()
+```
+
+`op.materialized()` is the local result, which a late, earlier operation can still revise. `op.finalized()` resolves once the log's [finality](docs/FINALITY.md) signers have settled that part of history. Wait for it only before an irreversible external action.
+
+Next steps:
+
+- [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restarts and the admission trace.
+- [Building on Chronolog](docs/EXTERNAL_DX.md): the `chronolog` CLI (`npx --package @chronolog/pack chronolog init my-app --template counter`), TypeScript reducer types, npm dependencies and multi-peer tests.
+- [Session API](packages/peer-session/README.md): reads, writes, waits, named commands and queries.
+
+## The reservation demo
+
+In the [browser demo](https://werg.github.io/chronolog/), Alice and Bob both book the last seat while offline, and each sees their own booking succeed. You then deliver each signed request to the other replica by hand. Both replicas end up agreeing on who holds the seat, even though each applied its own request first. Switch the SQL policy, and the rejected request puts Bob on the waitlist instead. Change the timestamps in a fresh run, and the winner changes. [How the experiment works](https://werg.github.io/chronolog/article.html)
 
 ![The browser demo after both replicas exchanged operations: each lists the requests in its own arrival order, and both agree that Bob holds the seat](docs/images/reservations.png)
 
-To run it from a checkout, use Node.js 22.15+ and pnpm 10.12.4: `pnpm install --frozen-lockfile`, then `pnpm demo` serves the same page locally.
+To run it from a checkout, use Node.js 22.15+ and pnpm 10.12.4: `pnpm install --frozen-lockfile`, then `pnpm demo`.
 
-## Design overview
-
-Chronolog separates computation from authority. An exact input cut commits to a set of original facts, named dependencies, a semantic baseline and explicit proposal data. Its pinned interpretation program returns a command sequence and immutable context. The application executor checks admission, runs those commands, and produces state, request outcomes and effect intentions. A revision identifies that complete computation; a decision statement additionally names the governing configuration, protocol position, predecessor and claims.
-
-```mermaid
-flowchart TD
-    inputs["Exact facts and dependencies"] --> interpretation["Pinned interpretation"]
-    interpretation --> execution["Shared application executor"]
-    execution --> revision["Complete revision and continuation"]
-    revision --> adoption["Atomic accepted frontier"]
-    evidence["Verified agreement and execution evidence"] --> adoption
-    durable["Durable signing and delivery journal"] --> evidence
-```
-
-The default chronological program derives order from signed facts. Every replica with the same admitted input cut computes the same result. A new backdated fact can change an earlier outcome, so a local success remains provisional until the selected policy closes that history. Content-addressed state and incremental checkpoints let a replica rewind and replay the affected suffix.
-
-Classic CRDTs require specially designed commutative operations. A deterministic sequence also supports ordinary transactions: a reducer can check a balance before spending it, and SQLite can check that a seat is free before claiming it. The reservation demo illustrates this default interpretation.
+## How it works
 
 ![Alice and Bob each book the seat offline; after exchanging operations, both replicas sort by timestamp, Alice's replica rewinds and replays, and both agree that Bob holds the seat](docs/images/ordering-and-replay.svg)
 
-Applications can instead pin a public interpretation that selects a proposal's command sequence or derives context from committed dependency values. The Raft and Malachite cores are kept as future producers for domains whose order a committee agrees ([consensus engines](docs/CONSENSUS_ENGINES.md)). Their step journal retains locks, original signatures and ownership fences independently of rewindable application state. [Production protocol models](protocols/README.md) exercise the actual Rust adapters with Stateright; [verification](docs/VERIFICATION.md) describes the bounds and assumptions.
+**Signed operations, one order.** A log is a set of signed operations. Peers merge their sets by union and sort them by signed author time, then operation ID. Replicas with the same operations derive the same order, and therefore the same state. Authors choose their own timestamps, so a local success stays provisional until the log's [finality](docs/FINALITY.md) signers anchor that part of history. No trusted clock or server is required.
 
-A log's signed genesis pins its initial code and rules. Application bindings, permissions, membership, key groups, seals, branches, build trust, mounts and publications can evolve through signed operations under the log's governance. Seals can make selected rules permanent. The default chronological interpreter also has a native incremental index tied to its exact source identity; custom interpreters execute in the deterministic sandbox.
+**Rollback and replay.** State is content-addressed and checkpointed incrementally. A late operation makes the replica rewind to the preceding snapshot and replay only the suffix. Replay costs more the further back an operation lands ([measured costs](docs/PERFORMANCE.md#ordered-sqlite-insertion)).
 
-The surrounding infrastructure can be untrusted. Private application data is encrypted per key group, while public control state is committed separately. A blind host can replay the public control plane without application decryption keys. Mirrors serve content by hash, and deterministic outputs can be recomputed by a receiver. WebRTC, and HTTP carry the same facts and referenced content.
+**Code in the log.** A log groups named **topics** into **domains**, and each topic is bound to a reducer whose code is stored in the log. Replicas therefore agree on which version of the rules applied to which operation. Reducers run in QuickJS-NG or as pure WebAssembly, with clocks, randomness and locale APIs removed, inputs frozen, and a deterministic fuel and stack limit, so a runaway reducer fails at the same point everywhere. Bindings can be upgraded at exact points in history ([log templates](docs/TEMPLATES.md)) or sealed permanently. A log can also pin its own [interpretation program](docs/INTERPRETATION.md) to choose how operations are sequenced.
 
-Logs can fork, import reviewed operations, mount verified snapshots and exchange verified observations. Independent logs provide independent mutable owners; component topics within a log share one atomic application boundary.
-
----
-
-## Core architecture
-
-Build applications with `LogApplicationSession` over `LogSession` and `LogService`. Start with the [runnable examples](docs/EXTERNAL_DX.md). The runtime combines deterministic reducer execution (including QuickJS-NG and SQLite) with the following engine packages.
-
-- **`@chronolog/prolly`:** history-independent, content-defined Merkle search trees supporting O(Δ) diffs and selective-disclosure inclusion/absence proofs (`hash-keyed` for zero-plaintext-leakage revocations/capabilities, `order-keyed` for ranges).
-- **`@chronolog/datalog` & [Datalog Specification](docs/DATALOG_SPEC.md):** one Biscuit-style stratifiable Datalog authority evaluated with bit-identical parity across the Reference Interpreter and live incremental Semi-Naive + DRed authority views.
-- **`@chronolog/kernel`:** height-stratified settlement clocks with monotonic takeover fences, atomic in-fold `upgrade` commands, deterministic fuel (`UsageVector`, `CostSchedule`, `SovereignFuelMeter`), content-intrinsic Negentropy set reconciliation, and scoped `(logId, label)` CAS handles.
-- **`@chronolog/derivations`:** first-class single-signed ML-DSA-65 `SignedFact` claims, challenges, sanctions, built-in session effect pipelines (`app.effects()` / `app.live()`), and disclosure-scoped **clean-fork reconstruction** (`reconstructCleanForkDb`) that rebuilds only permitted live SQLite-CAS tables and FTS indexes with zero leaked deleted bytes or freeblocks.
-
-Run the end-to-end walkthrough with `pnpm exec tsx examples/walkthrough.mjs` and read [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
-
-### Execution model overview
-
-Unless a section says otherwise, the behavior it describes is the default of a standard on-log module, which a log may configure, replace or govern differently. [Chronolog architecture](docs/ARCHITECTURE.md) is the full reference: wire and storage formats, every control topic and API, the standard module table, usage examples and the package map.
-
-### 1. Signed facts and a pinned interpretation
-
-A log is an **unordered set** of standalone signed operations. A root log is identified by the hash of its genesis; a fork extends that identity with a chain of signed fork origins. Ordinary operations carry no causal parent links.
-
-Peers merge their sets by union. For a page domain, compare signed author time first and fact ID second. Devices with the same accepted facts derive the same order. [Pinned interpretation](docs/INTERPRETATION.md) covers command identity, effects and acceptance.
-
-Because every replica executes in the same order, transitions need not commute: a reducer may depend on what came before it. In the reservation example, SQLite checks that the seat is free inside the same transaction that claims it. See the [CRDT contract](docs/CRDT_CONTRACT.md).
-
-### 2. Incremental rollback and replay over one content-addressed store
-
-For an exact interpretation input and plan, convergence follows from deterministic execution:
-
-```text
-State  = Map<TopicName, StateValue>
-Kernel : (State, Operation) -> State
-```
-
-- **Offline authoring:** devices sign and persist operations before any network I/O and materialize them locally at once.
-- **Late arrivals under chronological interpretation:** authors choose their own timestamps, so an operation can arrive late yet sort before work a device has already displayed. The replica rewinds to the preceding snapshot and replays only the suffix, and the application can inspect the new outcome. A local success is therefore provisional, and replay costs more the further back a late operation lands ([measured replay costs](docs/PERFORMANCE.md#ordered-sqlite-insertion)).
-- **Incremental state roots:** a topic's hash is recomputed only when the topic changes. Topic hashes roll up into one root per partition (a public partition plus one per key group) and then into the log's state root. A blind host and every full replica therefore agree on the public partition, whatever else they can decrypt.
-- **One object model:** code packages, directory trees, public and encrypted blobs, SQLite pages, key trees, build derivations and signed claims are all nodes of one Merkle DAG, addressed by hash.
-
-### 3. Programmable kernel, sandboxed code
-
-The code that interprets operations is itself content in the log, so replicas agree on which version of the rules applied to which operation. The sandbox ensures that code produces the same result everywhere.
-
-A page log groups named **topics** into domains. The authority binding pins the program for each topic. Use [bindTopic and rebindTopic](docs/TEMPLATES.md) to create and update these bindings. A private domain specifies the group that can read its content.
-
-- **Packages and capabilities:** reducers run in QuickJS-NG. Each package resolves its own dependencies, so two packages can use incompatible versions of one library, and each gets only the host modules (crypto, content store, SQLite, WASM) it declares.
-- **A deterministic sandbox:** inputs are deep-frozen, and clocks, randomness and locale APIs are removed. A reducer can read other topics, check the author's permissions and reject an operation.
-- **One fuel budget:** a limit fixed in the signed genesis meters JavaScript, nested queries, WASM and SQLite alike. Together with a deterministic stack limit, this makes a runaway reducer fail at the same point on every replica.
-- **Pure WebAssembly:** each module is instrumented once with fuel metering, a call-depth limit, NaN canonicalization and a memory cap; non-deterministic features such as SIMD and threads are rejected. Modules run from JavaScript or directly as topic reducers.
-- **Evolving or frozen rules:** reducers can be upgraded by administrators or attested governance at exact points in history, and an upgrade unwinds cleanly on replay. A log can also freeze its rules permanently at genesis. Many logs of one kind can share a [reducer template](docs/TEMPLATES.md).
-
-### 4. Derivations, mirrors, mounts and packages
-
-Deterministic execution has a useful side effect: any computed output can be checked by computing it again. Chronolog applies that to builds, published sites and snapshots, so expensive results can travel through untrusted infrastructure, and to other logs, so one log can depend on another without trusting whoever relays it.
-
-- **Derivations:** any replica can run a pinned derivation (a build, a site publication or a snapshot) and cache its output. A log's `$builders` policy names builders and auditors, a signing threshold, a challenge quorum and sanctions. Replicas fetch signed claims from untrusted HTTP mirrors, check their provenance against that policy and pull the output in one request. Independently reproducing the computation establishes whether the output is correct.
-- **Content mirror:** a small WinterCG handler for Cloudflare Workers, Deno, Bun or Node serves public content, derivation claims and published sites. It never exposes private data.
-- **Mounts:** a log can pin a signed snapshot of another log (a package registry, a catalog, a team directory) and query it from its reducers.
-- **Packages:** package registries are ordinary SQLite logs with full-text search. `@chronolog/pack` bundles TypeScript or JavaScript and npm/JSR dependencies deterministically with esbuild, lints for non-determinism and emits installable packages. See [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
-
-### 5. Forks
-
-`session.fork()` branches a domain of a page log. A local fork is an in-memory candidate over the device's own cut, unsynced writes included. A settled fork starts from the state this device replayed from the settled history; with a service it can become a new page log whose genesis names its parent, the parent's final cut and the bootstrap derivation, and which keeps the parent's finality policy, grants and domains. A full-history fork inherits the parent's group keys; a clean fork rebuilds only the SQL tables and content it may disclose and inherits no keys. A fork never imports later parent facts and confers no authority in its parent. See [Forking](docs/FORKS.md).
-
-### 6. Verified cross-log sharing
-
-[Observations](docs/PAGE_OBSERVATIONS.md) connect independently governed logs. A receiver verifies the computation behind every shared result, by strict replay or through a fixed proof-backed predicate, and what the source discloses stays separate from what the target permits. Shared evidence can later be retracted, together with the permissions and writes that depended on it. The first profiles are bounded and single-hop.
-
----
-
-## SQLite as a replicated topic
-
-Rollback-and-replay works for any deterministic reducer, so a relational database is just another topic. Here the agreed order matters most: applications use ordinary transactions with constraints rather than conflict-free data types, and the database rejects or adapts the losing transaction as it would on a single server, only later:
-
-- **Merkle-paged SQLite:** stock SQLite with FTS5 full-text and `sqlite-vec` vector search, compiled to WebAssembly over a 4 KiB Merkle-paged store. A commit writes only dirty pages and yields an explicit `cas:sha256-…` resource reference. Rewinding, even across schema changes, restores the referenced root.
-- **Deterministic SQL:** random functions are disabled, and "now" is the operation's signed timestamp. SQL can read the current author, operation and time, check permissions and query other topics. Its work counts against the reducer's fuel budget.
-- **Guarded optimistic concurrency:** a transaction can carry read-only preconditions and postconditions, and an operation can require that other operations were accepted or that a topic is unchanged. Any write can be dry-run first. A helper turns exactly the reads a write performed into signed preconditions, so unrelated UI reads cause no phantom conflicts. A transfer that must neither act on a stale balance nor overdraw:
+**SQLite as a topic.** Stock SQLite (with FTS5 full-text and `sqlite-vec` vector search), compiled to WebAssembly over a Merkle-paged store, is just another reducer. "Now" is the operation's signed timestamp and random functions are disabled. A transaction can carry preconditions and postconditions, so it neither acts on stale data nor breaks an invariant; a losing transaction is rejected as it would be on a single server, only later:
 
 ```json
 {
   "preconditions": [
-    {
-      "sql": "SELECT units >= ? AND units = ? FROM bins WHERE id = ?",
-      "params": [2, 10, "source"],
-      "code": "balance_changed"
-    }
+    { "sql": "SELECT units >= ? AND units = ? FROM bins WHERE id = ?", "params": [2, 10, "source"], "code": "balance_changed" }
   ],
   "statements": [
     { "sql": "UPDATE bins SET units = units - ? WHERE id = ?", "params": [2, "source"] },
-    { "sql": "UPDATE bins SET units = units + ? WHERE id = ?", "params": [2, "destination"] },
-    { "sql": "INSERT INTO transfers (id, from_bin, to_bin, units, by_actor) VALUES (?, ?, ?, ?, actor())", "params": ["tx-42", "source", "destination", 2] }
+    { "sql": "UPDATE bins SET units = units + ? WHERE id = ?", "params": [2, "destination"] }
   ],
   "postconditions": [
     { "sql": "SELECT NOT EXISTS (SELECT 1 FROM bins WHERE units < 0)", "code": "negative_balance" }
@@ -162,132 +92,70 @@ Rollback-and-replay works for any deterministic reducer, so a relational databas
 }
 ```
 
-- **Row-level write policies:** tables can carry write policies, enforced by validated triggers that may consult the author, permissions and read-only subqueries. Rows can be sealed to selected recipients or to a private key group, and users can own the tables they create.
+Tables can carry row-level write policies, and rows can be sealed to selected readers.
 
----
+**Permissions without a server.** Membership, grants and bindings are authority facts in the log, evaluated by one [Datalog authority model](docs/AUTHORITY_MODEL.md) at each operation's position in the order. A permission revoked at one point applies to everything after it, on every replica.
 
-## Admission, seals, encryption and blind hosting
+**Encryption and blind hosting.** Private data is encrypted per **key group**, with numbered epochs: removing a reader rotates to a key they cannot open. Tree groups rotate in O(log N) ([sub-linear rotation](docs/SUBLINEAR_GROUP_ROTATION.md)). Public control state is committed separately, so a host without keys can still store, sync and check it. All signatures and key exchange are post-quantum: ML-DSA-65 and ML-KEM-768 ([details](docs/POST_QUANTUM_CRYPTOGRAPHY.md)).
 
-### Admission
+**Checkpoints.** An owner or admin device publishes signed checkpoints of each domain as operations settle. A new reader checks the signature and the state root, then folds only the tail. Set `checkpoints: { trust: 'none' }` to replay from the start instead.
 
-Without a server to decide who may write, every replica must reach the same authorization decision independently. The decision is therefore made by code in the log, evaluated against the state at each operation's position in the order. A permission revoked at one point in history applies to everything that sorts after it, on every replica.
+**Verifiable results.** Because execution is deterministic, any output can be checked by computing it again. [Derivations](docs/DERIVATIONS.md) (builds, published sites, snapshots) travel through untrusted mirrors with signed claims that anyone can challenge. [Observations](docs/PAGE_OBSERVATIONS.md) share a result from one log with another, checked by replay or by a zero-knowledge proof. Logs can also [fork](docs/FORKS.md) and mount snapshots of other logs.
 
-A page log evaluates authority facts and rules for membership, grants and
-bindings. Check the calling device's capabilities on the destination
-log. A service login alone cannot grant authority to write a fact.
+**Consensus engines.** Rust raft-rs and Malachite (Tendermint-family BFT) cores are kept for domains whose order a committee agrees on. They are not yet wired to page logs ([consensus engines](docs/CONSENSUS_ENGINES.md)).
 
-### Seals
+[Chronolog architecture](docs/ARCHITECTURE.md) is the full reference: formats, control topics, APIs, the [standard modules](docs/ARCHITECTURE.md#standard-modules) and [runtime portability](docs/ARCHITECTURE.md#runtime-architecture-and-portability). The [CRDT contract](docs/CRDT_CONTRACT.md) states the invariants every replica upholds.
 
-A sealed binding rejects a rebind with `AUTHORITY_SEALED`. Check the
-binding before planning an upgrade. For a state migration, test both
-the old state under the new program and the transition itself.
+## Runtimes
 
-The lower-level kernel documentation also describes control topics such
-as `$admission` and `$seals`. Use the [page session API](packages/peer-session/README.md)
-for application code.
+The runtime needs **Node.js 22.15 or newer** outside the browser and has no native C/C++ build dependencies.
 
-### Key groups
+- **Node.js:** durable storage on the built-in `node:sqlite`.
+- **Browsers:** a dedicated Worker per tab owns keys, storage and reducer execution over shared IndexedDB ([browser storage](docs/browser-storage.md)).
+- **Edge runtimes such as Cloudflare Workers:** the blind-host service and content mirror run without Node.
 
-Without a server holding keys, encryption has to be managed by the members themselves, and a membership change has to decide who can read what comes next. Every key a log distributes belongs to a **key group** with its own policy and numbered epochs. Adding a reader hands them a lockbox; removing one rotates to a new epoch they cannot open.
+## Packages
 
-- **Opaque to the host:** apart from the log's default key, groups have opaque ids, so a host learns neither their names nor which topics they protect.
-- **Flat or tree distribution:** flat groups give each reader a lockbox; tree groups use Key-Tagged TreeKEM for O(log N) rotation ([sub-linear group rotation](docs/SUBLINEAR_GROUP_ROTATION.md)). Each rotation links back to the previous epoch's key, so a member needs only the current lockbox to derive older keys.
-- **Member policies:** a group states its intended readers by person and role. Reconciling grants keys to missing members and rotates out the ones the policy dropped, and removing a reader rotates every group that reader could read.
-- **Per-group policy:** a minimum cipher suite, padding, author hiding, rotation on removal and a per-epoch operation cap.
-- **Private groups:** their existence and membership stay inside encrypted data. They protect individual rows, with constant-time adds and forward-secret removals.
-- **Isolation:** the kernel lets an encrypted operation write only its own group's topics and read only the control topics plus its own group.
+Most applications need only `@chronolog/peer-session`. The other packages are its building blocks.
 
-### Cryptography
-
-- **Post-quantum throughout:** each device holds an ML-DSA-65 signing key and an ML-KEM-768 key. Every lockbox and live secure channel uses RFC 9180 HPKE with ML-KEM-768, and one strict ML-DSA-65 verifier checks every signature, including inside reducers and signals.
-- **Envelopes:** each operation is encrypted with AES-256-GCM under a key derived from its group's epoch key, with the group bound into the authenticated data.
-- **Metadata hiding:** payloads can be padded to power-of-two sizes, and an author can be hidden behind a mailbox tag that the host can still verify.
-- **Reconnect rewrapping:** an offline peer re-encrypts its original signed bytes under the newest epoch, keeping its operation id, timestamp and signature.
-
-See [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md) for the threat assessment, fixed schemes, verification, and deployment work.
-
-### Blind hosting
-
-A page log can combine public and encrypted domains. A service can store and synchronize encrypted facts without holding their group keys. It can check public authority information. Devices with the necessary keys compute the private state. The diagram shows one possible grouping.
-
-```mermaid
-flowchart LR
-    host["Blind host<br/>holds no keys"]
-    alice["Member of group A"]
-    bob["Member of groups A and B"]
-    subgraph log ["One private log"]
-        direction TB
-        pub["Public authority and public content"]
-        ga["Key group A<br/>encrypted topics"]
-        gb["Key group B<br/>encrypted topics"]
-    end
-    host --> pub
-    alice --> pub & ga
-    bob --> pub & ga & gb
-```
-
-Members with the same verified inputs and keys compute the same domain state. In this example both members can check group A, and only Bob can read group B.
-
-### Snapshots, views and signals
-
-- **Snapshots:** a replica can boot from a snapshot, but the snapshot stays a candidate until the original operations reproduce its state. Until then it cannot serve verified reads or grant permissions. See the [CRDT contract](docs/CRDT_CONTRACT.md).
-- **Reactive views:** live views refresh when their topics or SQL tables change, event forwarding preserves logical request/slot/generation identity across signed attempts and issues explicit retractions when reinterpretation removes an intention, and local view stores hold drafts.
-- **Signals:** a signed, bounded, ephemeral live channel governed by the admission rules.
-
----
-
-## Standard modules
-
-Chronolog ships pinned standard reducer modules that a log pins at genesis. They are defaults, not built-ins: once pinned they are ordinary on-log code that each log may configure, replace or upgrade under its own rules. They include the modules behind the control topics described above, SQL with row-level policies, guards, quotas, job queues, voting, schema migration and audit logs, and data structures including CRDT maps, sets and counters, collaborative text, a double-entry ledger, workflows and a file tree. See the [module table](docs/ARCHITECTURE.md#standard-modules).
-
-## Runtime and portability
-
-| Layer | Implementations and responsibility |
+| Package | What it provides |
 | --- | --- |
-| Interpretation and application | Exact pinned chronological index or metered custom interpretation; shared QuickJS-NG, SQLite and pure WebAssembly executor. |
-| Application storage | Memory, browser IndexedDB, or Node SQLite behind one content-addressed graph. |
-| Consensus engines | Rust raft-rs and Malachite cores in one lazily loaded WASI reactor, with a durable step journal. Not yet wired to page logs. |
-| Replication | WebRTC, HTTP and untrusted content mirrors. |
+| [`@chronolog/peer-session`](packages/peer-session/README.md) | The session API (`LogApplicationSession`, `LogSession`, `LogService`), sync, key groups, admission, browser and Node devices, content mirrors |
+| [`@chronolog/pack`](packages/pack/README.md) | The `chronolog` CLI, deterministic reducer bundling, a determinism linter, npm/JSR ingestion |
+| [`@chronolog/materializer`](packages/materializer/README.md) | The kernel's sandboxes (QuickJS-NG, WebAssembly), fuel and stack limits, standard modules |
+| [`chronolog-db`](packages/sqlite-cas/README.md) | Merkle-paged SQLite with full-text and vector search |
+| [`@chronolog/kernel`](packages/kernel/src/index.ts) | Signed facts, settlement clocks, fuel metering, Negentropy set reconciliation |
+| [`@chronolog/datalog`](packages/datalog/src/index.ts) | The Datalog authority language ([specification](docs/DATALOG_SPEC.md)) |
+| [`@chronolog/prolly`](packages/prolly/src/index.ts) | Prolly trees with diffs and inclusion/absence proofs |
+| [`@chronolog/derivations`](packages/derivations/src/index.ts) | Derivation claims, challenges and clean-fork reconstruction |
+| [`@chronolog/crypto`](packages/crypto/README.md) | ML-DSA-65 signatures, ML-KEM-768, TreeKEM, envelope encryption |
+| [`@chronolog/protocol`](packages/protocol/README.md) | Genesis, operations, encrypted envelopes, canonical order |
+| [`@chronolog/records`](packages/records/README.md) | Byte stores, the content-addressed store, framed channels |
+| [`@chronolog/canonical`](packages/canonical/README.md) | Canonical CBOR and domain-separated hashing (not on npm) |
+| [`@chronolog/transport-webrtc`](packages/transport-webrtc/README.md) | WebRTC data-channel and media transport (not on npm) |
+| [`@chronolog/verify`](packages/verify/README.md) | Verification engines used by Chronolog's own tests (not on npm) |
 
-The [architecture reference](docs/ARCHITECTURE.md#runtime-architecture-and-portability) documents module and format names. The consensus engine reactor is a hash-pinned artifact built from the Rust crate. The application runtime remains available independently in Node, browsers and edge environments.
+`@chronolog/authority` is internal and unpublished.
 
-The application runtime requires **Node.js >= 22.15** outside the browser and has **no native C/C++ build dependencies**:
+## Built on Chronolog
 
-- **Node.js:** durable storage on the built-in `node:sqlite`, with one process owning each device directory.
-- **Browsers:** each tab's dedicated Worker owns keys, storage and reducer execution over shared multi-tab IndexedDB; the page itself stays light ([browser storage](docs/browser-storage.md)).
-- **Edge runtimes such as Cloudflare Workers:** the sandboxes accept pre-compiled WebAssembly modules, and the blind-host kernel and content mirror do not depend on Node.
-
-Replicate with WebRTC or HTTP. The [session API](packages/peer-session/README.md) documents every entry point.
-
----
+- **[Chronolog OS](https://github.com/werg/chronolog-os):** a rewindable UNIX-like OS in the browser whose processes are reducers. Share a running computer, rewind it, or fork a waiting process.
+- **[Tendriller](https://tendriller.dev/)** ([source](https://github.com/werg/tendriller)): hosts pages, connects people and agents, and lets you build your own apps. Every page runs on its own Chronolog log.
 
 ## Development
 
-Start with `pnpm verify:changes` to identify coverage required for the current diff. The [verification guide](docs/VERIFICATION.md#verification-commands) covers native tool setup, `pnpm verify:all` and the individual checks.
+From a checkout, with Node.js 22.15+ and pnpm 10.12.4:
 
 ```sh
 pnpm install --frozen-lockfile
 pnpm lint && pnpm typecheck && pnpm test && pnpm build && pnpm docs:check
-pnpm test:protocols      # Rust Raft and Malachite cores, step ABI and Stateright models
-pnpm test:verify-determinism --require-browser
-pnpm package:session     # standalone @chronolog/peer-session tarball (zero native builds)
+pnpm exec tsx examples/walkthrough.mjs   # end-to-end walkthrough
+pnpm test:protocols                      # Rust Raft and Malachite cores and Stateright models
+pnpm package:session                     # standalone @chronolog/peer-session tarball
 ```
 
-## Documentation
+Run `pnpm verify:changes` to see which checks your diff requires. The [verification guide](docs/VERIFICATION.md#verification-commands) covers native tool setup, `pnpm verify:all` and each check. Contributors and coding agents should read [AGENTS.md](AGENTS.md) first.
 
-- [Getting started](docs/GETTING_STARTED.md): the counter, the reservation demo, restart and inspection, and the admission trace.
-- [Chronolog architecture](docs/ARCHITECTURE.md): the full reference this README summarizes, including [Core Architecture](docs/ARCHITECTURE.md#core-architecture).
-- [Datalog formal specification](docs/DATALOG_SPEC.md): normative value universe, Biscuit-style syntax, stratification, prolly-tree proof keys and evaluator parity law for `@chronolog/datalog`.
-- [Post-quantum cryptography](docs/POST_QUANTUM_CRYPTOGRAPHY.md): ML-DSA-65, pure ML-KEM-768, and Key-Tagged TreeKEM.
-- [Pinned interpretation and complete revisions](docs/INTERPRETATION.md): executable composition, named commands, identity, evidence and capability boundaries.
-- [Interpretation and state contract](docs/CRDT_CONTRACT.md): exact inputs, partitioned state roots, reducers, SQLite-CAS, key groups, admission, seals and snapshot verification.
-- [Derivations, claims, challenges and sanctions](docs/DERIVATIONS.md) and [packages and derivations](docs/PACKAGES_AND_DERIVATIONS.md).
-- [Forking](docs/FORKS.md), [verified observations](docs/PAGE_OBSERVATIONS.md) and [log templates](docs/TEMPLATES.md).
-- [Performance](docs/PERFORMANCE.md), [verification architecture](docs/VERIFICATION.md) and the [documentation index](docs/README.md).
-
-## Ecosystem
-
-- **[Tendriller](https://tendriller.dev):** an application in development built on Chronolog.
-- **Linux-on-Chronolog (`chronolog-os`):** a standalone companion project built purely as an external consumer of `@chronolog/*` that runs unmodified upstream Linux 6.6 + Alpine 3.21 (`riscv64`) deterministically over Chronolog's Prolly VFS and 64 KiB `MerklePageFile` CAS — enabling sub-second live machine forking and time-travel rewind (`CRVSNP05`), stock OpenSSH/SFTP/`ssh -L`, Zero-Docker `linux/riscv64` OCI layers, 257-byte browser-to-browser lockstep window sharing, and a zero-secret host boundary.
+## License
 
 Chronolog's own code is available under the [MIT license](LICENSE).
