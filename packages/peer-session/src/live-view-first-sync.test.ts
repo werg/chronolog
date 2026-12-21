@@ -92,10 +92,10 @@ describe('live views over a first sync (tendriller#166)', () => {
     const deadline = Date.now() + 10_000
     for (;;) {
       const direct = await browser.query('dashboard', null)
-      const same = (rev: typeof direct.revision | undefined) => rev?.digest === direct.revision.digest && rev.basis.state === direct.revision.basis.state
+      const same = (rev: typeof direct.revision | undefined) => rev?.digest === direct.revision.digest && rev.evidence === direct.revision.evidence
       const settled = (direct.value as { obligations: number }).obligations === 5 &&
         Object.values(views).every(view => same(view.snapshot?.revision))
-      // A readable revision is (digest, basis): a view labelled with the one a direct query
+      // A readable revision is (digest, evidence): a view labelled with the one a direct query
       // reads holds exactly its value, never one missing events (snapshot frontier vs replayed).
       for (const [name, view] of Object.entries(views)) {
         if (same(view.snapshot?.revision)) expect(view.snapshot!.value, name).toEqual(direct.value)

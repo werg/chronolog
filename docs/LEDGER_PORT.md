@@ -2,7 +2,12 @@
 
 Status: in progress, 2026-12-14. The owner's decisions are recorded below. Source: branch `feat/ledger-cr1-cr8`, six commits on Chronolog `59b7c6a5`
 plus an uncommitted CR-1 deletion. Target: `origin/main` `a20f857a`, 85 commits later. The
-refactors are defined in `chronolog-ledger/docs/specs/00-CHRONOLOG-REFACTORS.md`.
+refactors are defined in `docs/specs/00-CHRONOLOG-REFACTORS.md` of
+[chronolog-ledger](https://github.com/werg/chronolog-ledger).
+
+Ported to main on 2026-12-21, from the pre-rebase branch (since deleted): the weighted committee
+(40598809 PR-C, CR-7) and the per-domain read evidence (7b8d3711 PR-A2, CR-5 reduced). Both are
+marked **done** below.
 
 Main changed the ground under most of this work after the branch point:
 
@@ -48,9 +53,22 @@ The kernel and prolly files it touches are unchanged on main, so it applies clea
 | `effectiveTimeMs = fact.authorTime ?? statementTimeMs` | already on main | Every v3 fact carries a signed author time. |
 | Retroactive withdrawal (`log-session.ts:1819`) | check on main | Main's checkpoint install refuses a cut older than the latest withdrawal (`CHECKPOINT_WITHDRAWN`), but its export records `latest()` withdrawals, not those at the cut. Port the at-cut count with a regression test. |
 | `InputFrontier` / `ExecutionFrontier` hashes | port, inside the checkpoint | Input frontier: `(logId, domain, final throughMs, fact count, rolling commitment over the final prefix's fact ids, authority cut)`. Execution frontier: `(inputFrontierHash, domainStateRoot, fuel)`. |
-| `ClaimBundle`, `VerifiedClaim`, `AcceptancePolicy`, preset policies (`evidence.ts`, 1074 lines) | redesign, reduced | Most of its variants describe sources main no longer has (notary cuts, tracker contracts, Tendermint QCs). Port the per-domain read evidence with a source on main: ordering (`provisional`, `final` through the anchor cut, `refused`), computation (`local-replay` or `checkpoint-trusted`), and availability (`history-complete` or `checkpoint`). Expose it as `view.evidenceForDomain(domain)`. It must not become a second finality API beside `factStatus`, `whenFinal`, `queryFinal` and `op.finalized()`, so it reports the same decisions. `basis.state` (pending count) goes. Owner decision (question 3). |
-| Live view re-renders on evidence change | port | |
+| `ClaimBundle`, `VerifiedClaim`, `AcceptancePolicy`, preset policies (`evidence.ts`, 1074 lines) | redesign, reduced (**done**, see below) | Most of its variants describe sources main no longer has (notary cuts, tracker contracts, Tendermint QCs). Port the per-domain read evidence with a source on main: ordering (`provisional`, `final` through the anchor cut, `refused`), computation (`local-replay` or `checkpoint-trusted`), and availability (`history-complete` or `checkpoint`). Expose it as `view.evidenceForDomain(domain)`. It must not become a second finality API beside `factStatus`, `whenFinal`, `queryFinal` and `op.finalized()`, so it reports the same decisions. `basis.state` (pending count) goes. Owner decision (question 3). |
+| Live view re-renders on evidence change | port (**done**) | |
 | `markIrreversibleEffectReleased` removed, `protectCertifiedPrefix` forbids timed takeovers | moot | The tracker goes with CR-1 (question 1). |
+
+Landed on main (2026-12-21) as `LogReadView.evidenceForDomain(domain)` (`DomainReadEvidence`,
+[FINALITY.md](FINALITY.md#read-evidence)). It is computed from the sources the brief names, with no
+claim handle, bundle digest or policy evaluator: `ordering` from the fold's final prefix and the
+domain's decisions (it counts what `factStatus` and `finality` decide), `computation` from the
+checkpoint base, and `availability` from the base and `prunedBehind` (`pruned` is new: main has
+that source, the old branch did not). `revision.basis` and `LogSessionSnapshot.pendingCount` are
+gone; `revision.evidence` is a digest of every domain's evidence, a fold that moves it announces a
+change even at an unchanged state, and a live view rerenders on it. A live view now keeps every
+snapshot it derived, and the event forwarder forwards reads with provisional facts (each delivery
+says whether its write is final) instead of failing with `EVENT_FORWARDER_UNVERIFIED_READ`. It is
+a read-only projection of state the models already cover, so no TLA+ or Lean state space changes.
+The rest of the evidence framework (owner decision 3) is still to be built on these sources.
 
 ### b64a09ce PR-A3: `chronolog-checkpoint/v3`, `HISTORY_UNAVAILABLE`
 
@@ -139,8 +157,7 @@ The capability matrix in spec 00 §3 maps onto main as follows:
 
 ## Order of work on `feat/ledger-cr1-cr8`
 
-1. Commit the task-859 working tree as one reviewed WIP commit (typecheck on the old base). Back
-   up the branch as `feat/ledger-cr1-cr8-pre-rebase`.
+1. Commit the task-859 working tree as one reviewed WIP commit (typecheck on the old base).
 2. Rebuild the branch on `origin/main`. Commits that do not survive are dropped, and the rest are
    rewritten in this order:
    1. canonical and prolly: hash domains, `principalId`, `ProllyMissingNodeError`, typed CBOR links,
@@ -151,8 +168,8 @@ The capability matrix in spec 00 §3 maps onto main as follows:
       consensus driver, `protocols/` and the tracker, then port `dst`, `pack`, examples and tools.
       This may take several commits, each of which builds.
    5. `chronolog-checkpoint/v3` on anchors, with TLA+ and mutations.
-   6. Weighted committee anchor policy, with TLA+ and mutations.
-   7. Per-domain read evidence (CR-5 reduced).
+   6. Weighted committee anchor policy, with TLA+ and mutations. **Done.**
+   7. Per-domain read evidence (CR-5 reduced). **Done.**
    8. `forbidFloats`.
    9. `chronolog-proof-cert/v2` and the rebuilt nanoda checker with a reproducible build script.
 3. Validation: targeted tests per commit, `pnpm typecheck`, `pnpm lint`, the full mutation groups

@@ -29,7 +29,7 @@ function fakeSession() {
   }
   return {
     session: session as unknown as LogApplicationSession,
-    emit: (source: LogChangeSource) => { for (const listener of changeListeners) listener({ kind: 'materialized', changedTopics: ['t'], source, revision: { digest: 'x', basis: { state: 'settled' } } }) },
+    emit: (source: LogChangeSource) => { for (const listener of changeListeners) listener({ kind: 'materialized', changedTopics: ['t'], source, revision: { digest: 'x', evidence: 'e' } }) },
     finishSync: () => syncs.shift()?.(),
     get syncCalls() { return syncCalls },
   }

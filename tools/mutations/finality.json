@@ -550,5 +550,69 @@
     "replace": "",
     "suite": "packages/peer-session/src/release-track.test.ts",
     "test": "derives a channel quorum by count from a key committee only: a weighted committee goes to the creator, as a roles-only policy does"
+  },
+  {
+    "id": "finality-evidence-final-with-provisional",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "state: provisional > 0 ? 'provisional' : 'final',",
+    "replace": "state: 'final',",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "read evidence reports what factStatus and finality decide, and a refusal that leaves the state as it was is still announced"
+  },
+  {
+    "id": "finality-evidence-refusal-unannounced",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (this.#evidenceMoved(domain) || !unchanged || interruption) this.#notifyChange([domain])",
+    "replace": "if (!unchanged || interruption) this.#notifyChange([domain])",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "read evidence reports what factStatus and finality decide, and a refusal that leaves the state as it was is still announced"
+  },
+  {
+    "id": "finality-evidence-counts-decisions-not-refusals",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "for (const d of decisions.values()) if (d === 'refused') n++",
+    "replace": "for (const d of decisions.values()) if (d !== 'refused') n++",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "read evidence reports what factStatus and finality decide, and a refusal that leaves the state as it was is still announced"
+  },
+  {
+    "id": "finality-evidence-moment-counts-later-refusals",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "if (fact !== undefined && compareAuthored({ t: fact.authorTime ?? 0, id }, cut) <= 0) refused++",
+    "replace": "if (fact !== undefined) refused++",
+    "suite": "packages/peer-session/src/log-finality.test.ts",
+    "test": "read evidence reports what factStatus and finality decide, and a refusal that leaves the state as it was is still announced"
+  },
+  {
+    "id": "finality-evidence-checkpoint-uncounted",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "final: (base?.entryCount ?? 0) + folded.settledCount,",
+    "replace": "final: folded.settledCount,",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "read evidence: a reader started from a checkpoint reads checkpoint-trusted computation and checkpoint availability, one that trusts none replays the whole history, and all count the same final facts, across reopen"
+  },
+  {
+    "id": "finality-evidence-checkpoint-as-replay",
+    "source": "packages/peer-session/src/log-session.ts",
+    "find": "computation: base === undefined ? { kind: 'local-replay' }",
+    "replace": "computation: base !== null ? { kind: 'local-replay' }",
+    "suite": "packages/peer-session/src/log-checkpoint.test.ts",
+    "test": "read evidence: a reader started from a checkpoint reads checkpoint-trusted computation and checkpoint availability, one that trusts none replays the whole history, and all count the same final facts, across reopen"
+  },
+  {
+    "id": "finality-evidence-owner-port-drops",
+    "source": "packages/peer-session/src/log-owner.ts",
+    "find": "if (e !== undefined) evidence[domain] = e",
+    "replace": "void e",
+    "suite": "packages/peer-session/src/operation-observer.test.ts",
+    "test": "observes settled operations locally and over a port and cancels idle reads"
+  },
+  {
+    "id": "finality-live-view-ignores-evidence",
+    "source": "packages/peer-session/src/live-view.ts",
+    "find": "prev.eventsFrom === next.eventsFrom && prev.evidence === next.evidence",
+    "replace": "prev.eventsFrom === next.eventsFrom",
+    "suite": "packages/peer-session/src/local-first.test.ts",
+    "test": "rederives when only the evidence changed (a fact turned final at the same state), and not for a repeat of both"
   }
 ]

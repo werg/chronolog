@@ -159,6 +159,61 @@ describe('finality with no service', () => {
     expect(finalTexts(w)).toEqual(['early', 'timely'])
   }, 120_000)
 
+  it('read evidence reports what factStatus and finality decide, and a refusal that leaves the state as it was is still announced', async () => {
+    const clock = { t: 55_000 }
+    const owner = createLogIdentity()
+    const writer = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
+    })
+    const a = open(genesis, owner, clock)
+    const w = open(genesis, writer, clock)
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, w)
+    const agrees = (s: LogSession, ids: readonly string[]) => {
+      const e = s.readEvidence('notes'), f = s.finality('notes')
+      const status = ids.map(id => s.factStatus('notes', id))
+      expect(e.ordering).toEqual({
+        state: e.ordering.provisional > 0 ? 'provisional' : 'final',
+        finalThroughMs: f.finalThroughMs, final: f.finalCount, refused: f.refused,
+        provisional: status.filter(x => x === 'provisional' || x === 'accepted').length,
+      })
+      expect(e.ordering.final).toBe(status.filter(x => x === 'final').length)
+      expect(e.ordering.refused).toBe(status.filter(x => x === 'refused').length)
+      expect(s.captureSnapshot().domains.get('notes')!.evidence).toEqual(e)
+      return e
+    }
+    clock.t += 10
+    const early = await write(a, 'early')
+    expect(agrees(a, [early])).toMatchObject({ ordering: { state: 'provisional', final: 0, provisional: 1, refused: 0 }, computation: { kind: 'local-replay' }, availability: { kind: 'history-complete' } })
+    await gossip(a, w)
+    await settle(clock, 0, a, w)
+    await settle(clock, SLACK + 10, a, w)
+    expect(agrees(a, [early]).ordering).toMatchObject({ state: 'final', final: 1, provisional: 0, refused: 0 })
+    const cut = a.finality('notes').finalThroughMs!
+    const pending = await write(a, 'pending')
+    expect(agrees(a, [early, pending]).ordering).toMatchObject({ state: 'provisional', final: 1, provisional: 1, refused: 0 })
+
+    // A write dated inside the final prefix is refused on arrival: never folded, so no state moves,
+    // and yet what the state rests on did (one refused), so the change is announced
+    const announced: string[] = []
+    const stop = a.onChange(domains => { announced.push(...domains) })
+    const root = a.computeStateRoot()
+    const late = await write(w, 'backdated', cut - 5)
+    await gossip(a, w)
+    stop()
+    expect(a.factStatus('notes', late)).toBe('refused')
+    expect(a.computeStateRoot()).toBe(root)
+    expect(agrees(a, [early, pending, late]).ordering).toMatchObject({ state: 'provisional', final: 1, provisional: 1, refused: 1 })
+    expect(announced).toContain('notes')
+    // A read of the past reports its own facts as decided now: the refusal counts from its time on
+    const before = (await a.snapshotAt({ atMs: 55_001 })).snapshot.domains.get('notes')!.evidence
+    expect(before.ordering).toMatchObject({ state: 'final', final: 0, provisional: 0, refused: 0 })
+    const now = (await a.snapshotAt({ factId: pending })).snapshot.domains.get('notes')!.evidence
+    expect(now).toEqual(a.readEvidence('notes'))
+  }, 120_000)
+
   it('a signer never closes a window over its own write still being written: the write is listed, never refused as late', async () => {
     const clock = { t: 70_000 }
     const owner = createLogIdentity()

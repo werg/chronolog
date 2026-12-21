@@ -73,7 +73,7 @@ const createDatabase = async (name: string): Promise<FakeDatabase> => new Promis
 
 afterEach(() => { vi.unstubAllGlobals() })
 
-const revision = (n: number): LogRevision => ({ digest: `d${n}`, stateRoot: `s${n}`, basis: { state: 'settled' } })
+const revision = (n: number): LogRevision => ({ digest: `d${n}`, stateRoot: `s${n}`, evidence: `e${n}` })
 const delay = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
 /** A reactive session whose first read resolves when the test says so. */
@@ -159,6 +159,28 @@ describe('createLiveView persisted snapshots', () => {
     f.release()
     expect((await second.ready()).value).toEqual({ n: 8 })
     second.close()
+  })
+})
+
+describe('createLiveView on evidence', () => {
+  it('rederives when only the evidence changed (a fact turned final at the same state), and not for a repeat of both', async () => {
+    let evidence = 'provisional', change: () => void = () => {}, reads = 0
+    const session: ReactiveSession<{ revision: LogRevision; release(): void }> = {
+      async readView() { reads++; return { revision: { digest: 'same', stateRoot: 's', evidence }, release() {} } },
+      onChange: listener => { change = () => listener({ kind: 'materialized', changedTopics: [] }); return () => {} },
+      onStatus: (_listener: (status: LogApplicationStatus) => void) => () => {},
+    }
+    const live = createLiveView(session, view => view.revision.evidence)
+    const seen: string[] = []
+    live.subscribe(snap => seen.push(snap.value))
+    await live.ready()
+    change(); await delay(5)
+    expect(reads).toBe(2)
+    expect(seen).toEqual(['provisional'])
+    evidence = 'final'
+    change(); await delay(5)
+    expect(seen).toEqual(['provisional', 'final'])
+    live.close()
   })
 })
 

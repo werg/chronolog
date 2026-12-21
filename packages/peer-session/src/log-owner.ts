@@ -50,7 +50,7 @@ import type {
   PersistedBranchSummary,
 } from './log-branch.js'
 import type { BootCheckpoint, DomainLogGenesis, FactAttestation, LogHistoryExport, LogHistoryRequest, LogMomentTarget } from './log-session.js'
-import type { DerivationEvidence } from './log-session-types.js'
+import type { DerivationEvidence, DomainReadEvidence } from './log-session-types.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { DemandLease, DemandTarget, VerifyResult } from './log-demand.js'
 import type { IdleHandle } from './idle-prefetch.js'
@@ -316,6 +316,7 @@ export function serveLogApplication(
       const states: Record<string, unknown> = {}
       const lastOps: Record<string, string | null> = {}
       const topicRoots: Record<string, string | null> = {}
+      const evidence: Record<string, DomainReadEvidence> = {}
       // Reuse only the exact immutable cut requested. Historical and racing
       // reads still receive their own state, independent of later events.
       const reuse = target === undefined && mirrorRoot === view.stateRoot
@@ -324,10 +325,15 @@ export function serveLogApplication(
         lastOps[t] = view.topicLastOpId(t)
         topicRoots[t] = view.topicStateRoot?.(t) ?? null
       }
+      for (const { domain } of session.session.domains) {
+        const e = view.evidenceForDomain(domain)
+        if (e !== undefined) evidence[domain] = e
+      }
       return {
         applicationId: view.applicationId,
         lastOps,
         topicRoots,
+        evidence,
         id,
         revision: view.revision,
         stateRoot: view.stateRoot,
@@ -1135,6 +1141,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly applicationId: string
       readonly lastOps: Readonly<Record<string, string | null>>
       readonly topicRoots?: Readonly<Record<string, string | null>>
+      readonly evidence: Readonly<Record<string, DomainReadEvidence>>
       readonly revision: LogRevision
       readonly stateRoot: string
       readonly authorityRoot: string | null
@@ -1186,6 +1193,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
         released
           ? Promise.reject(new Error('READ_VIEW_RELEASED'))
           : call<LogEvents>('readView.readEvents', opened.id, readOptions ?? {}),
+      evidenceForDomain: (domain: string) => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        return Object.hasOwn(opened.evidence, domain) ? opened.evidence[domain] : undefined
+      },
       can: (capability: string, principalHex = first.publicKeyHex) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
         const list = opened.grants[principalHex]

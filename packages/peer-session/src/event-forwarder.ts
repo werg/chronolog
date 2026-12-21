@@ -75,13 +75,11 @@ export async function forwardSessionEvents<Projected extends EventProjection>(op
       catch (error) { void opening.then(late => late.release()).catch(() => undefined); throw error }
       let batch: LogEvents = { revision: view.revision, events: [], cursor: '', hasMore: false }
       try {
-        check(view.revision.basis.state !== 'provisional', 'EVENT_FORWARDER_UNVERIFIED_READ')
         check(view.applicationId === session.applicationId, 'EVENT_FORWARDER_READ_SCOPE_INVALID')
         let cursor: string | undefined, count = 0
         for (;;) {
           batch = await awaitOwnedTask(signal, () => view.readEvents({ ...(cursor === undefined ? {} : { cursor }), ...(topics === undefined ? {} : { topics }), limit }))
           check(batch.revision.digest === view.revision.digest, 'EVENT_FORWARDER_READ_INCOHERENT')
-          check(batch.revision.basis.state !== 'provisional', 'EVENT_FORWARDER_UNVERIFIED_READ')
           for (const event of batch.events) {
             check(++count <= maxEvents && !observed.has(event.id), 'EVENT_FORWARDER_ENTRY_LIMIT')
             observed.add(event.id)

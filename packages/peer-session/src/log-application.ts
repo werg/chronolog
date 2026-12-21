@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
@@ -86,7 +86,7 @@ import {
 } from './log-session.js'
 import type { IdleHandle } from './idle-prefetch.js'
 import type { SignedFact } from '@chronolog/kernel'
-import type { DomainFinality, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
+import type { DomainFinality, DomainReadEvidence, FactStatus, LogMoment, LogMomentCost, LogMomentTarget, LogSessionSnapshot, StartingEpochKey } from './log-session-types.js'
 import { backoffMs } from './backoff.js'
 import { forkStateDigest } from './log-session-branches.js'
 import type { AuthorityAt } from './log-authority-view.js'
@@ -351,8 +351,16 @@ export interface LogRevision {
   readonly digest: string
   /** Canonical SHA-256 state root across all active domains at this revision. */
   readonly stateRoot?: string
-  /** `provisional` while writes made here or by peers wait for the service; `settled` otherwise. */
-  readonly basis: { readonly state: 'provisional' | 'settled' }
+  /**
+   * A digest of every domain's read evidence at this revision (`LogReadView.evidenceForDomain`):
+   * it changes when a fact turns final or is refused, or a cut moves, even when no state does.
+   */
+  readonly evidence: string
+}
+
+/** A revision's `evidence`: a digest of each domain's read evidence, in domain order. */
+export function readEvidenceDigest(evidence: Iterable<DomainReadEvidence>): string {
+  return bytesToHex(sha256Sync(utf8(JSON.stringify([...evidence])))).slice(0, 32)
 }
 
 export interface LogMaterialized {
@@ -449,6 +457,12 @@ export interface LogReadView {
   topicStateRoot?(topic: string): string | null
   /** The writes this revision folded, in fold order, a page at a time (`LogEvents`). */
   readEvents(options?: LogReadEventsOptions): Promise<LogEvents>
+  /**
+   * What this revision's state of `domain` rests on (docs/FINALITY.md "Read evidence"): its final
+   * and provisional facts, how it was computed and how much history this device holds, as of the
+   * capture. `undefined` for a domain the view does not show (the authority domain: `finality`).
+   */
+  evidenceForDomain(domain: string): DomainReadEvidence | undefined
   can(capability: string, principalHex?: string): boolean
   release(): void
 }
@@ -1654,7 +1668,7 @@ export class LogApplicationSession {
     return {
       digest: `${this.logId.slice(0, 16)}:${stateRoot.slice(0, 16)}:${counter}`,
       stateRoot,
-      basis: { state: this.session.pendingCount > 0 ? 'provisional' : 'settled' },
+      evidence: readEvidenceDigest(this.session.readEvidenceAll()),
     }
   }
 
@@ -1665,7 +1679,7 @@ export class LogApplicationSession {
     return this.#viewOf(snapshot, {
       digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:${this.#revision}`,
       stateRoot: snapshot.stateRoot,
-      basis: { state: snapshot.pendingCount > 0 ? 'provisional' : 'settled' },
+      evidence: readEvidenceDigest([...snapshot.domains.values()].map(d => d.evidence)),
     })
   }
 
@@ -1683,7 +1697,7 @@ export class LogApplicationSession {
     const view = this.#viewOf(snapshot, {
       digest: `${this.logId.slice(0, 16)}:${snapshot.stateRoot.slice(0, 16)}:at:${at.authorTimeMs}`,
       stateRoot: snapshot.stateRoot,
-      basis: { state: at.final ? 'settled' : 'provisional' },
+      evidence: readEvidenceDigest([...snapshot.domains.values()].map(d => d.evidence)),
     })
     return { ...view, at, cost, grants: snapshot.authorityGrants ?? {} }
   }
@@ -1745,6 +1759,10 @@ export class LogApplicationSession {
         const domain = snapshot.topicToDomain.get(topic)
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return snapshot.domains.get(domain)?.topicRoots.get(topic) ?? null
+      },
+      evidenceForDomain: (domain: string): DomainReadEvidence | undefined => {
+        if (released) throw new Error('READ_VIEW_RELEASED')
+        return snapshot.domains.get(domain)?.evidence
       },
       readEvents: ({ topics: wanted, cursor, limit = 100 }: LogReadEventsOptions = {}): Promise<LogEvents> => {
         if (released) return Promise.reject(new Error('READ_VIEW_RELEASED'))

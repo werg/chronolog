@@ -603,6 +603,56 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await app.close()
   }, 120_000)
 
+  it('read evidence: a reader started from a checkpoint reads checkpoint-trusted computation and checkpoint availability, one that trusts none replays the whole history, and all count the same final facts, across reopen', async () => {
+    const { host, owner, genesis, now, settle } = await publicPage()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })
+    for (let i = 0; i < 45; i++) await app.write('counter', 'inc', { i })
+    await settle(app)
+    const store = new MemoryBytesStore()
+    const id = createLogIdentity()
+    const trusting = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now })
+    const replaying = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { trust: 'none' } })
+    await trusting.caughtUp()
+    // Three more past the checkpoint, final too: the trusting reader folds only these
+    for (let i = 0; i < 3; i++) await app.write('counter', 'inc', { tail: i })
+    await settle(app)
+    await app.caughtUp()
+    await trusting.caughtUp()
+    await replaying.caughtUp()
+    const evidenceOf = async (reader: LogApplicationSession) => {
+      const view = await reader.readView()
+      try { return { evidence: view.evidenceForDomain('app')!, missing: view.evidenceForDomain('nope'), authority: view.evidenceForDomain('authority'), revision: view.revision.evidence } } finally { view.release() }
+    }
+    const base = trusting.session.checkpointBaseOf('app')!
+    expect(base).toBeDefined()
+    const read = await evidenceOf(trusting)
+    expect(read.missing).toBeUndefined()
+    expect(read.authority).toBeUndefined()
+    expect(read.evidence).toEqual({
+      domain: 'app',
+      ordering: { state: 'final', finalThroughMs: trusting.session.finality('app').finalThroughMs, final: 48, provisional: 0, refused: 0 },
+      computation: { kind: 'checkpoint-trusted', throughMs: base.throughMs, stateRoot: (await host.getLatestCheckpoint(genesis.logId, 'app'))!.stateRoot, entryCount: 45 },
+      availability: { kind: 'checkpoint', throughMs: base.throughMs },
+    })
+    expect(read.evidence.ordering.final).toBe(trusting.session.finality('app').finalCount)
+    expect(base.entryCount).toBe(45)
+    expect(replaying.session.checkpointBaseOf('app')).toBeUndefined()
+    for (const executing of [replaying, app]) {
+      const { evidence } = await evidenceOf(executing)
+      expect(evidence.computation).toEqual({ kind: 'local-replay' })
+      expect(evidence.availability).toEqual({ kind: 'history-complete' })
+      expect(evidence.ordering).toEqual({ ...read.evidence.ordering, finalThroughMs: executing.session.finality('app').finalThroughMs })
+      expect(evidence.ordering.final).toBe(executing.session.finality('app').finalCount)
+    }
+    await trusting.close()
+    // Reopened from its store: the same evidence, warm
+    const reopened = await LogApplicationSession.open({ genesis, identity: id, host, store, syncIntervalMs: 0, now })
+    expect((await evidenceOf(reopened)).evidence).toEqual(read.evidence)
+    await reopened.close()
+    await replaying.close()
+    await app.close()
+  }, 120_000)
+
   it('a reader starting from a checkpoint reads each signer\'s statements from the head the checkpoint names: none before it is fetched, and it decides as a replica of the whole history, across reopen', async () => {
     const { host, owner, genesis, now, settle } = await publicPage()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 20 } })

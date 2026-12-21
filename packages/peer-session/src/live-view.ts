@@ -5,7 +5,8 @@ import { createIndexedDbSnapshotStorage, type LiveViewSnapshotStorage } from './
 export interface ReactiveRevision {
   readonly digest: string
   readonly eventsFrom?: number
-  readonly basis?: { readonly state: string; readonly control?: unknown }
+  /** What the state rests on (`LogRevision.evidence`): a change of it is a new revision, even at the same digest. */
+  readonly evidence?: string
 }
 export interface ReactiveStatus { readonly phase: string; readonly database?: string; readonly presentation?: unknown }
 /** What a live view reads of a change notice (`ApplicationChange`, `LogChange`). */
@@ -34,7 +35,6 @@ function parsePersistedSnapshot<Value, Revision extends ReactiveRevision>(raw: s
     if (!raw) return null
     const parsed = JSON.parse(raw) as { readonly revision?: Revision; readonly value?: Value }
     if (!parsed || typeof parsed !== 'object' || !parsed.revision || typeof parsed.revision.digest !== 'string') return null
-    if (parsed.revision.basis?.state === 'provisional') return null
     return { revision: parsed.revision, value: parsed.value as Value, stale: true }
   } catch {
     return null
@@ -99,7 +99,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
   let derived = false
   let writes: Promise<void> = Promise.resolve()
   const persist = (snap: Snapshot): void => {
-    if (persistKey === undefined || persistStorage === undefined || snap.revision.basis?.state === 'provisional') return
+    if (persistKey === undefined || persistStorage === undefined) return
     const serialized = serializeSnapshot(snap)
     if (serialized === null) return
     const storage = persistStorage
@@ -133,7 +133,7 @@ export function createLiveView<Value, View extends ReactiveReadView = LogReadVie
           // Event coverage and evidence can advance independently of the state root.
           const prev = snapshot?.revision, next = view.revision
           const repeat = snapshot !== null && snapshot.stale !== true && prev !== undefined && prev.digest === next.digest &&
-            prev.eventsFrom === next.eventsFrom && prev.basis?.state === next.basis?.state && prev.basis?.control === next.basis?.control
+            prev.eventsFrom === next.eventsFrom && prev.evidence === next.evidence
           error = null; derived = true
           if (!repeat) {
             snapshot = { revision: view.revision, value }

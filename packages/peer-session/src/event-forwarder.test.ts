@@ -7,18 +7,28 @@ function checkpoint() {
   return { load: () => state, save(value: string) { state = value } }
 }
 
-it('refuses a provisional read before projection and closes the view', async () => {
+it('forwards from a read whose facts are not final yet, each delivery saying whether its write is, and closes the view', async () => {
   const { session } = await openMessages()
   try {
+    const op = await session.write('messages', 'say', { text: 'early' })
     const read = await session.readView()
-    const release = vi.fn(() => read.release()), deliver = vi.fn(() => {})
-    const project = vi.fn(() => null)
-    const revision = { ...read.revision, basis: { state: 'provisional' as const } }
-    vi.spyOn(session, 'readView').mockResolvedValueOnce({ ...read, revision, release })
-    await expect(forwardSessionEvents({ session, checkpoint: checkpoint(), project, deliver })).rejects.toThrow('EVENT_FORWARDER_UNVERIFIED_READ')
+    const release = vi.fn(() => read.release())
+    // A read resting on a fact not final yet: apps never wait for finality, and neither does an export
+    const app = read.evidenceForDomain('app')!
+    const evidence = { ...app, ordering: { ...app.ordering, state: 'provisional' as const, provisional: 1 } }
+    vi.spyOn(session, 'readView').mockResolvedValueOnce({ ...read, evidenceForDomain: () => evidence, release })
+    const stop = new AbortController()
+    const delivered: { readonly id: string; readonly final: boolean; readonly finalized: boolean }[] = []
+    const result = forwardSessionEvents({
+      session, checkpoint: checkpoint(), topics: ['messages'], signal: stop.signal,
+      project: event => ({ name: event.topic, payload: event.payload }),
+      deliver(projected, event) { delivered.push({ id: event.id, final: event.final, finalized: projected.observation.finalized }); stop.abort(Error('delivered')) },
+    })
+    await expect(result).rejects.toThrow('delivered')
     expect(release).toHaveBeenCalledOnce()
-    expect(project).not.toHaveBeenCalled()
-    expect(deliver).not.toHaveBeenCalled()
+    expect(delivered).toHaveLength(1)
+    expect(delivered[0]).toMatchObject({ id: `${op.id}:0` })
+    expect(delivered[0]!.finalized).toBe(delivered[0]!.final)
   } finally { await session.close() }
 })
 

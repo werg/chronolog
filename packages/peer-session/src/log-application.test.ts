@@ -2376,7 +2376,7 @@ describe('a session served over a message port', () => {
     const direct = liveOf(app, async v => ({ notes: v.topic<unknown[]>('notes')?.length ?? 0, plus: await v.query<number>('notes', { plus: 10 }) }), { watchTopics: ['notes'] })
     const first = await direct.ready()
     expect(first.value).toEqual({ notes: 0, plus: 10 })
-    expect(first.revision.basis.state).toBe('settled')
+    expect(first.revision.evidence).toMatch(/^[0-9a-f]{32}$/u)
     expect(direct.status?.phase ?? 'ready').toBe('ready')
     direct.close()
     const { port1, port2 } = new MessageChannel()

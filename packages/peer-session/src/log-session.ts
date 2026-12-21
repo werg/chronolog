@@ -185,6 +185,7 @@ import type {
   BindTopicResult,
   LogSessionSnapshot,
   FoldedCut,
+  DomainReadEvidence,
   CandidateProgram,
   CandidateSimulationOptions,
   DomainCandidate,
@@ -307,6 +308,7 @@ export {
   type BindTopicResult,
   type LogSessionSnapshot,
   type FoldedCut,
+  type DomainReadEvidence,
   type CandidateState,
   type CandidateProgram,
   type DomainCandidate,
@@ -2493,7 +2495,7 @@ export class LogSession {
       }
       // What this state folded: references to records never changed in place
       const folded: FoldedCut = { ...(this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }), engine }
-      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, topicRoots, foldHeads: copyFoldHeads(engine.foldHeads()), folded })
+      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, topicRoots, foldHeads: copyFoldHeads(engine.foldHeads()), folded, evidence: this.readEvidence(domain) })
     }
     const rawGrants = this.#authorityView !== null ? this.#authorityView.grants(Number.MAX_SAFE_INTEGER) : undefined
     const authorityGrants = rawGrants === undefined
@@ -2508,7 +2510,6 @@ export class LogSession {
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
       importedViewRoots: parts.importedViewRoots,
-      pendingCount: this.pendingCount,
       topicToDomain,
       domains,
       authorityGrants,
@@ -6584,6 +6585,68 @@ export class LogSession {
     return domain === AUTHORITY_DOMAIN ? (this.#authorityView?.size ?? 0) > 0 : (this.#knownFacts.get(domain)?.size ?? 0) > 0
   }
 
+  /**
+   * What a read of `domain` rests on now (`LogReadView.evidenceForDomain`): the live fold's final
+   * and provisional facts, the decisions and the checkpoint base. Reports what `factStatus` and
+   * `finality` report: `final` is `finality(domain).finalCount`, `refused` its `refused`.
+   */
+  readEvidence(domain: string): DomainReadEvidence {
+    return this.#evidenceOf(domain, this.#liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }, this.#refusedCount(domain))
+  }
+
+  /** `readEvidence` of each domain a snapshot shows (`captureSnapshot`), in domain order. */
+  readEvidenceAll(): readonly DomainReadEvidence[] {
+    return [...this.#engines.keys()].sort().map(d => this.readEvidence(d))
+  }
+
+  #evidenceOf(domain: string, folded: Pick<FoldedCut, 'settledCount' | 'provisional'>, refused: number): DomainReadEvidence {
+    const base = this.#checkpointBases.get(domain)
+    const provisional = folded.provisional.length
+    return {
+      domain,
+      ordering: {
+        state: provisional > 0 ? 'provisional' : 'final',
+        finalThroughMs: this.#decisions.get(domain)?.finalThroughMs ?? null,
+        final: (base?.entryCount ?? 0) + folded.settledCount,
+        provisional,
+        refused,
+      },
+      computation: base === undefined ? { kind: 'local-replay' }
+        : { kind: 'checkpoint-trusted', throughMs: base.throughMs, stateRoot: base.stateRoot, entryCount: base.entryCount },
+      availability: this.#prunedBehind.has(domain) ? { kind: 'pruned' }
+        : base === undefined ? { kind: 'history-complete' } : { kind: 'checkpoint', throughMs: base.throughMs },
+    }
+  }
+
+  /** Refused facts per decision record: a record is never changed in place, so each is counted once. */
+  readonly #refusedCounts = new WeakMap<ReadonlyMap<string, FactDecision>, number>()
+
+  #refusedCount(domain: string): number {
+    const decisions = this.#decisions.get(domain)?.decisions
+    if (decisions === undefined) return 0
+    let n = this.#refusedCounts.get(decisions)
+    if (n === undefined) {
+      n = 0
+      for (const d of decisions.values()) if (d === 'refused') n++
+      this.#refusedCounts.set(decisions, n)
+    }
+    return n
+  }
+
+  /**
+   * Each domain's read evidence as last announced: a fold that moves it announces a change even when
+   * the state did not change. Provisional facts come and go with the state, which announces itself.
+   */
+  readonly #evidenceAnnounced = new Map<string, string>()
+
+  #evidenceMoved(domain: string): boolean {
+    const { ordering: { finalThroughMs, final, refused }, computation, availability } = this.readEvidence(domain)
+    const key = JSON.stringify([finalThroughMs, final, refused, computation, availability])
+    if (this.#evidenceAnnounced.get(domain) === key) return false
+    this.#evidenceAnnounced.set(domain, key)
+    return true
+  }
+
   /** A domain's finality as this replica sees it. */
   finality(domain: string): DomainFinality {
     const policy = this.#settlement(domain)
@@ -6602,7 +6665,7 @@ export class LogSession {
         : (this.#checkpointBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0),
       signers,
       waitingOn: decided?.waitingOn ?? signers,
-      refused: [...(decided?.decisions ?? [])].filter(([, d]) => d === 'refused').length,
+      refused: this.#refusedCount(domain),
       equivocations: this.#anchors.get(domain)?.equivocations ?? [],
     }
   }
@@ -7423,7 +7486,8 @@ export class LogSession {
     })) this.#scheduleRequeue()
     // A write of this device refused as late goes into the open window again; one refused for good is counted
     if (this.#sweepOwnWrites(domain).length > 0) this.#scheduleRequeue()
-    if (!unchanged || interruption) this.#notifyChange([domain])
+    // A fact turned final or refused, or the cut moved, with the state unchanged: what the state rests on did change
+    if (this.#evidenceMoved(domain) || !unchanged || interruption) this.#notifyChange([domain])
   }
 
   // --- Reads of the past: folded lazily, never running a guest step ---
@@ -7702,7 +7766,14 @@ export class LogSession {
         const root = engine.getTopicStateRoot(topic)
         if (root !== null) topicRoots.set(topic, root)
       }
-      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, topicRoots, foldHeads: copyFoldHeads(engine.foldHeads()), folded: at.folded })
+      // The moment's facts as decided now: those refused dated at or before it
+      let refused = 0
+      for (const [id, d] of this.#decisions.get(domain)?.decisions ?? []) {
+        const fact = d === 'refused' ? this.#knownFacts.get(domain)?.get(id) : undefined
+        if (fact !== undefined && compareAuthored({ t: fact.authorTime ?? 0, id }, cut) <= 0) refused++
+      }
+      const evidence = this.#evidenceOf(domain, at.folded, refused)
+      domains.set(domain, { label: engine.label, stateRoot: domainRoot, states, programs, lastOps, topicRoots, foldHeads: copyFoldHeads(engine.foldHeads()), folded: at.folded, evidence })
     }
     const parts = this.#computeCommitmentParts(engines, cut.t, false)
     const rawGrants = view?.grants(cut.t)
@@ -7713,7 +7784,6 @@ export class LogSession {
       authorityRoot: parts.authorityRoot,
       bindingsRoot: parts.bindingsRoot,
       importedViewRoots: parts.importedViewRoots,
-      pendingCount: 0,
       topicToDomain,
       domains,
       authorityGrants: rawGrants === undefined ? undefined : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])]))),

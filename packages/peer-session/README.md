@@ -67,13 +67,18 @@ A write can override this default with `attest: false`. Use `attest: true` on a
 session that should also publish results it executes for other devices. The
 verification policy independently determines which results the device accepts.
 
-A read view is the device's current fold. `view.revision.basis.state` is
-`provisional` while writes made here or by peers wait for the service. Ordinary views can render immediately. For decisions that require finality use `op.finalized()`,
-`LogSession.whenFinal`, `queryFinal` and `factStatus`.
+A read view is the device's current fold. Ordinary views render it at once.
+`view.evidenceForDomain(domain)` says what a domain's state rests on as of the read: how many
+of its facts are final through the anchor cut, how many show provisionally on top and how many
+were refused (`ordering`), whether this device folded them all or started from a trusted
+checkpoint (`computation`), and how much of the history it holds (`availability`). It reports
+the decisions `op.finalized()`, `LogSession.whenFinal`, `queryFinal` and `factStatus` make; use
+those for decisions that require finality.
 
 `createLiveView(session, derive, { persistKey, profileId })` paints a saved IndexedDB
-snapshot with `stale: true` while the first read is pending. Changes in evidence
-trigger a fresh render even at an unchanged state root. Snapshots preserve bigints
+snapshot with `stale: true` while the first read is pending. A change of evidence
+(`revision.evidence`: a fact turned final or refused, a cut moved) triggers a fresh render even
+at an unchanged state root. Snapshots preserve bigints
 and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence
 is opt-in through `requestPersistentStorage()`. `wipeBrowserProfile` deletes the
 profile's metadata, data and view databases.

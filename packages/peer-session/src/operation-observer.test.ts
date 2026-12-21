@@ -51,7 +51,9 @@ it('observes settled operations locally and over a port and cancels idle reads',
     const remoteRead = await remote.readView()
     try {
       expect(remoteRead.revision.digest).toBe(localRead.revision.digest)
-      expect(remoteRead.revision.basis).toEqual(localRead.revision.basis)
+      expect(remoteRead.revision.evidence).toBe(localRead.revision.evidence)
+      expect(remoteRead.evidenceForDomain('app')).toEqual(localRead.evidenceForDomain('app'))
+      expect(remoteRead.evidenceForDomain('app')).toMatchObject({ ordering: { state: 'final', provisional: 0 } })
     } finally { remoteRead.release(); localRead.release() }
     for (const owner of [session, remote]) {
       const settled = owner.operations.subscribe({ operationId: 'observe' })[Symbol.asyncIterator]()

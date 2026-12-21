@@ -665,6 +665,7 @@ need the hold rule, and the rest is local.
 | `publishAnchors()` | Sign the statements this device owes as a signer (also run on every sync and on peer facts) |
 | `refusalOf(factId)` | Why a fact was refused, including `{ code: 'late' }` |
 | `unfinalFacts(domain)`, `holdsFacts(domain)` | How many held facts are neither final nor refused; whether any is held |
+| `readEvidence(domain)` | What a read of the domain rests on now ([read evidence](#read-evidence)) |
 | `peerItems`, `peerFacts`, `peerAnchorItems`, `peerAnchors`, `ingestPeerAnchors`, `onAnchors` | What the peer fabric reconciles and pushes (facts and statements) |
 
 ### LogApplicationSession
@@ -676,6 +677,29 @@ need the hold rule, and the rest is local.
 | `operation.finalized()` | Resolves with the final outcome, or the refusal (`late` included) |
 | `inspect().status` | `'provisional' \| 'accepted' \| 'final' \| 'refused'` |
 | `LogEvent.final` | Whether the event is in the final cut |
+| `view.evidenceForDomain(domain)`, `view.revision.evidence` | What the view's state of a domain rests on, and a digest of it for every domain ([read evidence](#read-evidence)) |
+
+### Read evidence
+
+A read view says what each domain's state rests on, as of its capture
+(`view.evidenceForDomain(domain)`, `DomainReadEvidence`). It is not a finality API of its own: it
+counts the decisions `factStatus` and `finality` make, so an app reads it to show where its data
+stands and still uses `op.finalized()`, `whenFinal` or `queryFinal` for what needs finality.
+
+| Part | Values | Source |
+| --- | --- | --- |
+| `ordering` | `state`: `final` when the state folds final facts only, else `provisional`; `finalThroughMs`; counts `final` (a checkpoint's facts included), `provisional` (folded on top, not final) and `refused` | The fold's final prefix and the domain's decisions: `final` is `finality(domain).finalCount`, `refused` its `refused`, and each provisional fact is `accepted` or `provisional` in `factStatus` |
+| `computation` | `local-replay`, or `checkpoint-trusted` with the checkpoint's cut, root and fact count | Whether the domain started from a checkpoint whose claim a principal entitled to anchor it signed (`checkpoints.trust`) |
+| `availability` | `history-complete`, `checkpoint` (nothing held at or before its cut) or `pruned` (the service dropped history this device had not read) | The checkpoint base and `prunedBehind` |
+
+The authority domain is not a domain a view shows (`undefined`); `finality('authority')` reports
+it. A read of the past (`readViewAt`) reports the facts of its moment as decided now: those final
+now, those not final yet, and those refused dated at or before it.
+
+`view.revision.evidence` is a digest of every domain's evidence. A fold that turns a fact final or
+refused, or moves a cut, announces a change even when no state changed (a fact refused on arrival
+was never folded), and a live view takes a revision with new evidence as new, at the same digest.
+A trusting reader and a replica of the whole history count the same final facts.
 
 A session opens without a service: `LogSession.open({ genesis, identity, store, … })` takes the
 genesis directly (`buildLogGenesis` makes one), and `host` is optional. Facts and statements come from `ingestPeerFacts`,

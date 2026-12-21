@@ -493,7 +493,6 @@ export interface LogSessionSnapshot {
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly importedViewRoots: Readonly<Record<string, string>>
-  readonly pendingCount: number
   readonly topicToDomain: ReadonlyMap<string, string>
   readonly domains: ReadonlyMap<string, {
     readonly label: string
@@ -508,8 +507,49 @@ export interface LogSessionSnapshot {
     readonly foldHeads: DomainFoldHeads
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
+    /** What this state rests on (`LogReadView.evidenceForDomain`), as of the capture. */
+    readonly evidence: DomainReadEvidence
   }>
   readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
+}
+
+/**
+ * What a read of one domain rests on (`LogReadView.evidenceForDomain`, docs/FINALITY.md "Read
+ * evidence"): the facts its state folds and how final they are, how that state was computed, and
+ * how much of the domain's history this device holds. It reports the decisions `factStatus`,
+ * `finality`, `whenFinal` and `queryFinal` make, as of the capture; it is no finality API of its own.
+ */
+export interface DomainReadEvidence {
+  readonly domain: string
+  readonly ordering: {
+    /** `final`: the state folds final facts only; `provisional`: facts not final yet show on top of them. */
+    readonly state: 'final' | 'provisional'
+    /** The domain's final cut (author time); `null` while nothing is final. */
+    readonly finalThroughMs: number | null
+    /** Final facts the state folds, a checkpoint's included (`DomainFinality.finalCount`). */
+    readonly final: number
+    /** Facts it folds on top of them that are not final yet: each `accepted` or `provisional` in `factStatus`. */
+    readonly provisional: number
+    /** Facts refused (late, before the genesis or by the guest limits): out of the state (`DomainFinality.refused`). */
+    readonly refused: number
+  }
+  /**
+   * `local-replay`: this device folded every fact itself (with the derivation answers and claims its
+   * replica policy takes). `checkpoint-trusted`: it started from a checkpoint whose claim a principal
+   * entitled to anchor the domain signed, and folded the facts after it.
+   */
+  readonly computation:
+    | { readonly kind: 'local-replay' }
+    | { readonly kind: 'checkpoint-trusted'; readonly throughMs: number; readonly stateRoot: string; readonly entryCount: number }
+  /**
+   * `history-complete`: this device holds the domain's facts from its genesis. `checkpoint`: none
+   * at or before the checkpoint it started from. `pruned`: the service dropped history this device
+   * had not read yet; the state stops before it until a newer checkpoint is installed.
+   */
+  readonly availability:
+    | { readonly kind: 'history-complete' }
+    | { readonly kind: 'checkpoint'; readonly throughMs: number }
+    | { readonly kind: 'pruned' }
 }
 
 /** Where a read of the past stops (`LogSession.snapshotAt`): just after a fact in this device's fold order, or at a time. */
