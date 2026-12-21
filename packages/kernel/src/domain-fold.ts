@@ -630,7 +630,7 @@ function appendOf(append: unknown, slots: Readonly<Record<string, number>>, topi
   for (const [f, recs] of Object.entries(append)) {
     if (!Object.hasOwn(slots, f) || !Array.isArray(recs)) throw new ProgramRejectedError('APPEND_INVALID', topic)
     count += recs.length
-    if (recs.length > 0) out.set(f, [...recs])
+    if (recs.length > 0) out.set(f, [...(recs as readonly unknown[])])
   }
   if (count > MAX_APPEND) throw new ProgramRejectedError('APPEND_INVALID', topic)
   return out

@@ -484,7 +484,9 @@ export async function runWasiProcessForProof(
     throw new Error('WASI_PROCESS_NOT_PROVABLE:large_output')
   }
   for (const [key, ans] of answers) {
-    if (JSON.stringify(ans) !== canonicalJson(ans)) throw new Error(`WASI_PROCESS_NOT_PROVABLE:answer_order:${key}`)
+    let encoded: string
+    try { encoded = canonicalJson(ans) } catch { throw new Error(`WASI_PROCESS_NOT_PROVABLE:large_answer:${key}`) }
+    if (JSON.stringify(ans) !== encoded) throw new Error(`WASI_PROCESS_NOT_PROVABLE:answer_order:${key}`)
   }
   const out = result.output as { rejected?: string }
   const executables: WasiProcessExecutable[] = [...programs.values()].map(p => ({

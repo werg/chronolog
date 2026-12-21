@@ -1,7 +1,7 @@
 import { assertWasmCompileBudget, moduleRejection } from './wasm-compile-budget.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
   computeBlobDagHash,
@@ -1269,7 +1269,7 @@ export async function validateWasiProcV3Reads(
     if (!isRecord(item) || typeof item.topic !== 'string' || typeof item.answer !== 'string') return false
     if (queryTopic === undefined) return false
     const ans = await queryTopic(item.topic, (item.query ?? null) as JsonValue)
-    if (digestStr(canonicalJson(ans)) !== item.answer) return false
+    if (digestStr(canonicalJson(ans, JSON_VALUE_LIMITS)) !== item.answer) return false
   }
   return true
 }
@@ -1536,7 +1536,7 @@ function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue
   if (topic === '$content' && shared.partition !== 'public') shared.contentReads = true
   else if (!shared.logReadSeen.has(key)) {
     shared.logReadSeen.add(key)
-    shared.logReads.push({ topic, query, answer: digestStr(canonicalJson(ans)) })
+    shared.logReads.push({ topic, query, answer: digestStr(canonicalJson(ans, JSON_VALUE_LIMITS)) })
   }
   if (ans.value !== undefined) {
     for (const h of contentResourceHashes([ans.value])) shared.admittedCas.add(h)

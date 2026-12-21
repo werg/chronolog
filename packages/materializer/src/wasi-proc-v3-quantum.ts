@@ -7,7 +7,7 @@ import {
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
 import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
   CasMissingNodeError,
   casRef,
@@ -1362,7 +1362,7 @@ function buildQuantumWasiHost(init: {
     if (topic !== '$content' || partition === 'public') {
       if (!logSeen.has(key)) {
         logSeen.add(key)
-        reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })
+        reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer, JSON_VALUE_LIMITS)) })
       }
     }
     if (answer.value !== undefined) {

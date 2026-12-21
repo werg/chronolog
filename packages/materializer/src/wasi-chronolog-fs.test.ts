@@ -350,6 +350,22 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(await validateWasiProcV3Reads(cas, 'public', {}, res.reads as unknown as JsonValue, queryTopic)).toBe(true)
     wmState = { name: 'Beta-Changed' }
     expect(await validateWasiProcV3Reads(cas, 'public', {}, res.reads as unknown as JsonValue, queryTopic)).toBe(false)
+
+    // Large topic state (> 64 KiB MAX_EVENT_BYTES, e.g. wm with multiple windows/keys) must not fault with "JSON payload is too large".
+    wmState = { name: 'LargeWM', blob: 'x'.repeat(80_000) }
+    const largeRes = await executeWasiProcV3({
+      cas,
+      descriptor,
+      inputs: { args: ['probe'], cwd: '/', timeMs: 1001, intentId: 'b'.repeat(64) },
+      context: {},
+      partition: 'public',
+      queryTopic,
+    })
+    const expectedLargeLen = utf8(JSON.stringify(wmState, null, 2) + '\n').byteLength
+    expect((largeRes.output as { exitCode: number }).exitCode).toBe(expectedLargeLen)
+    expect(await validateWasiProcV3Reads(cas, 'public', {}, largeRes.reads as unknown as JsonValue, queryTopic)).toBe(true)
+    wmState = { name: 'LargeWM', blob: 'y'.repeat(80_000) }
+    expect(await validateWasiProcV3Reads(cas, 'public', {}, largeRes.reads as unknown as JsonValue, queryTopic)).toBe(false)
   })
 
   it('treats same-path rename as a POSIX no-op and skips no-op /src flush commits', async () => {

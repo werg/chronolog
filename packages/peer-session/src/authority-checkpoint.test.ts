@@ -173,7 +173,11 @@ describe('authority checkpointing & partial boot reuse', () => {
     await probe.authorityCheckpointChecked()
     expect(probe.authorityCheckpointWarnings).toEqual([])
     expect(probeChecks).toEqual(['verified'])
-    expect(probe.checkpointBaseOf(AUTHORITY_DOMAIN)?.stateRoot).toBe(adminBundle!.stateRoot)
+    expect(probe.checkpointBaseOf(AUTHORITY_DOMAIN)).toEqual({
+      throughMs: adminBundle!.header.throughMs,
+      entryCount: adminBundle!.header.entryCount,
+      withdrawn: 0,
+    })
 
     // The same registers signed by a key that does not anchor the page in them are refused outright
     const readerSigned = { throughMs: adminBundle!.header.throughMs, stateRoot: adminBundle!.stateRoot,

@@ -203,7 +203,7 @@ function slotsOf(value: unknown): Readonly<Record<string, number>> | undefined {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
   const entries = Object.entries(value)
   if (entries.length === 0 || !entries.every(([f, n]) => f.length > 0 && Number.isSafeInteger(n) && (n as number) > 0 && (n as number) <= MAX_SLOT_KEPT)) return undefined
-  return Object.freeze(Object.fromEntries(entries)) as Readonly<Record<string, number>>
+  return Object.freeze(Object.fromEntries(entries))
 }
 
 export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
