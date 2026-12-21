@@ -98,7 +98,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
     domains.push({ domain: 'public', isDefaultDomain: true, topics: publicTopics.length > 0 ? publicTopics : ['default'] })
   }
   if (hasPrivate && privateGroupId !== null) {
-    domains.push({ domain: 'private', isDefaultDomain: true, topics: privateTopics.length > 0 ? privateTopics : ['private'], privacy: { content: { group: privateGroupId } } })
+    domains.push({ domain: 'private', isDefaultDomain: domains.length === 0, topics: privateTopics.length > 0 ? privateTopics : ['private'], privacy: { content: { group: privateGroupId } } })
   }
 
   const genesis = await createLog(host, {

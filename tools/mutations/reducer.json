@@ -90,7 +90,7 @@
   {
     "id": "reducer-fold-trial-own-write-not-stale",
     "source": "packages/kernel/src/domain-fold.ts",
-    "find": "[...task.reads, ...task.writes]",
+    "find": "[...task.reads, ...task.writes.filter(k => !isSlotKey(k))]",
     "replace": "[...task.reads]",
     "suite": "packages/kernel/src/domain-fold-parallel.test.ts",
     "test": "tries a memoized program behind a write to its topic and folds it again at its turn"

@@ -240,7 +240,8 @@ export function trustedCasNodeLinks(encoded: Uint8Array): string[] {
     return value
   }
   if (head(4) !== 2) throw new Error('CAS_NODE_INVALID')
-  at += head(2)
+  const dataLen = head(2)
+  at += dataLen
   if (at > encoded.length) throw new Error('CAS_NODE_INVALID')
   const count = head(4)
   if (count > (encoded.length - at) / 34) throw new Error('CAS_NODE_INVALID')

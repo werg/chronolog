@@ -922,8 +922,8 @@
   {
     "id": "lazy-scratchpad-trees-into-the-session",
     "source": "packages/peer-session/src/log-session.ts",
-    "find": "          let loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {",
-    "replace": "          let loaded = cas && host ? await fetchBoundedContent(this.#modulePrograms?.options.cas ?? cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {",
+    "find": "            loaded = await fetchBoundedContent(cas, remainingTrees, CONTENT_TREE_FETCH_LIMITS, async hashes => {",
+    "replace": "            loaded = await fetchBoundedContent(this.#modulePrograms?.options.cas ?? cas, remainingTrees, CONTENT_TREE_FETCH_LIMITS, async hashes => {",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a cold scratchpad's run fetches a library it reads whole in one closure answer, into the scratchpad alone"
   },
@@ -994,16 +994,16 @@
   {
     "id": "lazy-run-prefetch-skipped",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "    await Promise.all([this.#fetchImage(d), this.#prefetchProgram(request.fn), this.#prefetchRun(d, request)])",
-    "replace": "    await Promise.all([this.#fetchImage(d), this.#prefetchProgram(request.fn)])",
+    "find": "      this.#prefetchRun(d, request),\n    ])",
+    "replace": "      Promise.resolve(),\n    ])",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
   },
   {
     "id": "lazy-run-prefetch-program-unasked",
     "source": "packages/materializer/src/derivation-table.ts",
-    "find": "      const want = await unheld([parseCasRef(d.program)])\n      if (want.length > 0) await fetch(want)",
-    "replace": "      const want = await unheld([parseCasRef(d.program)])",
+    "find": "      const want = await unheld([progHash])\n      if (want.length > 0) await fetch(want)",
+    "replace": "      const want = await unheld([progHash])",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a scratchpad's run asks for its program, its image and package roots, and the drive file its descriptor's claimed answer read, before its first attempt, each once"
   },

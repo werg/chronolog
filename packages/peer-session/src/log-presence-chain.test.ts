@@ -208,6 +208,7 @@ describe('presence hash chains', () => {
       if (to === 'b' && hold) { if (!isPresenceTick(bytes)) heldBack.push(bytes); return [] }
       return [bytes]
     }, skew, 20_000)
+    p.engines.b.presence.start()
     await p.engines.a.presence.set({ v: 1 })
     await until(() => heldBack.length > 0, 5_000)
     const old = heldBack[heldBack.length - 1]!

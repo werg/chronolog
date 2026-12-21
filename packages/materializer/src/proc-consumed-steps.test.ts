@@ -20,13 +20,15 @@ async function proc(context: { onTestFinished(fn: () => void): void }) {
   const sandbox = new QuickJsSandbox()
   context.onTestFinished(() => sandbox.dispose())
   let time = 0
-  return async (state: JsonValue, payload: Record<string, JsonValue>) => {
+  return async (state: JsonValue, payload: { action: string } & Record<string, JsonValue>) => {
     time++
+    const { action, ...args } = payload
     const out = await sandbox.invoke({
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/proc', exportName: 'default',
       method: 'reduce', state, logId: LOG, publicOnly: false, executionState: null, topics: {}, cas, casPartition: 'public', config: {},
       tx: { logId: LOG, author: AUTHOR, authorTimestampMs: time, opId: hex(time), operationId: hex(time) },
-      authorityGrants: { [AUTHOR]: ['writer'] }, payload, maxFuel: 5_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
+      authorityGrants: { [AUTHOR]: ['writer'] }, payload: { command: action, arguments: args },
+      maxFuel: 5_000_000, maxMemoryBytes: 16 * 1024 * 1024, readOnly: false,
     })
     if (!out.ok) throw new Error(out.code)
     return out.value as { ok: boolean; code?: string; state: ProcState }
@@ -36,6 +38,7 @@ async function proc(context: { onTestFinished(fn: () => void): void }) {
 it('forgets the same oldest consumed steps whatever order the state lists them in, and still fences a remembered one', async context => {
   const run = await proc(context)
   const spawned = await run(null, { action: 'spawn', programRef: 'cas:sha256-' + 'c'.repeat(64), pid: 'p1' })
+  expect(spawned.ok).toBe(true)
   const yielded = await run(spawned.state, { action: 'yield', stepId: stepId(0), checkpointRoot: 'cas:sha256-' + 'd'.repeat(64) })
   expect(yielded.ok).toBe(true)
   const pending = yielded.state

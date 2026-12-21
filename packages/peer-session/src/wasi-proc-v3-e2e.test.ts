@@ -320,8 +320,8 @@ export default {
     context.onTestFinished(() => truster.close())
     await truster.sync()
     expect(await truster.query('tool', null)).toEqual(expected)
-    // The reducer's module, the descriptor alone, then what it names with what that links
-    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, undefined, true])
+    // The reducer's module, the descriptor alone, what it names with what that links, and the program header probe
+    expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, undefined, true, undefined])
   }, 30_000)
   it('answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content', async context => {
     clearPureWasiProcV3Memo()

@@ -62,7 +62,17 @@ async function teamLog(program: DomainProgram = notes) {
       initialBindings: [{ domain: 'team', topic: 'notes', programHash: program.hash, initialState: [] }],
       ...(store !== undefined ? { store } : {}),
     })
-  return { host, serviceStore, owner, member, group, key, genesis, session }
+  const openSession = (who: LogPrincipalIdentity, store: MemoryBytesStore) =>
+    LogSession.open({
+      logId: genesis.logId,
+      identity: who,
+      host,
+      domains: genesis.domains,
+      programs: [program],
+      initialBindings: [{ domain: 'team', topic: 'notes', programHash: program.hash, initialState: [] }],
+      store,
+    })
+  return { host, serviceStore, owner, member, group, key, genesis, session, openSession }
 }
 
 const texts = (s: LogSession) => (s.getEngine('team').getTopicState('notes') as Array<{ text: string }>).map(n => n.text)
@@ -105,7 +115,7 @@ describe('log session robustness', () => {
   })
 
   it('sends a write sealed before a reopen as the same envelope: a service that stored it, its answer lost, holds it once', async () => {
-    const { host, member, genesis, session } = await teamLog()
+    const { host, member, genesis, session, openSession } = await teamLog()
     const store = new MemoryBytesStore()
     const first = session(member, store)
     await first.bootFromHost()
@@ -123,7 +133,7 @@ describe('log session robustness', () => {
     await first.flush()
     await first.close()
     // Reopened: the write goes again as the bytes the service holds, which it answers with
-    const second = session(member, store)
+    const second = await openSession(member, store)
     await second.bootFromHost()
     await second.syncWithHost()
     expect(second.pendingCount).toBe(0)
@@ -136,7 +146,7 @@ describe('log session robustness', () => {
   })
 
   it('sends a write sealed before a rotation as its stored bytes once: held, it settles; not held, it is sealed again under the new epoch; the service holds each once', async () => {
-    const { host, owner, member, group, genesis, session } = await teamLog()
+    const { host, owner, member, group, genesis, session, openSession } = await teamLog()
     const store = new MemoryBytesStore()
     const first = session(member, store)
     await first.bootFromHost()
@@ -161,7 +171,7 @@ describe('log session robustness', () => {
     const key2 = generateEpochKey()
     const seal = (who: LogPrincipalIdentity) => sealGroupLockbox({ logId: genesis.logId, group, epoch: 2, epochKey: key2, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
     await rotateGroupEpoch(host, genesis.logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: [await seal(member), await seal(owner)] })
-    const second = session(member, store)
+    const second = await openSession(member, store)
     await second.bootFromHost()
     await second.syncWithHost()
     expect(second.pendingCount).toBe(0)

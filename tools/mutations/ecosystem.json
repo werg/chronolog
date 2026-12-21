@@ -18,8 +18,8 @@
   {
     "id": "ecosystem-vfs-ignore-lock",
     "source": "packages/materializer/src/std-programs.generated.ts",
-    "find": "return source != null && Object.hasOwn(source, flag) && Boolean(source[flag]);",
-    "replace": "return false;",
+    "find": "return source != null && Object.hasOwn(source, flag) && Boolean(source[flag]);\\n  })) return 'vfs:path_locked';",
+    "replace": "return false;\\n  })) return 'vfs:path_locked';",
     "suite": "packages/materializer/src/vfs-prolly.test.ts",
     "test": "enforces VFS ACLs on applyFrom atomically using the writing principal"
   },

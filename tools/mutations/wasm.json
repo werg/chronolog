@@ -386,8 +386,8 @@
   {
     "id": "wasm-slices-default-action-over-own-handling",
     "source": "packages/materializer/src/wasm-continuation-prototype.ts",
-    "find": "    !WebAssembly.Module.imports(module).some(i => (i.module === 'wasi_ext' && i.name === 'sig_next') || (i.module === 'chronolog_proc' && i.name === 'poll_event'))",
-    "replace": "    true",
+    "find": "  const defaultActions = options.boundarySignal !== undefined && !importInfo.handlesSignals",
+    "replace": "  const defaultActions = options.boundarySignal !== undefined",
     "suite": "packages/materializer/src/wasm-continuation-slices.test.ts",
     "test": "raises a queued signal at the next boundary in a program that exports raise, whose handler decides"
   },
@@ -642,7 +642,7 @@
   {
     "id": "wasm-chronolog-device-resident-query-unrecorded",
     "source": "packages/materializer/src/wasi-proc-v3-quantum.ts",
-    "find": "      reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer)) })\n",
+    "find": "        reads.log.push({ topic, query, answer: digestStr(canonicalJson(answer, JSON_VALUE_LIMITS)) })\n",
     "replace": "",
     "suite": "packages/materializer/src/wasi-proc-v3-quantum.test.ts",
     "test": "answers a query through /dev/chronolog in a one-shot run and a resident process, as a trusting replica and a replay read it"
@@ -898,8 +898,8 @@
   {
     "id": "wasm-dl-stored-build-other-profile",
     "source": "packages/materializer/src/wasm-continuation-prototype.ts",
-    "find": "\n        side.profile?.optimize !== program.profile?.optimize) {",
-    "replace": "\n        false) {",
+    "find": "\n          side.profile?.optimize !== program.profile?.optimize) {",
+    "replace": "\n          false) {",
     "suite": "packages/materializer/src/wasm-dynamic-linking.test.ts",
     "test": "loads side modules into a resident process, which stops inside a side module and resumes, in steps of any size"
   },
@@ -1618,7 +1618,7 @@
   {
     "id": "wasm-lazy-speculation-outcome",
     "source": "packages/materializer/src/wasm-continuation-prototype.ts",
-    "find": "    // Whatever a speculative attempt met (a trap, an exit, no fuel) came from pages it did not have\n    if (speculated.size > 0) throw missingSpeculated()\n",
+    "find": "      // Whatever a speculative attempt met (a trap, an exit, no fuel) came from pages it did not have\n      if (speculated.size > 0) throw missingSpeculated()\n",
     "replace": "",
     "suite": "packages/materializer/src/wasm-lazy-memory.test.ts",
     "test": "an attempt goes on past a miss as if the page held zeros and ends naming every page it missed: one restart brings them all"

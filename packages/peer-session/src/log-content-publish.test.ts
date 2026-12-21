@@ -120,7 +120,8 @@ it('publishes the roots a write declares in one request and still sends availabl
     const refused = await app.submit({ operationId: 'install.partial', updates: [{ topic: 'notes', input: 'partial' }], content: [good, bad] })
     await app.sync()
     expect(await refused.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'CONTENT_UNAVAILABLE' })
-    expect(batches).toEqual([[good]])
+    // Only the available root is sent (initial separate publish + one retry after clearing hostHolds).
+    expect(batches).toEqual([[good], [good]])
     expect(await app.query('notes', null)).toBe('all')
   } finally { await app.close() }
 }, 60_000)

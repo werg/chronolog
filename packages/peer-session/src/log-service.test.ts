@@ -1270,7 +1270,7 @@ it('marks complete explicitly retained roots in putContent so holdsContent repor
   const rootWire = (await cas.getTransferBody(rootHash))!.body
   const brokenWire = (await cas.getTransferBody(brokenHash))!.body
 
-  // Upload leaf in batch 1, then root + broken root in batch 2
+  // Upload leaf in batch 1, then complete root in batch 2; an incomplete root is refused and omitted
   await host.putContent(signHostRequest({
     logId, signer: owner, action: 'put_content', issuedAtMs: Date.now(),
     body: { nodes: [{ hash: leafHash, encoded: leafWire, partition: 'public' }], roots: [] },
@@ -1278,13 +1278,17 @@ it('marks complete explicitly retained roots in putContent so holdsContent repor
   await host.putContent(signHostRequest({
     logId, signer: owner, action: 'put_content', issuedAtMs: Date.now(),
     body: {
-      nodes: [
-        { hash: rootHash, encoded: rootWire, partition: 'public' },
-        { hash: brokenHash, encoded: brokenWire, partition: 'public' },
-      ],
-      roots: [brokenHash, rootHash],
+      nodes: [{ hash: rootHash, encoded: rootWire, partition: 'public' }],
+      roots: [rootHash],
     },
   }))
+  await expect(host.putContent(signHostRequest({
+    logId, signer: owner, action: 'put_content', issuedAtMs: Date.now(),
+    body: {
+      nodes: [{ hash: brokenHash, encoded: brokenWire, partition: 'public' }],
+      roots: [brokenHash],
+    },
+  }))).rejects.toThrow(`CONTENT_UNAVAILABLE:${'a'.repeat(64)}`)
   expect(await host.holdsContent(logId, [rootHash, brokenHash])).toEqual({ held: [rootHash] })
 })
 

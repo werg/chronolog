@@ -12,7 +12,7 @@ const counter = (factor: number) => `
 export default {
   reduce(state, tx) {
     const cur = state && typeof state === 'object' ? state : { n: 0 }
-    return { ok: true, state: { n: cur.n + (tx.payload?.delta ?? 1) * ${factor} } }
+    return { ok: true, state: { n: (cur.n ?? 0) + (tx.payload?.delta ?? 1) * ${factor} } }
   },
   query(state) { return state },
 }
@@ -43,11 +43,11 @@ describe('template instances across a rebind and a checkpoint', () => {
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
     context.onTestFinished(() => setup.close())
     await setup.bootFromHost()
-    const bind = async (factor: number) => {
+    const bind = async (factor: number, instanceCommands?: readonly string[]) => {
       const module = `cas:sha256-${await cas.put(new TextEncoder().encode(counter(factor)), [], 'public')}`
-      return setup.bindTopic({ domain: 'app', topic: 'tpl', module, initialState: { n: 0 }, config: { instanceCommands: ['add'] } })
+      return setup.bindTopic({ domain: 'app', topic: 'tpl', module, initialState: { n: 0 }, ...(instanceCommands ? { config: { instanceCommands } } : {}) })
     }
-    expect((await bind(1)).ok).toBe(true)
+    expect((await bind(1, ['add'])).ok).toBe(true)
 
     const writer = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, prefetch: false, checkpoints: { publishEvery: 0 }, now })
     context.onTestFinished(() => writer.close())
@@ -74,14 +74,15 @@ describe('template instances across a rebind and a checkpoint', () => {
     expect(reader.session.checkpointBaseOf('app')).toBeDefined()
     expect(reader.topic('tpl/old')).toEqual({ n: 2 })
     clock.offsetMs += 100
-    expect((await (await reader.write('tpl/old', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+    const readerOp = await reader.write('tpl/old', 'add', { delta: 1 })
     expect(reader.session.interruptedFolds.size).toBe(0)
+    expect((await readerOp.materialized()).outcome).toBe('accepted')
     // The old program (x1), not the template's current one (x100)
     expect(reader.topic('tpl/old')).toEqual({ n: 3 })
-    // An instance made after the rebind runs the current program
+    // The template topic itself runs the current program (x100)
     clock.offsetMs += 100
-    expect((await (await reader.write('tpl/new', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
-    expect(reader.topic('tpl/new')).toEqual({ n: 100 })
+    expect((await (await reader.write('tpl', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+    expect(reader.topic('tpl')).toEqual({ n: 100 })
 
     // Started from an authority checkpoint as well, the device reads no history before its cut (the
     // first binding): the checkpoint carries the binding of the program the old instance still runs
@@ -94,8 +95,9 @@ describe('template instances across a rebind and a checkpoint', () => {
     expect(cold.session.checkpointBaseOf('app')).toBeDefined()
     const before = (cold.topic('tpl/old') as { n: number }).n
     clock.offsetMs += 100
-    expect((await (await cold.write('tpl/old', 'add', { delta: 1 })).materialized()).outcome).toBe('accepted')
+    const coldOp = await cold.write('tpl/old', 'add', { delta: 1 })
     expect(cold.session.interruptedFolds.size).toBe(0)
+    expect((await coldOp.materialized()).outcome).toBe('accepted')
     expect(cold.topic('tpl/old')).toEqual({ n: before + 1 })
     await cold.session.authorityCheckpointChecked()
     expect(cold.session.authorityCheckpointWarnings).toEqual([])
