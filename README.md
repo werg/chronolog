@@ -9,7 +9,7 @@ Every write is a signed operation in a log. Peers replicate the log and run the 
 - **Fast cold reads:** a new reader starts from a signed checkpoint of the state and folds only the operations after it. Full replay from the start is opt-in.
 - **Verifiable history:** the code, operations and state live in one content-addressed graph. Anyone with the operations (and the keys, for private data) can recompute a result and check it, and results can be shared between logs with that check (or a proof) attached.
 
-**[Try it in your browser](https://werg.github.io/chronolog/)** · [Write a two-peer reducer](https://werg.github.io/chronolog/tutorial.html) · [Getting started](docs/GETTING_STARTED.md) · [Documentation index](docs/README.md)
+**[Try it in your browser](https://www.gabrielpickard.com/chronolog/)** · [Write a two-peer reducer](https://www.gabrielpickard.com/chronolog/tutorial.html) · [Getting started](docs/GETTING_STARTED.md) · [Documentation index](docs/README.md)
 
 ## Quick start
 
@@ -59,7 +59,7 @@ Next steps:
 
 ## The reservation demo
 
-In the [browser demo](https://werg.github.io/chronolog/), Alice and Bob both book the last seat while offline, and each sees their own booking succeed. You then deliver each signed request to the other replica by hand. Both replicas end up agreeing on who holds the seat, even though each applied its own request first. Switch the SQL policy, and the rejected request puts Bob on the waitlist instead. Change the timestamps in a fresh run, and the winner changes. [How the experiment works](https://werg.github.io/chronolog/article.html)
+In the [browser demo](https://www.gabrielpickard.com/chronolog/), Alice and Bob both book the last seat while offline, and each sees their own booking succeed. You then deliver each signed request to the other replica by hand. Both replicas end up agreeing on who holds the seat, even though each applied its own request first. Switch the SQL policy, and the rejected request puts Bob on the waitlist instead. Change the timestamps in a fresh run, and the winner changes. [How the experiment works](https://www.gabrielpickard.com/chronolog/article.html)
 
 ![The browser demo after both replicas exchanged operations: each lists the requests in its own arrival order, and both agree that Bob holds the seat](docs/images/reservations.png)
 
