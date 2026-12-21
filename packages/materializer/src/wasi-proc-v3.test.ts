@@ -1024,12 +1024,14 @@ describe('wasi-proc-v3: private-domain $content bridge and private memo scope', 
     const fn = await putWasiProcV3Descriptor(cas, await descriptorFor(cas, buildLogQueryWasm('$content', { action: 'seal', base64: Buffer.from('tree').toString('base64'), mediaType: 'text/plain' })), 'public')
     const request = { fn, inputs: { intentId: '7'.repeat(64) }, context: {} }
     const view = { topics: {}, imports: {} }
-    const epochs: (number | undefined)[] = []
+    const sealedCalls: { mediaType: string; epoch: number | undefined }[] = []
     const factId = 'f'.repeat(64)
-    const sealed = privateTable(cas, fn, { get: async () => null, seal: async (_bytes, _mediaType, epoch) => { epochs.push(epoch); return { id: `e${epoch}` } } },
+    const sealed = privateTable(cas, fn, { get: async () => null, seal: async (_bytes, mediaType, epoch) => { sealedCalls.push({ mediaType, epoch }); return { id: `e${epoch}` } } },
       { epochForFact: id => id === factId ? 3 : undefined })
     await sealed.resolve(request, view, factId)
-    expect(epochs).toEqual([3])
+    // Guest's $content seal + DerivationTable's private claim output/reads seals all use the fact's epoch.
+    expect(sealedCalls.filter(c => c.mediaType === 'text/plain')).toEqual([{ mediaType: 'text/plain', epoch: 3 }])
+    expect(sealedCalls.every(c => c.epoch === 3)).toBe(true)
     expect(JSON.parse((sealed.known(request)!.output as unknown as WasiProcV3Output).stdout)).toEqual({ ok: true, value: { id: 'e3' } })
     const lacking = privateTable(cas, fn, { get: async () => null, seal: async () => { throw keyMissing() } }, { epochForFact: () => 3 })
     await expect(lacking.resolve(request, view, factId)).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason: 'key-missing', key: { group: 'default', epoch: 3 } })

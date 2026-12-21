@@ -109,6 +109,7 @@ function relay(actions: readonly Action[], mallory: Identity) {
         logId: LOG_ID,
         signal: lifetime,
         isReader: (key: string) => readers.has(key),
+        canPeerLink: (key: string) => readers.has(key),
         signals: {
           // The link handshake binds each end's signal session (log-link.ts)
           session: engine.session,

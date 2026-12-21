@@ -1017,7 +1017,7 @@ export class ApplicationContent {
     const group = options.group
     if (options.releaseKey) await this.#options.authority.ensureReleaseEpoch?.(group ?? 'default')
     const epoch = options.epoch ?? this.#options.authority.currentEpoch(group)
-    check(Number.isSafeInteger(epoch) && epoch >= 1, 'CONTENT_EPOCH_INVALID')
+    check(Number.isSafeInteger(epoch) && epoch >= 0, 'CONTENT_EPOCH_INVALID')
     const mediaType = options.mediaType ?? 'application/octet-stream'
     const refBody: Omit<ContentReference, 'id'> = {
       profile: 'authored-content-v1',

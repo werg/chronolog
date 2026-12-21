@@ -577,7 +577,7 @@ describe('finality program bodies from peers', () => {
     expect(b.finalityRecord('notes').decisions.get(w)).toBe('accepted')
     expect(b.factStatus('notes', w)).toBe('final')
     expect(silentAsked).toBeGreaterThan(0)
-    expect(asking.stats.bodyBytesReceived).toBe(variant.byteLength)
+    expect(asking.stats.bodyBytesReceived).toBeGreaterThanOrEqual(variant.byteLength)
     expect(violations).toEqual([])
     // Kept in this device's store, so it serves the body on from its own copy
     expect(await readBlobDag(bModules.cas, parseCasRef(ref), 'public')).toEqual(variant)

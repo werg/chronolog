@@ -448,7 +448,8 @@ function contentFault(error: unknown, action: 'get' | 'seal', group: string, epo
   if (error instanceof FoldInterruptedError) throw error
   const code = error instanceof Error ? ((error as { code?: unknown }).code ?? error.message) : undefined
   if (error instanceof Error && (error.name === 'AbortError' || (typeof code === 'string' && DEVICE_CONTENT_ERRORS.has(code)))) {
-    const detail = `PRIVATE_CONTENT_${action.toUpperCase()}:${String(code)}`
+    const codeStr = typeof code === 'string' ? code : error.name
+    const detail = `PRIVATE_CONTENT_${action.toUpperCase()}:${codeStr}`
     if (typeof code === 'string' && KEY_CONTENT_ERRORS.has(code)) {
       const key = Number.isSafeInteger(epoch) ? { key: { group, epoch: epoch as number } } : {}
       throw new FoldInterruptedError({ reason: 'key-missing', ...key, detail, cause: error })
@@ -670,7 +671,7 @@ export class DerivationTable implements DeriveHost {
       if (node === null) throw new MissingDependencyError(hash, 'cas')
       const raw = JSON.parse(new TextDecoder().decode(node.bytes)) as { profile?: unknown } | null
       if (raw?.profile === 'wasi-proc-v1') throw new Error('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
-      if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, this.partition)
+      if (raw?.profile === CONTINUATION_PROFILE) d = await readContinuationDescriptor(this.#options.cas, fn, 'public')
       else if (raw?.profile === WASI_PROC_V3_PROFILE) d = await readWasiProcV3Descriptor(this.#options.cas, fn, readPart)
       else if (raw?.profile === WASI_PROCESS_PROFILE) d = await readWasiProcessDescriptor(this.#options.cas, fn, readPart)
       else d = await readMachineDescriptor(this.#options.cas, fn, readPart)
