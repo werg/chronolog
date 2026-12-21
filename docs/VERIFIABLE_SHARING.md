@@ -199,14 +199,18 @@ Implemented:
   authority certificate accepted, so no fact that revokes an attester can be left out.
 - `observations.attest(name)` posts a member's attestation in the outbox, and
   `share(name, { evidence: 'attested' })` collects the attestations of the statement this device
-  states. The outbox takes a signature from any key that may write it, and the verifier refuses the
-  whole set for one signer who may not attest, so a writer outside the domain's read holders could
-  keep a quorum of members from ever being delivered. `share` therefore keeps only the attestations
-  whose signer `holdersAt` lists at the statement's cut (the latest authority time: the statement
-  names no finality certificate), through the same function the verifier's caller uses
-  (`attestersAt`), each signer once and no more than the declared quorum. Short of the quorum, the
-  verifier says `quorum_not_met`, not `ineligible_signer`. The verifier itself stays as strict: a
-  certificate that includes an ineligible signer is refused whole.
+  states. The outbox takes a signature from any key that may write it and checks only its shape,
+  and the verifier refuses the whole set for one signer who may not attest (`ineligible_signer`) or
+  one signature that does not verify (`invalid_signature`). A writer outside the domain's read
+  holders, or a member posting a bad signature, could keep a quorum of members from ever being
+  delivered. `share` therefore keeps only the attestations whose signer `holdersAt` lists at the
+  statement's cut (the latest authority time: the statement names no finality certificate), through
+  the same function the verifier's caller uses (`attestersAt`), and whose signature verifies
+  (ML-DSA-65 over `ATTEST_DOMAIN ‖ statement`, the verifier's own rule; no batched form exists, so
+  each is checked once, in key order, and none past the quorum). It takes each signer once and no
+  more than the declared quorum. Short of the quorum, the verifier says `quorum_not_met`, not
+  `ineligible_signer` or `invalid_signature`. The verifier itself stays as strict: a certificate that
+  includes an ineligible signer or a bad signature is refused whole.
 
 The receiver verifies a handful of ML-DSA signatures in milliseconds and shows "attested by 2 of
 5 members". It trusts that quorum, and nothing else. A page whose owner controls membership could

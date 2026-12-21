@@ -8,7 +8,7 @@
 import { domainLabel } from './domain-records.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId } from '@chronolog/kernel'
-import { canonicalJson, signMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, signMLDSA65Sync, verifyMLDSA65Sync, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, type BytesStore } from '@chronolog/records'
 // The light subpath, not the package index: the index loads the reducer runtime (QuickJS), which a
 // passive page or worker entry must not load before it runs a program.
@@ -302,7 +302,7 @@ export class PageObservations {
   async share(name: string, options: {
     /**
      * `attested`: the attestations of the statement this device states (`attest`) by keys that may attest (`attestersAt`: any other
-     * writer of the outbox is left out), as many as the consent's quorum asks.
+     * writer of the outbox is left out) and whose signature verifies, as many as the consent's quorum asks.
      */
     readonly evidence?: 'replay' | 'proof' | 'attested'
     /**
@@ -329,8 +329,13 @@ export class PageObservations {
       const listed = await this.#host.query<readonly { key: string; signature: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: name, statement: bytesToHex(sha256Sync(statement)) })
       const authority = lib.authoredOrder(this.#host.session.heldFacts(AUTHORITY_DOMAIN) ?? [])
       // Any writer of the outbox may sign a public statement, but the quorum verifier refuses the whole set for one signer who may not
-      // attest (`ineligible_signer`): the set holds only the keys the verifier's caller admits (the statement names no finality
-      // certificate, so at the latest authority time), each once, and no more than the quorum asks. Short of it, the verifier says so.
+      // attest (`ineligible_signer`) and for one signature that does not verify (`invalid_signature`; the outbox checks only its shape,
+      // so a member can post one too). The set holds only keys the verifier's caller admits (the statement names no finality
+      // certificate, so at the latest authority time) whose signature verifies, each once, and no more than the quorum asks. Short of
+      // it, the verifier says so. The check is the verifier's rule: ML-DSA-65 over `ATTEST_DOMAIN || statement` in Chronolog's context
+      // (`verifyMLDSA65Sync` has no batched form: each is checked once, in key order, memoized, and none past the quorum).
+      const { attestationMessage } = await import('@chronolog/materializer')
+      const message = attestationMessage(statement)
       const eligible = new Set(lib.attestersAt(this.#host.genesis, authority, entry.domain, Number.MAX_SAFE_INTEGER))
       const needed = (await this.consentOf(name))?.quorum ?? Number.POSITIVE_INFINITY
       const attestations: { key: Uint8Array; signature: Uint8Array }[] = []
@@ -338,8 +343,10 @@ export class PageObservations {
       for (const a of listed ?? []) {
         if (attestations.length >= needed) break
         if (!eligible.has(a.key) || taken.has(a.key)) continue
+        const attestation = { key: hexToBytes(a.key), signature: base64ToBytes(a.signature) }
+        if (!verifyMLDSA65Sync(attestation.key, message, attestation.signature)) continue
         taken.add(a.key)
-        attestations.push({ key: hexToBytes(a.key), signature: base64ToBytes(a.signature) })
+        attestations.push(attestation)
       }
       return lib.createPageAttestedObservation({ genesis: this.#host.genesis, statement, consent, authority, attestations })
     }

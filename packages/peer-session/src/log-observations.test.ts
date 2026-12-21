@@ -7,7 +7,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { PAGE_OUTBOX_TOPIC, pageConsentProjection } from './log-observations.js'
-import { createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket, type PageAttestedCertificate, type PageReplayCertificate, type PageSequenceReplayCertificate } from './page-observation.js'
+import { attestersAt, authoredOrder, createPageObservation, decodePageObservationPacket, encodePageObservationPacket, verifyPageObservation, type PageObservationPacket, type PageAttestedCertificate, type PageReplayCertificate, type PageSequenceReplayCertificate } from './page-observation.js'
 
 const SECRET = 'ab'.repeat(32)
 const POLL = `export default {
@@ -452,7 +452,7 @@ describe('page-sequence results attested by members (Tier A)', () => {
   }, 240_000)
 })
 
-describe('a non-member\'s attestation does not keep the members\' from being delivered (Tier A)', () => {
+describe('an attestation that cannot count does not keep the members\' from being delivered (Tier A)', () => {
   // Keys are 3904 hex characters: compare and print their first 16
   const tag = (hex: string) => hex.slice(0, 16)
   const hexOf = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex')
@@ -463,9 +463,10 @@ describe('a non-member\'s attestation does not keep the members\' from being del
     (decodeKernelCbor(content(packet, certificateOf(packet).page.attestationsRef)) as { key: Uint8Array }[]).map(a => tag(hexOf(a.key)))
 
   /**
-   * A secret poll of two members (the owner and a voter) whose log declares `quorum`, and a key that
-   * may write the outbox but is no member: it reads nothing of the poll. It sorts before both
-   * members, so a certificate that took its signers in order would take it first.
+   * A secret poll of two members (the owner and a voter) whose log declares `quorum`, a key that may
+   * write the outbox but is no member (it reads nothing of the poll), and a third member who may
+   * attest (`rogue`) and will post a signature that does not verify. Both sort before the two
+   * members, so a certificate that took its signers in order would take them first.
    */
   async function pollWithOutsider(quorum: number) {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
@@ -486,22 +487,37 @@ describe('a non-member\'s attestation does not keep the members\' from being del
     const stranger = await LogApplicationSession.open({ genesis: source.genesis, identity: outsider, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     opened.push(stranger)
     await stranger.sync()
+    let rogue = createLogIdentity()
+    while (rogue.publicKeyHex >= members[0]!) rogue = createLogIdentity()
+    await source.owner.admitMember({ principalHex: rogue.publicKeyHex, role: 'writer' })
+    const rogueApp = await LogApplicationSession.open({ genesis: source.genesis, identity: rogue, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    opened.push(rogueApp)
+    await rogueApp.sync()
     const attest = async (app: LogApplicationSession) => {
       await app.sync()
       const digest = await app.observations.attest('tally')
       await source.owner.sync()
       return digest
     }
-    /** What any writer of the outbox can do once the statement is public: sign it and post the signature. */
+    /** What any writer of the outbox can do once the statement is public: post a signature for it. */
+    const post = async (app: LogApplicationSession, digest: string, signature: Uint8Array) => {
+      const op = await app.submit({ updates: [{ topic: PAGE_OUTBOX_TOPIC, command: 'attest', input: { name: 'tally', statement: digest, signature: Buffer.from(signature).toString('base64') } }] })
+      expect((await op.materialized()).outcome).toBe('accepted')
+      await app.sync()
+      await source.owner.sync()
+    }
     const outsiderAttests = async (statement: Uint8Array, digest: string) => {
       const signature = signMLDSA65Sync(outsider.signingSeed, attestationMessage(statement))
-      const op = await stranger.submit({ updates: [{ topic: PAGE_OUTBOX_TOPIC, command: 'attest', input: { name: 'tally', statement: digest, signature: Buffer.from(signature).toString('base64') } }] })
-      expect((await op.materialized()).outcome).toBe('accepted')
-      await stranger.sync()
-      await source.owner.sync()
+      await post(stranger, digest, signature)
       return signature
     }
-    return { source, members, outsider, attest, outsiderAttests }
+    /** A member's post that is well formed and does not verify: a signature of another statement. */
+    const rogueAttests = async (digest: string) => {
+      const signature = signMLDSA65Sync(rogue.signingSeed, attestationMessage(utf8('another statement')))
+      await post(rogueApp, digest, signature)
+      return signature
+    }
+    return { source, members, outsider, rogue, attest, outsiderAttests, rogueAttests }
   }
 
   it('k members and one non-member attest: the certificate lists the members only, verified attested', async () => {
@@ -566,5 +582,66 @@ describe('a non-member\'s attestation does not keep the members\' from being del
     expect(await verifyPageObservation(withAttestations(signed))).toMatchObject({ evidence: 'attested', consent: { quorum: 2 } })
     await expect(verifyPageObservation(withAttestations([...signed, { key: outsider.publicKey, signature: outsiderSignature }]))).rejects.toThrow('ATTEST_QUORUM_REFUSED:ineligible_signer')
     await expect(verifyPageObservation(withAttestations([{ key: outsider.publicKey, signature: outsiderSignature }, ...signed]))).rejects.toThrow('ATTEST_QUORUM_REFUSED:ineligible_signer')
+  }, 240_000)
+
+  it('the member who may post a bad signature is among those who may attest, and the outsider is not', async () => {
+    const { source, members, outsider, rogue } = await pollWithOutsider(2)
+    const attesters = attestersAt(source.genesis, authoredOrder(source.owner.session.heldFacts('authority')!), 'poll', Number.MAX_SAFE_INTEGER)
+    expect(attesters.map(tag)).toEqual([...members, rogue.publicKeyHex].sort().map(tag))
+    expect(attesters).not.toContain(outsider.publicKeyHex)
+  }, 240_000)
+
+  it('k members and one member with an invalid signature attest: the certificate lists the valid ones only, verified attested', async () => {
+    const { source, members, rogue, attest, rogueAttests } = await pollWithOutsider(2)
+    const digest = await attest(source.owner)
+    await rogueAttests(digest)
+    expect(await attest(source.voter)).toBe(digest)
+    // The outbox holds all three signatures, the bad one first
+    const posted = await source.owner.query<{ key: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
+    expect(posted.map(a => tag(a.key))).toEqual([rogue.publicKeyHex, ...members].map(tag))
+
+    const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
+    expect(signersOf(packet)).toEqual(members.map(tag))
+    expect(await verifyPageObservation(decodePageObservationPacket(encodePageObservationPacket(packet)))).toMatchObject({ evidence: 'attested', result: { present: true, value: { yes: 1, no: 1 } }, consent: { quorum: 2 } })
+    expect(await source.owner.outbox.send('tally', '*', { evidence: 'attested' })).toMatchObject({ certificate: expect.stringMatching(/^cas:sha256-/u) })
+  }, 240_000)
+
+  it('k-1 members and one member with an invalid signature attest: the quorum is not met, and the bad signature is not the reason', async () => {
+    const { source, rogue, attest, rogueAttests } = await pollWithOutsider(2)
+    const digest = await attest(source.owner)
+    await rogueAttests(digest)
+    const posted = await source.owner.query<{ key: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
+    expect(posted.map(a => tag(a.key))).toEqual([rogue.publicKeyHex, source.ownerIdentity.publicKeyHex].map(tag))
+
+    const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
+    expect(signersOf(packet)).toEqual([tag(source.ownerIdentity.publicKeyHex)])
+    await expect(verifyPageObservation(packet)).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
+    await expect(source.owner.outbox.send('tally', '*', { evidence: 'attested' })).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
+    // The second member completes the quorum: the bad signature changes nothing
+    await attest(source.voter)
+    expect(await verifyPageObservation(await source.owner.observations.share('tally', { evidence: 'attested' }))).toMatchObject({ evidence: 'attested', consent: { quorum: 2 } })
+  }, 240_000)
+
+  it('a hand-built certificate that includes the invalid signature is still refused, though k members attested', async () => {
+    const { source, members, rogue, attest, rogueAttests } = await pollWithOutsider(2)
+    const digest = await attest(source.owner)
+    const badSignature = await rogueAttests(digest)
+    await attest(source.voter)
+    const posted = await source.owner.query<{ key: string; signature: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
+    const signed = posted.filter(a => members.includes(a.key)).map(a => ({ key: Buffer.from(a.key, 'hex'), signature: Buffer.from(a.signature, 'base64') }))
+    expect(signed).toHaveLength(2)
+
+    const base = await source.owner.observations.share('tally', { evidence: 'attested' })
+    const certificate = certificateOf(base)
+    const withAttestations = (attestations: { key: Uint8Array; signature: Uint8Array }[]): PageObservationPacket => {
+      const bytes = encodeKernelCbor(attestations)
+      const hash = computeCasHash(bytes, [])
+      return { certificate: { ...certificate, page: { ...certificate.page, attestationsRef: `cas:sha256-${hash}` } }, nodes: [...base.nodes, { hash, bytes: encodeCasNode(bytes, []) }] }
+    }
+    // The bad signature is an eligible member's, so only its signature is at fault
+    const bad = { key: Buffer.from(rogue.publicKeyHex, 'hex'), signature: Buffer.from(badSignature) }
+    expect(await verifyPageObservation(withAttestations(signed))).toMatchObject({ evidence: 'attested', consent: { quorum: 2 } })
+    await expect(verifyPageObservation(withAttestations([bad, ...signed]))).rejects.toThrow('ATTEST_QUORUM_REFUSED:invalid_signature')
+    await expect(verifyPageObservation(withAttestations([...signed, bad]))).rejects.toThrow('ATTEST_QUORUM_REFUSED:invalid_signature')
   }, 240_000)
 })
