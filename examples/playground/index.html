@@ -1,9 +1,16 @@
 <!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>One seat, two replicas · Chronolog</title><meta name="description" content="Run two real SQLite replicas offline, exchange signed operations, and replay the same requests under two reservation policies.">
+<title>Chronolog: shared state from ordinary code</title><meta name="description" content="Chronolog runs deterministic reducers over a signed, replicated log. Ordinary sequential code, including SQL, converges peer-to-peer and offline. Try two real SQLite replicas in your browser.">
 <link rel="stylesheet" href="style.css"></head><body><main>
-<header><strong>Chronolog</strong><nav><a href="article.html">How it works</a> <a href="tutorial.html">Build a reducer</a> <a href="walkthrough.html">Watch the demo</a></nav></header>
-<h1>One seat, two replicas</h1>
+<header><a class="brand" href="./">Chronolog</a><nav aria-label="Site"><a href="./" aria-current="page">Playground</a><a href="article.html">How it works</a><a href="tutorial.html">Tutorial</a><a href="walkthrough.html">Demo video</a><a href="https://github.com/werg/chronolog">GitHub</a></nav></header>
+<section class="intro" aria-labelledby="what">
+<h1 id="what">Shared state from ordinary code</h1>
+<p class="lede">Chronolog runs deterministic reducers over a signed, replicated log. Devices write offline and sync peer-to-peer, and every replica replays the same operations in the same order, so ordinary sequential code, SQL transactions included, converges like a CRDT. Anyone who holds the operations can recompute the result and check it.</p>
+<p class="install"><code>npm install @chronolog/peer-session</code><span>Node.js 22.15 or newer</span></p>
+<p class="links"><a href="tutorial.html">Tutorial: write a two-peer reducer</a> · <a href="article.html">How it works</a> · <a href="https://github.com/werg/chronolog">GitHub</a></p>
+<p class="built"><strong>Built on Chronolog:</strong> <a href="https://github.com/werg/chronolog-os">Chronolog OS</a>, a UNIX-like computer in your browser that you can rewind, fork and share (<a href="https://chronolog-os.tendriller.site/">live demo</a>), and <a href="https://tendriller.dev/">Tendriller</a>, local-first, end-to-end encrypted web pages for you and your AI agent.</p>
+</section>
+<h2 class="demo-title" id="playground">Try it: one seat, two replicas</h2>
 <p>Reserve the last seat on both devices while they’re offline. Deliver their signed requests and see who gets the seat.</p>
 <div class="controls"><label>When the seat is taken <select id="policy" disabled><option value="strict">Reject the request</option><option value="waitlist">Join the waitlist</option></select></label><button id="restart">Start over</button></div>
 <section class="peers" aria-label="Local replicas"></section>
@@ -13,7 +20,7 @@
 <p>Both runs start at the same genesis. Each gets its own signed schema migration. The reservation bytes and operation IDs stay identical when you switch rules.</p>
 <p>The transaction reads the <code>admission</code> view. If allowed, it adds the requester to the waitlist when the seat is occupied, then claims any empty seat.</p>
 <pre><code id="diff"></code></pre></details>
-<p>Try giving Bob the earlier author time in a fresh run. The signed author time determines replay order, with the signed fact ID breaking ties.</p>
+<p>Try giving Bob the earlier author time in a fresh run. The signed author time decides the replay order. The operation ID breaks ties.</p>
 <footer><a href="https://github.com/werg/chronolog">Source on GitHub</a></footer>
 <template id="peer"><article><h2></h2>
 <dl class="result"><div><dt>Seat holder</dt><dd class="holder">Opening…</dd></div><div><dt>Waitlist</dt><dd class="waitlist">—</dd></div></dl>

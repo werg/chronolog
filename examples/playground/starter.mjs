@@ -1,45 +1,66 @@
-import console from 'node:console'
 import assert from 'node:assert/strict'
+import console from 'node:console'
+import { TextEncoder } from 'node:util'
 import {
-  createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore, reconcilePeerSessions,
-  admitAs,
+  admitAs, createLog, createLogIdentity, LogApplicationSession, LogService, MemoryBytesStore, reconcilePeerSessions,
 } from '@chronolog/peer-session'
 
-// Change this function body and run the file again to create a fresh log.
+// The reducer: (state, operation) -> new state. Edit it and run the file again.
 const reducer = `export default {
   reduce(total, tx) { return { ok: true, state: total + tx.payload } },
-  query(total) { return total }
+  query(total) { return total },
 }`
 
-const host = new LogService()
+// Each author signs a timestamp (ms after the offline phase starts). It decides the replay order.
+const authorTime = { alice: 10, bob: 20 }
+
+// Two devices, each with its own keys. Alice creates the log and lets Bob write.
+const host = new LogService() // in memory here; in production any untrusted service
 const alice = createLogIdentity()
 const bob = createLogIdentity()
 const genesis = await createLog(host, {
   creator: alice,
-  domains: [{ domain: 'app', topics: ['score'], isDefaultDomain: true }],
+  domains: [{ domain: 'app', isDefaultDomain: true, topics: ['score'] }],
   initialAuthority: admitAs(bob.publicKeyHex, 'writer'),
 })
+
 const peers = []
 try {
+  // Each device opens its own replica with its own store.
   for (const identity of [alice, bob]) {
-    const peer = await LogApplicationSession.open({ identity, genesis, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
-    peers.push(peer)
+    peers.push(await LogApplicationSession.open({ identity, genesis, host, store: new MemoryBytesStore(), syncIntervalMs: 0 }))
+  }
+  const [a, b] = peers
+
+  // The reducer's code goes into the log, addressed by its hash. Alice binds it to the topic.
+  const module = 'cas:sha256-' + await a.cas.put(new TextEncoder().encode(reducer), [], 'public')
+  await a.bindTopic({ topic: 'score', module, initialState: 0 })
+
+  // Both devices sync once, then go offline.
+  for (const peer of peers) {
     await peer.sync()
-    if (identity === alice) {
-      const hash = await peer.cas.put(new globalThis.TextEncoder().encode(reducer), [], 'public')
-      await peer.bindTopic({ topic: 'score', module: 'cas:sha256-' + hash, initialState: 0 })
-    }
     peer.setOnline(false)
   }
-  for (const [i, peer] of peers.entries()) {
-    const op = await peer.write('score', 'add', i + 2)
+
+  // Offline, Alice submits 2 and Bob submits 3. Each applies its own write at once.
+  const start = Date.now()
+  const ops = []
+  for (const [peer, input, time] of [[a, 2, authorTime.alice], [b, 3, authorTime.bob]]) {
+    const op = await peer.submit({ authorTimeMs: start + time, updates: [{ topic: 'score', input }] })
     assert.equal((await op.materialized()).outcome, 'accepted')
+    ops.push(op)
   }
   const scores = () => Promise.all(peers.map(peer => peer.query('score', null)))
   console.log('Offline scores', await scores())
-  await reconcilePeerSessions(peers[0].session, peers[1].session)
-  assert.equal(peers[0].session.computeStateRoot(), peers[1].session.computeStateRoot())
+
+  // Deliver each device's signed operations to the other. Both replay them in the same order.
+  await reconcilePeerSessions(a.session, b.session)
+  assert.equal(a.session.computeStateRoot(), b.session.computeStateRoot())
   console.log('After exchange', await scores())
+
+  // Each device can look up its own operation again. Its outcome may have changed.
+  const outcome = async op => { const r = await op.materialized(); return r.rejectionCode ?? r.outcome }
+  console.log('Outcomes', await Promise.all(ops.map(outcome)))
 } finally {
   await Promise.all(peers.map(peer => peer.close()))
 }

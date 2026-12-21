@@ -21,7 +21,8 @@ export function reservationView(app) {
     const { events } = await view.readEvents({ topics: ['seats'] })
     const requests = events.filter(event => event.command === 'exec').map(event => ({
       id: event.opId, name: event.payload.arguments.statements[0].params[0],
-      time: event.authorTimeMs - start, outcome: event.reason ?? event.outcome,
+      // A rejection reason reads 'code: detail'; the table shows the code.
+      time: event.authorTimeMs - start, outcome: event.reason?.split(':')[0] ?? event.outcome,
     }))
     return { holder, waitlist: rows.map(row => row.name), requests, root: view.stateRoot }
   }, { signal: app.signal })

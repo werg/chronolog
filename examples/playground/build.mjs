@@ -1,6 +1,6 @@
 import { bundledNpmNotices } from '../../tools/lib/bundled-notices.mjs'
 import { build, context } from 'esbuild'
-import { copyFile, mkdir, readFile, writeFile } from 'node:fs/promises'
+import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import process from 'node:process'
@@ -8,6 +8,7 @@ import console from 'node:console'
 
 const root = resolve(import.meta.dirname, '../..'), output = join(root, 'artifacts/playground')
 const require = createRequire(join(root, 'packages/materializer/package.json'))
+await rm(join(output, 'chunks'), { recursive: true, force: true })
 await mkdir(output, { recursive: true })
 for (const file of ['index.html', 'style.css', 'app.mjs', 'article.html', 'starter.mjs', 'walkthrough.html']) await copyFile(join(import.meta.dirname, file), join(output, file))
 for (const file of ['reservations.mp4', 'transcript.txt']) {
@@ -27,7 +28,9 @@ for (const path of ['bench/ordered-replay.mjs', 'examples/local-log.mjs', 'examp
   await mkdir(resolve(target, '..'), { recursive: true })
   await copyFile(join(root, path), target)
 }
-const options = { absWorkingDir: root, metafile: true, entryPoints: [join(import.meta.dirname, 'peer.mjs')], outfile: join(output, 'peer.mjs'),
+// Splitting keeps lazily imported builtins (such as binaryen, ~10 MB) in chunks the page never fetches.
+const options = { absWorkingDir: root, metafile: true, entryPoints: [join(import.meta.dirname, 'peer.mjs')], outdir: output,
+  entryNames: '[name]', chunkNames: 'chunks/[name]-[hash]', outExtension: { '.js': '.mjs' }, splitting: true,
   bundle: true, platform: 'browser', format: 'esm', external: ['module'], minify: true }
 const server = process.argv.includes('--serve') ? await context(options) : null
 const { metafile } = server ? await server.rebuild() : await build(options)

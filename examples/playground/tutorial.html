@@ -1,19 +1,63 @@
-<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Write a two-peer reducer · Chronolog</title><link rel="stylesheet" href="style.css"></head><body><main class="reading">
-<header><strong>Chronolog</strong><nav><a href="./">Playground</a><a href="article.html">How it works</a></nav></header>
+<!doctype html><html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>Write a two-peer reducer · Chronolog</title><meta name="description" content="Give two offline peers a reducer, exchange their signed operations, and watch both replicas agree. Then change the rule, add a check, and reverse the order."><link rel="stylesheet" href="style.css"></head><body><main class="reading">
+<header><a class="brand" href="./">Chronolog</a><nav aria-label="Site"><a href="./">Playground</a><a href="article.html">How it works</a><a href="tutorial.html" aria-current="page">Tutorial</a><a href="walkthrough.html">Demo video</a><a href="https://github.com/werg/chronolog">GitHub</a></nav></header>
 <h1>Write a two-peer reducer</h1>
-<p>In about ten minutes you’ll give two offline peers a scoring rule, exchange signed operations, and change what those same inputs mean. Use Node.js 22.15 or newer and npm in a fresh directory.</p>
-<h2>Install the release candidate</h2>
-<p>The npm package includes the deterministic runtime, SQLite WASM, runnable examples and a source provenance record.</p>
+<p>In about ten minutes you’ll give two offline peers a rule, let both of them write, exchange their signed operations, and watch both replicas agree. Then you’ll change what the same inputs mean. You need Node.js 22.15 or newer and npm.</p>
+
+<h2>Run the starter</h2>
+<p>The npm package contains the deterministic runtime, SQLite compiled to WebAssembly, and runnable examples.</p>
 <pre><code>mkdir chronolog-score
 cd chronolog-score
 npm init -y
 npm install @chronolog/peer-session
-curl -fsSLo score.mjs https://werg.github.io/chronolog/starter.mjs
+curl -fsSLo score.mjs https://www.gabrielpickard.com/chronolog/starter.mjs
 node score.mjs</code></pre>
-<p>You can also <a href="starter.mjs" download="score.mjs">download score.mjs</a> in your browser. Open it in your editor. The reducer starts with zero. Alice submits 2 and Bob submits 3. The two in-memory devices exchange their signed facts, and the program checks that their state roots match.</p>
+<p>You can also <a href="starter.mjs" download="score.mjs">download score.mjs</a> in your browser. It prints:</p>
 <pre><code>Offline scores [ 2, 3 ]
-After exchange [ 5, 5 ]</code></pre>
-<h2>Make the rule yours</h2>
-<p>In <code>score.mjs</code>, replace <code>total + tx.payload</code> with <code>Math.max(total, tx.payload)</code>. Save it and run <code>node score.mjs</code> again. Both offline scores are still 2 and 3. Once the peers exchange requests both show 3, the highest submitted score. Each run creates a fresh log and binds your reducer to the score topic.</p>
+After exchange [ 5, 5 ]
+Outcomes [ 'accepted', 'accepted' ]</code></pre>
+<p>Alice writes 2 and Bob writes 3 while both are offline. Each device applies its own write at once. Then the two devices exchange their signed operations. Both replay the operations in the same order, reach the same total and compute the same state root.</p>
+
+<h2>What the program does</h2>
+<ol>
+<li><code>createLogIdentity()</code> makes a device’s signing and encryption keys. <code>createLog(host, …)</code> writes the log’s genesis. Alice creates it with one domain, <code>app</code>, holding one topic, <code>score</code>. <code>admitAs</code> lets Bob write.</li>
+<li><code>LogApplicationSession.open({ identity, genesis, host, store })</code> opens a replica. Each device has its own <code>MemoryBytesStore</code>. <code>LogService</code> is an in-memory stand-in for a service that stores and relays operations. The peers use it only to fetch the genesis and the reducer binding.</li>
+<li><code>app.cas.put</code> stores the reducer’s source in the log. <code>bindTopic</code> binds the topic to that code by its hash, so every replica runs exactly the same rule.</li>
+<li><code>setOnline(false)</code> takes a device offline. <code>submit({ authorTimeMs, updates })</code> signs an operation and applies it locally. <code>await op.materialized()</code> gives its local outcome.</li>
+<li><code>reconcilePeerSessions</code> sends each replica the signed operations it is missing. An app would send them over WebRTC or through a service. <code>query('score', null)</code> calls the reducer’s <code>query</code>, and <code>computeStateRoot()</code> hashes the whole state.</li>
+</ol>
+
+<h2>Change the rule</h2>
+<p>In <code>score.mjs</code>, replace <code>total + tx.payload</code> with <code>Math.max(total, tx.payload)</code>. Save it and run <code>node score.mjs</code> again.</p>
+<pre><code>Offline scores [ 2, 3 ]
+After exchange [ 3, 3 ]
+Outcomes [ 'accepted', 'accepted' ]</code></pre>
+<p>The offline scores are still 2 and 3. After the exchange both peers show 3, the highest score. Each run creates a fresh log and binds the reducer you wrote.</p>
+
+<h2>Check before you write</h2>
+<p>A reducer can refuse an operation. Replace the <code>reduce</code> line with a rule that keeps the total at 4 or less:</p>
+<pre><code>  reduce(total, tx) {
+    if (total + tx.payload &gt; 4) return { ok: false, code: 'over_limit' }
+    return { ok: true, state: total + tx.payload }
+  },</code></pre>
+<pre><code>Offline scores [ 2, 3 ]
+After exchange [ 2, 2 ]
+Outcomes [ 'accepted', 'over_limit' ]</code></pre>
+<p>Offline, both writes were accepted because each device started from 0. After the exchange both replicas replay Alice’s operation first, because it has the earlier author time. Bob’s 3 would raise the total to 5, so the reducer rejects it on both replicas. Bob’s device sees this when it reads the outcome of his operation again. The rule is ordinary sequential code. You don’t have to redesign it as a commutative data type.</p>
+
+<h2>Reverse the order</h2>
+<p>Keep the check and swap the author times: <code>const authorTime = { alice: 20, bob: 10 }</code>.</p>
+<pre><code>Offline scores [ 2, 3 ]
+After exchange [ 3, 3 ]
+Outcomes [ 'over_limit', 'accepted' ]</code></pre>
+<p>Now Bob’s operation comes first and Alice’s is rejected. Replicas order operations by signed author time, then by operation ID. Authors choose their own timestamps, so a local result is provisional. Before an irreversible action, such as printing a ticket, wait for <code>await op.finalized()</code>. It resolves once the log’s finality signers have settled that part of history.</p>
+
 <details><summary>Read the complete program</summary><pre><code><!-- STARTER --></code></pre></details>
-<footer><a href="./">Try the SQLite experiment</a></footer></main></body></html>
+
+<h2>Next steps</h2>
+<ul>
+<li>The <a href="./">playground</a> runs the same idea with two SQLite replicas in your browser.</li>
+<li><a href="article.html">How it works</a> explains the ordering, the replay cost and what author time means.</li>
+<li>The package ships more examples. Run <code>node node_modules/@chronolog/peer-session/examples/admission-trace.mjs</code> to see a reservation settle under a finality signer.</li>
+<li><a href="https://github.com/werg/chronolog/blob/main/docs/GETTING_STARTED.md">Getting started</a> and the <a href="https://github.com/werg/chronolog/blob/main/packages/peer-session/README.md">session API</a> cover durable stores, peers and named commands.</li>
+</ul>
+<footer><a href="./">Try the SQLite playground</a></footer></main></body></html>
