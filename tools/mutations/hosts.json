@@ -446,5 +446,13 @@
     "replace": "minWriteEpoch !== undefined && stored.epoch < 0 && !triedStoredEnvelopes.has(item)",
     "suite": "packages/peer-session/src/log-session-robustness.test.ts",
     "test": "sends a write sealed before a rotation as its stored bytes once: held, it settles; not held, it is sealed again under the new epoch; the service holds each once"
+  },
+  {
+    "id": "hosts-native-ipc-socket-path-unchecked",
+    "source": "packages/peer-session/src/native-supervisor.ts",
+    "find": "  checkSocketPath(options.socketPath)\n",
+    "replace": "",
+    "suite": "packages/peer-session/src/native-supervisor.test.ts",
+    "test": "refuses a socket path the platform cannot bind, in plain words, before touching it"
   }
 ]

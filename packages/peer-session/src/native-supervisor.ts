@@ -110,6 +110,18 @@ function wrapLengthPrefixedSocket(socket: Socket, maxFrameBytes = 16 * 1024 * 10
   }
 }
 
+/** The longest Unix socket path the platform's `sun_path` holds (its size less the closing NUL). */
+export const UNIX_SOCKET_PATH_MAX = process.platform === 'linux' ? 107 : 103
+
+/** Refuses, in plain words, a Unix socket path the platform cannot bind (macOS says only EINVAL). */
+function checkSocketPath(socketPath: string): void {
+  if (socketPath.startsWith('\\\\.\\pipe\\')) return
+  const bytes = Buffer.byteLength(socketPath)
+  if (bytes > UNIX_SOCKET_PATH_MAX) throw Object.assign(new Error(
+    `The IPC socket path is ${bytes} bytes; this platform allows ${UNIX_SOCKET_PATH_MAX}. Use a shorter state directory: ${socketPath}`,
+  ), { code: 'IPC_PATH_TOO_LONG' })
+}
+
 /**
  * Start a length-prefixed local IPC server over a Unix domain socket or Windows named pipe.
  * Requires the caller's held `ExclusiveSqliteFence`: only the fence holder may replace a stale
@@ -123,6 +135,7 @@ export async function startNativeIpcServer(options: {
   readonly onConnection: (conn: NativeIpcConnection) => void
 }): Promise<{ readonly socketPath: string; close(): Promise<void> }> {
   if (!options.fence.held) throw Object.assign(new Error('startNativeIpcServer requires a held owner fence'), { code: 'OWNER_FENCE_NOT_HELD' })
+  checkSocketPath(options.socketPath)
   const isPipe = options.socketPath.startsWith('\\\\.\\pipe\\')
   if (!isPipe) {
     ensurePrivateDirectory(dirname(options.socketPath))
@@ -157,6 +170,7 @@ export async function startNativeIpcServer(options: {
 
 /** Connect to a local length-prefixed IPC server. */
 export async function connectNativeIpc(socketPath: string, maxFrameBytes?: number): Promise<NativeIpcConnection> {
+  checkSocketPath(socketPath)
   const socket = await new Promise<Socket>((resolve, reject) => {
     const s = connect(socketPath, () => { s.off('error', reject); resolve(s) })
     s.once('error', reject)

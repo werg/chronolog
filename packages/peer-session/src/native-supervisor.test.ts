@@ -5,12 +5,15 @@ import { ownedTempDir } from '../../../tools/lib/owned-temp.mjs'
 import { basename, join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { connectNativeIpc, openExclusiveSqliteFence, startNativeIpcServer, type ExclusiveSqliteFence } from './native-supervisor.js'
+import { connectNativeIpc, openExclusiveSqliteFence, startNativeIpcServer, UNIX_SOCKET_PATH_MAX, type ExclusiveSqliteFence } from './native-supervisor.js'
 
 let dir: string
 const socketIn = (directory: string): string => process.platform === 'win32'
   ? `\\\\.\\pipe\\${basename(directory)}` : join(directory, 'ipc.sock')
-beforeEach(() => { dir = ownedTempDir('chronolog-native-sup-') })
+// A Unix socket path fits in sun_path (103 bytes on macOS): a contained run's TMPDIR nests deep
+// (macOS: /var/folders/…/T/chronolog-vitest-…/), so the sockets' directory is a short owned one
+const shortRoot = process.platform === 'win32' ? {} : { root: '/tmp' }
+beforeEach(() => { dir = ownedTempDir('cns-', shortRoot) })
 afterEach(() => { rmSync(dir, { recursive: true, force: true }) })
 
 /** Hold the fence from a separate OS process, like a second agent on the same state directory. */
@@ -116,6 +119,22 @@ describe('native supervisor IPC', () => {
       client.close()
     } finally {
       await new Promise<void>(resolve => live.close(() => resolve()))
+    }
+  })
+
+  it.skipIf(process.platform === 'win32')('refuses a socket path the platform cannot bind, in plain words, before touching it', async () => {
+    const fence = openExclusiveSqliteFence(join(dir, 'owner.sqlite'))
+    try {
+      const fits = join(dir, 's'.repeat(UNIX_SOCKET_PATH_MAX - dir.length - 1))
+      const tooLong = fits + 'x'
+      await expect(startNativeIpcServer({ socketPath: tooLong, fence, onConnection: () => {} }))
+        .rejects.toMatchObject({ code: 'IPC_PATH_TOO_LONG', message: expect.stringContaining(`allows ${UNIX_SOCKET_PATH_MAX}`) })
+      await expect(connectNativeIpc(tooLong)).rejects.toMatchObject({ code: 'IPC_PATH_TOO_LONG' })
+      expect(existsSync(tooLong)).toBe(false)
+      const server = await startNativeIpcServer({ socketPath: fits, fence, onConnection: conn => conn.close() })
+      await server.close()
+    } finally {
+      fence.close()
     }
   })
 
