@@ -33,6 +33,8 @@ export default defineConfig({
   plugins: [signatureTrace()],
   test: {
     allowOnly: false,
+    // Temporary files of the run, its workers and the tools they start go with the run
+    globalSetup: ['./tools/lib/vitest-owned-tmp.ts'],
     include: ['bench/checks/*.check.ts'],
     testTimeout: 600_000,
     hookTimeout: 120_000,

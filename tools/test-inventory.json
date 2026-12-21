@@ -406,6 +406,7 @@
   "test/admission-trace-fixture.test.ts": 1,
   "tools/check-conflict-markers.test.ts": 3,
   "tools/lib/log-signal-sockets.test.ts": 1,
+  "tools/lib/owned-temp.test.ts": 10,
   "tools/lib/wait-for.test.ts": 2,
   "tools/verify-crypto.test.ts": 16
 }
