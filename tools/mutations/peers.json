@@ -888,6 +888,14 @@
     "test": "a banned key sends no signals on a page anyone may write: the relay refuses it, its own device stops, and a member's device drops its presence"
   },
   {
+    "id": "peers-relay-public-watch-needs-standing",
+    "source": "packages/peer-session/src/log-service-runtime.ts",
+    "find": "    if (action === 'signal_poll') return true\n",
+    "replace": "",
+    "suite": "packages/verify/src/log-guest-signals.test.ts",
+    "test": "public guest signal writes, but not watches, follow policy changes made over HTTP, on the relay and on a cold one, without granting membership; a guest that never signed in stays refused where only signed-in guests write"
+  },
+  {
     "id": "peers-guest-signal-anyone-before-ban",
     "source": "packages/peer-session/src/datalog-authority.ts",
     "find": "  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false\n  if (opensWrites(regs, ANYONE)) return true\n",
