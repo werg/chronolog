@@ -93,8 +93,8 @@ export function inventory(directory = join(root, 'tools/mutations')) {
         : ((/^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.ts$/u.test(source) ||
             source === 'packages/materializer/src/std-programs.generated.ts') &&
           /^packages\/[\w-]+\/src\/(?:[\w-]+\/)*[\w-]+\.test\.ts$/u.test(suite)) ||
-          // The repository's own checks (tools/*.mjs) against their vitest suites
-          (/^tools\/[\w-]+\.mjs$/u.test(source) && /^tools\/[\w-]+\.test\.ts$/u.test(suite))
+          // The repository's own checks and helpers (tools/**/*.mjs) against their vitest suites
+          (/^tools\/(?:[\w-]+\/)*[\w-]+\.mjs$/u.test(source) && /^tools\/(?:[\w-]+\/)*[\w-]+\.test\.ts$/u.test(suite))
       if (!validTarget || !/^[a-z][a-z0-9-]+$/u.test(id) || !id.startsWith(group + '-') || ids.has(id) ||
           typeof test !== 'string' || !test.trim() || typeof find !== 'string' || typeof replace !== 'string') {
         throw new Error('Invalid or duplicate mutation in ' + name + ': ' + id)
