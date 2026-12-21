@@ -14,5 +14,29 @@
     "replace": "const MARKER = /^(?:<<<<<<< |=======$)/u",
     "suite": "tools/check-conflict-markers.test.ts",
     "test": "refuses a conflict hunk in code and in Markdown, and a bare separator outside Markdown"
+  },
+  {
+    "id": "tools-owned-temp-guard-tmp-literal",
+    "source": "tools/check-owned-temp.mjs",
+    "find": "const TEMP_ROOT = /tmpdir|TMPDIR|['\"`]\\/tmp(?:\\/|['\"`])/u",
+    "replace": "const TEMP_ROOT = /tmpdir|TMPDIR/u",
+    "suite": "tools/check-owned-temp.test.ts",
+    "test": "refuses mkdtemp and mkdtempSync in the temp dir however it is named"
+  },
+  {
+    "id": "tools-owned-temp-guard-sync-call",
+    "source": "tools/check-owned-temp.mjs",
+    "find": "const CALL = /\\bmkdtemp(?:Sync)?\\s*\\(/gu",
+    "replace": "const CALL = /\\bmkdtemp\\s*\\(/gu",
+    "suite": "tools/check-owned-temp.test.ts",
+    "test": "refuses mkdtemp and mkdtempSync in the temp dir however it is named"
+  },
+  {
+    "id": "tools-owned-temp-sweeps-live-pid",
+    "source": "tools/lib/owned-temp.mjs",
+    "find": "    if (pid === process.pid || pidAlive(pid)) continue\n",
+    "replace": "    if (pid === process.pid) continue\n",
+    "suite": "tools/lib/owned-temp.test.ts",
+    "test": "sweeps dead pids' directories of its prefix and leaves live pids' and other names alone"
   }
 ]
