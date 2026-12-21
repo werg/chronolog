@@ -199,7 +199,14 @@ Implemented:
   authority certificate accepted, so no fact that revokes an attester can be left out.
 - `observations.attest(name)` posts a member's attestation in the outbox, and
   `share(name, { evidence: 'attested' })` collects the attestations of the statement this device
-  states.
+  states. The outbox takes a signature from any key that may write it, and the verifier refuses the
+  whole set for one signer who may not attest, so a writer outside the domain's read holders could
+  keep a quorum of members from ever being delivered. `share` therefore keeps only the attestations
+  whose signer `holdersAt` lists at the statement's cut (the latest authority time: the statement
+  names no finality certificate), through the same function the verifier's caller uses
+  (`attestersAt`), each signer once and no more than the declared quorum. Short of the quorum, the
+  verifier says `quorum_not_met`, not `ineligible_signer`. The verifier itself stays as strict: a
+  certificate that includes an ineligible signer is refused whole.
 
 The receiver verifies a handful of ML-DSA signatures in milliseconds and shows "attested by 2 of
 5 members". It trusts that quorum, and nothing else. A page whose owner controls membership could

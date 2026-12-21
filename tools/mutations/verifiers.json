@@ -246,5 +246,13 @@
     "replace": "else if (vote === 'veto') vetoes += Math.min(1, signerWeight(seg, i))",
     "suite": "packages/verify/src/finality-differential.test.ts",
     "test": "agree decision for decision and byte for byte on the verifier state"
+  },
+  {
+    "id": "verifiers-share-attested-keeps-ineligible-signer",
+    "source": "packages/peer-session/src/log-observations.ts",
+    "find": "        if (!eligible.has(a.key) || taken.has(a.key)) continue\n",
+    "replace": "        if (taken.has(a.key)) continue\n",
+    "suite": "packages/peer-session/src/log-observations.test.ts",
+    "test": "k members and one non-member attest: the certificate lists the members only, verified attested"
   }
 ]

@@ -869,6 +869,19 @@ export function holdersAt(view: LogAuthorityView, genesis: DomainLogGenesis, cap
   return { principals, unbounded: label === 'public' ? ['@anyone'] : [] }
 }
 
+/**
+ * The device keys (hex, sorted) that may attest a statement of `domain` at `at`: `holdersAt` over
+ * the authority facts a certificate carries (`authority`, in the authored order it lists them). The
+ * verifier's caller and whoever assembles a certificate (`share(name, { evidence: 'attested' })`)
+ * both ask this, so an assembled set holds no signer the verifier would refuse (it refuses the
+ * whole set for one: `ineligible_signer`).
+ */
+export function attestersAt(genesis: DomainLogGenesis, authority: readonly SignedFact[], domain: string, at: number): readonly string[] {
+  const view = new LogAuthorityView(genesis)
+  view.ingest(authority)
+  return holdersAt(view, genesis, 'read', domain, at).principals
+}
+
 /** What members attest: the export's program over exactly these fact ids of the domain, and its result. */
 export interface PageAttestationStatement {
   readonly format: 'chronolog-page-attestation/v1'
@@ -1010,10 +1023,8 @@ export async function verifyPageObservation(packet: PageObservationPacket, optio
     if (consent?.quorum === undefined) throw new Error('PAGE_OBSERVATION_ATTESTATION_UNDECLARED')
     const authority = await readAuthorityManifest(cas, certificate, genesis)
     const finality = certificate.page.finality === undefined ? null : await checkFinality(cas, certificate.page.genesisRef, certificate.page.domain, certificate.page.finality, s.coverage, authority)
-    const view = new LogAuthorityView(genesis)
-    view.ingest(authority)
     // Only enumerated holders attest: an unbounded subject (`@anyone`) admits no one by itself
-    const eligible = holdersAt(view, genesis, 'read', certificate.page.domain, finality?.cut ?? Number.MAX_SAFE_INTEGER).principals.map(p => hexToBytes(p))
+    const eligible = attestersAt(genesis, authority, certificate.page.domain, finality?.cut ?? Number.MAX_SAFE_INTEGER).map(p => hexToBytes(p))
     await verifyAttestationQuorum({ statement, k: consent.quorum, eligible, attestations: await readAttestations(cas, certificate) },
       options.attestWasm === undefined ? {} : { wasm: options.attestWasm })
     verdict = { id, source: certificate.source, domain: certificate.page.domain, projection: certificate.projection, result: certificate.result,

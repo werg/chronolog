@@ -58,7 +58,7 @@ async function page(service: LogService, options: { readonly private?: boolean }
     return app
   }
   const ownerStore = new MemoryBytesStore()
-  return { genesis, ownerIdentity: owner, ownerStore, open, owner: await open(owner, ownerStore), voter: await open(voter) }
+  return { genesis, ownerIdentity: owner, voterIdentity: voter, ownerStore, open, owner: await open(owner, ownerStore), voter: await open(voter) }
 }
 
 async function vote(app: LogApplicationSession, choice: string) {
@@ -449,5 +449,122 @@ describe('page-sequence results attested by members (Tier A)', () => {
     expect(follower.rejected.size).toBe(0)
     expect(await target.owner.observations.get('poll')).toMatchObject({ status: 'verified', evidence: 'attested', certificate: sent.certificate, result: { value: { yes: 1, no: 1 } } })
     await follower.stop()
+  }, 240_000)
+})
+
+describe('a non-member\'s attestation does not keep the members\' from being delivered (Tier A)', () => {
+  // Keys are 3904 hex characters: compare and print their first 16
+  const tag = (hex: string) => hex.slice(0, 16)
+  const hexOf = (bytes: Uint8Array) => Buffer.from(bytes).toString('hex')
+  const certificateOf = (packet: PageObservationPacket) => packet.certificate as PageAttestedCertificate
+  const content = (packet: PageObservationPacket, ref: string) => decodeCasNode(packet.nodes.find(n => `cas:sha256-${n.hash}` === ref)!.bytes).bytes
+  const statementOf = (packet: PageObservationPacket) => content(packet, certificateOf(packet).page.statementRef)
+  const signersOf = (packet: PageObservationPacket) =>
+    (decodeKernelCbor(content(packet, certificateOf(packet).page.attestationsRef)) as { key: Uint8Array }[]).map(a => tag(hexOf(a.key)))
+
+  /**
+   * A secret poll of two members (the owner and a voter) whose log declares `quorum`, and a key that
+   * may write the outbox but is no member: it reads nothing of the poll. It sorts before both
+   * members, so a certificate that took its signers in order would take it first.
+   */
+  async function pollWithOutsider(quorum: number) {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const source = await page(service, { private: true })
+    await vote(source.owner, 'yes')
+    await vote(source.voter, 'no')
+    await source.voter.sync()
+    await source.owner.sync()
+    for (const app of [source.owner, source.voter]) await app.observations.defineExport({ name: 'tally', domain: 'poll', projection: SEQUENCE })
+    await source.owner.outbox.install('outbox')
+    await source.owner.observations.consent('tally', '*', { quorum })
+    const members = [source.ownerIdentity.publicKeyHex, source.voterIdentity.publicKeyHex].sort()
+    let outsider = createLogIdentity()
+    while (outsider.publicKeyHex >= members[0]!) outsider = createLogIdentity()
+    // A member of the page that may write but not read: the outbox takes its signature, the poll's key group is not its
+    await source.owner.defineRole('poster', { label: 'Poster', caps: ['write'] })
+    await source.owner.admitMember({ principalHex: outsider.publicKeyHex, role: 'poster' })
+    const stranger = await LogApplicationSession.open({ genesis: source.genesis, identity: outsider, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+    opened.push(stranger)
+    await stranger.sync()
+    const attest = async (app: LogApplicationSession) => {
+      await app.sync()
+      const digest = await app.observations.attest('tally')
+      await source.owner.sync()
+      return digest
+    }
+    /** What any writer of the outbox can do once the statement is public: sign it and post the signature. */
+    const outsiderAttests = async (statement: Uint8Array, digest: string) => {
+      const signature = signMLDSA65Sync(outsider.signingSeed, attestationMessage(statement))
+      const op = await stranger.submit({ updates: [{ topic: PAGE_OUTBOX_TOPIC, command: 'attest', input: { name: 'tally', statement: digest, signature: Buffer.from(signature).toString('base64') } }] })
+      expect((await op.materialized()).outcome).toBe('accepted')
+      await stranger.sync()
+      await source.owner.sync()
+      return signature
+    }
+    return { source, members, outsider, attest, outsiderAttests }
+  }
+
+  it('k members and one non-member attest: the certificate lists the members only, verified attested', async () => {
+    const { source, members, outsider, attest, outsiderAttests } = await pollWithOutsider(2)
+    const digest = await attest(source.owner)
+    // The statement is public in any packet: the outsider signs it, then the second member attests
+    await outsiderAttests(statementOf(await source.owner.observations.share('tally', { evidence: 'attested' })), digest)
+    expect(await attest(source.voter)).toBe(digest)
+    // The outbox holds all three signatures, the outsider's first
+    const posted = await source.owner.query<{ key: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
+    expect(posted.map(a => tag(a.key))).toEqual([outsider.publicKeyHex, ...members].map(tag))
+
+    const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
+    expect(signersOf(packet)).toEqual(members.map(tag))
+    const verdict = await verifyPageObservation(decodePageObservationPacket(encodePageObservationPacket(packet)))
+    expect(verdict).toMatchObject({ evidence: 'attested', result: { present: true, value: { yes: 1, no: 1 } }, consent: { quorum: 2 } })
+    // It is delivered, not refused for the outsider's signature
+    expect(await source.owner.outbox.send('tally', '*', { evidence: 'attested' })).toMatchObject({ certificate: expect.stringMatching(/^cas:sha256-/u) })
+
+    // No more signers than the log's quorum asks are carried
+    await source.owner.observations.consent('tally', '*', { quorum: 1 })
+    const one = await source.owner.observations.share('tally', { evidence: 'attested' })
+    expect(signersOf(one)).toEqual([tag(members[0]!)])
+    expect(await verifyPageObservation(one)).toMatchObject({ evidence: 'attested', consent: { quorum: 1 } })
+  }, 240_000)
+
+  it('k-1 members and one non-member attest: the quorum is not met, and the outsider is not the reason', async () => {
+    const { source, outsider, attest, outsiderAttests } = await pollWithOutsider(2)
+    const digest = await attest(source.owner)
+    await outsiderAttests(statementOf(await source.owner.observations.share('tally', { evidence: 'attested' })), digest)
+    const posted = await source.owner.query<{ key: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
+    expect(posted.map(a => tag(a.key))).toEqual([outsider.publicKeyHex, source.ownerIdentity.publicKeyHex].sort().map(tag))
+
+    const packet = await source.owner.observations.share('tally', { evidence: 'attested' })
+    expect(signersOf(packet)).toEqual([tag(source.ownerIdentity.publicKeyHex)])
+    await expect(verifyPageObservation(packet)).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
+    await expect(source.owner.outbox.send('tally', '*', { evidence: 'attested' })).rejects.toThrow('ATTEST_QUORUM_REFUSED:quorum_not_met')
+    // The second member completes the quorum: the outsider's signature changes nothing
+    await attest(source.voter)
+    expect(await verifyPageObservation(await source.owner.observations.share('tally', { evidence: 'attested' }))).toMatchObject({ evidence: 'attested', consent: { quorum: 2 } })
+  }, 240_000)
+
+  it('a hand-built certificate that includes the non-member is still refused, though k members attested', async () => {
+    const { source, members, outsider, attest, outsiderAttests } = await pollWithOutsider(2)
+    const digest = await attest(source.owner)
+    const outsiderSignature = await outsiderAttests(statementOf(await source.owner.observations.share('tally', { evidence: 'attested' })), digest)
+    await attest(source.voter)
+    // The members' own signatures, as the outbox holds them
+    const posted = await source.owner.query<{ key: string; signature: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: 'tally', statement: digest })
+    const signed = posted.filter(a => members.includes(a.key)).map(a => ({ key: Buffer.from(a.key, 'hex'), signature: Buffer.from(a.signature, 'base64') }))
+    expect(signed).toHaveLength(2)
+
+    // A certificate around them, whose attestations are replaced by a hand-built set
+    const base = await source.owner.observations.share('tally', { evidence: 'attested' })
+    const certificate = certificateOf(base)
+    const withAttestations = (attestations: { key: Uint8Array; signature: Uint8Array }[]): PageObservationPacket => {
+      const bytes = encodeKernelCbor(attestations)
+      const hash = computeCasHash(bytes, [])
+      return { certificate: { ...certificate, page: { ...certificate.page, attestationsRef: `cas:sha256-${hash}` } }, nodes: [...base.nodes, { hash, bytes: encodeCasNode(bytes, []) }] }
+    }
+    // The members alone are enough; the same set with the outsider's signature added is refused whole
+    expect(await verifyPageObservation(withAttestations(signed))).toMatchObject({ evidence: 'attested', consent: { quorum: 2 } })
+    await expect(verifyPageObservation(withAttestations([...signed, { key: outsider.publicKey, signature: outsiderSignature }]))).rejects.toThrow('ATTEST_QUORUM_REFUSED:ineligible_signer')
+    await expect(verifyPageObservation(withAttestations([{ key: outsider.publicKey, signature: outsiderSignature }, ...signed]))).rejects.toThrow('ATTEST_QUORUM_REFUSED:ineligible_signer')
   }, 240_000)
 })

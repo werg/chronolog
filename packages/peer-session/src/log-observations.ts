@@ -300,7 +300,10 @@ export class PageObservations {
    * `PAGE_OBSERVATION_REPLAY_REFUSED`, before a fact is read.
    */
   async share(name: string, options: {
-    /** `attested`: members' attestations of the statement this device states (`attest`), as many as the consent's quorum asks. */
+    /**
+     * `attested`: the attestations of the statement this device states (`attest`) by keys that may attest (`attestersAt`: any other
+     * writer of the outbox is left out), as many as the consent's quorum asks.
+     */
     readonly evidence?: 'replay' | 'proof' | 'attested'
     /**
      * A `page-sequence` replay complete through the domain's final cut: it covers exactly the facts
@@ -324,8 +327,21 @@ export class PageObservations {
       if (consent === undefined) throw new Error('PAGE_OBSERVATION_ATTESTATION_UNDECLARED')
       const statement = await this.#statement(name)
       const listed = await this.#host.query<readonly { key: string; signature: string }[]>(PAGE_OUTBOX_TOPIC, { attestations: name, statement: bytesToHex(sha256Sync(statement)) })
-      return lib.createPageAttestedObservation({ genesis: this.#host.genesis, statement, consent, authority: this.#host.session.heldFacts(AUTHORITY_DOMAIN) ?? [],
-        attestations: (listed ?? []).map(a => ({ key: hexToBytes(a.key), signature: base64ToBytes(a.signature) })) })
+      const authority = lib.authoredOrder(this.#host.session.heldFacts(AUTHORITY_DOMAIN) ?? [])
+      // Any writer of the outbox may sign a public statement, but the quorum verifier refuses the whole set for one signer who may not
+      // attest (`ineligible_signer`): the set holds only the keys the verifier's caller admits (the statement names no finality
+      // certificate, so at the latest authority time), each once, and no more than the quorum asks. Short of it, the verifier says so.
+      const eligible = new Set(lib.attestersAt(this.#host.genesis, authority, entry.domain, Number.MAX_SAFE_INTEGER))
+      const needed = (await this.consentOf(name))?.quorum ?? Number.POSITIVE_INFINITY
+      const attestations: { key: Uint8Array; signature: Uint8Array }[] = []
+      const taken = new Set<string>()
+      for (const a of listed ?? []) {
+        if (attestations.length >= needed) break
+        if (!eligible.has(a.key) || taken.has(a.key)) continue
+        taken.add(a.key)
+        attestations.push({ key: hexToBytes(a.key), signature: base64ToBytes(a.signature) })
+      }
+      return lib.createPageAttestedObservation({ genesis: this.#host.genesis, statement, consent, authority, attestations })
     }
     if (entry.projection.kind === 'page-sequence') {
       const proved = await this.#host.store.get(keyOf(this.#host.logId, `proof/${name}`))
