@@ -7,7 +7,7 @@ The tutorial needs only `@chronolog/peer-session`. The session archive bundles t
 The published Pages archive has SHA-256 `85f18aa9fcf906474c7196a4da17800ac67edaebbfa630eada98a9533add3482`. Download and verify the bytes before publishing:
 
 ```sh
-curl -fLO https://werg.github.io/chronolog/downloads/chronolog-peer-session-fc33752e.tgz
+curl -fLO https://www.gabrielpickard.com/chronolog/downloads/chronolog-peer-session-fc33752e.tgz
 echo '85f18aa9fcf906474c7196a4da17800ac67edaebbfa630eada98a9533add3482  chronolog-peer-session-fc33752e.tgz' | sha256sum -c -
 npm publish --dry-run ./chronolog-peer-session-fc33752e.tgz --access public --tag next
 ```
@@ -37,4 +37,4 @@ The public site is served from the root of the dedicated `gh-pages` branch. Gene
 
 In a fresh worktree of the current remote Pages branch, copy the contents of `artifacts/playground/` into the root and retain `.nojekyll` and versioned files under `downloads/`. Inspect the staged paths and fast-forward the Pages branch. Keep each download immutable. The initial download is the clean peer-session archive from source `fc33752ed861426f156f10765b92053f03ade035`. After deploying, open the live page, test delivery both ways, and run the tutorial against its public archive URL.
 
-The browser matrix also runs against a deployed project subpath with `CHRONOLOG_PLAYGROUND_URL=https://werg.github.io/chronolog/ pnpm demo:test`. It covers both timestamp winners and delivery orders, policy switching before and after delivery, identical operation IDs, equal timestamps, reset, and a narrow viewport.
+The browser matrix also runs against a deployed project subpath with `CHRONOLOG_PLAYGROUND_URL=https://www.gabrielpickard.com/chronolog/ pnpm demo:test`. It covers both timestamp winners and delivery orders, policy switching before and after delivery, identical operation IDs, equal timestamps, reset, and a narrow viewport.

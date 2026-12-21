@@ -8,7 +8,7 @@ npm install @chronolog/peer-session
 node node_modules/@chronolog/peer-session/examples/reducer.mjs
 ```
 
-Expect `Counter: 3`. [Browser playground](https://werg.github.io/chronolog/) · [Write your own reducer](https://werg.github.io/chronolog/tutorial.html)
+Expect `Counter: 3`. [Browser playground](https://www.gabrielpickard.com/chronolog/) · [Write your own reducer](https://www.gabrielpickard.com/chronolog/tutorial.html)
 
 The remaining commands run from a source checkout after `pnpm install --frozen-lockfile`.
 
