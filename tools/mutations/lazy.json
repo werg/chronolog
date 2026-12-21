@@ -1166,5 +1166,29 @@
     "replace": "          reach(decodeCasNode(plain).links, next)\n",
     "suite": "packages/records/src/cas-export-own.test.ts",
     "test": "exports every node a root reaches once, as stored, with no SHA-256 or CBOR decode, and the copy imports verified"
+  },
+  {
+    "id": "lazy-transfer-budget-counts-declared",
+    "source": "packages/records/src/cas.ts",
+    "find": "      if (plain === null) continue\n      budget.inflated += plain.byteLength\n",
+    "replace": "      budget.inflated += compressedCasBodyPlainLength(items[window[i]!]!.body) ?? 0\n      if (plain === null) continue\n",
+    "suite": "packages/records/src/cas-transfer-inflate.test.ts",
+    "test": "counts the bytes inflated: a corrupt frame that claims a large length counts nothing"
+  },
+  {
+    "id": "lazy-transfer-inflates-past-budget-at-once",
+    "source": "packages/records/src/cas.ts",
+    "find": "      if (window.length > 0 && budget.inflated + reserved + declared > max) break\n",
+    "replace": "",
+    "suite": "packages/records/src/cas-transfer-inflate.test.ts",
+    "test": "throws once what it inflated passes the budget, and inflates no further than the budget allows at once"
+  },
+  {
+    "id": "lazy-cache-holds-node-twice",
+    "source": "packages/records/src/cas.ts",
+    "find": "partitions: new Set([partition]), size: encoded.byteLength }",
+    "replace": "partitions: new Set([partition]), size: 2 * encoded.byteLength }",
+    "suite": "packages/records/src/cas-transfer-inflate.test.ts",
+    "test": "is inflated once, to be checked, and loaded from those bytes"
   }
 ]

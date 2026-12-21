@@ -1,4 +1,5 @@
 import { deflateSync, inflateSync } from 'fflate'
+import { perfCount } from '@chronolog/canonical'
 
 type NativeZlib = {
   deflateRawSync(buf: Uint8Array, options?: { readonly level?: number }): Uint8Array
@@ -182,6 +183,7 @@ export function decodeCasBody(body: Uint8Array, maxPlainBytes: number): Uint8Arr
   const declared = declaredPlainLength(body, maxPlainBytes)
   // One spare byte: a stream that inflates past its declared length fills it and is rejected,
   // where an exact-size buffer would silently truncate.
+  countInflate(declared)
   let plain: Uint8Array
   try {
     if (nativeZlib !== null) {
@@ -210,8 +212,15 @@ export function decodeCasBody(body: Uint8Array, maxPlainBytes: number): Uint8Arr
 export async function decodeCasBodyAsync(body: Uint8Array, maxPlainBytes: number): Promise<Uint8Array> {
   if (nativeZlib !== null || !nativeInflateStream || (body.byteLength > 0 && body[0] === 0x82)) return decodeCasBody(body, maxPlainBytes)
   const declared = declaredPlainLength(body, maxPlainBytes)
+  countInflate(declared)
   const plain = await inflateRawStream(body.subarray(HEADER_BYTES), declared + 1)
   return plain === null ? decodeCasBody(body, maxPlainBytes) : checkedPlain(plain, declared)
+}
+
+/** Each CAS body inflate (`cas.inflate`, and the plain bytes it declares, `cas.inflate.bytes`): what a node costs to read from a compressed body. */
+function countInflate(declared: number): void {
+  perfCount('cas.inflate')
+  perfCount('cas.inflate.bytes', declared)
 }
 
 /** The plain length a compressed body declares, within bounds, or `CAS_BODY_INVALID`. */

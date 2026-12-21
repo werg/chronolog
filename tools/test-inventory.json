@@ -259,6 +259,7 @@
   "packages/records/src/cas-retention-integration.test.ts": 13,
   "packages/records/src/cas-retention-io.test.ts": 6,
   "packages/records/src/cas-retention.test.ts": 12,
+  "packages/records/src/cas-transfer-inflate.test.ts": 3,
   "packages/records/src/cas-verification.test.ts": 14,
   "packages/records/src/cas.test.ts": 12,
   "packages/records/src/git-source.test.ts": 2,

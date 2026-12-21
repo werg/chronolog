@@ -16,7 +16,7 @@ import {
 import { deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from './bytes-store.js'
 import { CasRetention, casRetentionOwner, type CasRetentionRevision, type CasRetentionUpdate, type CasRetentionNode } from './cas-retention.js'
 import { decodePrivateCasEnvelope, encodePrivateCasEnvelope } from './private-cas-envelope.js'
-import { CAS_COMPRESSED_MAX_PLAIN_BYTES, CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
+import { CAS_COMPRESSION_MIN_BYTES, CAS_TRANSFER_MAX_INFLATED_BYTES, compressedCasBodyPlainLength, decodeCasBody, decodeCasBodyAsync, encodeCasBody, isCompressedCasBody, type CasCompression } from './cas-body-encoding.js'
 
 export type CasPartition = 'public' | 'private'
 
@@ -109,11 +109,12 @@ export const DEFAULT_CAS_MAX_CHUNK_BYTES = 4 * 1024 * 1024
 interface CacheEntry {
   readonly hash: string
   readonly encoded: Uint8Array
+  /** A view of `encoded` (`casNodeView`), made on first read: it holds no bytes of its own. */
   node: CasNode | null
   canonical: boolean
   readonly partitions: Set<CasPartition>
-  /** Bytes this entry holds (encoded, plus the decoded copy once decoded). */
-  size: number
+  /** Bytes this entry holds: its encoding, which its node views. */
+  readonly size: number
 }
 
 const HEX32 = /^[0-9a-f]{64}$/u
@@ -229,6 +230,20 @@ export function decodeCasNode(encoded: Uint8Array): CasNode {
  * CAS_NODE_INVALID when the framing is not a node's.
  */
 export function trustedCasNodeLinks(encoded: Uint8Array): string[] {
+  return casNodeFrame(encoded).links
+}
+
+/**
+ * The node a canonical CAS node encoding holds, read from its framing alone (`trustedCasNodeLinks`),
+ * whose data is a view of `encoded`: for bytes a store already checked against their hash.
+ */
+function casNodeView(encoded: Uint8Array): CasNode {
+  const { data, end, links } = casNodeFrame(encoded)
+  return { bytes: encoded.subarray(data, end), links }
+}
+
+/** Where a node encoding's data starts and ends, and its links, from its framing alone. */
+function casNodeFrame(encoded: Uint8Array): { readonly data: number; readonly end: number; readonly links: string[] } {
   let at = 0
   const head = (major: number): number => {
     const byte = encoded[at++]
@@ -243,8 +258,10 @@ export function trustedCasNodeLinks(encoded: Uint8Array): string[] {
   }
   if (head(4) !== 2) throw new Error('CAS_NODE_INVALID')
   const dataLen = head(2)
+  const data = at
   at += dataLen
   if (at > encoded.length) throw new Error('CAS_NODE_INVALID')
+  const end = at
   const count = head(4)
   if (count > (encoded.length - at) / 34) throw new Error('CAS_NODE_INVALID')
   const links = new Array<string>(count)
@@ -254,7 +271,7 @@ export function trustedCasNodeLinks(encoded: Uint8Array): string[] {
     at += 32
   }
   if (at !== encoded.length) throw new Error('CAS_NODE_INVALID')
-  return links
+  return { data, end, links }
 }
 
 function decodeCasNodeTrusted(encoded: Uint8Array): CasNode {
@@ -332,23 +349,39 @@ export function plainCasTransferBody(
 /**
  * `plainCasTransferBody` of each `items` body, the same bytes, with every node hashed in one batch
  * (`hashCasNodes`) instead of one after another: what each inflates to, and each body as it came.
- * Throws `CAS_TRANSFER_TOO_LARGE` as `plainCasTransferBody` does, before any node is hashed.
+ * `budget.inflated` counts, as `plainCasTransferBody` does, the bytes actually inflated: a frame
+ * that does not inflate counts nothing, whatever length it declares, and the call throws
+ * `CAS_TRANSFER_TOO_LARGE` once the count passes `budget.max`, before any node is hashed. Frames
+ * inflate concurrently only while the lengths they declare fit what is left of the budget (at least
+ * one at a time), so the bytes in flight stay within it.
  */
 export async function plainCasTransferBodies(
   items: readonly { readonly hash: string; readonly body: Uint8Array }[], maxPlainBytes: number,
   budget: { inflated: number; readonly max?: number } = { inflated: 0 },
 ): Promise<Uint8Array[]> {
-  // Each frame's declared length counts against the budget before anything inflates
-  for (const { body } of items) {
-    const declared = compressedCasBodyPlainLength(body)
-    if (declared === null || declared > Math.min(maxPlainBytes, CAS_COMPRESSED_MAX_PLAIN_BYTES)) continue
-    budget.inflated += declared
-    if (budget.inflated > (budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES)) throw new Error('CAS_TRANSFER_TOO_LARGE')
+  const max = budget.max ?? CAS_TRANSFER_MAX_INFLATED_BYTES
+  const plains: (Uint8Array | null)[] = items.map(() => null)
+  const frames = items.flatMap(({ body }, index) => (isCompressedCasBody(body) ? [index] : []))
+  for (let at = 0; at < frames.length;) {
+    // A window of frames whose declared lengths fit what is left (a declared length is only a bound)
+    const window: number[] = []
+    let reserved = 0
+    for (; at < frames.length; at++) {
+      const declared = Math.min(compressedCasBodyPlainLength(items[frames[at]!]!.body) ?? 0, maxPlainBytes)
+      if (window.length > 0 && budget.inflated + reserved + declared > max) break
+      window.push(frames[at]!)
+      reserved += declared
+    }
+    const inflated = await Promise.all(window.map(async index => {
+      try { return await decodeCasBodyAsync(items[index]!.body, maxPlainBytes) } catch { return null }
+    }))
+    for (const [i, plain] of inflated.entries()) {
+      if (plain === null) continue
+      budget.inflated += plain.byteLength
+      if (budget.inflated > max) throw new Error('CAS_TRANSFER_TOO_LARGE')
+      plains[window[i]!] = plain
+    }
   }
-  const plains = await Promise.all(items.map(async ({ body }) => {
-    if (!isCompressedCasBody(body)) return null
-    try { return await decodeCasBodyAsync(body, maxPlainBytes) } catch { return null }
-  }))
   // Every candidate encoding at once: a plain body, and what a frame inflates to
   await hashCasNodes(items.map(({ body }, index) => plains[index] ?? body))
   return items.map(({ hash, body }, index) => {
@@ -661,15 +694,9 @@ export class ContentAddressedStore {
 
   #nodeOf(entry: CacheEntry): CasNode {
     // Entries are keyed by their content hash (checked on put, trusted for this device's own store
-    // on preload), so a plain structural decode suffices here.
-    if (entry.node === null) {
-      entry.node = decodeCasNodeTrusted(entry.encoded)
-      if (this.#cache.get(entry.hash) === entry) {
-        entry.size += entry.node.bytes.byteLength
-        this.#cacheBytes += entry.node.bytes.byteLength
-        this.#evictCache()
-      }
-    }
+    // on preload), so reading the framing suffices here, and the node views the entry's bytes: an
+    // entry costs its encoding once, so a node verified as it arrived is still held when it is read.
+    entry.node ??= casNodeView(entry.encoded)
     return entry.node
   }
 
@@ -697,7 +724,7 @@ export class ContentAddressedStore {
   /** Encoded bytes this instance has written to its store (a monotonic counter; GC never lowers it). */
   get bytesWritten(): number { return this.#bytesWritten }
 
-  #touchCache(hash: string, encoded: Uint8Array, node: CasNode | null, partition: CasPartition, canonical = false): void {
+  #touchCache(hash: string, encoded: Uint8Array, partition: CasPartition, canonical = false): void {
     // A cached partition is already authorized for this store's immutable scope: every caller
     // either read its validated grant or completed a verified scoped write. Unlike #known,
     // cache partitions never come from key-only indexing. Collection removes them with grants.
@@ -709,7 +736,8 @@ export class ContentAddressedStore {
       this.#cache.set(hash, existing)
       return
     }
-    const entry: CacheEntry = { hash, encoded, node, canonical, partitions: new Set([partition]), size: encoded.byteLength + (node === null ? 0 : node.bytes.byteLength) }
+    // The entry's node views its encoding (`#nodeOf`): a decoded copy is never kept beside it
+    const entry: CacheEntry = { hash, encoded, node: null, canonical, partitions: new Set([partition]), size: encoded.byteLength }
     this.#cache.set(hash, entry)
     this.#cacheBytes += entry.size
     this.#evictCache()
@@ -758,7 +786,7 @@ export class ContentAddressedStore {
     this.#known.set(hash, parts)
     this.#grantRead(hash, partition)
     const shouldPreload = options.preloadCache ?? (partition === 'public' || this.#cache.size < this.#maxCacheEntries)
-    if (shouldPreload) this.#touchCache(hash, encoded, null, partition)
+    if (shouldPreload) this.#touchCache(hash, encoded, partition)
     return true
   }
 
@@ -1084,7 +1112,7 @@ export class ContentAddressedStore {
         }
       }
       await publication.finish({ owners })
-      for (const item of items) this.#touchCache(item.hash, item.encoded, item.node, item.partition, true)
+      for (const item of items) this.#touchCache(item.hash, item.encoded, item.partition, true)
       if (data.publication !== undefined) data.publication.pending--
       if (discarded) this.#readCacheIdentity = {}
       this.#batches.delete(batch)
@@ -1123,7 +1151,7 @@ export class ContentAddressedStore {
         await this.#persistNodes(items)
         for (const [hash, item] of taken) {
           if (this.#loose.get(hash) === item) this.#loose.delete(hash)
-          for (const partition of item.partitions) this.#touchCache(hash, item.encoded, item.node, partition, true)
+          for (const partition of item.partitions) this.#touchCache(hash, item.encoded, partition, true)
         }
         this.#rebuildStaged()
       }
@@ -1165,7 +1193,7 @@ export class ContentAddressedStore {
     const encoded = encodeSortedCasNode(node.bytes, node.links)
     const hash = hashFreshCasNode(encoded)
     await this.#persistNodes([{ hash, encoded, node, partition }], publication)
-    if (options.cache !== false) this.#touchCache(hash, encoded, node, partition, true)
+    if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash
   }
 
@@ -1191,7 +1219,7 @@ export class ContentAddressedStore {
     if (node.bytes.byteLength > this.#maxChunkBytes) throw new Error('CAS_CHUNK_TOO_LARGE')
     const hash = prepared.hash
     await this.#persistNodes([{ hash, encoded, node, partition }], publication)
-    if (options.cache !== false) this.#touchCache(hash, encoded, node, partition, true)
+    if (options.cache !== false) this.#touchCache(hash, encoded, partition, true)
     return hash
   }
 
@@ -1215,7 +1243,7 @@ export class ContentAddressedStore {
     const encoded = encodeSortedCasNode(node.bytes, node.links)
     if (hashAgainstExpected(expectedHash, encoded) !== expectedHash) throw new Error('CAS_HASH_MISMATCH')
     await this.#persistNodes([{ hash: expectedHash, encoded, node, partition }], publication)
-    if (options.cache !== false) this.#touchCache(expectedHash, encoded, node, partition, true)
+    if (options.cache !== false) this.#touchCache(expectedHash, encoded, partition, true)
   }
 
   /** Put raw pre-encoded canonical CAS node bytes (verifying digest matches expectedHash). */
@@ -1236,7 +1264,7 @@ export class ContentAddressedStore {
     const node = decodeCasNode(captured)
     assertStrictlyAscendingLinks(node.links)
     await this.#persistNodes([{ hash: expectedHash, encoded: captured, node, partition, force: true }], publication)
-    this.#touchCache(expectedHash, captured, node, partition, true)
+    this.#touchCache(expectedHash, captured, partition, true)
   }
 
   /**
@@ -1315,7 +1343,7 @@ export class ContentAddressedStore {
       const parts = this.#known.get(meta.hash) ?? new Set<CasPartition>()
       parts.add(meta.partition)
       this.#known.set(meta.hash, parts)
-      this.#touchCache(meta.hash, meta.encoded, meta.node, meta.partition, true)
+      this.#touchCache(meta.hash, meta.encoded, meta.partition, true)
     }
     return written
   }
@@ -1481,7 +1509,7 @@ export class ContentAddressedStore {
         known.add(partition)
         this.#known.set(hash, known)
         this.#grantRead(hash, partition)
-        this.#touchCache(hash, raw, node, partition)
+        this.#touchCache(hash, raw, partition)
         // Read-ahead is a guess: it may fill only half the retained bound, so the nodes a reader
         // faults on next are still held when a tree is larger than the bound.
         if (this.#retainedBytes + node.bytes.byteLength <= this.#retainLimit() / 2) this.#retain(hash, node, partition)
@@ -1611,7 +1639,7 @@ export class ContentAddressedStore {
       this.#grantRead(hash, partition)
       // decodeCasNode already returned a fresh copy; only a cached node needs a defensive one.
       if (options.cache === false) return node
-      this.#touchCache(hash, raw, node, partition)
+      this.#touchCache(hash, raw, partition)
       return { bytes: copyBytes(node.bytes), links: [...node.links] }
     }
     return null
@@ -1682,7 +1710,7 @@ export class ContentAddressedStore {
         parts.add(partition)
         this.#known.set(hash, parts)
         this.#grantRead(hash, partition)
-        if (options.cache !== false) this.#touchCache(hash, raw, node, partition)
+        if (options.cache !== false) this.#touchCache(hash, raw, partition)
         const positions = missingPositions.get(hash)!
         for (const pos of positions) {
           out[pos] = options.view === true || (options.cache === false && positions.length === 1)
