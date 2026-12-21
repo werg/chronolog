@@ -319,7 +319,7 @@
       ]
     },
     "chronolog/vfs": {
-      "current": "cas:sha256-790e2cdbca9274b1c24a119f739dea22711fd4a1ef7304ac11d485d25d4303d3",
+      "current": "cas:sha256-45110c25c046fd68fec49e887851faa1098c5ebc7295559feeb279133552e188",
       "superseded": [
         "cas:sha256-fda6b53a35cb2b4a25240592c616d5f78269b586615de9bbc135c3d2fb22c082",
         "cas:sha256-098aa57fe51ada8c1b5598a04fcab64affa03fea40f59c47bcd69fa322534f66",
@@ -331,7 +331,9 @@
         "cas:sha256-32d3418d8a8a67cf38d6fed869abb8acf97897010ba09df9cbe2ebffe137ddac",
         "cas:sha256-fad5386324455cf7966e60dbbbbefba9051178e0788e9b88bd923c0139ffa667",
         "cas:sha256-bde6cfa976106205229a301b6064991e99423144d4e612438a470a96673f9bc3",
-        "cas:sha256-66e94e6199d09ec18bf1b2548227b249912addadd7facb8c307c2549e9aa95d0"
+        "cas:sha256-66e94e6199d09ec18bf1b2548227b249912addadd7facb8c307c2549e9aa95d0",
+        "cas:sha256-790e2cdbca9274b1c24a119f739dea22711fd4a1ef7304ac11d485d25d4303d3",
+        "cas:sha256-3a103a9f3c0677f92687210ee72b6d3c754db1d8fe6a36e4ad6b19b086442e63"
       ]
     },
     "chronolog/votes": {

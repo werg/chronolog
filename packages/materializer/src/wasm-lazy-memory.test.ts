@@ -1,6 +1,6 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
-import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCounters, type CborValue } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
@@ -12,6 +12,7 @@ import { parseMachineHotPages } from './machine-hot-pages.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { FoldInterruptedError, type UsageVector } from '@chronolog/kernel'
 import {
+  clearWarmContinuationInstances,
   runWasmContinuationQuantum, WASM_CONTINUATION_RESIDENT_TRANSFORM, WASM_CONTINUATION_SPECULATION_PAGES, WASM_CONTINUATION_TRANSFORM, WasmContinuationPagesMissingError,
   type ContinuationResidency, type LazyContinuationMemory, type WasmContinuationProgram,
 } from './wasm-continuation-prototype.js'
@@ -544,5 +545,101 @@ describe('working sets of resident processes (docs/LAZY_MEMORY.md, D)', () => {
     expect(sizes).toEqual([(JSON.parse(new TextDecoder().decode(checkpoint.bytes)) as { memoryBytes: number }).memoryBytes])
     expect(sizes[0]).toBeGreaterThanOrEqual(at(IMAGE_PAGES))
     expect(reported.advised).toEqual([])
+  })
+
+  it('warm instance reuse produces bit-identical checkpoints, memory roots, working sets, and fuel to cold-lazy and eager resumes, and discards on clear/failure', async () => {
+    clearWarmContinuationInstances()
+    const beforeHits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    const s = await setup('io', true)
+    const warm2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    const ckpt2 = warm2.output.checkpointRoot as string
+    const warm3 = await s.run(s.cas, { checkpointRoot: ckpt2, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'lazy')
+    const afterHits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    expect(afterHits - beforeHits).toBe(2)
+
+    // Compare against cold-lazy (clearing warm cache before every phase) and eager resumes.
+    clearWarmContinuationInstances()
+    const cold2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    clearWarmContinuationInstances()
+    const cold3 = await s.run(s.cas, { checkpointRoot: cold2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'lazy')
+
+    const eager2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    const eager3 = await s.run(s.cas, { checkpointRoot: eager2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
+
+    expect(warm2.output).toEqual(cold2.output)
+    expect(warm3.output).toEqual(cold3.output)
+    expect(warm2.output).toEqual(eager2.output)
+    expect(warm3.output).toEqual(eager3.output)
+    // Working-set hot-pages advice must match cold lazy exactly (never inflating to all resident pages).
+    expect(warm2.workingSet).toEqual(cold2.workingSet)
+    expect(warm3.workingSet).toEqual(cold3.workingSet)
+
+    // Move semantics: two consecutive runs from the same checkpoint only hit the cache once (no shared aliasing).
+    clearWarmContinuationInstances()
+    const sMove = await setup('io', true) // parks sMove.checkpoint
+    const hitsBeforeMove = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    const missesBeforeMove = perfCounters()['wasm-continuation.warm-instance-miss'] ?? 0
+    const m1 = await sMove.run(sMove.cas, { checkpointRoot: sMove.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    const m2 = await sMove.run(sMove.cas, { checkpointRoot: sMove.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    expect((perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0) - hitsBeforeMove).toBe(1)
+    expect((perfCounters()['wasm-continuation.warm-instance-miss'] ?? 0) - missesBeforeMove).toBe(1)
+    expect(m1.output).toEqual(m2.output)
+    clearWarmContinuationInstances()
+  })
+
+  it('non-resident continuations reuse warm instances with retained snapshots and match cold runs bit-for-bit', async () => {
+    clearWarmContinuationInstances()
+    const beforeHits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    const s = await setup('io', false)
+    const warm2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    const ckpt2 = warm2.output.checkpointRoot as string
+    const warm3 = await s.run(s.cas, { checkpointRoot: ckpt2, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
+    const afterHits = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    expect(afterHits - beforeHits).toBe(2)
+
+    clearWarmContinuationInstances()
+    const cold2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    clearWarmContinuationInstances()
+    const cold3 = await s.run(s.cas, { checkpointRoot: cold2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
+
+    expect(warm2.output).toEqual(cold2.output)
+    expect(warm3.output).toEqual(cold3.output)
+
+    // Warm reuse also hits across fresh CAS wrappers backed by the same store (as reducer-worker
+    // proxies and candidate branch overlays create per job), while never bypassing missing nodes on
+    // a cold CAS that lacks the checkpoint's memoryRoot.
+    const proxyHitsBefore = perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0
+    const s2 = await setup('io', false)
+    const viaWrapper = await s2.run(new ContentAddressedStore({ store: s2.store }), { checkpointRoot: s2.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    expect((perfCounters()['wasm-continuation.warm-instance-hit'] ?? 0) - proxyHitsBefore).toBe(1)
+    expect(viaWrapper.output).toEqual(cold2.output)
+    clearWarmContinuationInstances()
+  })
+
+  it('stripResidencyGuards strips resident loads cleanly and unguarded eager execution matches guarded lazy bit-for-bit', async () => {
+    const { stripResidencyGuards } = await import('./wasm-strip-residency.js')
+    const source = wasm(WAT)
+    const resident = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls: 'io', residency: true })
+    const plain = await compileWasmContinuation(source, { allowWasi: true, maxMemoryBytes: MAX_MEMORY, stackMemoryBytes: 64 * 1024, polls: 'io', residency: false })
+
+    const stripped = stripResidencyGuards(resident.bytes)
+    expect(stripped).not.toBeNull()
+    expect(stripped!.strippedLoads).toBeGreaterThan(0)
+    expect(WebAssembly.validate(stripped!.bytes as BufferSource)).toBe(true)
+    expect(stripResidencyGuards(plain.bytes)).toBeNull()
+
+    clearWarmContinuationInstances()
+    const s = await setup('io', true)
+    const lazy2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'lazy')
+    const lazy3 = await s.run(s.cas, { checkpointRoot: lazy2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'lazy')
+
+    // Eager runs on a resident program automatically use the stripped unguarded module + warm cache.
+    clearWarmContinuationInstances()
+    const eager2 = await s.run(s.cas, { checkpointRoot: s.checkpoint, deliveries: [{ kind: 'stdin', data: 'xy' }] }, 'eager')
+    const eager3 = await s.run(s.cas, { checkpointRoot: eager2.output.checkpointRoot, deliveries: [{ kind: 'stdin', data: 'z' }] }, 'eager')
+
+    expect(eager2.output).toEqual(lazy2.output)
+    expect(eager3.output).toEqual(lazy3.output)
+    clearWarmContinuationInstances()
   })
 })

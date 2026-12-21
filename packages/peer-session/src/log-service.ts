@@ -5,7 +5,20 @@
  * implementation of any rule: a remote caller and an in-process caller both run `LogService`.
  */
 import { assertKnownOptions, bytesToBase64, bytesToHex, hexToBytes, optionKeys } from '@chronolog/canonical'
-import type { BytesStore, BytesStoreEntry } from '@chronolog/records'
+import {
+  CAS_BLOB_ENCODING_HEADER,
+  CAS_PACK_MAGIC,
+  CAS_PACK_MEDIA_TYPE,
+  decodeCasNode,
+  encodeCasPackEnd,
+  encodeCasPackFrame,
+  MERKLE_FANOUT,
+  plainCasTransferBody,
+  tryDecodeBlobTreeNode,
+  tryDecodeMerklePageManifest,
+  type BytesStore,
+  type BytesStoreEntry,
+} from '@chronolog/records'
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import {
@@ -513,6 +526,53 @@ export function decodeCompactContentQuery(
   return Object.keys(options).length > 0 ? [logId, hashes, options] : [logId, hashes]
 }
 
+export type CompactBlobMediaType = 'wasm' | 'octet-stream' | 'pack'
+export type CompactBlobEncoding = 'gzip'
+
+/**
+ * Encode compact `GET /getBlob` query string (`l=<logId>&h=<b64uRootHash>[&t=wasm|pack][&e=gzip]`).
+ * Streams a public CAS leaf, `chronolog-blob/v1` DAG, `MerklePageFile` image, or `CLPK` v1 CAS
+ * subgraph pack as one immutable HTTP response.
+ */
+export function encodeCompactBlobQuery(
+  logId: string,
+  rootHash: string,
+  options?: { readonly mediaType?: CompactBlobMediaType; readonly encoding?: CompactBlobEncoding },
+): string {
+  const params = new URLSearchParams()
+  params.set('l', logId)
+  params.set('h', HEX32_RE.test(rootHash) ? hexToB64u(rootHash) : rootHash)
+  if (options?.mediaType === 'wasm' || options?.mediaType === 'pack') params.set('t', options.mediaType)
+  if (options?.encoding === 'gzip') params.set('e', 'gzip')
+  return params.toString()
+}
+
+/** Decode compact `GET /getBlob` query string into `{ logId, hash, mediaType, encoding }`. */
+export function decodeCompactBlobQuery(
+  url: URL,
+): {
+  readonly logId: string
+  readonly hash: string
+  readonly mediaType: CompactBlobMediaType
+  readonly encoding?: CompactBlobEncoding
+} | null {
+  for (const key of url.searchParams.keys()) {
+    if (key !== 'l' && key !== 'h' && key !== 't' && key !== 'e') return null
+  }
+  const logId = url.searchParams.get('l')
+  if (logId === null || logId.length === 0 || logId.length > 256) return null
+  const rawH = url.searchParams.get('h')
+  if (rawH === null || rawH.length === 0) return null
+  const hash = b64uToHex(rawH) ?? (HEX32_RE.test(rawH) ? rawH : null)
+  if (hash === null) return null
+  const rawT = url.searchParams.get('t')
+  if (rawT !== null && rawT !== 'wasm' && rawT !== 'octet-stream' && rawT !== 'pack') return null
+  const rawE = url.searchParams.get('e')
+  if (rawE !== null && rawE !== 'gzip') return null
+  const mediaType: CompactBlobMediaType = rawT === 'wasm' ? 'wasm' : rawT === 'pack' ? 'pack' : 'octet-stream'
+  return rawE === 'gzip' ? { logId, hash, mediaType, encoding: 'gzip' } : { logId, hash, mediaType }
+}
+
 function reply(status: number, body: unknown, cache = 'no-store'): Response {
   return new Response(encodeLogWire(body), { status, headers: { 'content-type': 'application/json', 'cache-control': cache } })
 }
@@ -523,9 +583,13 @@ export interface LogServiceHandlerOptions {
   /** The methods to serve (default `LOG_SERVICE_METHODS`); a host may withhold `openLog`, say. */
   readonly methods?: readonly LogServiceMethod[]
   readonly maxBodyBytes?: number
+  /** Maximum uncompressed bytes emitted in one `GET /getBlob?...&t=pack` stream before `PACK_PARTIAL` (default 64 MiB). */
+  readonly maxStreamPackBytes?: number
+  /** Maximum CAS nodes emitted in one `GET /getBlob?...&t=pack` stream before `PACK_PARTIAL` (default 32,768). */
+  readonly maxStreamPackNodes?: number
 }
 
-const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes'])
+const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['prefix', 'methods', 'maxBodyBytes', 'maxStreamPackBytes', 'maxStreamPackNodes'])
 
 /**
  * Serve `POST {prefix}/{method}` for each allowed method: CBOR binary (`application/cbor`) for
@@ -544,6 +608,10 @@ export function createLogServiceHandler(
     const path = new URL(request.url).pathname
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
     const method = path.slice(prefix.length + 1)
+    if (method === 'getBlob' && allowed.has('getContent')) {
+      if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getBlob uses GET' })
+      return blobByGet(host, request, options)
+    }
     if (!allowed.has(method)) return reply(404, { error: `LOG_METHOD_UNKNOWN: ${method}` })
     if (method === 'getContent') {
       if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getContent uses GET' })
@@ -626,6 +694,323 @@ async function contentByGet(host: Pick<LogServiceHost, 'call'>, request: Request
     const cache = Array.isArray(result.absent) && result.absent.length === 0 && Array.isArray(result.nodes) && result.nodes.length > 0
       ? IMMUTABLE_CACHE : 'no-store'
     return contentReply(result, cache)
+  } catch (err) {
+    return reply(400, { error: err instanceof Error ? err.message : String(err) })
+  }
+}
+
+const MAX_STREAM_BLOB_BYTES = 128 * 1024 * 1024
+const DEFAULT_MAX_STREAM_PACK_BYTES = 64 * 1024 * 1024
+const DEFAULT_MAX_STREAM_PACK_NODES = 32_768
+const PACK_BFS_BATCH = 64
+const BLOB_LEAF_BATCH = 8
+const MERKLE_LEAF_BATCH = 256
+const MERKLE_INTERIOR_BATCH = 16
+const MERKLE_ZERO_HASH = '0'.repeat(64)
+const MERKLE_ZERO_CHUNK = new Uint8Array(65_536)
+
+type MerkleStackItem =
+  | { readonly kind: 'node'; readonly hash: string; readonly depth: number; readonly pageCount: number }
+  | { readonly kind: 'zero'; readonly pages: number }
+
+function blobStreamResponse(
+  stream: ReadableStream<Uint8Array>,
+  contentType: string,
+  wantGzip: boolean,
+  rawContentLength?: number,
+): Response {
+  if (wantGzip && typeof CompressionStream === 'function') {
+    const compressed = stream.pipeThrough(new CompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>)
+    return new Response(compressed, {
+      status: 200,
+      headers: {
+        'content-type': contentType,
+        [CAS_BLOB_ENCODING_HEADER]: 'gzip',
+        'cache-control': IMMUTABLE_CACHE,
+      },
+    })
+  }
+  return new Response(stream, {
+    status: 200,
+    headers: {
+      'content-type': contentType,
+      ...(rawContentLength !== undefined ? { 'content-length': String(rawContentLength) } : {}),
+      'cache-control': IMMUTABLE_CACHE,
+    },
+  })
+}
+
+async function blobByGet(
+  host: Pick<LogServiceHost, 'call'>,
+  request: Request,
+  handlerOptions?: Pick<LogServiceHandlerOptions, 'maxStreamPackBytes' | 'maxStreamPackNodes'>,
+): Promise<Response> {
+  const parsed = decodeCompactBlobQuery(new URL(request.url))
+  if (parsed === null) return reply(400, { error: 'LOG_WIRE_MALFORMED: GET getBlob requires compact query parameters l and h' })
+  const { logId, hash, mediaType, encoding } = parsed
+  const wantGzip = encoding === 'gzip'
+  const contentType = mediaType === 'wasm'
+    ? 'application/wasm'
+    : mediaType === 'pack'
+      ? CAS_PACK_MEDIA_TYPE
+      : 'application/octet-stream'
+  const loadNodes = async (hashes: readonly string[]): Promise<Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[]; readonly encoded: Uint8Array }>> => {
+    const unique = [...new Set(hashes)]
+    const out = new Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[]; readonly encoded: Uint8Array }>()
+    let remaining = unique
+    while (remaining.length > 0) {
+      const res = await host.call('getContent', [logId, remaining, { closure: false, maxBytes: 2 * 1024 * 1024 }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
+      let added = 0
+      for (const entry of res.nodes ?? []) {
+        if (out.has(entry.hash)) continue
+        const plain = plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)
+        const decoded = decodeCasNode(plain)
+        out.set(entry.hash, { bytes: decoded.bytes, links: decoded.links, encoded: plain })
+        added++
+      }
+      if (added === 0) break
+      remaining = remaining.filter(h => !out.has(h))
+    }
+    return out
+  }
+  try {
+    const rootMap = await loadNodes([hash])
+    const root = rootMap.get(hash)
+    if (root === undefined) return reply(404, { error: 'LOG_BLOB_NOT_FOUND' })
+    if (mediaType === 'pack') {
+      const maxPackBytes = handlerOptions?.maxStreamPackBytes ?? DEFAULT_MAX_STREAM_PACK_BYTES
+      const maxPackNodes = handlerOptions?.maxStreamPackNodes ?? DEFAULT_MAX_STREAM_PACK_NODES
+      const prefetched = new Map<string, { readonly encoded: Uint8Array; readonly links: readonly string[] }>([
+        [hash, { encoded: root.encoded, links: root.links }],
+      ])
+      const queue: string[] = [hash]
+      const enqueued = new Set<string>([hash])
+      const emitted = new Set<string>()
+      const stream = new ReadableStream<Uint8Array>({
+        async start(controller) {
+          try {
+            controller.enqueue(CAS_PACK_MAGIC)
+            let emittedBytes = 0
+            let emittedNodes = 0
+            let partial = false
+            while (queue.length > 0 && !partial) {
+              const batch = queue.splice(0, PACK_BFS_BATCH)
+              let missing = batch.filter(h => !prefetched.has(h))
+              while (missing.length > 0) {
+                const res = await host.call('getContent', [logId, missing, { closure: true, maxBytes: 2 * 1024 * 1024 }]) as Awaited<ReturnType<LogServiceApi['getContent']>>
+                let added = 0
+                for (const entry of res.nodes ?? []) {
+                  if (prefetched.has(entry.hash) || emitted.has(entry.hash)) continue
+                  const plain = plainCasTransferBody(entry.hash, entry.encoded, MAX_STREAM_BLOB_BYTES)
+                  const decoded = decodeCasNode(plain)
+                  prefetched.set(entry.hash, { encoded: plain, links: decoded.links })
+                  added++
+                }
+                if (added === 0) break
+                missing = missing.filter(h => !prefetched.has(h))
+              }
+              for (const h of batch) {
+                const entry = prefetched.get(h)
+                prefetched.delete(h)
+                if (entry === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${h}`)
+                if (emittedNodes > 0 && (emittedNodes + 1 > maxPackNodes || emittedBytes + entry.encoded.byteLength > maxPackBytes)) {
+                  partial = true
+                  break
+                }
+                controller.enqueue(encodeCasPackFrame(entry.encoded))
+                emitted.add(h)
+                emittedNodes++
+                emittedBytes += entry.encoded.byteLength
+                for (const link of entry.links) {
+                  if (!enqueued.has(link)) {
+                    enqueued.add(link)
+                    queue.push(link)
+                  }
+                }
+              }
+            }
+            controller.enqueue(encodeCasPackEnd(!partial))
+            controller.close()
+          } catch (err) {
+            controller.error(err)
+          }
+        },
+      })
+      return blobStreamResponse(stream, contentType, wantGzip)
+    }
+    const tree = tryDecodeBlobTreeNode(root.bytes, root.links)
+    if (tree === null) {
+      const merkle = tryDecodeMerklePageManifest(root.bytes, root.links)
+      if (merkle !== null) {
+        if (merkle.byteLength > MAX_STREAM_BLOB_BYTES) return reply(413, { error: 'LOG_BLOB_TOO_LARGE' })
+        if (merkle.byteLength === 0) {
+          return new Response(new Uint8Array(0), {
+            status: 200,
+            headers: {
+              'content-type': contentType,
+              'content-length': '0',
+              'cache-control': IMMUTABLE_CACHE,
+            },
+          })
+        }
+        const totalBytes = merkle.byteLength
+        const pageSize = merkle.pageSize
+        const totalPages = Math.ceil(totalBytes / pageSize)
+        const stack: MerkleStackItem[] = merkle.treeRoot === null
+          ? [{ kind: 'zero', pages: totalPages }]
+          : [{ kind: 'node', hash: merkle.treeRoot, depth: merkle.depth, pageCount: totalPages }]
+        const pushZero = (pages: number): void => {
+          if (pages <= 0) return
+          const top = stack[stack.length - 1]
+          if (top !== undefined && top.kind === 'zero') {
+            stack[stack.length - 1] = { kind: 'zero', pages: top.pages + pages }
+          } else {
+            stack.push({ kind: 'zero', pages })
+          }
+        }
+        const stream = new ReadableStream<Uint8Array>({
+          async start(controller) {
+            try {
+              let emitted = 0
+              const emitZeros = (countBytes: number): void => {
+                let left = Math.min(countBytes, totalBytes - emitted)
+                while (left > 0) {
+                  const n = Math.min(left, MERKLE_ZERO_CHUNK.byteLength)
+                  controller.enqueue(n === MERKLE_ZERO_CHUNK.byteLength ? MERKLE_ZERO_CHUNK : MERKLE_ZERO_CHUNK.subarray(0, n))
+                  emitted += n
+                  left -= n
+                }
+              }
+              while (stack.length > 0) {
+                const head = stack[stack.length - 1]!
+                if (head.kind === 'zero') {
+                  stack.pop()
+                  emitZeros(head.pages * pageSize)
+                  continue
+                }
+                if (head.depth > 0) {
+                  const targetDepth = head.depth
+                  const interiors: Extract<MerkleStackItem, { kind: 'node' }>[] = []
+                  while (stack.length > 0 && interiors.length < MERKLE_INTERIOR_BATCH) {
+                    const top = stack[stack.length - 1]!
+                    if (top.kind !== 'node' || top.depth !== targetDepth) break
+                    interiors.push(stack.pop() as Extract<MerkleStackItem, { kind: 'node' }>)
+                  }
+                  const loaded = await loadNodes(interiors.map(item => item.hash))
+                  const stride = MERKLE_FANOUT ** (targetDepth - 1)
+                  // Expand in reverse so `interiors[0]`'s children end up on top of `stack` in exact order.
+                  for (let idx = interiors.length - 1; idx >= 0; idx--) {
+                    const item = interiors[idx]!
+                    const node = loaded.get(item.hash)
+                    if (node === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${item.hash}`)
+                    if (node.bytes.byteLength !== MERKLE_FANOUT * 32) throw new Error('LOG_BLOB_MERKLE_INTERIOR_INVALID')
+                    const slotCount = Math.ceil(item.pageCount / stride)
+                    for (let slot = slotCount - 1; slot >= 0; slot--) {
+                      const slotPages = Math.min(stride, item.pageCount - slot * stride)
+                      const childHex = bytesToHex(node.bytes.subarray(slot * 32, (slot + 1) * 32))
+                      if (childHex === MERKLE_ZERO_HASH) {
+                        pushZero(slotPages)
+                      } else {
+                        stack.push({ kind: 'node', hash: childHex, depth: targetDepth - 1, pageCount: slotPages })
+                      }
+                    }
+                  }
+                  continue
+                }
+                // Leaf run: batch up to MERKLE_LEAF_BATCH non-zero leaves in one getContent call.
+                const items: MerkleStackItem[] = []
+                const leafHashes: string[] = []
+                while (stack.length > 0 && leafHashes.length < MERKLE_LEAF_BATCH) {
+                  const top = stack[stack.length - 1]!
+                  if (top.kind === 'node' && top.depth > 0) break
+                  stack.pop()
+                  items.push(top)
+                  if (top.kind === 'node') leafHashes.push(top.hash)
+                }
+                const loaded = leafHashes.length > 0 ? await loadNodes(leafHashes) : new Map<string, { readonly bytes: Uint8Array; readonly links: readonly string[] }>()
+                for (const item of items) {
+                  if (item.kind === 'zero') {
+                    emitZeros(item.pages * pageSize)
+                  } else {
+                    const node = loaded.get(item.hash)
+                    if (node === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${item.hash}`)
+                    if (node.bytes.byteLength !== pageSize) throw new Error('LOG_BLOB_MERKLE_LEAF_INVALID')
+                    const take = Math.min(pageSize, totalBytes - emitted)
+                    if (take > 0) {
+                      controller.enqueue(take === pageSize ? node.bytes : node.bytes.subarray(0, take))
+                      emitted += take
+                    }
+                  }
+                }
+              }
+              if (emitted !== totalBytes) throw new Error('LOG_BLOB_SIZE_MISMATCH')
+              controller.close()
+            } catch (err) {
+              controller.error(err)
+            }
+          },
+        })
+        return blobStreamResponse(stream, contentType, wantGzip, totalBytes)
+      }
+      if (root.bytes.byteLength > MAX_STREAM_BLOB_BYTES) return reply(413, { error: 'LOG_BLOB_TOO_LARGE' })
+      if (wantGzip && typeof CompressionStream === 'function') {
+        const leafStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(root.bytes)
+            controller.close()
+          },
+        })
+        return blobStreamResponse(leafStream, contentType, true, root.bytes.byteLength)
+      }
+      return new Response(root.bytes as BodyInit, {
+        status: 200,
+        headers: {
+          'content-type': contentType,
+          'content-length': String(root.bytes.byteLength),
+          'cache-control': IMMUTABLE_CACHE,
+        },
+      })
+    }
+    if (tree.bytes > MAX_STREAM_BLOB_BYTES) return reply(413, { error: 'LOG_BLOB_TOO_LARGE' })
+    // Stream interior/leaf `chronolog-blob/v1` nodes in exact order without holding the full blob in RAM.
+    const stack: { readonly hash: string; readonly depth: number }[] = tree.children.map(c => ({ hash: c.hash, depth: 1 })).reverse()
+    const stream = new ReadableStream<Uint8Array>({
+      async start(controller) {
+        try {
+          let emitted = 0
+          while (stack.length > 0) {
+            const batchItems: { readonly hash: string; readonly depth: number }[] = []
+            while (stack.length > 0 && batchItems.length < BLOB_LEAF_BATCH) {
+              batchItems.push(stack.pop()!)
+            }
+            const loaded = await loadNodes(batchItems.map(item => item.hash))
+            for (let i = 0; i < batchItems.length; i++) {
+              const item = batchItems[i]!
+              const node = loaded.get(item.hash)
+              if (node === undefined) throw new Error(`LOG_BLOB_NODE_MISSING:${item.hash}`)
+              const sub = tryDecodeBlobTreeNode(node.bytes, node.links)
+              if (sub !== null) {
+                if (item.depth > 8) throw new Error('LOG_BLOB_DEPTH_EXCEEDED')
+                // Push remaining batch items back first, then sub's children on top so order is exact.
+                for (let j = batchItems.length - 1; j > i; j--) stack.push(batchItems[j]!)
+                for (let j = sub.children.length - 1; j >= 0; j--) {
+                  stack.push({ hash: sub.children[j]!.hash, depth: item.depth + 1 })
+                }
+                break
+              }
+              emitted += node.bytes.byteLength
+              if (emitted > tree.bytes) throw new Error('LOG_BLOB_SIZE_MISMATCH')
+              controller.enqueue(node.bytes)
+            }
+          }
+          if (emitted !== tree.bytes) throw new Error('LOG_BLOB_SIZE_MISMATCH')
+          controller.close()
+        } catch (err) {
+          controller.error(err)
+        }
+      },
+    })
+    return blobStreamResponse(stream, contentType, wantGzip, tree.bytes)
   } catch (err) {
     return reply(400, { error: err instanceof Error ? err.message : String(err) })
   }
@@ -886,8 +1271,29 @@ export function connectLogService(
     return body.result
   }
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
+  const fetchBlob: NonNullable<LogServiceApi['fetchBlob']> = async (logId, rootHash, blobOptions) => {
+    const signal = blobOptions?.signal
+    if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
+    const query = encodeCompactBlobQuery(logId, rootHash, blobOptions)
+    const isWorkersRuntime = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
+    const response = await doFetch(`${base}/getBlob?${query}`, {
+      method: 'GET',
+      ...(isWorkersRuntime ? {} : { cache: 'default' }),
+      ...(signal !== undefined ? { signal } : {}),
+    })
+    if (response.status === 404 || response.status === 405 || response.status === 406) {
+      await response.body?.cancel().catch(() => undefined)
+      return null
+    }
+    if (!response.ok) {
+      await response.body?.cancel().catch(() => undefined)
+      return null
+    }
+    return response
+  }
+  const baseClient = { ...methods, fetchBlob }
   const Socket = options?.signals === false ? undefined : (options?.signals ?? (globalThis as { WebSocket?: new (url: string, protocols?: string | string[]) => WebSocket }).WebSocket)
-  if (Socket === undefined || !/^https?:/u.test(base)) return methods as unknown as LogServiceApi
+  if (Socket === undefined || !/^https?:/u.test(base)) return baseClient as unknown as LogServiceApi
   // The open signal streams. One the service answered (its first batch) carries this connection's
   // frames too (`{ relay, args }`, answered `{ relayed, result | error }`). There is no other way
   // to send one: a frame waits briefly for a stream (opening, or reopening after a drop), else fails
@@ -995,7 +1401,7 @@ export function connectLogService(
         // `close` follows
       })
     })
-  return { ...methods, relaySignalFrame, watchSignals } as unknown as LogServiceApi
+  return { ...baseClient, relaySignalFrame, watchSignals } as unknown as LogServiceApi
 }
 
 type RelayReceipt = { readonly ring: string; readonly seq: number }

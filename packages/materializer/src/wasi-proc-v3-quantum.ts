@@ -5,10 +5,11 @@ import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
 } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, compileWasm, compileWasmStreaming, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
+  CAS_BLOB_ENCODING_HEADER,
   CasMissingNodeError,
   casRef,
   contentResourceHashes,
@@ -18,6 +19,7 @@ import {
   parseCasRef,
   putBlobDag,
   readBlobDag,
+  reconstructMerklePageTree,
   readBlobDagSync,
   sha1Hex,
   type CasPartition,
@@ -36,6 +38,12 @@ import {
 import { ChronologFs } from './wasi-chronolog-fs.js'
 import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
+  clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
+  freezeContinuationProgram,
+  hasCompiledWasmContinuation,
+  installCompiledWasmContinuation,
+  markPrecompiledContinuationProgram,
+  peekWarmContinuationSnapshot,
   precompileWasmContinuation,
   residentBytes,
   residentDataView,
@@ -342,11 +350,363 @@ function readProgram(cas: ContentAddressedStore, programRef: string, partition: 
 }
 
 function keepProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition | 'any', program: WasmContinuationProgram): WasmContinuationProgram {
+  freezeContinuationProgram(program)
   let programs = readPrograms.get(cas)
   if (programs === undefined) readPrograms.set(cas, programs = new Map<string, WasmContinuationProgram>())
   programs.set(`${partition}:${programRef}`, program)
   if (programs.size > 8) programs.delete(programs.keys().next().value!)
   return program
+}
+
+const MAX_STREAMED_BLOBS = 4
+const MAX_STREAMED_BLOB_TOTAL_BYTES = 64 * 1024 * 1024
+const streamedBlobBytes = new Map<string, Uint8Array>()
+const streamedBlobInflight = new Map<string, Promise<Uint8Array | null>>()
+let streamedBlobTotalBytes = 0
+
+interface StreamedMemoryEntry {
+  readonly bytes: Uint8Array
+  readonly pageSize: number
+  readonly leafPages: ReadonlyMap<string, number>
+  readonly structureNodes?: readonly { readonly hash: string; readonly encoded: Uint8Array }[]
+  readonly allHashes?: readonly string[]
+}
+
+const MAX_STREAMED_MEMORY_IMAGES = 2
+const MAX_STREAMED_MEMORY_TOTAL_BYTES = 128 * 1024 * 1024
+const streamedMemoryImages = new Map<string, StreamedMemoryEntry>()
+const streamedMemoryInflight = new Map<string, Promise<StreamedMemoryEntry | null>>()
+let streamedMemoryTotalBytes = 0
+
+function rememberStreamedMemory(
+  rootHash: string,
+  bytes: Uint8Array,
+  leafPages?: readonly (readonly [string, number])[] | ReadonlyMap<string, number>,
+  pageSize: number = CHECKPOINT_PAGE_SIZE,
+  structureNodes?: readonly { readonly hash: string; readonly encoded: Uint8Array }[],
+  allHashes?: readonly string[],
+): StreamedMemoryEntry {
+  const existing = streamedMemoryImages.get(rootHash)
+  if (existing !== undefined) {
+    streamedMemoryImages.delete(rootHash)
+    streamedMemoryTotalBytes -= existing.bytes.byteLength
+  }
+  const map: ReadonlyMap<string, number> = leafPages instanceof Map
+    ? leafPages
+    : leafPages !== undefined
+      ? new Map(leafPages)
+      : existing?.leafPages ?? new Map<string, number>()
+  const keptStructure = structureNodes ?? existing?.structureNodes
+  const keptAllHashes = allHashes ?? existing?.allHashes
+  const entry: StreamedMemoryEntry = {
+    bytes,
+    pageSize,
+    leafPages: map,
+    ...(keptStructure !== undefined ? { structureNodes: keptStructure } : {}),
+    ...(keptAllHashes !== undefined ? { allHashes: keptAllHashes } : {}),
+  }
+  if (bytes.byteLength === 0 || bytes.byteLength > MAX_STREAMED_MEMORY_TOTAL_BYTES) return entry
+  streamedMemoryImages.set(rootHash, entry)
+  streamedMemoryTotalBytes += bytes.byteLength
+  while (streamedMemoryImages.size > MAX_STREAMED_MEMORY_IMAGES || streamedMemoryTotalBytes > MAX_STREAMED_MEMORY_TOTAL_BYTES) {
+    const oldestKey = streamedMemoryImages.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = streamedMemoryImages.get(oldestKey)!
+    streamedMemoryImages.delete(oldestKey)
+    streamedMemoryTotalBytes -= oldest.bytes.byteLength
+  }
+  return entry
+}
+
+function lookupStreamedLeaf(hash: string): Uint8Array | null {
+  for (const entry of streamedMemoryImages.values()) {
+    const pageIdx = entry.leafPages.get(hash)
+    if (pageIdx === undefined) continue
+    const start = pageIdx * entry.pageSize
+    const end = Math.min(start + entry.pageSize, entry.bytes.byteLength)
+    if (end - start === entry.pageSize) return entry.bytes.subarray(start, end)
+    const padded = new Uint8Array(entry.pageSize)
+    padded.set(entry.bytes.subarray(start, end), 0)
+    return padded
+  }
+  return null
+}
+
+/** Install a verified flat `MerklePageFile` memory image shared from the host thread. */
+export function installStreamedMerkleMemory(
+  rootHash: string,
+  bytes: Uint8Array,
+  leafPages?: readonly (readonly [string, number])[],
+): void {
+  rememberStreamedMemory(rootHash, bytes, leafPages)
+}
+
+function rememberStreamedBlob(casHash: string, bytes: Uint8Array): void {
+  const existing = streamedBlobBytes.get(casHash)
+  if (existing !== undefined) {
+    streamedBlobBytes.delete(casHash)
+    streamedBlobTotalBytes -= existing.byteLength
+  }
+  if (bytes.byteLength > MAX_STREAMED_BLOB_TOTAL_BYTES) return
+  streamedBlobBytes.set(casHash, bytes)
+  streamedBlobTotalBytes += bytes.byteLength
+  while (streamedBlobBytes.size > MAX_STREAMED_BLOBS || streamedBlobTotalBytes > MAX_STREAMED_BLOB_TOTAL_BYTES) {
+    const oldestKey = streamedBlobBytes.keys().next().value
+    if (oldestKey === undefined) break
+    const oldest = streamedBlobBytes.get(oldestKey)!
+    streamedBlobBytes.delete(oldestKey)
+    streamedBlobTotalBytes -= oldest.byteLength
+  }
+}
+
+export function clearWarmContinuationInstances(): void {
+  clearWarmContinuationInstancesCore()
+  streamedBlobBytes.clear()
+  streamedBlobTotalBytes = 0
+  streamedMemoryImages.clear()
+  streamedMemoryTotalBytes = 0
+}
+
+async function collectStreamBytes(stream: ReadableStream<Uint8Array>, maxBytes = MAX_STREAMED_BLOB_TOTAL_BYTES): Promise<Uint8Array> {
+  const reader = stream.getReader()
+  const chunks: Uint8Array[] = []
+  let total = 0
+  try {
+    for (;;) {
+      const { done, value } = await reader.read()
+      if (done) break
+      total += value.byteLength
+      if (total > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw new Error('WASI_PROC_V3_STREAM_BLOB_TOO_LARGE')
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  if (chunks.length === 1) return chunks[0]!
+  const out = new Uint8Array(total)
+  let offset = 0
+  for (const chunk of chunks) {
+    out.set(chunk, offset)
+    offset += chunk.byteLength
+  }
+  return out
+}
+
+async function sha256HexAsync(bytes: Uint8Array): Promise<string> {
+  if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+    const view = bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+      ? bytes.buffer as ArrayBuffer
+      : bytes.slice().buffer
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', view)
+    return bytesToHex(new Uint8Array(digest))
+  }
+  return bytesToHex(sha256Sync(bytes))
+}
+
+/**
+ * Stream a stored continuation program's Wasm binary via a single raw HTTP blob stream
+ * (`GET /getBlob?...&t=wasm`), running `WebAssembly.compileStreaming` in parallel with
+ * cryptographic SHA-256 verification against `manifest.moduleHash` (rejecting any bit mismatch).
+ * Returns `null` when the program is not a continuation manifest or the host does not serve blob streams.
+ */
+export async function warmWasiContinuationProgramFromStream(
+  cas: ContentAddressedStore,
+  programRef: string,
+  fetchBlob: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) => Promise<Response | null>,
+  partition: CasPartition | 'any' = 'public',
+  signal?: AbortSignal,
+): Promise<{ readonly moduleHash: string; readonly module: WebAssembly.Module; readonly entriesHash: string } | null> {
+  if (!CAS_REF_RE.test(programRef)) return null
+  const manifestHash = parseCasRef(programRef)
+  const manifestNode = await cas.get(manifestHash, partition)
+  if (manifestNode === null || continuationProgramMemory(manifestNode.bytes) === undefined) return null
+  const parsed = continuationManifest(manifestNode)
+  const moduleCasHash = parseCasRef(parsed.moduleRef!)
+  const entriesHash = parseCasRef(parsed.entriesRef!)
+  const expectedModuleHash = parsed.moduleHash
+  if (typeof expectedModuleHash !== 'string' || expectedModuleHash.length !== 64) return null
+
+  const existing = readProgram(cas, programRef, partition)
+  if (existing !== undefined) {
+    const compiled = await precompileWasmContinuation(existing)
+    if (compiled !== null) return { ...compiled, entriesHash }
+  }
+
+  const cachedBytes = streamedBlobBytes.get(moduleCasHash)
+  if (cachedBytes !== undefined) {
+    const mod = await compileWasm(cachedBytes, 'wasi-continuation-stream-cached')
+    installCompiledWasmContinuation(expectedModuleHash, mod)
+    const entries = await readBlobDag(cas, entriesHash, partition).catch(() => null)
+    if (entries !== null) {
+      keepProgram(cas, programRef, partition, continuationProgram(parsed, cachedBytes, continuationEntries(entries)))
+    }
+    return { moduleHash: expectedModuleHash, module: mod, entriesHash }
+  }
+
+  let compiledModule: WebAssembly.Module | null = null
+  let tracked = streamedBlobInflight.get(moduleCasHash)
+  if (tracked === undefined) {
+    const streamTask = (async (): Promise<Uint8Array | null> => {
+      const response = await fetchBlob(moduleCasHash, { mediaType: 'wasm', ...(signal !== undefined ? { signal } : {}) })
+      if (response === null) return null
+      const contentType = response.headers.get('content-type') ?? ''
+      let fullBytes: Uint8Array
+      if (response.body !== null && contentType.includes('application/wasm')) {
+        const [compileStream, hashStream] = response.body.tee()
+        const compileRes = new Response(compileStream, { headers: { 'content-type': 'application/wasm' } })
+        const [compileResult, bytesResult] = await Promise.allSettled([
+          compileWasmStreaming(compileRes, 'wasi-continuation-stream'),
+          collectStreamBytes(hashStream),
+        ])
+        if (bytesResult.status === 'rejected') throw bytesResult.reason
+        fullBytes = bytesResult.value
+        const actualHash = await sha256HexAsync(fullBytes)
+        if (actualHash !== expectedModuleHash) {
+          throw new Error(`CAS_HASH_MISMATCH:${expectedModuleHash}`)
+        }
+        if (compileResult.status === 'fulfilled') {
+          compiledModule = compileResult.value
+        } else {
+          compiledModule = await compileWasm(fullBytes, 'wasi-continuation-stream-fallback')
+        }
+      } else {
+        fullBytes = new Uint8Array(await response.arrayBuffer())
+        const actualHash = await sha256HexAsync(fullBytes)
+        if (actualHash !== expectedModuleHash) {
+          throw new Error(`CAS_HASH_MISMATCH:${expectedModuleHash}`)
+        }
+        compiledModule = await compileWasm(fullBytes, 'wasi-continuation-stream-buffer')
+      }
+      rememberStreamedBlob(moduleCasHash, fullBytes)
+      installCompiledWasmContinuation(expectedModuleHash, compiledModule)
+      return fullBytes
+    })()
+    const cleanup = (): void => {
+      if (streamedBlobInflight.get(moduleCasHash) === streamTask) streamedBlobInflight.delete(moduleCasHash)
+    }
+    streamedBlobInflight.set(moduleCasHash, streamTask)
+    void streamTask.then(cleanup, cleanup)
+    tracked = streamTask
+  }
+  const bytes = await tracked
+  if (bytes === null) return null
+  // If entries are already resident in CAS, assemble and pin the full program right away.
+  const entries = await readBlobDag(cas, entriesHash, partition).catch(() => null)
+  if (entries !== null) {
+    keepProgram(cas, programRef, partition, continuationProgram(parsed, bytes, continuationEntries(entries)))
+  }
+  const module = compiledModule ?? await compileWasm(bytes, 'wasi-continuation-stream-join')
+  installCompiledWasmContinuation(expectedModuleHash, module)
+  return { moduleHash: expectedModuleHash, module, entriesHash }
+}
+
+/**
+ * Stream a whole checkpoint `MerklePageFile` memory image via a single raw HTTP blob stream
+ * (`GET /getBlob`), cryptographically verify its exact Merkle root via `reconstructMerklePageTree`
+ * (rejecting any bit mismatch with `CAS_HASH_MISMATCH`), persist only the lightweight manifest +
+ * interior tree nodes (~330 KiB for a 40 MiB image) into `cas` for O(dirty) CoW commits, and cache
+ * the verified flat image in RAM. Returns `null` if the host does not serve blob streams.
+ */
+export async function warmMerkleMemoryFromStream(
+  cas: ContentAddressedStore,
+  memoryRootRef: string,
+  expectedBytes: number | undefined,
+  fetchBlob: (rootHash: string, options?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) => Promise<Response | null>,
+  partition: CasPartition = 'public',
+  options?: {
+    readonly signal?: AbortSignal
+    readonly onHostHolds?: (hashes: readonly string[]) => void
+  },
+): Promise<{ readonly rootHash: string; readonly bytes: Uint8Array; readonly leafPages: readonly (readonly [string, number])[] } | null> {
+  const rootHash = CAS_REF_RE.test(memoryRootRef) ? parseCasRef(memoryRootRef)
+    : /^[0-9a-f]{64}$/u.test(memoryRootRef) ? memoryRootRef : null
+  if (rootHash === null) return null
+  if (expectedBytes !== undefined && (!Number.isSafeInteger(expectedBytes) || expectedBytes <= 0 || expectedBytes > MAX_STREAMED_MEMORY_TOTAL_BYTES)) {
+    return null
+  }
+  const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
+  const cached = streamedMemoryImages.get(rootHash)
+  if (cached !== undefined && (expectedBytes === undefined || cached.bytes.byteLength === expectedBytes)) {
+    if ((await cas.get(rootHash, readPart)) === null) {
+      if (cached.structureNodes !== undefined) {
+        await cas.putManyVerified(cached.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+        if (cached.allHashes !== undefined) options?.onHostHolds?.(cached.allHashes)
+      } else {
+        const tree = await reconstructMerklePageTree(cached.bytes, CHECKPOINT_PAGE_SIZE)
+        if (tree.rootHash !== rootHash) throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+        await cas.putManyVerified(tree.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+        options?.onHostHolds?.(tree.allHashes)
+      }
+    }
+    return { rootHash, bytes: cached.bytes, leafPages: [...cached.leafPages.entries()] }
+  }
+  let tracked = streamedMemoryInflight.get(rootHash)
+  if (tracked === undefined) {
+    const streamTask = (async (): Promise<StreamedMemoryEntry | null> => {
+      const canGunzip = typeof DecompressionStream === 'function'
+      const response = await fetchBlob(rootHash, {
+        mediaType: 'octet-stream',
+        ...(canGunzip ? { encoding: 'gzip' as const } : {}),
+        ...(options?.signal !== undefined ? { signal: options.signal } : {}),
+      })
+      if (response === null) return null
+      const isGzip = response.headers.get(CAS_BLOB_ENCODING_HEADER) === 'gzip'
+      let bodyStream = response.body
+      if (isGzip) {
+        if (!canGunzip) throw new Error('CAS_BLOB_ENCODING_UNSUPPORTED:gzip')
+        const rawStream = bodyStream ?? new Response(await response.arrayBuffer()).body
+        if (rawStream === null) throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+        bodyStream = rawStream.pipeThrough(new DecompressionStream('gzip'))
+      }
+      const bytes = bodyStream !== null
+        ? await collectStreamBytes(bodyStream, MAX_STREAMED_MEMORY_TOTAL_BYTES)
+        : new Uint8Array(await response.arrayBuffer())
+      if (bytes.byteLength === 0 || bytes.byteLength > MAX_STREAMED_MEMORY_TOTAL_BYTES) {
+        throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+      }
+      if (expectedBytes !== undefined && bytes.byteLength !== expectedBytes) {
+        throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+      }
+      const tree = await reconstructMerklePageTree(bytes, CHECKPOINT_PAGE_SIZE)
+      if (tree.rootHash !== rootHash) {
+        throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+      }
+      await cas.putManyVerified(tree.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+      options?.onHostHolds?.(tree.allHashes)
+      return rememberStreamedMemory(
+        rootHash,
+        bytes,
+        tree.leafPages,
+        CHECKPOINT_PAGE_SIZE,
+        tree.structureNodes.map(node => ({ hash: node.hash, encoded: node.encoded })),
+        tree.allHashes,
+      )
+    })()
+    const cleanup = (): void => {
+      if (streamedMemoryInflight.get(rootHash) === streamTask) streamedMemoryInflight.delete(rootHash)
+    }
+    streamedMemoryInflight.set(rootHash, streamTask)
+    void streamTask.then(cleanup, cleanup)
+    tracked = streamTask
+  }
+  const entry = await tracked
+  if (entry === null) return null
+  // Ensure the caller's CAS (e.g. a branch overlay) also holds the lightweight structure root if it joined an inflight task.
+  if ((await cas.get(rootHash, readPart)) === null) {
+    if (entry.structureNodes !== undefined) {
+      await cas.putManyVerified(entry.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+      if (entry.allHashes !== undefined) options?.onHostHolds?.(entry.allHashes)
+    } else {
+      const tree = await reconstructMerklePageTree(entry.bytes, CHECKPOINT_PAGE_SIZE)
+      if (tree.rootHash !== rootHash) throw new Error(`CAS_HASH_MISMATCH:${rootHash}`)
+      await cas.putManyVerified(tree.structureNodes.map(node => ({ hash: node.hash, bytes: node.encoded, partition })))
+      options?.onHostHolds?.(tree.allHashes)
+    }
+  }
+  return { rootHash, bytes: entry.bytes, leafPages: [...entry.leafPages.entries()] }
 }
 
 /**
@@ -371,27 +731,41 @@ async function readContinuationProgram(
   cas: ContentAddressedStore,
   programRef: string,
   partition: CasPartition | 'any',
+  allowPrecompiled = false,
 ): Promise<WasmContinuationProgram> {
-  return readProgram(cas, programRef, partition) ??
-    keepProgram(cas, programRef, partition, await readStoredContinuationProgram(cas, programRef, partition))
+  const cached = readProgram(cas, programRef, partition)
+  if (cached !== undefined && (allowPrecompiled || cached.bytes.byteLength > 0)) return cached
+  return keepProgram(cas, programRef, partition, await readStoredContinuationProgram(cas, programRef, partition, allowPrecompiled))
 }
 
 async function readStoredContinuationProgram(
   cas: ContentAddressedStore,
   programRef: string,
   partition: CasPartition | 'any',
+  allowPrecompiled = false,
 ): Promise<WasmContinuationProgram> {
   const manifestHash = parseCasRef(programRef)
   const manifestNode = await cas.get(manifestHash, partition)
   if (manifestNode === null) throw new MissingDependencyError(manifestHash, 'cas')
   const parsed = continuationManifest(manifestNode)
   const moduleCasHash = parseCasRef(parsed.moduleRef!)
-  const modBytes = await readBlobDag(cas, moduleCasHash, partition)
-  if (modBytes === null) throw new MissingDependencyError(moduleCasHash, 'cas')
   const entriesHash = parseCasRef(parsed.entriesRef!)
   const entries = await readBlobDag(cas, entriesHash, partition)
   if (entries === null) throw new MissingDependencyError(entriesHash, 'cas')
-  return continuationProgram(parsed, modBytes, continuationEntries(entries))
+  const parsedEntries = continuationEntries(entries)
+  if (allowPrecompiled && typeof parsed.moduleHash === 'string' && hasCompiledWasmContinuation(parsed.moduleHash)) {
+    const cachedBytes = streamedBlobBytes.get(moduleCasHash)
+    if (cachedBytes !== undefined) return continuationProgram(parsed, cachedBytes, parsedEntries)
+    return markPrecompiledContinuationProgram(continuationProgram(parsed, new Uint8Array(0), parsedEntries))
+  }
+  let modBytes = streamedBlobBytes.get(moduleCasHash) ?? null
+  if (modBytes === null) {
+    const inflight = streamedBlobInflight.get(moduleCasHash)
+    if (inflight !== undefined) modBytes = await inflight.catch(() => null)
+  }
+  if (modBytes === null) modBytes = await readBlobDag(cas, moduleCasHash, partition)
+  if (modBytes === null) throw new MissingDependencyError(moduleCasHash, 'cas')
+  return continuationProgram(parsed, modBytes, parsedEntries)
 }
 
 /**
@@ -596,8 +970,9 @@ async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string,
     const next: string[] = []
     for (let at = 0; at < level.length; at += 128) {
       const batch = level.slice(at, at + 128)
-      const loaded = await cas.ensureLoadedMany(batch, partition)
-      for (const [i, hash] of batch.entries()) {
+      const toLoad = batch.filter(hash => lookupStreamedLeaf(hash) === null)
+      const loaded = toLoad.length > 0 ? await cas.ensureLoadedMany(toLoad, partition) : []
+      for (const [i, hash] of toLoad.entries()) {
         const node = loaded[i] ? cas.getSyncView(hash, partition) : null
         if (node === null) throw new MissingDependencyError(hash, 'cas')
         for (const link of node.links) {
@@ -615,7 +990,8 @@ async function hydrateMerkleMemory(cas: ContentAddressedStore, rootHash: string,
 // Bounded per-CAS cache of recently produced eager memory images so multi-step
 // `interact` bursts avoid re-reading 1000+ Merkle CAS pages between consecutive steps.
 // Scoped to the exact CAS instance so missing nodes on another CAS still fault normally.
-const MEMORY_CACHE_MAX_BYTES = 32 * 1024 * 1024
+const MEMORY_CACHE_MAX_BYTES = 128 * 1024 * 1024
+const MEMORY_CACHE_MAX_ENTRIES = 2
 const memoryImageCaches = new WeakMap<ContentAddressedStore, { map: Map<string, Uint8Array>; bytes: number }>()
 function getCachedMemoryImage(cas: ContentAddressedStore, key: string): Uint8Array | undefined {
   const entry = memoryImageCaches.get(cas)
@@ -631,7 +1007,7 @@ function keepCachedMemoryImage(cas: ContentAddressedStore, key: string, bytes: U
   if (entry === undefined) memoryImageCaches.set(cas, entry = { map: new Map(), bytes: 0 })
   const prev = entry.map.get(key)
   if (prev !== undefined) { entry.bytes -= prev.byteLength; entry.map.delete(key) }
-  while (entry.bytes + bytes.byteLength > MEMORY_CACHE_MAX_BYTES && entry.map.size > 0) {
+  while ((entry.map.size >= MEMORY_CACHE_MAX_ENTRIES || entry.bytes + bytes.byteLength > MEMORY_CACHE_MAX_BYTES) && entry.map.size > 0) {
     const [oldestKey, oldest] = entry.map.entries().next().value!
     entry.map.delete(oldestKey)
     entry.bytes -= oldest.byteLength
@@ -649,6 +1025,10 @@ async function readMerkleMemory(
   const rootHash = parseCasRef(memoryRootRef)
   if (memoryBytes === 0) return new Uint8Array(0)
   const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
+  const streamed = streamedMemoryImages.get(rootHash)
+  if (streamed !== undefined && streamed.bytes.byteLength === memoryBytes && (await cas.get(rootHash, readPart)) !== null) {
+    return streamed.bytes
+  }
   const cacheKey = `${partition}:${rootHash}:${memoryBytes}`
   const cached = getCachedMemoryImage(cas, cacheKey)
   if (cached !== undefined && (await cas.get(rootHash, readPart)) !== null) return cached
@@ -665,6 +1045,7 @@ async function readMerkleMemory(
           partition,
           pageSize: CHECKPOINT_PAGE_SIZE,
           onMissingCas: h => { throw new MissingDependencyError(h, 'cas') },
+          readLeaf: lookupStreamedLeaf,
         })
         const image = pf.readRange(0, memoryBytes)
         keepCachedMemoryImage(cas, cacheKey, image)
@@ -687,6 +1068,8 @@ async function readMerkleMemory(
 /** A checkpoint's memory image as a quantum resumed from it: whole, or filled page by page. */
 interface PreviousMemory {
   readonly byteLength: number
+  /** Retained full previous image enabling 64-bit word page comparison with zero subarray allocations. */
+  readonly image?: Uint8Array
   /** An untouched lazy page still holds its original bytes. */
   readonly unchanged: (offset: number, page: Uint8Array) => boolean
 }
@@ -699,20 +1082,29 @@ interface PreviousMemory {
 function lazyMerkleMemory(
   cas: ContentAddressedStore, memoryRootRef: string, memoryBytes: number, partition: CasPartition,
   fetchNodes: ((hashes: readonly string[]) => Promise<unknown>) | undefined,
+  memRootHeld = false,
 ): LazyContinuationMemory & {
   readonly fetch: (indices: readonly number[]) => Promise<void>
   readonly matches: (index: number, page: Uint8Array) => boolean
   readonly page: (index: number) => Uint8Array
 } {
   const rootHash = parseCasRef(memoryRootRef)
+  const streamed = memRootHeld ? streamedMemoryImages.get(rootHash) : undefined
+  const flatImage = streamed !== undefined && streamed.bytes.byteLength === memoryBytes ? streamed.bytes : null
   let file: MerklePageFile | null = null
   const open = (): MerklePageFile => file ??= new MerklePageFile({
     dbRoot: rootHash, cas, partition, pageSize: CHECKPOINT_PAGE_SIZE,
     onMissingCas: h => { throw new MissingDependencyError(h, 'cas') },
+    readLeaf: lookupStreamedLeaf,
   })
   return {
     byteLength: memoryBytes,
     read: (index, out) => {
+      if (flatImage !== null) {
+        const at = index * CHECKPOINT_PAGE_SIZE
+        out.set(flatImage.subarray(at, at + CHECKPOINT_PAGE_SIZE))
+        return true
+      }
       try {
         open().readInto(index * CHECKPOINT_PAGE_SIZE, out)
         return true
@@ -722,19 +1114,34 @@ function lazyMerkleMemory(
       }
     },
     fetch: async indices => {
+      if (flatImage !== null) return
       const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
       await prefetchMerklePages(cas, rootHash, indices, {
         partition,
         fetch: async hashes => {
+          const unstreamed = hashes.filter(h => lookupStreamedLeaf(h) === null)
+          if (unstreamed.length === 0) return
           // The store first, then the log for what it lacks, one request per tree level
-          const held = await cas.ensureLoadedMany(hashes, readPart)
-          const absent = hashes.filter((_, i) => !held[i])
+          const held = await cas.ensureLoadedMany(unstreamed, readPart)
+          const absent = unstreamed.filter((_, i) => !held[i])
           if (absent.length > 0 && fetchNodes !== undefined) await fetchNodes(absent)
         },
       })
     },
-    matches: (index, page) => open().matchesPage(index, page),
-    page: index => open().readRange(index * CHECKPOINT_PAGE_SIZE, CHECKPOINT_PAGE_SIZE),
+    matches: (index, page) => {
+      if (flatImage !== null) {
+        const at = index * CHECKPOINT_PAGE_SIZE
+        return equalBytes(flatImage.subarray(at, at + page.length), page)
+      }
+      return open().matchesPage(index, page)
+    },
+    page: index => {
+      if (flatImage !== null) {
+        const at = index * CHECKPOINT_PAGE_SIZE
+        return flatImage.subarray(at, at + CHECKPOINT_PAGE_SIZE)
+      }
+      return open().readRange(index * CHECKPOINT_PAGE_SIZE, CHECKPOINT_PAGE_SIZE)
+    },
   }
 }
 
@@ -773,6 +1180,29 @@ async function writeDirtyMerkleMemory(
         if (prevMemory === null || prevRootHash === null) {
           pf.writeFrom(0, nextMemory)
           for (let page = 0; page < Math.ceil(nextMemory.byteLength / CHECKPOINT_PAGE_SIZE); page++) dirty.push(page)
+        } else if (
+          prevMemory.image !== undefined
+          && (prevMemory.image.byteOffset & 7) === 0 && (prevMemory.image.byteLength & 7) === 0
+          && (nextMemory.byteOffset & 7) === 0 && (nextMemory.byteLength & 7) === 0
+        ) {
+          const prev64 = new BigUint64Array(prevMemory.image.buffer, prevMemory.image.byteOffset, prevMemory.image.byteLength >>> 3)
+          const next64 = new BigUint64Array(nextMemory.buffer, nextMemory.byteOffset, nextMemory.byteLength >>> 3)
+          const prevLen = prevMemory.byteLength
+          const wordsPerPage = CHECKPOINT_PAGE_SIZE >>> 3
+          for (let off = 0; off < nextMemory.byteLength; off += CHECKPOINT_PAGE_SIZE) {
+            const end = Math.min(off + CHECKPOINT_PAGE_SIZE, nextMemory.byteLength)
+            let changed = off + CHECKPOINT_PAGE_SIZE > prevLen || end - off !== CHECKPOINT_PAGE_SIZE
+            if (!changed) {
+              const base = off >>> 3
+              for (let w = 0; w < wordsPerPage; w++) {
+                if (prev64[base + w] !== next64[base + w]) { changed = true; break }
+              }
+            }
+            if (changed) {
+              pf.writeFrom(off, nextMemory.subarray(off, end))
+              dirty.push(off / CHECKPOINT_PAGE_SIZE)
+            }
+          }
         } else {
           for (let off = 0; off < nextMemory.byteLength; off += CHECKPOINT_PAGE_SIZE) {
             const end = Math.min(off + CHECKPOINT_PAGE_SIZE, nextMemory.byteLength)
@@ -3118,7 +3548,7 @@ async function runQuantum(
   // A child process of a sliced job runs its command's stoppable build, under the job's descriptor.
   const command = typeof quantum.command === 'string' ? options.commandBuild?.(quantum.command) : undefined
   if (typeof quantum.command === 'string' && command === undefined) return { output: { rejected: 'wasi:command_not_stoppable' }, reads }
-  const program = await readContinuationProgram(cas, command?.programRef ?? programRef, readPart)
+  const program = await readContinuationProgram(cas, command?.programRef ?? programRef, readPart, true)
   if (command !== undefined && program.profile?.polls !== 'io+fuel') return { output: { rejected: 'wasi:command_not_stoppable' }, reads }
   // Before any step: a program over the descriptor's cap is never run, nor its refusal recorded.
   assertContinuationProgramAdmitted(program.maxMemoryBytes, options.descriptorMaxMemoryBytes)
@@ -3154,8 +3584,13 @@ async function runQuantum(
   let prevWasiState: StoredWasiHostState | undefined
   let prevTmp: ProcTmp | undefined
 
-  if (typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)) {
-    const ckptHash = parseCasRef(quantum.checkpointRoot)
+  let warmSnapshot: Uint8Array | undefined
+  const prevCheckpointKey = typeof quantum.checkpointRoot === 'string' && CAS_REF_RE.test(quantum.checkpointRoot)
+    ? quantum.checkpointRoot
+    : undefined
+  let scopedPrevCheckpointKey: string | undefined
+  if (prevCheckpointKey !== undefined) {
+    const ckptHash = parseCasRef(prevCheckpointKey)
     const ckptNode = await cas.get(ckptHash, readPart)
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
     const ckpt = JSON.parse(decodeUtf8(ckptNode.bytes)) as Partial<StoredMerkleCheckpoint>
@@ -3165,13 +3600,28 @@ async function runQuantum(
     }
     prevMemoryRoot = ckpt.memoryRoot
     const memoryBytes = ckpt.memoryBytes as number
+    const candidateWarmKey = `${partition}:${prevCheckpointKey}`
+    // Scope warm reuse by verifying this CAS actually holds the checkpoint's memoryRoot node
+    // (safe across fresh reducer-worker CAS proxies and branch overlays, while never bypassing
+    // missing-node checks on a cold replica that lacks the checkpoint's memory image).
+    const hasMemoryRoot = (await cas.get(parseCasRef(ckpt.memoryRoot), readPart)) !== null
+    if (hasMemoryRoot) {
+      scopedPrevCheckpointKey = candidateWarmKey
+      warmSnapshot = typeof ckpt.commitment === 'string'
+        ? peekWarmContinuationSnapshot(ckpt.commitment, candidateWarmKey, memoryBytes)
+        : undefined
+    }
     if (resident && options.memory !== 'eager' && attempts.lazyRestarts < MAX_LAZY_RESTARTS) {
-      lazyMemory = lazyMerkleMemory(cas, ckpt.memoryRoot, memoryBytes, partition, options.fetchNodes)
+      const memRootHeld = (await cas.get(parseCasRef(ckpt.memoryRoot), readPart)) !== null
+      lazyMemory = lazyMerkleMemory(cas, ckpt.memoryRoot, memoryBytes, partition, options.fetchNodes, memRootHeld)
       const lazy = lazyMemory
       prevMemory = { byteLength: memoryBytes, unchanged: (offset, page) => untouched.pages?.[offset / CHECKPOINT_PAGE_SIZE] !== 0 || lazy.matches(offset / CHECKPOINT_PAGE_SIZE, page) }
+    } else if (warmSnapshot !== undefined) {
+      prevMemory = { byteLength: warmSnapshot.byteLength, image: warmSnapshot, unchanged: (offset, page) => equalBytes(warmSnapshot!.subarray(offset, offset + page.length), page) }
+      prevCheckpointMemory = warmSnapshot
     } else {
       const image = await readMerkleMemory(cas, ckpt.memoryRoot, memoryBytes, partition)
-      prevMemory = { byteLength: image.byteLength, unchanged: (offset, page) => equalBytes(image.subarray(offset, offset + page.length), page) }
+      prevMemory = { byteLength: image.byteLength, image, unchanged: (offset, page) => equalBytes(image.subarray(offset, offset + page.length), page) }
       prevCheckpointMemory = image
     }
     const stackHash = parseCasRef(ckpt.stackRoot)
@@ -3336,6 +3786,7 @@ async function runQuantum(
   }
 
   let res: Awaited<ReturnType<typeof runContinuationParts>>
+  const preferUnguardedWarm = resident && partition !== 'public' && options.memory !== 'eager'
   try {
     res = await runContinuationParts(
       program,
@@ -3345,6 +3796,9 @@ async function runQuantum(
         fuelPolicy,
         maxFuel,
         quantumFuel,
+        borrowMemory: true,
+        ...(scopedPrevCheckpointKey !== undefined ? { warmCheckpointKey: scopedPrevCheckpointKey } : {}),
+        ...(preferUnguardedWarm ? { preferUnguardedWarm: true } : {}),
         ...(lazyMemory !== undefined ? { lazyMemory } : {}),
         ...(wasiHost !== null ? {
           extraImports: wasiHost.imports,
@@ -3410,10 +3864,40 @@ async function runQuantum(
 
   const lazyAbsent = res.absent
   untouched.pages = lazyAbsent
-  if (lazyMemory !== undefined && lazyAbsent === undefined) throw new Error('WASI_PROC_V3_LAZY_MEMORY_RESULT')
+  const ranUnguardedLazy = lazyMemory !== undefined && lazyAbsent === undefined && preferUnguardedWarm
+  if (lazyMemory !== undefined && lazyAbsent === undefined && !ranUnguardedLazy) throw new Error('WASI_PROC_V3_LAZY_MEMORY_RESULT')
+  if (ranUnguardedLazy) {
+    if (warmSnapshot !== undefined) {
+      const snap = warmSnapshot
+      prevMemory = { byteLength: snap.byteLength, image: snap, unchanged: (offset, page) => equalBytes(snap.subarray(offset, offset + page.length), page) }
+    } else if (lazyMemory !== undefined) {
+      const lazy = lazyMemory
+      prevMemory = { byteLength: lazy.byteLength, unchanged: (offset, page) => lazy.matches(offset / CHECKPOINT_PAGE_SIZE, page) }
+    }
+  }
   const { rootRef: memoryRoot, dirty } = await writeDirtyMerkleMemory(cas, prevMemoryRoot, prevMemory, res.memory, partition)
-  if (!resident && res.memory.byteLength > 0) {
-    keepCachedMemoryImage(cas, `${partition}:${parseCasRef(memoryRoot)}:${res.memory.byteLength}`, res.memory)
+  let nextSnapshot: Uint8Array | undefined
+  if (res.status === 'suspended' && res.parkWarmInstance !== undefined && (!resident || options.memory === 'eager' || preferUnguardedWarm)) {
+    if (warmSnapshot !== undefined && warmSnapshot.byteLength === res.memory.byteLength) {
+      for (const page of dirty) {
+        const off = page * CHECKPOINT_PAGE_SIZE
+        const end = Math.min(off + CHECKPOINT_PAGE_SIZE, res.memory.byteLength)
+        warmSnapshot.set(res.memory.subarray(off, end), off)
+      }
+      nextSnapshot = warmSnapshot
+    } else if (warmSnapshot !== undefined && res.memory.byteLength > warmSnapshot.byteLength) {
+      nextSnapshot = new Uint8Array(res.memory.byteLength)
+      nextSnapshot.set(warmSnapshot, 0)
+      for (const page of dirty) {
+        const off = page * CHECKPOINT_PAGE_SIZE
+        const end = Math.min(off + CHECKPOINT_PAGE_SIZE, res.memory.byteLength)
+        nextSnapshot.set(res.memory.subarray(off, end), off)
+      }
+    } else if (res.memory.byteLength > 0) {
+      nextSnapshot = res.memory.slice()
+    }
+  } else if (!resident && res.memory.byteLength > 0) {
+    keepCachedMemoryImage(cas, `${partition}:${parseCasRef(memoryRoot)}:${res.memory.byteLength}`, res.memory.slice())
   }
   const dirtyPages = dirty.length
   // What it compiled outlives the run: the next dlopen of the same build, here or elsewhere, takes it
@@ -3528,6 +4012,7 @@ async function runQuantum(
       usage,
     }
     options.onQuantumObservations?.(observed)
+    res.parkWarmInstance?.(`${partition}:${casRef(ckptHash)}`, nextSnapshot)
     return {
       output: output as unknown as JsonValue,
       reads,

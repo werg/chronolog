@@ -2,7 +2,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { TopicPage, TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
-import { syncTrackedBinding } from './release-migration.js'
+import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
 import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
@@ -39,7 +39,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync } from '@chronolog/records'
+import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, applyAuthorityFact, epochReaderExpired, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView, authorityRegistersDigest } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -1409,6 +1409,11 @@ export class LogSession {
           // (DerivationTable restricts private domains to public program/image/package hashes only)
           prefetchRun: (hashes, request) => this.fetchContent(hashes, undefined,
             request?.links === false ? { links: false } : request?.closure !== undefined ? { closure: request.closure } : undefined),
+          ...(this.#host?.fetchBlob !== undefined ? {
+            fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) =>
+              this.#host!.fetchBlob!(this.logId, rootHash, opts),
+          } : {}),
+          onHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
           earlierAnswer: fn => this.#latestAnswer(fn),
           // What this device runs to prepare its own write can be aborted (`submit` with a signal).
           abortFor: factId => factId === undefined ? undefined : this.#abortable.get(factId),
@@ -1907,6 +1912,9 @@ export class LogSession {
     }
     this.#deferredFoldDomains.clear()
     this.#completePublicTrees = new WeakMap()
+    if (this.#derivations !== null) {
+      this.#derivations.clearWarmContinuationInstances?.()
+    }
     this.#closing = (async () => {
       // A write or peer ingest started before close is running from its call on (`#startRunning`),
       // though it takes its domain's lock only later: a write once it is signed, with the turn's
@@ -2228,8 +2236,10 @@ export class LogSession {
    */
   async #syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number, programs = this.#modulePrograms, restoring = false): Promise<void> {
     if (this.#authorityView === null || programs === null) return
-    const pending = [...this.#authorityView.bindings(cutTimeMs).values()].filter(b =>
-      b.domain === domain && (engine.getBinding(b.topic) !== b.programHash || !engine.hasProgram(b.programHash)))
+    const bindingsAtCut = this.#authorityView.bindings(cutTimeMs)
+    const explicitTopics = new Set(bindingsAtCut.keys())
+    const pending = [...bindingsAtCut.values()].filter(b =>
+      b.domain === domain && needsTrackedBindingSync(engine, b, explicitTopics))
     // Coalesce cold module reads. Registration and migrations still run in binding order.
     // On partial availability let programFor attribute the interruption to the right topic.
     if (pending.length > 1) {
@@ -2241,7 +2251,7 @@ export class LogSession {
       const program = await this.#programFor(b, programs)
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       if (restoring) continue
-      try { await syncTrackedBinding(engine, b, programs) }
+      try { await syncTrackedBinding(engine, b, programs, explicitTopics) }
       catch (cause) {
         if (!b.migrations?.length || cause instanceof FoldInterruptedError) throw cause
         throw new FoldInterruptedError({ reason: 'host-fault', detail: 'TRACK_MIGRATION_FAILED:' + b.topic, cause })
@@ -2627,9 +2637,46 @@ export class LogSession {
    * closure answers. Its next steps read it, so it is not speculative (it runs with data saver on
    * too), and it stops at the image's size (at most `MAX_IDLE_ALLOWANCE`).
    */
+  async #tryStreamMerkleMemory(cas: ContentAddressedStore, rootHash: string, expectedBytes?: number): Promise<boolean> {
+    const host = this.host
+    if (host?.fetchBlob === undefined) return false
+    try {
+      const { warmMerkleMemoryFromStream } = await import('@chronolog/materializer/derivation-table')
+      const warm = await warmMerkleMemoryFromStream(
+        cas,
+        rootHash,
+        expectedBytes,
+        (hash, opts) => host.fetchBlob!(this.logId, hash, opts),
+        'public',
+        { onHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) } },
+      )
+      if (warm === null) return false
+      if (this.#closing === null) {
+        const sb = this.#modulePrograms?.options.sandbox as {
+          readonly useMerkleMemory?: (rootHash: string, bytes: Uint8Array, leafPages?: readonly (readonly [string, number])[]) => void
+        } | undefined
+        sb?.useMerkleMemory?.(warm.rootHash, warm.bytes, warm.leafPages)
+      }
+      return true
+    } catch {
+      return false
+    }
+  }
+
   #idleImage(root: string, memoryBytes: number): void {
     // With its tree's interior nodes: 32 bytes per page and level, under 1/64 of the pages' bytes
-    this.#idleEnqueue({ key: `image:${root}`, priority: 'image', allowance: memoryBytes + Math.ceil(memoryBytes / 64), run: fetch => fetch([root]) })
+    this.#idleEnqueue({
+      key: `image:${root}`,
+      priority: 'image',
+      allowance: memoryBytes + Math.ceil(memoryBytes / 64),
+      run: async fetch => {
+        const cas = this.#modulePrograms?.options.cas
+        if (cas !== undefined && memoryBytes > 0 && memoryBytes <= 128 * 1024 * 1024) {
+          if (await this.#tryStreamMerkleMemory(cas, root, memoryBytes)) return
+        }
+        await fetch([root])
+      },
+    })
   }
 
   /**
@@ -2640,6 +2687,8 @@ export class LogSession {
    */
   prefetchWasiDescriptor(target: {
     readonly descriptorRef: string
+    readonly checkpointRoot?: string | null
+    readonly ramRoot?: string | null
     readonly driveRoot?: string | null
     readonly driveDirs?: readonly string[]
     readonly priority?: 'idle' | 'explicit' | 'active'
@@ -2652,10 +2701,16 @@ export class LogSession {
     const driveHash = typeof target.driveRoot === 'string'
       ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.driveRoot)?.[1] ?? null)
       : null
+    const ckptHash = typeof target.checkpointRoot === 'string'
+      ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.checkpointRoot)?.[1] ?? null)
+      : null
+    const ramHash = typeof target.ramRoot === 'string'
+      ? (/^(?:cas:sha256-)?([0-9a-f]{64})$/u.exec(target.ramRoot)?.[1] ?? null)
+      : null
     const driveDirs = driveHash === null ? [] : [...new Set(target.driveDirs ?? ['/'])].sort()
     const priority = target.priority === 'active' ? 'active' : target.priority === 'idle' ? 'programs' : 'explicit'
     return idle.enqueue({
-      key: `wasi-desc:${h}:${driveHash ?? ''}:${JSON.stringify(driveDirs)}`,
+      key: `wasi-desc:${h}:${ckptHash ?? ''}:${ramHash ?? ''}:${driveHash ?? ''}:${JSON.stringify(driveDirs)}`,
       priority,
       run: async fetch => {
         if (await cas.get(h, 'public') === null) await fetch([h], { links: false })
@@ -2665,11 +2720,46 @@ export class LogSession {
         const progHash = CAS_REF_HEX.exec(desc.program)?.[1]
         if (progHash !== undefined) {
           tasks.push((async () => {
-            if (await cas.get(progHash, 'public') === null) await fetch([progHash])
-            // Once the program binary is in CAS, pre-verify its SHA-256 and compile its
-            // WebAssembly.Module on the reducer worker at background priority so the first
-            // interactive quantum pays 0 ms cold-compile latency.
-            if (this.#closing === null) void this.#warmWasiProgram(desc.program)
+            if (await cas.get(progHash, 'public') === null) await fetch([progHash], { links: false })
+            const host = this.host
+            const progNode = await cas.get(progHash, 'public')
+            let streamed = false
+            if (host?.fetchBlob !== undefined && progNode !== null && progNode.bytes[0] === 0x7b) {
+              try {
+                const parsed = JSON.parse(new TextDecoder().decode(progNode.bytes)) as { readonly format?: unknown; readonly entriesRef?: unknown }
+                const entriesHash = typeof parsed?.entriesRef === 'string' ? CAS_REF_HEX.exec(parsed.entriesRef)?.[1] : undefined
+                if (parsed?.format === 'chronolog-wasm-continuation-program/v2' && entriesHash !== undefined) {
+                  const { warmWasiContinuationProgramFromStream } = await import('@chronolog/materializer/derivation-table')
+                  const entriesFetch = await cas.get(entriesHash, 'public') === null ? fetch([entriesHash]) : Promise.resolve()
+                  const [warm] = await Promise.all([
+                    warmWasiContinuationProgramFromStream(
+                      cas,
+                      desc.program,
+                      (rootHash, opts) => host.fetchBlob!(this.logId, rootHash, opts),
+                      'public',
+                    ),
+                    entriesFetch,
+                  ])
+                  if (warm !== null) {
+                    streamed = true
+                    this.#warmedWasiPrograms.add(desc.program)
+                    if (this.#closing === null) {
+                      const sb = this.#modulePrograms?.options.sandbox as { readonly useWasmContinuation?: (moduleHash: string, module: WebAssembly.Module) => void } | undefined
+                      sb?.useWasmContinuation?.(warm.moduleHash, warm.module)
+                    }
+                  }
+                }
+              } catch {
+                // Fall back to chunked CAS closure fetch below if streaming fails or is unavailable.
+              }
+            }
+            if (!streamed) {
+              await fetch([progHash])
+              // Once the program binary is in CAS, pre-verify its SHA-256 and compile its
+              // WebAssembly.Module on the reducer worker at background priority so the first
+              // interactive quantum pays 0 ms cold-compile latency.
+              if (this.#closing === null) void this.#warmWasiProgram(desc.program)
+            }
           })())
         }
         if (desc.image !== undefined || desc.packages !== undefined) {
@@ -2685,6 +2775,49 @@ export class LogSession {
               if (ph !== undefined && await cas.get(ph, 'public') === null) pkgRoots.push(ph)
             }
             if (pkgRoots.length > 0) await fetch(pkgRoots, { links: false })
+          })())
+        }
+        if (ckptHash !== null) {
+          tasks.push((async () => {
+            let ckptNode = await cas.get(ckptHash, 'public')
+            if (ckptNode === null) {
+              await fetch([ckptHash], { links: false })
+              ckptNode = await cas.get(ckptHash, 'public')
+            }
+            if (ckptNode === null || ckptNode.bytes.byteLength > 256 * 1024) return
+            let parsed: {
+              readonly memoryRoot?: unknown
+              readonly memoryBytes?: unknown
+              readonly stackRoot?: unknown
+              readonly wasiStateRoot?: unknown
+              readonly tmpRoot?: unknown
+              readonly linkRoot?: unknown
+            }
+            try { parsed = JSON.parse(new TextDecoder().decode(ckptNode.bytes)) as typeof parsed }
+            catch { return }
+            const metaHashes: string[] = []
+            for (const ref of [parsed.stackRoot, parsed.wasiStateRoot, parsed.tmpRoot, parsed.linkRoot]) {
+              const mh = typeof ref === 'string' ? CAS_REF_HEX.exec(ref)?.[1] : undefined
+              if (mh !== undefined && await cas.get(mh, 'public') === null) metaHashes.push(mh)
+            }
+            const memHash = typeof parsed.memoryRoot === 'string' ? CAS_REF_HEX.exec(parsed.memoryRoot)?.[1] : undefined
+            const memBytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) ? parsed.memoryBytes : 0
+            const sub: Promise<unknown>[] = []
+            if (metaHashes.length > 0) sub.push(fetch(metaHashes))
+            if (memHash !== undefined && memBytes > 0 && memBytes <= 128 * 1024 * 1024 && await cas.get(memHash, 'public') === null) {
+              sub.push((async () => {
+                if (await this.#tryStreamMerkleMemory(cas, memHash, memBytes)) return
+                await fetch([memHash], { closure: 'adaptive' })
+              })())
+            }
+            if (sub.length > 0) await Promise.all(sub)
+          })())
+        } else if (ramHash !== null) {
+          tasks.push((async () => {
+            if (await cas.get(ramHash, 'public') === null) {
+              if (await this.#tryStreamMerkleMemory(cas, ramHash)) return
+              await fetch([ramHash], { closure: 'adaptive' })
+            }
           })())
         }
         if (driveHash !== null) {
@@ -2812,6 +2945,86 @@ export class LogSession {
     }
   }
 
+  /**
+   * Stream and verify an entire immutable CAS subgraph rooted at `rootHash` via `GET /getBlob?...&t=pack&e=gzip`,
+   * persisting only nodes not already held in `cas`, recording all verified hashes in `#hostHolds`,
+   * and returning `null` cleanly on 404/unsupported/corrupt streams so `#fetchNodesInto` falls back
+   * transparently to chunked `getContent` + peers.
+   */
+  async #tryFetchPackInto(
+    cas: ContentAddressedStore,
+    host: LogServiceApi,
+    rootHash: string,
+    shown: ContentReadProgress | null,
+    progress?: {
+      readonly onBytes?: (bytes: number) => void
+      readonly signal?: AbortSignal
+    },
+  ): Promise<{
+    readonly complete: boolean
+    readonly fetchedCount: number
+    readonly allHashes: readonly string[]
+    readonly frontier: readonly string[]
+  } | null> {
+    if (host.fetchBlob === undefined) return null
+    const canGunzip = typeof DecompressionStream === 'function'
+    try {
+      const response = await host.fetchBlob(this.logId, rootHash, {
+        mediaType: 'pack',
+        ...(canGunzip ? { encoding: 'gzip' as const } : {}),
+        ...(progress?.signal !== undefined ? { signal: progress.signal } : {}),
+      })
+      if (response === null) return null
+      const isGzip = response.headers.get(CAS_BLOB_ENCODING_HEADER) === 'gzip'
+      let bodyStream = response.body
+      if (bodyStream === null) {
+        bodyStream = new Response(await response.arrayBuffer()).body
+      }
+      if (bodyStream === null) return null
+      if (isGzip) {
+        if (!canGunzip) return null
+        bodyStream = bodyStream.pipeThrough(new DecompressionStream('gzip'))
+      }
+      let fetchedCount = 0
+      const decoded = await streamDecodeCasPack(bodyStream, {
+        rootHash,
+        maxBytes: 64 * 1024 * 1024,
+        maxNodes: 32_768,
+        maxNodeBytes: cas.maxChunkBytes + 65_536,
+        ...(progress?.signal !== undefined ? { signal: progress.signal } : {}),
+        onBatch: async batch => {
+          const existing = await cas.getMany(batch.map(n => n.hash), 'public', { view: true })
+          const fresh: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
+          let freshBytes = 0
+          for (let i = 0; i < batch.length; i++) {
+            const node = batch[i]!
+            this.#hostHolds.add(node.hash)
+            for (const link of node.links) this.#hostHolds.add(link)
+            if (existing[i] !== null) continue
+            fresh.push({ hash: node.hash, bytes: node.encoded, partition: 'public' })
+            freshBytes += node.encoded.byteLength
+            shown?.node(node.hash, node.payloadBytes, node.links, true)
+          }
+          if (fresh.length > 0) {
+            await cas.putManyVerified(fresh)
+            fetchedCount += fresh.length
+            progress?.onBytes?.(freshBytes)
+          }
+          shown?.flush()
+        },
+      })
+      return {
+        complete: decoded.complete,
+        fetchedCount,
+        allHashes: decoded.allHashes,
+        frontier: decoded.frontier,
+      }
+    } catch (err) {
+      if (progress?.signal?.aborted === true) throw err
+      return null
+    }
+  }
+
   async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly string[], shown: ContentReadProgress | null, progress?: {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
@@ -2829,12 +3042,55 @@ export class LogSession {
     const seen = new Set<string>()
     const trackComplete = progress?.links !== false && progress?.bestEffort !== true
     const completeTrees = trackComplete ? this.#completeTreesFor(cas) : null
+    const packEligible = host !== null && host.fetchBlob !== undefined
+      && progress?.links !== false
+      && progress?.closure !== false
+      && progress?.bestEffort !== true
+      && initialRoots.size > 0
+      && initialRoots.size <= 4
+    const packAttempted = new Set<string>()
+    const rootCandidateLinks = new Map<string, readonly string[]>()
     // A fully warm root produces no progress. Inside a cold root the listener
     // still needs cached leaf sizes to account for a resumed transfer.
     const walkedInterior: string[] = []
     let hadIncomplete = false
     let fetched = 0
     let round = 0
+    const applyPackedRoots = async (candidates: readonly string[], todo: string[]): Promise<void> => {
+      if (host === null) return
+      const receivedSet = new Set<string>()
+      for (const rootHash of candidates) {
+        if (packAttempted.has(rootHash)) continue
+        packAttempted.add(rootHash)
+        const packed = await this.#tryFetchPackInto(cas, host, rootHash, shown, progress)
+        if (packed === null) continue
+        fetched += packed.fetchedCount
+        for (const h of packed.allHashes) {
+          seen.add(h)
+          receivedSet.add(h)
+        }
+        if (packed.complete) {
+          if (completeTrees !== null && completeTrees === this.#completeTreesFor(cas)) {
+            completeTrees.delete(rootHash)
+            completeTrees.add(rootHash)
+          }
+        } else {
+          for (const h of packed.frontier) if (!seen.has(h)) want.push(h)
+        }
+      }
+      if (receivedSet.size > 0) {
+        let write = 0
+        for (let i = 0; i < todo.length; i++) {
+          if (!receivedSet.has(todo[i]!)) todo[write++] = todo[i]!
+        }
+        todo.length = write
+        let wWrite = 0
+        for (let i = 0; i < want.length; i++) {
+          if (!receivedSet.has(want[i]!)) want[wWrite++] = want[i]!
+        }
+        want.length = wWrite
+      }
+    }
     while (want.length > 0) {
       progress?.signal?.throwIfAborted()
       const todo: string[] = []
@@ -2866,13 +3122,45 @@ export class LogSession {
             roundHits++
             shown?.node(h, node.bytes.byteLength, node.links, false)
             if (progress?.links !== false) {
+              if (packEligible && round === 0 && initialRoots.has(h) && node.links.length >= 6 && !packAttempted.has(h)) {
+                rootCandidateLinks.set(h, node.links)
+              }
               if (node.links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(h)
               for (const link of node.links) if (!seen.has(link)) want.push(link)
             }
           }
         }
       }
+      const preferPeersNow = progress?.idle !== true && this.#hasPeerNodes() && this.#now() < this.#peerPreferredUntil
+      // Trigger A: Pre-indexed cold root (e.g. a package library `chronolog-tree/v1` whose root
+      // node was already fetched alone, now faulted whole with `[fileHash, treeRoot]` or `[treeRoot]`).
+      if (packEligible && !preferPeersNow && rootCandidateLinks.size > 0) {
+        const coldRoots: string[] = []
+        for (const [rootHash, links] of rootCandidateLinks) {
+          if (packAttempted.has(rootHash) || (current && completeTrees.has(rootHash))) continue
+          const sampleCount = Math.min(8, links.length)
+          const step = Math.max(1, Math.floor(links.length / sampleCount))
+          const sample: string[] = []
+          for (let i = 0; i < links.length && sample.length < sampleCount; i += step) sample.push(links[i]!)
+          const held = await cas.getMany(sample, 'public', { view: true })
+          const hitCount = held.reduce((n, item) => n + (item !== null ? 1 : 0), 0)
+          if (hitCount * 4 < sample.length) coldRoots.push(rootHash)
+        }
+        rootCandidateLinks.clear()
+        if (coldRoots.length > 0) {
+          await applyPackedRoots(coldRoots, todo)
+        }
+      }
       if (todo.length === 0) continue
+      // Trigger B: Multi-node cold subgraph discovered after round 0 (e.g. cold > 2 MiB package,
+      // `/www` bundle, `chronolog-blob/v1`, `linkRoot`, machine ROM, or VFS snapshot).
+      if (packEligible && !preferPeersNow && todo.length >= 6 && roundHits * 4 <= todo.length) {
+        const remainingRoots = [...initialRoots].filter(r => !packAttempted.has(r) && !(current && completeTrees.has(r)))
+        if (remainingRoots.length > 0) {
+          await applyPackedRoots(remainingRoots, todo)
+          if (todo.length === 0) continue
+        }
+      }
       const currentRound = round++
       // Split large missing-hash sets into deterministic slices and fetch in parallel
       // for demand reads so every chunk hits edge/CDN immutable caches with zero Durable Object reads.
@@ -2911,9 +3199,10 @@ export class LogSession {
           this.#peerPreferredUntil = 0
         }
       }
-      const eagerPrefetch = isIdle && (progress?.idlePriority === 'active' || progress?.idlePriority === 'explicit')
-      const FETCH_SLICE_HASHES = !isIdle ? 64 : eagerPrefetch ? 32 : 8
-      const FETCH_CONCURRENCY = !isIdle ? 8 : eagerPrefetch ? 4 : 1
+      const activePrefetch = isIdle && progress?.idlePriority === 'active'
+      const explicitPrefetch = isIdle && progress?.idlePriority === 'explicit'
+      const FETCH_SLICE_HASHES = !isIdle || activePrefetch ? 64 : explicitPrefetch ? 32 : 8
+      const FETCH_CONCURRENCY = !isIdle ? 8 : activePrefetch ? 6 : explicitPrefetch ? 4 : 1
       const slices: string[][] = []
       if (host !== null) {
         for (let i = 0; i < hostTodo.length; i += FETCH_SLICE_HASHES) slices.push(hostTodo.slice(i, i + FETCH_SLICE_HASHES))
@@ -4143,24 +4432,45 @@ export class LogSession {
           const host = this.host
           // One tree a run reads whole (a package): pages can show it streaming in
           const shown = trees.length === 1 && this.#contentProgress.active ? new ContentReadProgress(this.#contentProgress, trees) : null
-          let loaded = cas && host ? await fetchBoundedContent(cas, trees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
-            scratch?.signal.throwIfAborted()
-            const answer = await host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true })
-            scratch?.signal.throwIfAborted()
-            return answer
-          }, 'tree', {
-            closure: true,
-            onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
-              if (fetched) {
-                this.#hostHolds.add(h)
-                for (const link of links) this.#hostHolds.add(link)
+          let loaded = false
+          const remainingTrees: string[] = []
+          if (cas && host && host.fetchBlob !== undefined && trees.length <= 4) {
+            for (const treeRoot of trees) {
+              const packed = await this.#tryFetchPackInto(cas, host, treeRoot, shown, scratch ? { signal: scratch.signal } : undefined)
+              if (packed !== null && packed.complete) {
+                const completeTrees = this.#completeTreesFor(cas)
+                completeTrees.delete(treeRoot)
+                completeTrees.add(treeRoot)
+                continue
               }
-              shown?.node(h, bytes, links, fetched)
-            },
-            ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
-          }).then(() => true, () => false) : false
+              // Streamed partial packs already persisted their verified prefix into `cas`;
+              // `fetchBoundedContent` skips cached nodes and finishes only the missing frontier.
+              remainingTrees.push(treeRoot)
+            }
+            loaded = remainingTrees.length === 0
+          } else {
+            remainingTrees.push(...trees)
+          }
+          if (!loaded && cas && host && remainingTrees.length > 0) {
+            loaded = await fetchBoundedContent(cas, remainingTrees, CONTENT_TREE_FETCH_LIMITS, async hashes => {
+              scratch?.signal.throwIfAborted()
+              const answer = await host.getContent(this.logId, hashes, { encodings: ['deflate-raw'], closure: true })
+              scratch?.signal.throwIfAborted()
+              return answer
+            }, 'tree', {
+              closure: true,
+              onNode: (h: string, bytes: number, links: readonly string[], fetched: boolean) => {
+                if (fetched) {
+                  this.#hostHolds.add(h)
+                  for (const link of links) this.#hostHolds.add(link)
+                }
+                shown?.node(h, bytes, links, fetched)
+              },
+              ...(shown !== null ? { onAnswer: () => shown.flush() } : {}),
+            }).then(() => true, () => false)
+          }
           if (!loaded && cas && host && this.#hasContentFallback()) {
-            loaded = await this.#fetchNodesInto(cas, host, trees, shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)
+            loaded = await this.#fetchNodesInto(cas, host, remainingTrees, shown, scratch ? { signal: scratch.signal } : undefined).then(() => true, () => false)
           }
           shown?.flush(true, loaded)
           scratch?.signal.throwIfAborted()
@@ -8107,6 +8417,7 @@ export class LogSession {
     return this.#branchesAccessView = {
       domainSpecs: this.#domainSpecs,
       syncBindings: (...args) => this.#syncBindings(...args),
+      flushDeferredFolds: (...args) => this.flushDeferredFolds(...args),
       engines: this.#engines,
       domainOfTopic: (...args) => this.domainOfTopic(...args),
       modulePrograms: this.#modulePrograms,
@@ -8147,6 +8458,7 @@ export class LogSession {
       onLogGroupEpoch: (...args) => this.#onLogGroupEpoch(...args),
       pseudonymSeeds: this.#pseudonymSeeds,
       get host() { return session.host },
+      noteHostHolds: hashes => { for (const h of hashes) this.#hostHolds.add(h) },
       familyRootIfCopy: (...args) => this.#familyRootIfCopy(...args),
       logGenesis: () => this.#logGenesis(),
     }

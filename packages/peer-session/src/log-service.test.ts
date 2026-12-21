@@ -1566,3 +1566,386 @@ it('a cached unsigned boot cannot backdate the next signed boot proof', async ()
     expect(boot.mock.calls[1]![0].authProof!.issuedAtMs).toBeGreaterThan(Date.now() - 30_000)
   } finally { await session.close() }
 })
+
+it('GET /getBlob streams single-leaf and multi-chunk blob-dag payloads with immutable headers and verifies continuation streams', async () => {
+  const { putBlobDag, CAS_BLOB_CHUNK_BYTES } = await import('@chronolog/records')
+  const {
+    clearWarmContinuationInstances,
+    compileWasmContinuation,
+    putWasmContinuationProgram,
+    warmWasiContinuationProgramFromStream,
+  } = await import('@chronolog/materializer')
+  const owner = createLogIdentity()
+  const store = new MemoryBytesStore()
+  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const service = host.service
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const localCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+  // 1. Single-leaf payload
+  const leafPayload = new Uint8Array([0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00])
+  const leafHash = await localCas.put(leafPayload, [], 'public')
+
+  // 2. Multi-chunk blob-dag (> 2 chunks)
+  const bigPayload = new Uint8Array(CAS_BLOB_CHUNK_BYTES * 2 + 12345)
+  for (let i = 0; i < bigPayload.length; i++) bigPayload[i] = (i * 31 + 7) & 0xff
+  const bigBlob = await putBlobDag(localCas, bigPayload, 'public')
+
+  // 3. Real continuation program manifest + module blob
+  // Minimal valid Wasm module exporting `(func (export "main") (result i32) (i32.const 42))`
+  const minimalWasm = new Uint8Array([
+    0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00,
+    0x01, 0x05, 0x01, 0x60, 0x00, 0x01, 0x7f,
+    0x03, 0x02, 0x01, 0x00,
+    0x07, 0x08, 0x01, 0x04, 0x6d, 0x61, 0x69, 0x6e, 0x00, 0x00,
+    0x0a, 0x06, 0x01, 0x04, 0x00, 0x41, 0x2a, 0x0b,
+  ])
+  const prog = await compileWasmContinuation(minimalWasm, {
+    maxMemoryBytes: 65536,
+    stackMemoryBytes: 65536,
+    polls: 'fuel',
+    allowWasi: false,
+    residency: true,
+  })
+  const progRef = await putWasmContinuationProgram(localCas, prog, 'public')
+  const progHash = progRef.slice('cas:sha256-'.length)
+
+  const roots = [leafHash, bigBlob.hash, progHash]
+  const sub = await localCas.collectSubgraph(roots, { allowedPartition: 'public' })
+  await service.putContent(signHostRequest({
+    logId: genesis.logId,
+    action: 'put_content',
+    body: {
+      nodes: sub.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })),
+      roots,
+    },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+
+  const handler = createLogServiceHandler(host)
+  const client = connectLogService('https://example.test/log', {
+    fetch: async (input, init) => (await handler(new Request(input, init)))!,
+  })
+
+  // Leaf GET /getBlob
+  const leafRes = await client.fetchBlob!(genesis.logId, leafHash, { mediaType: 'wasm' })
+  expect(leafRes).not.toBeNull()
+  expect(leafRes!.headers.get('content-type')).toContain('application/wasm')
+  expect(leafRes!.headers.get('cache-control')).toContain('immutable')
+  expect(leafRes!.headers.get('content-length')).toBe(String(leafPayload.byteLength))
+  expect(new Uint8Array(await leafRes!.arrayBuffer())).toEqual(leafPayload)
+
+  // Multi-chunk blob-dag GET /getBlob
+  const bigRes = await client.fetchBlob!(genesis.logId, bigBlob.hash)
+  expect(bigRes).not.toBeNull()
+  expect(bigRes!.headers.get('content-length')).toBe(String(bigPayload.byteLength))
+  expect(new Uint8Array(await bigRes!.arrayBuffer())).toEqual(bigPayload)
+
+  // Missing blob returns null cleanly
+  expect(await client.fetchBlob!(genesis.logId, 'f'.repeat(64))).toBeNull()
+
+  // warmWasiContinuationProgramFromStream: valid stream compiles & verifies
+  clearWarmContinuationInstances()
+  const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const manifestNode = (await localCas.get(progHash, 'public'))!
+  await coldCas.put(manifestNode.bytes, manifestNode.links, 'public')
+  const warmed = await warmWasiContinuationProgramFromStream(
+    coldCas,
+    progRef,
+    (rootHash, opts) => client.fetchBlob!(genesis.logId, rootHash, opts),
+    'public',
+  )
+  expect(warmed).not.toBeNull()
+  expect(warmed!.moduleHash).toBe(prog.moduleHash)
+  expect(warmed!.module).toBeInstanceOf(WebAssembly.Module)
+
+  // Tampered stream must reject with CAS_HASH_MISMATCH
+  clearWarmContinuationInstances()
+  const coldCas2 = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await coldCas2.put(manifestNode.bytes, manifestNode.links, 'public')
+  await expect(warmWasiContinuationProgramFromStream(
+    coldCas2,
+    progRef,
+    async () => {
+      const bad = prog.bytes.slice()
+      bad[bad.length - 1]! ^= 0xff
+      return new Response(bad, { headers: { 'content-type': 'application/wasm' } })
+    },
+    'public',
+  )).rejects.toThrow('CAS_HASH_MISMATCH')
+  clearWarmContinuationInstances()
+})
+
+it('GET /getBlob streams multi-level MerklePageFile images and warmMerkleMemoryFromStream verifies Merkle root, CoW commits, and tamper rejection', async () => {
+  const { MERKLE_PAGE_SIZE, MerklePageFile } = await import('@chronolog/records')
+  const { clearWarmContinuationInstances, warmMerkleMemoryFromStream } = await import('@chronolog/materializer')
+  const owner = createLogIdentity()
+  const store = new MemoryBytesStore()
+  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const service = host.service
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const localCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+  // Build a depth-2 sparse+dense MerklePageFile (> 64 pages, zero holes, duplicate page, partial tail)
+  const pf = new MerklePageFile({
+    dbRoot: null,
+    cas: localCas,
+    partition: 'public',
+    onMissingCas: h => { throw new Error(`MISSING:${h}`) },
+  })
+  const pageA = new Uint8Array(MERKLE_PAGE_SIZE)
+  for (let i = 0; i < pageA.length; i++) pageA[i] = (i * 29 + 11) & 0xff
+  const pageB = new Uint8Array(MERKLE_PAGE_SIZE).fill(0x7c)
+  pf.writeFrom(0, pageA)
+  pf.writeFrom(2 * MERKLE_PAGE_SIZE, pageB)
+  pf.writeFrom(65 * MERKLE_PAGE_SIZE, pageA) // duplicate leaf in 2nd subtree
+  pf.writeFrom(140 * MERKLE_PAGE_SIZE, new Uint8Array([9, 8, 7, 6, 5, 4, 3])) // non-page-aligned tail
+  const memRoot = pf.commit()
+  const expectedImage = pf.readRange(0, pf.byteLength)
+
+  const sub = await localCas.collectSubgraph([memRoot], { allowedPartition: 'public' })
+  await service.putContent(signHostRequest({
+    logId: genesis.logId,
+    action: 'put_content',
+    body: {
+      nodes: sub.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })),
+      roots: [memRoot],
+    },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+
+  const handler = createLogServiceHandler(host)
+  const client = connectLogService('https://example.test/log', {
+    fetch: async (input, init) => (await handler(new Request(input, init)))!,
+  })
+
+  // Raw GET /getBlob streams exact flat byte image with Content-Length + immutable Cache-Control
+  const rawRes = await client.fetchBlob!(genesis.logId, memRoot, { mediaType: 'octet-stream' })
+  expect(rawRes).not.toBeNull()
+  expect(rawRes!.headers.get('content-type')).toContain('application/octet-stream')
+  expect(rawRes!.headers.get('cache-control')).toContain('immutable')
+  expect(rawRes!.headers.get('content-length')).toBe(String(expectedImage.byteLength))
+  expect(new Uint8Array(await rawRes!.arrayBuffer())).toEqual(expectedImage)
+
+  // warmMerkleMemoryFromStream verifies Merkle root, stores ONLY structure nodes, and reports allHashes to onHostHolds
+  clearWarmContinuationInstances()
+  const coldCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const hostHolds = new Set<string>()
+  const warmed = await warmMerkleMemoryFromStream(
+    coldCas,
+    `cas:sha256-${memRoot}`,
+    expectedImage.byteLength,
+    (rootHash, opts) => client.fetchBlob!(genesis.logId, rootHash, opts),
+    'public',
+    { onHostHolds: hashes => { for (const h of hashes) hostHolds.add(h) } },
+  )
+  expect(warmed).not.toBeNull()
+  expect(warmed!.rootHash).toBe(memRoot)
+  expect(warmed!.bytes).toEqual(expectedImage)
+  expect(warmed!.leafPages.length).toBe(3) // 3 distinct non-zero leaves (pageA, pageB, partial tail)
+  expect(hostHolds.has(memRoot)).toBe(true)
+  expect(hostHolds.size).toBe(sub.length)
+  // Root manifest is in coldCas, while unchanged leaf nodes were NOT bloated into coldCas
+  expect(await coldCas.get(memRoot, 'public')).not.toBeNull()
+  expect(await coldCas.get(warmed!.leafPages[0]![0], 'public')).toBeNull()
+
+  // CoW commit on coldCas (seeded only with structure nodes) matches localCas bit-for-bit
+  const dirty = new Uint8Array(MERKLE_PAGE_SIZE).fill(0xab)
+  const refPf = new MerklePageFile({ dbRoot: memRoot, cas: localCas, partition: 'public', onMissingCas: h => { throw new Error(`MISSING:${h}`) } })
+  refPf.writeFrom(1 * MERKLE_PAGE_SIZE, dirty)
+  const expectedNext = refPf.commit()
+
+  const coldPf = new MerklePageFile({ dbRoot: memRoot, cas: coldCas, partition: 'public', onMissingCas: h => { throw new Error(`MISSING:${h}`) } })
+  coldPf.writeFrom(1 * MERKLE_PAGE_SIZE, dirty)
+  expect(coldPf.commit()).toBe(expectedNext)
+
+  // Tampered stream rejects with CAS_HASH_MISMATCH
+  clearWarmContinuationInstances()
+  const coldCas2 = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  await expect(warmMerkleMemoryFromStream(
+    coldCas2,
+    memRoot,
+    expectedImage.byteLength,
+    async () => {
+      const bad = expectedImage.slice()
+      bad[65 * MERKLE_PAGE_SIZE + 17]! ^= 0x01
+      return new Response(bad, { headers: { 'content-type': 'application/octet-stream' } })
+    },
+    'public',
+  )).rejects.toThrow('CAS_HASH_MISMATCH')
+
+  // Missing blob returns null cleanly (enabling chunked fallback)
+  clearWarmContinuationInstances()
+  expect(await warmMerkleMemoryFromStream(
+    coldCas2,
+    memRoot,
+    expectedImage.byteLength,
+    async () => null,
+    'public',
+  )).toBeNull()
+  clearWarmContinuationInstances()
+})
+
+it('GET /getBlob?...&t=pack&e=gzip streams verified arbitrary CAS subgraphs and LogSession.fetchContent uses it automatically with clean fallback', async () => {
+  const {
+    CAS_BLOB_ENCODING_HEADER,
+    CAS_PACK_MEDIA_TYPE,
+    decodeTreeNode,
+    encodeTreeNode,
+    putBlobDag,
+    readBlobDag,
+    streamDecodeCasPack,
+  } = await import('@chronolog/records')
+  const owner = createLogIdentity()
+  const store = new MemoryBytesStore()
+  const host = openLogServiceHost({ identity: createLogIdentity(), store })
+  const service = host.service
+  const genesis = await createLog(service, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['os'] }] })
+  const localCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+
+  // Build a realistic chronolog-tree/v1 package with 12 files including a multi-chunk blob-dag
+  const entries: Record<string, string> = {}
+  const expectedFiles = new Map<string, Uint8Array>()
+  for (let i = 0; i < 12; i++) {
+    const bytes = new Uint8Array(i === 0 ? 300_000 : 12_000)
+    for (let j = 0; j < bytes.length; j++) bytes[j] = ((i + 1) * 37 + j * 13) & 0xff
+    const blob = await putBlobDag(localCas, bytes, 'public')
+    entries[`pkg/mod_${i}.py`] = `cas:sha256-${blob.hash}`
+    expectedFiles.set(`pkg/mod_${i}.py`, bytes)
+  }
+  const encodedTree = encodeTreeNode({ format: 'chronolog-tree/v1', entries })
+  const treeRoot = await localCas.put(encodedTree.bytes, encodedTree.links, 'public')
+  const firstFileHash = entries['pkg/mod_0.py']!.slice('cas:sha256-'.length)
+
+  const sub = await localCas.collectSubgraph([treeRoot], { allowedPartition: 'public' })
+  await service.putContent(signHostRequest({
+    logId: genesis.logId,
+    action: 'put_content',
+    body: {
+      nodes: sub.map(n => ({ hash: n.hash, encoded: n.bytes, partition: 'public' as const })),
+      roots: [treeRoot],
+    },
+    issuedAtMs: Date.now(),
+    signer: owner,
+  }))
+
+  let getBlobCalls = 0
+  let getContentCalls = 0
+  const handler = createLogServiceHandler(host)
+  const trackedClient = connectLogService('https://example.test/log', {
+    signals: false,
+    fetch: async (input, init) => {
+      const u = new URL(input)
+      if (u.pathname.endsWith('/getBlob')) getBlobCalls++
+      else if (u.pathname.endsWith('/getContent')) getContentCalls++
+      return (await handler(new Request(input, init)))!
+    },
+  })
+
+  // 1. Direct GET /getBlob?...&t=pack&e=gzip streams compressed CLPK v1 with immutable cache headers
+  const packRes = await trackedClient.fetchBlob!(genesis.logId, treeRoot, { mediaType: 'pack', encoding: 'gzip' })
+  expect(packRes).not.toBeNull()
+  expect(packRes!.headers.get('content-type')).toContain(CAS_PACK_MEDIA_TYPE)
+  expect(packRes!.headers.get('cache-control')).toContain('immutable')
+  expect(packRes!.headers.get(CAS_BLOB_ENCODING_HEADER)).toBe('gzip')
+  const decompressed = packRes!.body!.pipeThrough(new DecompressionStream('gzip'))
+  const decodedPack = await streamDecodeCasPack(decompressed, {
+    rootHash: treeRoot,
+    maxBytes: 64 * 1024 * 1024,
+    maxNodes: 32_768,
+    maxNodeBytes: 8 * 1024 * 1024,
+    onBatch: async () => {},
+  })
+  expect(decodedPack.complete).toBe(true)
+  expect(decodedPack.nodeCount).toBe(sub.length)
+  expect(decodedPack.frontier).toEqual([])
+
+  // 2. PACK_PARTIAL stops cleanly at maxStreamPackBytes and yields exact remaining frontier
+  const cappedHandler = createLogServiceHandler(host, { maxStreamPackBytes: 25_000 })
+  const cappedClient = connectLogService('https://example.test/log', {
+    signals: false,
+    fetch: async (input, init) => (await cappedHandler(new Request(input, init)))!,
+  })
+  const partialRes = await cappedClient.fetchBlob!(genesis.logId, treeRoot, { mediaType: 'pack' })
+  expect(partialRes).not.toBeNull()
+  const partialDecoded = await streamDecodeCasPack(partialRes!.body!, {
+    rootHash: treeRoot,
+    maxBytes: 64 * 1024 * 1024,
+    maxNodes: 32_768,
+    maxNodeBytes: 8 * 1024 * 1024,
+    onBatch: async () => {},
+  })
+  expect(partialDecoded.complete).toBe(false)
+  expect(partialDecoded.nodeCount).toBeGreaterThanOrEqual(1)
+  expect(partialDecoded.nodeCount).toBeLessThan(sub.length)
+  expect(partialDecoded.frontier.length).toBeGreaterThan(0)
+
+  // 3. Automatic LogSession.fetchContent pack fast-path on pre-indexed cold tree (`[fileHash, treeRoot]`)
+  const reader = await LogApplicationSession.open({
+    genesis,
+    identity: createLogIdentity(),
+    host: trackedClient,
+    store: new MemoryBytesStore(),
+    syncIntervalMs: 0,
+    prefetch: false,
+  })
+  try {
+    // Step 3a: Fetch only the tree manifest alone (as PackageMounts.#unheldLibraries does)
+    await reader.session.fetchContent([treeRoot], undefined, { links: false })
+    getBlobCalls = 0
+    getContentCalls = 0
+
+    // Step 3b: Fault on `[firstFileHash, treeRoot]` -> should fire 1 GET /getBlob?...&t=pack&e=gzip and 0 getContent calls!
+    const fetchedCount = await reader.session.fetchContent([firstFileHash, treeRoot])
+    expect(getBlobCalls).toBe(1)
+    expect(getContentCalls).toBe(0)
+    expect(fetchedCount).toBe(sub.length - 1) // treeRoot was already in CAS
+
+    // Verify every file is intact in reader.cas
+    const treeNode = await reader.cas.get(treeRoot, 'public')
+    expect(treeNode).not.toBeNull()
+    const readTree = decodeTreeNode(treeNode!.bytes)
+    expect(Object.keys(readTree.entries).length).toBe(12)
+    for (const [path, expectedBytes] of expectedFiles) {
+      const ref = readTree.entries[path]!
+      const got = await readBlobDag(reader.cas, ref.slice('cas:sha256-'.length), 'public')
+      expect(got).toEqual(expectedBytes)
+    }
+
+    // Step 3c: Second fetchContent([treeRoot]) hits completeTrees with 0 network calls
+    getBlobCalls = 0
+    getContentCalls = 0
+    expect(await reader.session.fetchContent([treeRoot])).toBe(0)
+    expect(getBlobCalls).toBe(0)
+    expect(getContentCalls).toBe(0)
+  } finally {
+    await reader.close()
+  }
+
+  // 4. Clean fallback to getContent when GET /getBlob returns 500
+  const failingBlobClient = connectLogService('https://example.test/log', {
+    signals: false,
+    fetch: async (input, init) => {
+      if (new URL(input).pathname.endsWith('/getBlob')) return new Response('unavailable', { status: 500 })
+      return (await handler(new Request(input, init)))!
+    },
+  })
+  const fallbackReader = await LogApplicationSession.open({
+    genesis,
+    identity: createLogIdentity(),
+    host: failingBlobClient,
+    store: new MemoryBytesStore(),
+    syncIntervalMs: 0,
+    prefetch: false,
+  })
+  try {
+    await fallbackReader.session.fetchContent([treeRoot], undefined, { links: false })
+    await fallbackReader.session.fetchContent([firstFileHash, treeRoot])
+    const got0 = await readBlobDag(fallbackReader.cas, firstFileHash, 'public')
+    expect(got0).toEqual(expectedFiles.get('pkg/mod_0.py'))
+  } finally {
+    await fallbackReader.close()
+  }
+})

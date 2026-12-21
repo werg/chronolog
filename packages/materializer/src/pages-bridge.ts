@@ -141,9 +141,9 @@ export function diffRoots(fromRoot, toRoot) {
  */
 export const PROLLY_MODULE_SHIM = `
 const _h = globalThis.__chronologHost;
-const _prollyEmpty = _h.prollyEmpty, _prollyGet = _h.prollyGet, _prollyMutate = _h.prollyMutate, _prollyRange = _h.prollyRange, _prollyCount = _h.prollyCount;
+const _prollyEmpty = _h.prollyEmpty, _prollyGet = _h.prollyGet, _prollyMutate = _h.prollyMutate, _prollyRange = _h.prollyRange, _prollyCount = _h.prollyCount, _prollySpliceTree = _h.prollySpliceTree;
 const _parse = JSON.parse, _stringify = JSON.stringify, _Str = String;
-delete _h.prollyEmpty; delete _h.prollyGet; delete _h.prollyMutate; delete _h.prollyRange; delete _h.prollyCount;
+delete _h.prollyEmpty; delete _h.prollyGet; delete _h.prollyMutate; delete _h.prollyRange; delete _h.prollyCount; delete _h.prollySpliceTree;
 export function createEmpty(options = {}) {
   return _prollyEmpty(_stringify(options ?? {}));
 }
@@ -165,6 +165,9 @@ export function range(root, options = {}) {
 }
 export function count(root) {
   return _prollyCount(_Str(root));
+}
+export function spliceTree(root, spec = {}) {
+  return _parse(_prollySpliceTree(_Str(root), _stringify(spec ?? {})));
 }
 `
 

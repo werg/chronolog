@@ -1,6 +1,6 @@
 import { SessionError } from './operation-error.js'
 import { queryTopics } from './log-programs.js'
-import { syncTrackedBinding } from './release-migration.js'
+import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForeignImportCut, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
@@ -63,6 +63,7 @@ export function copyFoldHeads(heads: DomainFoldHeads): DomainFoldHeads {
 export interface LogSessionBranchesAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
+  flushDeferredFolds(domain?: string): Promise<void>
   readonly engines: Map<string, DomainFoldEngine>
   readonly domainOfTopic: LogSession['domainOfTopic']
   readonly modulePrograms: ModulePrograms | null
@@ -91,6 +92,7 @@ export interface LogSessionBranchesAccess {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
     readonly links?: false
+    readonly closure?: false | 'adaptive'
   }): Promise<number>
   readonly openCandidate: LogSession['openCandidate']
   /** The latest derivation answer the session learned for a descriptor (`cas:sha256-…`). */
@@ -111,8 +113,36 @@ export interface LogSessionBranchesAccess {
   onLogGroupEpoch(group: string, epoch: number): Promise<{ readonly keyCommitment: string; readonly pseudonyms: readonly string[] }>
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly host: LogSession['host']
+  noteHostHolds(hashes: readonly string[]): void
   familyRootIfCopy(): Promise<{ readonly familyRootLogId?: string }>
   logGenesis(): Promise<DomainLogGenesis>
+}
+
+function buildIsolatedCore(
+  session: LogSessionBranchesAccess,
+  spec: DomainRecord,
+  parts: Parameters<SessionBranchEngine['apply']>[0],
+  options: CandidateSimulationOptions,
+) {
+  const { assumes, commandId, authorTimeMs } = options
+  const label = domainLabel(spec)
+  const nowMs = authorTimeMs ?? session.now()
+  const unsigned: UnsignedFact = {
+    v: 1, author: session.identity.publicKey, authorTime: nowMs, label,
+    target: options.target ?? { kind: 'log', logId: session.logId },
+    ...(label !== 'public' && { epoch: session.getGroupKey(label)?.epoch ?? 1 }),
+    parts: [
+      ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
+      ...session.guestCredentialParts(spec),
+    ],
+    ...(commandId !== undefined && { commandId }),
+    ...(assumes?.length ? { assumes } : {}),
+  }
+  // Declarations depend on the label and parts alone. Compute them once,
+  // before choosing the nonce, so a preview and its write share an intent.
+  const content = session.declarations(unsigned)
+  const core = content.length > 0 ? { ...unsigned, content } : unsigned
+  return { core, nowMs }
 }
 
 /** Candidates and local branches both fold one isolated signed fact. Only
@@ -131,25 +161,9 @@ async function foldIsolated(
     readonly wire?: boolean
   },
 ) {
-  const { signal, assumes, commandId, authorTimeMs } = options
+  const { signal, authorTimeMs } = options
   signal?.throwIfAborted()
-  const label = domainLabel(spec)
-  const nowMs = authorTimeMs ?? session.now()
-  const unsigned: UnsignedFact = {
-    v: 1, author: session.identity.publicKey, authorTime: nowMs, label,
-    target: options.target ?? { kind: 'log', logId: session.logId },
-    ...(label !== 'public' && { epoch: session.getGroupKey(label)?.epoch ?? 1 }),
-    parts: [
-      ...parts.map(p => ({ kind: 'command' as const, topic: p.topic, command: p.command, input: p.input })),
-      ...session.guestCredentialParts(spec),
-    ],
-    ...(commandId !== undefined && { commandId }),
-    ...(assumes?.length ? { assumes } : {}),
-  }
-  // Declarations depend on the label and parts alone. Compute them once,
-  // before choosing the nonce, so a preview and its write share an intent.
-  const content = session.declarations(unsigned)
-  const core = content.length > 0 ? { ...unsigned, content } : unsigned
+  const { core, nowMs } = buildIsolatedCore(session, spec, parts, options)
   const { nonces, use, scratch } = policy
   const key = nonces && authorTimeMs !== undefined ? computeIntentId(core) : null
   const nonce = (key === null ? undefined : nonces?.get(key)) ?? globalThis.crypto.getRandomValues(new Uint8Array(12))
@@ -169,7 +183,7 @@ async function foldIsolated(
       nonces.set(key, nonce)
       if (nonces.size > 64) nonces.delete(nonces.keys().next().value!)
     }
-    return { factId, outcomes }
+    return { factId, outcomes, key }
   } catch (error) {
     signal?.throwIfAborted()
     throw error
@@ -301,7 +315,16 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
             isDeterministicCode: isDeterministicSandboxCode,
             // Into the branch overlay, as its faults are: a run's program, package roots and (on public
             // domains) the drive files the session's latest answer read, before its first attempt.
-            prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, { signal: abort.signal, ...(request?.links === false ? { links: false as const } : {}) }),
+            prefetchRun: (hashes, request) => session.fetchContentInto(cas, hashes, {
+              signal: abort.signal,
+              ...(request?.links === false ? { links: false as const } : {}),
+              ...(request?.closure !== undefined ? { closure: request.closure } : {}),
+            }),
+            ...(session.host?.fetchBlob !== undefined ? {
+              fetchBlob: (rootHash: string, opts?: { readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'; readonly encoding?: 'gzip'; readonly signal?: AbortSignal }) =>
+                session.host!.fetchBlob!(session.logId, rootHash, { ...opts, signal: opts?.signal ?? abort.signal }),
+            } : {}),
+            onHostHolds: hashes => session.noteHostHolds(hashes),
             earlierAnswer: fn => session.latestAnswer(fn),
           })
         },
@@ -314,6 +337,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   }
   const cloneParent = async (): Promise<DomainFoldEngine> => {
     abort.signal.throwIfAborted()
+    if (options.base === undefined) await session.flushDeferredFolds(domain)
     // A branch from a past moment resets to that moment, never to the log as it is now
     const live = options.base ?? session.engines.get(domain)!
     if (overlayPrograms === null) {
@@ -321,10 +345,14 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       return live.clone()
     }
     const clone = live.clone()
-    for (const binding of session.authorityView?.bindings(Number.MAX_SAFE_INTEGER).values() ?? []) {
+    const bindingsAtCut = session.authorityView?.bindings(Number.MAX_SAFE_INTEGER)
+    const explicitTopics = bindingsAtCut ? new Set(bindingsAtCut.keys()) : undefined
+    for (const binding of bindingsAtCut?.values() ?? []) {
       if (binding.domain !== domain) continue
       clone.registerProgram(overlayPrograms.forBinding(binding))
-      if (clone.getBinding(binding.topic) !== binding.programHash) await syncTrackedBinding(clone, binding, overlayPrograms)
+      if (needsTrackedBindingSync(clone, binding, explicitTopics)) {
+        await syncTrackedBinding(clone, binding, overlayPrograms, explicitTopics)
+      }
     }
     for (const hash of clone.topicPrograms().values()) {
       const binding = session.modulePrograms?.get(hash, domain)?.binding
@@ -347,6 +375,16 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
   // simulation ran, the same fact id and so the same run, steps and state. Keyed on the intent
   // without its nonce, with an explicit author time; taken once; at most 64.
   const simulatedNonces = new Map<string, Uint8Array>()
+  // Retain the latest accepted one-shot simulation's folded engine so an immediately following
+  // identical `apply` against the same unmodified head commits it in O(1) without re-cloning or
+  // re-running reducers.
+  let lastSimulation: {
+    readonly base: DomainFoldEngine
+    readonly key: string
+    readonly factId: string
+    readonly outcomes: readonly CommandOutcomeRecord[]
+    readonly next: DomainFoldEngine
+  } | null = null
   const snapshotStates = (engine: DomainFoldEngine) => queryTopics(engine.topicStates(true))
   const foldOn = async (
     engine: DomainFoldEngine,
@@ -383,13 +421,36 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     head: () => DomainFoldEngine,
     commit: ((next: DomainFoldEngine) => void) | null,
     use: 'apply' | 'simulate',
+    cachePreview = false,
   ): SessionBranchEngine['apply'] => async (parts, options) => {
     abort.signal.throwIfAborted()
-    const next = head().clone()
-    const { factId, outcomes } = await foldOn(next, parts, options, use)
+    options?.signal?.throwIfAborted()
+    const baseEngine = head()
+    if (use === 'apply' && cachePreview && lastSimulation !== null && lastSimulation.base === baseEngine && options?.authorTimeMs !== undefined && parts.length > 0) {
+      const { core } = buildIsolatedCore(session, spec, parts, {
+        authorTimeMs: options.authorTimeMs,
+        ...(options.assumes !== undefined && { assumes: options.assumes }),
+      })
+      const intentKey = computeIntentId(core)
+      if (lastSimulation.key === intentKey) {
+        const hit = lastSimulation
+        lastSimulation = null
+        simulatedNonces.delete(intentKey)
+        commit?.(hit.next)
+        return { factId: hit.factId, accepted: true, outcomes: hit.outcomes, topicStates: snapshotStates(head()) }
+      }
+    }
+    if (use === 'apply') lastSimulation = null
+    const next = baseEngine.clone()
+    const { factId, outcomes, key } = await foldOn(next, parts, options, use)
     abort.signal.throwIfAborted()
     const accepted = outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
-    if (accepted) commit?.(next)
+    if (accepted) {
+      commit?.(next)
+      if (use === 'simulate' && cachePreview && key !== null && head() === baseEngine) {
+        lastSimulation = { base: baseEngine, key, factId, outcomes, next }
+      }
+    }
     // A one-shot simulation reports the attempted state. A persistent
     // cursor reports its last accepted state on rejection.
     return { factId, accepted, outcomes, topicStates: snapshotStates(commit ? head() : next) }
@@ -418,11 +479,12 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       let head = active()
       return advance(() => head, next => { head = next }, 'simulate')
     },
-    apply: advance(active, next => { current = next }, 'apply'),
-    simulate: advance(active, null, 'simulate'),
+    apply: advance(active, next => { current = next }, 'apply', true),
+    simulate: advance(active, null, 'simulate', true),
     resetToParent: async () => {
       const parent = await cloneParent()
       abort.signal.throwIfAborted()
+      lastSimulation = null
       current = parent
     },
     exportState: () => active().exportState(false),
@@ -435,6 +497,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       for (const [, programHash] of state.prefixBindings) {
         if (!engine.hasProgram(programHash)) return false
       }
+      lastSimulation = null
       engine.importState(state)
       return true
     },
@@ -500,6 +563,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     },
     close: () => {
       abort.abort(new SessionError('BRANCH_CLOSED'))
+      lastSimulation = null
       current = null
       overlayPrograms = null
     },

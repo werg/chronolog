@@ -4297,6 +4297,21 @@ export type LogServiceApi = {
     onSignals: (batch: { readonly ring: string; readonly cursor: number; readonly signals: readonly RelayedSignal[] }) => void,
     signal: AbortSignal,
   ) => Promise<void>
+  /**
+   * Stream a single public CAS blob, `chronolog-blob/v1` DAG, `MerklePageFile` image, or generic
+   * `CLPK` v1 CAS subgraph pack (`mediaType: 'pack'`) rooted at `rootHash` as one immutable HTTP
+   * response. Callers MUST cryptographically verify streamed bytes against `rootHash` before use.
+   * Returns `null` when the host does not serve blob streams or the root is absent.
+   */
+  readonly fetchBlob?: (
+    logId: string,
+    rootHash: string,
+    options?: {
+      readonly mediaType?: 'wasm' | 'octet-stream' | 'pack'
+      readonly encoding?: 'gzip'
+      readonly signal?: AbortSignal
+    },
+  ) => Promise<Response | null>
 }
 
 export async function authorTimeOf(service: LogServiceApi, authorTimeMs: number | undefined): Promise<number> {

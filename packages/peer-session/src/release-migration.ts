@@ -123,15 +123,63 @@ async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step:
   return after
 }
 
-export async function syncTrackedBinding(engine: DomainFoldEngine, binding: BindRegister, programs: ModulePrograms): Promise<void> {
-  const held = engine.getBinding(binding.topic)
-  const steps = binding.migrations ?? []
-  const start = held === undefined ? 0 : binding.migrationDepths?.[held] ?? 0
-  if (held === binding.programHash || start >= steps.length) {
-    engine.rebind(binding.topic, binding.programHash, binding.initialState)
-    return
+function hasInstanceCommands(binding: BindRegister): boolean {
+  const instances = (binding.config as { readonly instanceCommands?: unknown } | null | undefined)?.instanceCommands
+  return Array.isArray(instances) && instances.length > 0 && instances.every(v => typeof v === 'string')
+}
+
+function staleInstanceChildren(
+  engine: DomainFoldEngine,
+  binding: BindRegister,
+  explicitTopics?: ReadonlySet<string>,
+): string[] {
+  const prefix = `${binding.topic}/`
+  const out: string[] = []
+  for (const topic of engine.topics) {
+    if (!topic.startsWith(prefix) || topic.indexOf('/', prefix.length) !== -1) continue
+    if (explicitTopics?.has(topic)) continue
+    if (engine.getBinding(topic) !== binding.programHash) out.push(topic)
   }
-  let state = (held === undefined ? binding.initialState : engine.getTopicState(binding.topic)) as JsonValue
-  for (const step of steps.slice(start)) state = await runStep(programs, engine, step, state)
-  engine.bindMigrated(binding.topic, binding.programHash, state)
+  return out
+}
+
+export function needsTrackedBindingSync(
+  engine: DomainFoldEngine,
+  binding: BindRegister,
+  explicitTopics?: ReadonlySet<string>,
+): boolean {
+  if (engine.getBinding(binding.topic) !== binding.programHash || !engine.hasProgram(binding.programHash)) return true
+  if (!hasInstanceCommands(binding)) return false
+  return staleInstanceChildren(engine, binding, explicitTopics).length > 0
+}
+
+export async function syncTrackedBinding(
+  engine: DomainFoldEngine,
+  binding: BindRegister,
+  programs: ModulePrograms,
+  explicitTopics?: ReadonlySet<string>,
+): Promise<void> {
+  const syncOne = async (topic: string, initialState: unknown): Promise<void> => {
+    const held = engine.getBinding(topic)
+    const steps = binding.migrations ?? []
+    const start = held === undefined ? 0 : binding.migrationDepths?.[held] ?? 0
+    if (held === binding.programHash) return
+    if (start >= steps.length) {
+      engine.rebind(topic, binding.programHash, initialState)
+      return
+    }
+    await engine.hydrateTopics([topic])
+    let state = (held === undefined ? initialState : engine.getTopicState(topic)) as JsonValue
+    for (const step of steps.slice(start)) state = await runStep(programs, engine, step, state)
+    engine.bindMigrated(topic, binding.programHash, state)
+  }
+  await syncOne(binding.topic, binding.initialState)
+  // Instance-template children (e.g. `proc-tree/<pid>`) inherit their root topic's program and
+  // have no authority binding of their own. Keep them aligned when the root upgrades so neither
+  // replay nor checkpoint-booted replicas strand children on retired program hashes.
+  if (hasInstanceCommands(binding)) {
+    for (const child of staleInstanceChildren(engine, binding, explicitTopics)) {
+      await syncOne(child, {})
+    }
+  }
 }

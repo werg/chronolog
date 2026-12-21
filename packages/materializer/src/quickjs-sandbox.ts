@@ -774,7 +774,7 @@ const HOST_BUILTIN_FUNCTIONS: Readonly<Record<HostBuiltin, readonly string[]>> =
   'chronolog:wasm': ['wasmInvoke', 'wasmInvokeJson'],
   'chronolog:sqlite': ['sqlOpen', 'sqlExec', 'sqlQuery', 'sqlValidateExpr', 'sqlCommit', 'sqlClose'],
   'chronolog:pages': ['pagesOpen', 'pagesSize', 'pagesPageSize', 'pagesRead', 'pagesWrite', 'pagesTruncate', 'pagesCommit', 'pagesClose', 'pagesDiff'],
-  'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount'],
+  'chronolog:prolly': ['prollyEmpty', 'prollyGet', 'prollyMutate', 'prollyRange', 'prollyCount', 'prollySpliceTree'],
   'chronolog:machine': ['machineOpen', 'machineStep', 'machineRead9p', 'machineComplete9p', 'machineVsockPush', 'machineVsockDrain', 'machineUart', 'machineCheckpoint', 'machineClose'],
   'chronolog:derive': ['deriveRun'],
 }
@@ -2489,6 +2489,289 @@ export class QuickJsSandbox {
                 onMissingCas: h => tripMissing(h, 'cas'),
               }))
               return ctx.newNumber(info.count)
+            })
+            bindFn('prollySpliceTree', (rootH, specJsonH) => {
+              if (input.readOnly) throw new Error('PROLLY_READ_ONLY')
+              const root = rootArg(rootH)
+              const specText = exactString(specJsonH)
+              chargeBytes(specText.length)
+              const spec = JSON.parse(specText) as {
+                path?: string
+                tree?: string
+                nextIno?: number
+                author?: string
+                opId?: string
+                nowMs?: number
+                maxFileBytes?: number
+                adminPrefixes?: string[]
+                lockedPrefixes?: string[]
+                homePrefix?: string | null
+                homeUserPrefix?: string | null
+              }
+              const TREE_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
+              const VALID_CONC = new Set(['conflict-fork', 'strict-cas', 'append-only', 'lww'])
+              const basePath = typeof spec.path === 'string' ? spec.path : ''
+              if (!basePath.startsWith('/') || basePath === '/' || basePath.endsWith('/') || basePath.includes('\0') || basePath.includes('\\')) {
+                return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_path' }))
+              }
+              if (typeof spec.tree !== 'string' || !TREE_REF_RE.test(spec.tree)) {
+                return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_ref' }))
+              }
+              const listHash = parseCasRef(spec.tree)
+              admitContent(listHash)
+              reportRootRead(listHash)
+              let listRaw: Uint8Array
+              try {
+                listRaw = metered.run(meterNodes, () => readBlobDagSync(
+                  metered.cas,
+                  listHash,
+                  readPartition,
+                  (h, parent) => tripMissing(h, 'cas', parent),
+                ))
+              } catch (err) {
+                if (err instanceof MissingDependencyError) throw err
+                return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+              }
+              if (listRaw.byteLength > 8 * 1024 * 1024) {
+                return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+              }
+              chargeBytes(listRaw.byteLength)
+              for (let i = 0; i < listRaw.byteLength; i++) {
+                if (listRaw[i]! >= 0x80) {
+                  return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+                }
+              }
+              let parsedList: { format?: unknown; files?: unknown }
+              try {
+                parsedList = JSON.parse(decodeUtf8(listRaw)) as { format?: unknown; files?: unknown }
+              } catch {
+                return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+              }
+              if (
+                !parsedList || typeof parsedList !== 'object' || Array.isArray(parsedList) ||
+                Object.keys(parsedList).length !== 2 || parsedList.format !== 'chronolog-file-list/v1' ||
+                !Array.isArray(parsedList.files) || parsedList.files.length > 65536
+              ) {
+                return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+              }
+              const isNormRel = (p: string): boolean => {
+                if (p.length === 0 || p.charCodeAt(0) === 47 || p.charCodeAt(p.length - 1) === 47) return false
+                if (p.includes('\0') || p.includes('\\')) return false
+                let start = 0
+                for (let i = 0; i <= p.length; i++) {
+                  if (i === p.length || p.charCodeAt(i) === 47) {
+                    const len = i - start
+                    if (len === 0 || len > 255) return false
+                    if (len === 1 && p.charCodeAt(start) === 46) return false
+                    if (len === 2 && p.charCodeAt(start) === 46 && p.charCodeAt(start + 1) === 46) return false
+                    start = i + 1
+                  }
+                }
+                return true
+              }
+              const files: Array<readonly [string, string, number]> = []
+              let previous: string | null = null
+              const relSet = new Set<string>()
+              for (const item of parsedList.files) {
+                if (!Array.isArray(item) || item.length !== 3) {
+                  return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+                }
+                const [rel, blobRef, size] = item as [unknown, unknown, unknown]
+                if (typeof rel !== 'string' || !isNormRel(rel)) {
+                  return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+                }
+                if (previous !== null && !(previous < rel)) {
+                  return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+                }
+                if (typeof blobRef !== 'string' || !TREE_REF_RE.test(blobRef) || typeof size !== 'number' || !Number.isSafeInteger(size) || size < 0) {
+                  return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+                }
+                for (let at = rel.indexOf('/'); at > 0; at = rel.indexOf('/', at + 1)) {
+                  if (relSet.has(rel.slice(0, at))) {
+                    return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:invalid_tree' }))
+                  }
+                }
+                relSet.add(rel)
+                previous = rel
+                files.push([rel, blobRef, size])
+              }
+
+              const beneath = (p: string, prefix: string): boolean => prefix === '/' || p === prefix || p.startsWith(prefix + '/')
+              const adminPrefixes = Array.isArray(spec.adminPrefixes) ? spec.adminPrefixes : []
+              const lockedPrefixes = Array.isArray(spec.lockedPrefixes) ? spec.lockedPrefixes : []
+              const homePrefix = typeof spec.homePrefix === 'string' ? spec.homePrefix : null
+              const homeUserPrefix = typeof spec.homeUserPrefix === 'string' ? spec.homeUserPrefix : null
+              const hasSubtreeRule = adminPrefixes.length > 0 || lockedPrefixes.length > 0 || homePrefix !== null
+              const checkDenial = (p: string, subtree: boolean): string | null => {
+                const touches = (prefix: string) => beneath(p, prefix) || (subtree && beneath(prefix, p))
+                if (adminPrefixes.some(touches)) return 'vfs:admin_only'
+                if (lockedPrefixes.some(touches)) return 'vfs:path_locked'
+                if (homePrefix !== null && touches(homePrefix)) {
+                  if (homeUserPrefix === null || !beneath(p, homeUserPrefix)) return 'vfs:home_denied'
+                }
+                return null
+              }
+              const maxFileBytes = typeof spec.maxFileBytes === 'number' && Number.isSafeInteger(spec.maxFileBytes) && spec.maxFileBytes >= 0
+                ? spec.maxFileBytes
+                : undefined
+              const statBlobLen = (blobRef: string): number | null => {
+                const bh = parseCasRef(blobRef)
+                admitContent(bh)
+                const node = cas.getSyncView(bh, readPartition)
+                if (node === null) {
+                  tripMissing(bh, 'cas')
+                  return null
+                }
+                input.onCasRead?.(bh)
+                if (node.links.length === 0) return node.bytes.byteLength
+                chargeBytes(Math.min(node.bytes.byteLength, 8192))
+                try {
+                  return openBlobDagSync(cas, bh, readPartition, () => { throw new Error('CAS_BLOB_ROOT_UNAVAILABLE') }).byteLength
+                } catch (error) {
+                  if (error instanceof Error && error.message === 'CAS_BLOB_CANONICAL_INVALID') return null
+                  throw error
+                }
+              }
+
+              const getEntry = (p: string): Record<string, unknown> | null => {
+                const raw = metered.run(meterNodes, () => getProllyEntrySync(metered.cas, root, utf8(p), {
+                  partition: readPartition,
+                  onMissingCas: h => tripMissing(h, 'cas'),
+                }))
+                if (raw === null) return null
+                noteValueRefs(raw)
+                return JSON.parse(decodeUtf8(raw)) as Record<string, unknown>
+              }
+
+              const pathPrefix = basePath + '/'
+              const rootExisting = getEntry(basePath)
+              const existingRaw = new Map<string, string>()
+              if (rootExisting !== null && rootExisting.kind === 'dir') {
+                const prefixBytes = utf8(pathPrefix)
+                const prefixEnd = nextPrefixEnd(prefixBytes)
+                const rangeEntries = metered.run(meterNodes, () => rangeProllyEntriesSync(metered.cas, root, {
+                  partition: readPartition,
+                  start: prefixBytes,
+                  ...(prefixEnd !== undefined ? { end: prefixEnd } : {}),
+                  onMissingCas: h => tripMissing(h, 'cas'),
+                }))
+                for (const entry of rangeEntries) {
+                  noteValueRefs(entry.value)
+                  existingRaw.set(decodeUtf8(entry.key), decodeUtf8(entry.value))
+                }
+              }
+
+              const lookupEntry = (p: string): Record<string, unknown> | null => {
+                if (p === basePath) return rootExisting
+                if (p.startsWith(pathPrefix)) {
+                  const raw = existingRaw.get(p)
+                  return raw === undefined ? null : JSON.parse(raw) as Record<string, unknown>
+                }
+                return getEntry(p)
+              }
+
+              let nextIno = typeof spec.nextIno === 'number' && Number.isSafeInteger(spec.nextIno) ? spec.nextIno : 1
+              const author = typeof spec.author === 'string' ? spec.author : ''
+              const opId = typeof spec.opId === 'string' ? spec.opId : ''
+              const nowMs = typeof spec.nowMs === 'number' ? spec.nowMs : 0
+              const muts: ProllyMutation[] = []
+              const dirs = new Set<string>()
+              const parentOf = (p: string): string | null => {
+                if (p === '/') return null
+                const slash = p.lastIndexOf('/')
+                return slash <= 0 ? '/' : p.slice(0, slash)
+              }
+              const dirAt = (dirPath: string): void => {
+                const missing: string[] = []
+                for (let p: string | null = dirPath; p !== null && !dirs.has(p); p = parentOf(p)) {
+                  const existing = lookupEntry(p)
+                  if (existing !== null && existing.kind === 'dir') break
+                  missing.push(p)
+                }
+                for (let i = missing.length - 1; i >= 0; i--) {
+                  const dp = missing[i]!
+                  dirs.add(dp)
+                  muts.push({
+                    type: 'set',
+                    key: utf8(dp),
+                    value: utf8(JSON.stringify({
+                      kind: 'dir', ino: nextIno++, path: dp, mode: 0o755, version: 1,
+                      createdBy: author, createdAtMs: nowMs, updatedBy: author, updatedAtMs: nowMs,
+                    })),
+                  })
+                }
+                dirs.add(dirPath)
+              }
+
+              dirAt(basePath)
+              const hasExisting = existingRaw.size > 0
+              for (const [rel, blobRef, size] of files) {
+                const target = pathPrefix + rel
+                let existing: Record<string, unknown> | null = null
+                if (hasExisting) {
+                  const raw = existingRaw.get(target)
+                  if (raw !== undefined) existing = JSON.parse(raw) as Record<string, unknown>
+                }
+                if (existing !== null && existing.kind === 'dir') {
+                  if (hasSubtreeRule) {
+                    const code = checkDenial(target, true)
+                    if (code !== null) return ctx.newString(JSON.stringify({ ok: false, code }))
+                  }
+                  const subPrefix = target + '/'
+                  for (const key of existingRaw.keys()) {
+                    if (key.startsWith(subPrefix)) muts.push({ type: 'delete', key: utf8(key) })
+                  }
+                  existing = null
+                } else if (hasSubtreeRule) {
+                  const code = checkDenial(target, false)
+                  if (code !== null) return ctx.newString(JSON.stringify({ ok: false, code }))
+                }
+                if (existing !== null && existing.kind !== 'file') existing = null
+                if (maxFileBytes !== undefined && (statBlobLen(blobRef) !== size || size > maxFileBytes)) {
+                  return ctx.newString(JSON.stringify({ ok: false, code: 'vfs:file_too_large', detail: target }))
+                }
+                const slash = target.lastIndexOf('/')
+                const parent = slash <= 0 ? '/' : target.slice(0, slash)
+                if (!dirs.has(parent)) dirAt(parent)
+                muts.push({
+                  type: 'set',
+                  key: utf8(target),
+                  value: utf8(JSON.stringify({
+                    kind: 'file',
+                    ino: existing !== null && typeof existing.ino === 'number' ? existing.ino : nextIno++,
+                    path: target,
+                    ref: blobRef,
+                    pageRoot: null,
+                    pageSize: existing !== null && typeof existing.pageSize === 'number' ? existing.pageSize : 4096,
+                    size,
+                    mode: existing !== null && typeof existing.mode === 'number' ? existing.mode : 0o644,
+                    concurrency: existing !== null && typeof existing.concurrency === 'string' && VALID_CONC.has(existing.concurrency) ? existing.concurrency : 'conflict-fork',
+                    label: existing !== null && existing.label !== undefined ? existing.label : null,
+                    mediaType: existing !== null && typeof existing.mediaType === 'string' ? existing.mediaType : 'application/octet-stream',
+                    version: (existing !== null ? Number(existing.version) || 0 : 0) + 1,
+                    opId,
+                    createdBy: existing !== null && typeof existing.createdBy === 'string' ? existing.createdBy : author,
+                    createdAtMs: existing !== null && typeof existing.createdAtMs === 'number' ? existing.createdAtMs : nowMs,
+                    updatedBy: author,
+                    updatedAtMs: nowMs,
+                  })),
+                })
+              }
+
+              const nextRoot = muts.length > 0
+                ? metered.run(meterNodes, () => mutateProllyTreeSync(metered.cas, root, muts, {
+                    partition: writePartition,
+                    readPartition,
+                    onMissingCas: h => tripMissing(h, 'cas'),
+                  }))
+                : root
+              producedRoots.add(nextRoot)
+              return ctx.newString(JSON.stringify({
+                ok: true,
+                treeRoot: casRef(nextRoot),
+                nextIno,
+                files: files.length,
+              }))
             })
           }
           if (builtin === 'chronolog:derive') {

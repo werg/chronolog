@@ -7,6 +7,8 @@ import {
   diffMerklePageRoots,
   MERKLE_PAGE_SIZE,
   MerklePageFile,
+  reconstructMerklePageTree,
+  tryDecodeMerklePageManifest,
 } from './merkle-pages.js'
 
 class MissingCasError extends Error {
@@ -261,4 +263,77 @@ it('compares a resident page without copying it, including dirty bytes and the E
   expect(file.commit()).toBe(root)
   file.writeFrom(1, new Uint8Array([9]))
   expect(file.matchesPage(0, data)).toBe(false)
+})
+
+it('reconstructMerklePageTree matches MerklePageFile.commit bit-for-bit across depth 0/1/2, sparse holes, duplicate pages, and CoW commits', async () => {
+  // Multi-level file (depth 2: > 64 pages) with sparse zero holes, duplicate pages, and non-page-aligned tail
+  const fullCas = makeCas()
+  const file = new MerklePageFile({ dbRoot: null, cas: fullCas, partition: 'public', onMissingCas: throwMissing })
+  const dupPage = new Uint8Array(MERKLE_PAGE_SIZE).fill(0x5a)
+  file.writeFrom(0, dupPage) // page 0
+  file.writeFrom(3 * MERKLE_PAGE_SIZE, dupPage) // page 3 (duplicate leaf hash)
+  const uniquePage = new Uint8Array(MERKLE_PAGE_SIZE)
+  for (let i = 0; i < uniquePage.length; i++) uniquePage[i] = (i * 17 + 3) & 0xff
+  file.writeFrom(70 * MERKLE_PAGE_SIZE, uniquePage) // page 70 (second depth-1 subtree)
+  file.writeFrom(130 * MERKLE_PAGE_SIZE, new Uint8Array([1, 2, 3, 4, 5])) // page 130 (partial non-aligned tail)
+  const expectedRoot = file.commit()
+  const flatImage = file.readRange(0, file.byteLength)
+
+  // Manifest detection
+  const rootNode = (await fullCas.get(expectedRoot, 'public'))!
+  const decodedManifest = tryDecodeMerklePageManifest(rootNode.bytes, rootNode.links)
+  expect(decodedManifest).not.toBeNull()
+  expect(decodedManifest!.byteLength).toBe(file.byteLength)
+  expect(decodedManifest!.depth).toBe(2)
+  expect(tryDecodeMerklePageManifest(utf8('{"not":"a manifest"}'), [])).toBeNull()
+
+  // Reconstruct tree from flat bytes
+  const tree = await reconstructMerklePageTree(flatImage, MERKLE_PAGE_SIZE)
+  expect(tree.rootHash).toBe(expectedRoot)
+  expect(tree.manifest).toEqual(decodedManifest)
+  // Structure nodes only (manifest + interior nodes, no leaves)
+  expect(tree.structureNodes.length).toBeLessThan(tree.allHashes.length)
+
+  // Put ONLY structure nodes into a fresh CAS and verify CoW commit produces exact same next root
+  const structCas = makeCas()
+  await structCas.putManyVerified(tree.structureNodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
+
+  const patch = new Uint8Array(MERKLE_PAGE_SIZE).fill(0xee)
+  const fullCopy = new MerklePageFile({ dbRoot: expectedRoot, cas: fullCas, partition: 'public', onMissingCas: throwMissing })
+  fullCopy.writeFrom(2 * MERKLE_PAGE_SIZE, patch)
+  const expectedNextRoot = fullCopy.commit()
+
+  const leafMap = new Map(tree.leafPages)
+  const readLeaf = (hash: string): Uint8Array | null => {
+    const idx = leafMap.get(hash)
+    if (idx === undefined) return null
+    const start = idx * MERKLE_PAGE_SIZE
+    const end = Math.min(start + MERKLE_PAGE_SIZE, flatImage.byteLength)
+    if (end - start === MERKLE_PAGE_SIZE) return flatImage.subarray(start, end)
+    const padded = new Uint8Array(MERKLE_PAGE_SIZE)
+    padded.set(flatImage.subarray(start, end), 0)
+    return padded
+  }
+  const structFile = new MerklePageFile({
+    dbRoot: expectedRoot,
+    cas: structCas,
+    partition: 'public',
+    onMissingCas: throwMissing,
+    readLeaf,
+  })
+  structFile.writeFrom(2 * MERKLE_PAGE_SIZE, patch)
+  const actualNextRoot = structFile.commit()
+  expect(actualNextRoot).toBe(expectedNextRoot)
+
+  // Unchanged leaves from the parent root remain readable on the CoW child via readLeaf
+  const childRead = new MerklePageFile({
+    dbRoot: actualNextRoot,
+    cas: structCas,
+    partition: 'public',
+    onMissingCas: throwMissing,
+    readLeaf,
+  })
+  expect(childRead.readRange(70 * MERKLE_PAGE_SIZE, MERKLE_PAGE_SIZE)).toEqual(uniquePage)
+  expect(childRead.readRange(2 * MERKLE_PAGE_SIZE, MERKLE_PAGE_SIZE)).toEqual(patch)
+  expect(childRead.readRange(130 * MERKLE_PAGE_SIZE, 5)).toEqual(new Uint8Array([1, 2, 3, 4, 5]))
 })

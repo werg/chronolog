@@ -47,8 +47,10 @@ export interface PackResultsOptions {
 
 /**
  * BFS-pack newly created public CAS nodes reachable from `facts` up to `budget` bytes and `maxNodes`.
- * Pruning subtrees in `options.skip` lets CoW Merkle diffs of arbitrary depth (VFS edits, dirty
- * Wasm RAM pages, app checkpoints) ride inline with the fact in zero extra round-trips.
+ * Execution-claim roots (`readsRoot`, `outputRoot`) include only themselves and direct leaf children
+ * (`links.length === 0`) so interior process checkpoints and Wasm memory trees are never pushed
+ * unsolicited into passive lazy replicas. Non-claim declared content (VFS edits, app scenes) still
+ * traverses small CoW diffs in zero extra round-trips.
  */
 export function packResults(
   cas: ContentAddressedStore,
@@ -58,7 +60,10 @@ export function packResults(
 ): ResultNode[] {
   const maxNodes = Math.min(RESULT_COUNT, options.maxNodes ?? RESULT_COUNT)
   const skip = options.skip
+  const claimRoots = new Set(resultRoots(facts, maxNodes))
   const roots = publicRoots(facts, maxNodes)
+  const nonClaimRoots = new Set(roots.filter(h => !claimRoots.has(h)))
+  const claimLeafOnly = new Set<string>()
   const queue: string[] = []
   const seen = new Set<string>()
   for (const hash of roots) {
@@ -72,13 +77,22 @@ export function packResults(
     const hash = queue[at]!
     const node = cas.getSyncView(hash, 'public')
     if (!node || node.bytes.length > left) continue
+    const leafOnly = claimLeafOnly.has(hash)
+    if (leafOnly && node.links.length > 0) continue
     const bytes = encodeCasNode(node.bytes, node.links)
     if (bytes.length > left) continue
     out.push({ hash, bytes })
     left -= bytes.length
+    if (leafOnly) continue
+    const fromClaim = claimRoots.has(hash) && !nonClaimRoots.has(hash)
     for (const child of node.links) {
       if (seen.size >= maxNodes * 4) break
       if (skip?.has(child) || seen.has(child)) continue
+      if (fromClaim) {
+        if (!nonClaimRoots.has(child)) claimLeafOnly.add(child)
+      } else {
+        claimLeafOnly.delete(child)
+      }
       seen.add(child)
       queue.push(child)
     }
@@ -98,7 +112,10 @@ export function packResultsFromNodes(
 ): ResultNode[] {
   if (available.size === 0 || budget <= 0 || maxNodes <= 0) return []
   const limit = Math.min(RESULT_COUNT, maxNodes)
+  const claimRoots = new Set(resultRoots(facts, limit))
   const roots = publicRoots(facts, limit)
+  const nonClaimRoots = new Set(roots.filter(h => !claimRoots.has(h)))
+  const claimLeafOnly = new Set<string>()
   const queue: string[] = []
   const seen = new Set<string>()
   for (const hash of roots) {
@@ -114,11 +131,20 @@ export function packResultsFromNodes(
     if (!bytes || bytes.byteLength > left) continue
     let links: readonly string[]
     try { links = decodeCasNode(bytes).links } catch { continue }
+    const leafOnly = claimLeafOnly.has(hash)
+    if (leafOnly && links.length > 0) continue
     out.push({ hash, bytes })
     left -= bytes.byteLength
+    if (leafOnly) continue
+    const fromClaim = claimRoots.has(hash) && !nonClaimRoots.has(hash)
     for (const child of links) {
       if (seen.size >= limit * 4) break
       if (!available.has(child) || seen.has(child)) continue
+      if (fromClaim) {
+        if (!nonClaimRoots.has(child)) claimLeafOnly.add(child)
+      } else {
+        claimLeafOnly.delete(child)
+      }
       seen.add(child)
       queue.push(child)
     }
@@ -136,7 +162,11 @@ export async function takeResults(
   maxNodes = RESULT_COUNT,
 ): Promise<void> {
   const limit = Math.min(RESULT_COUNT, maxNodes)
-  const allowed = new Set(publicRoots(facts, limit))
+  const claimRoots = new Set(resultRoots(facts, limit))
+  const roots = publicRoots(facts, limit)
+  const nonClaimRoots = new Set(roots.filter(h => !claimRoots.has(h)))
+  const allowed = new Set(roots)
+  const claimLeafOnly = new Set<string>()
   const verified = []
   let left = Math.min(RESULT_BYTES, maxBytes)
   for (const { hash, bytes } of nodes.slice(0, limit)) {
@@ -147,7 +177,22 @@ export async function takeResults(
     let node
     try { node = decodeCasNode(bytes) } catch { continue }
     if (node.bytes.length > cas.maxChunkBytes || node.links.some((v, i) => i > 0 && node.links[i - 1]! >= v)) continue
-    for (const child of node.links) allowed.add(child)
+    const leafOnly = claimLeafOnly.has(hash)
+    if (leafOnly && node.links.length > 0) continue
+    if (!leafOnly) {
+      const fromClaim = claimRoots.has(hash) && !nonClaimRoots.has(hash)
+      for (const child of node.links) {
+        if (fromClaim) {
+          if (!nonClaimRoots.has(child)) {
+            claimLeafOnly.add(child)
+            allowed.add(child)
+          }
+        } else {
+          claimLeafOnly.delete(child)
+          allowed.add(child)
+        }
+      }
+    }
     if (!cas.getSyncView(hash, 'public')) verified.push({ hash, bytes, partition: 'public' as const })
   }
   if (verified.length) await cas.putManyVerified(verified)

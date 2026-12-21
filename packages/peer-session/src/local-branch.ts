@@ -145,8 +145,9 @@ export async function openLocalBranch(engine: SessionBranchEngine, parent: Local
       submission.signal?.throwIfAborted()
       await tail
       active()
-      const { outcomes, states } = await run(engine.simulate, submission)
-      return { outcomes, states }
+      const authorTimeMs = submission.authorTimeMs ?? Date.now()
+      const { outcomes, states } = await run(engine.simulate, { ...submission, authorTimeMs })
+      return { outcomes, states, authorTimeMs }
     },
     subscribe: history.subscribe,
     rebase: () => mutate(replay),

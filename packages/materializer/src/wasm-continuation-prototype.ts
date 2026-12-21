@@ -10,6 +10,7 @@ import {
 } from '@chronolog/canonical'
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
+import { stripResidencyGuards } from './wasm-strip-residency.js'
 import {
   completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isModuleRefusal,
   type DynamicLinkState, type LinkedModule, type SideModule,
@@ -124,6 +125,22 @@ export interface WasmContinuationQuantumOptions {
   readonly boundarySignal?: () => number
   /** The loader of a dynamic main, which imports any of the dl calls (docs/WASI_DYNAMIC_LINKING.md). */
   readonly linking?: ContinuationLinking
+  /**
+   * Optional content-addressed key (`checkpointRoot`) of the checkpoint being resumed, enabling
+   * content-addressed warm `WebAssembly.Instance` reuse with move semantics.
+   */
+  readonly warmCheckpointKey?: string
+  /**
+   * Internal: when true, `memory` on the result may borrow the live `WebAssembly.Memory` buffer
+   * directly without slicing/zeroing absent pages (safe when consumed synchronously before parking).
+   */
+  readonly borrowMemory?: boolean
+  /**
+   * Internal: when true and a warm resident instance is fully resident in RAM (e.g. private domain
+   * where hot-pages advice is not published), promote to the residency-guard-stripped Wasm module
+   * to eliminate per-load/store residency checks.
+   */
+  readonly preferUnguardedWarm?: boolean
 }
 /** The memory image a resident program resumes from, page by page. */
 export interface LazyContinuationMemory {
@@ -279,6 +296,11 @@ type QuantumResult<CheckpointFields> = QuantumObservations & (
     readonly status: 'suspended'
     /** A dynamic process's side module programs, in load order, which its checkpoint needs. */
     readonly libraries?: readonly WasmContinuationProgram[]
+    /**
+     * Optional one-shot callback to park the live warm `WebAssembly.Instance` under its committed
+     * content-addressed checkpoint root after all CAS writes succeed.
+     */
+    readonly parkWarmInstance?: (nextCheckpointKey: string, snapshotMemory?: Uint8Array) => void
   })
   | {
     readonly status: 'returned'; readonly value: number | bigint | readonly (number | bigint)[] | undefined
@@ -409,14 +431,260 @@ function restoreGlobals(instance: WebAssembly.Instance, globals: readonly Contin
   }
 }
 
+const frozenPrograms = new WeakSet<WasmContinuationProgram>()
+const cachedCommitments = new WeakMap<WasmContinuationProgram, string>()
+
+/**
+ * Mark an immutable CAS-loaded `WasmContinuationProgram` as deeply frozen so repeated quanta skip
+ * defensive cloning of its `globals` / `entries` (e.g. CPython's 7,192 exports) and reuse its
+ * memoized cryptographic `programCommitment`.
+ */
+export function freezeContinuationProgram<T extends WasmContinuationProgram>(program: T): T {
+  if (frozenPrograms.has(program)) return program
+  for (const g of program.globals) Object.freeze(g)
+  Object.freeze(program.globals)
+  for (const e of program.entries) {
+    Object.freeze(e.params)
+    Object.freeze(e.results)
+    Object.freeze(e)
+  }
+  Object.freeze(program.entries)
+  if (program.profile !== undefined) Object.freeze(program.profile)
+  Object.freeze(program)
+  frozenPrograms.add(program)
+  return program
+}
+
 function programCommitment(program: WasmContinuationProgram): string {
-  return digest(encodeCanonicalCbor([
+  const cached = cachedCommitments.get(program)
+  if (cached !== undefined) return cached
+  const commitment = digest(encodeCanonicalCbor([
     program.format, program.sourceHash, program.moduleHash, BigInt(program.maxMemoryBytes), BigInt(program.stackMemoryBytes),
     program.globals.map(global => [global.exportName, global.type, global.getBits ?? null, global.setBits ?? null]),
     program.entries.map(entry => [entry.name, entry.params, entry.results]),
     BigInt(program.maxStaticFuelDebit), BigInt(program.maxFuelDebit), BigInt(program.maxCounterBytes),
     program.profile === undefined ? null : [program.profile.compiler, program.profile.polls, program.profile.optimize],
   ]))
+  if (frozenPrograms.has(program)) cachedCommitments.set(program, commitment)
+  return commitment
+}
+
+interface ModuleImportInfo {
+  readonly imports: readonly WebAssembly.ModuleImportDescriptor[]
+  readonly hasDynamicLinking: boolean
+  readonly handlesSignals: boolean
+  readonly allFunctionImports: boolean
+}
+
+const moduleImportCache = new WeakMap<WebAssembly.Module, ModuleImportInfo>()
+
+function inspectModuleImports(module: WebAssembly.Module): ModuleImportInfo {
+  let info = moduleImportCache.get(module)
+  if (info === undefined) {
+    const imports = WebAssembly.Module.imports(module)
+    info = {
+      imports,
+      hasDynamicLinking: imports.some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name)),
+      handlesSignals: imports.some(i => (i.module === 'wasi_ext' && i.name === 'sig_next') || (i.module === 'chronolog_proc' && i.name === 'poll_event')),
+      allFunctionImports: imports.every(i => i.kind === 'function'),
+    }
+    moduleImportCache.set(module, info)
+  }
+  return info
+}
+
+interface WarmHostSlot {
+  current: {
+    readonly extraImports: WebAssembly.Imports | undefined
+    readonly poll: () => void
+    readonly miss: (address: number) => void
+  } | null
+}
+
+interface WarmContinuationInstance {
+  readonly key: string
+  readonly module: WebAssembly.Module
+  readonly commitment: string
+  readonly entryName: string
+  readonly argsImage: Uint8Array
+  readonly fuelPolicy: 'lifetime' | 'per-transition'
+  readonly maxFuel: number
+  readonly instance: WebAssembly.Instance
+  readonly memory: WebAssembly.Memory
+  readonly stack: WebAssembly.Memory
+  /** 1 = linear memory already holds the exact bytes of this checkpoint for that 4 KiB page. */
+  readonly residentPages: Uint8Array
+  /** Optional retained snapshot of this checkpoint's linear memory for O(dirty) diffing & updates. */
+  readonly snapshotMemory?: Uint8Array
+  /** True when `instance` runs the residency-guard-stripped module (zero per-load/store checks). */
+  readonly unguarded: boolean
+  readonly imageBytes: number
+  readonly accountingBytes: number
+  readonly slot: WarmHostSlot
+  readonly dl: ReturnType<typeof deferredDynamicLinkImports>
+  readonly hasDynamicLinking: boolean
+  readonly parkedAtMs: number
+}
+
+const MAX_WARM_INSTANCES = 2
+const MAX_WARM_MEMORY_BYTES = 160 * 1024 * 1024
+const WARM_INSTANCE_TTL_MS = 90_000
+const warmInstances = new Map<string, WarmContinuationInstance>()
+let warmInstanceBytes = 0
+let warmEvictTimer: ReturnType<typeof setTimeout> | null = null
+
+function scheduleWarmEviction(): void {
+  if (warmEvictTimer !== null || warmInstances.size === 0) return
+  warmEvictTimer = setTimeout(() => {
+    warmEvictTimer = null
+    const now = Date.now()
+    for (const [k, entry] of warmInstances) {
+      if (now - entry.parkedAtMs >= WARM_INSTANCE_TTL_MS) {
+        warmInstances.delete(k)
+        warmInstanceBytes -= entry.accountingBytes
+      }
+    }
+    scheduleWarmEviction()
+  }, WARM_INSTANCE_TTL_MS)
+  ;(warmEvictTimer as { unref?: () => void }).unref?.()
+}
+
+/** Release all cached live Wasm continuation instances (e.g. on session close or test teardown). */
+export function clearWarmContinuationInstances(): void {
+  warmInstances.clear()
+  warmInstanceBytes = 0
+  if (warmEvictTimer !== null) {
+    clearTimeout(warmEvictTimer)
+    warmEvictTimer = null
+  }
+}
+
+/**
+ * Peek a parked warm instance's retained memory snapshot for `commitment` + `warmCheckpointKey`
+ * without consuming the warm instance, allowing callers to skip reading all Merkle pages from CAS
+ * when a warm resume is about to take ownership of this checkpoint.
+ */
+export function peekWarmContinuationSnapshot(
+  commitment: string,
+  warmCheckpointKey: string,
+  imageBytes: number,
+): Uint8Array | undefined {
+  const entry = warmInstances.get(`${commitment}:${warmCheckpointKey}`)
+  if (entry === undefined || entry.imageBytes !== imageBytes) return undefined
+  if (entry.snapshotMemory === undefined || entry.snapshotMemory.byteLength !== imageBytes) return undefined
+  return entry.snapshotMemory
+}
+
+function isFullyResident(residentPages: Uint8Array): boolean {
+  for (let i = 0; i < residentPages.length; i++) {
+    if (residentPages[i] !== 1) return false
+  }
+  return true
+}
+
+function takeWarmInstance(
+  key: string,
+  commitment: string,
+  entryName: string,
+  argsImage: Uint8Array,
+  fuelPolicy: 'lifetime' | 'per-transition',
+  maxFuel: number,
+  imageBytes: number,
+  hasDynamicLinking: boolean,
+  allowedModules: readonly WebAssembly.Module[],
+): WarmContinuationInstance | undefined {
+  const entry = warmInstances.get(key)
+  if (entry === undefined) return undefined
+  // Move semantics: always remove on lookup so concurrent runs/branches can never alias memory.
+  warmInstances.delete(key)
+  warmInstanceBytes -= entry.accountingBytes
+  if (
+    !allowedModules.includes(entry.module) ||
+    entry.commitment !== commitment ||
+    entry.entryName !== entryName ||
+    !equalBytes(entry.argsImage, argsImage) ||
+    entry.fuelPolicy !== fuelPolicy ||
+    entry.maxFuel !== maxFuel ||
+    entry.imageBytes !== imageBytes ||
+    entry.memory.buffer.byteLength !== imageBytes ||
+    entry.hasDynamicLinking !== hasDynamicLinking
+  ) {
+    return undefined
+  }
+  return entry
+}
+
+function parkWarmInstanceEntry(entry: WarmContinuationInstance): void {
+  if (entry.accountingBytes > MAX_WARM_MEMORY_BYTES) return
+  const existing = warmInstances.get(entry.key)
+  if (existing !== undefined) {
+    warmInstances.delete(entry.key)
+    warmInstanceBytes -= existing.accountingBytes
+  }
+  while (warmInstances.size >= MAX_WARM_INSTANCES || (warmInstanceBytes + entry.accountingBytes > MAX_WARM_MEMORY_BYTES && warmInstances.size > 0)) {
+    const oldest = warmInstances.entries().next().value
+    if (oldest === undefined) break
+    warmInstances.delete(oldest[0])
+    warmInstanceBytes -= oldest[1].accountingBytes
+  }
+  warmInstances.set(entry.key, entry)
+  warmInstanceBytes += entry.accountingBytes
+  scheduleWarmEviction()
+}
+
+const ERRNO_NOSYS_WARM = 52
+
+function hasRequiredSlotImports(importInfo: ModuleImportInfo, extraImports: WebAssembly.Imports | undefined): boolean {
+  for (const desc of importInfo.imports) {
+    if (desc.module === WASM_CONTINUATION_IMPORT_MODULE) {
+      if (desc.name === WASM_CONTINUATION_IMPORT_NAME || desc.name === WASM_CONTINUATION_MISS_NAME) continue
+    }
+    if (importInfo.hasDynamicLinking && desc.module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, desc.name)) continue
+    const target = extraImports?.[desc.module]?.[desc.name]
+    if (typeof target === 'function') continue
+    if (desc.module === 'wasi_snapshot_preview1' && importInfo.hasDynamicLinking) continue
+    return false
+  }
+  return true
+}
+
+function buildSlotImports(
+  importInfo: ModuleImportInfo,
+  slot: WarmHostSlot,
+  dl: ReturnType<typeof deferredDynamicLinkImports>,
+): WebAssembly.Imports {
+  const out: Record<string, Record<string, WebAssembly.ImportValue>> = {}
+  for (const desc of importInfo.imports) {
+    let modObj = out[desc.module]
+    if (modObj === undefined) {
+      modObj = {}
+      out[desc.module] = modObj
+    }
+    if (desc.module === WASM_CONTINUATION_IMPORT_MODULE) {
+      if (desc.name === WASM_CONTINUATION_IMPORT_NAME) {
+        modObj[desc.name] = () => { slot.current!.poll() }
+        continue
+      }
+      if (desc.name === WASM_CONTINUATION_MISS_NAME) {
+        modObj[desc.name] = (address: number) => { slot.current!.miss(address) }
+        continue
+      }
+    }
+    if (importInfo.hasDynamicLinking && desc.module === 'env' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, desc.name)) {
+      modObj[desc.name] = dl.env[desc.name]!
+      continue
+    }
+    const modName = desc.module
+    const fnName = desc.name
+    const isWasi = modName === 'wasi_snapshot_preview1'
+    modObj[fnName] = (...args: unknown[]) => {
+      const target = slot.current?.extraImports?.[modName]?.[fnName]
+      if (typeof target === 'function') return (target as (...a: unknown[]) => unknown)(...args)
+      if (isWasi && importInfo.hasDynamicLinking) return ERRNO_NOSYS_WARM
+      throw new Error(`WASM_CONTINUATION_UNBOUND_IMPORT:${modName}.${fnName}`)
+    }
+  }
+  return out
 }
 interface Checkpoint {
   readonly index: bigint
@@ -513,16 +781,81 @@ function readCheckpoint(
 }
 
 const compiled = new Map<string, Promise<WebAssembly.Module>>()
+const compiledReady = new Map<string, WebAssembly.Module>()
+const unguardedUnsupported = new Set<string>()
+const precompiledPrograms = new WeakSet<WasmContinuationProgram>()
 let onCompiledModule: ((moduleHash: string, module: WebAssembly.Module) => void) | null = null
 
 function cacheCompilation(hash: string, pending: Promise<WebAssembly.Module>): void {
   compiled.set(hash, pending)
-  if (compiled.size > 8) compiled.delete(compiled.keys().next().value!)
+  void pending.then(mod => {
+    if (compiled.get(hash) === pending) compiledReady.set(hash, mod)
+  }, () => undefined)
+  if (compiled.size > 16) {
+    const oldest = compiled.keys().next().value!
+    compiled.delete(oldest)
+    compiledReady.delete(oldest)
+  }
+}
+
+/** Whether a verified compiled module for `moduleHash` is already installed in this isolate. */
+export function hasCompiledWasmContinuation(moduleHash: string): boolean {
+  return compiled.has(moduleHash)
+}
+
+/**
+ * Mark a continuation program shell as backed by an already-verified compiled module in this
+ * isolate (e.g. streamed & SHA-256 verified on the host and shared via `useWasmContinuation`).
+ * Ignored unless `moduleHash` is actually installed in `compiled`.
+ */
+export function markPrecompiledContinuationProgram(program: WasmContinuationProgram): WasmContinuationProgram {
+  if (compiled.has(program.moduleHash)) precompiledPrograms.add(program)
+  return program
 }
 
 /** Install a pre-compiled module shared by the host or a sibling worker. */
 export function installCompiledWasmContinuation(moduleHash: string, module: WebAssembly.Module): void {
-  if (!compiled.has(moduleHash)) cacheCompilation(moduleHash, Promise.resolve(module))
+  if (!compiled.has(moduleHash)) {
+    compiledReady.set(moduleHash, module)
+    cacheCompilation(moduleHash, Promise.resolve(module))
+  }
+}
+
+function unguardedKeyOf(moduleHash: string): string {
+  return `${moduleHash}:unguarded`
+}
+
+/**
+ * Compile (and cache) the residency-guard-stripped variant of a verified resident continuation
+ * program. Safe only when the entire linear memory image is already resident in RAM (eager resumes
+ * or fully-resident warm instances). Returns `null` if unavailable.
+ */
+function compileUnguarded(program: WasmContinuationProgram): Promise<WebAssembly.Module | null> {
+  if (program.format !== WASM_CONTINUATION_RESIDENT_TRANSFORM) return Promise.resolve(null)
+  const key = unguardedKeyOf(program.moduleHash)
+  const cached = compiled.get(key)
+  if (cached !== undefined) return cached
+  if (unguardedUnsupported.has(program.moduleHash)) return Promise.resolve(null)
+  const rawBytes = program.bytes.byteLength > 0 ? program.bytes : verifiedPrograms.get(program.moduleHash)
+  if (rawBytes === undefined || rawBytes.byteLength === 0) return Promise.resolve(null)
+  const stripped = stripResidencyGuards(rawBytes)
+  if (stripped === null) {
+    unguardedUnsupported.add(program.moduleHash)
+    return Promise.resolve(null)
+  }
+  assertWasmCompileBudget(stripped.bytes)
+  const pending = WebAssembly.compile(stripped.bytes as Uint8Array<ArrayBuffer>).then(module => {
+    try { onCompiledModule?.(key, module) } catch { /* sharing is optional */ }
+    return module
+  }, (error: unknown) => {
+    if (compiled.get(key) === pending) {
+      compiled.delete(key)
+      compiledReady.delete(key)
+    }
+    throw error
+  })
+  cacheCompilation(key, pending)
+  return pending
 }
 
 // Prewarming and execution share the same budget check and in-flight work.
@@ -562,6 +895,7 @@ let verifiedProgramBytes = 0
 
 /** Whether `program.bytes` (the caller's, captured) are the bytes its `moduleHash` names. */
 async function hasIdentity(program: WasmContinuationProgram): Promise<boolean> {
+  if (precompiledPrograms.has(program) && compiled.has(program.moduleHash)) return true
   const known = verifiedPrograms.get(program.moduleHash)
   if (known !== undefined) return equalBytes(known, program.bytes)
   perfCount('wasm-continuation.program-hash')
@@ -602,7 +936,8 @@ export async function precompileWasmContinuation(
   suppliedProgram: WasmContinuationProgram,
 ): Promise<{ readonly moduleHash: string; readonly module: WebAssembly.Module } | null> {
   if (!knownTransform(suppliedProgram.format)) return null
-  const ownedBytes = verifiedPrograms.get(suppliedProgram.moduleHash) === suppliedProgram.bytes
+  const ownedBytes = (precompiledPrograms.has(suppliedProgram) && compiled.has(suppliedProgram.moduleHash))
+    || verifiedPrograms.get(suppliedProgram.moduleHash) === suppliedProgram.bytes
   const program: WasmContinuationProgram = ownedBytes
     ? suppliedProgram
     : { ...suppliedProgram, bytes: new Uint8Array(suppliedProgram.bytes) }
@@ -636,12 +971,15 @@ export async function runContinuationParts(
 ): Promise<QuantumResult<{ readonly row: readonly CborValue[] }>> {
   // Capture all mutable caller inputs before compilation or any other await.
   // An internal cached buffer already owned by `verifiedPrograms` is immutable and needs no copy.
-  const ownedBytes = verifiedPrograms.get(suppliedProgram.moduleHash) === suppliedProgram.bytes
-  const program: WasmContinuationProgram = {
-    ...suppliedProgram, bytes: ownedBytes ? suppliedProgram.bytes : new Uint8Array(suppliedProgram.bytes),
-    globals: suppliedProgram.globals.map(global => ({ ...global })),
-    entries: suppliedProgram.entries.map(entry => ({ ...entry, params: [...entry.params], results: [...entry.results] })),
-  }
+  const ownedBytes = (precompiledPrograms.has(suppliedProgram) && compiled.has(suppliedProgram.moduleHash))
+    || verifiedPrograms.get(suppliedProgram.moduleHash) === suppliedProgram.bytes
+  const program: WasmContinuationProgram = (frozenPrograms.has(suppliedProgram) && ownedBytes)
+    ? suppliedProgram
+    : {
+        ...suppliedProgram, bytes: ownedBytes ? suppliedProgram.bytes : new Uint8Array(suppliedProgram.bytes),
+        globals: suppliedProgram.globals.map(global => ({ ...global })),
+        entries: suppliedProgram.entries.map(entry => ({ ...entry, params: [...entry.params], results: [...entry.results] })),
+      }
   const { entry: entryName, fuelPolicy, maxFuel, quantumFuel } = options
   const args = [...(options.args ?? [])]
   if (!knownTransform(program.format) || !(await hasIdentity(program))) fail('PROGRAM_IDENTITY')
@@ -655,10 +993,16 @@ export async function runContinuationParts(
   const argsImage = encodeArgs(entry.params, args)
   const commitment = programCommitment(program)
   const module = await compileVerified(program)
-  const linking = WebAssembly.Module.imports(module).some(i => i.module === 'env' && i.kind === 'function' && Object.hasOwn(DYNAMIC_LINK_FUNCTIONS, i.name))
-    ? options.linking : undefined
+  const wantEagerUnguarded = residentProgram && lazy === undefined && (checkpoint !== undefined || options.preferUnguardedWarm === true)
+  const eagerUnguarded = wantEagerUnguarded ? await compileUnguarded(program) : null
+  const unguardedReady = eagerUnguarded ?? (residentProgram && options.preferUnguardedWarm === true ? compiledReady.get(unguardedKeyOf(program.moduleHash)) ?? null : null)
+  let activeModule: WebAssembly.Module = eagerUnguarded ?? module
+  let isUnguarded = eagerUnguarded !== null
+  const importInfo = inspectModuleImports(activeModule)
+  const linking = importInfo.hasDynamicLinking ? options.linking : undefined
   const previous = checkpoint === undefined ? undefined
     : readCheckpoint(Array.isArray(checkpoint) ? checkpoint : new Uint8Array(checkpoint as Uint8Array), program, commitment, entryName, argsImage, fuelPolicy, maxFuel, linking !== undefined)
+  const restored = (linking !== undefined && previous?.link !== undefined) ? decodeLinkRow(previous.link) : undefined
   let threshold = 0n
   let suspended = false
   /** Guest code the host runs inside a host call (a constructor in `dlopen`) cannot stop. */
@@ -666,8 +1010,7 @@ export async function runContinuationParts(
   // A program that takes no signals itself gets their default actions from the host. One that
   // imports `sig_next`, or `chronolog_proc.poll_event` (which hands it each queued delivery, signals
   // included), takes them when it asks.
-  const defaultActions = options.boundarySignal !== undefined &&
-    !WebAssembly.Module.imports(module).some(i => (i.module === 'wasi_ext' && i.name === 'sig_next') || (i.module === 'chronolog_proc' && i.name === 'poll_event'))
+  const defaultActions = options.boundarySignal !== undefined && !importInfo.handlesSignals
   const boundary = (): void => {
     if (!defaultActions) return
     const signo = options.boundarySignal?.() ?? 0
@@ -699,8 +1042,49 @@ export async function runContinuationParts(
   // invisible to the program: no fuel, no quantum boundary, no checkpoint.
   const imageBytes = lazy?.byteLength ?? previous?.memory.length ?? 0
   const imagePages = Math.ceil(imageBytes / WASM_CONTINUATION_RESIDENT_PAGE)
-  /** Per page of the image: 0 filled, 1 absent, 2 absent but gone on past speculatively. */
-  const absentPages = new Uint8Array(lazy === undefined ? 0 : imagePages)
+  const canUseWarmCache = importInfo.allFunctionImports && options.borrowMemory === true
+    && hasRequiredSlotImports(importInfo, options.extraImports)
+    && (restored === undefined || (restored.state.modules.length === 0 && restored.state.slots.length === 0))
+  const allowedWarmModules = unguardedReady !== null && unguardedReady !== module
+    ? [activeModule, module, unguardedReady]
+    : [activeModule]
+  const rawWarmHit = (canUseWarmCache && previous !== undefined && options.warmCheckpointKey !== undefined)
+    ? takeWarmInstance(
+        `${commitment}:${options.warmCheckpointKey}`,
+        commitment, entryName, argsImage, fuelPolicy, maxFuel, imageBytes, linking !== undefined,
+        allowedWarmModules,
+      )
+    : undefined
+  // A guarded lazy resume without `preferUnguardedWarm` must not reuse an unguarded instance (it tracks absentPages).
+  const warmHit = (rawWarmHit !== undefined && rawWarmHit.unguarded && lazy !== undefined && options.preferUnguardedWarm !== true)
+    ? undefined
+    : rawWarmHit
+  let promotedFromWarm: WarmContinuationInstance | undefined
+  if (warmHit !== undefined && lazy !== undefined && options.preferUnguardedWarm === true) {
+    if (warmHit.unguarded) {
+      activeModule = warmHit.module
+      isUnguarded = true
+    } else if (isFullyResident(warmHit.residentPages)) {
+      if (unguardedReady !== null) {
+        promotedFromWarm = warmHit
+        activeModule = unguardedReady
+        isUnguarded = true
+      } else {
+        void compileUnguarded(program).catch(() => undefined)
+      }
+    }
+  } else if (warmHit !== undefined && warmHit.unguarded) {
+    activeModule = warmHit.module
+    isUnguarded = true
+  }
+  const activeLazy = isUnguarded ? undefined : lazy
+  if (previous !== undefined && options.warmCheckpointKey !== undefined) {
+    perfCount(warmHit !== undefined ? 'wasm-continuation.warm-instance-hit' : 'wasm-continuation.warm-instance-miss')
+  }
+  /** Per page of the image: 0 touched in this step, 1 not yet touched, 2 speculated past. */
+  const absentPages = new Uint8Array(activeLazy === undefined ? 0 : imagePages)
+  /** For a warm checkout: 1 = `memory.buffer` already holds exact bytes for this page (zero CAS read). */
+  const warmResident = warmHit?.residentPages
   /** Pages this attempt went on past as zeros: it ends with all of them missing. */
   const speculated = new Set<number>()
   const missingSpeculated = (more: readonly number[] = []): WasmContinuationPagesMissingError =>
@@ -717,8 +1101,17 @@ export async function runContinuationParts(
     const absent: number[] = []
     for (let page = first; page <= Math.min(last, imagePages - 1); page++) {
       if (absentPages[page] !== 1) continue
+      if (warmResident !== undefined && warmResident[page] === 1) {
+        // Linear memory already holds this checkpoint's exact page: zero CAS read, zero copy,
+        // while keeping `absentPages` (and hot-pages advice / dirty diff) identical to a cold resume.
+        absentPages[page] = 0
+        setMap(map, page - 1)
+        setMap(map, page)
+        continue
+      }
       const at = page * WASM_CONTINUATION_RESIDENT_PAGE
-      if (!lazy!.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) { absent.push(page); continue }
+      if (!activeLazy!.read(page, bytes.subarray(at, at + WASM_CONTINUATION_RESIDENT_PAGE))) { absent.push(page); continue }
+      if (warmResident !== undefined) warmResident[page] = 1
       absentPages[page] = 0
       setMap(map, page - 1)
       setMap(map, page)
@@ -726,7 +1119,7 @@ export async function runContinuationParts(
     return absent
   }
   const miss = (address: number): void => {
-    if (lazy === undefined) return fail('RESIDENCY_MAP')
+    if (activeLazy === undefined) return fail('RESIDENCY_MAP')
     const page = Math.floor((address >>> 0) / WASM_CONTINUATION_RESIDENT_PAGE)
     const absent = fillHeld(page, page + 1)
     if (absent.length === 0) return
@@ -743,7 +1136,7 @@ export async function runContinuationParts(
     }
     if (speculated.size >= WASM_CONTINUATION_SPECULATION_PAGES) throw missingSpeculated()
   }
-  const residency: ContinuationResidency | undefined = lazy === undefined ? undefined : {
+  const residency: ContinuationResidency | undefined = activeLazy === undefined ? undefined : {
     touch: (ptr, length) => {
       if (!(length > 0)) return
       const start = ptr >>> 0
@@ -755,141 +1148,200 @@ export async function runContinuationParts(
   const continuationImports = { [WASM_CONTINUATION_IMPORT_NAME]: poll, ...(residentProgram ? { [WASM_CONTINUATION_MISS_NAME]: miss } : {}) }
 
   // The compiler rejects Wasm start functions, so the import cannot run during construction.
-  const dl = deferredDynamicLinkImports()
-  const imports: WebAssembly.Imports = {
-    ...(options.extraImports ?? {}),
-    [WASM_CONTINUATION_IMPORT_MODULE]: continuationImports,
-    ...(linking === undefined ? {} : { env: dl.env }),
-  }
-  const instance = new WebAssembly.Instance(module, linking === undefined ? imports : completeWasiImports(module, imports))
-  const memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
-  options.onMemory?.(memory, globalExport(instance, WASM_FUEL_GLOBAL_EXPORT), residency)
-  const stack = memoryExport(instance, WASM_CONTINUATION_STACK)
-  if (previous !== undefined) {
-    if (lazy !== undefined && (previous.memory.length !== 0 || imageBytes % PAGE !== 0 || imageBytes > program.maxMemoryBytes)) {
-      return fail('CHECKPOINT_MEMORY')
-    }
-    if (imageBytes < memory.buffer.byteLength) return fail('CHECKPOINT_MEMORY')
-    if (imageBytes > memory.buffer.byteLength) {
-      try { memory.grow((imageBytes - memory.buffer.byteLength) / PAGE) }
-      catch { return fail('CHECKPOINT_MEMORY') }
-    }
-    // Pages past the image, and those `memory.grow` adds later, are resident from the start.
-    if (lazy !== undefined) {
-      absentPages.fill(1)
-      new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer).fill(1, 0, imagePages)
-    }
-    else new Uint8Array(memory.buffer).set(previous.memory)
-    new Uint8Array(stack.buffer).set(previous.stack)
-    restoreGlobals(instance, program.globals, previous.globals)
-    if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('CHECKPOINT_ASYNCIFY_STATE')
+  let slot: WarmHostSlot | undefined
+  let dl: ReturnType<typeof deferredDynamicLinkImports>
+  let instance: WebAssembly.Instance
+  let memory: WebAssembly.Memory
+  let stack: WebAssembly.Memory
+  if (warmHit !== undefined && promotedFromWarm === undefined) {
+    slot = warmHit.slot
+    dl = warmHit.dl
+    instance = warmHit.instance
+    memory = warmHit.memory
+    stack = warmHit.stack
+    slot.current = { extraImports: options.extraImports, poll, miss }
+  } else if (canUseWarmCache) {
+    slot = { current: { extraImports: options.extraImports, poll, miss } }
+    dl = deferredDynamicLinkImports()
+    instance = new WebAssembly.Instance(activeModule, buildSlotImports(inspectModuleImports(activeModule), slot, dl))
+    memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
+    stack = memoryExport(instance, WASM_CONTINUATION_STACK)
   } else {
-    globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value = BigInt(maxFuel)
-    globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
-  }
-  const fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
-  // A dynamic process: its side modules' programs, by content hash.
-  const sidePrograms = new Map<string, WasmContinuationProgram>()
-  const sideProgram = (hash: string, side: WasmContinuationProgram | undefined): WasmContinuationProgram => {
-    const known = sidePrograms.get(hash)
-    if (known !== undefined) return known
-    // The program must be built from exactly the bytes the process loads, as the main was.
-    if (side === undefined || side.sourceHash !== hash || side.format !== program.format || side.stackMemoryBytes !== program.stackMemoryBytes ||
-        side.maxMemoryBytes !== program.maxMemoryBytes || side.maxCounterBytes !== program.maxCounterBytes ||
-        side.profile?.compiler !== program.profile?.compiler || side.profile?.polls !== program.profile?.polls ||
-        side.profile?.optimize !== program.profile?.optimize) {
-      return fail('CHECKPOINT_LIBRARY')
+    dl = deferredDynamicLinkImports()
+    const imports: WebAssembly.Imports = {
+      ...(options.extraImports ?? {}),
+      [WASM_CONTINUATION_IMPORT_MODULE]: continuationImports,
+      ...(linking === undefined ? {} : { env: dl.env }),
     }
-    sidePrograms.set(hash, side)
-    return side
+    instance = new WebAssembly.Instance(activeModule, linking === undefined ? imports : completeWasiImports(activeModule, imports))
+    memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
+    stack = memoryExport(instance, WASM_CONTINUATION_STACK)
   }
-  const loaded = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
-  let linker: DynamicLinker | undefined
-  if (linking !== undefined) {
-    const restored = previous?.link === undefined ? undefined : decodeLinkRow(previous.link)
-    linker = new DynamicLinker({
-      readFile: linking.readFile, cwd: linking.cwd, libraryPath: linking.libraryPath,
-      charge: bytes => {
-        fuelGlobal.value = (fuelGlobal.value as bigint) - BigInt(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
-        if ((fuelGlobal.value as bigint) < 0n) throw new WebAssembly.RuntimeError('fuel exhausted')
-      },
-      compile: side => {
-        if (program.profile === undefined) throw new DynamicLinkError('program has no compiler profile')
-        let built = sidePrograms.get(side.hash)
-        try { built ??= linking.build(side) } catch (error) {
-          // A library the compiler refuses fails its dlopen, like one the loader refuses.
-          if (isModuleRefusal(error)) throw new DynamicLinkError(`refused (${(error as Error).message})`)
-          // The compiler failing on this device (out of memory, not loaded, a Binaryen abort, which
-          // is a trap of the compiler's own Wasm) is never the guest's outcome: it stops the step.
-          if (error instanceof HostFaultError || error instanceof MissingDependencyError || error instanceof PendingWasmCompileError) throw error
-          throw new HostFaultError(`side module build: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
-        }
-        return compileSide(sideProgram(side.hash, built))
-      },
-      compiled: hash => compileSide(loaded(hash)),
-      extraImports: { [WASM_CONTINUATION_IMPORT_MODULE]: continuationImports },
-      ...(residency !== undefined ? { touch: residency.touch } : {}),
-      callGuest: call => {
-        nested++
-        try { return call() } finally { nested-- }
-      },
-    }, instance, restored?.state ?? emptyDynamicLinkState())
-    dl.bind(linker)
-    if (restored !== undefined) {
-      // Each module's stored build must be the one the checkpoint committed to, before any runs.
-      restored.state.modules.forEach((record, i) => {
-        if (programCommitment(sideProgram(record.hash, linking.stored?.(record.hash))) !== restored.commitments[i]) fail('CHECKPOINT_LINK')
-      })
-      linker.restore()
-      restored.state.modules.forEach((record, i) => restoreGlobals(linker!.instances[i]!, loaded(record.hash).globals, restored.globals[i]!))
-    }
-  }
-  const restoredFuel = fuelGlobal.value as bigint
-  if (restoredFuel < 0n || restoredFuel > BigInt(maxFuel)) return fail('CHECKPOINT_FUEL')
-  if (previous !== undefined && fuelPolicy === 'lifetime' &&
-      previous.cumulativeFuelUsed !== BigInt(maxFuel) - restoredFuel) return fail('CHECKPOINT_FUEL')
-  // Renewal is a separately bound policy. Only fuel renews; live call depth and every guest
-  // global remain restored. Asyncify skips already charged code while rebuilding the stack.
-  if (fuelPolicy === 'per-transition') fuelGlobal.value = BigInt(maxFuel)
-  const startingFuel = fuelGlobal.value as bigint
-  const depthBefore = globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number
-  if (depthBefore < 0 || depthBefore > WASM_MAX_CALL_DEPTH) return fail('CHECKPOINT_DEPTH')
-  threshold = startingFuel - BigInt(quantumFuel)
-  // Under `polls: 'io+fuel'` the program tests the slice mark itself and calls `poll` only there.
-  const slice = instance.exports[WASM_CONTINUATION_SLICE]
-  if (slice instanceof WebAssembly.Global) slice.value = threshold
+
   let value: number | bigint | (number | bigint)[] | undefined
   let signal: number | undefined
+  let fuelGlobal: WebAssembly.Global
+  let startingFuel: bigint
+  let linker: DynamicLinker | undefined
+  const sidePrograms = new Map<string, WasmContinuationProgram>()
+  const loaded = (hash: string): WasmContinuationProgram => sidePrograms.get(hash) ?? fail('CHECKPOINT_LIBRARY')
   try {
-    if (previous !== undefined) functionExport(instance, 'asyncify_start_rewind')(0)
-    value = functionExport(instance, entryName)(...decodeArgs(entry.params, argsImage))
-    if (suspended) functionExport(instance, 'asyncify_stop_unwind')()
-  } catch (error) {
-    // Whatever a speculative attempt met (a trap, an exit, no fuel) came from pages it did not have
-    if (speculated.size > 0) throw missingSpeculated()
-    if (error instanceof WasmContinuationExitSignal) {
-      value = error.code
-      signal = error.signal
+    options.onMemory?.(memory, globalExport(instance, WASM_FUEL_GLOBAL_EXPORT), residency)
+    if (promotedFromWarm !== undefined) {
+      // One-time promotion from a fully-resident guarded warm instance to the unguarded variant:
+      // copy linear memory, Asyncify stack, and globals once; subsequent quanta reuse this instance.
+      if (imageBytes < memory.buffer.byteLength) return fail('CHECKPOINT_MEMORY')
+      if (imageBytes > memory.buffer.byteLength) {
+        try { memory.grow((imageBytes - memory.buffer.byteLength) / PAGE) }
+        catch { return fail('CHECKPOINT_MEMORY') }
+      }
+      new Uint8Array(memory.buffer).set(new Uint8Array(promotedFromWarm.memory.buffer))
+      new Uint8Array(stack.buffer).set(new Uint8Array(promotedFromWarm.stack.buffer))
+      restoreGlobals(instance, program.globals, readGlobals(promotedFromWarm.instance, program.globals))
+      if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('CHECKPOINT_ASYNCIFY_STATE')
+    } else if (warmHit !== undefined) {
+      // Warm instance already holds the exact post-unwind linear memory, Asyncify stack, and globals
+      // for this checkpointRoot.
+      if (activeLazy !== undefined) {
+        if (previous!.memory.length !== 0 || imageBytes % PAGE !== 0 || imageBytes > program.maxMemoryBytes) {
+          return fail('CHECKPOINT_MEMORY')
+        }
+        absentPages.fill(1)
+        new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer).fill(1, 0, imagePages)
+      } else {
+        if (imageBytes % PAGE !== 0 || imageBytes > program.maxMemoryBytes) {
+          return fail('CHECKPOINT_MEMORY')
+        }
+      }
+      if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('CHECKPOINT_ASYNCIFY_STATE')
+    } else if (previous !== undefined) {
+      if (activeLazy !== undefined && (previous.memory.length !== 0 || imageBytes % PAGE !== 0 || imageBytes > program.maxMemoryBytes)) {
+        return fail('CHECKPOINT_MEMORY')
+      }
+      if (imageBytes < memory.buffer.byteLength) return fail('CHECKPOINT_MEMORY')
+      if (imageBytes > memory.buffer.byteLength) {
+        try { memory.grow((imageBytes - memory.buffer.byteLength) / PAGE) }
+        catch { return fail('CHECKPOINT_MEMORY') }
+      }
+      // Pages past the image, and those `memory.grow` adds later, are resident from the start.
+      if (activeLazy !== undefined) {
+        absentPages.fill(1)
+        new Uint8Array(memoryExport(instance, WASM_CONTINUATION_RESIDENT).buffer).fill(1, 0, imagePages)
+      }
+      else new Uint8Array(memory.buffer).set(previous.memory)
+      new Uint8Array(stack.buffer).set(previous.stack)
+      restoreGlobals(instance, program.globals, previous.globals)
+      if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('CHECKPOINT_ASYNCIFY_STATE')
     } else {
-      if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED')
-      if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > WASM_MAX_CALL_DEPTH) return fail('DEPTH_EXHAUSTED')
-      // The engine's stack or memory, not the program: never an outcome (the host rethrows it as
-      // a device fault). An Asyncify stack too small for the frames is a trap while stopping.
-      if (!(error instanceof WebAssembly.RuntimeError)) throw error
-      if (suspended) return fail('STACK_EXHAUSTED')
-      return fail('GUEST_TRAP')
+      globalExport(instance, WASM_FUEL_GLOBAL_EXPORT).value = BigInt(maxFuel)
+      globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value = 0
     }
+    fuelGlobal = globalExport(instance, WASM_FUEL_GLOBAL_EXPORT)
+    // A dynamic process: its side modules' programs, by content hash.
+    const sideProgram = (hash: string, side: WasmContinuationProgram | undefined): WasmContinuationProgram => {
+      const known = sidePrograms.get(hash)
+      if (known !== undefined) return known
+      // The program must be built from exactly the bytes the process loads, as the main was.
+      if (side === undefined || side.sourceHash !== hash || side.format !== program.format || side.stackMemoryBytes !== program.stackMemoryBytes ||
+          side.maxMemoryBytes !== program.maxMemoryBytes || side.maxCounterBytes !== program.maxCounterBytes ||
+          side.profile?.compiler !== program.profile?.compiler || side.profile?.polls !== program.profile?.polls ||
+          side.profile?.optimize !== program.profile?.optimize) {
+        return fail('CHECKPOINT_LIBRARY')
+      }
+      sidePrograms.set(hash, side)
+      return side
+    }
+    if (linking !== undefined) {
+      linker = new DynamicLinker({
+        readFile: linking.readFile, cwd: linking.cwd, libraryPath: linking.libraryPath,
+        charge: bytes => {
+          fuelGlobal.value = (fuelGlobal.value as bigint) - BigInt(HOST_CALL_FUEL + (bytes > 0 ? hostBytesFuel(bytes) : 0))
+          if ((fuelGlobal.value as bigint) < 0n) throw new WebAssembly.RuntimeError('fuel exhausted')
+        },
+        compile: side => {
+          if (program.profile === undefined) throw new DynamicLinkError('program has no compiler profile')
+          let built = sidePrograms.get(side.hash)
+          try { built ??= linking.build(side) } catch (error) {
+            // A library the compiler refuses fails its dlopen, like one the loader refuses.
+            if (isModuleRefusal(error)) throw new DynamicLinkError(`refused (${(error as Error).message})`)
+            // The compiler failing on this device (out of memory, not loaded, a Binaryen abort, which
+            // is a trap of the compiler's own Wasm) is never the guest's outcome: it stops the step.
+            if (error instanceof HostFaultError || error instanceof MissingDependencyError || error instanceof PendingWasmCompileError) throw error
+            throw new HostFaultError(`side module build: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
+          }
+          return compileSide(sideProgram(side.hash, built))
+        },
+        compiled: hash => compileSide(loaded(hash)),
+        extraImports: { [WASM_CONTINUATION_IMPORT_MODULE]: continuationImports },
+        ...(residency !== undefined ? { touch: residency.touch } : {}),
+        callGuest: call => {
+          nested++
+          try { return call() } finally { nested-- }
+        },
+      }, instance, restored?.state ?? emptyDynamicLinkState())
+      dl.bind(linker)
+      if (restored !== undefined) {
+        // Each module's stored build must be the one the checkpoint committed to, before any runs.
+        restored.state.modules.forEach((record, i) => {
+          if (programCommitment(sideProgram(record.hash, linking.stored?.(record.hash))) !== restored.commitments[i]) fail('CHECKPOINT_LINK')
+        })
+        linker.restore()
+        restored.state.modules.forEach((record, i) => restoreGlobals(linker!.instances[i]!, loaded(record.hash).globals, restored.globals[i]!))
+      }
+    }
+    const restoredFuel = fuelGlobal.value as bigint
+    if (restoredFuel < 0n || restoredFuel > BigInt(maxFuel)) return fail('CHECKPOINT_FUEL')
+    if (previous !== undefined && fuelPolicy === 'lifetime' &&
+        previous.cumulativeFuelUsed !== BigInt(maxFuel) - restoredFuel) return fail('CHECKPOINT_FUEL')
+    // Renewal is a separately bound policy. Only fuel renews; live call depth and every guest
+    // global remain restored. Asyncify skips already charged code while rebuilding the stack.
+    if (fuelPolicy === 'per-transition') fuelGlobal.value = BigInt(maxFuel)
+    startingFuel = fuelGlobal.value as bigint
+    const depthBefore = globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number
+    if (depthBefore < 0 || depthBefore > WASM_MAX_CALL_DEPTH) return fail('CHECKPOINT_DEPTH')
+    threshold = startingFuel - BigInt(quantumFuel)
+    // Under `polls: 'io+fuel'` the program tests the slice mark itself and calls `poll` only there.
+    const slice = instance.exports[WASM_CONTINUATION_SLICE]
+    if (slice instanceof WebAssembly.Global) slice.value = threshold
+    try {
+      if (previous !== undefined) functionExport(instance, 'asyncify_start_rewind')(0)
+      value = functionExport(instance, entryName)(...decodeArgs(entry.params, argsImage))
+      if (suspended) functionExport(instance, 'asyncify_stop_unwind')()
+    } catch (error) {
+      // Whatever a speculative attempt met (a trap, an exit, no fuel) came from pages it did not have
+      if (speculated.size > 0) throw missingSpeculated()
+      if (error instanceof WasmContinuationExitSignal) {
+        value = error.code
+        signal = error.signal
+      } else {
+        if ((fuelGlobal.value as bigint) < 0n) return fail('FUEL_EXHAUSTED')
+        if ((globalExport(instance, WASM_DEPTH_GLOBAL_EXPORT).value as number) > WASM_MAX_CALL_DEPTH) return fail('DEPTH_EXHAUSTED')
+        // The engine's stack or memory, not the program: never an outcome (the host rethrows it as
+        // a device fault). An Asyncify stack too small for the frames is a trap while stopping.
+        if (!(error instanceof WebAssembly.RuntimeError)) throw error
+        if (suspended) return fail('STACK_EXHAUSTED')
+        return fail('GUEST_TRAP')
+      }
+    }
+    if (speculated.size > 0) throw missingSpeculated()
+    if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('ASYNCIFY_STATE')
+  } finally {
+    // Always release per-quantum closures so a parked instance holds no reference to wasiHost/CAS.
+    if (slot !== undefined) slot.current = null
+    dl.unbind()
   }
-  if (speculated.size > 0) throw missingSpeculated()
-  if (functionExport(instance, 'asyncify_get_state')() !== 0) return fail('ASYNCIFY_STATE')
-  const memoryImage = new Uint8Array(memory.buffer).slice()
+  const memoryImage = options.borrowMemory === true
+    ? new Uint8Array(memory.buffer)
+    : new Uint8Array(memory.buffer).slice()
   let absent: Uint8Array | undefined
-  if (lazy !== undefined) {
+  if (activeLazy !== undefined) {
     // What an absent page holds here is not the image (a data segment, or zeros): leave it out.
     absent = absentPages.slice()
-    absent.forEach((flag, page) => {
-      if (flag !== 0) memoryImage.fill(0, page * WASM_CONTINUATION_RESIDENT_PAGE, (page + 1) * WASM_CONTINUATION_RESIDENT_PAGE)
-    })
+    if (options.borrowMemory !== true) {
+      absent.forEach((flag, page) => {
+        if (flag !== 0) memoryImage.fill(0, page * WASM_CONTINUATION_RESIDENT_PAGE, (page + 1) * WASM_CONTINUATION_RESIDENT_PAGE)
+      })
+    }
   }
   const globalsImage = readGlobals(instance, program.globals)
   const fuelUsed = Number(BigInt(maxFuel) - (fuelGlobal.value as bigint))
@@ -911,8 +1363,53 @@ export async function runContinuationParts(
       linker.instances.map((side, i) => readGlobals(side, loaded(linker.state.modules[i]!.hash).globals)),
     )]),
   ]
+  const canPark = slot !== undefined && signal === undefined
+    && (linker === undefined || (linker.state.modules.length === 0 && linker.state.slots.length === 0))
+  let parked = false
+  const parkWarmInstance = canPark ? (nextCheckpointKey: string, snapshotMemory?: Uint8Array): void => {
+    if (parked) return
+    parked = true
+    const nextImageBytes = memory.buffer.byteLength
+    const nextImagePages = Math.ceil(nextImageBytes / WASM_CONTINUATION_RESIDENT_PAGE)
+    const nextResident = new Uint8Array(nextImagePages)
+    if (isUnguarded || activeLazy === undefined) {
+      nextResident.fill(1)
+    } else if (warmResident !== undefined) {
+      nextResident.set(warmResident.subarray(0, Math.min(warmResident.length, nextImagePages)))
+      if (nextImagePages > warmResident.length) nextResident.fill(1, warmResident.length)
+    } else {
+      for (let p = 0; p < Math.min(absentPages.length, nextImagePages); p++) {
+        if (absentPages[p] === 0) nextResident[p] = 1
+      }
+      if (nextImagePages > absentPages.length) nextResident.fill(1, absentPages.length)
+    }
+    const validSnapshot = snapshotMemory !== undefined && snapshotMemory.byteLength === nextImageBytes
+      ? snapshotMemory : undefined
+    parkWarmInstanceEntry({
+      key: `${commitment}:${nextCheckpointKey}`,
+      module: activeModule,
+      commitment,
+      entryName,
+      argsImage,
+      fuelPolicy,
+      maxFuel,
+      instance,
+      memory,
+      stack,
+      residentPages: nextResident,
+      ...(validSnapshot !== undefined ? { snapshotMemory: validSnapshot } : {}),
+      unguarded: isUnguarded,
+      imageBytes: nextImageBytes,
+      accountingBytes: nextImageBytes + (validSnapshot?.byteLength ?? 0),
+      slot: slot!,
+      dl,
+      hasDynamicLinking: linking !== undefined,
+      parkedAtMs: Date.now(),
+    })
+  } : undefined
   return {
     status: 'suspended', row, ...observations,
     ...(linker === undefined ? {} : { libraries: linker.state.modules.map(m => loaded(m.hash)) }),
+    ...(parkWarmInstance !== undefined ? { parkWarmInstance } : {}),
   }
 }

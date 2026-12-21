@@ -69,6 +69,22 @@ export async function compileWasm(bytes: Uint8Array, site: string): Promise<WebA
 }
 
 /**
+ * Compile a `Response` stream (`application/wasm`) via `WebAssembly.compileStreaming` when
+ * available, falling back to `compileWasm` on buffered bytes (or under `syncOnly` parity tests).
+ */
+export async function compileWasmStreaming(response: Response, site: string): Promise<WebAssembly.Module> {
+  if (!syncOnly && typeof WebAssembly.compileStreaming === 'function') {
+    wasmCompileCounters.async++
+    perfCount('wasm.compile.async')
+    perfCount('wasm.compile.streaming')
+    perfCount(`wasm.compile.async:${site}`)
+    return WebAssembly.compileStreaming(response)
+  }
+  const bytes = new Uint8Array(await response.arrayBuffer())
+  return compileWasm(bytes, site)
+}
+
+/**
  * Compile `bytes` on this thread, for a caller that must answer synchronously. Counted; past
  * `WASM_SYNC_COMPILE_LIMIT` also as `wasm.compile.sync-large` (and `:<site>`).
  */

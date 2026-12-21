@@ -355,6 +355,33 @@ it('writes a 300-file nested tree well within the default QuickJS fuel budget', 
   } finally { h.sandbox.dispose() }
 })
 
+it('splices a 1,200-file flat package tree (lodash-scale) in 1 fact with O(log N) native Prolly splice', async () => {
+  const h = await vfsHarness()
+  try {
+    const blob = casRef((await putBlobDag(h.cas, utf8('module.exports = 1;'), 'public')).hash)
+    const files: [string, string, number][] = []
+    for (let i = 0; i < 1200; i++) {
+      files.push([`fn_${String(i).padStart(4, '0')}.js`, blob, 19])
+    }
+    const tree = casRef((await putBlobDag(h.cas, driveFileList(files), 'public')).hash)
+    const t0 = performance.now()
+    const first = await h.run('writeTree', { path: '/node_modules/lodash', tree })
+    const firstMs = performance.now() - t0
+    expect(first).toMatchObject({ ok: true })
+    expect(computeTotalFuel(first.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(850_000)
+    expect(firstMs).toBeLessThan(1500)
+    expect(await h.query('stat', { path: '/node_modules/lodash/fn_0000.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 1 })
+    expect(await h.query('stat', { path: '/node_modules/lodash/fn_1199.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 1 })
+    // Overwriting a 600-file slice in-place also stays cleanly under the default 1M fuel budget!
+    const halfTree = casRef((await putBlobDag(h.cas, driveFileList(files.slice(0, 600)), 'public')).hash)
+    const second = await h.run('writeTree', { path: '/node_modules/lodash', tree: halfTree })
+    expect(second).toMatchObject({ ok: true })
+    expect(computeTotalFuel(second.usage!, DEFAULT_COST_SCHEDULE)).toBeLessThan(950_000)
+    expect(await h.query('stat', { path: '/node_modules/lodash/fn_0000.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 2 })
+    expect(await h.query('stat', { path: '/node_modules/lodash/fn_1199.js' })).toMatchObject({ kind: 'file', ref: blob, size: 19, version: 1 })
+  } finally { h.sandbox.dispose() }
+})
+
 describe('files stored by reference keep their bytes when changed in place', () => {
   /** Deterministic bytes, over two copy chunks. */
   const body = new Uint8Array(2_500_000).map((_, i) => (i * 31 + (i >> 9)) & 0xff)

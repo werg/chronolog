@@ -869,4 +869,43 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => reopened.close())
     expect(await reopened.query('jobs/job-1', null)).toEqual({ items: ['job-1'] })
   }, 30_000)
+
+  it('local branch simulate returns authorTimeMs and immediately following submit reuses the previewed fold without re-executing', async context => {
+    const { app } = await setupCounter(context)
+    const branch = await app.branch({ domain: 'app', persist: 'sim-reuse' })
+    context.onTestFinished(() => branch.close())
+
+    // 1. Simulate without explicit authorTimeMs -> stamps and returns authorTimeMs.
+    const foldsBeforeSim = app.session.costs().foldedFacts
+    const sim = await branch.simulate({ updates: [{ topic: 'counter', command: 'inc', input: { delta: 7, tag: '+7' } }] })
+    expect(typeof sim.authorTimeMs).toBe('number')
+    expect(sim.outcomes[0]?.outcome).toBe('accepted')
+    expect(sim.states.counter).toEqual({ count: 7, log: ['+7'] })
+    expect(app.session.costs().foldedFacts).toBe(foldsBeforeSim + 1)
+    // Branch head is still untouched after simulate.
+    expect(await branch.query('counter', null)).toBe(0)
+
+    // 2. Identical submit with returned authorTimeMs commits the cached previewed fold directly (0 extra folds).
+    const foldsBeforeSub = app.session.costs().foldedFacts
+    const sub = await branch.submit({
+      updates: [{ topic: 'counter', command: 'inc', input: { delta: 7, tag: '+7' } }],
+      ...(sim.authorTimeMs !== undefined ? { authorTimeMs: sim.authorTimeMs } : {}),
+    })
+    expect(sub.accepted).toBe(true)
+    expect(sub.states.counter).toEqual({ count: 7, log: ['+7'] })
+    expect(app.session.costs().foldedFacts).toBe(foldsBeforeSub)
+    expect(await branch.query('counter', null)).toBe(7)
+
+    // 3. A subsequent different submit after another simulate does NOT reuse a mismatched preview.
+    const sim2 = await branch.simulate({ updates: [{ topic: 'counter', command: 'inc', input: { delta: 3, tag: '+3' } }], authorTimeMs: (sim.authorTimeMs ?? 0) + 10 })
+    expect(sim2.states.counter).toEqual({ count: 10, log: ['+7', '+3'] })
+    const foldsBeforeOther = app.session.costs().foldedFacts
+    const subOther = await branch.submit({
+      updates: [{ topic: 'counter', command: 'inc', input: { delta: 5, tag: '+5' } }],
+      authorTimeMs: (sim.authorTimeMs ?? 0) + 10,
+    })
+    expect(subOther.accepted).toBe(true)
+    expect(app.session.costs().foldedFacts).toBe(foldsBeforeOther + 1)
+    expect(await branch.query('counter', null)).toBe(12)
+  }, 30_000)
 })
