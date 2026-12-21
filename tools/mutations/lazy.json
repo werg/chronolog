@@ -856,12 +856,28 @@
     "test": "a cold run that stats every package's library asks once for the package roots, alone, and then for nothing of theirs"
   },
   {
-    "id": "lazy-library-file-faults-whole-package",
+    "id": "lazy-library-file-read-alone",
     "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
-    "find": "const treeOf = (idx: PkgFileIndex, rel: string): string => idx.lib !== undefined && rel.startsWith('/lib/') ? idx.lib : idx.root",
-    "replace": "const treeOf = (idx: PkgFileIndex, rel: string): string => idx.root",
+    "find": "const inLibTree = (idx: PkgFileIndex, rel: string): boolean => idx.lib !== undefined && rel.startsWith('/lib/')",
+    "replace": "const inLibTree = (_idx: PkgFileIndex, _rel: string): boolean => false",
     "suite": "packages/peer-session/src/wasi-package-faults.test.ts",
     "test": "a cold run that stats every library, then lists one and reads a file in it, fetches the indexes alone and that library whole, and no other library's files"
+  },
+  {
+    "id": "lazy-package-lookup-loads-whole-file",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "throw new MissingContentNodesError(hash, this.#unheldBeside(idx, near))",
+    "replace": "throw new MissingContentTreeError(missing, hash)",
+    "suite": "packages/materializer/src/wasi-proc-v3-pkg-lookup.test.ts",
+    "test": "stats a package file by its root node alone and reads the library whole, never the rest of the package"
+  },
+  {
+    "id": "lazy-alone-nodes-loaded-with-read-ahead",
+    "source": "packages/materializer/src/wasi-proc-v3-vfs.ts",
+    "find": "const held = await cas.ensureLoadedMany(error.nodes, partition)",
+    "replace": "const held = await Promise.all(error.nodes.map(hash => cas.ensureLoaded(hash, partition)))",
+    "suite": "packages/materializer/src/wasi-proc-v3-pkg-lookup.test.ts",
+    "test": "stats a package file by its root node alone and reads the library whole, never the rest of the package"
   },
   {
     "id": "lazy-alone-nodes-fetched-with-links",

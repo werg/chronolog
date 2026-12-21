@@ -2614,5 +2614,45 @@
     "replace": "if (false) {",
     "suite": "packages/materializer/src/reducer-host-sqlite.test.ts",
     "test": "hands every reducer worker the session runtime's compiled SQLite module: before the answer to the first, with the open to the next"
+  },
+  {
+    "id": "wasm-run-lane-store-per-run",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "if (shared === null || shared.storeId !== message.storeId || shared.sweepEpoch !== message.sweepEpoch) {",
+    "replace": "if (true) {",
+    "suite": "packages/materializer/src/wasi-run-lane.test.ts",
+    "test": "runs a program again on the content its worker loaded, until the session's store changes"
+  },
+  {
+    "id": "wasm-run-lane-store-kept-past-sweep",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "if (shared === null || shared.storeId !== message.storeId || shared.sweepEpoch !== message.sweepEpoch) {",
+    "replace": "if (shared === null || shared.storeId !== message.storeId) {",
+    "suite": "packages/materializer/src/wasi-run-lane.test.ts",
+    "test": "runs a program again on the content its worker loaded, until the session's store changes"
+  },
+  {
+    "id": "wasm-run-lane-loads-dropped-after-run",
+    "source": "packages/materializer/src/wasi-run-lane.ts",
+    "find": "      cas.retainReads()\n",
+    "replace": "",
+    "suite": "packages/materializer/src/wasi-run-lane.test.ts",
+    "test": "runs a program again on the content its worker loaded, until the session's store changes"
+  },
+  {
+    "id": "wasm-cas-read-inflates-in-js",
+    "source": "packages/records/src/cas-body-encoding.ts",
+    "find": "if (nativeZlib !== null || !nativeInflateStream || (body.byteLength > 0 && body[0] === 0x82)) return decodeCasBody(body, maxPlainBytes)",
+    "replace": "return decodeCasBody(body, maxPlainBytes)",
+    "suite": "packages/records/src/cas-native-inflate.test.ts",
+    "test": "inflate natively and hash in one WebCrypto batch, reading the same bytes"
+  },
+  {
+    "id": "wasm-cas-native-inflate-narrows-frames",
+    "source": "packages/records/src/cas-body-encoding.ts",
+    "find": "return plain === null ? decodeCasBody(body, maxPlainBytes) : checkedPlain(plain, declared)",
+    "replace": "if (plain === null) throw new Error('CAS_BODY_INVALID: corrupt deflate stream')\n  return checkedPlain(plain, declared)",
+    "suite": "packages/records/src/cas-native-inflate.test.ts",
+    "test": "decodes a transferred batch natively to the bytes Node decodes, and any frame Node takes"
   }
 ]
