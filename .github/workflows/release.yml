@@ -142,22 +142,12 @@ jobs:
           path: artifacts/portable
       - run: node tools/check-release-tests.mjs artifacts/portable linux-x64-gnu darwin-arm64 win32-x64
 
-  # Runs in parallel with portable-tests: builds external npm archives on all 3 OSes,
+  # Runs in parallel with portable-tests: builds the npm archives that are published,
   # verifies standard peer-session & external DX consumers, and attests provenance.
-  portable-evidence:
+  package-evidence:
     needs: [release-plan, preflight]
     if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - id: linux-x64-gnu
-            os: ubuntu-24.04
-          - id: darwin-arm64
-            os: macos-15
-          - id: win32-x64
-            os: windows-latest
-    runs-on: ${{ matrix.os }}
+    runs-on: ubuntu-24.04
     timeout-minutes: 40
     permissions:
       contents: read
@@ -200,7 +190,6 @@ jobs:
           node tools/package-peer-session.mjs "${flags[@]}" --output artifacts/peer-session
           node tools/package-peer-session.mjs --no-native-rtc --output artifacts/peer-session-relay
       - name: Verify standard peer-session archive and external DX combo
-        if: ${{ matrix.id == 'linux-x64-gnu' }}
         shell: bash
         run: |
           archives=(artifacts/peer-session/chronolog-peer-session-*.tgz)
@@ -216,7 +205,7 @@ jobs:
             artifacts/standalone/*/*.tgz
       - uses: actions/upload-artifact@v6
         with:
-          name: release-evidence-${{ matrix.id }}-${{ github.sha }}
+          name: release-evidence-${{ github.sha }}
           path: |
             artifacts/peer-session/*.tgz
             artifacts/peer-session-relay/*.tgz
@@ -226,7 +215,7 @@ jobs:
           retention-days: 90
 
   publish-packages:
-    needs: [release-plan, preflight, portable-tests, portable-complete, portable-evidence]
+    needs: [release-plan, preflight, portable-tests, portable-complete, package-evidence]
     if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog' && github.ref == 'refs/heads/main'
     environment: release
     outputs:
@@ -247,7 +236,7 @@ jobs:
           package-manager-cache: false
       - uses: actions/download-artifact@v6
         with:
-          name: release-evidence-linux-x64-gnu-${{ github.sha }}
+          name: release-evidence-${{ github.sha }}
           path: evidence
       - name: Publish tested archives using GitHub OIDC
         id: publish
@@ -414,7 +403,7 @@ jobs:
           package-manager-cache: false
       - uses: actions/download-artifact@v6
         with:
-          name: release-evidence-linux-x64-gnu-${{ github.sha }}
+          name: release-evidence-${{ github.sha }}
           path: evidence
       - name: Record verified npm release on Chronolog release log
         env:
