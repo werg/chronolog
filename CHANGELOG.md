@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **`bootFromHost` and `selfAdmit` no longer return `principalProofVerified`.** It was always `false`.
+
 - **A fetched content node is decoded once.** Reading which nodes the host holds decoded every node of an answer in full, once or twice, only for its links. The links are read from the node's framing (`trustedCasNodeLinks`); the store still decodes and checks each node it keeps. Tests: content-fetch.
 
 - **A closing session stays offline.** A presence publication still waiting when the session left went out after the offline presence, numbered above it, so the others showed the device online again until it expired (over the relay, or over links still open). A publication now stops once the session has left, and signals are numbered and dated when composed, not when their seal finishes. Tests: log-signals, "a publication waiting when a session leaves sends nothing after the offline presence" and "a publication still sealing when a session leaves is numbered before the offline presence, however late its seal finishes".
