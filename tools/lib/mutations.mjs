@@ -5,6 +5,8 @@ import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
 const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 78, guests: 46, hosts: 52, lazy: 122, lean: 6, operations: 27, peers: 225, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, tools: 2, verifiers: 31, wasm: 257 }
+/** @typedef {{ id: string, group: string, source: string, suite?: string, test?: string, find?: string, replace?: string }} MutationCase */
+
 /**
  * The Rust workspaces cases run in: a case's source and its suite (an integration test file) lie in
  * one, whose `package` (when set) holds the test.
@@ -21,8 +23,10 @@ export const rustWorkspaceOf = suite => RUST_WORKSPACES.find(w => w.suite.test(s
 /**
  * The cases a run takes: every case, one group's, or the named ids (comma-separated). An unknown
  * group or id, or both selectors at once, is refused rather than run as an empty or partial set.
+ * @template {{ id: string, group?: string }} C
+ * @param {C[]} cases
  */
-export function selectCases(cases, { group, ids } = {}) {
+export function selectCases(cases, /** @type {{ group?: string | undefined, ids?: string | undefined }} */ { group, ids } = {}) {
   if (group !== undefined && ids !== undefined) throw new Error('Choose a group or ids, not both')
   if (ids !== undefined) {
     const wanted = ids.split(',').map(id => id.trim()).filter(Boolean)
@@ -221,17 +225,17 @@ export function evaluateProof(exit, diagnostics, mutation, range) {
 }
 
 // Keep each suite together so its original runs once across all workers.
-export function mutationShards(cases, count) {
+export function mutationShards(/** @type {MutationCase[]} */ cases, /** @type {number} */ count) {
   const suites = Map.groupBy(cases, c => c.suite ?? c.source)
   if (!Number.isSafeInteger(count) || count < 1 || count > suites.size) throw new Error('Invalid mutation shard count')
-  const shards = Array.from({ length: count }, () => [])
+  const shards = Array.from({ length: count }, () => /** @type {MutationCase[]} */ ([]))
   for (const suite of [...suites.values()].sort((a, b) => b.length - a.length)) {
     shards.reduce((a, b) => a.length <= b.length ? a : b).push(...suite)
   }
   return shards
 }
 
-export function mergeMutationReports(cases, reports) {
+export function mergeMutationReports(/** @type {MutationCase[]} */ cases, /** @type {any[]} */ reports) {
   const expected = mutationShards(cases, reports.length)
   const baselines = {}, rows = new Map()
   for (const [i, report] of reports.entries()) {

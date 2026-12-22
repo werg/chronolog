@@ -10,6 +10,6 @@ export default defineConfig({
   timeout: 90_000, expect: { timeout: 15_000 },
   testDir: import.meta.dirname, testMatch: 'reservation.spec.mjs',
   outputDir: resolve(root, 'artifacts/playground-tests'),
-  webServer: deployed ? undefined : { command: 'pnpm demo', cwd: root, env: { PORT: '18642' }, url: 'http://127.0.0.1:18642/' },
+  ...(deployed ? {} : { webServer: { command: 'pnpm demo', cwd: root, env: { PORT: '18642' }, url: 'http://127.0.0.1:18642/' } }),
   use: { baseURL: deployed ?? 'http://127.0.0.1:18642/' },
 })

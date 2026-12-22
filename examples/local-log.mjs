@@ -9,14 +9,14 @@ import { seedStandardModules } from '@chronolog/peer-session/kernel'
 export async function openLocalLog({ topics, imports = {}, host = new LogService(), finality, now }, count = 2) {
   const identities = Array.from({ length: count }, () => createLogIdentity())
   const genesis = await createLog(host, {
-    creator: identities[0], finality,
+    creator: identities[0], finality: /** @type {NonNullable<typeof finality>} */ (finality),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: Object.keys(topics) }],
     initialAuthority: identities.slice(1).flatMap(peer => admitAs(peer.publicKeyHex, 'writer')),
   })
   const peers = []
   try {
     for (const identity of identities) {
-      const app = await LogApplicationSession.open({ host, genesis, identity, now, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      const app = await LogApplicationSession.open({ host, genesis, identity, now: /** @type {NonNullable<typeof now>} */ (now), store: new MemoryBytesStore(), syncIntervalMs: 0 })
       peers.push(app)
       await app.sync()
       if (identity === identities[0]) {

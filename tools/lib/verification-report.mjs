@@ -27,7 +27,7 @@ export function runVitest(args) {
 }
 
 export function verificationFiles() {
-  return readdirSync(join(root, prefix), { recursive: true })
+  return /** @type {string[]} */ (readdirSync(join(root, prefix), { recursive: true }))
     .filter(name => name.endsWith('.test.ts'))
     .map(name => prefix + name.split(sep).join('/')).sort()
 }
@@ -61,7 +61,7 @@ export function checkReport(report, expected, cwd = root) {
 
 // The v3 migration removed the old application suites. Protect every
 // remaining suite individually, including when a replacement has the same size.
-export function checkInventory(files, baseline = inventory) {
+export function checkInventory(files, /** @type {Record<string, number>} */ baseline = inventory) {
   for (const [file, minimum] of Object.entries(baseline)) {
     const actual = files.get(file)?.size ?? 0
     if (!Number.isSafeInteger(minimum) || minimum < 1 || actual < minimum) {

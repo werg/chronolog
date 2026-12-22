@@ -167,7 +167,7 @@ export async function takeResults(
   const nonClaimRoots = new Set(roots.filter(h => !claimRoots.has(h)))
   const allowed = new Set(roots)
   const claimLeafOnly = new Set<string>()
-  const verified = []
+  const verified: { hash: string; bytes: Uint8Array; partition: 'public' }[] = []
   let left = Math.min(RESULT_BYTES, maxBytes)
   for (const { hash, bytes } of nodes.slice(0, limit)) {
     if (!(bytes instanceof Uint8Array)) continue

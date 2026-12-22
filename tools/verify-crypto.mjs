@@ -28,7 +28,7 @@ const obligations = {
   'opaque_partition_settlement.pv': 3,
   'link_key.pv': 3,
 }
-const models = readdirSync(cryptoDir, { recursive: true }).filter(name => /\.(pv|spthy)$/u.test(name)).sort()
+const models = /** @type {string[]} */ (readdirSync(cryptoDir, { recursive: true })).filter(name => /\.(pv|spthy)$/u.test(name)).sort()
 for (const name of models) {
   if (!Object.hasOwn(obligations, name)) throw new Error(`Unregistered proof file: ${name}. Update obligations in tools/verify-crypto.mjs.`)
 }

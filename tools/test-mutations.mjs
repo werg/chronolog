@@ -15,7 +15,7 @@ const { values } = parseArgs({ options: { json: { type: 'string' }, group: { typ
 const root = resolve(import.meta.dirname, '..')
 const dir = ownedTempDir('chronolog-mutations-')
 const output = values.json === undefined ? null : resolve(root, values.json)
-const summary = { ok: false, complete: false, total: 0, killed: 0, survived: 0, invalid: 0, baselines: {}, cases: [] }
+const summary = { ok: false, complete: false, total: 0, killed: 0, survived: 0, invalid: 0, baselines: {}, cases: /** @type {object[]} */ ([]) }
 const baselines = new Map()
 // The last spawn's cap and wall time, recorded with its verdict
 let last = { capMs: 0, ms: 0 }
@@ -78,7 +78,7 @@ function cargo(suite, mutation) {
     env: { ...process.env, CARGO_TARGET_DIR: join(root, workspace.root, 'target/mutations'), RUST_BACKTRACE: '0' },
   })
   if (result.error) throw result.error
-  if (result.signal || ![0, 101].includes(result.status)) throw new Error('Abnormal exit: ' + (result.signal ?? result.status))
+  if (result.signal || ![0, 101].includes(/** @type {number} */ (result.status))) throw new Error('Abnormal exit: ' + (result.signal ?? result.status))
   try {
     return evaluateCargo({ exit: result.status, stdout: result.stdout, applied: mutation ? 1 : 0 }, suite, mutation, baselines.get(suite))
   } catch (error) {

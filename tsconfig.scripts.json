@@ -1,5 +1,7 @@
 {
-  // Node-side hand-written JavaScript: tools, benches, proof scripts and Node examples.
+  // Hand-written JavaScript: tools, benches, proof scripts and examples (the playground's page and
+  // worker included: the TypeScript they import needs both the Node and the DOM types).
+  // The standard programs and reducer fixtures are in tsconfig.programs.json.
   // strictNullChecks is on because the TypeScript sources these files import only check with it.
   "extends": "./tsconfig.base.json",
   "compilerOptions": {
@@ -10,9 +12,8 @@
     "strictNullChecks": true,
     "useUnknownInCatchVariables": false,
     "noUncheckedIndexedAccess": false,
-    "exactOptionalPropertyTypes": false,
     "allowImportingTsExtensions": true,
-    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "lib": ["ES2024", "DOM", "DOM.Iterable"],
     "types": ["node"]
   },
   "include": [
@@ -21,12 +22,7 @@
     "tools/**/*.mjs",
     "proofs/mldsa-air/scripts/*.mjs",
     "proofs/mldsa-air/wasm/*.mjs",
-    "examples/*.mjs",
-    "examples/playground/build.mjs",
-    "examples/playground/record.mjs",
-    "examples/playground/starter.mjs",
-    "examples/playground/playwright.config.mjs",
-    "examples/playground/reservation.spec.mjs",
+    "examples/**/*.mjs",
     "packages/materializer/reducer-env.d.ts"
   ]
 }

@@ -62,7 +62,7 @@ const userWat = `(module
 function compile(wat, imports) {
   const module = binaryen.parseText(wat)
   const old = ['asyncify-imports', 'asyncify-in-secondary-memory', 'asyncify-secondary-memory-size']
-    .map(key => [key, binaryen.getPassArgument(key)])
+    .map(key => /** @type {[string, string]} */ ([key, binaryen.getPassArgument(key)]))
   try {
     module.setFeatures(binaryen.Features.All)
     binaryen.setPassArgument('asyncify-imports', imports.join(','))
@@ -80,7 +80,7 @@ function compile(wat, imports) {
     }
     assert(module.validate())
     const bytes = module.emitBinary()
-    return { module: new WebAssembly.Module(bytes), globals, hash: hash(bytes) }
+    return { module: new WebAssembly.Module(/** @type {BufferSource} */ (bytes)), globals, hash: hash(bytes) }
   } finally {
     for (const [key, value] of old) binaryen.setPassArgument(key, value)
     module.dispose()
@@ -171,9 +171,9 @@ function run(n, schedule, { omitHostState = false } = {}) {
       return {
         value,
         kernelMemory: hash(new Uint8Array(memory.buffer)),
-        userMemory: hash(new Uint8Array(instances.user.exports.memory.buffer)),
-        kernelCalls: instances.kernel.exports.calls.value,
-        userCalls: instances.user.exports.calls.value,
+        userMemory: hash(new Uint8Array(/** @type {WebAssembly.Memory} */ (instances.user.exports.memory).buffer)),
+        kernelCalls: /** @type {WebAssembly.Global} */ (instances.kernel.exports.calls).value,
+        userCalls: /** @type {WebAssembly.Global} */ (instances.user.exports.calls).value,
         host: hostState,
         quanta: step + 1,
         checkpointHashes,

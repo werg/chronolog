@@ -42,7 +42,7 @@ const plugins = packageRoot ? [{
       args.importer === entry ? { path: `${packageRoot}/kernel.mjs` } : undefined)
   },
 }] : []
-for (const platform of ['node', 'browser']) {
+for (const platform of /** @type {const} */ (['node', 'browser'])) {
   await build({ entryPoints: [entry], bundle: true, platform, format: 'esm', target: 'es2022', plugins, outfile: `${output}/${platform}.mjs` })
 }
 const { probe } = await import(pathToFileURL(`${output}/node.mjs`).href)
@@ -53,14 +53,14 @@ const server = createServer((req, res) => {
   if (req.url === '/probe.mjs') { res.setHeader('content-type', 'text/javascript'); res.end(js) }
   else { res.setHeader('content-type', 'text/html'); res.end('<!doctype html><title>Sequence proof qualification</title>') }
 })
-await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+await new Promise(resolve => server.listen(0, '127.0.0.1', /** @type {() => void} */ (resolve)))
 let browser
 try {
-  browser = await chromium.launch({ executablePath: process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH })
+  browser = await chromium.launch({ executablePath: /** @type {string} */ (process.env.PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH) })
   const page = await browser.newPage()
-  await page.goto(`http://127.0.0.1:${server.address().port}/`)
+  await page.goto(`http://127.0.0.1:${/** @type {import('node:net').AddressInfo} */ (server.address()).port}/`)
   report.chromium = await page.evaluate(async input => {
-    const { probe } = await import('/probe.mjs')
+    const { probe } = await import(/** @type {string} */ ('/probe.mjs'))
     return probe(input)
   }, input)
 } finally { await browser?.close(); await new Promise(resolve => server.close(resolve)) }
@@ -80,12 +80,12 @@ const config :Workerd.Config = (
 const executable = process.env.CHRONOLOG_WORKERD ?? createRequire(import.meta.url)('workerd').default
 const child = spawn(executable, ['serve', `${output}/workerd.capnp`, '--control-fd=3'], { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] })
 let diagnostics = ''
-child.stdout.on('data', b => { diagnostics = (diagnostics + String(b)).slice(-8192) })
-child.stderr.on('data', b => { diagnostics = (diagnostics + String(b)).slice(-8192) })
+;/** @type {import('node:stream').Readable} */ (child.stdout).on('data', b => { diagnostics = (diagnostics + String(b)).slice(-8192) })
+;/** @type {import('node:stream').Readable} */ (child.stderr).on('data', b => { diagnostics = (diagnostics + String(b)).slice(-8192) })
 const exited = new Promise(resolve => { child.once('exit', resolve); child.once('error', resolve) })
 try {
   const port = await new Promise((resolve, reject) => {
-    const lines = createInterface({ input: child.stdio[3] })
+    const lines = createInterface({ input: /** @type {import('node:stream').Readable} */ (child.stdio[3]) })
     const timeout = setTimeout(() => { lines.close(); reject(new Error(`Worker startup timeout: ${diagnostics}`)) }, 20000)
     const fail = err => { clearTimeout(timeout); lines.close(); reject(new Error(`Worker startup: ${err}: ${diagnostics}`)) }
     child.once('error', fail); child.once('exit', fail)

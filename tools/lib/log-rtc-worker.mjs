@@ -47,7 +47,7 @@ async function open(mesh) {
   store = await IndexedDbBytesStore.open(genesis.logId)
   app = await LogApplicationSession.open({
     identity, genesis, host, store, syncIntervalMs: 0, sandbox: new QuickJsSandbox({ wasmModule }),
-    ...(mesh ? { peers: { ice: { iceServers: [] }, endpoint: globalThis } } : {}),
+    ...(mesh ? { peers: { ice: { iceServers: [] }, endpoint: /** @type {any} */ (globalThis) } } : {}),
   })
   if (!mesh) app.setOnline(false)
 }

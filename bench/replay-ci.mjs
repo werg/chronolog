@@ -73,7 +73,7 @@ async function browserRun() {
     await page.exposeFunction('stopMemory', meter.end)
     await page.route('**/bench.html', route => route.fulfill({ contentType: 'text/html', body: '<title>Replay benchmark</title>' }))
     await page.goto('http://127.0.0.1:' + server.port + '/bench.html')
-    const samples = await page.evaluate(async opts => (await import('/replay-browser.mjs')).run(opts), { length, repeats })
+    const samples = await page.evaluate(async opts => (await import(/** @type {string} */ ('/replay-browser.mjs'))).run(opts), { length, repeats })
     return { browser: browser.version(), samples }
   } finally { meter.close(); await browserServer.close(); await build.dispose() }
 }
@@ -82,23 +82,23 @@ async function nodeChild() {
   let index = 0
   async function measure(action) {
     const response = once(process, 'message')
-    process.send({ action })
+    ;/** @type {NonNullable<typeof process.send>} */ (process.send)({ action })
     return (await response)[0]
   }
   try {
     const samples = await replayWorkload({ length, repeats, begin: () => measure('begin'), end: () => measure('end'),
       async makeStore() {
         const store = backend === 'sqlite' ? await NativeBytesStore.open(join(dir, String(++index))) : new MemoryBytesStore()
-        return { store, close: () => store.close?.() }
+        return { store, close: () => /** @type {{ close?: () => unknown }} */ (store).close?.() }
       } })
-    process.send({ samples })
+    ;/** @type {NonNullable<typeof process.send>} */ (process.send)({ samples })
   } finally { await rm(dir, { recursive: true, force: true }); process.disconnect() }
 }
 async function nodeRun() {
   const child = fork(fileURLToPath(import.meta.url), process.argv.slice(2), { env: { ...process.env, REPLAY_CHILD: '1' } })
   const meter = sampler(child.pid)
   let samples, failure
-  child.on('message', async msg => {
+  child.on('message', async (/** @type {any} */ msg) => {
     try {
       if (msg.samples) samples = msg.samples
       else child.send((await meter[msg.action]()) ?? true)

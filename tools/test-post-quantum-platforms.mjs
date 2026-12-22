@@ -54,7 +54,7 @@ const report = {
   fixtureSha256: hash(fixtureJson),
   bundles: { node: nodeBundle.sha256, chromium: browserBundle.sha256, workerd: workerBundle.sha256 },
   signing: 'ML-DSA-65', signingContext: 'chronolog/ML-DSA-65/v1', wrapping: 'hpke-mlkem768-aes256gcm',
-  runtimes: [],
+  runtimes: /** @type {{ runtime: string, status: string, [detail: string]: unknown }[]} */ ([]),
 }
 
 async function chromiumProbe() {
@@ -71,7 +71,7 @@ async function chromiumProbe() {
     await page.route('https://chronolog-pq.test/probe.mjs', route => route.fulfill({ contentType: 'text/javascript', body: Buffer.from(browserBundle.bytes) }))
     await page.goto('https://chronolog-pq.test/')
     const response = await page.evaluate(async input => {
-      const { runPlatformProbe } = await import('https://chronolog-pq.test/probe.mjs')
+      const { runPlatformProbe } = await import(/** @type {string} */ ('https://chronolog-pq.test/probe.mjs'))
       return runPlatformProbe(input, 'chromium')
     }, fixture)
     return { response, version: browser.version() }
@@ -96,11 +96,11 @@ async function workerdProbe() {
   const child = spawn(executable, ['serve', configPath, '--control-fd=3'], { stdio: ['ignore', 'pipe', 'pipe', 'pipe'] })
   let diagnostics = ''
   const capture = chunk => { diagnostics = (diagnostics + String(chunk)).slice(-16_384) }
-  child.stdout.on('data', capture); child.stderr.on('data', capture)
+  ;/** @type {import('node:stream').Readable} */ (child.stdout).on('data', capture); (/** @type {import('node:stream').Readable} */ (child.stderr)).on('data', capture)
   const exit = new Promise(resolveExit => { child.once('exit', resolveExit); child.once('error', resolveExit) })
   try {
     const port = await new Promise((resolvePort, reject) => {
-      const lines = createInterface({ input: child.stdio[3] })
+      const lines = createInterface({ input: /** @type {import('node:stream').Readable} */ (child.stdio[3]) })
       const timer = setTimeout(() => { lines.close(); reject(new RuntimeUnavailable(`workerd startup timed out: ${diagnostics}`)) }, 20_000)
       const fail = error => { clearTimeout(timer); lines.close(); reject(new RuntimeUnavailable(`workerd startup failed: ${error?.message ?? error}\n${diagnostics}`)) }
       child.once('error', fail)
@@ -127,10 +127,12 @@ async function workerdProbe() {
   }
 }
 
-for (const [platform, run] of [
+/** @type {[string, () => Promise<{ response: any, version: string }>][]} */
+const runtimes = [
   ['node', async () => ({ response: await api.runPlatformProbe(fixture, 'node'), version: process.version })],
   ['chromium', chromiumProbe], ['workerd', workerdProbe],
-]) {
+]
+for (const [platform, run] of runtimes) {
   try {
     const { response, version } = await run()
     await api.verifyPlatformResponse(fixture, platform, response)

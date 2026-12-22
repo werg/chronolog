@@ -31,7 +31,7 @@ function harness(wasmB64, proofB64, digestB64, runs) {
   const mod = new WebAssembly.Module(w)
   const compileMs = performance.now() - t
   const once = digest => {
-    const e = new WebAssembly.Instance(mod, {}).exports
+    const e = /** @type {{ memory: WebAssembly.Memory, alloc: (n: number) => number, verify: (...args: number[]) => number, verified_count: () => number }} */ (/** @type {unknown} */ (new WebAssembly.Instance(mod, {}).exports))
     const pp = e.alloc(p.length)
     new Uint8Array(e.memory.buffer, pp, p.length).set(p)
     const dp = e.alloc(64)
@@ -59,8 +59,8 @@ function harness(wasmB64, proofB64, digestB64, runs) {
     compileMs: Math.round(compileMs),
     verifyMs,
     medianMs: sorted[Math.floor(sorted.length / 2)],
-    result: last.result,
-    n: last.n,
+    result: /** @type {ReturnType<typeof once>} */ (last).result,
+    n: /** @type {ReturnType<typeof once>} */ (last).n,
     wrongDigest: rejected.result,
   }
 }

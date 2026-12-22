@@ -4,7 +4,9 @@
 import { createRequire } from 'node:module';
 
 const require = createRequire(process.argv[2] + '/');
-const { ml_dsa65 } = require('@noble/post-quantum/ml-dsa.js');
+/** Loaded from the directory given on the command line, so resolved only at run time. */
+const specifier = /** @type {string} */ ('@noble/post-quantum/ml-dsa.js');
+const { ml_dsa65 } = require(specifier);
 import { readFileSync, writeFileSync } from 'node:fs';
 const pkg = JSON.parse(readFileSync(process.argv[2] + '/@noble/post-quantum/package.json', 'utf8'));
 const hex = (b) => Buffer.from(b).toString('hex');

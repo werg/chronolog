@@ -121,6 +121,7 @@ if (mode === '--update') {
   await writeFile(manifestPath, manifestText)
 } else {
   const problems = []
+  /** @type {(path: string, encoding?: BufferEncoding) => Promise<any>} */
   const read = async (path, encoding) => readFile(path, encoding).catch(() => null)
   const committed = JSON.parse((await read(manifestPath, 'utf8')) ?? 'null')
   if (committed?.sourceSha256 !== src.sha256) problems.push('rust/finality-verifiers sources changed since the manifest')

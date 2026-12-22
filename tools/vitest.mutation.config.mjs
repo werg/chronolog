@@ -6,7 +6,7 @@ import process from 'node:process'
 import { defineConfig } from 'vitest/config'
 import { applyMutation } from './lib/mutations.mjs'
 
-const { suite, mutation, report } = JSON.parse(readFileSync(process.env.CHRONOLOG_MUTATION_PLAN, 'utf8'))
+const { suite, mutation, report } = JSON.parse(readFileSync(/** @type {string} */ (process.env.CHRONOLOG_MUTATION_PLAN), 'utf8'))
 const root = process.cwd()
 let applied = 0
 export default defineConfig({

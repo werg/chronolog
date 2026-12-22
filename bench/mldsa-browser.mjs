@@ -28,7 +28,7 @@ for (const t of targets) {
     await page.route('https://bench.test/', r => r.fulfill({ status: 200, contentType: 'text/html', body: '<!doctype html><title>mldsa</title>' }))
     await page.goto('https://bench.test/')
     await page.addScriptTag({ content: script })
-    const result = await page.evaluate(async ({ rounds, ms }) => window.runBench({ rounds, ms }), { rounds, ms })
+    const result = await page.evaluate(async ({ rounds, ms }) => /** @type {Window & { runBench: Function }} */ (/** @type {unknown} */ (window)).runBench({ rounds, ms }), { rounds, ms })
     console.log(`BROWSER ${JSON.stringify({ browser: t.label, version: browser.version(), ...result })}`)
   } catch (e) {
     console.log(`BROWSER ${JSON.stringify({ browser: t.label, error: String(e?.message ?? e).slice(0, 300) })}`)

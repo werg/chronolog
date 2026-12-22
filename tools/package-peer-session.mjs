@@ -98,6 +98,7 @@ const [bundled, browserBundled] = await Promise.all([
     : null,
 ]);
 
+/** @type {import('esbuild').BuildResult<{ write: false, metafile: true }> | null} */
 let nativeRtcBundled = null;
 if (nativeRtc) {
   const normalizeNodeBuiltins = {
@@ -116,7 +117,7 @@ if (nativeRtc) {
     },
   };
   nativeRtcBundled = await build({
-    entryPoints: { 'webrtc-native': entries['webrtc-native'] },
+    entryPoints: { 'webrtc-native': /** @type {string} */ (entries['webrtc-native']) },
     outdir: packageRoot,
     write: false,
     bundle: true,
@@ -314,7 +315,7 @@ const exportsMap = {
 };
 
 const weriftDir = nativeRtc ? join(root, 'packages/transport-webrtc/node_modules/werift') : null;
-const weriftVersion = nativeRtc ? JSON.parse(await readFile(join(weriftDir, 'package.json'), 'utf8')).version : null;
+const weriftVersion = nativeRtc ? JSON.parse(await readFile(join(/** @type {string} */ (weriftDir), 'package.json'), 'utf8')).version : null;
 const bundledNativeRtc = nativeRtc ? `werift@${weriftVersion}` : null;
 files.set('THIRD_PARTY_NOTICES.txt', await bundledNpmNotices(root, runtimeInputs)
   + '\nsqlite-vec v0.1.9 (MIT OR Apache-2.0)\n'
