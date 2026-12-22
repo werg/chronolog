@@ -85,7 +85,7 @@ describe('Layer 3 — standard component programs use the canonical named ABI', 
     const f = await fixture()
     const programs = [
       ['chronolog/crdt', 'lwwMap'], ['chronolog/crdt', 'orSet'], ['chronolog/crdt', 'pnCounter'], ['chronolog/crdt', 'orderedList'],
-      ['chronolog/text', 'collaborativeText'], ['chronolog/ledger', 'doubleEntryLedger'], ['chronolog/workflow', 'stateMachine'],
+      ['chronolog/text', 'collaborativeText'], ['chronolog/accounts', 'doubleEntryAccounts'], ['chronolog/workflow', 'stateMachine'],
       ['chronolog/registry', 'packageRegistry'], ['chronolog/sql', 'sqlDatabase'],
     ] as const
     try {

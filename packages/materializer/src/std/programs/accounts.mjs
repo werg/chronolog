@@ -35,12 +35,12 @@ function availableBalance(state, accountId, nowMs) {
 }
 
 /**
- * Deterministic Double-Entry Ledger with:
+ * Deterministic double-entry accounts with:
  * - Balanced integer postings (sum === 0) and per-account non-negative invariants
  * - Expiring holds/escrows (automatically release when authorTimestampMs > expiresAtMs)
  * - Offline Escrow CRDT allowances (grantee spends autonomously offline up to reserved quota)
  */
-export const doubleEntryLedgerComponent = {
+export const doubleEntryAccountsComponent = {
   reduce(state, tx, ctx) {
     const cur = normalizeState(state);
     const input = tx.payload;
@@ -53,8 +53,8 @@ export const doubleEntryLedgerComponent = {
     if (action === 'createAccount') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : null;
-      if (!id) return { ok: false, code: 'ledger:invalid_account_id' };
-      if (cur.accounts[id]) return { ok: false, code: 'ledger:account_exists' };
+      if (!id) return { ok: false, code: 'accounts:invalid_account_id' };
+      if (cur.accounts[id]) return { ok: false, code: 'accounts:account_exists' };
       const allowNegative = input.allowNegative === true;
       if (allowNegative && !isAdmin) return { ok: false, code: 'admin_required' };
       cur.accounts[id] = {
@@ -64,36 +64,36 @@ export const doubleEntryLedgerComponent = {
         allowNegative,
         owner: typeof input.owner === 'string' ? input.owner : tx.author,
       };
-      return { ok: true, state: cur, events: [{ topic: 'ledger.account_created', payload: { id } }] };
+      return { ok: true, state: cur, events: [{ topic: 'accounts.account_created', payload: { id } }] };
     }
 
     if (action === 'post') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
-      if (!Array.isArray(input.postings) || input.postings.length < 2) return { ok: false, code: 'ledger:postings_required' };
+      if (!Array.isArray(input.postings) || input.postings.length < 2) return { ok: false, code: 'accounts:postings_required' };
       let sum = 0;
       const currencies = new Set();
       const deltas = {};
       for (const p of input.postings) {
         if (!p || typeof p.account !== 'string' || !Number.isSafeInteger(p.delta) || p.delta === 0) {
-          return { ok: false, code: 'ledger:invalid_posting' };
+          return { ok: false, code: 'accounts:invalid_posting' };
         }
         const acct = cur.accounts[p.account];
-        if (!acct) return { ok: false, code: 'ledger:account_not_found', detail: p.account };
+        if (!acct) return { ok: false, code: 'accounts:account_not_found', detail: p.account };
         currencies.add(acct.currency);
         sum += p.delta;
         deltas[p.account] = (deltas[p.account] || 0) + p.delta;
       }
-      if (currencies.size !== 1) return { ok: false, code: 'ledger:currency_mismatch' };
-      if (sum !== 0) return { ok: false, code: 'ledger:unbalanced' };
+      if (currencies.size !== 1) return { ok: false, code: 'accounts:currency_mismatch' };
+      if (sum !== 0) return { ok: false, code: 'accounts:unbalanced' };
       for (const [acctId, delta] of Object.entries(deltas)) {
         const acct = cur.accounts[acctId];
         if (delta < 0 && !isAdmin && acct.owner !== tx.author) {
-          return { ok: false, code: 'ledger:owner_required', detail: acctId };
+          return { ok: false, code: 'accounts:owner_required', detail: acctId };
         }
         const nextBalance = acct.balance + delta;
-        if (!Number.isSafeInteger(nextBalance)) return { ok: false, code: 'ledger:balance_overflow', detail: acctId };
+        if (!Number.isSafeInteger(nextBalance)) return { ok: false, code: 'accounts:balance_overflow', detail: acctId };
         if (!acct.allowNegative && availableBalance(cur, acctId, nowMs) + delta < 0) {
-          return { ok: false, code: 'ledger:insufficient_funds', detail: acctId };
+          return { ok: false, code: 'accounts:insufficient_funds', detail: acctId };
         }
       }
       for (const [acctId, delta] of Object.entries(deltas)) {
@@ -107,26 +107,26 @@ export const doubleEntryLedgerComponent = {
         postings: input.postings.map(p => ({ account: p.account, delta: p.delta })),
       };
       cur.entries = cur.entries.concat([entry]).slice(-512);
-      return { ok: true, state: cur, events: [{ topic: 'ledger.posted', payload: { opId: tx.opId } }] };
+      return { ok: true, state: cur, events: [{ topic: 'accounts.posted', payload: { opId: tx.opId } }] };
     }
 
     if (action === 'hold') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       const holdId = typeof input.holdId === 'string' && input.holdId.length > 0 ? input.holdId : tx.opId;
-      if (cur.holds[holdId]) return { ok: false, code: 'ledger:hold_exists' };
+      if (cur.holds[holdId]) return { ok: false, code: 'accounts:hold_exists' };
       const amount = Number(input.amount);
-      if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, code: 'ledger:invalid_amount' };
+      if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, code: 'accounts:invalid_amount' };
       const fromAcct = cur.accounts[input.from];
       const toAcct = cur.accounts[input.to];
-      if (!fromAcct || !toAcct) return { ok: false, code: 'ledger:account_not_found' };
-      if (!isAdmin && fromAcct.owner !== tx.author) return { ok: false, code: 'ledger:owner_required', detail: fromAcct.id };
-      if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'ledger:currency_mismatch' };
+      if (!fromAcct || !toAcct) return { ok: false, code: 'accounts:account_not_found' };
+      if (!isAdmin && fromAcct.owner !== tx.author) return { ok: false, code: 'accounts:owner_required', detail: fromAcct.id };
+      if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'accounts:currency_mismatch' };
       if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, nowMs) < amount) {
-        return { ok: false, code: 'ledger:insufficient_funds', detail: fromAcct.id };
+        return { ok: false, code: 'accounts:insufficient_funds', detail: fromAcct.id };
       }
       const expiresAtMs = input.expiresAtMs === undefined || input.expiresAtMs === null ? null : Number(input.expiresAtMs);
-      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'ledger:invalid_expiry' };
-      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'ledger:invalid_expiry' };
+      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'accounts:invalid_expiry' };
+      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'accounts:invalid_expiry' };
       cur.holds[holdId] = {
         holdId,
         from: fromAcct.id,
@@ -137,18 +137,18 @@ export const doubleEntryLedgerComponent = {
         createdBy: tx.author,
         createdAtMs: nowMs,
       };
-      return { ok: true, state: cur, events: [{ topic: 'ledger.hold_created', payload: { holdId, amount } }] };
+      return { ok: true, state: cur, events: [{ topic: 'accounts.hold_created', payload: { holdId, amount } }] };
     }
 
     if (action === 'captureHold') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       const h = cur.holds[input.holdId];
-      if (!h || h.status !== 'active') return { ok: false, code: 'ledger:hold_not_active' };
+      if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
       if (!isAdmin && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
-      if (h.expiresAtMs !== null && nowMs > h.expiresAtMs) return { ok: false, code: 'ledger:hold_expired' };
+      if (h.expiresAtMs !== null && nowMs > h.expiresAtMs) return { ok: false, code: 'accounts:hold_expired' };
       const captureAmt = input.amount === undefined ? h.amount : Number(input.amount);
       if (!Number.isSafeInteger(captureAmt) || captureAmt <= 0 || captureAmt > h.amount) {
-        return { ok: false, code: 'ledger:invalid_amount' };
+        return { ok: false, code: 'accounts:invalid_amount' };
       }
       cur.accounts[h.from] = { ...cur.accounts[h.from], balance: cur.accounts[h.from].balance - captureAmt };
       cur.accounts[h.to] = { ...cur.accounts[h.to], balance: cur.accounts[h.to].balance + captureAmt };
@@ -160,32 +160,32 @@ export const doubleEntryLedgerComponent = {
         memo: 'capture:' + h.holdId,
         postings: [{ account: h.from, delta: -captureAmt }, { account: h.to, delta: captureAmt }],
       }]).slice(-512);
-      return { ok: true, state: cur, events: [{ topic: 'ledger.hold_captured', payload: { holdId: h.holdId, amount: captureAmt } }] };
+      return { ok: true, state: cur, events: [{ topic: 'accounts.hold_captured', payload: { holdId: h.holdId, amount: captureAmt } }] };
     }
 
     if (action === 'releaseHold') {
       if (!isWriter) return { ok: false, code: 'writer_required' };
       const h = cur.holds[input.holdId];
-      if (!h || h.status !== 'active') return { ok: false, code: 'ledger:hold_not_active' };
+      if (!h || h.status !== 'active') return { ok: false, code: 'accounts:hold_not_active' };
       if (!isAdmin && h.createdBy !== tx.author) return { ok: false, code: 'admin_or_creator_required' };
       cur.holds[h.holdId] = { ...h, status: 'released' };
-      return { ok: true, state: cur, events: [{ topic: 'ledger.hold_released', payload: { holdId: h.holdId } }] };
+      return { ok: true, state: cur, events: [{ topic: 'accounts.hold_released', payload: { holdId: h.holdId } }] };
     }
 
     if (action === 'grantAllowance') {
       if (!isAdmin) return { ok: false, code: 'admin_required' };
       const allowanceId = typeof input.allowanceId === 'string' && input.allowanceId.length > 0 ? input.allowanceId : tx.opId;
-      if (cur.allowances[allowanceId]) return { ok: false, code: 'ledger:allowance_exists' };
+      if (cur.allowances[allowanceId]) return { ok: false, code: 'accounts:allowance_exists' };
       const amount = Number(input.amount);
-      if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, code: 'ledger:invalid_amount' };
+      if (!Number.isSafeInteger(amount) || amount <= 0) return { ok: false, code: 'accounts:invalid_amount' };
       const fromAcct = cur.accounts[input.fromAccount];
-      if (!fromAcct) return { ok: false, code: 'ledger:account_not_found' };
-      if (typeof input.grantee !== 'string' || input.grantee.length === 0) return { ok: false, code: 'ledger:invalid_grantee' };
+      if (!fromAcct) return { ok: false, code: 'accounts:account_not_found' };
+      if (typeof input.grantee !== 'string' || input.grantee.length === 0) return { ok: false, code: 'accounts:invalid_grantee' };
       if (!fromAcct.allowNegative && availableBalance(cur, fromAcct.id, nowMs) < amount) {
-        return { ok: false, code: 'ledger:insufficient_funds', detail: fromAcct.id };
+        return { ok: false, code: 'accounts:insufficient_funds', detail: fromAcct.id };
       }
       const expiresAtMs = input.expiresAtMs === undefined || input.expiresAtMs === null ? null : Number(input.expiresAtMs);
-      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'ledger:invalid_expiry' };
+      if (expiresAtMs !== null && !Number.isSafeInteger(expiresAtMs)) return { ok: false, code: 'accounts:invalid_expiry' };
       cur.allowances[allowanceId] = {
         allowanceId,
         fromAccount: fromAcct.id,
@@ -197,25 +197,25 @@ export const doubleEntryLedgerComponent = {
         grantedBy: tx.author,
         grantedAtMs: nowMs,
       };
-      return { ok: true, state: cur, events: [{ topic: 'ledger.allowance_granted', payload: { allowanceId, grantee: input.grantee, amount } }] };
+      return { ok: true, state: cur, events: [{ topic: 'accounts.allowance_granted', payload: { allowanceId, grantee: input.grantee, amount } }] };
     }
 
     if (action === 'spendFromAllowance') {
       const al = cur.allowances[input.allowanceId];
-      if (!al || al.status !== 'active') return { ok: false, code: 'ledger:allowance_not_active' };
-      if (al.grantee !== tx.author && !isAdmin) return { ok: false, code: 'ledger:grantee_required' };
-      if (al.expiresAtMs !== null && nowMs > al.expiresAtMs) return { ok: false, code: 'ledger:allowance_expired' };
+      if (!al || al.status !== 'active') return { ok: false, code: 'accounts:allowance_not_active' };
+      if (al.grantee !== tx.author && !isAdmin) return { ok: false, code: 'accounts:grantee_required' };
+      if (al.expiresAtMs !== null && nowMs > al.expiresAtMs) return { ok: false, code: 'accounts:allowance_expired' };
       const amount = Number(input.amount);
       if (!Number.isSafeInteger(amount) || amount <= 0 || amount > al.remaining) {
-        return { ok: false, code: 'ledger:allowance_exceeded' };
+        return { ok: false, code: 'accounts:allowance_exceeded' };
       }
       const toAcct = cur.accounts[input.toAccount];
       const fromAcct = cur.accounts[al.fromAccount];
-      if (!toAcct || !fromAcct) return { ok: false, code: 'ledger:account_not_found' };
-      if (toAcct.id === fromAcct.id) return { ok: false, code: 'ledger:self_transfer_forbidden' };
-      if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'ledger:currency_mismatch' };
+      if (!toAcct || !fromAcct) return { ok: false, code: 'accounts:account_not_found' };
+      if (toAcct.id === fromAcct.id) return { ok: false, code: 'accounts:self_transfer_forbidden' };
+      if (fromAcct.currency !== toAcct.currency) return { ok: false, code: 'accounts:currency_mismatch' };
       if (!Number.isSafeInteger(fromAcct.balance - amount) || !Number.isSafeInteger(toAcct.balance + amount)) {
-        return { ok: false, code: 'ledger:balance_overflow' };
+        return { ok: false, code: 'accounts:balance_overflow' };
       }
       cur.accounts[fromAcct.id] = { ...fromAcct, balance: fromAcct.balance - amount };
       cur.accounts[toAcct.id] = { ...toAcct, balance: toAcct.balance + amount };
@@ -227,15 +227,15 @@ export const doubleEntryLedgerComponent = {
         memo: typeof input.memo === 'string' ? input.memo : ('allowance:' + al.allowanceId),
         postings: [{ account: fromAcct.id, delta: -amount }, { account: toAcct.id, delta: amount }],
       }]).slice(-512);
-      return { ok: true, state: cur, events: [{ topic: 'ledger.allowance_spent', payload: { allowanceId: al.allowanceId, amount, remaining: al.remaining - amount } }] };
+      return { ok: true, state: cur, events: [{ topic: 'accounts.allowance_spent', payload: { allowanceId: al.allowanceId, amount, remaining: al.remaining - amount } }] };
     }
 
     if (action === 'reclaimAllowance') {
       if (!isAdmin) return { ok: false, code: 'admin_required' };
       const al = cur.allowances[input.allowanceId];
-      if (!al || al.status !== 'active') return { ok: false, code: 'ledger:allowance_not_active' };
+      if (!al || al.status !== 'active') return { ok: false, code: 'accounts:allowance_not_active' };
       cur.allowances[al.allowanceId] = { ...al, status: 'reclaimed', remaining: 0 };
-      return { ok: true, state: cur, events: [{ topic: 'ledger.allowance_reclaimed', payload: { allowanceId: al.allowanceId } }] };
+      return { ok: true, state: cur, events: [{ topic: 'accounts.allowance_reclaimed', payload: { allowanceId: al.allowanceId } }] };
     }
 
     return { ok: false, code: 'unknown_action' };
@@ -270,7 +270,7 @@ export const doubleEntryLedgerComponent = {
     const postingItem = { type: 'object', properties: { account: { type: 'string' }, delta: { type: 'integer' } }, required: ['account', 'delta'] };
     return {
       commands: [
-        { name: 'createAccount', description: 'Create a ledger account.', input: { type: 'object', properties: { id: { type: 'string' }, currency: { type: 'string' }, allowNegative: { type: 'boolean' }, owner: { type: 'string' } }, required: ['id'] } },
+        { name: 'createAccount', description: 'Create an account.', input: { type: 'object', properties: { id: { type: 'string' }, currency: { type: 'string' }, allowNegative: { type: 'boolean' }, owner: { type: 'string' } }, required: ['id'] } },
         { name: 'post', description: 'Submit balanced double-entry postings.', input: { type: 'object', properties: { postings: { type: 'array', items: postingItem }, memo: { type: 'string' } }, required: ['postings'] } },
         { name: 'hold', description: 'Reserve funds in an expiring hold/escrow.', input: { type: 'object', properties: { holdId: { type: 'string' }, from: { type: 'string' }, to: { type: 'string' }, amount: { type: 'integer' }, expiresAtMs: optInt }, required: ['from', 'to', 'amount'] } },
         { name: 'captureHold', description: 'Settle an active hold.', input: { type: 'object', properties: { holdId: { type: 'string' }, amount: { type: 'integer' } }, required: ['holdId'] } },
@@ -284,10 +284,10 @@ export const doubleEntryLedgerComponent = {
         { name: 'balances', description: 'Read posted and available balances.', input: { type: 'object', properties: { atMs: { type: 'integer' } } } },
         { name: 'allowances', description: 'List active offline spending allowances.', input: { type: 'object', properties: { grantee: { type: 'string' } } } },
         { name: 'holds', description: 'List holds and escrows.', input: { type: 'object', properties: {} } },
-        { name: 'entries', description: 'Read ledger entry history.', input: { type: 'object', properties: {} } },
+        { name: 'entries', description: 'Read the posted entries.', input: { type: 'object', properties: {} } },
       ],
     };
   },
 };
 
-export const doubleEntryLedger = componentProgram(doubleEntryLedgerComponent);
+export const doubleEntryAccounts = componentProgram(doubleEntryAccountsComponent);

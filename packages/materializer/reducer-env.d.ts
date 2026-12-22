@@ -470,10 +470,10 @@ declare module 'chronolog/text' {
   export const collaborativeText: BuiltReducer
 }
 
-declare module 'chronolog/ledger' {
+declare module 'chronolog/accounts' {
   import type { BuiltReducer } from 'chronolog/reducer'
-  export const doubleEntryLedgerComponent: BuiltReducer
-  export const doubleEntryLedger: BuiltReducer
+  export const doubleEntryAccountsComponent: BuiltReducer
+  export const doubleEntryAccounts: BuiltReducer
 }
 
 declare module 'chronolog/workflow' {

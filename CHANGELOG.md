@@ -18,6 +18,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **Checkpoints are `chronolog-checkpoint/v4` and device fold snapshots `chronolog/fold-snapshot/v3`.** Breaking. Both carry the kept results. Earlier ones are not read: a device replays the log and seals anew. Upgrade a log's readers and writers together.
 
+- **`chronolog/ledger` is now `chronolog/accounts`.** Its exports are `doubleEntryAccounts` and `doubleEntryAccountsComponent`, and its refusal codes and events start with `accounts`. Its commands, queries and state are unchanged. The `chronolog-ledger` project, for contracts between parties, keeps the name. There is no alias: a program that imports `chronolog/ledger` must import the new name.
+
 - **`bootFromHost` and `selfAdmit` no longer return `principalProofVerified`.** It was always `false`.
 
 - **A fetched content node is decoded once.** Reading which nodes the host holds decoded every node of an answer in full, once or twice, only for its links. The links are read from the node's framing (`trustedCasNodeLinks`); the store still decodes and checks each node it keeps. Tests: content-fetch.
