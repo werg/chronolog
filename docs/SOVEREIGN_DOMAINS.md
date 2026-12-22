@@ -191,7 +191,6 @@ source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 | `bft-qc` | Malachite committees | a certified batch: precommits of more than two thirds of the weight, all in one round |
 | `crash-quorum` | Raft committees (one organization's servers) | a certified batch: signed commits of a majority of the named nodes |
 | `sequencer` | a single sequencer | a certified batch: its signature |
-| `chronolog/finality/optimistic` (not implemented) | none | batches plus a challenge window; fraud proofs via a proof verifier |
 
 The three `settled-sequence` verifiers are one program, `chronolog/finality/sequence`, under three
 registry entries whose profile names the kind (`finality-verifier-v1/sequence/<kind>`). A genesis
