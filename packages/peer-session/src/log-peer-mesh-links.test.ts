@@ -80,7 +80,7 @@ function host(connect: () => LogPeerLinkConnection, lifetime: AbortSignal, overr
   const off = () => () => undefined
   const session = {
     identity: { publicKeyHex: SELF },
-    onPeerFacts: off, onAnchors: off, onPeerKeys: off, attachBodyPeer: off, onOperationHint: off,
+    onPeerFacts: off, onAnchors: off, onPeerKeys: off, attachBodyPeer: off, onOperationHint: off, attachCommitteeLink: off, onSequenceLane: () => false,
     interests: { onChange: off, joined: () => [], mode: 'all', wireTopics: () => '*' },
     peerDomains: () => [],
   }

@@ -46,6 +46,7 @@ export interface LogSessionCheckpointsAccess {
   readonly logId: LogSession['logId']
   readonly modulePrograms: ModulePrograms | null
   readonly host: LogSession['host']
+  fetchContent: LogSession['fetchContent']
   logGenesis(): Promise<DomainLogGenesis>
   readonly store: LogSessionStore | null
   /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
@@ -218,7 +219,8 @@ const PAYLOAD_BUDGET = 2 * 1024 * 1024
  * `PAYLOAD_BUDGET`; a derivation descriptor in it (`alone`) without what it links: the program a
  * trusting reader never runs): what any reader needs at once to run the domain, listed in the header so the
  * claimed root covers it, and hash-checked on install. A private checkpoint carries everything its
- * state references, sealed with it: its content is readable only through the bundle.
+ * state references, sealed with it: its content is readable only through the bundle. What this
+ * device never read (a tool of an OS, say) it fetches from the log first.
  */
 async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCheckpointHeader['state'], isPublic: boolean, workingSet: readonly string[], alone: ReadonlySet<string>): Promise<Pick<LogCheckpointBundle, 'nodes' | 'externalPublicRoots'>> {
   const cas = session.modulePrograms?.options.cas
@@ -248,21 +250,30 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
     out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
     return { nodes: out, externalPublicRoots: [...roots].sort() }
   }
+  const held = async (hash: string): Promise<{ readonly encoded: Uint8Array; readonly partition: 'public' | 'private' } | null> => {
+    const open = await cas.getRaw(hash, 'public')
+    if (open !== null) return { encoded: open, partition: 'public' }
+    const sealed = await cas.getRaw(hash, 'private')
+    return sealed === null ? null : { encoded: sealed, partition: 'private' }
+  }
+  // All of them in one request; one the log lacks must not keep the others back
+  const missing: string[] = []
+  for (const hash of roots) if (await held(hash) === null) missing.push(hash)
+  if (missing.length > 1) await session.fetchContent(missing).catch(() => undefined)
   const seen = new Set<string>()
   const queue = [...roots]
   for (let cursor = 0; cursor < queue.length; cursor++) {
     const hash = queue[cursor]!
     if (seen.has(hash)) continue
     seen.add(hash)
-    let partition: 'public' | 'private' = 'public'
-    let encoded = await cas.getRaw(hash, 'public')
-    if (encoded === null) {
-      encoded = await cas.getRaw(hash, 'private')
-      partition = 'private'
+    let node = await held(hash)
+    if (node === null) {
+      const cause = await session.fetchContent([hash]).then(() => undefined, (error: unknown) => error)
+      node = await held(hash)
+      if (node === null) throw new Error(`CHECKPOINT_CONTENT_MISSING:${hash}`, { cause })
     }
-    if (encoded === null) throw new Error(`CHECKPOINT_CONTENT_MISSING:${hash}`)
-    out.push({ hash, encoded, partition })
-    for (const link of decodeCasNode(encoded).links) if (!seen.has(link)) queue.push(link)
+    out.push({ hash, ...node })
+    for (const link of decodeCasNode(node.encoded).links) if (!seen.has(link)) queue.push(link)
   }
   out.sort((a, b) => (a.hash < b.hash ? -1 : a.hash > b.hash ? 1 : 0))
   return { nodes: out, externalPublicRoots: [] }

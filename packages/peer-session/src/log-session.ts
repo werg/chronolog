@@ -3719,6 +3719,8 @@ export class LogSession {
       const options = { encodings: ['deflate-raw'], ...(closure ? { closure: true } : {}), ...(!idle && signal !== undefined ? { signal } : {}) }
       if (idle) this.#idleRequests.add(options)
       const request = host.getContent(this.logId, fresh, options).then(answer => {
+        // What a host leaves out is asked for again: one that leaves out everything would be asked forever
+        if (answer.nodes.length === 0 && answer.absent.length === 0) throw new Error('CONTENT_FETCH_NO_PROGRESS')
         for (const n of answer.nodes) {
           if (n.partition === 'public') this.#hostHolds.add(n.hash)
         }
@@ -9672,6 +9674,7 @@ export class LogSession {
       onSequenceLane: domain => this.onSequenceLane(domain),
       keepPastCheckpoint: base => this.#keepPastCheckpoint(base),
       forgetFolds: domain => { this.#liveFolds.delete(domain); this.#pastKept.delete(domain) },
+      fetchContent: (hashes, limits, progress) => this.fetchContent(hashes, limits, progress),
       checkAuthorityBase: () => this.#checkAuthorityBase(),
       settledHistory: this.#settledHistory,
       domainSpecs: this.#domainSpecs,

@@ -996,6 +996,53 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     for (const s of [m, m2, app]) await s.close()
   }, 120_000)
 
+  it('a private domain: the publisher fetches the public content its state names and it never read; content the host lost is refused by name', async context => {
+    const { host, now, settlement, settle } = anchoringService()
+    const owner = createLogIdentity()
+    const groupId = 'a1'.repeat(32), key = generateEpochKey()
+    const genesis = await createLog(host, {
+      creator: owner, finality: settlement,
+      domains: [{ domain: 'app', privacy: { content: { group: groupId } }, isDefaultDomain: true, topics: ['counter', 'files'] }],
+      initialGroups: [groupEpoch(groupId, key)],
+    })
+    const open = async () => {
+      const session = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
+      context.onTestFinished(() => session.close())
+      session.session.setGroupKey(groupId, 1, key)
+      await session.caughtUp()
+      return session
+    }
+    const author = await open()
+    const put = (words: string, links: string[] = []) => author.cas.put(new TextEncoder().encode(words), links, 'public')
+    const module = `cas:sha256-${await put(COUNTER)}`
+    const leaf = await put('a tool\'s bytes'), tool = await put('a tool', [leaf]), second = await put('another')
+    const bind = async (topic: string, hashes: readonly string[]) => {
+      expect((await author.session.bindTopic({ domain: 'app', topic, module, initialState: { roots: hashes.map(hash => `cas:sha256-${hash}`) } })).ok).toBe(true)
+      await author.caughtUp()
+      await author.write('counter', 'inc', {})
+    }
+    await author.session.publishContent([tool, second])
+    await bind('counter', [])
+    await bind('files', [tool, second])
+    await settle(author)
+
+    // Another device of the owner folded that and read none of the content the state names
+    const other = await open()
+    await settle(other)
+    for (const hash of [tool, leaf, second]) expect(await other.cas.get(hash, 'public')).toBeNull()
+    const bundle = (await other.session.exportCheckpoint('app'))!
+    expect(bundle.nodes.map(node => node.hash)).toEqual(expect.arrayContaining([tool, leaf, second]))
+
+    const get = host.getContent.bind(host)
+    vi.spyOn(host, 'getContent').mockImplementation(async (id, hashes, options) => {
+      const answer = await get(id, hashes, options)
+      return { nodes: answer.nodes.filter(node => node.hash !== leaf), absent: hashes.includes(leaf) ? [leaf] : answer.absent }
+    })
+    const third = await open()
+    await settle(third)
+    await expect(third.session.exportCheckpoint('app')).rejects.toThrow(`CHECKPOINT_CONTENT_MISSING:${leaf}`)
+  }, 60_000)
+
   it('a domain with sealed author times and one notary: a reader that started from a checkpoint takes the facts it names settled, and finalizes on as the publisher does; one whose base is from before that recovers from a newer checkpoint, on reopen and while running', async () => {
     let listingTime: number | undefined
     const { host, now, settlement, settle, clock } = anchoringService(() => listingTime ?? Date.now())

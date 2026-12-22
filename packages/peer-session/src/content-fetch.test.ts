@@ -281,6 +281,24 @@ describe('bounded public content retrieval', () => {
     await expect(session(partial).fetchContent([source.root], limits())).rejects.toThrow('CONTENT_MISSING:')
   })
 
+  it('a session refuses a host that answers with neither the content nor its absence, and asks again later', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const identity = createLogIdentity()
+    const genesis = await createLog(host, { creator: identity })
+    const open = async () => {
+      const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+      context.onTestFinished(() => app.close())
+      return app
+    }
+    const app = await open(), reader = await open()
+    const node = await app.cas.put(utf8('left out'), [], 'public')
+    await app.session.publishContent([node])
+    const requests = vi.spyOn(host, 'getContent').mockResolvedValueOnce({ nodes: [], absent: [] })
+    await expect(reader.session.fetchContent([node])).rejects.toThrow('CONTENT_FETCH_NO_PROGRESS')
+    expect(requests).toHaveBeenCalledTimes(1)
+    expect(await reader.session.fetchContent([node])).toBe(1)
+  })
+
   it('fetches a whole cold tree in one closure answer, checked node by node, and only once', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const identity = createLogIdentity()
