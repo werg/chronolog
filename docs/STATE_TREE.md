@@ -33,8 +33,13 @@ Its depth follows from its length. Appending touches only the right edge.
 present canonical encoding. There is no size limit below which an object stays whole: one rule, and a path
 to one member shows no other. A string or byte value over 4 KB is a list of 4 KB pieces.
 
-**`history`** is a list too. Its entries are (fact id, digest of the outcome). It finds an entry by number, so whoever
-shows an outcome must know its place.
+**`history`** is a list too. Its entries are (fact id, digest of the outcome). The outcome is a small map: accepted or
+why not, author, topic, command, input. So one field can be shown without the others. The list finds an entry by
+number, so whoever shows an outcome must know its place.
+
+**The authority state** is a tree of the same kind. Its registers map onto maps and lists with two small changes, and the
+kernel adds a map `can` with what each key may do, so that a permission is one path. See
+[Between a log and Namlu's Postgres, §2](LOGS_AND_POSTGRES.md#2-permissions-as-paths).
 
 **Private domains** put a salt into every value and every `K_top`. It comes from a key that every reader has and
 from the entry's path. Without it, anyone shown a path could guess the neighbours: a "yes" or an amount is

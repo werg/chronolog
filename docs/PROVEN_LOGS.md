@@ -50,7 +50,9 @@ each mechanism made its own root and had its own people sign it.
 | Case | How fresh | Private | How final | How fast | One answer or many |
 |---|---|---|---|---|---|
 | A vault pays out what an L2 says it owes | Last point that stood | Often: the L2's members only | As final as possible; money leaves | Minutes to hours is fine | One per exit |
-| A Namlu app: "did they pay?", "are they a member?" | Paid: any age. Member: an hour | Yes. Namlu should not read the log | Final | Inside one Postgres transaction | One per booking |
+| A Namlu app: "did they pay?", "is the total at least N?" | By the app | Yes. Namlu should not read the log | Final | Inside one Postgres transaction | One per booking |
+| **Namlu learns a permission**: "this key has role R", or "some member has", unnamed | An hour at most; a removal at once | One permission and nothing else of the group | Early is needed for removals | The same | One per use |
+| A log relies on a row in Namlu's Postgres | By the reader | The row | Namlu's word, never more | Seconds | One |
 | My page shows a number from a friend's page | A minute | The number only | Early is fine if marked | Under a second | Many |
 | A shop checks a receipt | Any age, used once | The shop sees one receipt | Final | Seconds | One |
 | One group's log reacts to another's | Minutes | Between the groups | Final | Minutes | Many |
@@ -205,15 +207,20 @@ const exit = tx.answers.any(a => and(a.get('source').eq(v.get('terms').get('away
   a.get('row').cases({ Object: o => isExit(o, v, amount) }, no)))
 ```
 
-**Namlu SQL.** Evidence goes in first and is checked outside the transaction, in a few milliseconds when
-it is a header and a path. The transaction then uses it or fails.
+**Namlu SQL.** The three functions of branch `answers` stay. A path is one more kind of evidence. It is checked
+outside the transaction; the transaction uses the answer or fails.
 
 ```sql
-select namlu.source('trip', $log, 'app', '{"agreed":"final","valid":{"any":[{"signed":2,"by":["ab12…","cd34…"]}]}}');
+select namlu.log_ask('paid', 'value', 'app', $log, p_path => 'topic/payments/*', p_members => '[["ab12…"], ["cd34…"]]', p_k => 2, p_once => true);
+select namlu.log_answer($question, $log, $evidence);
 begin;
-insert into bookings (id, paid) values ('b1', namlu.answer($evidence_id, 'trip', 'topic/payments/b1', once => 'b1'));
+insert into bookings (id, paid) values ('b1', namlu.log_use($answer, $question, $log, p_match => '{"booking": "b1"}', p_for => 'b1'));
 commit;
 ```
+
+**Permissions, hiding who, and Postgres to a log**: see [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md). A
+permission becomes one path in a map that the kernel writes, with no proof system. Hiding *who* needs a hiding proof, but
+no signature inside it. In the other direction a log can only take Namlu's signed word, or use a log Namlu orders.
 
 Developers no longer meet certificates, coverage, profiles, projections, consent packets, view cuts,
 committees or chunks. To publish something, a page writes it to a topic, or names an export.
@@ -278,6 +285,8 @@ About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the t
   program gave this" signed.
 - **A fast proof may leak.** The fastest known system hides nothing from whoever gets the proof. For a
   private log it must be wrapped in one that hides, or not be used. Fast and hiding are two results.
+- **A phone** checks a header and a path in milliseconds: a signature took under 1 ms in WebAssembly on a
+  [laptop](PQC_AT_SCALE.md), several times that on a phone (not measured). It should not make proofs or watch claims.
 - **An answer is about the past.** If the reader must know that something is *still* so, the source has to
   lock or use up the thing, as vault exits do. `maxAgeMs` only limits the loss.
 
@@ -297,21 +306,14 @@ About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the t
 | The source upgrades its rules or programs to something bad | `rules` and `programs` are pinned. A new one is refused until the reader adds it | The source stops until someone acts. Give notice first, as vaults do |
 | A path that shows neighbours | Salted entries | Tree height shows size; headers show times and counts |
 | The question itself shows interest | Ask off the log. Put only the answer in, in a private domain | Evidence names the source log and its signers |
-| Hiding which log or signer it was | Needs a signature inside a hiding proof: 76 s for one today | Not offered |
+| Hiding which log it was | The header's signatures would have to be inside a hiding proof: 76 s for one today | Not offered |
+| A removed member shows an old root | `maxAgeMs`; early headers; the reader never goes back to an older one | A removal nobody told the reader about, for that age |
 | A flood of heavy evidence | Metered by the author's quota; limits on steps and bytes; the cheap checks come first | |
 | A reads B, B reads A, and each vouches for the other | A proof about B shows that B kept its own policy, not that B's sources were right | A reader takes on the policies of what it reads |
 | The source withholds the tree nodes for a path | Signers only sign states they hold; members keep nodes; vaults have requests and a way out | Outsiders can be refused |
 | Trust is withdrawn while answers are in use | Removing a source ends new answers and everything followed live (roles) at once. Values already used stay | Undo is the app's own business |
 
-## 9. Phones
-
-A phone checks a header and a path in milliseconds: one signature takes under 1 ms in WebAssembly on the
-laptop measured in [post-quantum signing at scale](PQC_AT_SCALE.md), and several times that on a phone
-(not measured). Published fast proofs verify in about 6 ms and take 200 to 560 KB (not checked by us). A short
-re-run is fine. A phone should not make proofs or watch claims for others. A newcomer needs one header, its
-links and the pages for what is on the screen.
-
-## 10. Stages
+## 9. Stages
 
 Each is useful by itself. Only stages 5 and 6 need proofs.
 
@@ -319,30 +321,28 @@ Each is useful by itself. Only stages 5 and 6 need proofs.
 |---|---|---|---|
 | 0 | Delete the ledger's `CertifiedExport` stack, then continuation chains | About 2,100 lines | `disputes` and `consensus` edit the same files and specs |
 | 1 | The state tree, for pages and for the ledger. Checkpoints carry it; `stateBefore` is its root | Lazy opening, small checkpoints, paths, cheaper payments | `sequence-format`: `stateBefore`, its format name, and the promise that a batch without facts keeps the root. The feasibility study: the node layout |
-| 2 | One header and links for both lanes, `early` included. The finality certificate goes | Evidence in KB, not MB | `sequence-format`, `answers`: the four needs in its document end here |
+| 2 | One header and links for both lanes, `early` included. The finality certificate goes. Paths as evidence in Namlu | Evidence in KB, not MB; permissions for Namlu | `sequence-format`, `answers`: the four needs in its document end here |
 | 3 | `source` and `answer` in the kernel, on pages and in Namlu, with `signed`, `rerun`, `own` | Roles, releases, friends' numbers and receipts work one way. The old parts go one by one: observations, releases and tracks, Home roles last | `answers`: ship as it is, but do not extend its evidence format |
 | 4 | The ledger's imports become answers, vault terms name a source, posts become `stood` | One certificate format | `disputes`: finish spec 07 first. Its `Claim`, steps and findings are kept |
 | 5 | `proof` for the ledger, then for admission | Payouts without a wait | The feasibility study. `disputes` already has a place for a proven finding |
-| 6 | Answers that hide the value | "Paid enough", "is a member" | A hiding proof system |
+| 6 | Answers that hide the value or the person | "At least N", "some member", once | A hiding proof system |
 
 **Settle early, since stored roots are costly to change:** the node layout, salts and hash (STATE_TREE.md); that
 `at` and `authority` are *in* the root; the claim, with (input, root after) steps; a format name on each.
-
-**Tracks need care.** A page can hold a `track` rule from its creation. Nobody removes the relation before it is
-known whether a live page has one.
+**Tracks need care:** a page can hold a `track` rule from its creation. The relation stays until it is known that
+no live page has one.
 
 **Do not do yet:** more work on the RISC Zero page guest; proofs of JavaScript; hidden signatures;
 a general language for policies. The ledger tried that one, and nobody used it.
-**Not measured:** the tree on a phone (STATE_TREE.md §7), and how fast roles arrive over early points.
+**Not measured:** the tree on a phone (STATE_TREE.md, section 7), and how fast roles arrive over early points.
 
-## 11. Open decisions
+## 10. Open decisions
 
 | Decision | Recommendation |
 |---|---|
 | Are sources pinned in the authority only, or also in a contract's data? | Both. Public vaults need the second |
 | Does a program need `valid` evidence by default? | Pages: `signed` by 2 or `rerun`, else shown as "their word". Anything that moves money: no default, the author must choose |
 | Who signs closes of an author-ordered page? | Its anchor signers who can read it. A blind host signs closes without a root |
-| Do we keep early points? | Yes. Without them, taking a role away takes ten minutes |
 | Which hash for the tree? | BLAKE3, SHA-256 everywhere else. If no proof system becomes usable, SHA-256 alone is good enough |
 | Is every JSON member an entry, or only large ones? | Every one, if measuring allows it |
 | Do we stop supporting old observation certificates? | Yes, with no converter. One template uses them; port it in stage 3 |
