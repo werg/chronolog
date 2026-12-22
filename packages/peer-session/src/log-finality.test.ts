@@ -645,6 +645,68 @@ describe('finality program bodies from peers', () => {
   }, 120_000)
 })
 
+describe('finality program body sources', () => {
+  /**
+   * A replica with the given body sources, one write in a domain bound to a verifier build (`tag`
+   * names it, so no other test has compiled it) whose registry entry carries no body.
+   */
+  async function replicaNeedingBody(tag: string, sources: (variant: Uint8Array) => Parameters<LogSession['attachBodyPeer']>[0][]) {
+    const clock = { t: 150_000 }
+    const owner = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN], finality: POLICY })
+    const o = open(genesis, owner, clock)
+    await o.ingestPeerFacts('authority', facts)
+    const wasm = new Uint8Array(readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm')))
+    const variant = withCustomSection(wasm, 'build', tag)
+    const ref = programRef(variant)
+    clock.t += 10
+    expect(await o.submitAuthority([
+      { relation: 'registry_entry', registry: 'finality', name: 'aq-peer', ref, profile: ANCHOR_QUORUM_PROFILE },
+      { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'aq-peer'].sort() },
+    ])).toMatchObject({ ok: true })
+    clock.t += 10
+    expect(await o.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: { verifier: 'aq-peer', policy: POLICY } }])).toMatchObject({ ok: true })
+    clock.t += 10
+    await write(o, 'x')
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const b = new LogSession({ ...options(genesis, createLogIdentity(), clock), modules: { cas, sandbox: new QuickJsSandbox() } })
+    await b.ingestPeerFacts('authority', facts)
+    for (const source of sources(variant)) b.attachBodyPeer(source)
+    await settle(clock, SLACK + 10, o, b)
+    return { b, cas, ref, variant }
+  }
+
+  it('asks every source for a body at once: one that has not answered holds back no other', async () => {
+    const asked: string[] = []
+    let answerFirst: (body: null) => void = () => undefined
+    let firstAsked: () => void = () => undefined
+    const reached = new Promise<void>(done => { firstAsked = done })
+    const { ref } = await replicaNeedingBody('asked at once', variant => {
+      return [
+        { fetchBody: wanted => { asked.push(`first ${wanted}`); firstAsked(); return new Promise(done => { answerFirst = done }) } },
+        { fetchBody: wanted => { asked.push(`second ${wanted}`); return Promise.resolve(variant) } },
+      ]
+    })
+    await reached
+    // The first source is still silent
+    expect(asked).toEqual([`first ${ref}`, `second ${ref}`])
+    answerFirst(null)
+    await verifierProgramsSettled()
+  }, 120_000)
+
+  it('keeps a body a peer gave in this device\'s store, and serves it on from there', async () => {
+    // The source answers for bodies only: nothing else brings the bytes into the store
+    let asked = 0
+    const { b, cas, ref, variant } = await replicaNeedingBody('kept by the asker', body => [
+      { fetchBody: () => { asked += 1; return Promise.resolve(body) } },
+    ])
+    await verifierProgramsSettled()
+    expect(asked).toBe(1)
+    expect(await readBlobDag(cas, parseCasRef(ref), 'public')).toEqual(variant)
+    expect(await b.peerProgramBody(ref)).toEqual(variant)
+  }, 120_000)
+})
+
 describe('the cut and equivocating signers', () => {
   it('a late minority listing of a fact the others refused, which no replica here holds, leaves the cut where it was, warm and after a reopen', async () => {
     const clock = { t: 150_000 }

@@ -192,6 +192,25 @@ describe('a device keeps its own fold across reopen', () => {
     for (const s of [repaired, refolded]) await s.close()
   }, 120_000)
 
+  it('does not use a kept fold whose stored state no longer matches its own digest, though every field reads well', async () => {
+    const { open, settle } = await page()
+    const store = new MemoryBytesStore()
+    const app = await open(store)
+    for (let i = 0; i < FACTS; i++) await app.write('counter', 'inc', { i })
+    await settle(app)
+    await app.close()
+    const keptKey = (await store.keys()).find(k => k.endsWith('/fs/app'))!
+    const record = decodeKernelCbor((await store.get(keptKey))!) as { settled: { state: { settledHeight: number } } }
+    record.settled.state.settledHeight += 1
+    await store.put(keptKey, encodeKernelCbor(record))
+
+    const before = reduces()
+    const repaired = await open(store)
+    expect(reduces() - before).toBe(FACTS)
+    expect((await repaired.query<{ n: number }>('counter', null)).n).toBe(FACTS)
+    await repaired.close()
+  }, 120_000)
+
   it('writes only new topic pages, preserves the last published cut on interruption and detects page corruption', async () => {
     const store = new MemoryBytesStore()
     const pages = new FoldPages('log', 'app')

@@ -103,6 +103,27 @@ describe('the peer mesh of a page log', () => {
     expect(sent(reader) - before.reader).toBe(0)
   }, 120_000)
 
+  it('a member that got a fact over a link sends it nowhere back, though the member there did not write it', async () => {
+    const page = await meshPage(3)
+    await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1', '0|2', '1|2'])
+    // A chain 0 - 1 - 2: what member 0 writes reaches member 2 only through member 1
+    page.network.block('0', '2')
+    page.network.cut('0', '2')
+    const [writer, middle, end] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
+    await expect.poll(() => [writer, middle, end].map(app => app.peers.list().length), { timeout: 30_000 }).toEqual([1, 2, 1])
+    for (const i of [1, 2]) {
+      page.gates[i]!.paused = true
+      page.gates[i]!.relay = signals => signals.map(s => (s.publicBatch === undefined ? s : (() => { const { publicBatch: _drop, ...rest } = s; return rest })()))
+    }
+    await Promise.all([writer.peers.settled(), middle.peers.settled(), end.peers.settled()])
+    const sent = () => end.peers.list()[0]!.facts.factsSent
+    const before = sent()
+    for (const text of ['one', 'two', 'three']) await writer.write('feed', 'add', text)
+    await expect.poll(() => query(end, 'feed'), { timeout: 10_000 }).toEqual(['one', 'two', 'three'])
+    await Promise.all([writer.peers.settled(), middle.peers.settled(), end.peers.settled()])
+    expect(sent() - before).toBe(0)
+  }, 120_000)
+
   it('a member sends no anchor statement back over the link it came by', async () => {
     // The service signs the statements: neither member is their signer
     const page = await meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }) })
