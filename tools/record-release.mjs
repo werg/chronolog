@@ -65,7 +65,7 @@ async function main() {
   const action = 'record-chronolog'
   const revision = status.revision
   const aud = `${base}/${sha256(JSON.stringify([status.policy, revision, action, sha256(text)]))}`
-  const oidcUrl = new URL(process.env.ACTIONS_ID_TOKEN_REQUEST_URL)
+  const oidcUrl = new URL(/** @type {string} */ (process.env.ACTIONS_ID_TOKEN_REQUEST_URL))
   oidcUrl.searchParams.set('audience', aud)
   const { value: token } = await fetchJson(oidcUrl, {
     headers: { Authorization: `Bearer ${process.env.ACTIONS_ID_TOKEN_REQUEST_TOKEN}` },

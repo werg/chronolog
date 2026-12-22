@@ -3,6 +3,7 @@ import console from 'node:console'
 import { bindApplicationSession, createLiveView, defineApplication } from '@chronolog/peer-session'
 import { openLocalLog } from './local-log.mjs'
 
+/** @type {{ type: 'integer' }} */
 const input = { type: 'integer' }
 const definition = defineApplication({
   id: 'counter', version: '1',
@@ -22,7 +23,7 @@ const app = bindApplicationSession(session, definition)
 // Read the value and the order that produced it from the same immutable view.
 const totals = createLiveView(app, async view => {
   const { events } = await view.readEvents({ topics: ['counter'] })
-  return { total: view.topic('counter'), deltas: events.map(event => event.payload.arguments) }
+  return { total: view.topic('counter'), deltas: events.map(event => /** @type {{ arguments: number }} */ (event.payload).arguments) }
 })
 try {
   await totals.ready()

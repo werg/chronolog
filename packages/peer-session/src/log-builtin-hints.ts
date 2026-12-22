@@ -159,7 +159,7 @@ export class LogBuiltinHints {
     // replica fetches images for the tail; anyone fetches them for its own recent runs
     const runsHere = policy.mode === 'execute'
     const since = this.#o.now() - RECENT_USE_MS
-    const topics = []
+    const topics: { domain: string; topic: string; state: unknown; ranSessions: string[] }[] = []
     for (const b of this.#vmBindings()) {
       const ran = this.#memory.runs[b.topic]
       const recent = ran !== undefined && ran.at >= since

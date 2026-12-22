@@ -113,12 +113,12 @@ function createMeter(suppliedPolicy, suppliedSnapshot, reentrant) {
   let failed = false
   const fail = code => { failed = true; return error(code) }
   const usable = () => { if (failed) error('FAILED_CANDIDATE') }
-  const command = (value, required, optional, code) => {
+  const command = (value, /** @type {string[]} */ required, /** @type {string[]} */ optional, /** @type {string} */ code) => {
     let fields
     try {
       if (plain(value)) {
         const descriptors = Object.getOwnPropertyDescriptors(value)
-        const names = Reflect.ownKeys(descriptors)
+        const names = /** @type {string[]} */ (Reflect.ownKeys(descriptors))
         if (required.every(key => Object.hasOwn(descriptors, key)) && names.every(key =>
           typeof key === 'string' && (required.includes(key) || optional.includes(key)) &&
           Object.hasOwn(descriptors[key], 'value'))) {
@@ -127,7 +127,7 @@ function createMeter(suppliedPolicy, suppliedSnapshot, reentrant) {
       }
     } catch { /* Throwing proxy traps are invalid commands too. */ }
     if (fields === undefined) fail(code)
-    return fields
+    return /** @type {Record<string, any>} */ (fields)
   }
   const requireActive = () => {
     usable()

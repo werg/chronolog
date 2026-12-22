@@ -279,7 +279,7 @@ export const vfsComponent = {
       return { ok: false, code: 'vfs:stale_read', detail: stalePath };
     }
 
-    /** @type {{ admins?: any, locks?: any, home?: string, accountsTopic?: string, max?: number } | null} */
+    /** @type {{ admins?: any, locks?: any, home?: string | undefined, accountsTopic?: string, max?: number } | null} */
     const policy = pathPolicy(ctx);
     if (policy === null) return { ok: false, code: 'vfs:invalid_policy' };
     const denied = path => {

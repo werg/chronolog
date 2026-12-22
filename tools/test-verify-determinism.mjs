@@ -468,7 +468,7 @@ runVerifyProbe(undefined, readFileSync('specs/lean/ledger-v1.export')).then(r =>
 
 function runNodeOnce() {
   const out = execFileSync(process.execPath, ['--import', 'tsx', '--input-type=module', '-e', NODE_ENTRY], { cwd: root, encoding: 'utf8' })
-  return JSON.parse(out.trim().split('\n').pop())
+  return JSON.parse(/** @type {string} */ (out.trim().split('\n').pop()))
 }
 
 async function runChromium() {

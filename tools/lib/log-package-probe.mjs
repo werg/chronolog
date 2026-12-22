@@ -64,7 +64,7 @@ try {
     })
     await session.sync()
     clock += 10
-    const live = createLiveView(session, view => view.topic('items')?.item, { signal: session.signal })
+    const live = createLiveView(session, view => /** @type {{ item: { id: string, payload: unknown } }} */ (view.topic('items'))?.item, { signal: session.signal })
     try {
       await live.ready()
       const op = await app.command('add', { id: 'a' }, { operationId: 'add-a' })
@@ -85,7 +85,7 @@ try {
       assert.equal(result.kind, 'released')
       const sink = createTransactionalEffectSink({
         session, store, destination: 'audit', initialState: [],
-        transition: (state, payload) => ({ state: [...state, payload], result: payload.id }),
+        transition: (state, payload) => ({ state: [.../** @type {{ id: string }[]} */ (state), /** @type {{ id: string }} */ (payload)], result: /** @type {{ id: string }} */ (payload).id }),
       })
       const supervisor = createEffectDeliverySupervisor({ store, owner: effects.owner, sink, now })
       await assert.rejects(supervisor.execute({ release: globalThis.structuredClone(result.release) }), /EFFECT_RELEASE_NOT_VERIFIED/u)

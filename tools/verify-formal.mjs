@@ -41,6 +41,7 @@ function report(summary) {
 try {
   run(process.execPath, ['tools/compile-std-programs.mjs', '--check'])
   run(process.execPath, ['tools/check-reducer-env.mjs'])
+  /** @type {object} */
   let crypto = { skipped: true }
   if (!values['skip-crypto']) {
     const log = run(process.execPath, ['tools/verify-crypto.mjs', '--require-tools'])
@@ -48,6 +49,7 @@ try {
     if (!match || Number(match[1]) < 9) throw new Error('Incomplete symbolic proof suite')
     crypto = { verified: Number(match[1]), skipped: 0, failed: 0 }
   }
+  /** @type {object} */
   let lean = { skipped: true }
   if (!values['skip-lean']) {
     // The exporter compiles every source with warnings as errors before comparison.

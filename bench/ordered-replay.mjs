@@ -43,7 +43,7 @@ for (let run = 0; run < repeats; run++) {
     peers.push(tail, late)
     for (const peer of [tail, late]) {
       await peer.sync()
-      assert.equal((await peer.query('journal', COUNT)).rows[0].n, 0)
+      assert.equal(/** @type {{ rows: { n: number }[] }} */ (await peer.query('journal', COUNT)).rows[0].n, 0)
       peer.setOnline(false)
     }
     const last = await write(tail, length * 2 + 3, 'exec', INSERT)
@@ -64,7 +64,7 @@ for (let run = 0; run < repeats; run++) {
         const start = performance.now()
         const { accepted } = await observer.session.ingestPeerFacts('app', facts)
         assert.ok(accepted.includes(id))
-        const rows = (await observer.query('journal', COUNT)).rows
+        const rows = /** @type {{ rows: any[] }} */ (await observer.query('journal', COUNT)).rows
         samples[label].push(performance.now() - start)
         assert.equal(rows[0].n, length + 1)
       } finally { await observer.close() }

@@ -11,7 +11,7 @@ export async function run(options) {
   // devices, but give each session its own sandbox and lifetime.
   const wasmModule = await wasm('/quickjs.wasm')
   const makeRuntime = () => ({ sandbox: new QuickJsSandbox({ wasmModule, builtins }), builtins })
-  return replayWorkload({ ...options, makeRuntime, begin: window.startMemory, end: window.stopMemory, async makeStore() {
+  return replayWorkload({ ...options, makeRuntime, begin: /** @type {any} */ (window).startMemory, end: /** @type {any} */ (window).stopMemory, async makeStore() {
     const name = crypto.randomUUID()
     const store = await IndexedDbBytesStore.open(name)
     return { store, async close() {

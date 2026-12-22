@@ -11,7 +11,7 @@ function countWrites(store) {
   const wrapper = new Proxy(store, { get(target, key) {
     const method = target[key]
     if (typeof method !== 'function') return method
-    if (!['put', 'putMany', 'putAllIfEmpty', 'compareAndSwap', 'conditionalBatch', 'putStreamIfEmpty'].includes(key))
+    if (!['put', 'putMany', 'putAllIfEmpty', 'compareAndSwap', 'conditionalBatch', 'putStreamIfEmpty'].includes(/** @type {string} */ (key)))
       return method.bind(target)
     if (key === 'putStreamIfEmpty') return async (entries, ...rest) => {
       let staged = 0
@@ -75,7 +75,7 @@ export async function replayWorkload({ length, repeats, makeRuntime = () => ({})
       try {
         await author.sync()
         // Fold the table once while online, so the program and its content are on the device
-        if ((await author.query('journal', COUNT)).rows[0].n !== 0) throw Error('Wrong author state')
+        if (/** @type {{ rows: { n: number }[] }} */ (await author.query('journal', COUNT)).rows[0].n !== 0) throw Error('Wrong author state')
         author.setOnline(false)
         const id = await write(author, 3 + 2 * (length - distance), 'exec', INSERT)
         incoming.set(distance, { id, facts: (await author.session.peerFacts('app', [id])).facts })
@@ -100,7 +100,7 @@ export async function replayWorkload({ length, repeats, makeRuntime = () => ({})
             const start = performance.now()
             const { accepted } = await observer.session.ingestPeerFacts('app', facts)
             if (!accepted.includes(id)) throw Error('Late fact not accepted')
-            const rows = (await observer.query('journal', COUNT)).rows
+            const rows = /** @type {{ rows: any[] }} */ (await observer.query('journal', COUNT)).rows
             elapsed = performance.now() - start
             if (rows[0].n !== length + 1) throw Error('Wrong query result')
           } finally { memory = await end() }

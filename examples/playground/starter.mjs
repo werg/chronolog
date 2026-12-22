@@ -45,7 +45,9 @@ try {
   // Offline, Alice submits 2 and Bob submits 3. Each applies its own write at once.
   const start = Date.now()
   const ops = []
-  for (const [peer, input, time] of [[a, 2, authorTime.alice], [b, 3, authorTime.bob]]) {
+  /** @type {[LogApplicationSession, number, number][]} */
+  const offline = [[a, 2, authorTime.alice], [b, 3, authorTime.bob]]
+  for (const [peer, input, time] of offline) {
     const op = await peer.submit({ authorTimeMs: start + time, updates: [{ topic: 'score', input }] })
     assert.equal((await op.materialized()).outcome, 'accepted')
     ops.push(op)

@@ -60,11 +60,11 @@ async function pinned() {
     const fields = Object.fromEntries([...body.matchAll(/(\w+): ([^,]+?)\s*(?:,|$)/gu)].map(m => [m[1], m[2].trim()]))
     return [name, { fields, base: /\.\.Params::(\w+)/u.exec(body)?.[1] }]
   }))
-  const field = (name, key) => {
-    const d = defs.get(name)
+  const field = (/** @type {string} */ name, /** @type {string} */ key) => {
+    const d = /** @type {{ fields: Record<string, string>, base?: string }} */ (defs.get(name))
     return d.fields[key] ?? (d.base === undefined ? undefined : field(d.base, key))
   }
-  const all = /pub const ALL: &'static \[Params\] = &\[([^\]]*)\]/u.exec(prover)[1].split(',').map(s => s.trim().replace('Params::', '')).filter(Boolean)
+  const all = /** @type {RegExpExecArray} */ (/pub const ALL: &'static \[Params\] = &\[([^\]]*)\]/u.exec(prover))[1].split(',').map(s => s.trim().replace('Params::', '')).filter(Boolean)
   const params = all.map(c => ({
     id: Number(field(c, 'id')), name: JSON.parse(field(c, 'name')), zk: field(c, 'zk') === 'true',
     logBlowup: Number(field(c, 'log_blowup')), queries: Number(field(c, 'num_queries')),
@@ -73,7 +73,7 @@ async function pinned() {
   if (keys.length === 0) throw new Error('MLDSA_AIR_NO_KEYS: run cargo run --release --example vk')
   return {
     params,
-    maxN: Number(/pub const MAX_N: usize = (\d+);/u.exec(vk)[1]),
+    maxN: Number(/** @type {RegExpExecArray} */ (/pub const MAX_N: usize = (\d+);/u.exec(vk))[1]),
     keys: `sha256:${sha256(keys.join('\n'))}`,
   }
 }
@@ -98,7 +98,7 @@ const imports = globalThis.WebAssembly.Module.imports(module)
 if (imports.length > 0) throw new Error(`MLDSA_AIR_WASM_IMPORTS: the verifier must be zero-import, found ${imports.map(i => `${i.module}.${i.name}`).join(', ')}`)
 const exported = new Set(globalThis.WebAssembly.Module.exports(module).map(e => e.name))
 for (const name of EXPORTS) if (!exported.has(name)) throw new Error(`MLDSA_AIR_WASM_EXPORT_MISSING: ${name}`)
-const canonical = /MLDSA65_WASM_SHA256 = '([0-9a-f]{64})'/u.exec(await readFile(join(root, 'packages/protocol/src/mldsa65-wasm.ts'), 'utf8'))[1]
+const canonical = /** @type {RegExpExecArray} */ (/MLDSA65_WASM_SHA256 = '([0-9a-f]{64})'/u.exec(await readFile(join(root, 'packages/protocol/src/mldsa65-wasm.ts'), 'utf8')))[1]
 const toolchain = /^channel\s*=\s*"([^"]+)"/mu.exec(await readFile(join(root, 'rust-toolchain.toml'), 'utf8'))?.[1]
 const src = await sourceDigest()
 const record = {

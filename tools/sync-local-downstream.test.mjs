@@ -61,7 +61,7 @@ test('sync-local-downstream copies latest tarballs, updates pins, and prunes old
     // A package the workspace no longer has (signals, deleted) is refused before anything changes
     assert.throws(
       () => execFileSync(process.execPath, [scriptPath, targetDir, '--packages', 'peer-session,signals', '--skip-build', '--no-install', '--prune'], { cwd: root, encoding: 'utf8', stdio: 'pipe' }),
-      (err) => /UNKNOWN_PACKAGE:signals/u.test(String(err.stderr)),
+      (/** @type {any} */ err) => /UNKNOWN_PACKAGE:signals/u.test(String(err.stderr)),
     )
     assert.equal(JSON.parse(await readFile(join(targetDir, 'package.json'), 'utf8')).devDependencies['@chronolog/peer-session'], 'file:test/artifacts/chronolog-peer-session-00000000.tgz')
 

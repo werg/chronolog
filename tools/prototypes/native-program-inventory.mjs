@@ -8,6 +8,7 @@ const page = 65_536
 const prefix = '__chronolog_native_'
 const host = 'chronolog_native_continuation'
 const decoder = new globalThis.TextDecoder('utf-8', { fatal: true, ignoreBOM: true })
+/** @type {(reason: string) => never} */
 const fail = reason => { throw new Error('NATIVE_INVENTORY_' + reason) }
 const kinds = ['function', 'table', 'memory', 'global']
 const valueTypes = { 127: 'i32', 126: 'i64', 125: 'f32', 124: 'f64', 123: 'v128' }
@@ -165,7 +166,7 @@ function inspectControl(body, name) {
 export function inspectNativeContinuationModule(bytes) {
   if (!(bytes instanceof Uint8Array) || !(bytes.buffer instanceof ArrayBuffer) ||
       bytes.length > 64 * 1024 * 1024) fail('BYTE_LIMIT')
-  if (!globalThis.WebAssembly.validate(bytes)) fail('MODULE')
+  if (!globalThis.WebAssembly.validate(/** @type {BufferSource} */ (bytes))) fail('MODULE')
   const reader = new Reader(bytes, 8)
   const types = [], functions = [], globals = [], imports = [], exports = []
   const memories = [], tables = [], dataSegments = [], elementSegments = []
@@ -294,7 +295,7 @@ export function inspectNativeContinuationModule(bytes) {
     const match = /^__chronolog_native_original_(0|[1-9][0-9]*)_((?:[0-9a-f]{2})+)$/u.exec(item.name)
     if (item.kind !== 'global' || !globals[item.index].mutable || globals[item.index].imported) fail('GLOBAL_ALIAS')
     if (match) {
-      const internal = utf8(Uint8Array.from(match[2].match(/../gu), hex => Number.parseInt(hex, 16)))
+      const internal = utf8(Uint8Array.from(/** @type {string[]} */ (match[2].match(/../gu)), hex => Number.parseInt(hex, 16)))
       if (internal.includes('\0') || labels.has(internal)) fail('GLOBAL_ALIAS')
       labels.add(internal)
       originals.push({ internal, exported: item.name, index: item.index })
@@ -343,7 +344,7 @@ export function validateNativeContinuationInventory(program, bytes) {
       program.size !== bytes.length || program.stackExport !== prefix + 'stack' ||
       program.pollEnabledExport !== prefix + 'poll_enabled' ||
       program.stackPages !== inventory.memories[1].initial ||
-      program.maxMemoryBytes !== inventory.memories[0].maximum * page ||
+      program.maxMemoryBytes !== /** @type {number} */ (inventory.memories[0].maximum) * page ||
       !['fuel', 'depth', 'poll'].every(name => same(program[name + 'Import'], { module: host, name })) ||
       !same(program.globals, inventory.globals) ||
       !same(program.mutable, inventory.mutable.map(({ internal, exported }) => ({ internal, exported }))) ||

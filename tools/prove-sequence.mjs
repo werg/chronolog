@@ -40,7 +40,7 @@ let forced = false, killTimer
 const killScope = signal => {
   const command = spawn('systemctl', ['--user', 'kill', '--kill-whom=all', `--signal=${signal}`, scope], { stdio: 'ignore' })
   command.once('error', () => { /* The process-group signal remains a fallback. */ })
-  try { process.kill(-child.pid, signal) } catch { /* Already exited. */ }
+  try { process.kill(-/** @type {number} */ (child.pid), signal) } catch { /* Already exited. */ }
 }
 const stop = () => {
   if (forced || child.pid === undefined) return

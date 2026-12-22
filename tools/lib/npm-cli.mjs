@@ -8,6 +8,22 @@ export function npmInvocation(args, { platform = process.platform, execPath = pr
     ? { file: execPath, args: [win32.join(win32.dirname(execPath), 'node_modules/npm/bin/npm-cli.js'), ...args] }
     : { file: 'npm', args: [...args] };
 }
+/**
+ * @overload
+ * @param {string[]} args
+ * @param {import('node:child_process').ExecFileSyncOptions & { encoding: BufferEncoding }} options
+ * @returns {string}
+ */
+/**
+ * @overload
+ * @param {string[]} args
+ * @param {import('node:child_process').ExecFileSyncOptions} [options]
+ * @returns {string | Buffer}
+ */
+/**
+ * @param {string[]} args
+ * @param {import('node:child_process').ExecFileSyncOptions} [options]
+ */
 export function execNpmSync(args, options = {}) {
   const invocation = npmInvocation(args);
   return execFileSync(invocation.file, invocation.args, { ...options, shell: false });

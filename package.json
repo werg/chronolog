@@ -12,7 +12,7 @@
     "build": "node tools/compile-std-programs.mjs && tsc -p tsconfig.build.json",
     "build:sqlite-cas": "node tools/build-sqlite-cas.mjs",
     "check:sqlite-cas": "node tools/build-sqlite-cas.mjs --check",
-    "typecheck": "tsc -p tsconfig.json",
+    "typecheck": "node tools/check-js-projects.mjs && tsc -p tsconfig.json && tsc -p tsconfig.scripts.json && tsc -p tsconfig.programs.json",
     "lint": "node tools/check-conflict-markers.mjs && node tools/check-owned-temp.mjs && eslint . --cache --cache-strategy content --cache-location node_modules/.cache/eslint/.eslintcache --max-warnings 0",
     "lint:fix": "pnpm lint --fix",
     "check:commit": "node tools/compile-std-programs.mjs --check && node tools/check-reducer-env.mjs && node tools/build-sqlite-cas.mjs --check && pnpm lint && pnpm typecheck",
