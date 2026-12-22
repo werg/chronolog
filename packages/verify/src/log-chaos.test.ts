@@ -1153,10 +1153,10 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           ctx.meter.charge('pageReads', 2)
           return { ...s, version: s.version + 1, auditLog: [...s.auditLog, `migrated->v${s.version + 1}`] }
         },
-        verify: (before, after) => {
+        verify: (before, after, ctx) => {
           const b = before as AppState
           const a = after as AppState
-          return a.version >= b.version && commonVerify(before, after) === true
+          return a.version >= b.version && commonVerify(before, after, ctx) === true
         },
       }
       const progV2BadVerify: DomainProgram = {
