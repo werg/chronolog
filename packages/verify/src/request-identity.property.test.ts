@@ -34,7 +34,8 @@ const HOLDS: Readonly<Record<Role | 'stranger', readonly string[]>> = {
   reader: ['reader', 'member'],
   stranger: [],
 }
-const NOT_IN_GRAMMAR = ['admin', 'bind', 'admit', 'deliver_keys', 'write', 'read', 'guardian', 'scope:moderate', 'adminstrator', '']
+const DECLARED = 'escrow.arbiter'
+const NOT_IN_GRAMMAR = ['escrow.arbitre', 'admin', 'bind', 'admit', 'deliver_keys', 'write', 'read', 'guardian', 'scope:moderate', 'adminstrator', '']
 
 const PROBE = `
 import { openDb } from 'chronolog:sqlite';
@@ -95,13 +96,16 @@ describe('page-log request identity and capabilities (Layer 3)', () => {
   it('every role answers every capability name alike on the reference table, the grants, ctx.can and chronolog_can', async () => {
     const { session, members } = await pageLog(['admin', 'courier', 'writer', 'reader'])
     const people: [Role | 'stranger', string][] = [...members.map(([role, who]) => [role, who.publicKeyHex] as [Role, string]), ['stranger', createLogIdentity().publicKeyHex]]
+    // One the log declares is asked and answered like the standard words
+    expect(await session.submitAuthority([{ relation: 'capability', name: DECLARED, label: 'Settle disputes', defaultRoles: ['owner', 'courier'] }])).toMatchObject({ ok: true })
+    const holds = (role: Role | 'stranger') => role === 'owner' || role === 'courier' ? [...HOLDS[role], DECLARED] : HOLDS[role]
     const grants = session.authority!.grants(Number.MAX_SAFE_INTEGER)
     await fc.assert(fc.asyncProperty(
       fc.constantFrom(...people),
-      fc.oneof(fc.constantFrom(...WORDS, ...NOT_IN_GRAMMAR), fc.string({ maxLength: 12 })),
+      fc.oneof(fc.constantFrom(...WORDS, DECLARED, ...NOT_IN_GRAMMAR), fc.string({ maxLength: 12 })),
       async ([role, who], capability) => {
-        const inGrammar = (WORDS as readonly string[]).includes(capability)
-        const expected = inGrammar ? HOLDS[role].includes(capability) : 'unknown'
+        const inGrammar = capability === DECLARED || (WORDS as readonly string[]).includes(capability)
+        const expected = inGrammar ? holds(role).includes(capability) : 'unknown'
         const got = await session.query('app', 'probe', { capability, who })
         expect(got, `${role} ${capability}`).toEqual({ can: expected, sql: expected })
         if (inGrammar) expect((grants[who] ?? []).includes(capability), `${role} ${capability}`).toBe(expected)

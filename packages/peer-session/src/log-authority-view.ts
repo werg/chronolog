@@ -61,11 +61,12 @@ const PROGRAM_ACTIONS: Readonly<Record<string, string>> = { read: 'read', write:
  * A member's program words (`LOG_CAPABILITIES`): its capabilities on the page as actions, the words
  * they grant (`logCapabilitiesOf`), and `agent` for a device signed in as an agent account (`agent:…`,
  * issued by a trusted issuer): programs keep people's decisions from agents (`ctx.can('agent')`).
+ * The capabilities the log declares follow under their own names.
  */
-function wordsOf(caps: readonly string[], account: string | undefined): string[] {
+function wordsOf(caps: readonly string[], account: string | undefined, declared: AuthorityRegisters['capabilities']): string[] {
   const words = logCapabilitiesOf(caps.flatMap(c => (PROGRAM_ACTIONS[c] !== undefined ? [PROGRAM_ACTIONS[c]] : [])))
   if (words.length > 0 && /^agent:./u.test(account ?? '')) words.push('agent')
-  return words
+  return [...words, ...caps.filter(c => declared.has(c))]
 }
 
 const EMPTY_TIMES: ReadonlyMap<string, number> = new Map()
@@ -316,7 +317,18 @@ export class LogAuthorityView {
     return canOn(at.state, deviceSubjectOf(principalHex), cap, resourceTarget(this.#genesis.logId, resource), at.timeMs)
   }
 
-  readonly #grants = new WeakMap<ReferenceResult, Readonly<Record<string, readonly string[]>>>()
+  readonly #declared = new WeakMap<AuthorityRegisters, readonly string[]>()
+
+  /** The program capabilities the log declares at `cutTimeMs`, sorted: what programs may ask for besides the standard words. */
+  declaredCapabilities(cutTimeMs: number): readonly string[] {
+    const { registers } = this.atTime(cutTimeMs)
+    let out = this.#declared.get(registers)
+    if (out === undefined) this.#declared.set(registers, out = Object.freeze([...registers.capabilities.keys()].sort()))
+    return out
+  }
+
+  /** By evaluation, and the declared names it was made with: declaring one may leave the evaluation as it was. */
+  readonly #grants = new WeakMap<ReferenceResult, { readonly declared: string; readonly table: Readonly<Record<string, readonly string[]>> }>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
@@ -324,18 +336,19 @@ export class LogAuthorityView {
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
-    let out = this.#grants.get(at.evaluation)
-    if (out !== undefined) return out
+    const declared = this.declaredCapabilities(cutTimeMs).join()
+    const known = this.#grants.get(at.evaluation)
+    if (known?.declared === declared) return known.table
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
-      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject))
+      const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities)
       if (caps.length > 0) table[p] = caps
     }
-    out = Object.freeze(table)
-    this.#grants.set(at.evaluation, out)
-    return out
+    Object.freeze(table)
+    this.#grants.set(at.evaluation, { declared, table })
+    return table
   }
 
   /**
@@ -349,7 +362,7 @@ export class LogAuthorityView {
     const standing = guestStanding(authorityGenesisOf(this.#genesis), at.registers, fact, topic, timeMs)
     if (standing === undefined) return undefined
     const { joins, ...guest } = standing
-    return joins === undefined ? guest : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined) } }
+    return joins === undefined ? guest : { account: standing.account, joins: { words: wordsOf(joins.caps, standing.account ?? undefined, at.registers.capabilities) } }
   }
 
   /** Whether `signerHex` holds `decide` on the page at `cutTimeMs` (a member, or a guest by the credential its fact carries). */

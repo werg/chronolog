@@ -2653,9 +2653,9 @@ export class LogApplicationSession {
     return this.session.authority?.grants(Number.MAX_SAFE_INTEGER)[principalHex] ?? []
   }
 
-  /** Whether `principalHex` holds `capability`, a name from the log's vocabulary (`LOG_CAPABILITIES`). */
+  /** Whether `principalHex` holds `capability`, a name from the log's vocabulary (`LOG_CAPABILITIES`) or one the log declares. */
   can(capability: string, principalHex: string = this.publicKeyHex): boolean {
-    if (!LOG_CAPABILITIES.has(capability)) throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a log capability (one of ${[...LOG_CAPABILITIES].join(', ')})`)
+    if (!LOG_CAPABILITIES.has(capability) && !this.session.authority?.latest().registers.capabilities.has(capability)) throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a log capability (one of ${[...LOG_CAPABILITIES].join(', ')})`)
     return this.#grants(principalHex).includes(capability)
   }
 

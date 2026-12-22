@@ -353,6 +353,8 @@ export interface ReducerInvocationInput {
    * holds any capability.
    */
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
+  /** The capabilities the log declares (`capability` facts), sorted: programs may ask for these besides the standard words. */
+  readonly declaredCapabilities?: readonly string[] | undefined
   /**
    * A page-log domain fold's own history as data (`DomainFoldHeads` of `@chronolog/kernel`), read
    * instead of `executionState`: `ctx.topicLastOpId` / SQL `chronolog_topic_last_op` and
@@ -650,9 +652,17 @@ ${VIEW_PRELUDE}
   __viewExport, __viewRoot, __viewBind];
 `
 
-/** A capability a program asks on the page log outside `LOG_PROGRAM_CAPABILITY_NAMES`: a program error, not a no. */
-function unknownCapability(capability: string): string {
-  return `capability:unknown: ${JSON.stringify(capability)} is not a program capability on this log (one of ${[...LOG_PROGRAM_CAPABILITY_NAMES].join(', ')})`
+/**
+ * Whether `actor` holds `capability` on the log: what `ctx.can` and SQL `chronolog_can()` answer. A
+ * name that is neither a standard word (`LOG_PROGRAM_CAPABILITY_NAMES`) nor one the log declares is a
+ * program error, not a no.
+ */
+function programCan(input: ReducerInvocationInput, capability: string, actor: string): boolean {
+  const { authorityGrants: grants, declaredCapabilities: declared = [] } = input
+  if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability) && !declared.includes(capability)) {
+    throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a program capability on this log (one of ${[...LOG_PROGRAM_CAPABILITY_NAMES, ...declared].join(', ')})`)
+  }
+  return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability)
 }
 
 /** Carries a VM exception out of a host-side coercion so a host `ctx` method can rethrow it unchanged. */
@@ -697,7 +707,7 @@ function nestedQueryMemoKey(input: ReducerInvocationInput, depth: number, payloa
     depth, enclosingStackBytes, input.local === true, input.closedImports === true, input.executionEnvironment, input.moduleSpecifier, input.exportName, input.logId, input.casPartition,
     input.maxMemoryBytes, jsonDigest(input.state).hash, configJson(input.publicInterpretationContext === undefined ? input.interpretationContext : [input.interpretationContext ?? null, input.publicInterpretationContext]),
   ]) + '\u0000' + configJson(input.imports) + '\u0000' + configJson(input.builtins) + '\u0000' + configJson(input.config) +
-    '\u0000' + configJson(input.authorityGrants) + '\u0000' + payloadJson
+    '\u0000' + configJson(input.authorityGrants) + '\u0000' + configJson(input.declaredCapabilities) + '\u0000' + payloadJson
 }
 
 /** Per-invocation entry module name (also what a reducer resolves `__chronolog_entry__` to). */
@@ -1304,6 +1314,7 @@ export class QuickJsSandbox {
       publicInterpretationContext: input.publicInterpretationContext,
       effectIdentity: input.effectIdentity,
       ...(input.authorityGrants === undefined ? {} : { authorityGrants: input.authorityGrants }),
+      ...(input.declaredCapabilities === undefined ? {} : { declaredCapabilities: input.declaredCapabilities }),
       ...(input.localViewReader === undefined ? {} : { localViewReader: input.localViewReader }),
       ...(input.foldHeads === undefined ? {} : { foldHeads: input.foldHeads }),
       ...(input.contentReads === undefined ? {} : { contentReads: input.contentReads }),
@@ -2171,12 +2182,7 @@ export class QuickJsSandbox {
                   return null
                 }
               },
-              can: (capability: string, actor: string) => {
-                // SQL's chronolog_can() reads the same grants as ctx.can
-                if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new Error(unknownCapability(capability))
-                const grants = input.authorityGrants
-                return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability)
-              },
+              can: (capability: string, actor: string) => programCan(input, capability, actor),
               get topics() {
                 if (cachedTopicsList === undefined) {
                   const names = Object.keys(input.topics)
@@ -3181,10 +3187,10 @@ export class QuickJsSandbox {
               const actor = actorH === undefined || ctx.typeof(actorH) === 'undefined'
                 ? (input.tx?.author ?? '')
                 : vmString(actorH)
-              if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability)) throw new VmThrow(ctx.newError(unknownCapability(capability)))
+              let held: boolean
+              try { held = programCan(input, capability, actor) } catch (error) { throw new VmThrow(ctx.newError((error as Error).message)) }
               fuel.charge(hostBytesFuel(utf8(capability).length + utf8(actor).length))
-              const grants = input.authorityGrants
-              return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability) ? ctx.true : ctx.false
+              return held ? ctx.true : ctx.false
             }
             case 'opOutcome': {
               const outcome = opOutcome(vmString(args[0]))

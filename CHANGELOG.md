@@ -28,6 +28,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+- **Programs can ask for capabilities the log declares.** After a `capability` fact declares `escrow.arbiter`, `ctx.can('escrow.arbiter', key)`, SQL `chronolog_can()` and a session's `can` answer from the roles that carry it. A name that is neither declared nor a standard word is still `capability:unknown`. The answer is for the page; a grant on a single topic is not seen.
+
 ## [0.3.2] - 2026-12-22
 
 ### Outer shell

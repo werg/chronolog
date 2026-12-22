@@ -251,6 +251,8 @@ export interface DomainFoldContext {
   readableTopics(): Readonly<Record<string, unknown>>
   /** Each principal's capabilities at the command's authority position (absent: no authority). */
   authorityGrants(): Readonly<Record<string, readonly string[]>> | undefined
+  /** The capabilities the log declares at that position, which programs may ask for (absent: no authority). */
+  declaredCapabilities(): readonly string[] | undefined
   /** The program hash each topic of this domain runs, for nested reads of other topics. */
   topicPrograms(): ReadonlyMap<string, string>
   /** The domain's topic and author heads before this write (the whole fact: its parts commit together). */
@@ -307,6 +309,8 @@ export interface AuthorityOracle {
   ): { readonly mode: 'metered'; readonly max: number } | { readonly mode: 'unmetered' }
   /** Each principal's capabilities at `position`, as data for sandboxed programs (`ctx.can`). */
   grants?(position: number): Readonly<Record<string, readonly string[]>>
+  /** The program capabilities the log declares at `position`, sorted. */
+  declaredCapabilities?(position: number): readonly string[]
   /**
    * The standing of `fact`'s author, a key that has not joined, writing a command to `topic` at
    * `position`: its sign-in account when its fact carries a valid credential (`null` without one),
@@ -1382,6 +1386,7 @@ export class DomainFoldEngine {
             label: this.label,
             topic: part.topic,
             meter,
+            declaredCapabilities: () => row.authority.declaredCapabilities?.(row.authorityPosition),
             authorityGrants: () => {
               const table = row.authority.grants?.(row.authorityPosition)
               // A key whose write joins an open page holds its role's words from this write on
@@ -1529,6 +1534,7 @@ export class DomainFoldEngine {
                   label: ctx.label,
                   topic: target,
                   meter,
+                  declaredCapabilities: () => row.authority.declaredCapabilities?.(row.authorityPosition),
                   authorityGrants: () => {
                     const table = row.authority.grants?.(row.authorityPosition)
                     return targetJoins === undefined || targetJoins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: targetJoins.words }

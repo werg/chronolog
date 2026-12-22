@@ -3,6 +3,7 @@ import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver } from 'chronolog-db'
 import { describe, expect, it } from 'vitest'
+import { deviceSubjectOf } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import {
   LogService,
@@ -147,6 +148,50 @@ describe('topics bound on-log to pinned modules', () => {
     const refused = await r.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text: 'nope' } })
     expect(refused.provisionalOutcome).toMatchObject({ status: 'rejected', reason: 'board:admin_only' })
     expect(r.session.getEngine('board').getTopicState('board')).toHaveLength(1)
+  }, 120_000)
+
+  it('answers ctx.can for a capability the log declares, from the write that follows the grant to the one after its loss', async () => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity(), arbiter = createLogIdentity()
+    const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'deals', isDefaultDomain: true, topics: ['deals'] }] })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: arbiter.publicKeyHex, role: 'writer' })
+    const a = await device(host, genesis, owner)
+    await a.session.bootFromHost()
+    const source = `export default {
+      reduce(state, tx, ctx) { return { ok: true, state: [...state, ctx.can('escrow.arbiter', tx.payload.who)] } },
+      query(state, input, ctx) { return input.ask ? ctx.can(input.ask, input.who) : state },
+    };`
+    const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
+    expect((await a.session.bindTopic({ domain: 'deals', topic: 'deals', module, initialState: [] })).ok).toBe(true)
+    const act = async (...assertions: Parameters<typeof a.session.submitAuthority>[0]) => { expect(await a.session.submitAuthority(assertions)).toEqual(expect.objectContaining({ ok: true })) }
+    const judge = (who = arbiter.publicKeyHex) => a.session.authorCommand({ domain: 'deals', topic: 'deals', command: 'judge', input: { who } })
+    const ask = (name: string) => a.session.query('deals', 'deals', { ask: name, who: arbiter.publicKeyHex })
+
+    // Not declared yet: a program error
+    expect((await judge()).provisionalOutcome).toMatchObject({ status: 'rejected', reason: expect.stringContaining('capability:unknown') as string })
+    await expect(ask('escrow.arbiter')).rejects.toThrow(/capability:unknown/u)
+
+    // Whoever is to give a capability holds it, so the declaration puts it in the owner's role too
+    await act({ relation: 'role', name: 'arbiter', label: 'Arbiter', caps: ['read'] })
+    await act({ relation: 'capability', name: 'escrow.arbiter', label: 'Settle disputes', defaultRoles: ['arbiter', 'owner'] })
+    expect(await ask('escrow.arbiter')).toBe(false)
+    await expect(ask('escrow.arbitre')).rejects.toThrow(/capability:unknown.*escrow\.arbiter/u)
+    await judge()
+    await judge(owner.publicKeyHex)
+    await act({ relation: 'grant', subject: deviceSubjectOf(arbiter.publicKeyHex), role: 'arbiter', target: 'page' })
+    expect(await ask('escrow.arbiter')).toBe(true)
+    await judge()
+    await act({ relation: 'revoke_grant', subject: deviceSubjectOf(arbiter.publicKeyHex), role: 'arbiter', target: 'page' })
+    await judge()
+    await a.session.syncWithHost()
+    expect(a.session.getEngine('deals').getTopicState('deals')).toEqual([false, true, true, false])
+
+    // A replica that folds it all at once agrees
+    const r = await device(host, genesis, arbiter)
+    await r.session.bootFromHost()
+    await r.session.syncWithHost()
+    expect(await r.session.query('deals', 'deals', {})).toEqual([false, true, true, false])
+    expect(r.session.getEngine('deals').computeStateRoot()).toBe(a.session.getEngine('deals').computeStateRoot())
   }, 120_000)
 
   it('gives a program its binding config as a deep-frozen ctx.config that every replica folds alike', async () => {

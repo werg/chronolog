@@ -524,6 +524,8 @@ export interface LogSessionSnapshot {
     readonly evidence: DomainReadEvidence
   }>
   readonly authorityGrants: Readonly<Record<string, readonly string[]>> | undefined
+  /** The program capabilities the log declares, as of the capture. */
+  readonly declaredCapabilities: readonly string[] | undefined
 }
 
 /**
