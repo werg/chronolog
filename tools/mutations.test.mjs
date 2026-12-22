@@ -3,8 +3,9 @@ import { cpSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { ownedTempDir } from './lib/owned-temp.mjs'
 import { join } from 'node:path'
 import test from 'node:test'
+import { planShards, suiteOf } from './check-cache/mutations.mjs'
 import { trackedConflictMarkers } from './check-conflict-markers.mjs'
-import { mergeMutationReports, mutationShards, applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, selectCases, spawnFailure, theoremLines } from './lib/mutations.mjs'
+import { mergeMutationReports, applyMutation, evaluateCargo, evaluateProof, evaluateTests, inventory, isCargoCase, mutationCapMs, parseCargoTests, selectCases, spawnFailure, theoremLines } from './lib/mutations.mjs'
 
 test('the checked-in inventory contains every group and only unique, applicable edits', () => {
   const dir = ownedTempDir('mutation-inventory-')
@@ -144,23 +145,43 @@ test('no tracked text file carries a merge conflict marker', () => {
   assert.deepEqual(trackedConflictMarkers(join(import.meta.dirname, '..')), [])
 })
 
-test('shards share no suites and require exactly the designated witness for every edit', () => {
-  const cases = inventory()
-  const parts = mutationShards(cases, 12)
-  const reports = parts.map(group => ({
+test('workers share the cases by measured time, each case on one, and a suite stays whole while it fits', () => {
+  const cases = inventory(), minute = 60_000
+  assert.deepEqual(planShards([], {}), [])
+  const even = planShards(cases, Object.fromEntries(cases.map(c => [c.id, minute / 5])))
+  assert.ok(even.length > 1 && even.length <= 12)
+  assert.deepEqual(even.flatMap(shard => shard.ids).sort(), cases.map(c => c.id).sort())
+  const by = new Map(cases.map(c => [c.id, c])), workers = Map.groupBy(even.flatMap((shard, i) => shard.ids.map(id => ({ i, suite: suiteOf(by.get(id)) }))), x => x.suite)
+  for (const [suite, list] of workers) assert.equal(new Set(list.map(x => x.i)).size, 1, suite)
+  assert.ok(Math.max(...even.map(s => s.ms)) < 1.5 * Math.min(...even.map(s => s.ms)))
+  // A few cases take a few workers, and a suite longer than a worker's share is split
+  assert.equal(planShards(cases.slice(0, 3), {}).length, 1)
+  const [[suite, long]] = [...Map.groupBy(cases, suiteOf)].sort((a, b) => b[1].length - a[1].length)
+  const split = planShards(long, { ['baseline ' + suite]: minute, ...Object.fromEntries(long.map(c => [c.id, 5 * minute])) })
+  assert.ok(split.length > 1 && split.every(shard => shard.ms <= 31 * minute))
+  assert.deepEqual(split.flatMap(shard => shard.ids).sort(), long.map(c => c.id).sort())
+})
+
+test('the merged report holds every mutation once: killed now by its designated witness, or reused', () => {
+  const cases = inventory(), reused = new Map(cases.slice(0, 40).map(c => [c.id, { commit: 'c1' }]))
+  const by = new Map(cases.map(c => [c.id, c]))
+  const reports = planShards(cases.slice(40), {}).map(({ ids }) => ids.map(id => by.get(id))).map(group => ({
     ok: true, killed: group.length, total: group.length, invalid: 0, survived: 0,
     cases: group.map(({ id, suite, source, test }) => ({ id, suite, source, test, status: 'killed' })),
     baselines: Object.fromEntries(group.map(c => [c.suite ?? c.source, { ms: 10 }])),
   }))
-  const merged = mergeMutationReports(cases, reports)
+  const merged = mergeMutationReports(cases, reports, reused)
   assert.equal(merged.complete, true)
+  assert.equal(merged.reused, 40)
   assert.deepEqual(merged.cases.map(c => c.id), cases.map(c => c.id))
-  assert.equal(Object.keys(merged.baselines).length, reports.reduce((n, r) => n + Object.keys(r.baselines).length, 0))
-  assert.throws(() => mutationShards(cases, cases.length + 1), /Invalid mutation shard count/u)
-  assert.throws(() => mergeMutationReports(cases, reports.slice(1)), /Incomplete|Missing/u)
+  assert.throws(() => mergeMutationReports(cases, reports.slice(1), reused), /neither run nor reused/u)
+  assert.throws(() => mergeMutationReports(cases, reports), /neither run nor reused/u)
+  assert.throws(() => mergeMutationReports(cases, [...reports, reports[0]], reused), /repeated mutation/u)
+  assert.throws(() => mergeMutationReports(cases, reports, new Map([...reused, [reports[0].cases[0].id, {}]])), /repeated mutation/u)
+  assert.throws(() => mergeMutationReports(cases, reports, new Map([...reused, ['no-such-mutation', {}]])), /Unknown/u)
   for (const edit of [{ status: 'survived' }, { test: 'unrelated' }, { id: reports[0].cases[1].id }]) {
     const changed = globalThis.structuredClone(reports)
     Object.assign(changed[0].cases[0], edit)
-    assert.throws(() => mergeMutationReports(cases, changed), /Missing or invalid witness/u)
+    assert.throws(() => mergeMutationReports(cases, changed, reused), /Missing or invalid witness|repeated mutation/u)
   }
 })

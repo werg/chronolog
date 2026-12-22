@@ -13,6 +13,8 @@ export default defineConfig({
         // Release/doc CLI scripts executed by CI jobs; their library logic (tools/lib) stays in coverage.
         'tools/*.ts',
         'tools/*.mjs',
+        // CI's cache of check results runs around the suite, its tracer in every worker: not measured by it
+        'tools/check-cache/**',
       ],
       thresholds: {
         statements: 70,

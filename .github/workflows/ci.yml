@@ -5,13 +5,25 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
+    inputs:
+      audit:
+        description: Run every test file, using no stored pass, and fail where one would have been wrong
+        type: boolean
+        default: false
+  # The weekly audit of the stored passes (docs/VERIFICATION.md, "Incremental checks")
+  schedule:
+    - cron: '17 1 * * 0'
 
 permissions:
   contents: read
 
+# A newer push supersedes an older run, whose finished parts stay stored. The audit has a group of its own.
 concurrency:
-  group: ci-${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+
+env:
+  AUDIT: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.audit)) && '--audit' || '' }}
 
 jobs:
   fast-js:
@@ -34,10 +46,26 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: pnpm verify:changes --base "$BASE_SHA"
       - run: pnpm test:tools
+      - name: Restore the stored passes of earlier pushes to main
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/checks
+          key: checks-v1-strict-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: checks-v1-strict-${{ runner.os }}-
+      # `pnpm test:strict`, reusing the pass of each file whose every input is unchanged.
       # Reducer responsiveness tests spin dedicated workers while checking strict
       # event-loop deadlines. Keep other CPU-heavy suites off those same cores.
-      # All test files still run; none of their timing assertions are relaxed.
-      - run: pnpm test:strict
+      # None of their timing assertions are relaxed.
+      - run: node tools/check-files.mjs --suite strict --store .cache/checks $AUDIT
+      # A cancelled run keeps what it established: each pass stands on its own inputs
+      - name: Store this run's passes (pushes to main only)
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('.cache/checks.new') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/checks
+          key: checks-v1-strict-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # Random schedules and inputs, drawn anew on every push
+      - run: pnpm test:fuzz
 
   protocols:
     name: Consensus engines (Rust)
@@ -105,7 +133,20 @@ jobs:
       # This pass measures coverage only: instrumentation slows CPU-bound suites several-fold,
       # and a synchronous stretch over vitest's fixed 60 s worker RPC timeout surfaces as an
       # unhandled "Timeout calling onTaskUpdate" after every test passed.
-      - run: pnpm test:coverage
+      - name: Restore the stored passes of earlier pushes to main
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/checks
+          key: checks-v1-coverage-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: checks-v1-coverage-${{ runner.os }}-
+      - run: node tools/check-files.mjs --suite coverage --store .cache/checks $AUDIT
+      # A cancelled run keeps what it established: each pass stands on its own inputs
+      - name: Store this run's passes (pushes to main only)
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('.cache/checks.new') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/checks
+          key: checks-v1-coverage-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
       - run: pnpm build
       - name: Install pinned Rust toolchain and fetch protocol crates
         shell: bash
@@ -142,12 +183,13 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  # Linux is fast-js: the same files on the same image, there without any skipped test
   cross-platform:
     name: Portable runtime (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15]
+        os: [macos-15]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     steps:
@@ -160,5 +202,18 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm test:fast
+      - name: Restore the stored passes of earlier pushes to main
+        uses: actions/cache/restore@v4
+        with:
+          path: .cache/checks
+          key: checks-v1-portable-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: checks-v1-portable-${{ runner.os }}-
+      - run: node tools/check-files.mjs --suite portable --store .cache/checks $AUDIT
+      # A cancelled run keeps what it established: each pass stands on its own inputs
+      - name: Store this run's passes (pushes to main only)
+        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('.cache/checks.new') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: .cache/checks
+          key: checks-v1-portable-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
       - run: pnpm test:fuzz

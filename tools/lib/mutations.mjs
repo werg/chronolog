@@ -4,7 +4,7 @@ import { basename, join, resolve } from 'node:path'
 import process from 'node:process'
 
 const root = resolve(import.meta.dirname, '../..')
-const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 78, guests: 46, hosts: 52, lazy: 122, lean: 6, operations: 27, peers: 225, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, tools: 2, verifiers: 31, wasm: 257 }
+const minimum = { authority: 56, checkpoint: 11, domains: 28, ecosystem: 47, engines: 1, finality: 78, guests: 46, hosts: 52, lazy: 122, lean: 6, operations: 27, peers: 225, proofs: 9, quickjs: 16, recovery: 23, reducer: 7, signatures: 19, tools: 10, verifiers: 31, wasm: 257 }
 /**
  * The Rust workspaces cases run in: a case's source and its suite (an integration test file) lie in
  * one, whose `package` (when set) holds the test.
@@ -220,33 +220,38 @@ export function evaluateProof(exit, diagnostics, mutation, range) {
   return 'killed'
 }
 
-// Keep each suite together so its original runs once across all workers.
-export function mutationShards(cases, count) {
-  const suites = Map.groupBy(cases, c => c.suite ?? c.source)
-  if (!Number.isSafeInteger(count) || count < 1 || count > suites.size) throw new Error('Invalid mutation shard count')
-  const shards = Array.from({ length: count }, () => [])
-  for (const suite of [...suites.values()].sort((a, b) => b.length - a.length)) {
-    shards.reduce((a, b) => a.length <= b.length ? a : b).push(...suite)
-  }
-  return shards
-}
-
-export function mergeMutationReports(cases, reports) {
-  const expected = mutationShards(cases, reports.length)
+/**
+ * One summary of a run split over workers. Every mutation must be accounted for exactly once: killed
+ * in one worker's complete report, or by a stored verdict (`reused`, by id).
+ * @param {any[]} cases
+ * @param {any[]} reports
+ * @param {Map<string, object>} [reused]
+ */
+export function mergeMutationReports(cases, reports, reused = new Map()) {
+  const known = new Map(cases.map(c => [c.id, c]))
   const baselines = {}, rows = new Map()
+  const take = row => {
+    if (!known.has(row.id) || rows.has(row.id)) throw new Error('Unknown or repeated mutation: ' + row.id)
+    rows.set(row.id, row)
+  }
+  for (const [id, from] of reused) {
+    const c = known.get(id)
+    take({ id, source: c?.source, suite: c?.suite, test: c?.test, status: 'killed', reused: from })
+  }
   for (const [i, report] of reports.entries()) {
-    const size = expected[i].length
-    if (report.ok !== true || report.total !== size || report.killed !== size || report.invalid !== 0 ||
-        report.survived !== 0 || report.cases.length !== size) throw new Error('Incomplete mutation shard ' + i)
-    const actual = new Map(report.cases.map(row => [row.id, row]))
-    for (const c of expected[i]) {
-      const row = actual.get(c.id)
-      if (row?.status !== 'killed' || row.source !== c.source || row.suite !== c.suite || row.test !== c.test ||
-          !report.baselines[c.suite ?? c.source]) throw new Error('Missing or invalid witness: ' + c.id)
-      rows.set(c.id, row)
+    const size = report.cases.length
+    if (report.ok !== true || !size || report.total !== size || report.killed !== size || report.invalid !== 0 ||
+        report.survived !== 0) throw new Error('Incomplete mutation shard ' + i)
+    for (const row of report.cases) {
+      const c = known.get(row.id)
+      if (row.status !== 'killed' || row.source !== c?.source || row.suite !== c.suite || row.test !== c.test ||
+          !report.baselines[c.suite ?? c.source]) throw new Error('Missing or invalid witness: ' + row.id)
+      take(row)
     }
     Object.assign(baselines, report.baselines)
   }
+  const missing = cases.filter(c => !rows.has(c.id)).map(c => c.id)
+  if (missing.length) throw new Error('Mutations neither run nor reused: ' + missing.join(', '))
   return { ok: true, complete: true, total: cases.length, killed: cases.length, survived: 0, invalid: 0,
-    baselines, cases: cases.map(c => rows.get(c.id)) }
+    reused: reused.size, baselines, cases: cases.map(c => rows.get(c.id)) }
 }

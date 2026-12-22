@@ -404,6 +404,7 @@
   "packages/verify/src/wasm-continuation-prototype.test.ts": 12,
   "packages/verify/src/wasm-metering-compatibility.test.ts": 15,
   "test/admission-trace-fixture.test.ts": 1,
+  "tools/check-cache/store.test.ts": 5,
   "tools/check-conflict-markers.test.ts": 3,
   "tools/check-owned-temp.test.ts": 3,
   "tools/lib/log-signal-sockets.test.ts": 1,

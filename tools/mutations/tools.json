@@ -38,5 +38,45 @@
     "replace": "    if (pid === process.pid) continue\n",
     "suite": "tools/lib/owned-temp.test.ts",
     "test": "sweeps dead pids' directories of its prefix and leaves live pids' and other names alone"
+  },
+  {
+    "id": "tools-store-inputs-unchecked",
+    "source": "tools/check-cache/store.mjs",
+    "find": "record => !reader.holds(record)",
+    "replace": "record => record[0] === 'f' && !reader.holds(record)",
+    "suite": "tools/check-cache/store.test.ts",
+    "test": "reuses a pass only while every input is as it was"
+  },
+  {
+    "id": "tools-store-altered-entry",
+    "source": "tools/check-cache/store.mjs",
+    "find": "if (entryDigest(entry) !== entry.digest || !this.#fresh(entry)) continue",
+    "replace": "if (!this.#fresh(entry)) continue",
+    "suite": "tools/check-cache/store.test.ts",
+    "test": "ignores an entry that was altered"
+  },
+  {
+    "id": "tools-store-never-expires",
+    "source": "tools/check-cache/store.mjs",
+    "find": "return age <= this.maxAgeMs && age > -DAY_MS",
+    "replace": "return age > -DAY_MS",
+    "suite": "tools/check-cache/store.test.ts",
+    "test": "drops a pass after its time"
+  },
+  {
+    "id": "tools-trace-unfollowed-process",
+    "source": "tools/check-cache/traces.mjs",
+    "find": "if ('missing' in child) into.reasons.add('starts a process the tracer cannot follow: ' + child.missing)\n    else gather(child, into)",
+    "replace": "if (!('missing' in child)) gather(child, into)",
+    "suite": "tools/check-cache/store.test.ts",
+    "test": "are complete only when every process it started reported"
+  },
+  {
+    "id": "tools-trace-changed-input",
+    "source": "tools/check-cache/traces.mjs",
+    "find": "(now?.size ?? null) !== r.size || (now?.mtimeMs ?? null) !== r.mtime",
+    "replace": "now === null",
+    "suite": "tools/check-cache/store.test.ts",
+    "test": "are refused when one changed after the run read it"
   }
 ]

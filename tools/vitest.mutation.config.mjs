@@ -20,7 +20,8 @@ export default defineConfig({
     },
   }],
   test: {
-    include: [suite], allowOnly: false, testTimeout: 30_000, cache: false,
+    // One file: without this the pool also starts an idle worker for every other core
+    include: [suite], fileParallelism: false, allowOnly: false, testTimeout: 30_000, cache: false,
     reporters: [{
       onTestRunEnd(modules, errors, reason) {
         const tests = [], issues = [...errors]
