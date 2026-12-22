@@ -39,7 +39,7 @@ import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type ApplyBatchParams, type ApplyBatchResult, type AuthorityOracle, type CommandOutcomeRecord, type CrossLogLink, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack } from '@chronolog/records'
+import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, applyAuthorityFact, epochReaderExpired, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView, authorityRegistersDigest } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -3297,7 +3297,8 @@ export class LogSession {
             if (requested.has(n.hash)) missing.add(n.hash)
             continue
           }
-          const nodeLinks = decodeCasNode(bytes).links
+          // Named by its hash just above, and the store decodes it in full: here only its links are read
+          const nodeLinks = trustedCasNodeLinks(bytes)
           this.#hostHolds.add(n.hash)
           for (const link of nodeLinks) {
             this.#hostHolds.add(link)
@@ -3316,7 +3317,7 @@ export class LogSession {
           fetched += sliceNodes.length
           if (progress?.links !== false) {
             for (const n of sliceNodes) {
-              const links = decodeCasNode(n.bytes).links
+              const links = trustedCasNodeLinks(n.bytes)
               if (links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(n.hash)
               for (const link of links) if (!seen.has(link)) want.push(link)
             }
@@ -3429,7 +3430,7 @@ export class LogSession {
       }
       fetched += nodes.length
       if (progress?.links !== false) for (const n of nodes) {
-        const links = decodeCasNode(n.bytes).links
+        const links = trustedCasNodeLinks(n.bytes)
         if (links.length > 0 && walkedInterior.length < 4096) walkedInterior.push(n.hash)
         for (const link of links) if (!seen.has(link)) want.push(link)
       }
