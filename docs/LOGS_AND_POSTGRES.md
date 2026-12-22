@@ -20,13 +20,13 @@ system. "Hidden" needs a proof that hides. Path sizes are estimates for one to t
 
 | | Now | Path | Hidden |
 |---|---|---|---|
-| To make it | A device with the whole history | Any reader's device, also one that started from a checkpoint. Milliseconds | 1 to 11 s natively, by measured stand-ins (below) |
+| To make it | A device with the whole history | Any reader's device, also one that started from a checkpoint. Milliseconds | Membership: 0.35 s in WebAssembly, not reviewed (§3). Values: 1 to 11 s natively, by measured stand-ins (below) |
 | To check it | 0.23 s for 1.0 MB | A few ms | 0.06 to 0.2 s |
 | Namlu learns | The entry, ids of all others, the member list | The one value, the log, its signers, the time, how large the maps on the path are | The log, its signers, the time, the yes, a tag |
 
 The stand-ins are Namlu's own measurements (its design N, N5.2): hiding proofs of 5 to 80 Keccak hashes took 1.2 to 11 s,
 660 to 690 KB, on a busy laptop. A path is some 30 to 50 hashes. Nobody has measured it with this tree's hash,
-or in a browser. The fast proof system of the parallel study hides nothing, so it does not help here.
+or in a browser. The fastest proof system of the parallel study hides nothing, so it does not help here.
 
 **A copied answer.** A path is only bytes. Whoever sees it can hand it in again. So a role needs the key's
 signature over the question, the purpose and Namlu's database, and an entry or value is used once (`p_once`)
@@ -101,13 +101,20 @@ These are two levels, and an app should say which one it needs.
 **(a) One value and nothing else.** Salted paths. Works as soon as the tree exists.
 
 **(b) Some member with role R, unnamed.** The obvious way is a signature inside a hiding proof: 76 to 93 s and about 1.4 MB
-for one ML-DSA signature, measured. There is a cheaper way:
+for one ML-DSA signature, measured. There is a much cheaper way:
 
-1. Each person's device makes a secret, once: 32 random bytes. A fact signed by the device puts its hash into the authority
-   state, under `unnamed/<role>`. The kernel keeps one per account and removes it when the role ends.
-2. To answer, they prove: "I know a secret whose hash is in this map under this root". That is a path and one
-   more hash, so no signature is inside. It falls in the class of 1 to 11 s above.
+1. Each person's device makes a secret, once: 32 random bytes. A fact signed by the device puts a hash of it into the authority
+   state, into the list `unnamed/<role>`. The kernel keeps one per account and sets the item to `null` when the role ends.
+2. To answer, they prove: "I know a secret whose hash is an item of this list". Inside are the path in that list and three more
+   hashes, no signature. The path from the state's root down to the list is shown in the open, like any other.
 3. The log's signers sign the header in the open, as always.
+
+**Measured** (proof study, 2026-12-22, `ZK-FACTS.md`; **neither the circuit nor its hiding has been reviewed**): 32 levels take 347 ms in one WebAssembly
+thread in Node, the proof is 426 KB, checking takes 5 ms. A browser has not been measured. So it is an option for **joining, or for proving a right once**. The app then gives a
+short-lived pass. It is too large to send with every request.
+
+*Why a numbered list and not a map:* every member's path has the same length, so a proof's shape gives nothing away and the circuit has one form. No hash of a key has to be
+shortened. Up to 29 levels (537 million places) the proof takes half the time of the measured one. A place can be used again, because the tag comes from the secret.
 
 **Once, without a name.** The same proof shows a tag, `hash(secret, log, purpose)`. `namlu.log_uses` already refuses the same subject
 twice; the tag takes that place. Tags for two purposes cannot be linked. The tag must come from a secret like this one.
@@ -128,7 +135,7 @@ If it is lost for good, they register a new one, which replaces the old hash. Th
 | What remains | Why, and what to do |
 |---|---|
 | **Namlu knows who handed it in** | A signed-in person's answer carries their name in Postgres. The app's worker or a guest has to hand it in. Address and time can still give someone away |
-| A small group | One of three is a guess of one in three. Show the size of the map to the person first |
+| A small group | One of three is a guess of one in three. Show the number of members to the person first |
 | A second secret would be a second vote | The question fixes one point for everybody, before it opens. Secrets added later are not under that root |
 | Nobody can be held to account | That is the purpose. Do not use it where someone must be |
 | The other members and the service see who registered a secret | But not which tag is whose |
@@ -152,7 +159,7 @@ by a minute at most.
 | | Final | Early |
 |---|---|---|
 | Signed by | The log's own signers, enough of them | A key with the role the question names (say `owner`), shown by paths in the last final authority state, which must not be older than `p_max_age` |
-| Kept | The newest for each log. An older one is refused, so Namlu never goes back. Two for one place in the log stop it (PROVEN_LOGS.md §8) | The newest for each key. It replaces only that key's own, and never moves the final line |
+| Kept | The newest for each log. An older one is refused, so Namlu never goes back. Two for one place in the log stop it ([attacks](PROVEN_LOGS_REVIEW.md)) | The newest for each key. It replaces only that key's own, and never moves the final line |
 | May something start from it? | Yes: links to new signers, claims | No. It may never become final |
 | Ends | When a newer final one comes | When a final one comes whose time is not before its own: by then the log has decided every fact up to there. At `p_max_age` in any case |
 
@@ -201,5 +208,5 @@ others. So: put the few rows that others must believe into such a log, and leave
 2. In Namlu: evidence of a header and paths beside today's form; the questions `value` and `permission`; the newest final
    header per log, and early removals.
 3. Signed statements by Namlu, when the first log needs one.
-4. `unnamed` and tags, when there is a hiding proof for this tree's hash. The entry in the authority state is cheap and could
-   be made earlier, but nobody should be asked for a secret that has no use yet.
+4. `unnamed` and tags, when the hiding proof has been reviewed. The entry in the authority state is cheap, but nobody should be asked for
+   a secret that has no use yet.

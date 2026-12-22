@@ -5,6 +5,14 @@ Status: design, 2026-12-22. Nothing here is built. It is the first step of
 pages that open by loading only what they show, and short paths to single values. The layout is the joint
 recommendation of this design and the study of fast proofs in chronolog-ledger.
 
+**One implementation.** The tree is the Rust crate `rust/core/tree`, for the ledger, for pages (as WebAssembly) and for the circuits. It is not used by
+anything yet. `packages/state-tree` has the rules once more in TypeScript, slow and plain, as the oracle of its tests; both read `vectors/tree-v1.json`.
+
+**One entry point for whoever holds only some nodes.** `open_witness` takes a root and nodes as bytes, within limits on bytes and nodes, and refuses them
+unless they make that root. After that, reading a path, showing that nothing is there and changing many entries work as on the whole tree. What
+was not handed over is an answer, "missing", with the digest of the part. The proof of one path is the witness that opens one path. So checking
+an answer, a judge who runs a step again, and a page that loads its state in parts all use the same code.
+
 ## 1. Two shapes
 
 Every node is one hash step: standard BLAKE3 `keyed_hash` over 64 bytes, giving 32. Each use of a node has a key
@@ -34,9 +42,9 @@ Its depth follows from its length. Appending touches only the right edge.
 present canonical encoding. There is no size limit below which an object stays whole: one rule, and a path
 to one member shows no other. A string or byte value over 4 KB is a list of 4 KB pieces.
 
-**`history`** is a list too. Its entries are (fact id, digest of the outcome). The outcome is a small map: accepted or
-why not, author, topic, command, input. So one field can be shown without the others. The list finds an entry by
-number, so whoever shows an outcome must know its place.
+**`history`** is a list too, with one item for each batch that had facts: the root of its entries, as in the header, and the root of a list
+of outcomes in the same order. An outcome is a small map: accepted or why not, author, topic, command, input. So one field can be shown
+without the others. A list finds an entry by number, so whoever shows an outcome must know its place.
 
 **The authority state** is a tree of the same kind. Its registers map onto maps and lists with two small changes, and the
 kernel adds maps with what each key holds and where, so that a permission is a few short paths. See

@@ -80,14 +80,13 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 
 | Key | Value |
 |---|---|
-| `at` | Digest, position and time of the last header *that had facts* (§4.2) |
-| `authority` | Time and root of the authority state those facts were admitted under |
+| `at` | Digest, position and time of the last header that had facts *of this domain* (§4.2). It also says under which authority they were judged |
 | `program/<topic>` | Hash of the bound program |
 | `topic/<topic>` | The topic's state |
 | `export/<name>` | Rows the log publishes on purpose, grouped or in order: a Home's grants, a release channel |
 | `source/<name>`, `used/<source>` | The last point believed of another log; answers that count once (§4.4) |
-| `last`, `quota` | What the kernel needs to judge the next fact |
-| `history` | A list with one entry a fact: its id, and what came of it |
+| `last`, `quota`, `recent` | What the kernel needs to judge the next fact and to tell a repeat. It changes only in a batch that has facts of this domain |
+| `history` | A list with one item for each batch that had facts of this domain: the root of its entries, the root of what came of them |
 
 - `history` starts at genesis. It shows what came of any fact, but not that a fact was *never* made. A device keeps only its edge.
 - The authority domain has the same tree, with its rows in place of topics.
@@ -96,27 +95,28 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 - **Maps have no order.** Reducers and queries notice nothing. But "all payments in June" can be shown to be
   complete only if the page exports them by month, or in order. Asking without that gives a clear error.
 
-### 4.2 Agreed: one header for both lanes
+### 4.2 Agreed: one chain of headers for each log
 
-Branch `sequence-format` already has the right object: a header with height, previous header, time,
-authority time, hash of the ids, and an optional state root (`stateBefore`) with the name of its format, also
-32 bytes. A policy can require one. This design uses that header everywhere.
+A log has **one chain of headers and one set of signers**, for all its domains. A domain that needs other signers is a log of its
+own, and its answers come with evidence like any other's. The header is designed in chronolog-ledger
+(`docs/specs/09-LEAST-WORK.md`, not merged yet): height, previous header, time, and `domains`, the root of a salted map:
 
-- **Ordered domains** name the state *before* the batch: the root after batch 7 is in header 8. "After" would
-  make members run a batch before they vote on it, and a slow reducer would cost the round. When a log goes
-  quiet, one more batch without facts names the last state. It must leave the root as it was, or there would
-  always be one more to sign. That is why `at` skips it.
-- **Author-ordered domains** get the same header as a **close**: "everything through T is final, this is
-  the root". It lists no facts, so the root means the same as above. Their anchor signers sign it. They
-  cut at whole minutes, so that all sign the same bytes, and only when a checkpoint or a question needs it.
+`domain → { entries, count, through, state before the batch: format and root, or "none" }`
+
+- **One header is enough for a right too**: it names the authority's root and the domain's together.
+- **The state is the one *before* the batch**: the root after batch 7 is in header 8. "After" would make members run a batch before they
+  vote on it. When a log goes quiet, one more batch without facts names the last state. It must leave every domain's root
+  as it was, or there would always be one more to sign. That is why `at` and `history` skip it.
+- **`entries`** is a list of 64-byte records: hash of the content, digest of the signatures. So signatures can be dropped later.
+- **A domain in the order of its authors** (people write offline) says `through` which time its facts are decided. One that has to wait
+  for a fact keeps its old `through` and holds up nobody.
 - **A host that cannot read is the main case.** A private Tendriller page has one signer, its host, and the host has no
-  key. So two signatures answer two questions. The host signs the ids: *this is the one history*. **A member's device signs
-  the root** over that header, which the root names in `at`: *this is what it gives*.
+  key. So two signatures answer two questions. The host signs the entries, with "none" as the state: *this set is decided*. **A
+  member's device signs the root**, which names that header in `at`: *this is what it gives*.
   - Who may sign roots is a row in the page's authority state. By default any one owner or admin, as with checkpoints today.
     Their device does it by itself with each checkpoint, and when somebody asks. So an author gets answers without
     setting anything up. They rest on one person's word, and say so. `k: 2` needs two *people*, not two devices of one.
   - If no such device is open, the answer waits. The page itself does not.
-  - Members' devices could sign the closes too (`finality: 'owners'`), but then nothing gets final while all are closed.
 - **Early**: a header marked `early` about a state that is not final. It is one person's word, and shows up as that. **A source
   names a role for it, not a key**, and the path that shows the signer has the role comes from the last *final* authority state,
   which must be fresh too (`maxAgeMs`). So a stolen device stops counting once it is removed. An early header may take a
@@ -126,6 +126,19 @@ authority time, hash of the ids, and an optional state root (`stateBefore`) with
 of signers since then, the evidence has a *link*: a header by the old signers, and the path in the
 authority state that names the new ones. Evidence grows with changes of signers, not with history.
 One signer's evidence is about 5 KB, three signers' about 15 KB, plus a few KB of path (estimates).
+
+**When signers are replaced by a recovery.** Keys apart from the signers can end them at a height and name new ones. On a page with one host
+these are its owner's by default, so an owner can always leave a host. So points are ordered by *(number of the recovery, height)*, and
+the first header afterwards has the act that names the new signers as its previous one. Between the two acts, ending and naming, a source gives no answers. A reader whose last final point lies
+
+- **at or below that height** takes the act as a link. The quorum that counts is the one named by the state there.
+- **above it** believed something the log has given up. What it used stays used, and `used` is never rolled back: the same receipt does not count
+  again. Then the source decides. `follow` (pages, numbers, rights) goes on with the new history, and a right that only the lost state gave ends
+  at once. `stop` (anything `once`, contracts, vaults) takes no new answers until whoever may change the source agrees. Claims and waiting periods
+  that began above the height end.
+
+After that the old signers count for nothing above it. Two different acts with one number stop the source always. A reader who has not heard of the
+act still believes the old signers, so it is pushed to known readers. An answer says "final, and its owner can recover the log".
 
 ### 4.3 Valid: one claim, several kinds of evidence
 
@@ -154,7 +167,7 @@ vault. The rules hash says which.
 { log, domain, rules: [hash], programs?: { results: [hash] },
   agreed: 'final' | { early: { k: 1, role: 'owner' } }, // a role in the source's own last final authority state
   valid: 'none' | { any: [...] } | { all: [...] },      // proof(system) | rerun(maxSteps) | signed(k, role) | stood(ms)
-  maxAgeMs, maxGapMs, start: point }
+  maxAgeMs, maxGapMs, onRecovery: 'follow' | 'stop', start: point }
 ```
 
 A source is a value with a hash. Where it is pinned depends on who decides:
@@ -173,7 +186,7 @@ whole-history evidence, stops old answers from coming back, and gives every clai
 - **It keeps two: the last final point and the last early one.** An early state may never become final. So an early point
   never makes a final one look old, and no link and no claim starts from it.
 - **`maxGapMs` limits how old the final one may be** when a link starts from it. Beyond that, a second source must confirm the new
-  point: an admin, or another log the source names. Signers who were removed long ago can still sign (§8).
+  point: an admin, or another log the source names. Signers who were removed long ago can still sign ([attacks](PROVEN_LOGS_REVIEW.md)).
 
 ### 4.5 Answer
 
@@ -302,36 +315,18 @@ About 12,300 lines go, and their tests. The new code is perhaps 3,500 with the t
 
 ## 8. Attacks and answers
 
-| Attack | Answer | What remains |
-|---|---|---|
-| Signers sign a false state | Ask for `valid` too | With `valid: 'none'` the reader believes them. The value says so |
-| Signers show two histories | Two headers with one height are proof. Anyone puts both into the reader's log; the kernel stops that source until an admin acts | What was believed before |
-| An old, true answer is shown again | Not older than the held point; `maxAgeMs`; `once` | A reader who was away sees age, not that news is missing |
-| A header dated far ahead, to shut out the true ones after it | Refused beyond 60 s after the reader's clock; final and early held apart | A minute |
-| One receipt, two evidences, used twice | `used` names the path, not the bytes of the evidence | |
-| Old signers' keys are stolen and used to write a new past | Start from the held point, not from genesis | A newcomer with only genesis. Links should carry a recent point |
-| k members collude, or an admin admits devices of their own | Name the keys, or count people and not devices | k people who lie together |
-| Nobody watched, so a false claim stood | A source with `stood` names who watches; the guard warns when a claim got no "checked" from any of them | A lazy watcher |
-| A break in a proof system | It is a registry entry: an admin switches it off, or it is sealed off in advance by date. Agreement is still needed, so the attacker must own the signers too | Points already believed are listed as resting on it |
-| The same for a large sum | `all: [proof, stood]`, or two unrelated systems | Slower |
-| The source upgrades its rules or programs to something bad | `rules` and `programs` are pinned. A new one is refused until the reader adds it | The source stops until someone acts. Give notice first, as vaults do |
-| A path that shows neighbours | Salted entries | Tree height shows size; headers show times and counts |
-| Hiding which log it was | The header's signatures would have to be inside a hiding proof: 76 s for one today | Not offered |
-| **Removed signers write a second history** from the point a reader last held, with signers of their own, dated today. `maxAgeMs` sees nothing | `maxGapMs` (§4.4). A change of signers is pushed to known readers at once. When the true header for that height arrives, the two are proof | A reader who was away for less than that and hears only from them |
-| A removed device goes on signing early headers | Early signers are a role, looked up in the last final state | Until the removal is final and seen, at most `maxAgeMs` |
-| A removed member shows an old root | `maxAgeMs`; early headers; the reader never goes back to an older one | A removal nobody told the reader about, for that age |
-| A flood of heavy evidence | Metered by the author's quota; limits on steps and bytes; the cheap checks come first | |
-| A reads B, B reads A, and each vouches for the other | A proof about B shows that B kept its own policy, not that B's sources were right | A reader takes on the policies of what it reads |
-| The source withholds the tree nodes for a path | Signers only sign states they hold; members keep nodes; vaults have requests and a way out | Outsiders can be refused |
-| Trust is withdrawn while answers are in use | Removing a source ends new answers and everything followed live (roles) at once. Values already used stay | Undo is the app's own business |
+They are a table of their own, with what remains after each answer: [Attacks, and what reviews found](PROVEN_LOGS_REVIEW.md). The largest:
+- **Whoever signs can lie together.** With `valid: 'none'` the reader believes them. Every value says what it rests on.
+- **Removed signers can write a second history** for a reader who was away. `maxGapMs` limits for how long.
+- **An owner who can recover a log can also give up what a stranger relied on.** A shop trusts the page's owner then, not only its host.
 
 ## 9. Stages (only 5 and 6 need proofs)
 
 | Stage | What | Gain | Meets |
 |---|---|---|---|
 | 0 | Delete the ledger's `CertifiedExport` stack, then continuation chains | About 2,100 lines | `disputes` and `consensus` edit the same files and specs |
-| 1 | The state tree, for pages and for the ledger: first as a library with measurements, then in checkpoints; `stateBefore` is its root. Checkpoint formats v3 and v4 go | Lazy opening, small checkpoints, paths, cheaper payments | `sequence-format` (0.4.0) comes first. The feasibility study: the node layout |
-| 2 | One header and links for both lanes, `early` included. The finality certificate goes. Paths as evidence in Namlu | Evidence in KB, not MB; permissions for Namlu | `sequence-format`, `answers`: the four needs in its document end here |
+| 1 | The state tree, one Rust crate for pages, ledger and proofs: first by itself with measurements, then in checkpoints; `stateBefore` is its root. Checkpoint formats v3 and v4 go | Lazy opening, small checkpoints, paths, cheaper payments | `sequence-format` (0.4.0) comes first. The feasibility study: the node layout |
+| 2 | One chain of headers a log, links, recovery, `early`. The finality certificate goes. Paths as evidence in Namlu | Evidence in KB, not MB; permissions for Namlu | `sequence-format`, `answers`: the four needs in its document end here |
 | 3 | `source` and `answer` in the kernel, on pages and in Namlu, with `signed`, `rerun`, `own` | Roles, releases, friends' numbers and receipts work one way. The old parts go in the same step: observations with `verified-poll` and the RISC Zero guest, tracks with releases, Home roles | `answers`: ship as it is, but do not extend its evidence format |
 | 4 | The ledger's imports become answers, vault terms name a source, posts become `stood` | One certificate format | `disputes`: finish spec 07 first. Its `Claim`, steps and findings are kept |
 | 5 | `proof` for the ledger, then for admission | Payouts without a wait | The feasibility study. `disputes` already has a place for a proven finding |
