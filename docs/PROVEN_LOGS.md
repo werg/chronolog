@@ -109,7 +109,8 @@ authority time, hash of the ids, and an optional state root (`stateBefore`) with
 - **Signers who cannot read the domain**, such as a blind host, sign the ids and no root. Then the
   root must name that header in `at`, and the reader must ask for *valid* evidence as well.
 - **Early**: a header marked `early`, signed by keys the source names (a Home's owner, release keys),
-  about a state that is not final. Later ones replace it. It is one person's word, and shows up as that.
+  about a state that is not final. It is one person's word, and shows up as that. It never moves the final line,
+  and it may take a right away but not give one, unless the reader asked for `early` ([§4](LOGS_AND_POSTGRES.md#4-freshness)).
 
 **Which signers?** The reader starts from a point it already believes, or from genesis. For every change
 of signers since then, the evidence has a *link*: a header by the old signers, and the path in the
@@ -254,7 +255,7 @@ About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the t
 - *Key delivery* moves secrets. *Key certificates* are Namlu's word about a person, not a log's state.
 - *Derivations and process proofs* are about one computation without a log. They may share the proof verifiers.
 - *Effects on the outside world* wait for the log's own finality. They can cite an answer.
-- *Following a log you may read* (Namlu's tables, a page's peers) is replication. It needs no evidence.
+- *Following a log you may read* (Namlu's tables, peers) is replication. It needs no evidence.
 
 ## 7. What no evidence can do
 
@@ -297,6 +298,7 @@ About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the t
 | Signers sign a false state | Ask for `valid` too | With `valid: 'none'` the reader believes them. The value says so |
 | Signers show two histories | Two headers with one height are proof. Anyone puts both into the reader's log; the kernel stops that source until an admin acts | What was believed before |
 | An old, true answer is shown again | Not older than the held point; `maxAgeMs`; `once` | A reader who was away sees age, not that news is missing |
+| A header dated far ahead, to shut out the true ones after it | Refused beyond 60 s after the reader's clock; final and early held apart | A minute |
 | One receipt, two evidences, used twice | `used` names the path, not the bytes of the evidence | |
 | Old signers' keys are stolen and used to write a new past | Start from the held point, not from genesis | A newcomer with only genesis. Links should carry a recent point |
 | k members collude, or an admin admits devices of their own | Name the keys, or count people and not devices | k people who lie together |
@@ -313,9 +315,7 @@ About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the t
 | The source withholds the tree nodes for a path | Signers only sign states they hold; members keep nodes; vaults have requests and a way out | Outsiders can be refused |
 | Trust is withdrawn while answers are in use | Removing a source ends new answers and everything followed live (roles) at once. Values already used stay | Undo is the app's own business |
 
-## 9. Stages
-
-Each is useful by itself. Only stages 5 and 6 need proofs.
+## 9. Stages (only 5 and 6 need proofs)
 
 | Stage | What | Gain | Meets |
 |---|---|---|---|
@@ -327,8 +327,8 @@ Each is useful by itself. Only stages 5 and 6 need proofs.
 | 5 | `proof` for the ledger, then for admission | Payouts without a wait | The feasibility study. `disputes` already has a place for a proven finding |
 | 6 | Answers that hide the value or the person | "At least N", "some member", once | A hiding proof system |
 
-**Settle early, since stored roots are costly to change:** the node layout, salts and hash (STATE_TREE.md); that
-`at` and `authority` are *in* the root; the claim, with (input, root after) steps; a format name on each.
+**Settle early:** the node layout, salts and hash (STATE_TREE.md); that `at` and `authority` are *in* the root; the
+claim, with (input, root after) steps; a format name on each.
 **Tracks need care:** a page can hold a `track` rule from its creation. The relation stays until it is known that
 no live page has one.
 

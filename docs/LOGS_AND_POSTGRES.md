@@ -63,13 +63,23 @@ groups, each one's grants, delegations from other logs and their age, role defin
 bans and expiry. Showing all that would take a dozen paths and reveal much of the group. So the kernel writes the outcome
 as a map of its own, next to the registers:
 
-`can/<key id>/<target>/<capability>` → until when. `can/<key id>/role` → the page role.
+`can/<key id>/<target>/<capability>` → the ways this key has it, each with its end. `can/<key id>/role` → the same for
+the page role.
 
 - One permission is one path. A removed key has no entry. `can/@anyone` holds what everybody may do.
 - It is computed by the same rules that admit facts, so it can never say more than the kernel allows.
 - It has an entry for every known key, also those a delegation brings, so up to 100,000. Only keys whose rights changed are
   written again. What that costs has to be measured.
-- An expiry shows as the time in the entry. It is compared with the time of the *use*, not of the header.
+- **Until when.** Each way has its own end: the earliest of the expiries along it (a group membership, then the
+  group's grant). The right holds at the time of *use* if any way does, so an entry runs out without anyone writing.
+- **From when.** A root for time T holds only facts dated up to T. A grant dated later is not in it, and a grant has no start
+  of its own today. A changed role definition counts from the root whose T includes it, and the kernel then rewrites every
+  entry of that role. If grants ever get a start, each way gets a `from` beside its end, and a reader that does not know it
+  must refuse the entry. So `can` answers "at the time of this root", never "last week": ask for an older root.
+- **Rights that come from another log** end when that log's last word grows too old (`maxStalenessMs`). Written into every
+  entry, that end would have to be rewritten up to 100,000 times whenever the source speaks. So such a way names its
+  delegation, and the end stands once, in `word/<alias>`. It takes two paths, and it also runs out by itself. A delegation
+  without `maxStalenessMs` never does. A reader can ask for a limit of its own on `word/<alias>`.
 - **The authority domain is not secret from the log's own service**, which needs it to check writes. So its salts protect
   against Namlu and other readers, and the service gets the salt key. In a private log the app's domains
   stay closed to the service, as now.
@@ -83,8 +93,8 @@ These are two levels, and an app should say which one it needs.
 **(b) Some member with role R, unnamed.** The obvious way is a signature inside a hiding proof: 76 to 93 s and about 1.4 MB
 for one ML-DSA signature, measured. There is a cheaper way:
 
-1. Each person picks a secret, once. A fact signed by their device puts its hash into the authority state, under
-   `unnamed/<role>`. The kernel keeps one per account and removes it when the role ends.
+1. Each person's device makes a secret, once: 32 random bytes. A fact signed by the device puts its hash into the authority
+   state, under `unnamed/<role>`. The kernel keeps one per account and removes it when the role ends.
 2. To answer, they prove: "I know a secret whose hash is in this map under this root". That is a path and one
    more hash, so no signature is inside. It falls in the class of 1 to 11 s above.
 3. The log's signers sign the header in the open, as always.
@@ -93,28 +103,63 @@ for one ML-DSA signature, measured. There is a cheaper way:
 twice; the tag takes that place. Tags for two purposes cannot be linked. The tag must come from a secret like this one.
 It cannot come from a signature, because one key can make many valid signatures of the same words.
 
+**The secret must be random and long.** Its hash is open to all members and the service. A secret that somebody chose, or that
+follows from a name, a password or a public key, can be guessed and compared with the hash. Whoever has it can also work out
+*every tag that person ever used*. So no person types or sees it, and the interface takes none from outside.
+
+**A second or restored device.** The secret travels in the person's keyring, like their other keys. All their devices then have
+the same one and make the same tag, so nobody votes twice. A person restored from the keyring gets the old secret back.
+If it is lost for good, they register a new one, which replaces the old hash. Then:
+- In questions already open they have no vote any more, even if they had not voted. Their new hash is not under the root the
+  question fixed, and it must not be, because nobody can tell whether they had voted.
+- They take part in every question that fixes a later root.
+- After a theft the same step shuts the thief out of later questions, not of open ones.
+
 | What remains | Why, and what to do |
 |---|---|
 | **Namlu knows who handed it in** | A signed-in person's answer carries their name in Postgres. The app's worker or a guest has to hand it in. Address and time can still give someone away |
 | A small group | One of three is a guess of one in three. Show the size of the map to the person first |
-| A second secret means a second vote | The question fixes one point for everybody. Secrets added later are not under that root |
+| A second secret would be a second vote | The question fixes one point for everybody, before it opens. Secrets added later are not under that root |
 | Nobody can be held to account | That is the purpose. Do not use it where someone must be |
 | The other members and the service see who registered a secret | But not which tag is whose |
 
 ## 4. Freshness
 
-Someone removed yesterday can still show yesterday's root. **No proof can say that nothing newer exists.** Four
-things together close the gap to a time the app chooses:
+Someone removed yesterday can still show yesterday's root. **No proof can say that nothing newer exists.** These rules
+close the gap to a time the app chooses.
 
-1. **`p_max_age` is required for permissions**, as it is for results. It is compared with the time the log's
-   signers signed, not the time of the evidence. An hour is a sensible start; for money, minutes.
-2. **The signers restate.** In a quiet log they sign the same root with a new time (a batch without facts, or a close).
-   Without a signer online, answers grow too old, and the app sees "too old" and not a wrong yes.
-3. **Early headers for removals.** Final state is about ten minutes behind. A question about permissions may
-   accept a header by the log's owners about state that is not final yet.
-4. **Namlu never goes back.** It keeps the newest header it has seen of each log and refuses older ones for permissions.
-   Whoever removes a member has their device hand Namlu the new header at once, about 5 KB. From then on
-   the old root is dead there, whatever its age.
+**How old.** `p_max_age` is required for permissions, as it is for results. It is compared with the time the log's signers signed.
+An hour is a sensible start; for money, minutes. In a quiet log the signers sign the same root again with a new time. If none
+is online, answers grow too old, and the app sees "too old", not a wrong yes.
+
+**How new.** A header dated more than 60 seconds after the reader's own clock is refused and not kept, whoever signed it. The log's
+service already does this with batches and statements (`maxFutureSkewMs`). Namlu's clock is that of its checking worker. In a
+log the clock is the time of the fact that carries the answer. So a signer with a fast clock, or a bad one, can put others off
+by a minute at most.
+
+**Two lines, held apart.** Final and early headers do not form one sequence, so Namlu never compares them by time alone.
+
+| | Final | Early |
+|---|---|---|
+| Signed by | The log's own signers, enough of them | One of the keys the question names |
+| Kept | The newest for each log. An older one is refused, so Namlu never goes back. Two for one place in the log stop it (PROVEN_LOGS.md §8) | The newest for each key. It replaces only that key's own, and never moves the final line |
+| Ends | When a newer final one comes | When a final one comes whose time is not before its own: by then the log has decided every fact up to there. At `p_max_age` in any case |
+
+**An early header may take a right away and never give one.** Final state is about ten minutes behind, which is too slow for a removal.
+1. The device of whoever removes a member hands Namlu the early header *and the path that shows the right gone* for that key. About
+   7 KB. A header alone does nothing.
+2. Namlu notes it for that key only. From then on a final root that still shows the right does not help. Nobody else has to
+   show anything new.
+3. When the final line passes that time, the note ends, and the final state counts again. If the log refused the removal, the right
+   is back. That is correct: the log decides, not the one who signed early.
+
+So the worst a named key can do with a wrong early header is a wrong *no* for people it points at, for as long as it goes on
+signing. The app ends that by asking a new question without this key. It can never make a wrong *yes*. **Only an app that
+asks for `early` outright** takes a right from one, and then one key's word is enough, in both directions. Tendriller's Homes work like
+that now, with the creator's key.
+
+An answer without a name (§3b) shows no key, so a note about a key cannot stop it. There the removal counts from the next final header,
+or the app fixes an early root for everybody.
 
 What remains: signers who help the removed person, and a removal nobody told Namlu about, for at most `p_max_age`. If a
 right must end on the second, the log itself has to decide the action, not Postgres.
@@ -142,7 +187,8 @@ others. So: put the few rows that others must believe into such a log, and leave
 ## 6. What to build, in order
 
 1. With the tree: `can`, and outcomes in `history` as small maps, so that one field can be shown alone.
-2. In Namlu: evidence of a header and paths beside today's form; the questions `value` and `permission`; the newest header per log.
+2. In Namlu: evidence of a header and paths beside today's form; the questions `value` and `permission`; the newest final
+   header per log, and early removals.
 3. Signed statements by Namlu, when the first log needs one.
 4. `unnamed` and tags, when there is a hiding proof for this tree's hash. The entry in the authority state is cheap and could
    be made earlier, but nobody should be asked for a secret that has no use yet.
