@@ -1,4 +1,4 @@
-import { perfCount, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, perfCount, sha256Sync } from '@chronolog/canonical'
 import { mldsa65ForgetSeed, mldsa65KeyExpansions, mldsa65PublicKey, mldsa65Sign, mldsa65Traps, mldsa65Verify, mldsa65VerifyMu } from './mldsa65.js'
 export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa65.js'
 
@@ -205,18 +205,58 @@ export async function signDomain(domain: ProtocolDomain, payload: Uint8Array, pr
   return signMLDSA65(privateKey, signingDomainBytes(domain, payload))
 }
 
-// Fixed-size digest cache keys keep large PQ keys/signatures from multiplying cache memory.
 const VERIFY_MEMO_ENTRIES = 4096
-/** How many signature verdicts the memo keeps: receipts taken beyond this many are forgotten again. */
+/** How many signature verdicts the memo keeps, and how many receipts: those taken beyond this many are forgotten again. */
 export const MLDSA65_VERIFY_MEMO_ENTRIES = VERIFY_MEMO_ENTRIES
-const verifyMemo = new Map<string, boolean>()
-function memoKey(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): string {
-  const digest = sha256Sync(concatBytes(publicKey, signature, sha256Sync(message)))
-  let out = ''
-  for (const byte of digest) out += byte.toString(16).padStart(2, '0')
-  return out
+/** What a verdict was given for, in copies of its own: a caller may write to its buffers afterwards. */
+interface Verdict {
+  readonly publicKey: Uint8Array
+  readonly signature: Uint8Array
+  /** The message, or its SHA-256 when it is longer than `MESSAGE_KEPT_BYTES`; the length tells the two apart. */
+  readonly message: Uint8Array
+  readonly messageLength: number
+  readonly ok: boolean
 }
-export function clearMLDSA65Memo(): void { verifyMemo.clear() }
+const MESSAGE_KEPT_BYTES = 1024
+/**
+ * Verdicts by the first 48 bytes of the signature (FIPS 204's commitment hash), the oldest first. They only
+ * find an entry: it answers for nothing until key, message and signature were all compared. So a
+ * signature made to share them costs a verification, and never gets another's verdict.
+ */
+const verifyMemo = new Map<string, Verdict>()
+/** Receipts taken and not used yet (`acceptMLDSA65Receipts`). */
+const taken = new Set<string>()
+/** One copy of each signer's key, by its first 32 bytes: few keys sign many messages. */
+const memoKeys = new Map<string, Uint8Array>()
+
+const head = (bytes: Uint8Array, length: number): string => String.fromCharCode(...bytes.subarray(0, length))
+function ownKey(publicKey: Uint8Array): Uint8Array {
+  const at = head(publicKey, 32), held = memoKeys.get(at)
+  if (held !== undefined && equalBytes(held, publicKey)) return held
+  const copy = new Uint8Array(publicKey)
+  if (memoKeys.size >= 1024) memoKeys.clear()
+  memoKeys.set(at, copy)
+  return copy
+}
+/** Whether `v` was given for exactly these bytes. */
+function judged(v: Verdict, publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
+  return v.messageLength === message.length && equalBytes(v.signature, signature) && equalBytes(v.publicKey, publicKey) &&
+    equalBytes(v.message, message.length > MESSAGE_KEPT_BYTES ? sha256Sync(message) : message)
+}
+function remember(at: string, publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array, ok: boolean): void {
+  // A refused one does not take the place of an accepted one: a forgery could be made to push it out
+  if (!ok && verifyMemo.get(at)?.ok === true) return
+  verifyMemo.delete(at)
+  verifyMemo.set(at, {
+    publicKey: ownKey(publicKey), signature: new Uint8Array(signature), messageLength: message.length, ok,
+    message: message.length > MESSAGE_KEPT_BYTES ? sha256Sync(message) : new Uint8Array(message),
+  })
+  if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
+}
+/** A signature's name between tiers: a digest of all three (hashed only where receipts are in use). */
+const receiptOf = (publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): string =>
+  bytesToHex(sha256Sync(concatBytes(publicKey, signature, sha256Sync(message))))
+export function clearMLDSA65Memo(): void { verifyMemo.clear(); taken.clear(); memoKeys.clear() }
 
 let receipts: string[] | null = null
 /**
@@ -243,26 +283,35 @@ export function collectMLDSA65Receipts<T>(fn: () => T): { readonly value: T; rea
  * them forge any signature. Malformed receipts are ignored.
  */
 export function acceptMLDSA65Receipts(list: readonly string[]): number {
-  let taken = 0
+  let count = 0
   for (const r of list.slice(0, VERIFY_MEMO_ENTRIES)) {
     if (!/^[0-9a-f]{64}$/u.test(r)) continue
-    verifyMemo.delete(r); verifyMemo.set(r, true)
-    taken += 1
+    taken.delete(r); taken.add(r)
+    count += 1
   }
-  while (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
-  return taken
+  while (taken.size > VERIFY_MEMO_ENTRIES) taken.delete(taken.keys().next().value!)
+  return count
 }
 
 /** The one deterministic signature acceptance rule used by every host, reducer and replica. */
 export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, signature: Uint8Array): boolean {
   if (publicKey.length !== MLDSA65_PUBLIC_KEY_BYTES || signature.length !== MLDSA65_SIGNATURE_BYTES) return false
-  const key = memoKey(publicKey, message, signature)
-  const known = verifyMemo.get(key)
-  if (known !== undefined) {
-    verifyMemo.delete(key); verifyMemo.set(key, known)
+  const at = head(signature, 48)
+  const known = verifyMemo.get(at)
+  if (known !== undefined && judged(known, publicKey, message, signature)) {
+    verifyMemo.delete(at); verifyMemo.set(at, known)
     countMLDSA65('memo', message, 0)
-    if (known) receipts?.push(key)
-    return known
+    if (known.ok) receipts?.push(receiptOf(publicKey, message, signature))
+    return known.ok
+  }
+  if (taken.size > 0) {
+    const receipt = receiptOf(publicKey, message, signature)
+    if (taken.delete(receipt)) {
+      remember(at, publicKey, message, signature, true)
+      countMLDSA65('memo', message, 0)
+      receipts?.push(receipt)
+      return true
+    }
   }
   const start = perfNow()
   const before = mldsa65KeyExpansions()
@@ -272,9 +321,8 @@ export function verifyMLDSA65Sync(publicKey: Uint8Array, message: Uint8Array, si
   countMLDSA65('verify', message, start)
   // A trap refuses (fail closed) but says nothing about the signature: not remembered
   if (mldsa65Traps() !== trapsBefore) return false
-  if (ok) receipts?.push(key)
-  verifyMemo.set(key, ok)
-  if (verifyMemo.size > VERIFY_MEMO_ENTRIES) verifyMemo.delete(verifyMemo.keys().next().value!)
+  if (ok) receipts?.push(receiptOf(publicKey, message, signature))
+  remember(at, publicKey, message, signature, ok)
   return ok
 }
 /**

@@ -1,5 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js'
+import { perfCounters, sha256Sync } from '@chronolog/canonical'
+import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from './primitives.js'
 import {
   DOMAINS, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, SIGNING_CONTEXT,
   generateSigningKeyPair, exportSigningPrivateKey, signingDomainBytes,
@@ -99,5 +101,82 @@ describe('ML-DSA-65 protocol signatures', () => {
     await expect(signMLDSA65(pair.privateKey, utf8('after erase'))).rejects.toMatchObject({ code: 'INVALID_KEY' })
     await expect(importSigningPrivateKey(new Uint8Array(31))).rejects.toThrow('32 bytes')
     await expect(importSigningPublicKey(new Uint8Array(32))).rejects.toThrow('1952 bytes')
+  })
+
+  it('gives a remembered verdict only for the same key, message and signature, though the first 48 bytes agree', async () => {
+    const pair = await generateSigningKeyPair(), other = await generateSigningKeyPair()
+    const checks = () => perfCounters()['mldsa65.verify'] ?? 0
+    const run = (key: Uint8Array, msg: Uint8Array, sig: Uint8Array) => { const before = checks(); return [verifyMLDSA65Sync(key, msg, sig), checks() - before] }
+    for (const message of [utf8('short'), new Uint8Array(5000).fill(7)]) {
+      clearMLDSA65Memo()
+      const key = Uint8Array.from(pair.publicKeyBytes), signature = await signMLDSA65(pair.privateKey, message)
+      expect(run(key, message, signature)).toEqual([true, 1])
+      expect(run(key, message, signature)).toEqual([true, 0])
+      const tail = signature.slice(); tail[3308]! ^= 1
+      const early = signature.slice(); early[48]! ^= 1
+      const altered = message.slice(); altered[altered.length - 1]! ^= 1
+      const nearKey = key.slice(); nearKey[1951]! ^= 1
+      const near: readonly [Uint8Array, Uint8Array, Uint8Array][] = [
+        [key, message, tail], [key, message, early], [key, altered, signature], [key, message.slice(1), signature], [key, sha256Sync(message), signature],
+        [other.publicKeyBytes, message, signature], [nearKey, message, signature],
+      ]
+      for (const [k, m, s] of near) {
+        expect(run(k, m, s)).toEqual([false, 1])
+        // Nor does the refusal push the accepted one out, or answer for it
+        expect(run(key, message, signature)).toEqual([true, 0])
+      }
+      // Refused first: the honest signature is checked for itself, and then remembered
+      clearMLDSA65Memo()
+      expect(run(key, message, tail)).toEqual([false, 1])
+      expect(run(key, message, tail)).toEqual([false, 0])
+      expect(run(key, message, signature)).toEqual([true, 1])
+      expect(run(key, message, signature)).toEqual([true, 0])
+    }
+  })
+
+  it('remembers what it checked, not the buffers it was given', async () => {
+    clearMLDSA65Memo()
+    const pair = await generateSigningKeyPair(), good = utf8('pay 1'), bad = utf8('pay 9')
+    // Buffers: their `slice` is a view
+    const key = Buffer.from(pair.publicKeyBytes), message = Buffer.from(good), signature = Buffer.from(await signMLDSA65(pair.privateKey, good))
+    const kept = [Uint8Array.from(key), Uint8Array.from(signature)] as const
+    expect(verifyMLDSA65Sync(key, message, signature)).toBe(true)
+    message.set(bad)
+    expect(verifyMLDSA65Sync(key, message, signature)).toBe(false)
+    signature[3000]! ^= 1
+    expect(verifyMLDSA65Sync(key, good, signature)).toBe(false)
+    key[1000]! ^= 1
+    expect(verifyMLDSA65Sync(key, good, kept[1])).toBe(false)
+    expect(verifyMLDSA65Sync(kept[0], good, kept[1])).toBe(true)
+  })
+
+  it('takes a receipt for exactly the signature it names, and once taken remembers it like one it checked', async () => {
+    clearMLDSA65Memo()
+    const pair = await generateSigningKeyPair(), message = utf8('receipt'), signature = await signMLDSA65(pair.privateKey, message)
+    const tail = signature.slice(); tail[3308]! ^= 1
+    const checks = () => perfCounters()['mldsa65.verify'] ?? 0
+    const collect = () => collectMLDSA65Receipts(() => [verifyMLDSA65Sync(pair.publicKeyBytes, message, tail), verifyMLDSA65Sync(pair.publicKeyBytes, message, signature)])
+    const first = collect()
+    expect([first.value, first.receipts.length]).toEqual([[false, true], 1])
+    // From the memo it is the same receipt
+    expect(collect().receipts).toEqual(first.receipts)
+    clearMLDSA65Memo()
+    expect(acceptMLDSA65Receipts([...first.receipts, 'no receipt'])).toBe(1)
+    const before = checks()
+    expect(verifyMLDSA65Sync(pair.publicKeyBytes, message, tail)).toBe(false)
+    expect(verifyMLDSA65Sync(pair.publicKeyBytes, utf8('another'), signature)).toBe(false)
+    expect(checks() - before).toBe(2)
+    for (let i = 0; i < 2; i++) expect(verifyMLDSA65Sync(pair.publicKeyBytes, message, signature)).toBe(true)
+    expect(checks() - before).toBe(2)
+    expect(collect().receipts).toEqual(first.receipts)
+  })
+
+  it('hashes nothing to find a short message’s verdict again', async () => {
+    clearMLDSA65Memo()
+    const pair = await generateSigningKeyPair(), message = utf8('payment'), signature = await signMLDSA65(pair.privateKey, message)
+    expect(verifyMLDSA65Sync(pair.publicKeyBytes, message, signature)).toBe(true)
+    const before = perfCounters()['sha256Sync'] ?? 0
+    for (let i = 0; i < 10; i++) expect(verifyMLDSA65Sync(pair.publicKeyBytes, message, signature)).toBe(true)
+    expect((perfCounters()['sha256Sync'] ?? 0) - before).toBe(0)
   })
 })

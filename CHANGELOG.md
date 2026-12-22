@@ -26,6 +26,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **Passing on a signer's statement no longer rereads all of them.** Each time a statement came, a device hashed every anchor statement of the domain again for every linked peer. It now hashes a statement once, when it takes it, and each link looks only at those taken since its last push.
 
+- **Checking a known signature again hashes nothing.** Each look-up of a remembered verdict hashed key, signature and message (over 5 KB). It is now found by the signature's first 48 bytes and compared byte for byte. In return the memo keeps the signatures themselves: 14 to 18 MB when full (4,096), where it kept digests.
+
 - **Older checkpoints are no longer read.** Only `chronolog-checkpoint/v4` is. A device drops a stored start of any other format and reads the domain from the beginning. In a domain that seals author times, a checkpoint that does not name the settled facts a signer may still list (`settled`) is refused, and `staleCheckpointBases()` is gone. `publishCheckpoint()` fails when the service refuses the authority's checkpoint, instead of skipping it.
 
 ### On-log modules
