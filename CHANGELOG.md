@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.3.3] - 2026-12-22
+
+### Outer shell
+
 - **A small write to an object store is one put.** A log kept in R2 or S3 wrote three objects per commit, and three more when the commit held content. The manifest now carries the newest changes itself, small content included, and folds them into packs when 64 KiB have gathered; it also lists what commits retired, so no garbage record is written. A commit that changes nothing writes nothing, and sweeping a log with no garbage costs two reads instead of two listings. `ObjectLogStoreOptions.tailBytes` sets the size; `casPackThreshold` and `OBJECT_STORE_CAS_PACK_THRESHOLD` are gone. A host older than this version cannot read a manifest that carries changes: when hosts of both versions serve one bucket, deploy with `tailBytes: 0` first.
 
 - **A device whose signal stream is blocked asks less often.** After about two minutes of failures the wait between attempts grows from 4 seconds to a minute.
