@@ -7459,11 +7459,10 @@ export class LogSession {
     }
   }
 
-  /** Whether this device signs anchor statements, or batches as a sequencer, for any domain of the log now. */
+  /** Whether this device signs anchor statements (a replaced signer until it closed its segment), or batches as a sequencer, for any domain of the log now. */
   get signsAnchors(): boolean {
     for (const domain of [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]) {
-      const policy = this.#settlement(domain)
-      if (policy !== null && this.#signsFor(domain, policy)) return true
+      if (this.#signingPolicy(domain, this.#anchors.get(domain)?.tip(this.identity.publicKeyHex)?.atMs) !== null) return true
       if (this.#sequences(domain) !== null) return true
     }
     return false
@@ -7514,23 +7513,30 @@ export class LogSession {
       return signed
     }
     const domains = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()]
-    // The latest held fact (any domain) whose window has passed: every domain this device signs is
-    // sealed past it, so an application domain's cut is not held back by a quiet authority domain
+    const me = this.identity.publicKeyHex
+    const duties = domains.flatMap(domain => {
+      const signing = this.#signingPolicy(domain, this.#anchorBook(domain).tip(me)?.atMs)
+      return signing === null ? [] : [{ domain, signing }]
+    })
+    // Every domain this device signs is sealed past the held facts (any domain) whose window has
+    // passed, so an application domain's cut is not held back by a quiet authority domain: per
+    // window of a signed domain, the latest fact that window has passed too. A newer one it has not
+    // passed must not hide it, or writes that never pause that long would never be sealed
     const nowMs = this.#now()
-    let closeThrough = Number.NEGATIVE_INFINITY
-    for (const domain of domains) {
+    const closing = [...new Set(duties.map(d => d.signing.policy.slackMs))].map(slackMs => ({ slackMs, through: Number.NEGATIVE_INFINITY }))
+    if (closing.length > 0) for (const domain of domains) {
       // A batch settles a fact only once the authority is final past it: a lane's fact asks for that at once
       const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs
       if (slack === undefined) continue
       const facts = domain === AUTHORITY_DOMAIN ? this.#authorityView?.facts().values() ?? [] : this.#knownFacts.get(domain)?.values() ?? []
-      for (const f of facts) { const t = f.authorTime ?? 0; if (t + slack <= nowMs && t > closeThrough) closeThrough = t }
+      for (const f of facts) {
+        const t = f.authorTime ?? 0
+        for (const c of closing) if (t > c.through && t + Math.max(slack, c.slackMs) <= nowMs) c.through = t
+      }
     }
-    for (const domain of domains) {
+    for (const { domain, signing } of duties) {
       const book = this.#anchorBook(domain)
-      const me = this.identity.publicKeyHex
       const tip = book.tip(me)
-      const signing = this.#signingPolicy(domain, tip?.atMs)
-      if (signing === null) continue
       const { policy } = signing
       const now = this.#now()
       const atMs = Math.max(now, tip?.atMs ?? 0)
@@ -7562,7 +7568,8 @@ export class LogSession {
           consider(id, this.#aliases(domain, id), t)
         }
       }
-      if (Number.isFinite(closeThrough) && closeThrough + policy.slackMs <= now && (tip === undefined || tip.atMs < closeThrough + policy.slackMs)) needsClose = true
+      const closeThrough = closing.find(c => c.slackMs === policy.slackMs)!.through
+      if (Number.isFinite(closeThrough) && (tip === undefined || tip.atMs < closeThrough + policy.slackMs)) needsClose = true
       // A signer rotated away closes the segment it signed for, once its window ended
       if (signing.until + policy.slackMs <= now) needsClose = true
       if (held.length === 0 && !needsClose) continue
@@ -7600,7 +7607,7 @@ export class LogSession {
     const me = this.identity.publicKeyHex
     const now = this.#now()
     // Held fact times by domain, with that domain's window (a closing statement seals every signed domain past them)
-    const times: { readonly t: number; readonly slack: number; readonly domain: string; readonly ids: readonly string[] }[] = []
+    const times: { readonly t: number; readonly slack: number; readonly domain: string; readonly ids: readonly string[] | null }[] = []
     for (const domain of domains) {
       const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs
       if (slack === undefined) continue
@@ -7609,20 +7616,24 @@ export class LogSession {
       for (const [id, f] of facts as Map<string, { readonly authorTime?: number | null }>) {
         const t = f.authorTime ?? 0
         if ((base && t <= base.throughMs) || this.#isFuture(domain, t)) continue
-        times.push({ t, slack, domain, ids: domain === AUTHORITY_DOMAIN ? [id] : this.#aliases(domain, id) })
+        // One past the guest limits is never listed, only closed over
+        times.push({ t, slack, domain, ids: this.#quotaRefused.has(id) ? null : domain === AUTHORITY_DOMAIN ? [id] : this.#aliases(domain, id) })
       }
     }
     let next = Number.POSITIVE_INFINITY
     for (const domain of domains) {
-      const policy = this.#settlement(domain)
-      if (policy === null || !this.#signsFor(domain, policy)) continue
       const book = this.#anchorBook(domain)
       const tip = book.tip(me)
+      const signing = this.#signingPolicy(domain, tip?.atMs)
+      if (signing === null) continue
+      const { policy, until } = signing
       const earliest = tip === undefined ? now : tip.atMs + policy.intervalMs
+      // A signer rotated away closes its segment
+      if (Number.isFinite(until)) next = Math.min(next, Math.max(earliest, until + policy.slackMs))
       for (const { t, slack, domain: of, ids } of times) {
         if (tip !== undefined && tip.atMs >= t + policy.slackMs) continue
         // Unlisted here: list it at the next interval. Unsealed: close past it once its window passed
-        if (of === domain && !book.listedBy(me, ids)) next = Math.min(next, earliest)
+        if (of === domain && ids !== null && !book.listedBy(me, ids)) next = Math.min(next, earliest)
         next = Math.min(next, Math.max(earliest, t + slack, t + policy.slackMs))
       }
     }

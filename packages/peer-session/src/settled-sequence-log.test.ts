@@ -106,6 +106,17 @@ describe('a domain its sequencer orders', () => {
     expect(new Set([a, w, q].map(s => s.finality('notes').sequence!.head)).size).toBe(1)
   }, 120_000)
 
+  it('settles while writes go on, however close together they come', async () => {
+    const { clock, a, q } = await sequencedLog()
+    // A write every quarter of the authority's window, and never a pause as long as it
+    for (let i = 0; i < 20; i++) {
+      clock.t += SLACK / 4
+      await write(a, String(i))
+      await settle(clock, 1, a, q)
+    }
+    expect(finalTexts(q).length).toBeGreaterThanOrEqual(15)
+  }, 120_000)
+
   it('refuses a fact dated before a closed window everywhere, with no new batch, and the others stay', async () => {
     const { clock, a, w, q } = await sequencedLog()
     await write(a, 'x')
