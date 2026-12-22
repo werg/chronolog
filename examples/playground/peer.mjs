@@ -50,6 +50,7 @@ async function exchange(facts) {
   }
 }
 
+/** @param {{ action?: string, input?: any }} message */
 async function handle({ action, input }) {
   switch (action) {
     case 'identity': return identity.publicKeyHex

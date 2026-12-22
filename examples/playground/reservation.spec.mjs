@@ -28,7 +28,7 @@ for (const bobFirst of [false, true]) for (const bobDeliversFirst of [false, tru
         await expect(card.locator('tbody tr').filter({ hasText: loser })).toContainText(policy === 'strict' ? 'already_reserved' : 'accepted')
         expect((await card.locator('.ids dd').allTextContents()).sort()).toEqual([...ids].sort())
       }
-      await expect(alice.locator('.root')).toHaveText(await bob.locator('.root').textContent())
+      await expect(alice.locator('.root')).toHaveText(/** @type {string} */ (await bob.locator('.root').textContent()))
     }
   })
 }
@@ -46,7 +46,7 @@ test('switch before delivery, break a timestamp tie, and reset both stores', asy
   await page.locator('#policy').selectOption('strict')
   await page.locator('#ba').click()
   await expect(page.getByRole('status')).toHaveText('Both replicas have the same state root.')
-  const winner = await alice.locator('.holder').textContent()
+  const winner = /** @type {string} */ (await alice.locator('.holder').textContent())
   expect(['Alice', 'Bob']).toContain(winner)
   for (const card of [alice, bob]) {
     await expect(card.locator('.holder')).toHaveText(winner)

@@ -22,7 +22,7 @@ try {
   await page.goto(url)
   const cards = page.locator('.peers article'), policy = page.locator('#policy')
   await cards.first().getByRole('button', { name: 'Reserve seat' }).waitFor()
-  await page.waitForFunction(() => !document.querySelector('#policy').disabled, null, { timeout: 60000 })
+  await page.waitForFunction(() => !/** @type {HTMLSelectElement} */ (document.querySelector('#policy')).disabled, null, { timeout: 60000 })
   await page.addStyleTag({ content: 'main {padding-top:12px} h1 {margin:12px 0;font-size:44px} .controls,.peers,details {margin:8px 0} header {padding-bottom:4px} #film-caption {position:fixed;bottom:0;left:0;right:0;background:#133a31;color:white;text-align:center;padding:15px 32px;font:600 22px/1.35 system-ui;z-index:5}' })
   const caption = async (text, action, seconds) => {
     transcript.push(text)
@@ -34,7 +34,7 @@ try {
     await setTimeout(550)
     if (action) {
       await action()
-      await page.waitForFunction(() => !document.querySelector('#policy').disabled)
+      await page.waitForFunction(() => !/** @type {HTMLSelectElement} */ (document.querySelector('#policy')).disabled)
     }
     await setTimeout(seconds * 1000)
   }
@@ -48,7 +48,7 @@ try {
   await caption('Alice holds the seat. Bob is on the waitlist. Both requests are accepted.', null, 6)
   await caption('Start a fresh run and give Bob the earlier author time to reverse the winner.', null, 5)
 } finally { await context.close(); await browser.close() }
-const raw = await page.video().path()
+const raw = await /** @type {import('@playwright/test').Video} */ (page.video()).path()
 // Trim the uncaptioned device boot by finding the first frame with the dark caption bar.
 const filters = 'crop=32:16:16:ih-24,blackdetect=d=0.1:pix_th=0.3:pic_th=0.98'
 const scan = spawnSync('ffmpeg', ['-i', raw, '-vf', filters, '-an', '-f', 'null', '-'], { encoding: 'utf8' })

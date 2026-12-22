@@ -2,6 +2,10 @@ import { admitAs, createLog, createLogIdentity, LogApplicationSession, LogServic
 import { seedStandardModules } from '@chronolog/peer-session/kernel'
 
 /** One shared log, one independent store per writer. Go offline before experimenting with delivery. */
+/**
+ * @param {{ topics: Record<string, { module: string, initialState?: unknown }>, imports?: Record<string, string>,
+ *   host?: LogService, finality?: Parameters<typeof createLog>[1]['finality'], now?: () => number }} options
+ */
 export async function openLocalLog({ topics, imports = {}, host = new LogService(), finality, now }, count = 2) {
   const identities = Array.from({ length: count }, () => createLogIdentity())
   const genesis = await createLog(host, {

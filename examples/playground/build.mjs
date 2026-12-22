@@ -29,12 +29,13 @@ for (const path of ['bench/ordered-replay.mjs', 'examples/local-log.mjs', 'examp
   await copyFile(join(root, path), target)
 }
 // Splitting keeps lazily imported builtins (such as binaryen, ~10 MB) in chunks the page never fetches.
+/** @type {import('esbuild').BuildOptions} */
 const options = { absWorkingDir: root, metafile: true, entryPoints: [join(import.meta.dirname, 'peer.mjs')], outdir: output,
   entryNames: '[name]', chunkNames: 'chunks/[name]-[hash]', outExtension: { '.js': '.mjs' }, splitting: true,
   bundle: true, platform: 'browser', format: 'esm', external: ['module'], minify: true }
 const server = process.argv.includes('--serve') ? await context(options) : null
 const { metafile } = server ? await server.rebuild() : await build(options)
-const notices = await bundledNpmNotices(root, Object.keys(metafile.inputs))
+const notices = await bundledNpmNotices(root, Object.keys(/** @type {import('esbuild').Metafile} */ (metafile).inputs))
 await copyFile(join(root, 'LICENSE'), join(output, 'LICENSE'))
 await writeFile(join(output, 'THIRD_PARTY_NOTICES.txt'), notices + '\nsqlite-vec v0.1.9 (MIT OR Apache-2.0)\n'
   + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT'), 'utf8')

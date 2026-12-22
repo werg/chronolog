@@ -2,8 +2,7 @@
  * Chronolog Architecture Walkthrough
  *
  * Exercises:
- *   1. 1-RTT boot + Datalog authority + Prolly-tree inclusion proof verification
- *      (with automatic ML-KEM-768 lockbox unwrapping on a private domain)
+ *   1. 1-RTT boot + Datalog authority, with automatic ML-KEM-768 lockbox unwrapping on a private domain
  *   2. Atomic `upgrade` command (rollback on failed `verify`, atomic commit on valid v2)
  *      + Deterministic fuel metering (`UsageVector`, `CostSchedule`, `SovereignFuelMeter`)
  *
@@ -25,7 +24,6 @@ import {
   sealGroupLockbox,
   signHostRequest,
   signFact,
-  verifyProllyProof,
   createLog,
 } from '@chronolog/peer-session'
 
@@ -99,9 +97,9 @@ const aliceSession = new LogSession({
     { domain: 'private', topic: 'notes', programHash: notesProgram.hash, initialState: [] },
   ],
 })
-aliceSession.setGroupKey(privateGroupId, 1, epoch1Key)
-aliceSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'hello world' }, authorTimeMs: 1_700_000_001_000 })
-aliceSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'classified-note' }, authorTimeMs: 1_700_000_002_000 })
+await aliceSession.setGroupKey(privateGroupId, 1, epoch1Key)
+await aliceSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'hello world' }, authorTimeMs: Date.now() })
+await aliceSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'classified-note' }, authorTimeMs: Date.now() })
 await aliceSession.syncWithHost()
 
 // Bob self-admits with a fresh host attestation + pre-sealed lockbox
@@ -128,7 +126,7 @@ const admitted = await bobFirstBoot.selfAdmit({
 })
 assert.equal(admitted.ok, true)
 
-// Returning 1-RTT boot: verifies Datalog authority via Prolly-tree inclusion proof & decrypts private notes
+// Returning 1-RTT boot: catches up Datalog authority & decrypts private notes
 const bobReturning = new LogSession({
   logId: genesis.logId,
   identity: bob,
@@ -144,13 +142,8 @@ const boot = await bobReturning.bootFromHost({
   authenticated: true,
   trustedClaimers: new Set([host.identity.publicKeyHex]),
 })
-assert.equal(boot.principalProofVerified, true)
-const proofCheck = verifyProllyProof(boot.response.authorityRoot, boot.response.principalProof, {
-  expectedKey: utf8(`can:${bob.publicKeyHex}:read:${genesis.logId}`),
-})
-assert.equal(proofCheck.valid, true)
-assert.equal(proofCheck.kind, 'inclusion')
-const bobPrivateNotes = bobReturning.getEngine('private').getTopicState('notes')
+assert.equal(boot.unwrappedLockboxCount, 1)
+const bobPrivateNotes = /** @type {{ text: string }[]} */ (bobReturning.getEngine('private').getTopicState('notes'))
 assert.deepEqual(bobPrivateNotes.map(n => n.text), ['classified-note'])
 
 // ---------------------------------------------------------------------------
@@ -194,12 +187,14 @@ const engine = new DomainFoldEngine({
   isDefaultDomain: true,
   topics: ['counter'],
   costSchedule: DEFAULT_COST_SCHEDULE,
+  logId: genesis.logId,
 })
 engine.registerProgram(counterV1)
 engine.registerProgram(counterV2Bad)
 engine.registerProgram(counterV2Good)
 engine.bindInitial('counter', v1Hash, { count: 4, version: 1 })
 
+/** @type {import('@chronolog/kernel').AuthorityOracle} */
 const allowAllOracle = {
   can: () => true,
   isSealed: () => false,
@@ -214,7 +209,7 @@ const badUpgrade = signFact(
   },
   alice.signingSeed,
 )
-const badUpgradeRes = engine.applyBatch({ facts: [badUpgrade], authorityPosition: 1, authority: allowAllOracle, statementTimeMs: 100, isSettled: true, height: 1 })
+const badUpgradeRes = await engine.applyBatch({ facts: [badUpgrade], authorityPosition: 1, authority: allowAllOracle, statementTimeMs: 100, isSettled: true, height: 1 })
 assert.equal(badUpgradeRes.outcomes[0].status, 'rejected')
 assert.equal(engine.getBinding('counter'), v1Hash)
 assert.deepEqual(engine.getTopicState('counter'), { count: 4, version: 1 })
@@ -227,7 +222,7 @@ const goodUpgrade = signFact(
   },
   alice.signingSeed,
 )
-const goodUpgradeRes = engine.applyBatch({ facts: [goodUpgrade], authorityPosition: 2, authority: allowAllOracle, statementTimeMs: 200, isSettled: true, height: 2 })
+const goodUpgradeRes = await engine.applyBatch({ facts: [goodUpgrade], authorityPosition: 2, authority: allowAllOracle, statementTimeMs: 200, isSettled: true, height: 2 })
 assert.equal(goodUpgradeRes.outcomes[0].status, 'accepted')
 assert.equal(engine.getBinding('counter'), v2GoodHash)
 assert.deepEqual(engine.getTopicState('counter'), { count: 40, version: 2 })
@@ -240,7 +235,7 @@ const oomFact = signFact(
   },
   alice.signingSeed,
 )
-const oomRes = engine.applyBatch({ facts: [oomFact], authorityPosition: 3, authority: allowAllOracle, statementTimeMs: 300, isSettled: true, height: 3 })
+const oomRes = await engine.applyBatch({ facts: [oomFact], authorityPosition: 3, authority: allowAllOracle, statementTimeMs: 300, isSettled: true, height: 3 })
 assert.equal(oomRes.outcomes[0].status, 'fuel_exhausted')
 assert.equal(oomRes.outcomes[0].totalFuel, 500)
 assert.deepEqual(engine.getTopicState('counter'), { count: 40, version: 2 })
@@ -249,8 +244,7 @@ console.log(
   JSON.stringify(
     {
       boot1Rtt: {
-        authorityRoot: boot.response.authorityRoot,
-        prollyProofKind: proofCheck.kind,
+        unwrappedLockboxes: boot.unwrappedLockboxCount,
         privateNotesDecrypted: bobPrivateNotes.map(n => n.text),
       },
       atomicUpgradeAndFuel: {
