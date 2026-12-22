@@ -172,7 +172,11 @@ fn votes_count_what_their_members_weigh() {
     assert!(!precommits(json!([3, 1, 1, 1]), &[1, 2]));
     assert!(precommits(json!([3, 1, 1, 1]), &[1, 2, 3]));
     assert!(precommits(json!([1, 1, 1, 1]), &[2, 3, 4]));
-    for weights in [json!([1, 1, 1]), json!([0, 1, 1, 1]), json!([9_007_199_254_740_991_u64, 1, 1, 1])] {
+    for weights in [
+        json!([1, 1, 1]),
+        json!([0, 1, 1, 1]),
+        json!([9_007_199_254_740_991_u64, 1, 1, 1]),
+    ] {
         let mut engine = Engine::new();
         let refused = engine.request(
             "recover",

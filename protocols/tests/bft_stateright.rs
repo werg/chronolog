@@ -397,7 +397,7 @@ fn committee_decides(size: u64, withheld: &[u64]) {
             .unwrap();
         assert!(!output.is_empty());
         let anchor = network.journals[node].0.anchor.clone().unwrap();
-        assert_eq!(anchor.precommits.len() as u64, decision_quorum(size as u64));
+        assert_eq!(anchor.precommits.len() as u64, decision_quorum(size));
         let recovered = open_with(
             size,
             node as u64 + 1,
