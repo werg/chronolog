@@ -1,3 +1,4 @@
+import * as effectIdentity from './log-effects.js'
 import { bytesToHex } from '@chronolog/canonical'
 import { seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -363,14 +364,17 @@ describe('the application session over a log service', () => {
     const store = new MemoryBytesStore()
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
     await app.sync()
-    const first = await app.write('notes', 'add', 'a')
-    const second = await app.write('notes', 'add', 'b')
+    const first = await app.write('notes', 'add', 'a', { operationId: 'add-a' })
+    const second = await app.write('notes', 'add', 'b', { operationId: 'add-b' })
     expect(await first.materialized()).toMatchObject({ outcome: 'accepted', rejectionCode: null })
     expect((await second.finalized()).outcome).toBe('accepted')
     const ids = await app.query<string[]>('notes', null)
     expect(ids).toHaveLength(2)
     expect(ids[0]).toMatch(/^[0-9a-f]{64}$/u)
     expect(ids[0]).not.toBe(ids[1])
+    // Whoever knows the request names the same effects without a session (`@chronolog/peer-session/effects`)
+    const named = (commandId: string) => effectIdentity.applicationEffectId({ logId: genesis.logId, topic: 'application', partition: 'public', author: owner.publicKeyHex, commandId }, 'notify')
+    expect([named('add-a'), named('add-b')]).toEqual(ids)
     await app.close()
     // Folded again on another device: the same effect ids
     const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

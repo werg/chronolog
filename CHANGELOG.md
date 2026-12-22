@@ -8,6 +8,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A replica with no service reads verified effect releases.** `readSessionEffects(session)` gives any `LogSession` the reading half of `createSessionEffects`: `release` and `releases`, from its own final prefix.
+
+- **Effect ids can be computed outside a program.** `@chronolog/peer-session/effects` exports `applicationEffectId` and `commandRequestKey`, the ids `ctx.effectId` gives, for a reader that holds the signed request and no session.
+
 ### On-log modules
 
 ## [0.3.1] - 2026-12-22

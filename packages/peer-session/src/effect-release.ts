@@ -17,6 +17,7 @@ import { EffectReleaseError, effectReleaseId, normalizeEffectOwner, normalizeEff
   normalizeEffectReleaseRecord, type EffectOwner, type EffectProgramConfig, type EffectReleaseRecord } from '../../protocol/src/effect-values.js'
 import { applicationCommand, defineCommand } from './definition.js'
 import type { LogApplicationSession, LogOperation } from './log-application.js'
+import type { LogSession } from './log-session.js'
 
 /**
  * Where a released effect's decision settled: the log's final prefix (`LogSession.queryFinal`: the
@@ -65,12 +66,16 @@ export type EffectReleasePage =
   | { readonly kind: 'final'; readonly releases: readonly VerifiedEffectRelease[]; readonly next: number; readonly more: boolean }
   | { readonly kind: 'pending' | 'unsupported'; readonly reason: string }
 
-/** Effects of a page log (`LogApplicationSession`): released from the log's final prefix. */
-export interface LogSessionEffects extends EffectSource {
+/** The verified releases of a log, read from its final prefix (`readSessionEffects`). */
+export interface LogEffectReader extends EffectSource {
   readonly topic: string
-  request(input: EffectReleaseRequest, options?: { readonly operationId?: string }): Promise<LogOperation>
   /** Releases recorded after sequence number `after` (0: from the first), at most `limit` (1..256, default 64). */
   releases(options?: { readonly after?: number; readonly limit?: number }): Promise<EffectReleasePage>
+}
+
+/** Effects of a page log (`LogApplicationSession`): requested by a write, released from the log's final prefix. */
+export interface LogSessionEffects extends LogEffectReader {
+  request(input: EffectReleaseRequest, options?: { readonly operationId?: string }): Promise<LogOperation>
 }
 
 function verifiedRelease(record: EffectReleaseRecord, settlement: EffectSettlement): EffectReleaseResult {
@@ -104,19 +109,36 @@ const SESSION_EFFECTS_OPTIONS = optionKeys<SessionEffectsOptions>()(['topic'])
  */
 export function createSessionEffects(app: LogApplicationSession, options: SessionEffectsOptions = {}): LogSessionEffects {
   assertKnownOptions(options, SESSION_EFFECTS_OPTIONS, 'createSessionEffects')
-  const topic = options.topic ?? 'effects'
-  const owner = freeze(normalizeEffectOwner({ logId: app.logId, owner: 'application' }))
+  const reader = readSessionEffects(app.session, options)
+  const { topic } = reader
   const command = { ...RELEASE_COMMAND, topic }
+  return Object.freeze({
+    ...reader,
+    request(input: EffectReleaseRequest, options: { readonly operationId?: string } = {}) {
+      const update = applicationCommand(command, input)
+      return app.submit({ updates: [{ topic, command: 'release', input: update.input }], ...(options.operationId !== undefined ? { operationId: options.operationId } : {}) })
+    },
+  })
+}
+
+/**
+ * The reading half alone, over any `LogSession`: a replica with no service, synced from peers,
+ * verifies a release by its own final prefix exactly as an application session does.
+ */
+export function readSessionEffects(session: LogSession, options: SessionEffectsOptions = {}): LogEffectReader {
+  assertKnownOptions(options, SESSION_EFFECTS_OPTIONS, 'readSessionEffects')
+  const topic = options.topic ?? 'effects'
+  const owner = freeze(normalizeEffectOwner({ logId: session.logId, owner: 'application' }))
   type Read = { readonly kind: 'final'; readonly value: unknown; readonly config: EffectProgramConfig; readonly settlement: EffectSettlement } |
     { readonly kind: 'pending' | 'unsupported'; readonly reason: string }
   const readFinal = async (input: JsonValue): Promise<Read> => {
-    const domain = app.session.domainOfTopic(topic)
+    const domain = session.domainOfTopic(topic)
     if (domain === undefined) return { kind: 'unsupported', reason: 'effect-topic-unknown' }
     // The final prefix of a domain with signers is stable (no fact enters at or before its cut); one with none is never final
-    if (app.session.finality(domain).policy === null) {
+    if (session.finality(domain).policy === null) {
       return { kind: 'unsupported', reason: 'effect-domain-never-final' }
     }
-    const authority = app.session.authority?.latest().registers
+    const authority = session.authority?.latest().registers
     const bound = authority?.bindings.get(topic)
     if (authority === undefined || bound === undefined || bound.module !== EFFECTS_PROGRAM_REF || bound.exportName !== 'effects' ||
       !authority.isSealed('bind', topic)) return { kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' }
@@ -126,8 +148,8 @@ export function createSessionEffects(app: LogApplicationSession, options: Sessio
       if (error instanceof EffectReleaseError) return { kind: 'unsupported', reason: 'EFFECT_PROGRAM_UNQUALIFIED' }
       throw error
     }
-    if (app.session.domainOfTopic(config.source.topic) !== domain) return { kind: 'unsupported', reason: 'effect-partition-mismatch' }
-    const read = await app.session.queryFinal(domain, topic, input)
+    if (session.domainOfTopic(config.source.topic) !== domain) return { kind: 'unsupported', reason: 'effect-partition-mismatch' }
+    const read = await session.queryFinal(domain, topic, input)
     if (read.kind !== 'final') return { kind: 'pending', reason: `final-${read.reason}` }
     if (read.binding.programHash !== bound.programHash) return { kind: 'pending', reason: 'effect-program-not-final' }
     return { kind: 'final', value: read.value, config,
@@ -141,10 +163,6 @@ export function createSessionEffects(app: LogApplicationSession, options: Sessio
   return Object.freeze({
     owner,
     topic,
-    request(input: EffectReleaseRequest, options: { readonly operationId?: string } = {}) {
-      const update = applicationCommand(command, input)
-      return app.submit({ updates: [{ topic, command: 'release', input: update.input }], ...(options.operationId !== undefined ? { operationId: options.operationId } : {}) })
-    },
     async release(effectId: string): Promise<EffectReleaseResult> {
       if (!/^[0-9a-f]{64}$/u.test(effectId)) throw new EffectReleaseError('EFFECT_ID_INVALID')
       const read = await readFinal({ query: 'release', arguments: { effectId } })

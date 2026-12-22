@@ -1,12 +1,13 @@
 import { utf8 } from '@chronolog/canonical'
-import { MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { effectPayloadDigest, type EffectProgramConfig } from '../../protocol/src/effect-values.js'
-import { bindLogEffects } from './log-effects.js'
+import { bindLogEffects, EFFECTS_PROGRAM_SOURCE, readSessionEffects } from './log-effects.js'
+import { reconcilePeerSessions } from './log-peer-facts.js'
 import { createTransactionalEffectSink, type EffectSink } from './effect-delivery.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogService, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
-import { EFFECTS_PROGRAM_REF } from './effect-release.js'
+import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
+import { EFFECTS_PROGRAM_REF, isVerifiedEffectRelease } from './effect-release.js'
 import { notaryPolicy } from './log-anchors.js'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -177,6 +178,34 @@ describe('effects on the page log', () => {
     await restarted.close()
     await other.close()
   }, 240_000)
+
+  it('reads the same verified releases on a replica with no service, synced from a peer', async () => {
+    const { app, genesis } = await setup()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    for (const source of [PAYMENTS, EFFECTS_PROGRAM_SOURCE]) await cas.put(utf8(source), [], 'public')
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { createBuiltinRuntime, sqliteProvider } = await import('./index.js')
+    const sandbox = new QuickJsSandbox({ builtins: createBuiltinRuntime({ providers: [sqliteProvider()] }) })
+    const replica = new LogSession({ logId: genesis.logId, genesis, identity: createLogIdentity(), domains: genesis.domains, modules: { cas, sandbox } })
+    const releases = readSessionEffects(replica)
+    await app.write('payments', 'pay', { amount: 5, to: 'bob' }, { operationId: 'pay-1' })
+    const [intention] = await intentions(app)
+    const request = await app.effects().request({ effectId: intention!.id, payloadDigest: effectPayloadDigest(intention!.payload), destination: 'ledger' })
+    await request.materialized()
+    await reconcilePeerSessions(app.session, replica)
+    expect(await releases.release(intention!.id)).toMatchObject({ kind: 'pending' })
+    await request.finalized()
+    await reconcilePeerSessions(app.session, replica)
+    // The replica folds the new final prefix in its own time
+    await expect.poll(async () => (await releases.release(intention!.id)).kind, { timeout: 20_000 }).toBe('released')
+    const [here, there] = [await releases.release(intention!.id), await app.effects().release(intention!.id)]
+    if (here.kind !== 'released' || there.kind !== 'released') throw new Error(JSON.stringify([here, there]))
+    expect(here.release.record).toEqual(there.release.record)
+    expect(isVerifiedEffectRelease(here.release)).toBe(true)
+    expect((await releases.releases())).toMatchObject({ kind: 'final', more: false, releases: [{ id: here.release.id }] })
+    await replica.close()
+    await app.close()
+  }, 60_000)
 
   it('releases nothing from an effects topic whose program is not the sealed effects program', async () => {
     const { app } = await setup()

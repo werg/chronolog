@@ -7,6 +7,12 @@ export { EFFECTS_PROGRAM_SOURCE }
 export * from '../../protocol/src/effect-values.js'
 export * from './effect-release.js'
 export * from './effect-delivery.js'
+/**
+ * The ids `ctx.effectId` gives a program, for a reader that holds the signed request and no session.
+ * The request's topic is `application`; its `commandId` is the one the fact signs, or the fact's
+ * intent id (`computeIntentId`) when it signs none.
+ */
+export { applicationEffectId, commandRequestKey, type CommandRequestIdentity } from '@chronolog/protocol'
 
 /**
  * Put the closed `chronolog/effects` program on a page log's `topic` (default `effects`) and seal

@@ -169,11 +169,13 @@ export * from './log-sql-branch.js'
 export * from './log-recovery.js'
 export {
   createSessionEffects,
+  readSessionEffects,
   type EffectReleasePage,
   type EffectReleaseRequest,
   type EffectReleaseResult,
   type EffectSettlement,
   type EffectSource,
+  type LogEffectReader,
   type LogSessionEffects,
   type SessionEffectsOptions,
   type VerifiedEffectRelease,
