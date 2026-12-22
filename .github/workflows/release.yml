@@ -131,6 +131,8 @@ jobs:
     if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
     strategy:
       fail-fast: false
+      # GitHub drops macOS jobs it finds no machine for; four at once were too many
+      max-parallel: 2
       matrix:
         os:
           - id: darwin-arm64
