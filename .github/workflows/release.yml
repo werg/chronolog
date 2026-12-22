@@ -112,7 +112,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm test:fast -- --shard=${{ matrix.shard }}/4
+      - run: pnpm test:fast --shard=${{ matrix.shard }}/4
 
   # Runs in parallel with portable-tests: builds external npm archives on all 3 OSes,
   # verifies standard peer-session & external DX consumers, and attests provenance.

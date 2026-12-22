@@ -9,10 +9,17 @@ import { RUN_TMPDIR_ENV, ownedTempDir, removeOwnedTemp, sweepOwnedTemp } from '.
 
 const MODULE = pathToFileURL(resolve(import.meta.dirname, 'owned-temp.mjs')).href
 const PREFIX = 'owned-temp-probe-'
+/**
+ * Windows has no POSIX signals between processes: `kill(pid, signal)` ends the process outright and
+ * runs none of its listeners, whatever the signal. Such a death is the killed case there, so the
+ * directory goes at the next sweep, not with the process.
+ */
+const WINDOWS = process.platform === 'win32'
 
 /** A tiny node child running `body` (an ES module, `owned` imported); TMPDIR is `root`, outside any run. */
 function child(root: string, body: string, extra: NodeJS.ProcessEnv = {}) {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, TMPDIR: root }
+  // Windows reads its temp dir from TEMP and TMP, not TMPDIR
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, TMPDIR: root, ...(WINDOWS ? { TEMP: root, TMP: root } : {}) }
   delete env[RUN_TMPDIR_ENV]
   const proc = spawn(process.execPath, ['--input-type=module', '-e', `import * as owned from ${JSON.stringify(MODULE)}\n${body}`], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   let out = '', err = ''
@@ -57,7 +64,16 @@ describe('owned temporary directories', () => {
     expect(basename(dir!)).toMatch(new RegExp(`^${PREFIX}${c.proc.pid}-[A-Za-z0-9]{6}$`))
     expect(existsSync(join(dir!, 'file'))).toBe(true)
     c.proc.kill(signal)
-    expect(await c.exited).toMatchObject({ code: null, signal })
+    const result = await c.exited
+    if (WINDOWS) {
+      // Ended by the kill, not by its own exit; Node reports some of these signals as SIGKILL
+      expect(result.code).toBe(null)
+      expect(result.signal).not.toBe(null)
+      expect(existsSync(join(dir!, 'file'))).toBe(true)
+      expect(sweepOwnedTemp(PREFIX, base)).toEqual([dir])
+    } else {
+      expect(result).toMatchObject({ code: null, signal })
+    }
     expect(existsSync(dir!)).toBe(false)
     expect(readdirSync(base)).toEqual([])
   })
@@ -80,9 +96,11 @@ describe('owned temporary directories', () => {
     const c = child(base, `const dir = owned.ownedTempDir(${JSON.stringify(PREFIX)});
       const { existsSync } = await import('node:fs')
       process.on('SIGTERM', () => { console.log('handled ' + existsSync(dir)); setTimeout(() => process.exit(3), 20) })
-      console.log(dir); setInterval(() => {}, 1000)`)
+      console.log(dir); setInterval(() => {}, 1000)
+      // No process can send Windows a signal it could handle, so the child raises the event itself
+      if (process.platform === 'win32') setTimeout(() => process.emit('SIGTERM', 'SIGTERM'), 20)`)
     const [dir] = await c.lines(1)
-    c.proc.kill('SIGTERM')
+    if (!WINDOWS) c.proc.kill('SIGTERM')
     const result = await c.exited
     expect(result).toMatchObject({ code: 3, signal: null })
     expect(result.out).toContain('handled true')
@@ -133,7 +151,8 @@ describe('owned temporary directories', () => {
     const [dir, report] = result.out.trim().split('\n')
     expect(result.code).toBe(0)
     expect(basename(dir!)).toMatch(new RegExp(`^chronolog-run-${runner.proc.pid}-`))
-    expect(report).toBe('joined SIGKILL .org.chromium.Chromium.abc')
+    // Windows reports a process that killed itself as an exit, with no signal
+    expect(report).toBe(`joined ${WINDOWS ? null : 'SIGKILL'} .org.chromium.Chromium.abc`)
     expect(readdirSync(base)).toEqual([])
   })
 

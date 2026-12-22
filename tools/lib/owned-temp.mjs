@@ -7,8 +7,9 @@
 // the signal (the process then dies by it, as it would have; when another listener handles it, the
 // removal waits for the 'exit' that listener leads to). A process killed outright (SIGKILL, an OOM
 // kill, a V8 abort) runs nothing: the next `ownedTempDir` with the same prefix in the same root
-// removes every directory of that prefix whose pid is no longer alive. Removing a directory earlier
-// (`rm`, `rmSync`, `removeOwnedTemp`) stays fine.
+// removes every directory of that prefix whose pid is no longer alive. On Windows every signal
+// another process sends is such a kill (only a console's Ctrl+C or close reaches a listener).
+// Removing a directory earlier (`rm`, `rmSync`, `removeOwnedTemp`) stays fine.
 //
 // `containTmp()` contains a whole run: it makes an owned run directory and points TMPDIR at it, so
 // what this process, its children and the tools they start (browsers, compilers, stores) leave in
