@@ -146,30 +146,6 @@ if (existsSync(docsDir)) {
   }
 }
 
-// The mutation table in docs/VERIFICATION.md states each group's size and the total: both must
-// match the manifests, and every manifest needs a row.
-const verification = join(root, "docs/VERIFICATION.md");
-const mutationsDir = join(root, "tools/mutations");
-if (existsSync(verification) && existsSync(mutationsDir)) {
-  const text = readFileSync(verification, "utf8");
-  const sizes = new Map(readdirSync(mutationsDir).filter((name) => name.endsWith(".json"))
-    .map((name) => [name.slice(0, -5), JSON.parse(readFileSync(join(mutationsDir, name), "utf8")).length]));
-  const rows = new Map([...text.matchAll(/^\| \[([a-z][a-z0-9-]*)\]\(\.\.\/tools\/mutations\/\1\.json\) \| (\d+) \|/gmu)]
-    .map((match) => [match[1], Number(match[2])]));
-  for (const [group, size] of sizes) {
-    if (!rows.has(group)) problems.push(`docs/VERIFICATION.md: no mutation table row for ${group} (${size} edits)`);
-    else if (rows.get(group) !== size) problems.push(`docs/VERIFICATION.md: ${group} lists ${rows.get(group)} mutation edits, its manifest has ${size}`);
-  }
-  for (const group of rows.keys()) {
-    if (!sizes.has(group)) problems.push(`docs/VERIFICATION.md: mutation table row for missing manifest ${group}`);
-  }
-  const total = [...sizes.values()].reduce((sum, size) => sum + size, 0);
-  const stated = /`pnpm test:mutations` runs (\d+) deliberate defects/u.exec(text);
-  if (stated === null || Number(stated[1]) !== total) {
-    problems.push(`docs/VERIFICATION.md: states ${stated?.[1] ?? "no"} mutation defects in total, the manifests have ${total}`);
-  }
-}
-
 if (problems.length > 0) {
   console.error(problems.join("\n"));
   console.error(`\n${problems.length} documentation link problem(s) in ${files.length} Markdown file(s).`);

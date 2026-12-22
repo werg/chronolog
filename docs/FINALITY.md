@@ -799,14 +799,14 @@ frontier digest.
   the fold written at the tip, refolded from the start and restored on reopen, for a guest's third
   write at the tip, a late earlier-authored guest fact displacing one inside the kept 64, and a
   device booted from a checkpoint reopening from its kept fold.
-- **Mutations.** The `finality` group (`tools/mutations/finality.json`) covers the deadline
+- **Defects the tests must catch.** For finality: the deadline
   comparison, the refusal quorum, the final cut's undecided check, statement signature checks, a
   refused fact being folded, a signer back from offline vetoing what reached it meanwhile, a write
   dated ahead of the service dropped instead of kept queued, a refused fact's listing or a hidden
   listing holding the cut, a refusal quorum without the tolerated equivocators, a fact dated before
   the genesis voted on or stored, and the jet's cut moving back. The session's cut ratchet has no
-  mutation: with the rules above the cut is already monotone (`CutMonotone`), so removing it changes
-  no outcome. The `guests` group covers the fold ignoring the limits, counting in arrival order, the
+  test of its own: with the rules above the cut is already monotone (`CutMonotone`), so removing it changes
+  no outcome. For guests: the fold ignoring the limits, counting in arrival order, the
   service not checking or not rebuilding its index on restore, a signer listing a refused fact, a
   listing blocking the cut, a checkpoint not carrying counted facts, a dropped refusal, a service
   refusal not recorded or not read back after a restart, a write re-authored twice, and a

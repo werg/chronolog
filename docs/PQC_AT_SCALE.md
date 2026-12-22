@@ -226,7 +226,6 @@ presence hash chain and 6 are implemented below.
   signatures for equal randomness, 600 altered signatures, every hint-byte class, other keys,
   messages and contexts, malformed input, external µ and messages past one chunk, from a seeded
   generator. The OpenSSL differential (`mldsa65-differential.test.ts`) passes unchanged.
-- Mutations: `tools/mutations/signatures.json`, 5/5 killed.
 
 Node 24 (`bench/results/mldsa-node24-production-wasm.json`, load ≈ 18 on 16 threads, medians):
 sign 7.4 ms (noble 16.8 ms in the same run), verify 0.70 ms with the key held, 1.39 ms with the key
@@ -257,11 +256,6 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   reached, not forwarding older presence) is track R's (1bcd451a), not this branch's.
 - **Memo by object id** (2.3) was not needed: the seen set, the held facts and the anchor books
   are the id checks; the digest memo stays for reducers and cross-path repeats.
-- Mutations: 7 new in `tools/mutations/peers.json` (forged frame remembered, replay checked, copy
-  with other signature bytes known, chain created before the check, peer statements trusted as
-  stored, stored fact not bound to its key, store signatures checked again) and 3 for the service's authority folds;
-  on Chronolog main 33017f98 with track R's mutations, peers 28/28, finality 11/11 and signatures
-  5/5 killed.
 
 ### Item 3: link keys (done)
 
@@ -290,7 +284,6 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   spliced transcripts, downgrade by offerer and by answerer, rekey on both lane kinds, link frames
   never relayed, forwarded or re-shared, unsigned when every recipient is linked and signed once
   otherwise); `log-rtc.test.ts` (native WebRTC, direct and Worker, streams sealed).
-  Mutations: 9 in `tools/mutations/peers.json` (`peers-link-*`).
 
 ### Item 5: key ids (done for signal frames and the fact lane)
 
@@ -331,7 +324,6 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   - the fact lane's whole-once-then-id rule, an uncarried id, and an unsent message.
 
   `log-rtc-signaling.property.test.ts` runs the rendezvous adversary over id frames.
-- Mutations: 8 in `tools/mutations/peers.json` (`peers-keyid-*`).
 
 ### Item 4: presence hash chains (done; MAC vectors not needed)
 
@@ -374,8 +366,6 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   - the newcomer's anchor;
   - the snapshot;
   - the relay's checks.
-
-  Mutations: 8 in `tools/mutations/peers.json` (`peers-chain-*`).
 
 ### Item 6: batch-signed facts (done, a simpler form than designed)
 
@@ -433,9 +423,6 @@ expanded per call (noble 4.4 ms), public key from a seed 1.7 ms, memo hit 30 µs
   - `log-batching.test.ts`: one turn's writes share a signature; lone and awaited writes are plain;
     a cold reader and a reopened store fold alike.
   - The page core's `a_signed_batch_is_one_signature_check_and_each_fact_holds_alone`.
-- Mutations: 7 `signatures-batch-*` cases in `tools/mutations/signatures.json`. Two in the page
-  core were checked by hand, since the mutation runner's cargo cases cover `protocols/` only: the
-  check dedup removed, and a short path taken.
 
 ### Census after items 1 and 2
 
@@ -611,7 +598,7 @@ the same rules (author may signal, rate limit, replay key). The service cannot r
 - **Touches.** `log-rtc.ts`, `log-signal-frame.ts`, `log-signals.ts` (receive, route, presence),
   `log-peer-mesh.ts`, `worker-transport.ts` (the Worker holds `k_AB`, the page holds only lane
   keys it is given), `secure-channel.ts` (reused), `log-service-runtime.ts` (`relaySignalFrame`,
-  `authorizeSignalWatch`), Tendriller's relay. Mutations: accept a frame with a bad tag, accept a
+  `authorizeSignalWatch`), Tendriller's relay. Tests must catch a session that would accept a frame with a bad tag, accept a
   ciphertext not bound into the transcript, reuse `k_AB` across sessions.
 
 ### 4. Group frames beyond links: MAC vectors and a presence hash chain
@@ -785,7 +772,7 @@ Targets (on this laptop; a mid-range laptop gets 1.5–2× the time):
    time down) and Track R's load bench re-run at 6 and 30 members. It changes no wire format, helps
    every path at once and is a precondition for the rest being cheap.
 2. **Item 2, verification economy** (drop before verifying, no re-verification on reopen, coalesced
-   presence, memo by id). Local, small, with a mutation per new guard (a forged frame must not
+   presence, memo by id). Local, small, with a test per new guard (a forged frame must not
    shadow a real one; a stored fact must have verified before it was stored).
 3. **Item 3 with item 5's key ids for frames**: session hello, the KEM handshake in the rendezvous,
    MAC'd rtc messages, AEAD lanes, the relay authorized per connection. This removes the

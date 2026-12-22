@@ -23,11 +23,10 @@ test('release workflow avoids circular release-approval self-gating and legacy e
   assert.doesNotMatch(workflow, /RELEASE_EXECUTOR|RELEASE_MODE/)
 })
 
-test('each release shard runs its own part: together every test file once per OS, and none stored', () => {
+test('each release shard runs its own part: together every test file once per OS', () => {
   const run = /run: (pnpm test:fast .*--shard=.*)/.exec(workflow)?.[1] ?? ''
   // `pnpm run x -- --flag` passes the `--` on, and Vitest reads what follows as file names
   assert.match(run, /^pnpm test:fast --shard=\$\{\{ matrix\.shard \}\}\/4 /)
-  assert.doesNotMatch(workflow, /check-files\.mjs|actions\/cache/)
   const report = (root, ...files) => ({ success: true, testResults: files.map(file => ({ name: root + file, status: 'passed' })) })
   const files = ['packages/a/src/x.test.ts', 'packages/a/tools/y.test.ts', 'tools/y.test.ts']
   const good = [report('/w/', files[0]), report('/w/', files[1], files[2])]

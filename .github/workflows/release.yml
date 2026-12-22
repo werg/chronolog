@@ -84,8 +84,7 @@ jobs:
       - run: npx vitest run packages/protocol/src/version.test.ts
 
   # Sharded cross-platform portable suite: 4 parallel shards per OS keep --no-file-parallelism
-  # determinism while cutting wall-clock time from ~37 min to ~9–10 min. A publication is final, so
-  # its tests all run here: no stored pass is read (docs/VERIFICATION.md, "Incremental checks").
+  # determinism while cutting wall-clock time from ~37 min to ~9–10 min.
   portable-tests:
     needs: [release-plan, preflight]
     if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'

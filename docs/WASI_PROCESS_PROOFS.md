@@ -154,7 +154,7 @@ record, by rebuilding it or by trusting whoever did (`trustedJetImages`, data). 
   journal from the witness alone;
 - `chronolog-wasi-prover execute` and `prove` recompute the native reference journal for every
   zkVM run and refuse to report a diverging one (`ENGINE_DIVERGENCE`);
-- implementation mutations in `tools/mutations/wasm.json` are killed by their designated tests:
+- tests refuse these defects:
   - an off-by-one fuel reading, and metering the first attempt instead of the last;
   - a missing profile guard;
   - listings that do not record their children, and an entry digest without mtime;

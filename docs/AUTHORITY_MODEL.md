@@ -111,8 +111,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 **`decide` judges a claim under the latest authority, on purpose.** A replica takes an execution
 claim only while its signer holds `decide` on the domain under the latest authority it holds. The
 claim's author time is used only for credential and grant expiry. So once a signer loses `decide`,
-replicas stop taking its past claims as well (`claimAllowed` in `log-session-derivations.ts`; the
-mutation `authority-replica-claim-judged-at-author-time` keeps it that way). Do not change it to
+replicas stop taking its past claims as well (`claimAllowed` in `log-session-derivations.ts`). Do not change it to
 "held `decide` at author time": that would make a bad attester's claims impossible to withdraw.
 The rule cannot change an outcome. A claim only lets a replica skip running the derivation, and an
 executing replica computes the same output without it. The cost is liveness: after a revocation, a
@@ -574,7 +573,7 @@ machines bound to that domain, and its uid stays in the pseudonym range (§6.4).
 - A role rename keeps its gid.
 - A pseudonym's rename stays inside its domain and uid range.
 
-**Mutations.**
+**Defects the tests must catch.**
 
 - The user table read at the tip instead of the command's position. The test "a command before
   `p` replays identically" catches it.
@@ -782,7 +781,7 @@ authority domain).
 - New `specs/tla/PrincipalNames.tla` covers handle claims, renames, retirement and uid assignment
   across replicas with different arrival orders.
 
-**Mutations** (`tools/mutations/authority.json`; TLA mutations in `tla-specs.test.ts`):
+**Defects the tests must catch** (for the models, the mutations in `tla-specs.test.ts`):
 
 - granting without the dominance check, and revoking a stronger subject;
 - adding to a group without dominance over the group;

@@ -34,8 +34,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: sqlite-cas-wasm-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  group: sqlite-cas-wasm-${{ github.ref }}
+  cancel-in-progress: true # a newer push replaces the run of an older one
 
 jobs:
   reproduce:

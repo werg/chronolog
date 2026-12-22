@@ -1,7 +1,6 @@
 /**
  * A pool worker's jet registry, driven in process (docs/KERNEL_WORKER.md "Jets on workers"). The
- * same `WorkerJetRegistry` runs inside each reducer worker, where an in-memory mutation of this
- * source cannot reach it; here it can. It must resolve, sample and audit as the session's
+ * same `WorkerJetRegistry` runs inside each reducer worker. It must resolve, sample and audit as the session's
  * registry does, report what its runs did, and never use a jet the session would not.
  */
 import { describe, expect, it } from 'vitest'

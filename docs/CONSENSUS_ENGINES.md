@@ -76,5 +76,4 @@ the same bytes from a URL it controls, and persists through the journal's asynch
 (`tools/protocol-cargo.mjs`). It writes `engine.wasm`, `raft.manifest.json`, `bft.manifest.json` and
 `protocol-artifacts.generated.ts`. Commit them with the Rust change that produced them.
 `pnpm test:protocols` runs the crate's tests, including the Stateright models.
-`protocol-runtime-journal.test.ts` and the [recovery mutations](../tools/mutations/recovery.json)
-check the journal. [The protocol README](../protocols/README.md) lists the models and their bounds.
+`protocol-runtime-journal.test.ts` checks the journal. [The protocol README](../protocols/README.md) lists the models and their bounds.

@@ -811,7 +811,7 @@ environments):
     under different reducers);
   * Authenticated `authorityFinalThroughMs` soak & `track_activate` liveness;
   * Historical verifier preservation on verifier rotation + zero `authority_rules` escalation.
-* **Mutation tests:** Failing-closed mutation test for every guard: single-signer cut against
+* **Guard tests:** a test that fails without each guard: single-signer cut against
   M-of-N quorum, skipped/broken rotation chain, invalid threshold, forged observation anchor chain,
   omitted key in range proof, `bind` attempting to redirect a tracked alias, conflicting chunk
   digest, deduplication dropping chunk 2 of a partial import, folding a post-cut fact with missing

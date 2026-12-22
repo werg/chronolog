@@ -30,8 +30,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: replay-performance-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
+  group: replay-performance-${{ github.ref }}
+  cancel-in-progress: true # a newer push replaces the run of an older one
 
 jobs:
   kernel-bench:

@@ -294,8 +294,7 @@ const stop = app.onContentProgress(({ ref, received, total, done }) => {
   (`verify()`), compares the digests (state root, each domain's fold state, every part outcome
   with its fuel, every derivation output) and does it again after both reopen.
   `lazy-replicas.test.ts` applies it to a WASI process log (no guest run, no program fetched) and to
-  a log whose writer claimed a false answer (shown until forced, then overturned). The `lazy`
-  mutation group names a witness for each guard. This is a required comparison variant
+  a log whose writer claimed a false answer (shown until forced, then overturned). This is a required comparison variant
   ([verification guide](VERIFICATION.md#review-by-variant)). One log is folded by an eager replica
   (`execute`, observing everything) and by a lazy one (`trust`, no leases). The lazy replica's
   costs must stay within the declared background budget. When it is then forced (observe and act
@@ -378,7 +377,7 @@ U5 to U13 refer to the app-level audit in Chronolog OS (`docs/notes/lazy-everywh
    `deferUnclaimedMs`. `LazyReplicas.tla` now releases leases too. Done after it: previews
    (`app.previews`, below).
 3. Done: disproved claims are stored, so an overturn survives a reopen.
-4. The fix-now items above, each with a test and, for a guard, a mutation. Done: U5 to U7, U11,
+4. The fix-now items above, each with a test. Done: U5 to U7, U11,
    U12, U14, `content.has`, the lazy change revision and proof adoption from package nodes.
    U9 (the lazy zk verifier and simulation reuse) is done too.
 5. Machine working sets (`hotPages`, option D in [lazy memory](LAZY_MEMORY.md)): done. Next, the Wasm

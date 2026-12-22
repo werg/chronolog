@@ -110,8 +110,8 @@ describe('application submissions with same-fact derivation claims', () => {
     try {
       const op = await app.submit({ operationId: 'foreground', updates: updates('foreground') })
       expect((await op.materialized()).outcome).toBe('accepted')
-      // A turn is sufficient for the in-memory host. Assert directly so the
-      // mutation runner distinguishes a missing send from a runner timeout.
+      // A turn is sufficient for the in-memory host. Assert directly, so a
+      // missing send fails here and not as a timeout.
       await new Promise(resolve => setTimeout(resolve, 0))
       expect(uploads).toHaveBeenCalledTimes(1)
       expect(app.status.pendingOperations).toBe(1)

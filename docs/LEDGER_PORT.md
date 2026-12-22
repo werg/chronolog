@@ -92,14 +92,14 @@ The upstream v3 header carries notary fields (`notaryClaim`, `authorityThroughMs
   rebases onto the other. The batch5 device fold checkpoint `fs/<domain>` is a separate local
   store record. v3 is the published, signed format, and the two must not share a format string.
 - TLA+: `PageLogCheckpoint.tla` gains the fail-closed pruning transition and the
-  reverify-on-reopen guard, with named mutations. `tools/mutations` gets a checkpoint group
+  reverify-on-reopen guard, with named mutations. Tests cover the checkpoint
   (strict decode, at-cut withdrawn, reopen reverify, `HISTORY_UNAVAILABLE`).
 
 ### 16cce02a PR-B: CR-6 and CR-8
 
 | Piece | Verdict | Notes |
 | :-- | :-- | :-- |
-| `forbidFloats` WASM validation and instrumentation profile | port | Matches the Tier 1 WASM rules. It is part of the instrumentation cache key. Mutation: drop the float-opcode check. |
+| `forbidFloats` WASM validation and instrumentation profile | port | Matches the Tier 1 WASM rules. It is part of the instrumentation cache key. A test must fail without the float-opcode check. |
 | `InterpreterRegistry` in `DomainFoldEngine` | defer | No interpreter exists and nothing registers one. It lands with `crl-interpreter.wasm`, as a static import (workerd). |
 | Extended `nanoda-lean4.wasm` (proposition types, axiom allowlist, env hash, AST quotation) and `chronolog-proof-cert/v2` | port, cut over | The checker today checks only that a theorem name exists. That is a real soundness gap. Upstream keeps a "legacy lines" input next to the JSON policy. Main has one input: v2 replaces v1 entirely. Main has no reproducible build for this wasm, so the port adds `tools/build-lean-checker.mjs` (pinned toolchain, cargo from `~/.cargo/bin`, digest pinned in `verify/src/lean.ts`). CRL-specific AST quotation (`crl.rs`) stays only if question 4 says so. |
 | `ProofBackendRegistry`, `ProofBackendDescriptor` | refuse | This is a second, registry-based proof path beside main's one pinned verifier. If the ledger needs a descriptor, it describes main's verifier (`SEQUENCE_VERIFIER_CAS_REF` plus image ids). |
@@ -172,8 +172,7 @@ The capability matrix in spec 00 §3 maps onto main as follows:
    7. Per-domain read evidence (CR-5 reduced). **Done.**
    8. `forbidFloats`.
    9. `chronolog-proof-cert/v2` and the rebuilt nanoda checker with a reproducible build script.
-3. Validation: targeted tests per commit, `pnpm typecheck`, `pnpm lint`, the full mutation groups
-   touched (Node 24), `pnpm test`, `pnpm docs:check`, and `cargo` tests for the checker.
+3. Validation: targeted tests per commit, `pnpm typecheck`, `pnpm lint`, `pnpm test` (Node 24), `pnpm docs:check`, and `cargo` tests for the checker.
 
 ## Owner decisions (2026-12-14)
 
@@ -184,7 +183,7 @@ The capability matrix in spec 00 §3 maps onto main as follows:
    certificate, Raft commits are node-signed and checked by the standard `crash-quorum` verifier
    (a majority of named nodes; crash faults only, no ReadIndex). Keep the step machine with its
    durable journal (journal before send: a restart never double-signs), its Stateright model, the
-   recovery mutations and the WASI reactor transport, all in one engine wasm imported lazily, only
+   recovery tests and the WASI reactor transport, all in one engine wasm imported lazily, only
    for a domain whose lane names an engine.
    Keeping a function never keeps its legacy plumbing: `attachConsensusDriver`, the v2 driver and
    settlement plumbing, `consensus-state.ts`, settlement takeover, ReadIndex and fresh-read

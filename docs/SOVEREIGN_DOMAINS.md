@@ -207,10 +207,9 @@ Every fast path goes through the kernel `JetRegistry` (`packages/kernel/src/cont
 - weighted and `bft-qc` signature-batch jets register the same way, if they are needed.
 
 The runtime asks the registry by the binding's program hash. An unregistered or quarantined
-program always runs in the sandbox. Equivalence is shown three ways:
+program always runs in the sandbox. Equivalence is shown two ways:
 - a differential property test over random statement books, held-fact sets, segments and late
   injections (pinned program against jet, decision for decision);
-- a mutation the differential must kill;
 - in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
   pinned program beside the jet and quarantines a jet on divergence (`jetDiagnostics`).
 
@@ -544,7 +543,7 @@ stay opt-in.
 8. Programmable authority (§5).
 9. Per-domain privacy (§6).
 
-Each step adds regression and refusal tests, mutations for every new guard, and TLA+ updates.
+Each step adds regression and refusal tests, a test that fails without each new guard, and TLA+ updates.
 
 **Staffing.** Steps 1–7 share the verifier runtime and the engine, and need one implementer. Steps
 8 and 9 (programmable authority and per-domain privacy) touch `datalog-authority.ts`,

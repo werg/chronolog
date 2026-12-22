@@ -10,7 +10,7 @@ import { RUN_TMPDIR_ENV, ownedTempDir, removeOwnedTemp, sweepOwnedTemp } from '.
 const MODULE = pathToFileURL(resolve(import.meta.dirname, 'owned-temp.mjs')).href
 const PREFIX = 'owned-temp-probe-'
 /** Windows has no signals: a kill ends the process at once, no listener runs, and the next sweep is the cleanup.
- * Each platform declares only its own tests: the mutation runner counts a skipped test as no evidence. */
+ * Each platform declares only its own tests: the strict run refuses a skipped test. */
 const WINDOWS = process.platform === 'win32'
 
 /** A tiny node child running `body` (an ES module, `owned` imported); its temp dir is `root`, outside any run. */

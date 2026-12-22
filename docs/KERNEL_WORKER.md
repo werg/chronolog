@@ -275,7 +275,7 @@ One jet dispatch, wherever a call, job or task runs (`@chronolog/kernel` `worker
   registry resolves that profile to its own jet or none, never to the profile-free jet, and so does
   the worker's. The worker's `WorkerJetRegistry` resolves, samples (`auditSampled`, the same rule
   and rate) and audits exactly as the session's registry would (driven in process by
-  `packages/kernel/src/worker-jets.test.ts`, where mutations reach it).
+  `packages/kernel/src/worker-jets.test.ts`).
 - The worker reports back (`done.jets`): hits and audits count in the session registry, and a jet
   it quarantined after a divergence is quarantined there (`recordDivergence`, `onDivergence`), so
   the next call is not sent it. Audit mode sends no jets.

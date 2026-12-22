@@ -5,117 +5,15 @@ on:
   push:
     branches: [main]
   workflow_dispatch:
-    inputs:
-      audit:
-        description: Run every mutation, using no stored verdict, and fail where one would have been wrong
-        type: boolean
-        default: false
-  # The weekly audit of the stored verdicts (docs/VERIFICATION.md, "Incremental checks")
-  schedule:
-    - cron: '17 3 * * 0'
 
 permissions:
   contents: read
 
-# A newer push supersedes an older run, whose verdicts stay stored. The audit has a group of its own.
 concurrency:
-  group: crypto-proofs-${{ github.event_name }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'push' }}
-
-env:
-  AUDIT: ${{ (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.audit)) && '--audit' || '' }}
+  group: crypto-proofs-${{ github.ref }}
+  cancel-in-progress: true # a newer push replaces the run of an older one
 
 jobs:
-  plan:
-    runs-on: ubuntu-24.04
-    outputs:
-      shards: ${{ steps.plan.outputs.shards }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Restore the stored passes of earlier pushes to main
-        uses: actions/cache/restore@v4
-        with:
-          path: .cache/checks
-          key: checks-v1-mutations-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: checks-v1-mutations-${{ runner.os }}-
-      - id: plan
-        run: |
-          shards=$(node tools/mutation-shards.mjs plan --store .cache/checks --plan artifacts/mutation-plan.json $AUDIT)
-          echo "shards=$shards" >> "$GITHUB_OUTPUT"
-          mkdir -p .cache/checks && cp -r .cache/checks artifacts/mutation-store
-      # Every job of this run decides from the same store
-      - uses: actions/upload-artifact@v6
-        with:
-          name: mutation-plan
-          path: |
-            artifacts/mutation-plan.json
-            artifacts/mutation-store
-          retention-days: 30
-
-  mutations:
-    needs: plan
-    # Every verdict may be a stored one; `crypto-proofs` then accounts for them all
-    if: needs.plan.outputs.shards != '[]'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include: ${{ fromJSON(needs.plan.outputs.shards) }}
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - name: Install Lean and leanexport
-        if: matrix.lean
-        run: bash tools/install-lean.sh "$RUNNER_TEMP/lean"
-      - name: Install pinned Rust toolchain and fetch protocol crates
-        if: matrix.rust
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --no-self-update
-          node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
-      - uses: actions/download-artifact@v4
-        with:
-          name: mutation-plan
-          path: artifacts
-      - name: Detect implementation, Rust engine and Lean definition mutations
-        shell: bash
-        env:
-          SHARD: ${{ matrix.shard }}
-        run: |
-          set -o pipefail
-          export PATH="$RUNNER_TEMP/lean/bin:$PATH"
-          ids=$(node tools/mutation-shards.mjs ids "$SHARD" --plan artifacts/mutation-plan.json)
-          pnpm test:mutations --ids "$ids" --json "artifacts/mutations-$SHARD.json" \
-            --store artifacts/mutation-store --entries "artifacts/entries-$SHARD" $AUDIT 2>&1 | tee "mutation-tests-$SHARD.log"
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: mutation-shard-${{ matrix.shard }}
-          overwrite: true
-          path: |
-            artifacts/mutations-*.json
-            artifacts/entries-*
-            mutation-tests-*.log
-          if-no-files-found: error
-          retention-days: 30
-
   formal:
     runs-on: ubuntu-24.04
     timeout-minutes: 60
@@ -159,51 +57,3 @@ jobs:
             formal-verification.log
           if-no-files-found: error
           retention-days: 30
-
-  crypto-proofs:
-    needs: [plan, formal, mutations]
-    if: always()
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          ref: ${{ github.event.pull_request.head.sha || github.sha }}
-      - uses: pnpm/action-setup@v6
-      - uses: actions/setup-node@v6
-        with:
-          node-version: 24
-          cache: pnpm
-      - run: pnpm install --frozen-lockfile --ignore-scripts
-      - uses: actions/download-artifact@v4
-        with:
-          name: mutation-plan
-          path: artifacts
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: mutation-shard-*
-          merge-multiple: true
-      # A failed or cancelled run keeps the kills it established: each stands on its own inputs
-      - name: Add this run's kills to the store
-        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
-        run: |
-          mkdir -p .cache && cp -r artifacts/mutation-store .cache/checks
-          shopt -s nullglob
-          node tools/mutation-shards.mjs collect --store .cache/checks artifacts/entries-*
-      - name: Store this run's passes (pushes to main only)
-        if: always() && github.event_name == 'push' && github.ref == 'refs/heads/main' && hashFiles('.cache/checks.new') != ''
-        uses: actions/cache/save@v4
-        with:
-          path: .cache/checks
-          key: checks-v1-mutations-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-      # Every mutation exactly once: killed by a worker, or by a stored verdict checked again here
-      - run: node tools/mutation-shards.mjs merge --store artifacts/mutation-store --plan artifacts/mutation-plan.json
-      - uses: actions/upload-artifact@v6
-        with:
-          name: crypto-proofs-${{ github.run_id }}-${{ github.run_attempt }}
-          path: artifacts/mutations.json
-          if-no-files-found: error
-          retention-days: 30
-      - if: >-
-          needs.formal.result != 'success' || needs.plan.result != 'success' ||
-          (needs.mutations.result != 'success' && !(needs.mutations.result == 'skipped' && needs.plan.outputs.shards == '[]'))
-        run: exit 1

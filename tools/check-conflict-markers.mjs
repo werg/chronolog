@@ -2,7 +2,7 @@
 // Fails on merge conflict markers left in tracked text files: a `<<<<<<< ` or `>>>>>>> ` line
 // anywhere, and a bare `=======` line outside Markdown (where it may underline a heading; a
 // conflict hunk there still shows its other two markers). Binary files (as git sees them),
-// vendored trees and generated files are skipped. Run by `pnpm lint` and tools/mutations.test.mjs.
+// vendored trees and generated files are skipped. Run by `pnpm lint`.
 import { execFileSync } from 'node:child_process'
 import console from 'node:console'
 import { readFileSync } from 'node:fs'
