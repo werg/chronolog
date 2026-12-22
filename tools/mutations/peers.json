@@ -173,7 +173,7 @@
     "find": "    this.#routeDigests.set(digest, member)\n    this.presence.linksChanged()",
     "replace": "    this.#routeDigests.set(digest, member)\n    this.presence.changed()",
     "suite": "packages/peer-session/src/log-signals.test.ts",
-    "test": "a member whose link to the author just closed hears its presence from the others, though its presence still declares that link"
+    "test": "presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author"
   },
   {
     "id": "peers-presence-forward-unpruned",

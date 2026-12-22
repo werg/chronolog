@@ -528,6 +528,14 @@ describe('signals on the mesh and the relay', () => {
     const feed = async () => (await reader.query<string[]>('feed', null)).length
     await page.apps[3]!.close()
     const outside = await page.open(3, false)
+    // The notices only name what the service stored: a notice that carries the write itself needs no sync
+    for (const gate of page.gates.slice(0, 3)) {
+      gate.relay = signals => signals.map(s => {
+        if (s.topic !== LOG_CHANGED_SIGNAL) return s
+        const { publicBatch: _drop, ...rest } = s
+        return rest
+      })
+    }
     await Promise.all([page.apps[1]!.write('feed', 'add', 'over the links'), outside.write('feed', 'add', 'from outside the mesh')])
     await outside.sync()
     await vi.waitFor(async () => expect(await feed()).toBe(2), { timeout: 10_000 })

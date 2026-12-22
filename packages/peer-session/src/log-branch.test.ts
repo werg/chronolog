@@ -242,6 +242,8 @@ describe('a scratchpad write is the fact its simulation ran', () => {
     for (const [i, data] of ['ls\r', 'pwd\r'].entries()) {
       const projected = await branch.simulate(command(data, i))
       expect(steps(await branch.simulate(command(data, i))), 'two simulations of one intent agree').toEqual(steps(projected))
+      // The fold of the last simulation is kept; with another simulated since, the submit folds again, on the kept nonce
+      if (i === 0) await branch.simulate(command('other', 9))
       const written = await branch.submit(command(data, i))
       expect(written.accepted).toBe(true)
       expect(steps(written), 'a scratchpad submit is the run its simulation projected').toEqual(steps(projected))
