@@ -9,7 +9,8 @@ import { RUN_TMPDIR_ENV, ownedTempDir, removeOwnedTemp, sweepOwnedTemp } from '.
 
 const MODULE = pathToFileURL(resolve(import.meta.dirname, 'owned-temp.mjs')).href
 const PREFIX = 'owned-temp-probe-'
-/** Windows has no signals: a kill ends the process at once, no listener runs, and the next sweep is the cleanup. */
+/** Windows has no signals: a kill ends the process at once, no listener runs, and the next sweep is the cleanup.
+ * Each platform declares only its own tests: the mutation runner counts a skipped test as no evidence. */
 const WINDOWS = process.platform === 'win32'
 
 /** A tiny node child running `body` (an ES module, `owned` imported); its temp dir is `root`, outside any run. */
@@ -51,7 +52,7 @@ function root(): string {
 afterAll(() => { for (const dir of roots) removeOwnedTemp(dir) })
 
 describe('owned temporary directories', () => {
-  it.skipIf(WINDOWS).each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('removes the directory on %s and dies by the signal', async signal => {
+  if (!WINDOWS) it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('removes the directory on %s and dies by the signal', async signal => {
     const base = root()
     const c = child(base, `const dir = owned.ownedTempDir(${JSON.stringify(PREFIX)});
       (await import('node:fs')).writeFileSync(dir + '/file', 'x'); console.log(dir); setInterval(() => {}, 1000)`)
@@ -64,7 +65,7 @@ describe('owned temporary directories', () => {
     expect(readdirSync(base)).toEqual([])
   })
 
-  it.runIf(WINDOWS)('removes a killed process\'s directory at the next use of its prefix', async () => {
+  if (WINDOWS) it('removes a killed process\'s directory at the next use of its prefix', async () => {
     const base = root()
     const c = child(base, `const dir = owned.ownedTempDir(${JSON.stringify(PREFIX)}); console.log(dir); setInterval(() => {}, 1000)`)
     const [dir] = await c.lines(1)
@@ -90,7 +91,7 @@ describe('owned temporary directories', () => {
     expect(readdirSync(base)).toEqual([])
   })
 
-  it.skipIf(WINDOWS)('leaves a signal another listener handles to that listener and removes at its exit', async () => {
+  if (!WINDOWS) it('leaves a signal another listener handles to that listener and removes at its exit', async () => {
     const base = root()
     const c = child(base, `const dir = owned.ownedTempDir(${JSON.stringify(PREFIX)});
       const { existsSync } = await import('node:fs')
