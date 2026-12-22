@@ -55,5 +55,7 @@ export function bindApplicationSession<S extends BindableApplicationSession, D e
       methods.set(property, bound)
       return bound
     },
+    // `'command' in session` says what reading it does
+    has: (target, property) => property === 'definition' || property === 'command' || property === 'query' || property === 'describe' || Reflect.has(target, property),
   }) as BoundApplicationSession<S, D>
 }

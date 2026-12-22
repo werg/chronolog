@@ -47,6 +47,7 @@ describe('declarative application interfaces', () => {
       await (await bound.command('post', 'bound')).materialized()
       expect((await bound.query('all')).value).toMatchObject({ events: [{ payload: 'bound' }] })
       expect(bound.revision).toEqual(session.revision)
+      expect(['command', 'definition', 'describe', 'readView', 'nothing'].map(name => name in bound)).toEqual([true, true, true, true, false])
       expect(Reflect.get(bound, 'readView')).toBe(Reflect.get(bound, 'readView'))
       await expect(bound.command('post', 9)).rejects.toThrow()
       const backend = createApplicationBackend(bound)

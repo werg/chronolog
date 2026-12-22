@@ -54,3 +54,14 @@ describe('log service calls: the deadline counts silence, not size', () => {
     await expect(refusing('soon').info()).rejects.toMatchObject({ status: 429, retryAfterMs: 0 })
   })
 })
+
+describe('log service calls: an error keeps what the host said', () => {
+  const answering = (body: string, status: number) => connectLogService('http://service.test/log', { fetch: async () => new Response(body, { status }) })
+
+  it('reads a string, a host\'s code and message, and an answer with neither', async () => {
+    await expect(answering(encodeLogWire({ error: 'LOG_NOT_FOUND: no such log' }), 404).info()).rejects.toThrow(/^LOG_NOT_FOUND: no such log$/u)
+    await expect(answering(encodeLogWire({ error: { code: 'disabled', message: 'This page is turned off' } }), 403).info()).rejects.toMatchObject({ code: 'disabled', message: 'disabled: This page is turned off' })
+    await expect(answering(encodeLogWire({ error: { code: 'disabled', message: 'disabled' } }), 403).info()).rejects.toThrow(/^disabled$/u)
+    await expect(answering(encodeLogWire({}), 500).info()).rejects.toThrow(/^LOG_SERVICE_ERROR: 500$/u)
+  })
+})

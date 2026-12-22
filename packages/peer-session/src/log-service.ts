@@ -1109,6 +1109,17 @@ export interface ConnectLogServiceOptions {
 
 const CONNECT_LOG_SERVICE_OPTIONS = optionKeys<ConnectLogServiceOptions>()(['fetch', 'signals', 'timeoutMs'])
 
+/**
+ * What a service's `error` says. The log service answers a string (`CODE: words`); a host in front of
+ * it may answer `{ code, message }` (a page it disabled, say), whose `code` stays readable on the error.
+ */
+function serviceError(error: unknown, status?: number): Error {
+  if (typeof error === 'string') return new Error(error)
+  const { code, message } = (error ?? {}) as { readonly code?: unknown; readonly message?: unknown }
+  const words = [...new Set([code, message].filter((part): part is string => typeof part === 'string' && part !== ''))].join(': ')
+  return Object.assign(new Error(words || `LOG_SERVICE_ERROR: ${status ?? 'unreadable answer'}`), typeof code === 'string' ? { code } : {})
+}
+
 /** A `LogServiceApi` over HTTP, against a `createLogServiceHandler` at `baseUrl` (say, `https://host/log`). */
 export function connectLogService(
   baseUrl: string,
@@ -1210,14 +1221,14 @@ export function connectLogService(
       if (response.status === 429) {
         throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
       }
-      let body: { readonly result?: unknown; readonly error?: string }
+      let body: { readonly result?: unknown; readonly error?: unknown }
       try {
         body = (typeof payload === 'string' ? decodeLogWire(payload)
           : decodeKernelCbor(payload, { maxBytes: 64 * 1024 * 1024, maxBlobBytes: 64 * 1024 * 1024 })) as typeof body
       } catch {
         throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
       }
-      if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
+      if (!response.ok || body.error !== undefined) throw serviceError(body.error, response.status)
       return body.result
     }
     const controller = new AbortController()
@@ -1260,14 +1271,14 @@ export function connectLogService(
       // Capped: the wait holds every sync and signal of the session (`#retryAt`)
       throw Object.assign(new Error('LOG_SERVICE_RATE_LIMITED: 429'), { status: 429, retryAfterMs: retryAfterMs(response.headers.get('retry-after')) ?? 0 })
     }
-    let body: { readonly result?: unknown; readonly error?: string }
+    let body: { readonly result?: unknown; readonly error?: unknown }
     try {
       body = (typeof payload === 'string' ? decodeLogWire(payload)
         : decodeKernelCbor(payload, { maxBytes: 64 * 1024 * 1024, maxBlobBytes: 64 * 1024 * 1024 })) as typeof body
     } catch {
       throw new Error(`LOG_SERVICE_UNREACHABLE: ${response.status} ${typeof payload === 'string' ? payload.slice(0, 200) : 'invalid CBOR'}`)
     }
-    if (!response.ok || body.error !== undefined) throw new Error(body.error ?? `LOG_SERVICE_ERROR: ${response.status}`)
+    if (!response.ok || body.error !== undefined) throw serviceError(body.error, response.status)
     return body.result
   }
   const methods = Object.fromEntries(LOG_SERVICE_METHODS.map(method => [method, (...args: unknown[]) => call(method, args)]))
@@ -1333,7 +1344,7 @@ export function connectLogService(
         settle()
       }
       stream.pending.set(id, {
-        answer: body => done(() => body.error !== undefined ? reject(new Error(body.error)) : resolve(body.result as RelayReceipt)),
+        answer: body => done(() => body.error !== undefined ? reject(serviceError(body.error)) : resolve(body.result as RelayReceipt)),
         // The stream closed before it answered: the frame may or may not have gone
         lost: () => done(() => reject(new Error('SIGNAL_STREAM_CLOSED: the signal stream closed before it answered the frame'))),
       })
