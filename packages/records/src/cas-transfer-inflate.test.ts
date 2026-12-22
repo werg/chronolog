@@ -50,7 +50,9 @@ describe("a transfer's inflate budget", () => {
     new DataView(corrupt.buffer).setUint32(4, 1024 * 1024)
     corrupt.fill(0xff, 8)
     const budget = { inflated: 0, max: 600_000 }
-    const out = await plainCasTransferBodies([{ hash: 'a'.repeat(64), body: corrupt }, ...good], MAX, budget)
+    const inflating = plainCasTransferBodies([{ hash: 'a'.repeat(64), body: corrupt }, ...good], MAX, budget)
+    await expect(inflating, 'the claimed length does not pass the budget').resolves.toHaveLength(6)
+    const out = await inflating
     expect(out.slice(1).every((plain, i) => equalBytes(plain, good[i]!.plain))).toBe(true)
     expect(out[0]).toBe(corrupt)
     expect(budget.inflated).toBe(good.reduce((n, item) => n + item.plain.byteLength, 0))

@@ -41,6 +41,13 @@ function trappingModule(): WebAssembly.Module {
   return new WebAssembly.Module(Uint8Array.from(bytes))
 }
 
+/** What a check answers: a trap that escapes it as an exception fails the expectation. */
+function answerOf(check: () => boolean): boolean | undefined {
+  let answer: boolean | undefined
+  expect(() => { answer = check() }, 'a trap is a refusal, not a thrown RuntimeError').not.toThrow()
+  return answer
+}
+
 describe('ML-DSA-65 verification fails closed when the module traps', () => {
   it('refuses on a trap, never remembers it, and replaces the instance', () => {
     installMLDSA65Module(trappingModule())
@@ -48,13 +55,12 @@ describe('ML-DSA-65 verification fails closed when the module traps', () => {
     // Nearest refusal without a trap: a malformed length is refused before the module runs
     expect(verifyMLDSA65Sync(key, message, signature.subarray(1))).toBe(false)
     expect(mldsa65Traps()).toBe(0)
-    // A trap is a refusal, not a thrown RuntimeError
-    expect(verifyMLDSA65Sync(key, message, signature)).toBe(false)
+    expect(answerOf(() => verifyMLDSA65Sync(key, message, signature))).toBe(false)
     expect(mldsa65Traps()).toBe(1)
     // Not memoized: the same check runs again (on a fresh instance) instead of answering from the memo
-    expect(verifyMLDSA65Sync(key, message, signature)).toBe(false)
+    expect(answerOf(() => verifyMLDSA65Sync(key, message, signature))).toBe(false)
     expect(mldsa65Traps()).toBe(2)
-    expect(verifyMLDSA65MuSync(key, new Uint8Array(64), signature)).toBe(false)
+    expect(answerOf(() => verifyMLDSA65MuSync(key, new Uint8Array(64), signature))).toBe(false)
     expect(mldsa65Traps()).toBe(3)
   })
 })

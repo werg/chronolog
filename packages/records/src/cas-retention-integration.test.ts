@@ -192,9 +192,10 @@ describe('CAS retention across shared store owners', () => {
     const store = new InterveningStore(), cas = new ContentAddressedStore({ store })
     store.intervene = () => cas.pin(rootOf(store.interventions.length + 1))
     const bytes = utf8('written while holds keep landing')
-    // Before, the write retried outside the catalogue's lanes: every retry lost to the next hold
-    // and the put failed with CAS_RETENTION_CONTENTION after 128 rounds.
-    const hash = await cas.put(bytes)
+    // A retry outside the catalogue's lanes would lose to the next hold every time and end in
+    // CAS_RETENTION_CONTENTION.
+    const { hash } = prepareCasNode(bytes)
+    await expect(cas.put(bytes)).resolves.toBe(hash)
     store.intervene = undefined
     await Promise.all(store.interventions)
     // The first attempt lost to the hold that landed; the retry held the lanes and committed.

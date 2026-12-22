@@ -176,7 +176,7 @@ it('the service refuses a root missing a node, and a publication sent on a wrong
     const send = service.putContent.bind(service)
     service.putContent = async request => { puts++; return send(request) }
     app.session.noteHostHolds([mid])
-    await app.session.publishContent([root])
+    await expect(app.session.publishContent([root])).resolves.toBe(3)
     expect(puts).toBe(2)
     expect((await service.holdsContent(genesis.logId, [root, mid, under])).held).toEqual([root, mid, under])
   } finally { await app.close() }

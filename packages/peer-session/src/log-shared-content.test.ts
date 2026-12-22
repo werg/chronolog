@@ -107,8 +107,9 @@ describe('an image every page of a host shares', () => {
     expect((await image(checkout)).root).toBe(img.root)
     const seenA = traffic()
     const a = await device(host, first, owner, seenA, checkout)
-    const boundA = await bindOs(a.session, a.cas, img.root)
-    expect(boundA.bound.ok).toBe(true)
+    const bindingA = bindOs(a.session, a.cas, img.root)
+    await expect(bindingA).resolves.toMatchObject({ bound: { ok: true } })
+    const boundA = await bindingA
     expect(seenA.putNodes.filter(hash => img.nodes.has(hash))).toEqual([])
     expect(new Set(seenA.putNodes)).toEqual(new Set([boundA.descriptor, boundA.module]))
     // One probe, about the top of the new graph only
@@ -562,7 +563,7 @@ it('streams a peer-held multi-level tree directly over peer links after the firs
   const getSpy = vi.spyOn(host, 'getContent')
   const linked = link(peer.session, r.session)
   try {
-    expect(await r.session.fetchContent([root])).toBe(leaves.length + 1)
+    await expect(r.session.fetchContent([root])).resolves.toBe(leaves.length + 1)
     // Round 0 misses at host (1 getContent call) -> peer serves root -> peer-first streams all 32 leaves with 0 extra host calls!
     expect(getSpy).toHaveBeenCalledTimes(1)
     for (const h of [root, ...leaves]) {
@@ -633,13 +634,12 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   const childWriter = await device(childHost, childGenesis, owner, traffic())
   const mod = await childWriter.cas.put(utf8('export default { reduce(s) { return { ok: true, state: s }; }, query(s) { return s; } }'), [], 'public')
   await childWriter.session.publishContent([mod])
-  const bound = await childWriter.session.bindTopic({
+  await expect(childWriter.session.bindTopic({
     domain: 'os',
     topic: 'warm-tpl',
     module: `cas:sha256-${mod}`,
     initialState: { ckpt: `cas:sha256-${ckpt}` },
-  })
-  expect(bound.ok).toBe(true)
+  })).resolves.toMatchObject({ ok: true })
 })
 
 it('holdsContent checks sharedContent before casStore to avoid per-key R2 miss I/O', async () => {

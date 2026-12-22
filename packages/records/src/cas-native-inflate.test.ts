@@ -85,7 +85,7 @@ describe('CAS reads in a host without node:zlib', () => {
     expect(streams).toBe(1)
     // A stream with bytes after its end: the native inflate rejects it, fflate and node:zlib decode it
     const trailing = new Uint8Array([...frame, 1, 2, 3])
-    expect(await records.decodeCasBodyAsync(trailing, 1 << 20)).toEqual(decodeCasBody(trailing, 1 << 20))
+    await expect(records.decodeCasBodyAsync(trailing, 1 << 20)).resolves.toEqual(decodeCasBody(trailing, 1 << 20))
     // A stream that inflates past what it declares, a corrupt one, and an empty one are rejected as before
     const short = frame.slice()
     new DataView(short.buffer).setUint32(4, node.byteLength - 1)
