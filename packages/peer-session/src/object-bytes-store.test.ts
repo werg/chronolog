@@ -71,38 +71,116 @@ function createMemoryBucket() {
 }
 
 describe('object-bytes-store', () => {
-  it('routes bulk CAS batches into Bloom-indexed packs and keeps small CoW deltas direct', async () => {
+  it('commits a small write, its content included, with one put, and folds the tail when it is full', async () => {
     clearObjectStoreCaches()
     const mem = createMemoryBucket()
-    const prefix = 'logs/t1/'
+    const prefix = 'logs/one-put/'
+    const facts = new Map<string, Uint8Array>()
+    const write = async (i: number) => {
+      const key = `fact/${String(i).padStart(6, '0')}`, value = new Uint8Array(5_000).fill(i)
+      facts.set(key, value)
+      await transactObjectLogStore(mem.bucket, prefix, async s => {
+        await s.store.put(key, value)
+        await s.store.put('head', utf8(String(i)))
+        await s.casStore.put(`cas/public/${i}`, utf8(`note ${i}`))
+      })
+    }
+    await write(0)
+    expect(mem.counts().putCount).toBe(1)
+    for (let i = 1; i < 100; i++) await write(i)
+    expect(mem.counts().putCount).toBeLessThan(160)
 
-    // Bulk batch (> casPackThreshold=4) packs into log-cas-store/manifest with a Bloom filter
-    const bulk = Array.from({ length: 12 }, (_, i) => ({ key: `bulk-${i}`, value: utf8(`payload-${i}`) }))
-    await transactObjectLogStore(mem.bucket, prefix, async s => {
-      await s.casStore.putMany!(bulk)
-    }, { casPackThreshold: 4 })
-    expect(mem.objects.has(`${prefix}log-cas-store/manifest`)).toBe(true)
-    expect(mem.objects.has(`${prefix}log-cas-kv/bulk-0`)).toBe(false)
-
-    // Small interactive CoW delta (<= casPackThreshold) writes directly to log-cas-kv/ without rewriting packs
-    const packManifestBefore = mem.objects.get(`${prefix}log-cas-store/manifest`)!.etag
-    await transactObjectLogStore(mem.bucket, prefix, async s => {
-      await s.casStore.put('delta-1', utf8('cow-page'))
-    }, { casPackThreshold: 4 })
-    expect(mem.objects.get(`${prefix}log-cas-store/manifest`)!.etag).toBe(packManifestBefore)
-    expect(mem.objects.has(`${prefix}log-cas-kv/delta-1`)).toBe(true)
-
-    // Cold isolate reads: Bloom filter skips packed index packs for direct keys and avoids 404 probes for packed keys
     clearObjectStoreCaches()
+    const snap = await openObjectLogSnapshot(mem.bucket, prefix)
+    expect(await snap.store.keys!('fact/')).toEqual([...facts.keys()])
+    for (const [key, value] of facts) expect(await snap.store.get(key)).toEqual(value)
+    for (let i = 0; i < 100; i++) expect(await snap.casStore.get(`cas/public/${i}`)).toEqual(utf8(`note ${i}`))
+    expect(await snap.lastKey('fact/')).toBe('fact/000099')
+    // A write that changes nothing costs nothing
     mem.resetCounts()
-    const snap = await openObjectLogSnapshot(mem.bucket, prefix, { casPackThreshold: 4 })
-    expect(await snap.casStore.get('bulk-7')).toEqual(utf8('payload-7'))
-    expect(mem.counts().getKeys.some(k => k.includes('log-cas-kv/bulk-7'))).toBe(false)
+    await transactObjectLogStore(mem.bucket, prefix, s => s.store.put('head', utf8('99')))
+    expect(mem.counts().putCount).toBe(0)
+  })
 
-    mem.resetCounts()
-    expect(await snap.casStore.get('delta-1')).toEqual(utf8('cow-page'))
-    expect(mem.counts().getKeys.some(k => k.includes('log-cas-store/index/'))).toBe(false)
-    expect(mem.counts().getKeys).toContain(`${prefix}log-cas-kv/delta-1`)
+  it('reads what a plain map holds, through folds, lost races, reopening, sweeps and a change of tail size', async () => {
+    let seed = 7
+    const rnd = (n: number) => { seed = Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9 | 0; return (seed >>> 0) % n }
+    const shape = (value: Uint8Array) => `${value.length} of ${value[0]}, ${value.at(-1)}`
+    for (const [run, sizes] of [[0], [2_000], [64 * 1024], [2_000, 0], [0, 2_000, 9_000]].entries()) {
+      clearObjectStoreCaches()
+      const mem = createMemoryBucket()
+      const prefix = `logs/model-${run}/`
+      const model = { store: new Map<string, Uint8Array>(), casStore: new Map<string, Uint8Array>() }
+      const change = (part: 'store' | 'casStore') => {
+        const key = `${'ab'[rnd(2)]}/${String(rnd(60)).padStart(3, '0')}`
+        // Content is named by what it is: one key, one value
+        const size = part === 'casStore' ? [10, 700, 14_000][Number(key.slice(2)) % 3]! : [0, 30, 900, 13_000][rnd(4)]!
+        return { part, key, value: rnd(4) === 0 ? null : new Uint8Array(size).fill(part === 'casStore' ? Number(key.slice(2)) : rnd(256)) }
+      }
+      for (let step = 0; step < 120; step++) {
+        const options = { tailBytes: sizes[step % sizes.length]!, readerGraceMs: 0 }
+        const batches = Array.from({ length: rnd(5) === 0 ? 3 : 1 }, () => Array.from({ length: 1 + rnd(6) }, () => change(rnd(3) ? 'store' : 'casStore')))
+        // Concurrent commits touch their own keys, so their order does not matter
+        const claimed = new Set<string>()
+        const own = batches.map(batch => {
+          const mine = new Map(batch.filter(c => !claimed.has(c.part + c.key)).map(c => [c.part + c.key, c]))
+          for (const id of mine.keys()) claimed.add(id)
+          return [...mine.values()]
+        })
+        await Promise.all(own.map(batch => transactObjectLogStore(mem.bucket, prefix, async s => {
+          for (const c of batch) await (c.value ? s[c.part].put(c.key, c.value) : s[c.part].delete!(c.key))
+        }, options)))
+        for (const c of own.flat()) {
+          if (c.value) model[c.part].set(c.key, c.value)
+          else model[c.part].delete(c.key)
+        }
+        if (step % 10 === 5) clearObjectStoreCaches()
+        if (step % 30 === 29) await sweepObjectLogGarbage(mem.bucket, prefix, { now: Date.now() + 1, readerGraceMs: 0 })
+        if (step % 4) continue
+        const snap = await openObjectLogSnapshot(mem.bucket, prefix, options)
+        for (const part of ['store', 'casStore'] as const) {
+          for (const p of ['', 'a/', 'b/']) {
+            const want = [...model[part]].filter(([k]) => k.startsWith(p)).sort(([a], [b]) => a < b ? -1 : 1)
+            expect(await snap[part].keys!(p)).toEqual(want.map(([k]) => k))
+            const got = []
+            for await (const e of snap[part].iteratePrefix!(p)) got.push([e.key, shape(e.value)])
+            expect(got).toEqual(want.map(([k, v]) => [k, shape(v)]))
+          }
+          const after = [...model[part].keys()].sort().filter(k => k > 'a/030' && k < 'b/020').slice(0, 5)
+          const page = []
+          for await (const e of snap[part].iteratePrefix!('', { after: 'a/030', before: 'b/020', limit: 5 })) page.push(e.key)
+          expect(page).toEqual(after)
+        }
+        expect(await snap.lastKey('a/')).toBe([...model.store.keys()].filter(k => k.startsWith('a/')).sort().at(-1) ?? null)
+      }
+    }
+  })
+
+  it('carries on a log written before the tail, whose garbage and direct content are objects of their own', async () => {
+    clearObjectStoreCaches()
+    const mem = createMemoryBucket()
+    const prefix = 'logs/before/'
+    const base = `${prefix}log-store/`
+    const b64 = (text: string) => btoa(text)
+    await mem.bucket.put(`${base}index/one`, JSON.stringify([[['l:a', { data: b64('1') }], ['l:b', { object: `${base}body`, size: 13_000 }]]]))
+    await mem.bucket.put(`${base}body`, new Uint8Array(13_000).fill(3))
+    await mem.bucket.put(`${base}old`, new Uint8Array(1))
+    await mem.bucket.put(`${base}gc/r1`, JSON.stringify([{ name: `${base}old`, key: 'l:b' }, { name: `${base}body`, key: 'l:b' }]))
+    await mem.bucket.put(`${prefix}log-cas-kv/cas/x`, utf8('direct'))
+    await mem.bucket.put(`${base}manifest`, JSON.stringify({ leaves: [['l:a', 'index/one', 0]], bytes: 13_001 }))
+
+    await transactObjectLogStore(mem.bucket, prefix, s => s.store.put('c', utf8('2')))
+    const snap = await openObjectLogSnapshot(mem.bucket, prefix)
+    expect(await snap.store.keys!('')).toEqual(['a', 'b', 'c'])
+    expect(await snap.store.get('b')).toEqual(new Uint8Array(13_000).fill(3))
+    expect(await snap.casStore.get('cas/x')).toEqual(utf8('direct'))
+    // The record names one body that is still used: only the other goes
+    expect(await sweepObjectLogGarbage(mem.bucket, prefix, { now: Date.now() + 3_600_000 })).toBe(1)
+    expect(mem.objects.has(`${base}old`)).toBe(false)
+    expect(mem.objects.has(`${base}body`)).toBe(true)
+    // Swept once, the log is never listed again
+    mem.bucket.list = () => { throw new Error('listed') }
+    expect(await sweepObjectLogGarbage(mem.bucket, prefix)).toBe(0)
   })
 
   it('enforces maxBytes storage limits and sweeps retired packs past readerGraceMs', async () => {
@@ -185,12 +263,12 @@ describe('object-bytes-store', () => {
     }
   })
 
-  it('packs interactive multi-node CAS batches (>8 keys) into O(1) puts and deduplicates manifest refresh on concurrent misses', async () => {
+  it('stores a batch of small content in O(1) puts and deduplicates manifest refresh on concurrent misses', async () => {
     clearObjectStoreCaches()
     const mem = createMemoryBucket()
     const prefix = 'logs/pack-interactive/'
 
-    // 40 keys (~20 CAS nodes + 20 completeness markers): must pack under default threshold (<= 3 PUTs instead of 40)
+    // 40 keys (~20 CAS nodes + 20 completeness markers): one manifest instead of 40 objects
     const batch = Array.from({ length: 40 }, (_, i) => ({
       key: i < 20 ? `cas/public/${String(i).padStart(64, '0')}` : `log/l1/c/${String(i - 20).padStart(64, '0')}`,
       value: i < 20 ? utf8(`node-body-${i}`) : utf8('2'),

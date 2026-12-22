@@ -3547,8 +3547,9 @@ export class LogService {
     const reachable = await this.cas.reachable(liveRoots)
     const toDelete: string[] = []
     let retainedNodes = 0
-    if (!this.#casStore.iteratePrefix) return { sweptNodes: 0, retainedNodes: reachable.size }
-    for await (const { key } of this.#casStore.iteratePrefix('cas/')) {
+    // Names only: reading the nodes' bytes to learn their keys would fetch every large one
+    if (!this.#casStore.keys) return { sweptNodes: 0, retainedNodes: reachable.size }
+    for (const key of await this.#casStore.keys('cas/')) {
       const hash = key.slice(key.lastIndexOf('/') + 1)
       if (reachable.has(hash)) retainedNodes += 1
       else toDelete.push(key)
@@ -3578,9 +3579,9 @@ export class LogService {
       const checked = await this.#checkRequest(log, request, 'delete_log', 'govern')
       if (!checked.ok) throw new Error(checked.reason)
       for (const e of await this.#scan(LogStoreKeys.log(logId))) this.#del(e.key)
-      if (this.#casStore !== this.store && this.#casStore.iteratePrefix) {
+      if (this.#casStore !== this.store && this.#casStore.keys) {
         for (const prefix of [LogStoreKeys.content(logId, ''), LogStoreKeys.contentComplete(logId, '')]) {
-          for await (const { key } of this.#casStore.iteratePrefix(prefix)) this.#del(key, this.#casStore)
+          for (const key of await this.#casStore.keys(prefix)) this.#del(key, this.#casStore)
         }
       }
       log.deleted = true

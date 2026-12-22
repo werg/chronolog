@@ -630,10 +630,14 @@ export { wantedNeighbours, DEFAULT_MAX_NEIGHBOURS } from './log-peer-mesh.js'
  * The signal stream is a session's only channel to the relay. When it drops, or will not open, the
  * session opens another after `SIGNAL_STREAM_RETRY_MS`, doubling with each failure in a row up to
  * `SIGNAL_STREAM_RETRY_MAX_MS` (a quarter more at random, so members part from a shared outage at
- * different times). Its links carry signals among members meanwhile.
+ * different times). After `SIGNAL_STREAM_PATIENT` failures (about two minutes) the stream is likely
+ * blocked where this device is, not briefly down: the wait goes on doubling, up to
+ * `SIGNAL_STREAM_BLOCKED_MS`. Its links carry signals among members meanwhile.
  */
 export const SIGNAL_STREAM_RETRY_MS = 250
 export const SIGNAL_STREAM_RETRY_MAX_MS = 4_000
+export const SIGNAL_STREAM_PATIENT = 32
+export const SIGNAL_STREAM_BLOCKED_MS = 60_000
 /** A stream open at least this long ended normally; one that closed sooner counts as a failed attempt (a server that keeps closing them). */
 export const SIGNAL_STREAM_STABLE_MS = 30_000
 /** Roots per `publishContent` when a sync sends content that waited (a service takes up to 4096). */
@@ -5124,7 +5128,10 @@ export class LogApplicationSession {
 
   /** The wait before the next signal stream after `failures` failed or dropped ones in a row (`SIGNAL_STREAM_RETRY_*`). */
   static signalStreamRetryMs(failures: number, random = Math.random): number {
-    return Math.min(SIGNAL_STREAM_RETRY_MAX_MS, SIGNAL_STREAM_RETRY_MS * 2 ** Math.min(failures, 16)) * (1 + random() / 4)
+    const wait = failures <= SIGNAL_STREAM_PATIENT
+      ? Math.min(SIGNAL_STREAM_RETRY_MAX_MS, SIGNAL_STREAM_RETRY_MS * 2 ** Math.min(failures, 16))
+      : Math.min(SIGNAL_STREAM_BLOCKED_MS, SIGNAL_STREAM_RETRY_MAX_MS * 2 ** Math.min(failures - SIGNAL_STREAM_PATIENT, 16))
+    return wait * (1 + random() / 4)
   }
 
   /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
