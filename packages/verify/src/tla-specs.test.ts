@@ -443,7 +443,7 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
 }
 
 // Preserve the tighter search budgets and reachability floors of the focused suites.
-const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number }>> = {
+const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; minStates: number; timeout?: number }>> = {
   AuthorityModel: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
   BranchingAndInclusion: { maxStates: 200_000, maxDepth: 48, minStates: 150_000 },
   ContinuationConsent: { maxStates: 10_000, maxDepth: 32, minStates: 21 },
@@ -475,8 +475,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   SealRatchet: { maxStates: 100_000, maxDepth: 48, minStates: 1_800 },
   SequenceProofComposition: { maxStates: 100_000, maxDepth: 48, minStates: 500 },
   // AnchorFinality's anchor-quorum states (one equivocator tolerated), equal weights and signer 1
-  // weighing 2, plus the abstract guard's: 226,620 states
-  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 220_000 },
+  // weighing 2, plus the abstract guard's: 226,620 states, 15 s on a CI runner
+  VerifierFinality: { maxStates: 600_000, maxDepth: 48, minStates: 220_000, timeout: 180_000 },
 }
 
 describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts)', () => {
@@ -489,7 +489,7 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
 
   for (const file of files.filter(file => file.endsWith('.tla'))) {
     const name = file.slice(0, -4)
-    const { maxStates, maxDepth, minStates } = bounds[name] ?? { maxStates: 100_000, maxDepth: 48, minStates: 6 }
+    const { maxStates, maxDepth, minStates, timeout } = bounds[name] ?? { maxStates: 100_000, maxDepth: 48, minStates: 6 }
     const load = async () => {
       const [source, config] = await Promise.all([
         readFile(resolve(root, file), 'utf8'),
@@ -502,7 +502,7 @@ describe('Layer 1 — Chronolog TLA+ Protocol Specifications (checked via tla-ts
       expect(result.verdict, `${name} failed: ${result.reason ?? ''} (${result.violationName ?? ''})`).toBe('proved')
       expect(result.distinctStates).toBeGreaterThanOrEqual(minStates)
       expect(mutations[name]?.length, `${name} needs a negative control`).toBeGreaterThan(0)
-    })
+    }, timeout)
 
     for (const [description, guard, replacement, invariant] of mutations[name] ?? []) {
       it(`refutes specs/tla/${name}.tla: ${description}`, async () => {
