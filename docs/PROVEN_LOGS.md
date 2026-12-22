@@ -89,7 +89,7 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 | `history` | A list with one item for each batch that had facts of this domain: the root of its entries, the root of what came of them |
 
 - `history` starts at genesis. It shows what came of any fact, but not that a fact was *never* made. A device keeps only its edge.
-- The authority domain has the same tree, with its rows in place of topics.
+  The authority domain has the same tree, with its rows in place of topics.
 - The root is computed only at positions that somebody signs or asks about, never per fact.
 - Entries of private domains are salted, so that a path does not let anyone guess its neighbours.
 - **Maps have no order.** Reducers and queries notice nothing. But "all payments in June" can be shown to be
@@ -116,7 +116,7 @@ own, and its answers come with evidence like any other's. The header is designed
   - Who may sign roots is a row in the page's authority state. By default any one owner or admin, as with checkpoints today.
     Their device does it by itself with each checkpoint, and when somebody asks. So an author gets answers without
     setting anything up. They rest on one person's word, and say so. `k: 2` needs two *people*, not two devices of one.
-  - If no such device is open, the answer waits. The page itself does not.
+    If no such device is open, the answer waits. The page itself does not.
 - **Early**: a header marked `early` about a state that is not final. It is one person's word, and shows up as that. **A source
   names a role for it, not a key**, and the path that shows the signer has the role comes from the last *final* authority state,
   which must be fresh too (`maxAgeMs`). So a stolen device stops counting once it is removed. An early header may take a
@@ -127,18 +127,21 @@ of signers since then, the evidence has a *link*: a header by the old signers, a
 authority state that names the new ones. Evidence grows with changes of signers, not with history.
 One signer's evidence is about 5 KB, three signers' about 15 KB, plus a few KB of path (estimates).
 
-**When signers are replaced by a recovery.** Keys apart from the signers can end them at a height and name new ones. On a page with one host
-these are its owner's by default, so an owner can always leave a host. So points are ordered by *(number of the recovery, height)*, and
-the first header afterwards has the act that names the new signers as its previous one. Between the two acts, ending and naming, a source gives no answers. A reader whose last final point lies
+**When signers are replaced by a recovery.** Keys apart from the signers can end them at a height and name new ones: two acts, *end* and
+*start* (`09-LEAST-WORK.md` §4). This is settled for ledgers under a committee. **For a page and its host it is open**; the aim is that an owner
+can always leave a host. The header carries the number of the recovery, points are ordered by *(recovery, height)*, and the first header
+afterwards has the start act as its previous one. A reader whose last final point lies
 
-- **at or below that height** takes the act as a link. The quorum that counts is the one named by the state there.
+- **at or below the end** takes the acts as a link. The quorum that counts is the one the state there names, or the last start act.
 - **above it** believed something the log has given up. What it used stays used, and `used` is never rolled back: the same receipt does not count
-  again. Then the source decides. `follow` (pages, numbers, rights) goes on with the new history, and a right that only the lost state gave ends
-  at once. `stop` (anything `once`, contracts, vaults) takes no new answers until whoever may change the source agrees. Claims and waiting periods
-  that began above the height end.
+  again. Claims and waiting periods that began above end. Then the source decides: `stop` (anything `once`, contracts, vaults) takes no new
+  answers until whoever may change the source agrees; `follow` goes on with the new history, and a right that only the lost state gave ends at once.
+  That pages, numbers and rights should `follow` by default is a proposal.
 
-After that the old signers count for nothing above it. Two different acts with one number stop the source always. A reader who has not heard of the
-act still believes the old signers, so it is pushed to known readers. An answer says "final, and its owner can recover the log".
+Once a reader knows the end act, the old signers count for nothing above it, and there are no `once` answers until the start. Two different acts with
+one number stop the source always. A reader who has not heard still believes the old signers, so the acts are pushed to known readers.
+**"Final" means "unless the log is recovered".** A ledger's own replicas go back by an hour at most. So a `once` answer from a source with such a
+quorum waits until that log has a header dated more than that span later. Whoever cannot wait takes the risk knowingly.
 
 ### 4.3 Valid: one claim, several kinds of evidence
 

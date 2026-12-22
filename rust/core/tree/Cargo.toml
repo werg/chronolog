@@ -1,0 +1,21 @@
+[package]
+name = "chronolog-tree"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+license.workspace = true
+description = "The state tree of Chronolog's logs and ledgers (docs/STATE_TREE.md): maps, lists and values under one 32-byte root"
+
+[features]
+default = ["std"]
+std = ["blake3/std"]
+
+[dependencies]
+# `platform` (many nodes at once) is public but not promised, so the version is exact
+blake3 = { version = "=1.8.9", default-features = false }
+
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+blake3 = { version = "=1.8.9", default-features = false, features = ["wasm32_simd"] }
+
+[dev-dependencies]
+serde_json = "1"

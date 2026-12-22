@@ -1,0 +1,19 @@
+{
+  "name": "@chronolog/state-tree",
+  "version": "0.3.3",
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./rights": "./src/rights.ts"
+  },
+  "dependencies": {
+    "@chronolog/authority": "workspace:*",
+    "@chronolog/canonical": "workspace:*",
+    "@noble/hashes": "1.8.0"
+  },
+  "devDependencies": {
+    "@chronolog/datalog": "workspace:*",
+    "@chronolog/kernel": "workspace:*",
+    "fast-check": "4.11.0"
+  }
+}

@@ -1,0 +1,145 @@
+//! What a node is, in bytes (docs/STATE_TREE.md §1).
+
+use crate::{hash, keys, Digest};
+use alloc::vec::Vec;
+
+/// An empty part of a map, and a list's item that is not there. No input is known that hashes to it.
+pub const EMPTY: Digest = [0; 32];
+
+/// What a `top` closes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Kind {
+    Map = 1,
+    List = 2,
+    Text = 3,
+    Bytes = 4,
+}
+
+/// A text or byte string longer than this is a list of pieces of this size.
+pub const PIECE: usize = 4096;
+pub type Salt = [u8; 16];
+
+/// `root ‖ kind (1) | count (8, little-endian) | salt (16) | zeros (7)`, as `keys::TOP` hashes it.
+pub fn top_block(root: &Digest, kind: Kind, count: u64, salt: Option<&Salt>) -> hash::Block {
+    let mut block = [0; 64];
+    block[..32].copy_from_slice(root);
+    block[32] = kind as u8;
+    block[33..41].copy_from_slice(&count.to_le_bytes());
+    if let Some(salt) = salt {
+        block[41..57].copy_from_slice(salt);
+    }
+    block
+}
+
+pub fn top(root: &Digest, kind: Kind, count: u64, salt: Option<&Salt>) -> Digest {
+    hash::node(&keys::TOP, &top_block(root, kind, count, salt))
+}
+
+pub fn value(bytes: &[u8], salt: Option<&Salt>) -> Digest {
+    match salt {
+        None => hash::bytes(&keys::VALUE, &[], bytes),
+        Some(salt) => hash::bytes(&keys::SALTED_VALUE, salt, bytes),
+    }
+}
+
+pub fn piece(bytes: &[u8], salt: Option<&Salt>) -> Digest {
+    match salt {
+        None => hash::bytes(&keys::PIECE, &[], bytes),
+        Some(salt) => hash::bytes(&keys::SALTED_PIECE, salt, bytes),
+    }
+}
+
+/// Exactly 64 bytes laid out by someone's own rules.
+pub fn record(bytes: &[u8; 64]) -> Digest {
+    hash::node(&keys::RECORD, bytes)
+}
+
+/// The steps from a list of `count` items to its root.
+pub fn depth(count: u64) -> u32 {
+    if count < 2 { 0 } else { 64 - (count - 1).leading_zeros() }
+}
+
+/// Empty parts of a list, `level` steps above the items.
+pub fn empties(levels: u32) -> Vec<Digest> {
+    let mut all = alloc::vec![EMPTY];
+    for level in 0..levels as usize {
+        all.push(hash::pair(&keys::LIST_INNER, &all[level], &all[level]));
+    }
+    all
+}
+
+/// The root of a list of digests.
+pub fn list_root(mut row: Vec<Digest>) -> Digest {
+    let mut empty = EMPTY;
+    while row.len() > 1 {
+        row = hash::level(&keys::LIST_INNER, &row, &empty);
+        empty = hash::pair(&keys::LIST_INNER, &empty, &empty);
+    }
+    row.first().copied().unwrap_or(EMPTY)
+}
+
+/// One step of a path as bytes: its kind (1 text, 2 bytes, 3 whole number), then UTF-8, the bytes, or eight bytes
+/// little-endian. So `1` and `"1"` are two keys, and nothing ever splits a string into steps.
+pub fn step_ok(step: &[u8]) -> bool {
+    match step.split_first() {
+        Some((1, text)) => core::str::from_utf8(text).is_ok(),
+        Some((2, _)) => true,
+        Some((3, number)) => number.len() == 8,
+        _ => false,
+    }
+}
+
+pub fn text(step: &str) -> Vec<u8> {
+    [&[1], step.as_bytes()].concat()
+}
+
+pub fn number(step: i64) -> Vec<u8> {
+    [&[3][..], &step.to_le_bytes()].concat()
+}
+
+/// The item of a list of `count` that `step` names.
+pub fn index(step: &[u8], count: u64) -> Option<u64> {
+    if step.first() != Some(&3) {
+        return None;
+    }
+    let n = i64::from_le_bytes(step[1..].try_into().ok()?);
+    u64::try_from(n).ok().filter(|n| *n < count)
+}
+
+/// Where a map keeps the entry of `step`.
+pub fn place(step: &[u8]) -> Digest {
+    hash::bytes(&keys::KEY, &[], step)
+}
+
+/// The turn a map takes at `depth`: the bits of the place's bytes in order, highest first. `false` is left.
+#[inline]
+pub fn turn(place: &Digest, depth: usize) -> bool {
+    place[depth >> 3] >> (7 - (depth & 7)) & 1 == 1
+}
+
+/// Where the salts below one map, list or value come from. A member's own is made from its container's, so handing over that of
+/// a container opens all of it and nothing beside it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Salted {
+    /// Shown with the value, or with every path through the container.
+    pub salt: Salt,
+    /// Shown only with a whole container.
+    pub secret: [u8; 16],
+}
+
+impl Salted {
+    fn of(digest: Digest) -> Self {
+        Self { salt: digest[..16].try_into().unwrap(), secret: digest[16..].try_into().unwrap() }
+    }
+    /// The salts of a whole state, from the 32-byte key its readers hold.
+    pub fn root(state_key: &[u8; 32]) -> Self {
+        Self::of(hash::bytes(&keys::SECRET, &[], state_key))
+    }
+    pub fn member(&self, place: &Digest) -> Self {
+        Self::of(hash::bytes(&keys::SECRET, &self.secret, place))
+    }
+    pub fn item(&self, index: u64) -> Self {
+        Self::of(hash::bytes(&keys::SECRET, &self.secret, &index.to_le_bytes()))
+    }
+}

@@ -1,0 +1,127 @@
+import { encodeKernelCbor } from '@chronolog/kernel'
+import { expect, it } from 'vitest'
+import { type Digest, digestBytes, digestOf } from './blake3.js'
+import { EMPTY, emptyList, keyBytes, KIND, type Path, placeOf, rootSalted, type Step, topDigest, TREE_FORMAT, USES, valueDigest } from './layout.js'
+import { EMPTY_LIST, type List, listRoot, listWith } from './list.js'
+import { type Hashed, mapInnerDigest, mapLeafDigest, mapRoot, mapWith } from './map.js'
+import { modelDigest, modelList, modelMap, modelSalts } from './model.test-support.js'
+import { check, prove, recordWitness, StateView } from './witness.js'
+import { plainBytes, recordNode, treeOf } from './tree.js'
+
+const hex = (d: Digest | Uint8Array): string => Buffer.from(d instanceof Int32Array ? digestBytes(d) : d).toString('hex')
+const stateKey = Uint8Array.from({ length: 32 }, (_, i) => i)
+const salts = rootSalted(stateKey)
+
+const stepOf = (s: Step): object => (typeof s === 'string' ? { text: s } : s instanceof Uint8Array ? { bytes: hex(s) } : { number: String(s) })
+/** Two places with `bits` in common, the way someone would look for them. */
+const pair = (bits: number): [Digest, Digest] => {
+  const a = digestBytes(placeOf('pair'))
+  const b = a.slice()
+  b[bits >> 3]! ^= 128 >> (bits & 7)
+  return [digestOf(a), digestOf(b)]
+}
+const u64 = (n: number): number[] => { const b = Buffer.alloc(8); b.writeBigUInt64LE(BigInt(n)); return [...b] }
+
+/** What every implementation of the tree must build and refuse. `vitest run -u` writes the file after a change of the format. */
+function vectors(): object {
+  const digest = (n: number): Digest => valueDigest(plainBytes(n))
+  const map = (entries: readonly (readonly [Digest, Digest])[]): object =>
+    ({ entries: entries.map(e => e.map(hex)), root: hex(mapRoot(mapWith<Hashed>(null, entries.map(([place, d]) => ({ place, value: { digest: d } }))).root)) })
+  const items = (count: number): object => {
+    const list = Array.from({ length: count }, (_, index) => ({ index, value: { digest: digest(index) } }))
+    return { items: list.map(i => hex(i.value.digest)), root: hex(listRoot(listWith(EMPTY_LIST as List<Hashed>, count, list))) }
+  }
+  const numbered = (n: number): [Digest, Digest][] => Array.from({ length: n }, (_, i) => [placeOf(i), digest(i)])
+  const state = {
+    title: 'Räder', paid: { p1: { to: 'shop', amount: 5 }, 'p1/note': { to: 'me', amount: 0.5 } }, list: ['a', 'b', 'c', 'd', 'e'], none: null, empty: {}, no: [],
+    big: 12345678901234567890n, minus: -7, raw: Uint8Array.of(1, 2, 3), long: 'é'.repeat(5000), blob: new Uint8Array(4097).fill(9), many: Object.fromEntries(numbered(30).map((_, i) => [`k${i}`, i])),
+  }
+  const states = [null, true, 0, -1, 1.5, 'x'.repeat(4096), 'x'.repeat(4097), {}, [], [[]], { a: undefined, b: 1 }, new Map<Step, unknown>([[1, 'one'], ['1', 'text'], [Uint8Array.of(1), 'bytes']]), state]
+  const proofs: object[] = []
+  const paths: Path[] = [
+    [], ['title'], ['title', 'x'], ['paid', 'p1', 'amount'], ['paid', 'p1/note'], ['paid', 'p1', 'note'], ['list', 0], ['list', 4], ['list', 5], ['list', -1], ['list', '0'],
+    ['empty', 'x'], ['no', 0], ['long'], ['blob', 0], ['many', 'k17'], ['many', 'k30'], ['many', 'k31'], ['many', 17], ['big'], ['raw'], ['none'],
+  ]
+  for (const s of [undefined, salts]) {
+    const tree = treeOf(state, s)
+    for (const path of paths) {
+      const proof = prove(tree, path, s)
+      const answer = check(tree.digest, path, proof)
+      proofs.push({
+        root: hex(tree.digest), path: path.map(stepOf), proof: hex(proof),
+        answer: answer.found === false ? false
+          : { found: answer.found, digest: hex(answer.digest), ...(answer.found === 'value' ? { value: hex(plainBytes(answer.value)) } : 'count' in answer ? { count: answer.count } : {}) },
+      })
+    }
+  }
+  const one = treeOf({ a: 1 })
+  const a = placeOf('a')
+  const leaf = mapLeafDigest(a, digest(1))
+  const under = hexBit(a) === 0 ? mapInnerDigest(leaf, EMPTY) : mapInnerDigest(EMPTY, leaf)
+  const entry = [8, ...digestBytes(a), 1, 1, 0, 0, 0, 1]
+  const refuse = (why: string, root: Digest, path: Path, proof: readonly number[] | Uint8Array): object => ({ why, root: hex(root), path: path.map(stepOf), proof: hex(Uint8Array.from(proof)) })
+  const record = Uint8Array.from({ length: 64 }, (_, i) => i)
+  const list = treeOf([1, 2, 3])
+  return {
+    format: TREE_FORMAT,
+    note: 'Digests, keys and proofs are in hex. A state is in the kernel\'s canonical CBOR. Written by src/vectors.test.ts',
+    uses: Object.fromEntries(Object.entries(USES).map(([name, key]) => [name, hex(key)])),
+    empty: { map: hex(EMPTY), list: [0, 1, 2, 3, 20].map(level => ({ level, root: hex(emptyList(level)) })) },
+    keys: ['', 'a', '1', 'é', 1, 0, -1, Number.MAX_SAFE_INTEGER, -(2n ** 63n), Uint8Array.of(0x31), new Uint8Array(0)].map(k => ({ key: stepOf(k), bytes: hex(keyBytes(k)), place: hex(placeOf(k)) })),
+    maps: [[], numbered(1), numbered(2), numbered(3), numbered(100), pair(1).map((p, i) => [p, digest(i)] as const), pair(64).map((p, i) => [p, digest(i)] as const), pair(255).map((p, i) => [p, digest(i)] as const)].map(map),
+    lists: [0, 1, 2, 3, 4, 5, 8, 9, 33].map(items),
+    tops: ([[EMPTY, KIND.map, 0], [EMPTY, KIND.list, 0], [leaf, KIND.map, 1], [leaf, KIND.list, 2 ** 40 + 1], [leaf, KIND.text, 5000], [leaf, KIND.bytes, 5000]] as const)
+      .map(([root, kind, count]) => ({ root: hex(root), kind, count, digest: hex(topDigest(root, kind, count)), salt: hex(salts.salt), salted: hex(topDigest(root, kind, count, salts.salt)) })),
+    records: [{ bytes: hex(record), digest: hex(recordNode(record).digest) }],
+    stateKey: hex(stateKey),
+    states: states.map(v => ({ state: hex(encodeKernelCbor(v)), digest: hex(treeOf(v).digest), salted: hex(treeOf(v, salts).digest) })),
+    proofs,
+    changes: [undefined, salts].map(s => {
+      const tree = treeOf(state, s)
+      const edits = [
+        { path: ['paid', 'p1', 'amount'], value: 4 }, { path: ['paid', 'p2'], value: { to: 'me', amount: 1 } }, { path: ['paid', 'p1/note'], gone: true as const },
+        { path: ['list', 5], value: 'f' }, { path: ['list', 0], value: null }, { path: ['many', 'k3'], gone: true as const },
+      ]
+      let after = EMPTY
+      const witness = recordWitness(tree, w => { after = (w.with(edits) as StateView).root }, s)
+      return {
+        salted: s !== undefined, root: hex(tree.digest), witness: hex(witness), after: hex(after),
+        edits: edits.map(e => ({ path: e.path.map(stepOf), ...('gone' in e ? { gone: true } : { state: hex(encodeKernelCbor(e.value)) }) })),
+      }
+    }),
+    refused: [
+      refuse('an entry alone in its part, not written as one', topDigest(under, KIND.map, 2), ['a'], [0, 3, ...u64(2), 9, ...(hexBit(a) === 0 ? [...entry, 7] : [7, ...entry])]),
+      refuse('the same, with the entry not opened', topDigest(under, KIND.map, 2), ['none'], [0, 3, ...u64(2), 9, ...(hexBit(a) === 0 ? [0, ...digestBytes(leaf), 7] : [7, 0, ...digestBytes(leaf)])]),
+      refuse('an entry on the wrong side', topDigest(mapInnerDigest(leaf, leaf), KIND.map, 2), ['a'], [0, 3, ...u64(2), 9, ...entry, ...entry]),
+      refuse('a count of two for one entry', topDigest(leaf, KIND.map, 2), ['a'], [0, 3, ...u64(2), ...entry]),
+      refuse('a map that has entries, said to be empty', one.digest, ['a'], [0, 3, ...u64(0), 7]),
+      refuse('an empty part written out', topDigest(EMPTY, KIND.map, 1), ['a'], [0, 3, ...u64(1), 0, ...digestBytes(EMPTY)]),
+      refuse('a map not opened on the way', one.digest, ['a'], [0, 3, ...u64(1), 0, ...digestBytes(leaf)]),
+      refuse('a list not opened although it has the item', list.digest, [2], prove(list, [])),
+      refuse('an object written as a plain value', valueDigest(encodeKernelCbor({})), [], [0, 1, 1, 0, 0, 0, 0xa0]),
+      refuse('a number written the long way', valueDigest(Uint8Array.of(0x18, 1)), [], [0, 1, 2, 0, 0, 0, 0x18, 1]),
+      refuse('a byte after the end', one.digest, ['a'], [...prove(one, ['a']), 0]),
+      refuse('the proof under another root', list.digest, ['a'], prove(one, ['a'])),
+    ],
+  }
+}
+
+const hexBit = (place: Digest): number => digestBytes(place)[0]! >> 7
+
+it('keeps the format: the vectors other implementations read are the ones this one makes', async () => {
+  const v = vectors() as {
+    maps: { entries: [string, string][]; root: string }[]; lists: { items: string[]; root: string }[]
+    refused: { why: string; root: string; path: object[]; proof: string }[]
+  }
+  await expect(`${JSON.stringify(v, null, 1)}\n`).toMatchFileSnapshot('../vectors/tree-v1.json')
+  const bytes = (h: string): Uint8Array => new Uint8Array(Buffer.from(h, 'hex'))
+  // The plain model, which shares no code with the library, gives the same roots
+  for (const m of v.maps) expect(hex(modelMap(m.entries.map(([p, d]) => [bytes(p), bytes(d)])))).toBe(m.root)
+  for (const l of v.lists) expect(hex(modelList(l.items.map(bytes)))).toBe(l.root)
+  for (const r of v.refused) {
+    const path = r.path.map(s => ('text' in s ? s.text as string : Number((s as { number: string }).number)))
+    expect(() => check(digestOf(bytes(r.root)), path, bytes(r.proof)), r.why).toThrow('STATE_TREE_WITNESS')
+  }
+  const sample = { a: [1, { b: 'x'.repeat(5000) }] }
+  expect(hex(treeOf(sample, salts).digest)).toBe(hex(modelDigest(sample, modelSalts(stateKey))))
+})

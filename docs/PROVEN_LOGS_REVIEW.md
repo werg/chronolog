@@ -24,7 +24,7 @@
 | A reads B, B reads A, and each vouches for the other | A proof about B shows that B kept its own policy, not that B's sources were right | A reader takes on the policies of what it reads |
 | The source withholds the tree nodes for a path | Signers only sign states they hold; members keep nodes; vaults have requests and a way out | Outsiders can be refused |
 | Trust is withdrawn while answers are in use | Removing a source ends new answers and everything followed live (roles) at once. Values already used stay | Undo is the app's own business |
-| The owner recovers the log below what a shop relied on, on purpose | `used` stays, so nothing counts twice. Sources for money stop. The value says that an owner can do this | The loss itself. A shop that cannot accept it asks for a log without recovery, or with a quorum it trusts |
+| The owner recovers the log below what a shop relied on, on purpose | `used` stays, so nothing counts twice. Sources for money stop, and wait until a point is out of a recovery's reach. The value says that an owner can do this | The loss itself. A shop that cannot accept it asks for a log without recovery, or with a quorum it trusts |
 | The old host goes on signing after a recovery | Refused above that height once the act is known; the act is pushed to readers, and the next header names it | A reader who hears only from the old host, for `maxAgeMs` |
 | A quorum that was itself replaced signs a recovery | Readers hold the number of the last one; `maxGapMs` | A newcomer with only genesis |
 
