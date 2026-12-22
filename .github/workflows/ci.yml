@@ -128,8 +128,10 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
-  # Linux is fast-js: the same files on the same image, there without any skipped test
+  # Linux is fast-js: the same files on the same image, there without any skipped test.
+  # A push is checked on macOS and Windows by the release that ships it (release.yml, portable-tests).
   cross-platform:
+    if: github.event_name != 'push'
     name: Portable runtime (macos-15)
     runs-on: macos-15
     timeout-minutes: 45
