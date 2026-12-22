@@ -38,6 +38,8 @@
 
 These describe intended changes. Parts may not be implemented yet; each document states its own status.
 
+- [What one log can believe about another](PROVEN_LOGS.md) (design): one state root per domain, evidence that it is agreed and valid, and one way for pages, reducers, ledgers and Namlu to use another log's answer. It would replace most cross-log mechanisms.
+- [One state tree for every domain](STATE_TREE.md) (design): maps and lists in one binary tree as the state root of ledgers and pages, what it does to checkpoints and large values, and what a page author notices.
 - [Sovereign updates](SOVEREIGN_UPDATES.md) (design): Chronolog-as-Git `dev → staging → production` release channel logs, quorum & observation `ExportedViewCut`, selective Prolly inclusion & range proofs, default-`auto` cross-log `track` auto-updating, shared durable public/private `ChannelFollowerPool`, P2P cut gossip/CAS serving, and on-log `wasi-proc-v3` upgrade derivations.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
