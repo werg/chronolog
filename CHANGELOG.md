@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A fetched content node is decoded once.** Reading which nodes the host holds decoded every node of an answer in full, once or twice, only for its links. The links are read from the node's framing (`trustedCasNodeLinks`); the store still decodes and checks each node it keeps. Tests: content-fetch.
+
 - **A closing session stays offline.** A presence publication still waiting when the session left went out after the offline presence, numbered above it, so the others showed the device online again until it expired (over the relay, or over links still open). A publication now stops once the session has left, and signals are numbered and dated when composed, not when their seal finishes. Tests: log-signals, "a publication waiting when a session leaves sends nothing after the offline presence" and "a publication still sealing when a session leaves is numbered before the offline presence, however late its seal finishes".
 
 - **An IPC socket path the platform cannot bind is refused in plain words.** `startNativeIpcServer` and `connectNativeIpc` refuse a Unix socket path longer than `UNIX_SOCKET_PATH_MAX` (107 bytes on Linux, 103 elsewhere) with `IPC_PATH_TOO_LONG`, naming the limit, before touching the path; macOS answered only `EINVAL`. Test: native-supervisor, "refuses a socket path the platform cannot bind, in plain words, before touching it"; mutation `hosts-native-ipc-socket-path-unchecked`.
