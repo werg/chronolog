@@ -1,5 +1,5 @@
 import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
-import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
+import { bytesToHex, principalIdOfKeyHex } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
 import type { DurableContinuation } from './contracts.js'
@@ -16,13 +16,13 @@ const HEX64 = /^[0-9a-f]{64}$/u
 const HEX_KEY = /^[0-9a-f]{3904}$/u
 
 /**
- * The key an author's head is kept under: its 32-byte principal id (`principalIdHexSync`), as
+ * The key an author's head is kept under: its 32-byte principal id (`principalIdOfKeyHex`), as
  * lowercase hex. A program may ask by ML-DSA-65 public key (hex) or by principal id; anything else
  * names no author.
  */
 export function authorHeadKey(author: string): string | null {
   if (HEX64.test(author)) return author
-  if (HEX_KEY.test(author)) return principalIdHexSync(hexToBytes(author))
+  if (HEX_KEY.test(author)) return principalIdOfKeyHex(author)
   return null
 }
 
@@ -217,7 +217,7 @@ export interface DomainFoldHeads {
 export interface DomainFoldContext {
   readonly author: Uint8Array
   readonly authorHex: string
-  /** `principalIdHexSync(author)`: the key of the author's head. */
+  /** `principalIdOfKeyHex(author)`: the key of the author's head. */
   readonly authorPrincipalIdHex: string
   readonly factId: string
   /** Semantic invocation identity independent of hedged signatures and optional evidence parts. */
@@ -1107,7 +1107,7 @@ export class DomainFoldEngine {
   #planOf(fact: SignedFact): FactPlan | null {
     let alone = false
     const own: { topic: string; command: string }[] = []
-    const needs = new Set<string>(), claims = new Set<string>([authorKey(principalIdHexSync(fact.author)), HEADS])
+    const needs = new Set<string>(), claims = new Set<string>([authorKey(principalIdOfKeyHex(bytesToHex(fact.author))), HEADS])
     for (const part of fact.parts) {
       // A claim or another assertion changes no state
       if (part.kind === 'assertion') continue
@@ -1206,7 +1206,7 @@ export class DomainFoldEngine {
         if (row.authority.withdrawn?.(factId, row.authorityPosition) === true) return
         const intentId = computeIntentId(writing)
         const authorHex = bytesToHex(writing.author)
-        const authorPrincipalIdHex = principalIdHexSync(writing.author)
+        const authorPrincipalIdHex = principalIdOfKeyHex(authorHex)
         const effectiveTimeMs = fact.authorTime ?? row.timeMs
 
         // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved

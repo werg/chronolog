@@ -7,7 +7,7 @@ import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDesc
   type ContinuationRunner, type ContinuationRunners } from './continuation-descriptor.js'
 import { checkedContinuationOutput, continuationStepNode, MAX_CONTINUATION_STEPS_PER_CALL,
   prepareContinuation, type ContinuationOutput } from './continuation-chain.js'
-import { deriveInputsRef, deriveKeys, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
+import { DeriveKeyMemo, deriveInputsRef, deriveRecord, type DeriveAnswer, type DeriveHost, type DeriveKeys, type DeriveReadSet, type DeriveRequest, type DeriveRefusal, type DeriveScheduling, type DeriveView } from './derive-bridge.js'
 import { MACHINE_PROFILE, readMachineDescriptor, type MachineDescriptor } from './machine-derivation.js'
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
@@ -578,8 +578,9 @@ export class DerivationTable implements DeriveHost {
     return null
   }
 
+  readonly #keyMemo = new DeriveKeyMemo()
   #keys(request: DeriveRequest, d: DerivationDescriptor): DeriveKeys {
-    return deriveKeys(request, descriptorLimits(d))
+    return this.#keyMemo.keys(request, descriptorLimits(d))
   }
 
   #eligibleClaimOutputs(drvHash: string, profile: DerivationAnswer['profile'], policy: ClaimPolicy): Map<string, Map<string, Set<string>>> {

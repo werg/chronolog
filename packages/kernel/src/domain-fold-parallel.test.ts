@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { computeFactId, signFact, type SignedFact } from './codec.js'
 import { DomainFoldEngine, type FoldRow, ProgramRejectedError, RESULT_MAX_BYTES, type AuthorityOracle, type DomainProgram } from './domain-fold.js'
@@ -47,6 +48,19 @@ function appending(topics: readonly string[], flags: { parallel: boolean }, cost
 }
 
 describe('DomainFoldEngine: the parallel window', () => {
+  it('hashes an author\'s key once, not in every plan and fold', async () => {
+    const mine = new Uint8Array(32).fill(77), key = mldsa65PublicKeyFromSeedSync(mine)
+    const facts = [1, 2, 3].map(n => signFact({ v: 1, author: key, authorTime: 1000 + n, target: { kind: 'log', logId: LOG_ID }, label: 'public',
+      parts: [{ kind: 'command', topic: 'a', command: `a${n}`, input: {} }], nonce: new TextEncoder().encode(`k${n}`) }, mine))
+    const { e } = appending(['a'], { parallel: true })
+    resetPerfCounters()
+    await e.fold(batch(facts))
+    expect(e.getTopicState('a')).toEqual(['a1', 'a2', 'a3'])
+    const bytes = perfCounters()['sha256Sync.bytes'] ?? 0
+    expect(bytes).toBeGreaterThan(key.length)
+    expect(bytes).toBeLessThan(2 * key.length)
+  })
+
   it('runs the facts after a conflicting one while it waits for its turn, as serial folding would end', async () => {
     const facts = [fact(1, [{ topic: 'a', command: 'slow-a1' }]), fact(2, [{ topic: 'a', command: 'a2' }]), fact(3, [{ topic: 'b', command: 'b3' }])]
     const par = appending(['a', 'b'], { parallel: true }), ser = appending(['a', 'b'], { parallel: false })

@@ -1,4 +1,4 @@
-import { bytesToHex, concatBytes, utf8 } from './bytes.js'
+import { bytesToHex, concatBytes, hexToBytes, utf8 } from './bytes.js'
 import { hasNativeSha256, sha256TwoSync } from './sync-hash.js'
 import { finePerfTimers, perfCount, perfNow } from './perf.js'
 
@@ -110,4 +110,16 @@ export function principalIdSync(pubKeyBytes: Uint8Array): Uint8Array {
 
 export function principalIdHexSync(pubKeyBytes: Uint8Array): string {
   return bytesToHex(principalIdSync(pubKeyBytes))
+}
+
+const PRINCIPAL_IDS = new Map<string, string>()
+
+/** `principalIdHexSync` of a key given as hex, hashed once per key: folds and authority hooks ask for the same few authors again and again. */
+export function principalIdOfKeyHex(keyHex: string): string {
+  let id = PRINCIPAL_IDS.get(keyHex)
+  if (id === undefined) {
+    if (PRINCIPAL_IDS.size >= 1 << 14) PRINCIPAL_IDS.clear()
+    PRINCIPAL_IDS.set(keyHex, id = principalIdHexSync(hexToBytes(keyHex)))
+  }
+  return id
 }

@@ -8,9 +8,17 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.3.2] - 2026-12-22
+
+### Outer shell
+
 - **A replica with no service reads verified effect releases.** `readSessionEffects(session)` gives any `LogSession` the reading half of `createSessionEffects`: `release` and `releases`, from its own final prefix.
 
 - **Effect ids can be computed outside a program.** `@chronolog/peer-session/effects` exports `applicationEffectId` and `commandRequestKey`, the ids `ctx.effectId` gives, for a reader that holds the signed request and no session.
+
+- **A fold hashes an author's key once, and a derivation's request once.** Since 0.3.0 a fact's author key was hashed by its plan and again by its fold, and what a call asked `chronolog:derive` for was hashed at each of five stages. Both are now remembered (`principalIdOfKeyHex`, `DeriveKeyMemo`), so a small command hashes about 1 KB instead of 8 KB.
 
 ### On-log modules
 
