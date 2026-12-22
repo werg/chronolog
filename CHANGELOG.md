@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A fold hashes an author's key once, and a derivation's request once.** Since 0.3.0 a fact's author key was hashed by its plan and again by its fold, and what a call asked `chronolog:derive` for was hashed at each of five stages. Both are now remembered (`principalIdOfKeyHex`, `DeriveKeyMemo`), so a small command hashes about 1 KB instead of 8 KB.
+
 ### On-log modules
 
 ## [0.3.1] - 2026-12-22

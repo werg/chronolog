@@ -14,7 +14,7 @@
  *   post:      ['chronolog/authority-hook/v1', 'post', logId, authorTimeMs, before, after, fact]
  * where `fact` is `[author, [[relation, tuple], ...]]` and `registers` is `registersView`.
  */
-import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
+import { bytesToHex, principalIdOfKeyHex } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import type { SignedFact } from '@chronolog/kernel'
 import { callPinnedWasm, compilePinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
@@ -33,18 +33,7 @@ export const AUTHORITY_HOOK_MAX_INSTRUCTIONS = 20_000_000
 const HOOK_TAG = 'chronolog/authority-hook/v1'
 const DEVICE_HEX = /^[0-9a-f]{3904}$/u
 
-const PRINCIPAL_IDS = new Map<string, string>()
-function principalId(hex: string): string {
-  let id = PRINCIPAL_IDS.get(hex)
-  if (id === undefined) {
-    if (PRINCIPAL_IDS.size >= 1 << 14) PRINCIPAL_IDS.clear()
-    id = principalIdHexSync(hexToBytes(hex))
-    PRINCIPAL_IDS.set(hex, id)
-  }
-  return id
-}
-
-const key = (k: string): string => (DEVICE_HEX.test(k) ? principalId(k) : k)
+const key = (k: string): string => (DEVICE_HEX.test(k) ? principalIdOfKeyHex(k) : k)
 const byKey = <T>(rows: [string, T][]): [string, T][] => rows.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
 
 /** A tuple value as a hook sees it: device keys as principal ids, bytes as bytes, the rest as is. */
@@ -77,8 +66,8 @@ export function registersView(regs: AuthorityRegisters): unknown {
     byKey([...regs.roleDefs].map(([n, r]) => [n, [...r.caps]])),
     rows([...regs.groupMembers.values()].map(m => [m.group, m.member, m.untilMs ?? -1] as const)),
     [...regs.cuts].sort(),
-    byKey([...regs.accounts].map(([d, a]) => [principalId(d), a])),
-    [...regs.revoked].map(principalId).sort(),
+    byKey([...regs.accounts].map(([d, a]) => [principalIdOfKeyHex(d), a])),
+    [...regs.revoked].map(principalIdOfKeyHex).sort(),
     [...regs.seals].sort(),
     byKey([...regs.bindings].map(([t, b]) => [t, [b.domain, b.programHash]])),
     [regs.admissionMode, regs.approvalScope, regs.defaultRole ?? ''],
@@ -90,7 +79,7 @@ export function registersView(regs: AuthorityRegisters): unknown {
 }
 
 const factView = (fact: SignedFact): unknown => [
-  principalId(bytesToHex(fact.author)),
+  principalIdOfKeyHex(bytesToHex(fact.author)),
   fact.parts.map(p => (p.kind === 'assertion' ? [p.relation, tupleValue([...p.tuple])] : [p.kind, null])),
 ]
 

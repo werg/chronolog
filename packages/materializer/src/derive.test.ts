@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
@@ -111,6 +111,36 @@ const ALICE = '1'.repeat(64)
 const BOB = '2'.repeat(64)
 
 describe('chronolog:derive', () => {
+  it('hashes what a call asks for once, however often its keys are needed, and by content', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const inputs = { a: 2, pad: 'x'.repeat(20_000) }, req = { fn: env.fn, inputs, context: { b: 40 } }
+    const { t, counts } = table(env, sandbox, { mode: 'execute' })
+    const hashed = async (work: () => unknown) => {
+      resetPerfCounters()
+      await work()
+      return perfCounters()['sha256Sync.bytes'] ?? 0
+    }
+    const ran = await hashed(async () => {
+      expect(t.answer(req)).toBeUndefined()
+      await t.resolve(req)
+      expect(t.answer(req)).toEqual({ output: { sum: 42, opened: 'function' } })
+    })
+    expect(counts.runs).toBe(1)
+    expect(ran).toBeGreaterThan(20_000)
+    expect(ran).toBeLessThan(40_000)
+    // The same request in another object (a call run again) is the same content
+    expect(await hashed(() => t.answer(structuredClone(req)))).toBe(0)
+    // An object changed since is another request
+    const drvHash = t.known(req)?.keys.drvHash
+    inputs.a = 3
+    expect(t.answer(req)).toBeUndefined()
+    await t.resolve(req)
+    expect(t.answer(req)).toEqual({ output: { sum: 43, opened: 'function' } })
+    expect(t.known(req)?.keys.drvHash).not.toBe(drvHash)
+    sandbox.dispose()
+  })
+
   it('runs a derivation once, answers it again from the table, and the pending interrupt is uncatchable', async () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()

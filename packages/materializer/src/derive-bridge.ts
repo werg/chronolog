@@ -106,24 +106,53 @@ export interface DeriveDescriptorLimits {
 }
 
 export function deriveInputsRef(inputs: JsonValue): string {
-  return `cas:sha256-${computeCasHash(utf8(canonicalJson(inputs)))}`
+  return refOf(canonicalJson(inputs))
 }
+const refOf = (json: string): string => `cas:sha256-${computeCasHash(utf8(json))}`
 
 export function deriveRecord(request: DeriveRequest, limits: DeriveDescriptorLimits): DerivationRecordV2 {
+  return recordOf(request.fn, deriveInputsRef(request.inputs), limits)
+}
+
+function recordOf(fn: string, inputsRef: string, limits: DeriveDescriptorLimits): DerivationRecordV2 {
   return {
     format: 'chronolog-drv/v2',
     profile: limits.profile,
-    fn: request.fn,
-    inputs: [{ name: 'inputs', ref: deriveInputsRef(request.inputs) }],
+    fn,
+    inputs: [{ name: 'inputs', ref: inputsRef }],
     params: {},
     limits: { maxMemoryBytes: limits.maxMemoryBytes, maxFuel: limits.maxFuel },
   }
 }
 
-export function deriveKeys(request: DeriveRequest, limits: DeriveDescriptorLimits): DeriveKeys {
-  const drvHash = computeDerivationHash(deriveRecord(request, limits))
-  const contextHash = computeCasHash(utf8(canonicalJson(request.context)))
-  return { drvHash, contextHash, execKey: `${drvHash}:${contextHash}` }
+/** The requests a `DeriveKeyMemo` keeps, and the longest one. */
+const KEYS_KEPT = 16
+const KEYS_KEPT_CHARS = 1 << 16
+
+/**
+ * The keys of the requests asked for last, by the requests' content. A call asks for the keys of one
+ * request at every stage (known already? resolve it; run it; its read set; its answer), so they are
+ * hashed once for all of them. Compared by content, so a caller that changes its request object gets
+ * the keys of what it holds now. One memo per descriptor set: a descriptor (`fn`) fixes its limits.
+ */
+export class DeriveKeyMemo {
+  readonly #kept = new Map<string, DeriveKeys>()
+
+  keys(request: DeriveRequest, limits: DeriveDescriptorLimits): DeriveKeys {
+    const inputs = canonicalJson(request.inputs), context = canonicalJson(request.context)
+    // Canonical JSON holds no raw control character
+    const text = `${request.fn}\0${inputs}\0${context}`
+    let keys = this.#kept.get(text)
+    if (keys !== undefined) return keys
+    const drvHash = computeDerivationHash(recordOf(request.fn, refOf(inputs), limits))
+    const contextHash = computeCasHash(utf8(context))
+    keys = { drvHash, contextHash, execKey: `${drvHash}:${contextHash}` }
+    if (text.length <= KEYS_KEPT_CHARS) {
+      if (this.#kept.size >= KEYS_KEPT) this.#kept.delete(this.#kept.keys().next().value!)
+      this.#kept.set(text, keys)
+    }
+    return keys
+  }
 }
 
 /**
