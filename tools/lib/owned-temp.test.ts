@@ -9,10 +9,12 @@ import { RUN_TMPDIR_ENV, ownedTempDir, removeOwnedTemp, sweepOwnedTemp } from '.
 
 const MODULE = pathToFileURL(resolve(import.meta.dirname, 'owned-temp.mjs')).href
 const PREFIX = 'owned-temp-probe-'
+/** Windows has no signals: a kill ends the process at once, no listener runs, and the next sweep is the cleanup. */
+const WINDOWS = process.platform === 'win32'
 
-/** A tiny node child running `body` (an ES module, `owned` imported); TMPDIR is `root`, outside any run. */
+/** A tiny node child running `body` (an ES module, `owned` imported); its temp dir is `root`, outside any run. */
 function child(root: string, body: string, extra: NodeJS.ProcessEnv = {}) {
-  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, TMPDIR: root }
+  const env: NodeJS.ProcessEnv = { ...process.env, ...extra, TMPDIR: root, TEMP: root, TMP: root }
   delete env[RUN_TMPDIR_ENV]
   const proc = spawn(process.execPath, ['--input-type=module', '-e', `import * as owned from ${JSON.stringify(MODULE)}\n${body}`], { env, stdio: ['ignore', 'pipe', 'pipe'] })
   let out = '', err = ''
@@ -49,7 +51,7 @@ function root(): string {
 afterAll(() => { for (const dir of roots) removeOwnedTemp(dir) })
 
 describe('owned temporary directories', () => {
-  it.each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('removes the directory on %s and dies by the signal', async signal => {
+  it.skipIf(WINDOWS).each(['SIGTERM', 'SIGINT', 'SIGHUP'] as const)('removes the directory on %s and dies by the signal', async signal => {
     const base = root()
     const c = child(base, `const dir = owned.ownedTempDir(${JSON.stringify(PREFIX)});
       (await import('node:fs')).writeFileSync(dir + '/file', 'x'); console.log(dir); setInterval(() => {}, 1000)`)
@@ -58,6 +60,19 @@ describe('owned temporary directories', () => {
     expect(existsSync(join(dir!, 'file'))).toBe(true)
     c.proc.kill(signal)
     expect(await c.exited).toMatchObject({ code: null, signal })
+    expect(existsSync(dir!)).toBe(false)
+    expect(readdirSync(base)).toEqual([])
+  })
+
+  it.runIf(WINDOWS)('removes a killed process\'s directory at the next use of its prefix', async () => {
+    const base = root()
+    const c = child(base, `const dir = owned.ownedTempDir(${JSON.stringify(PREFIX)}); console.log(dir); setInterval(() => {}, 1000)`)
+    const [dir] = await c.lines(1)
+    c.proc.kill('SIGTERM')
+    await c.exited
+    expect(existsSync(dir!)).toBe(true)
+    const next = await child(base, `console.log(owned.ownedTempDir(${JSON.stringify(PREFIX)}))`).exited
+    expect(next.code).toBe(0)
     expect(existsSync(dir!)).toBe(false)
     expect(readdirSync(base)).toEqual([])
   })
@@ -75,7 +90,7 @@ describe('owned temporary directories', () => {
     expect(readdirSync(base)).toEqual([])
   })
 
-  it('leaves a signal another listener handles to that listener and removes at its exit', async () => {
+  it.skipIf(WINDOWS)('leaves a signal another listener handles to that listener and removes at its exit', async () => {
     const base = root()
     const c = child(base, `const dir = owned.ownedTempDir(${JSON.stringify(PREFIX)});
       const { existsSync } = await import('node:fs')
@@ -133,7 +148,7 @@ describe('owned temporary directories', () => {
     const [dir, report] = result.out.trim().split('\n')
     expect(result.code).toBe(0)
     expect(basename(dir!)).toMatch(new RegExp(`^chronolog-run-${runner.proc.pid}-`))
-    expect(report).toBe('joined SIGKILL .org.chromium.Chromium.abc')
+    expect(report).toBe(`joined ${WINDOWS ? 'null' : 'SIGKILL'} .org.chromium.Chromium.abc`)
     expect(readdirSync(base)).toEqual([])
   })
 
@@ -143,6 +158,7 @@ describe('owned temporary directories', () => {
     const [dir] = await killed.lines(1)
     killed.proc.kill('SIGKILL')
     await killed.exited
+    expect(readdirSync(base)).toEqual([basename(dir!)])
     expect(existsSync(join(dir!, 'leftover'))).toBe(true)
     const next = await child(base, `console.log(owned.containTmp())`).exited
     expect(next.code).toBe(0)

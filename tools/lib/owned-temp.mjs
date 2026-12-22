@@ -6,7 +6,7 @@
 // rejection (all run 'exit' listeners), and on SIGINT, SIGTERM or SIGHUP when nothing else handles
 // the signal (the process then dies by it, as it would have; when another listener handles it, the
 // removal waits for the 'exit' that listener leads to). A process killed outright (SIGKILL, an OOM
-// kill, a V8 abort) runs nothing: the next `ownedTempDir` with the same prefix in the same root
+// kill, a V8 abort, any kill on Windows, which has no signals) runs nothing: the next `ownedTempDir` with the same prefix in the same root
 // removes every directory of that prefix whose pid is no longer alive. Removing a directory earlier
 // (`rm`, `rmSync`, `removeOwnedTemp`) stays fine.
 //
