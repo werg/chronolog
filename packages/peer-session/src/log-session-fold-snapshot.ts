@@ -1,5 +1,6 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor, type CommandOutcomeRecord, type DomainFoldState, type SignedFact } from '@chronolog/kernel'
+import { compareAuthored } from './log-entries.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 
 /**
@@ -74,7 +75,36 @@ export interface FoldAuthority {
   readonly withdrawn: ReadonlySet<string>
 }
 
-export interface FoldItem { readonly id: string; readonly t: number }
+export interface FoldItem {
+  readonly id: string
+  /** Its author time. */
+  readonly t: number
+  /** On the `settled-sequence` lane, a settled fact's place in the settled order; absent for one ordered by author time. */
+  readonly rank?: number
+  /** The position whose bindings it folds under, where that is not `t`: the latest author time folded before it. */
+  readonly at?: number
+}
+
+/** The position a fact's topic bindings are read at: along a fold it never goes back. */
+export function positionOf(r: Pick<FoldItem, 't' | 'at'>): number {
+  return r.at ?? r.t
+}
+
+/** Fold order: the settled facts in their certified order, then the others by author time and id. */
+export function compareFolded(a: FoldItem, b: FoldItem): number {
+  if (a.rank !== undefined || b.rank !== undefined) return (a.rank ?? Number.POSITIVE_INFINITY) < (b.rank ?? Number.POSITIVE_INFINITY) ? -1 : a.rank === b.rank ? 0 : 1
+  return compareAuthored(a, b)
+}
+
+/** `rows` with their positions: each at its author time, or at the latest one before it (`from`: where the fold starts). */
+export function positioned<R extends FoldItem>(rows: readonly R[], from = Number.NEGATIVE_INFINITY): R[] {
+  let at = from
+  return rows.map(r => {
+    at = Math.max(at, r.t)
+    if (at === r.t) return r
+    return { ...r, at }
+  })
+}
 
 /**
  * The digest of what a fold of `items` (in order) used: their ids, the authority facts dated up to
@@ -82,7 +112,7 @@ export interface FoldItem { readonly id: string; readonly t: number }
  * the items were folded as settled.
  */
 export function foldDigest(logId: string, domain: string, base: LogCheckpointBase | undefined, items: readonly FoldItem[], split: number, authority: FoldAuthority): string {
-  const cut = items.length === 0 ? -1 : items[items.length - 1]!.t
+  const cut = items.length === 0 ? -1 : positionOf(items[items.length - 1]!)
   const authorityIds: string[] = []
   for (const [id, fact] of authority.facts) if ((fact.authorTime ?? 0) <= cut) authorityIds.push(id)
   authorityIds.sort()

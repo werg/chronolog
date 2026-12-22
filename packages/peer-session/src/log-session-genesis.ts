@@ -172,7 +172,7 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
 }
 
 /** The authority domain's record: public, in authored order, final under the genesis's `authorityFinality`. */
-export function authorityRecordOf(genesis: Pick<DomainLogGenesis, 'authorityFinality'>): DomainRecord {
+export function authorityRecordOf(genesis: { readonly authorityFinality: DomainRecord['finality'] }): DomainRecord {
   return {
     domain: AUTHORITY_DOMAIN,
     topics: ['authority'],

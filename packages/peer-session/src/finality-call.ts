@@ -115,10 +115,12 @@ export interface VerifierCallBytes {
   readonly held: readonly VerifierHeldFact[]
   /** The held facts not decided yet, ascending. */
   readonly proposal: readonly string[]
+  /** `settled-sequence` verifiers: judge the evidence alone, whatever the state (it decides nothing). */
+  readonly check?: boolean
 }
 
 export function encodeVerifierCall(call: VerifierCallBytes): Uint8Array {
-  const w = new ByteWriter().u8(1).u8((call.evidence !== null ? 1 : 0) | (call.decide ? 2 : 0))
+  const w = new ByteWriter().u8(1).u8((call.evidence !== null ? 1 : 0) | (call.decide ? 2 : 0) | (call.check === true ? 4 : 0))
   w.bytes(call.state).bytes(call.evidence ?? new Uint8Array()).bytes(call.context).time(call.ceiling)
   w.u32(call.held.length)
   for (const f of call.held) {

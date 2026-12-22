@@ -5,10 +5,10 @@ owner; one signed fact updates the topics of its domain atomically. Distinct log
 genesis identities, authority, command identities, keys and replay state.
 
 Within one page log, domains separate topics. Each domain has its own content label (public or one
-key group), folds in authored order and has its own finality policy. An application can therefore
+key group), its own ordering lane (authored order unless it asks for another) and its own finality policy. An application can therefore
 keep collaborative topics open and eventually consistent while a financial or governance domain
 becomes final, without splitting into several logs. A domain that needs an order agreed by a
-committee will use the `settled-sequence` lane ([sovereign domains](SOVEREIGN_DOMAINS.md)).
+sequencer or a committee uses the `settled-sequence` lane ([sovereign domains](SOVEREIGN_DOMAINS.md)).
 
 ## Separate owners
 

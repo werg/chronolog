@@ -397,7 +397,7 @@ fn committee_decides(size: u64, withheld: &[u64]) {
             .unwrap();
         assert!(!output.is_empty());
         let anchor = network.journals[node].0.anchor.clone().unwrap();
-        assert_eq!(anchor.precommits.len(), decision_quorum(size as usize));
+        assert_eq!(anchor.precommits.len() as u64, decision_quorum(size as u64));
         let recovered = open_with(
             size,
             node as u64 + 1,
@@ -410,8 +410,8 @@ fn committee_decides(size: u64, withheld: &[u64]) {
 }
 
 #[test]
-fn decision_quorum_is_malachites_two_thirds_threshold_for_every_committee_size() {
-    for n in 1..=256usize {
+fn decision_quorum_is_malachites_two_thirds_threshold_for_every_total_weight() {
+    for n in 1..=256u64 {
         let quorum = decision_quorum(n);
         assert_eq!(quorum, 2 * n / 3 + 1);
         // More than two thirds, and the smallest such count.

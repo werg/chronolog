@@ -150,6 +150,39 @@ fn started() -> Engine {
 }
 
 #[test]
+fn votes_count_what_their_members_weigh() {
+    let prevote = |sender: u64| json!({"kind":"vote","height":1,"round":0,"voteType":"prevote","id":"11".repeat(32),"sender":sender});
+    let precommits = |weights: Value, voters: &[u64]| {
+        let mut engine = Engine::new();
+        let ready = engine.request(
+            "recover",
+            json!({"node":1,"members":[1,2,3,4],"weights":weights,"durable":empty()}),
+        );
+        assert_eq!(ready["kind"], "ready");
+        engine.request("start", json!({}));
+        engine.receive(proposal());
+        voters.iter().any(|sender| {
+            messages(&engine.receive(prevote(*sender)))
+                .iter()
+                .any(|m| m["voteType"] == "precommit" && !m["id"].is_null())
+        })
+    };
+    // More than two thirds of 6 is 5: the three light members weigh 3, the heavy one and two 5.
+    assert!(!precommits(json!([3, 1, 1, 1]), &[2, 3, 4]));
+    assert!(!precommits(json!([3, 1, 1, 1]), &[1, 2]));
+    assert!(precommits(json!([3, 1, 1, 1]), &[1, 2, 3]));
+    assert!(precommits(json!([1, 1, 1, 1]), &[2, 3, 4]));
+    for weights in [json!([1, 1, 1]), json!([0, 1, 1, 1]), json!([9_007_199_254_740_991_u64, 1, 1, 1])] {
+        let mut engine = Engine::new();
+        let refused = engine.request(
+            "recover",
+            json!({"node":1,"members":[1,2,3,4],"weights":weights,"durable":empty()}),
+        );
+        assert_eq!(refused["kind"], "invalid");
+    }
+}
+
+#[test]
 fn exact_wire_rejects_ambiguous_values_and_unknown_fields() {
     let mut v = value();
     assert!(serde_json::from_value::<ProtocolValue>(v.clone()).is_ok());

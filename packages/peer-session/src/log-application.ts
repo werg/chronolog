@@ -4505,7 +4505,8 @@ export class LogApplicationSession {
   #settlementSlackMs(): number | null {
     let out: number | null = null
     for (const d of [AUTHORITY_DOMAIN, ...this.genesis.domains.map(x => x.domain)]) {
-      const slack = this.session.finality(d).policy?.slackMs
+      const { policy, sequence } = this.session.finality(d)
+      const slack = policy?.slackMs ?? sequence?.policy?.windowMs
       if (slack !== undefined) out = Math.min(out ?? slack, slack)
     }
     return out

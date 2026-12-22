@@ -153,9 +153,10 @@ export function settlementPolicyProblem(policy: SettlementPolicy): string | null
   return null
 }
 
-export function resolveSettlement(policy: SettlementPolicy | undefined): ResolvedSettlement | null {
-  const p: SettlementPolicy = policy ?? DEFAULT_SETTLEMENT
-  if (p === 'none') return null
+/** An anchor policy with its defaults; null for one no anchor statement can satisfy (`'none'`, or a `SequencePolicy`, which certifies batches). */
+export function resolveSettlement(policy: SettlementPolicy | { readonly kind: string } | undefined): ResolvedSettlement | null {
+  const p: SettlementPolicy | { readonly kind: string } = policy ?? DEFAULT_SETTLEMENT
+  if (p === 'none' || 'kind' in p) return null
   const problem = settlementPolicyProblem(p)
   if (problem !== null) throw new Error(`SETTLEMENT_POLICY_INVALID: ${problem}`)
   const named = (p.signers.keys ?? []).map(k => settlementKeyOf(k)!)

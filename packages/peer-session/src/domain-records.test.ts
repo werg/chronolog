@@ -21,7 +21,7 @@ import {
   type AuthorityAssertion,
   type AuthorityApplyResult,
 } from './datalog-authority.js'
-import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf } from './domain-records.js'
+import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { authorityGenesisOf, computeGenesisLogId, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
@@ -29,7 +29,8 @@ import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, 
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import { PROGRAM_INLINE_MAX_BYTES, programRef } from './program-bodies.js'
-import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
+import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
+import { sequencerPolicy } from './settled-sequence.js'
 
 /**
  * Domain records and the authority relations that rotate them (docs/SOVEREIGN_DOMAINS.md §1, §5,
@@ -142,11 +143,12 @@ describe('genesis v2', () => {
     expect(finalityOf(regs, 'nope')).toBeNull()
   })
 
-  it('refuses an unknown or unsupported lane, an invalid fact fuel and a malformed privacy, at creation and in the genesis check', async () => {
+  it('refuses an unknown lane, a lane its verifier does not order, an invalid fact fuel and a malformed privacy, at creation and in the genesis check', async () => {
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const base = { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', topics: ['t'], isDefaultDomain: true }] }
     await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'sideways' as never }] })).rejects.toThrow('DOMAIN_LANE_INVALID')
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'settled-sequence' }] })).rejects.toThrow('DOMAIN_LANE_UNSUPPORTED')
+    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'settled-sequence' }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
+    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'authored-order', finality: sequencerPolicy(owner.publicKeyHex) }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
     for (const factFuel of [0, -5, 1.5, MAX_FACT_FUEL + 1]) {
       await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], factFuel }] })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
     }
@@ -158,7 +160,7 @@ describe('genesis v2', () => {
       const body = { ...genesis, nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))), domains: [{ ...genesis.domains[0]!, ...domain }] }
       return { ...body, logId: computeGenesisLogId(body) }
     }
-    await expect(service.openLog({ genesis: forge({ lane: 'settled-sequence' }) })).rejects.toThrow('DOMAIN_LANE_UNSUPPORTED')
+    await expect(service.openLog({ genesis: forge({ lane: 'settled-sequence' }) })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
     await expect(service.openLog({ genesis: forge({ factFuel: MAX_FACT_FUEL + 1 }) })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
     // A verifier the standard registry does not name, or one the domain does not list
     await expect(service.openLog({ genesis: forge({ finality: { verifier: 'bft-qc', policy: 'none' } }) })).rejects.toThrow('REGISTRY_NAME_UNKNOWN')
@@ -347,11 +349,21 @@ describe('domain relations', () => {
     expect(source).toContain('next.seals.add(')
   })
 
-  it('domain_lane: authored order is accepted, the settled-sequence lane is refused as unsupported and an unknown lane as malformed', () => {
+  it('domain_lane: authored order is accepted, the settled-sequence lane only with a verifier that orders it in the same fact, and an unknown lane is malformed', () => {
     const { apply, applyParts } = authority()
     const t = T0 + 900
     expect(ok(apply(owner, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }])).domainLane.get('notes')!.at(-1)).toEqual({ from: t + 1, lane: 'authored-order' })
-    expect(refused(apply(owner, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }]))).toBe('DOMAIN_LANE_UNSUPPORTED')
+    expect(refused(apply(owner, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }]))).toBe('DOMAIN_LANE_FINALITY_MISMATCH')
+    const sequenced = [
+      { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
+      { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
+      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(owner.publicKeyHex)) },
+    ] as const
+    expect(refused(apply(owner, t, [...sequenced]))).toBe('DOMAIN_LANE_FINALITY_MISMATCH')
+    const both = ok(apply(owner, t, [...sequenced, { relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }]))
+    expect(both.domainLane.get('notes')!.at(-1)).toEqual({ from: t + 1, lane: 'settled-sequence' })
+    // The authority domain itself never leaves authored order
+    expect(refused(apply(owner, t, [{ relation: 'domain_lane', domain: 'authority', lane: 'settled-sequence' }]))).toBe('AUTHORITY_MALFORMED')
     expect(refused(apply(writer, t, [{ relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }]))).toBe('AUTHORITY_UNAUTHORIZED')
     const sealed = ok(apply(owner, t, [{ relation: 'seal', action: 'lane', resource: 'notes' }]))
     expect(refused(apply(owner, t + 1, [{ relation: 'domain_lane', domain: 'notes', lane: 'authored-order' }], sealed))).toBe('AUTHORITY_SEALED')

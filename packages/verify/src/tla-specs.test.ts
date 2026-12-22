@@ -17,6 +17,15 @@ type Mutation = [description: string, guard: string, replacement: string, violat
 // Every model needs a positive run and at least one deliberately wrong transition.
 // Require the expected invariant to fail, so syntax errors and budget limits cannot pass.
 const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
+  SettledSequence: [
+    // The members a height needs taken from what a replica knows, not from the batch below: old and new members both certify it
+    ['a rotation read from the replica, not the settled prefix', 'Judges(h, p, b) == b = InForce(h, p)', 'Judges(h, p, b) == TRUE', 'OneHistory'],
+    ['a batch of members rotated away', '/\\ Judges(h, below, b)', '/\\ TRUE', 'OnlyJudged'],
+    ['a batch settled without a fact it names', '/\\ cert[<<h, b>>].ids \\subseteq held', '/\\ TRUE', 'HeldOnly'],
+    ['a batch settled ahead of the authority', '/\\ cert[<<h, b>>].auth <= cut', '/\\ TRUE', 'UnderCut'],
+    ['a refused fact settled by a later batch', '/\\ AT[f] >= FloorAt(i, B)', '/\\ TRUE', 'NoFlip'],
+    ['a fact dated past the authority cut', '/\\ AT[f] <= cert[<<i, B[i]>>].auth', '/\\ TRUE', 'NotPastCut'],
+  ],
   AnchorChainHeads: [
     ['a head dated past the floor by more than the slack', 'BeforeFloor(k) == at[k] <= Fl', 'BeforeFloor(k) == at[k] <= Fl + Slack + 1', 'HeadVotesAgree'],
     ['dropping the listings before the head', 'Carried(f) == IF Settled(f) THEN 0 ELSE FirstIn(f, 1, Head - 1)', 'Carried(f) == 0', 'HeadVotesAgree'],
@@ -459,6 +468,8 @@ const bounds: Readonly<Record<string, { maxStates: number; maxDepth: number; min
   GuestQuotaCuts: { maxStates: 100_000, maxDepth: 48, minStates: 30_000 },
   InterruptWork: { maxStates: 100_000, maxDepth: 48, minStates: 31 },
   LazyReplicas: { maxStates: 100_000, maxDepth: 48, minStates: 4_000 },
+  // One replica, two bindings, two heights, two facts
+  SettledSequence: { maxStates: 20_000, maxDepth: 16, minStates: 10_000 },
   // A signer's chains of up to 3 statements over 2 facts (TLC: 84,545 states)
   AnchorChainHeads: { maxStates: 100_000, maxDepth: 8, minStates: 80_000 },
   AuthorityReplyCursor: { maxStates: 100, maxDepth: 16, minStates: 25 },

@@ -106,6 +106,8 @@ export function verifierJet<S, E, C>(program: VerifierProgram<S, E, C>, jetId: s
 }
 
 export type FinalityViolationRule = 'cut-monotone' | 'cut-ceiling' | 'past-ceiling' | 'decided-changed' | 'not-held' | 'fuel' | 'evidence-size' | 'malformed'
+/** What the `settled-sequence` guard refuses beyond them (`sequenceViolation`). */
+export type SequenceViolationRule = 'height' | 'chain' | 'order' | 'decided-changed' | 'not-held' | 'past-ceiling'
 
 export interface FinalityVerifierReport {
   /**
@@ -118,7 +120,7 @@ export interface FinalityVerifierReport {
   readonly from: number
   readonly program: string
   /** For a violation: the guard rule it broke; for no decision: `fuel`, `trap`, `output`; `load` for an unavailable program. */
-  readonly rule: FinalityViolationRule | 'trap' | 'output' | 'load'
+  readonly rule: FinalityViolationRule | SequenceViolationRule | 'trap' | 'output' | 'load'
   readonly detail: string
 }
 
@@ -225,11 +227,13 @@ export interface FinalityRuntimeOptions {
   readonly fuelBudget?: (inputBytes: number) => number
 }
 
-const PINNED_OPTIONS = { memoryMaxBytes: VERIFIER_MEMORY_BYTES, exports: ['verify_finality'], forbidFloats: true } as const
+/** The profile every verifier program compiles and runs under. */
+export const PINNED_OPTIONS = { memoryMaxBytes: VERIFIER_MEMORY_BYTES, exports: ['verify_finality'], forbidFloats: true } as const
 /** Per program ref: its bytes loading and its module compiling (once per process). */
 const PREPARING = new Map<string, Promise<PinnedWasm>>()
 
-function prepareProgram(program: VerifierProgram, bytes: Uint8Array | undefined): Promise<PinnedWasm> {
+/** Load and compile `program`, once per process; a failed load may be retried. */
+export function prepareProgram(program: Pick<VerifierProgram, 'name' | 'ref' | 'load'>, bytes: Uint8Array | undefined): Promise<PinnedWasm> {
   let pending = PREPARING.get(program.ref)
   if (pending === undefined) {
     pending = (async () => {

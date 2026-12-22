@@ -63,6 +63,7 @@ import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint } from './log-session.js'
 import type { AnchorStatement } from './log-anchors.js'
+import { packCertificate, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { ExportedViewCut } from './log-signatures.js'
 import type { ImportProofBundle } from './release-track.js'
@@ -133,6 +134,12 @@ export type PeerFactMessage =
   | { readonly v: 2; readonly t: 'facts'; readonly d: string; readonly facts: readonly SignedFact[]; readonly results?: readonly ResultNode[] }
   | { readonly v: 2; readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
   | { readonly v: 2; readonly t: 'anchors'; readonly d: string; readonly statements: readonly AnchorStatement[] }
+  /** How far the sender's certificates of `d` reach (docs/SOVEREIGN_DOMAINS.md §3): it wants those after. */
+  | { readonly v: 2; readonly t: 'sequence'; readonly d: string; readonly height: number; readonly head: string }
+  /** Certificates of `d`, by height; `more`: the sender holds others, for the asker to ask again. */
+  | { readonly v: 2; readonly t: 'certificates'; readonly d: string; readonly certificates: readonly PackedCertificate[]; readonly more: boolean }
+  /** A frame of `d`'s committee driver, opaque here. */
+  | { readonly v: 2; readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
   | { readonly v: 2; readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
   /** Ask for public content nodes by hash. */
   | { readonly v: 2; readonly t: 'node-want'; readonly hashes: readonly string[] }
@@ -210,6 +217,22 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       const statements = list('statements', BATCH_ITEMS)
       if (!statements.every(isRecord)) fail('PEER_FACT_ANCHOR_INVALID')
       return { v: 2, t: 'anchors', d, statements: statements as unknown as AnchorStatement[] }
+    }
+    case 'sequence': {
+      const d = domain()
+      if (!Number.isSafeInteger(value.height) || (value.height as number) < 0 || typeof value.head !== 'string' || !FACT_ID.test(value.head)) fail('PEER_FACT_SEQUENCE_INVALID')
+      return { v: 2, t: 'sequence', d, height: value.height as number, head: value.head }
+    }
+    case 'certificates': {
+      const d = domain()
+      const certificates = list('certificates', BATCH_ITEMS)
+      if (!certificates.every(isRecord) || typeof value.more !== 'boolean') fail('PEER_FACT_SEQUENCE_INVALID')
+      return { v: 2, t: 'certificates', d, certificates: certificates as unknown as PackedCertificate[], more: value.more }
+    }
+    case 'committee': {
+      const d = domain()
+      if (!(value.frame instanceof Uint8Array)) fail('PEER_FACT_SEQUENCE_INVALID')
+      return { v: 2, t: 'committee', d, frame: value.frame }
     }
     case 'hint': {
       const d = domain()
@@ -782,11 +805,58 @@ export class PeerFactLink {
       if (!peerInterestsMatch(this.#peerInterests, commands.map(c => c.topic))) return
       this.#send({ v: 2, t: 'hint', d: domain, intentId, commands, assumes })
     })
-    const detach = () => { detachBody(); detachHint(); detachInterests() }
+    const detachCommittee = this.#o.session.attachCommitteeLink(this)
+    const detach = () => { detachBody(); detachHint(); detachInterests(); detachCommittee() }
     this.#o.signal.addEventListener('abort', detach, { once: true })
     void this.#read().finally(detach)
     if (this.#o.session.interests.mode === 'focused') sendInterests()
-    if (this.#o.initiator) for (const domain of this.#shared()) this.reconcile(domain)
+    for (const domain of this.#shared()) {
+      if (this.#o.initiator) this.reconcile(domain)
+      // Each end asks for what it lacks: only one may know yet that the domain is on the lane
+      else this.#askCertificates(domain)
+    }
+  }
+
+  /** The reach each domain's certificates were last asked past, and the domains the peer has more of. */
+  readonly #asked = new Map<string, string>()
+  readonly #owed = new Set<string>()
+  /** How far the peer's certificates reach, as it last said. */
+  readonly #peerReach = new Map<string, { readonly height: number; readonly head: string }>()
+
+  /** Tell the peer how far this device's certificates reach, unless it was told so already. */
+  #askCertificates(domain: string, again = false): void {
+    const { session } = this.#o
+    if (domain === AUTHORITY_DOMAIN || (!again && !session.onSequenceLane(domain))) return
+    const { height, head } = session.certificateReach(domain)
+    const reach = `${height}:${head}`
+    if (this.#asked.get(domain) === reach) return
+    this.#asked.set(domain, reach)
+    this.#owed.delete(domain)
+    this.#send({ v: 2, t: 'sequence', d: domain, height, head })
+  }
+
+  /** Send the peer a page of the certificates it lacks, once it said how far its own reach. */
+  #pushCertificates(domain: string): void {
+    const from = this.#peerReach.get(domain)
+    if (from === undefined) return
+    const lacks = this.#o.session.certificatesAfter(domain, from).filter(c => !this.#peerHas.has(`s:${c.digest}`))
+    const page: SequenceCertificate[] = []
+    let bytes = 0
+    for (const { certificate, digest } of lacks) {
+      const size = certificate.proof.length + 32 * certificate.batch.ids.length + 256
+      if (page.length > 0 && (page.length >= BATCH_ITEMS || bytes + size > BATCH_BYTES)) break
+      this.#peerHas.add(`s:${digest}`)
+      page.push(certificate)
+      bytes += size
+    }
+    if (page.length > 0) this.#send({ v: 2, t: 'certificates', d: domain, certificates: page.map(packCertificate), more: page.length < lacks.length })
+  }
+
+  /** Send the peer a frame of `domain`'s committee, if its key is a member's. */
+  sendCommitteeFrame(domain: string, frame: Uint8Array): void {
+    if (this.#closed || !this.#accepts(domain)) return
+    if (this.#o.peerKey !== undefined && !this.#o.session.certifies(domain, this.#o.peerKey)) return
+    this.#send({ v: 2, t: 'committee', d: domain, frame })
   }
 
   /** Start reconciling `domain` (the initiator calls it on open; either side may call it again). */
@@ -797,6 +867,8 @@ export class PeerFactLink {
       this.#reconcilers.set(`${set}:${domain}`, rec)
       this.#send({ v: 2, t: 'neg', d: domain, s: set, m: rec.initiate(), round: 0 })
     }
+    this.#asked.delete(domain)
+    this.#askCertificates(domain)
   }
 
   #items(domain: string, set: ItemSet) {
@@ -891,9 +963,12 @@ export class PeerFactLink {
     this.#backgroundQueue.clear()
   }
 
-  /** Send the peer the domain's anchor statements it is not known to hold. */
+  /** Send the peer the domain's anchor statements and certificates it is not known to hold. */
   pushAnchors(domain: string): void {
     if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
+    this.#pushCertificates(domain)
+    // This device's chain moved: what the peer still has is wanted now
+    if (this.#owed.has(domain)) this.#askCertificates(domain, true)
     const ids = this.#o.session.peerAnchorItems(domain).map(i => i.id).filter(id => !this.#peerHas.has(`a:${id}`))
     if (ids.length === 0) return
     void this.#sendItems(domain, 'a', ids)
@@ -1011,7 +1086,7 @@ export class PeerFactLink {
           continue
         }
         // Stream large checkpoint transfers directly when no fold is in flight.
-        if (queued === 0 && message.t !== 'facts' && message.t !== 'envelopes' && message.t !== 'anchors' && message.t !== 'lockboxes') {
+        if (queued === 0 && message.t !== 'facts' && message.t !== 'envelopes' && message.t !== 'anchors' && message.t !== 'certificates' && message.t !== 'lockboxes') {
           await this.#track(this.#handle(message))
           continue
         }
@@ -1141,6 +1216,34 @@ export class PeerFactLink {
         this.#reject(result.rejected)
         return
       }
+      case 'sequence': {
+        const { d, height, head } = message
+        if (!this.#accepts(d) || d === AUTHORITY_DOMAIN) return
+        this.#peerReach.set(d, { height, head })
+        // It asks for everything past here, so whatever went before did not arrive or did not stand
+        for (const { digest } of session.certificatesAfter(d, { height, head })) this.#peerHas.delete(`s:${digest}`)
+        this.#pushCertificates(d)
+        const mine = session.certificateReach(d)
+        if (height > mine.height || (height === mine.height && head !== mine.head)) this.#askCertificates(d, true)
+        return
+      }
+      case 'certificates': {
+        const { d } = message
+        if (!this.#accepts(d) || d === AUTHORITY_DOMAIN) return
+        const certificates: SequenceCertificate[] = []
+        for (const c of message.certificates) {
+          try { certificates.push(unpackCertificate(session.logId, d, c)) } catch { this.#reject(1) }
+        }
+        const result = await session.ingestCertificates(certificates, this)
+        for (const digest of result.accepted) this.#peerHas.add(`s:${digest}`)
+        this.#reject(result.rejected)
+        // Asked again once this device's chain moved past the last ask: now, or when a rotation it waits for is in
+        if (message.more) { this.#owed.add(d); this.#askCertificates(d, true) }
+        return
+      }
+      case 'committee':
+        if (this.#accepts(message.d)) session.receiveCommitteeFrame(message.d, message.frame, this)
+        return
       case 'facts': {
         if (!this.#accepts(message.d)) return
         for (const node of message.results ?? []) {

@@ -19,6 +19,9 @@ pub struct Request {
 struct Recover {
     node: Peer,
     members: Vec<Peer>,
+    /// What each member's vote counts, in the order of `members`; absent, 1 each.
+    #[serde(default)]
+    weights: Option<Vec<u64>>,
     durable: WireDurable,
 }
 #[derive(Deserialize)]
@@ -349,7 +352,11 @@ pub fn execute<E: Exchange>(
             return Err(BftError::Invalid("already recovered".into()));
         }
         let p: Recover = params(request.params)?;
-        let members = Members::from_peers(p.members).map_err(BftError::Invalid)?;
+        let members = match p.weights {
+            None => Members::from_peers(p.members),
+            Some(weights) => Members::weighted(p.members, weights),
+        }
+        .map_err(BftError::Invalid)?;
         let durable = p
             .durable
             .into_durable(members.0.len())

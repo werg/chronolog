@@ -10,8 +10,9 @@ import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
-import type { DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
-import { REGISTRY_NAME, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
+import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
+import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
+import { isSequencePolicy, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
 export const GENESIS_POSITION = 0
@@ -33,8 +34,24 @@ export const DEFAULT_DOMAIN_PRIVACY: DomainPrivacy = Object.freeze({
 })
 
 /** The anchor-quorum binding of a settlement policy (`notaryPolicy`, `committeePolicy` and the default). */
-export function anchorBinding(policy: SettlementPolicy = DEFAULT_SETTLEMENT): VerifierBinding {
+export function anchorBinding(policy: SettlementPolicy = DEFAULT_SETTLEMENT): AnchorBinding {
   return { verifier: 'anchor-quorum', policy }
+}
+
+/** The binding of a policy of either kind: a sequence policy's under the verifier of its kind. */
+export function finalityBinding(policy: SettlementPolicy | SequencePolicy = DEFAULT_SETTLEMENT): VerifierBinding {
+  return isSequencePolicy(policy) ? { verifier: policy.kind, policy } : anchorBinding(policy)
+}
+
+/** The lane a finality policy orders: a sequence policy certifies batches, any other finalizes authored order. */
+export function laneOfPolicy(policy: VerifierBinding['policy']): OrderingLane {
+  return isSequencePolicy(policy) ? 'settled-sequence' : 'authored-order'
+}
+
+/** Why a domain on `lane` cannot be final under `binding` (`DOMAIN_LANE_FINALITY_MISMATCH`), or null. */
+export function laneBindingProblem(lane: OrderingLane, binding: Pick<VerifierBinding, 'policy'>): string | null {
+  const wanted = laneOfPolicy(binding.policy)
+  return wanted === lane ? null : `DOMAIN_LANE_FINALITY_MISMATCH: a ${lane} domain cannot be final under a policy for ${wanted}`
 }
 
 const isPlainObject = (v: unknown): v is Record<string, unknown> =>
@@ -47,11 +64,9 @@ const TOPIC_NAME = /^[^\s\0]{1,256}$/u
 const GROUP_LABEL = /^(?:default|[0-9a-f]{64})$/u
 const MAX_TOPICS = 1024
 
-/** Why `lane` cannot be used (`DOMAIN_LANE_INVALID`, `DOMAIN_LANE_UNSUPPORTED`), or null. */
+/** Why `lane` is not an ordering lane (`DOMAIN_LANE_INVALID`), or null. */
 export function laneProblem(lane: unknown): string | null {
-  if (lane === 'authored-order') return null
-  if (lane === 'settled-sequence') return 'DOMAIN_LANE_UNSUPPORTED: the settled-sequence lane is not supported yet'
-  return `DOMAIN_LANE_INVALID: ${String(lane)}`
+  return lane === 'authored-order' || lane === 'settled-sequence' ? null : `DOMAIN_LANE_INVALID: ${String(lane)}`
 }
 
 /** The most registry names one domain lists. */
@@ -59,12 +74,13 @@ const MAX_USES = 64
 
 /**
  * Why `binding` is not a verifier binding, or null: a 'finality' registry name (resolved by the fold
- * where the binding starts) with a valid, plain anchor policy.
+ * where the binding starts) with a valid, plain anchor or sequence policy.
  */
 export function verifierBindingProblem(binding: unknown): string | null {
   if (!isPlainObject(binding) || !onlyKeys(binding, ['verifier', 'policy'])) return 'a binding is { verifier, policy }'
   if (typeof binding['verifier'] !== 'string' || !REGISTRY_NAME.test(binding['verifier'])) return `unknown verifier ${String(binding['verifier'])}`
   const policy = binding['policy']
+  if (isSequencePolicy(policy)) return sequencePolicyProblem(policy)
   if (policy !== 'none') {
     if (!isPlainObject(policy) || !onlyKeys(policy, ['signers', 'quorum', 'slackMs', 'intervalMs', 'maxFutureSkewMs', 'equivocators'])) return 'malformed policy'
     if (!isPlainObject(policy['signers']) || !onlyKeys(policy['signers'], ['roles', 'keys'])) return 'malformed policy signers'
@@ -107,10 +123,13 @@ export function usesProblem(uses: unknown): string | null {
 
 /**
  * Why a genesis binding cannot start a domain, or null: its verifier must be a standard 'finality'
- * entry (a log's own entries come after its genesis) the domain lists.
+ * entry (a log's own entries come after its genesis) the domain lists, a sequence policy's the
+ * embedded verifier of its kind.
  */
 function genesisBindingProblem(binding: VerifierBinding, uses: readonly string[]): string | null {
-  if (STANDARD_REGISTRY.get(binding.verifier)?.registry !== 'finality') return `REGISTRY_NAME_UNKNOWN: no finality verifier ${binding.verifier}`
+  const known = isSequencePolicy(binding.policy) ? binding.verifier === binding.policy.kind && SEQUENCE_REGISTRY.has(binding.verifier)
+    : STANDARD_REGISTRY.get(binding.verifier)?.registry === 'finality'
+  if (!known) return `REGISTRY_NAME_UNKNOWN: no finality verifier ${binding.verifier}`
   if (!uses.includes(binding.verifier)) return `REGISTRY_NAME_UNLISTED: ${binding.verifier} is not listed`
   return null
 }
@@ -139,6 +158,8 @@ export function domainRecordProblem(record: unknown): string | null {
   if (lane !== null) return lane
   const finality = verifierBindingProblem(record['finality'])
   if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${domain}: ${finality}`
+  const mismatch = laneBindingProblem(record['lane'] as OrderingLane, record['finality'] as VerifierBinding)
+  if (mismatch !== null) return mismatch
   const privacy = domainPrivacyProblem(record['privacy'])
   if (privacy !== null) return `DOMAIN_PRIVACY_INVALID: ${domain}: ${privacy}`
   const uses = usesProblem(record['uses'])
@@ -161,6 +182,8 @@ export function genesisRecordsProblem(genesis: {
   if (finality !== null) return `DOMAIN_FINALITY_INVALID: ${authorityDomain}: ${finality}`
   const authorityBinding = genesisBindingProblem(genesis.authorityFinality as VerifierBinding, STANDARD_USES)
   if (authorityBinding !== null) return authorityBinding
+  const authorityLane = laneBindingProblem('authored-order', genesis.authorityFinality as VerifierBinding)
+  if (authorityLane !== null) return authorityLane
   if (!Array.isArray(genesis.domains) || genesis.domains.length === 0) return 'DOMAIN_RECORD_INVALID: a log has at least one domain'
   const names = new Set<string>([authorityDomain])
   const topics = new Set<string>()
@@ -201,7 +224,7 @@ const DISCLOSURE_OPTIONS = optionKeys<DomainPrivacy['disclosure']>()(['exports']
 function assertDomainOptions(options: DomainOptions): void {
   const where = `domain ${String(options?.domain)}`
   assertKnownOptions(options, DOMAIN_OPTIONS, where)
-  assertSettlementOptions(options.finality, `${where} finality`)
+  if (!isSequencePolicy(options.finality)) assertSettlementOptions(options.finality, `${where} finality`)
   assertKnownOptions(options.privacy, DOMAIN_PRIVACY_OPTIONS, `${where} privacy`)
   assertKnownOptions(options.privacy?.content, CONTENT_GROUP_OPTIONS, `${where} privacy.content`)
   assertKnownOptions(options.privacy?.disclosure, DISCLOSURE_OPTIONS, `${where} privacy.disclosure`)
@@ -209,19 +232,20 @@ function assertDomainOptions(options: DomainOptions): void {
 
 export function domainRecordOf(options: DomainOptions, finality: SettlementPolicy = DEFAULT_SETTLEMENT): DomainRecord {
   assertDomainOptions(options)
+  const binding = finalityBinding(options.finality ?? finality)
   const record: DomainRecord = {
     domain: options.domain,
     topics: [...options.topics],
     isDefaultDomain: options.isDefaultDomain ?? false,
-    lane: options.lane ?? 'authored-order',
-    finality: anchorBinding(options.finality ?? finality),
+    lane: options.lane ?? laneOfPolicy(binding.policy),
+    finality: binding,
     privacy: {
       ...DEFAULT_DOMAIN_PRIVACY,
       ...options.privacy,
       disclosure: { ...(options.privacy?.disclosure ?? DEFAULT_DOMAIN_PRIVACY.disclosure) },
     },
     ...(options.factFuel !== undefined ? { factFuel: options.factFuel } : {}),
-    uses: [...(options.uses ?? STANDARD_USES)],
+    uses: [...(options.uses ?? (isSequencePolicy(binding.policy) ? [...STANDARD_USES, binding.verifier].sort() : STANDARD_USES))],
   }
   const problem = domainRecordProblem(record)
   if (problem !== null) throw new Error(problem)
@@ -299,4 +323,4 @@ export function segmentAt<S extends { readonly from: number }>(segments: readonl
   return found
 }
 
-export type { DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding }
+export type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding }

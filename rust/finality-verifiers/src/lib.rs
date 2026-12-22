@@ -852,7 +852,14 @@ pub extern "C" fn alloc(len: u32) -> *mut u8 {
 #[no_mangle]
 pub unsafe extern "C" fn verify_finality(ptr: *const u8, len: u32) -> i64 {
     let input = core::slice::from_raw_parts(ptr, len as usize);
+    #[cfg(feature = "sequence")]
+    let out = sequence::verify_sequence_bytes(input);
+    #[cfg(not(feature = "sequence"))]
     let out = verify_finality_bytes(input);
     let out = alloc::boxed::Box::leak(out.into_boxed_slice());
     (((out.as_ptr() as usize as u64) << 32) | (out.len() as u64)) as i64
 }
+
+/// The `settled-sequence` lane's verifiers: the crate's second program (feature `sequence`).
+#[cfg(feature = "sequence")]
+pub mod sequence;

@@ -4,6 +4,7 @@ import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { TransferredCasNode } from './log-session-types.js'
 import type { AnchorChainHead } from './log-anchors.js'
 import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
+import type { CheckpointSequence } from './log-session-lane.js'
 
 /**
  * Public topic states at or above this CBOR byte length are segmented into independent public CAS
@@ -82,6 +83,12 @@ export interface LogCheckpointHeader {
    * nothing. A base without it in such a domain is from before it (`LogSession.staleCheckpointBases`).
    */
   readonly settled?: readonly string[]
+  /**
+   * In a domain that has been on the `settled-sequence` lane: the chain position the fold stands at.
+   * `throughMs` is then the author time every fact is decided through, and the facts settled past it
+   * are named here, so a device starting from this checkpoint folds none of them again.
+   */
+  readonly sequence?: CheckpointSequence
   /** For `domain === 'authority'`: lossless `AuthorityRegisters.toRecord()` snapshot and active inline program bodies at `throughMs`. */
   readonly authority?: {
     readonly registers: AuthorityRegistersRecord
@@ -116,6 +123,11 @@ export interface LogCheckpointBundle {
 
 /** Where a domain's final fold starts when it booted from a checkpoint. */
 export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string }
+
+/** The position of the bindings a checkpoint's fold stands under. */
+export function checkpointPosition(base: Pick<LogCheckpointHeader, 'throughMs' | 'sequence'>): number {
+  return base.sequence?.positionMs ?? base.throughMs
+}
 
 /**
  * A checkpoint header's encoding: the log service's wire JSON, which keeps the registers' maps

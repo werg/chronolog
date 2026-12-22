@@ -9,7 +9,13 @@ description = "Chronolog's standard finality verifiers (docs/SOVEREIGN_DOMAINS.m
 [lib]
 crate-type = ["cdylib", "rlib"]
 
+[features]
+# Build the `settled-sequence` verifiers instead of anchor-quorum (one artifact each).
+sequence = ["dep:ml-dsa", "dep:sha2"]
+
 [dependencies]
+ml-dsa = { version = "=0.1.2", default-features = false, features = ["alloc"], optional = true }
+sha2 = { version = "=0.10.9", default-features = false, optional = true }
 
 [profile.release]
 opt-level = "s"
@@ -18,3 +24,12 @@ codegen-units = 1
 panic = "abort"
 strip = true
 overflow-checks = true
+
+# The sequence program checks many signatures per call: its cryptography is built for speed.
+[profile.sequence]
+inherits = "release"
+opt-level = 3
+
+[profile.sequence.package."*"]
+opt-level = 3
+overflow-checks = false

@@ -18,6 +18,7 @@ import { EffectReleaseError, effectReleaseId, normalizeEffectOwner, normalizeEff
 import { applicationCommand, defineCommand } from './definition.js'
 import type { LogApplicationSession, LogOperation } from './log-application.js'
 import type { LogSession } from './log-session.js'
+import { canBeFinal } from './log-session-types.js'
 
 /**
  * Where a released effect's decision settled: the log's final prefix (`LogSession.queryFinal`: the
@@ -135,7 +136,7 @@ export function readSessionEffects(session: LogSession, options: SessionEffectsO
     const domain = session.domainOfTopic(topic)
     if (domain === undefined) return { kind: 'unsupported', reason: 'effect-topic-unknown' }
     // The final prefix of a domain with signers is stable (no fact enters at or before its cut); one with none is never final
-    if (session.finality(domain).policy === null) {
+    if (!canBeFinal(session.finality(domain))) {
       return { kind: 'unsupported', reason: 'effect-domain-never-final' }
     }
     const authority = session.authority?.latest().registers

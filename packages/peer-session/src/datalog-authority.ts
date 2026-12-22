@@ -68,14 +68,15 @@ import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
   domainPrivacyProblem,
   GENESIS_POSITION,
-  laneProblem,
+  laneBindingProblem,
   RULE_SOURCE_MAX_BYTES,
   segmentAt,
   usesProblem,
   verifierBindingProblem,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
-import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
+import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
+import { isSequencePolicy, SEQUENCE_KINDS } from './settled-sequence.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import type { PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -926,7 +927,7 @@ export type AuthorityAssertion =
   | { readonly relation: 'display_name'; readonly displayName: string | null }
   /**
    * Rotate a domain's ordering lane (needs `govern`; refused once `lane` on the domain is sealed).
-   * Only `authored-order` is supported so far (`DOMAIN_LANE_UNSUPPORTED`).
+   * The same fact names a finality verifier for the new lane (`DOMAIN_LANE_FINALITY_MISMATCH`).
    */
   | { readonly relation: 'domain_lane'; readonly domain: string; readonly lane: OrderingLane }
   /** Rotate what makes a domain final (needs `govern`; refused once `finality` on the domain is sealed). */
@@ -1942,7 +1943,7 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 1 || typeof t[0] !== 'string' || (t[0] !== '' && !validDisplayName(t[0]))) return null
       return { relation: 'display_name', displayName: t[0] === '' ? null : t[0] }
     case 'domain_lane':
-      // A lane the protocol does not name is malformed; a named but unsupported one is refused when applied
+      // A lane the protocol does not name is malformed
       if (t.length !== 2 || !isStr(t[0]) || (t[1] !== 'authored-order' && t[1] !== 'settled-sequence')) return null
       return { relation: 'domain_lane', domain: t[0], lane: t[1] }
     case 'domain_finality': {
@@ -3166,6 +3167,11 @@ export class AuthorityRegisters {
       r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
     for (const [name, entry] of STANDARD_REGISTRY) r.registry.set(name, [{ from: GENESIS_POSITION, ...entry }])
+    // A sequence verifier only where a domain starts under it
+    for (const d of genesis.domains ?? []) {
+      const entry = isSequencePolicy(d.finality.policy) ? SEQUENCE_REGISTRY.get(d.finality.verifier) : undefined
+      if (entry !== undefined) r.registry.set(d.finality.verifier, [{ from: GENESIS_POSITION, ...entry }])
+    }
     r.authorityRules = [{ from: GENESIS_POSITION, rules: genesis.authorityRules }]
     return r
   }
@@ -3611,8 +3617,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_KEYRING_SCOPE'
   /** A domain relation names a domain the log does not declare. */
   | 'AUTHORITY_UNKNOWN_DOMAIN'
-  /** A lane the runtime cannot fold yet (`settled-sequence`). */
-  | 'DOMAIN_LANE_UNSUPPORTED'
+  /** A lane and a finality verifier that do not go together (one fact changes both). */
+  | 'DOMAIN_LANE_FINALITY_MISMATCH'
   /** A rule set or hook named by ref only: the authority fold evaluates nothing it does not hold. */
   | 'PROGRAM_BODY_NOT_INLINE'
   /** An inline program body that does not hash to the ref its fact names. */
@@ -3989,6 +3995,8 @@ export function applyAuthorityFact(
   const run = (list: readonly AuthorityAssertion[], author: string, judge: Judge): AuthorityRejected | null => {
     const me = deviceSubjectOf(author)
     const { state, holds } = judge
+    /** Domains whose lane or finality this run changed. */
+    const laned = new Set<string>()
     const need = (cap: string, target: string, what: string): AuthorityRejected | null =>
       holds(cap, target) ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
     // Dominance counts only what the author may exercise now: under a quorum, a gated capability
@@ -4960,8 +4968,7 @@ export function applyAuthorityFact(
           const segments = next.domainLane.get(a.domain)
           if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
           if (a.domain === AUTHORITY_DOMAIN) return reject('AUTHORITY_MALFORMED', 'the authority domain stays in authored order')
-          const unsupported = laneProblem(a.lane)
-          if (unsupported !== null) return reject('DOMAIN_LANE_UNSUPPORTED', unsupported)
+          laned.add(a.domain)
           next.domainLane.set(a.domain, withSegment(segments, { from: nowMs + 1, lane: a.lane }))
           break
         }
@@ -4975,6 +4982,13 @@ export function applyAuthorityFact(
           const named = registryNameRefusal(next, a.verifier.verifier, 'finality', nowMs + 1)
             ?? usesRefusal(domainUsesAt(next, a.domain, nowMs + 1), a.verifier.verifier, a.domain)
           if (named !== null) return named
+          // The program that name runs judges certificates of the policy's kind, or anchor statements
+          const { policy } = a.verifier
+          const profile = registryAt(next, a.verifier.verifier, nowMs + 1)!.profile
+          if (isSequencePolicy(policy) ? profile !== sequenceProfile(policy.kind) : SEQUENCE_KINDS.some(kind => profile === sequenceProfile(kind))) {
+            return reject('DOMAIN_LANE_FINALITY_MISMATCH', `${a.verifier.verifier} runs ${profile}`)
+          }
+          laned.add(a.domain)
           next.domainFinality.set(a.domain, withSegment(segments, { from: nowMs + 1, verifier: a.verifier }))
           break
         }
@@ -5070,6 +5084,12 @@ export function applyAuthorityFact(
           break
         }
       }
+    }
+    // A lane and its verifier change together: one fact names both, in either order
+    for (const domain of laned) {
+      const lane = segmentAt(next.domainLane.get(domain), nowMs + 1)!.lane, { verifier } = segmentAt(next.domainFinality.get(domain), nowMs + 1)!
+      const mismatch = laneBindingProblem(lane, verifier)
+      if (mismatch !== null) return reject('DOMAIN_LANE_FINALITY_MISMATCH', mismatch)
     }
     return null
   }

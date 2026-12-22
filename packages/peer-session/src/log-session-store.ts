@@ -3,6 +3,8 @@ import { FoldPages } from './log-fold-pages.js'
 import type { FoldSnapshotPart, FoldWrite, LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
+import type { SequenceCertificate } from './settled-sequence.js'
+import type { SettledBatch } from './sequence-runtime.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
 import type { EncryptedFactEnvelope, SignedFact, TopicPage } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
@@ -55,11 +57,18 @@ export interface StoredDisproof {
 }
 
 export type { LogCheckpointBase }
+/** A certificate this device judged valid, and the bindings it is valid under (`sequenceBindingRef`). */
+export interface StoredCertificate { readonly certificate: SequenceCertificate; readonly digest: string; readonly by: readonly string[] }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
 export interface ServiceCursor { readonly entries: string; readonly anchors: string }
 export interface LoadedSessionState {
   readonly received: readonly StoredLogEntry[]
   readonly anchors: readonly AnchorStatement[]
+  /** Certificates of `settled-sequence` domains, and each domain's settled batches (`SessionLanes`). */
+  readonly certificates: readonly StoredCertificate[]
+  readonly batches: ReadonlyMap<string, readonly SettledBatch[]>
+  /** Per `settled-sequence` domain, the entries no replica can read as a fact. */
+  readonly voidEntries: ReadonlyMap<string, readonly string[]>
   /** `null`: a stored base whose header no longer hashes to its root, or of another record format. */
   readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase | null>
   /**
@@ -227,6 +236,18 @@ export class LogSessionStore {
     this.#put(`a/${seg(statement.domain)}/${statement.signer.slice(0, 64)}/${pad(statement.seq)}-${bytesKey(statement.signature)}`, statement)
   }
 
+  putCertificate(c: StoredCertificate): void {
+    this.#put(`qc/${seg(c.certificate.domain)}/${pad(c.certificate.batch.height)}/${c.digest}`, c)
+  }
+
+  putSettledBatch(domain: string, batch: SettledBatch): void {
+    this.#put(`sb/${seg(domain)}/${pad(batch.height)}`, batch)
+  }
+
+  putVoidEntry(domain: string, entryId: string): void {
+    this.#put(`ve/${seg(domain)}/${entryId}`, true)
+  }
+
   putServiceCursor(domain: string, cursor: ServiceCursor): void {
     this.#put(`sc/${seg(domain)}`, cursor)
   }
@@ -299,6 +320,9 @@ export class LogSessionStore {
     const facts = new Map<string, Map<string, SignedFact>>()
     const received: StoredLogEntry[] = []
     const anchors: AnchorStatement[] = []
+    const certificates: StoredCertificate[] = []
+    const batches = new Map<string, SettledBatch[]>()
+    const voidEntries = new Map<string, string[]>()
     const checkpointBases = new Map<string, LogCheckpointBase | null>()
     const pastCheckpoints: { domain: string; throughMs: number; base: LogCheckpointBase | null }[] = []
     const foldSnapshots = new Map<string, LogFoldSnapshot>()
@@ -317,6 +341,21 @@ export class LogSessionStore {
       switch (parts[0]) {
         case 'r': received.push(value as StoredLogEntry); break
         case 'a': anchors.push(value as AnchorStatement); break
+        case 'qc': certificates.push(value as StoredCertificate); break
+        case 'sb': {
+          const domain = decodeURIComponent(parts[1]!)
+          const list = batches.get(domain)
+          if (list === undefined) batches.set(domain, [value as SettledBatch])
+          else list.push(value as SettledBatch)
+          break
+        }
+        case 've': {
+          const domain = decodeURIComponent(parts[1]!)
+          const list = voidEntries.get(domain)
+          if (list === undefined) voidEntries.set(domain, [parts[2]!])
+          else list.push(parts[2]!)
+          break
+        }
         case 'cb': checkpointBases.set(decodeURIComponent(parts[1]!), readCheckpointBaseRecord(value)); break
         case 'po': peerCheckpoints.set(decodeURIComponent(parts[1]!), value as LogCheckpoint); break
         case 'pc': pastCheckpoints.push({ domain: decodeURIComponent(parts[1]!), throughMs: Number(parts[2]), base: readCheckpointBaseRecord(value) }); break
@@ -358,7 +397,7 @@ export class LogSessionStore {
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
-      received, anchors, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
+      received, anchors, certificates, batches, voidEntries, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
       genesis: decodeKernelCbor(genesisBytes),
       facts,
       outbox,

@@ -1,13 +1,13 @@
 # Consensus engines: the Raft and Malachite cores
 
-Status: kept as future producers for the `settled-sequence` lane (owner decision 1, 2026-12-14).
-They are not wired to `LogSession` yet. No page log loads them today.
+Status: both produce batches for the `settled-sequence` lane. A device that has a seat in a domain's
+committee takes it with `joinCommittee`; a session that joins none loads neither engine.
 
 Chronolog keeps two Rust agreement cores in [`protocols/`](../protocols/README.md): TiKV
 `raft-rs` and Informal Systems Malachite. Both run behind one synchronous step machine with a
 durable journal. One WebAssembly reactor carries both profiles and is loaded only on request.
 
-## The planned role: settled-sequence producers
+## The role: settled-sequence producers
 
 A domain on the `settled-sequence` lane folds batches in an order agreed by a small named committee,
 not in authored order ([sovereign domains §2](SOVEREIGN_DOMAINS.md#2-ordering-lanes)). The two cores
@@ -17,12 +17,40 @@ included, accepts a batch only through the verifier the domain binds
 
 | Core | Verifier | Evidence | Faults tolerated |
 | --- | --- | --- | --- |
-| Malachite (Tendermint) | `chronolog/finality/bft-qc` | `SettlementQC`: 2f + 1 weighted precommits over the batch hash | `f` Byzantine of `3f + 1` |
+| Malachite (Tendermint) | `chronolog/finality/bft-qc` | precommits over the batch digest by more than two thirds of the weight, in one round | `f` Byzantine of `3f + 1` |
 | Raft | `chronolog/finality/crash-quorum` | each node signs `(height, batch digest)` it commits; a majority of the named nodes accepts a batch | `f` crashed of `2f + 1`, no liar |
 
-The driver will run only on member devices of a domain whose binding names an engine. It publishes
-its certificates like anchor statements. A registry entry selects the engine
-([§4](SOVEREIGN_DOMAINS.md#4-registries-declared-in-the-log)). Wiring the driver is a later step.
+### The drivers
+
+`SequenceCommittee` (Malachite) and `CrashCommittee` (Raft) each run one member of one domain's
+committee, behind one host interface: where the chain stands, what to propose, whether a batch is
+valid, where a certificate goes. `joinCommittee(session, options)` connects the one the binding names
+to a session and changes it with a rotation. Both work alike:
+
+- **A fresh engine for each height**, with its own journal. A member that was away catches up from
+  certificates alone, and the journals of heights left behind are dropped.
+- **Journal before signature.** The height a member takes part in only rises, and is written before it
+  signs anything there. After a write whose outcome is unknown it signs nothing until it is reopened.
+- **Batches wait for their facts.** A member votes for or signs a batch only when it holds what the
+  batch orders, so a certificate also says that a quorum holds it.
+- **Lost frames are asked for** (`want`). Malachite members pass on each other's messages. Raft
+  messages are for one reader, so every member of a Raft committee needs a link to every other.
+
+| | `SequenceCommittee` | `CrashCommittee` |
+| --- | --- | --- |
+| One certificate a height rests on | the protocol, with fewer than a third of the weight lying | each member signing one batch a height, whatever Raft did |
+| Leader | another each height | the last height's, until it is gone |
+| Weights | yes | no: Raft counts members |
+
+### What the operator must keep
+
+- `create: true` starts a journal. Give it only for a key that has **never voted** in the domain. A
+  member that lost its journal must come back under a new key: with the old one it could sign against
+  what it signed before. Without `create` a missing journal refuses to open
+  (`CONSENSUS_SAFETY_STATE_MISSING`).
+- **Never restore the journal's store from a backup or snapshot.** An older copy looks like a valid
+  journal, and nothing in it can show that it is old. The member would vote again where it had voted.
+  If the store was restored, treat the journal as lost.
 
 Reads come from the log. Neither core serves reads: Raft has no ReadIndex, and Malachite has no
 ordered-read barrier. A reader folds the domain's settled sequence like any other domain, and the

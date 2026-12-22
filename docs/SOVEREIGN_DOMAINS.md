@@ -1,7 +1,8 @@
 # Sovereign domains: per-domain ordering, finality, privacy and authority, declared in the log
 
 Status: design approved, 2026-12-14. Branch `feat/ledger-cr1-cr8`, on Chronolog main `a20f857a`
-plus the CR-1 deletion. Nothing here is implemented yet.
+plus the CR-1 deletion. Sections 1 to 8 are implemented except where they say otherwise; the
+`settled-sequence` lane (§2, step 6 of §12) came last.
 
 ## Why
 
@@ -94,34 +95,49 @@ anchor windows. Nothing changes for existing apps except that the policy is now 
 
 ### `settled-sequence`
 
-Order is decided by evidence: a sequencer's signed batch, or a BFT certificate (Malachite
-`SettlementQC`) that orders a batch of fact ids at a height. The settled prefix is the concatenation
-of certified batches, heights `1..H`. Its order is the certificate's order, not author time.
+Implemented; a domain takes this lane by its finality policy (`sequencerPolicy`, `bftPolicy` or
+`crashQuorumPolicy`). `authored-order` stays the default, and a log that names no such policy keeps
+no record of the lane and loads no driver.
 
-- **No rewinds below `H`.** The engine keeps a base fold at `H`, which is also what a checkpoint
-  records (`throughHeight`). A new certificate only extends it. The runtime refuses a certificate
-  that would reorder or drop anything at or below `H`, whatever the verifier says (invariant 5).
-- **Local writes apply at once.** A device folds its own and other held but unsequenced facts as a
-  speculative tail on top of the base, in authored order. When a batch settles, the tail is
-  re-folded on the new base. If the settled order differs from what the device showed, the change
-  comes back as an ordinary revision (`onChange`, `LogRevision`). The app shows it; nothing waits.
-  This is the same "provisional above the cut" model as `authored-order`. Only the base advances by
-  height instead of by time.
-- **Author time still matters.** It bounds what a sequencer may include: a fact authored more than
-  the declared window before the batch time is refused (`late`), as today. That keeps a sequencer
-  from inserting a grossly backdated fact. The verifier program decides this, given the batch time
-  and the facts' shown times (§6 covers hidden times).
-- **Refusal.** A fact a certified batch excludes is not thereby refused. It stays pending until the
-  window rule above refuses it, or a later batch includes it.
-- **Batch atomicity is per fact, as today.** A batch is an order, not a transaction. Reducers see
-  facts one at a time in the settled order. A multi-resource transaction (the ledger's spec 03
-  transaction model) is *one fact* with several parts: its atomicity comes from the fact, which
-  every lane already folds all-or-nothing, not from sequencer batches. Batch-atomic folding (spec 00
-  `VerifiedSettlementBatch`) is deferred.
+Order is decided by evidence: certified batches of fact ids. The settled prefix is the batches at
+heights `1..H`, one after the other, in the certificates' order and not by author time.
 
-The engine change is contained. `DomainFoldEngine` already folds a given ordered list of facts into
-a base. The lane only decides *which list*: authored order above the time cut, or certified order up
-to `H` and then the authored-order tail. `compareAuthored` stays the tail order on both lanes.
+```ts
+interface SequenceBatch { height; prev; atMs; authorityMs; ids }   // height from 1; prev: the batch before, or the domain's genesis head
+interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: the signatures the domain's policy asks for
+```
+
+- **No rewinds below `H`.** A certificate only extends the chain. The runtime refuses a decision that
+  would reorder, drop or repeat anything at or below `H`, whatever the verifier says (invariant 5).
+- **Local writes apply at once.** A device folds what no batch settled yet as a speculative tail on
+  top of the settled base, in authored order. When a batch settles in another order than the device
+  showed, the change comes back as an ordinary revision (`onChange`, `LogRevision`).
+- **What a batch settles.** Its ids in order, less those settled before, those dated before the
+  floor, and those dated after `authorityMs` (which stay pending). The floor is the highest
+  `atMs - windowMs` of the chain's batches.
+- **Refusal.** A fact dated before the floor and not settled is refused (`late`), whether a batch
+  names it or not. A fact a batch leaves out is otherwise still pending.
+- **The authority cut.** `authorityMs` is the authority domain's final cut that the batch folds
+  under, and a replica waits for it. So a domain on this lane settles no sooner than the authority
+  domain does: with the default slack that is ten minutes, and a log that wants fast batches gives
+  its authority domain a short slack, for example `notaryPolicy(key, { slackMs: 1_000, intervalMs: 250 })`.
+  A sequencer never closes the window of a timely fact it holds while it waits.
+- **Facts first.** A replica that lacks a fact a batch names waits for it and does not decide without
+  it. `finality(domain).sequence.waiting` says what the chain waits for: a certificate, the authority
+  domain, named facts, a verifier program, a conflict, a start height, or the group's key.
+- **Two batches for one height** that both verify are a conflict. The replica keeps what it settled
+  and stops there. Governance goes on with a binding whose policy names a `start` (`{ height, head }`):
+  a replica that was not past that height follows the batches leading to that head. One that settled
+  the other batch stays stopped (`waiting: { kind: 'start' }`), because settled history does not change.
+- **Batch atomicity is per fact.** A batch is an order, not a transaction. Reducers see facts one at
+  a time. A multi-resource transaction is *one fact* with several parts, which every lane folds
+  all-or-nothing.
+
+Two things do not combine with this lane yet. Branches and forks of such a domain are refused
+(`BRANCH_LANE_UNSUPPORTED`), because a fork base names a cut in author time. The guest limits count
+only domains in authored order, because their shared cut is in author time too.
+
+`compareAuthored` stays the order of the tail on both lanes.
 
 ## 3. Finality verifiers
 
@@ -139,16 +155,18 @@ verifyFinality(verifierState, evidence, proposal) -> { verifierState', decision 
   example, an anchor book (signer chains), a QC chain, an open challenge set. The runtime stores it
   per domain and caches it. It is part of what a checkpoint records.
 - `evidence`: one item, capped in bytes, typed by the verifier itself. Examples: an anchor statement,
-  a Malachite `SettlementQC` (binary CBOR), a sequencer batch signature, a fraud proof, an external
+  a certified batch (`SequenceCertificate`), a fraud proof, an external
   Merkle inclusion against a committed root, a zk validity receipt. The registry (§4) supplies proof
   verifiers that a finality verifier may call.
 - `proposal`: what the runtime asks it to decide, drawn from held facts only:
   - `authored-order`: the held facts' `(id, shownTime | null)` above the current cut, and the
     signer or committee context the authority domain fixes at those times (today's segments);
-  - `settled-sequence`: the candidate batch (its fact ids) at height `H + 1`.
+  - `settled-sequence`: the held facts of the batch at height `H + 1`, and those it leaves out that its
+    window would refuse.
 - `decision`:
   - `authored-order`: `{ finalThroughMs, accepted: ids, refused: ids }`;
-  - `settled-sequence`: `{ height, order: ids, refused: ids }`.
+  - `settled-sequence`: the chain after the batch (`{ height, head, atMs, authorityMs, floorMs }`) with
+    `order: ids` and `refused: ids`.
 
 The runtime applies a decision only if it keeps every invariant in Principle 5:
 - the cut is monotone;
@@ -170,10 +188,14 @@ source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 | --- | --- | --- |
 | `chronolog/finality/none` | `'none'` | none (nothing is ever final) |
 | `chronolog/finality/anchor-quorum` | notary, owners/admins, committee, weighted committee (`decideDomain`) | anchor statements; signer sets and their weights come from the authority context |
-| `chronolog/finality/bft-qc` | Malachite committees | `SettlementQC` (2f + 1 weighted precommits over the batch hash) |
-| `chronolog/finality/crash-quorum` | Raft committees (one organization's servers) | node-signed commits: each node signs `(height, batch digest)` it commits; a batch is accepted with a majority of the named nodes |
-| `chronolog/finality/sequencer` | a single sequencer | signed batches |
-| `chronolog/finality/optimistic` | none | batches plus a challenge window; fraud proofs via a proof verifier |
+| `bft-qc` | Malachite committees | a certified batch: precommits of more than two thirds of the weight, all in one round |
+| `crash-quorum` | Raft committees (one organization's servers) | a certified batch: signed commits of a majority of the named nodes |
+| `sequencer` | a single sequencer | a certified batch: its signature |
+| `chronolog/finality/optimistic` (not implemented) | none | batches plus a challenge window; fraud proofs via a proof verifier |
+
+The three `settled-sequence` verifiers are one program, `chronolog/finality/sequence`, under three
+registry entries whose profile names the kind (`finality-verifier-v1/sequence/<kind>`). A genesis
+seeds an entry only when one of its domains binds it (`SEQUENCE_REGISTRY`). There is no jet for it.
 
 `DEFAULT_SETTLEMENT` becomes `anchor-quorum` with owners and admins, a majority, and the same
 windows. `notaryPolicy` and `committeePolicy` stay as *constructors* of verifier bindings, so the
@@ -222,9 +244,12 @@ Malachite and Raft both stay. Raft runs exactly like the Malachite driver below,
 
 Malachite stays as agreed. The `LogSession` committee driver runs the step machine, the durable
 journal and the WASI transport, lazily imported only for domains whose binding is `bft-qc` *and*
-whose local device is a committee member. It produces `SettlementQC`s as ordinary evidence and
+whose local device is a committee member. It produces batch certificates as ordinary evidence and
 publishes them like anchor statements. Every replica, members included, accepts them only through
-the `bft-qc` verifier.
+the `bft-qc` verifier. [Consensus engines](CONSENSUS_ENGINES.md#the-drivers) describes both drivers.
+
+A sequencer needs no driver: a session that holds the sequencer's key and the domain's facts signs
+the batches itself (`publishBatches`). Two devices must not share that key, as with anchors.
 
 ### One finality answer
 
@@ -367,10 +392,16 @@ from the genesis and keeps no second switch.
   replicas cannot decide private facts and do not need to. The backdating window still binds, since
   the author signs the time inside the envelope and readers check it. The cost is that a blind
   signer cannot refuse a backdated fact by itself; its listing time is the bound.
-- **`settled-sequence`, time sealed.** The sequencer orders opaque envelopes. The window rule is
-  evaluated by readers against the batch time. A batch that includes a fact whose sealed time is
-  outside the window does not reorder anything: the fact is refused at its position by every
-  reader. Non-readers see an opaque refusal-free order, which is correct for what they can know.
+- **`settled-sequence`.** Who orders a private domain must hold its group's key. Without it a device
+  can read no author time and cannot tell a fact from junk, so it orders nothing and its
+  `finality(domain).sequence.waiting` is `{ kind: 'key' }`. A genesis cannot refuse this, because it
+  does not say who will hold the key. A member that is the sequencer works, also beside public
+  domains with other verifiers in the same log. A blind orderer is not supported.
+- **What the lane shows of a private domain.** The domain record is public: name, topics, lane, the
+  certifying keys, timing and the group's label. A certificate shows the domain, height, `prev`,
+  `atMs`, `authorityMs`, how many facts it orders, their ids and who signed. Peers send it only to
+  holders of the key and a service only to readers it may serve, but the service itself sees it. A
+  checkpoint's bundle is sealed; its claim shows the domain, `throughMs` and state root.
 - **Pseudonymous authors.** Anchors, rate limits and admission checks that need the principal run
   over the pseudonym's registered epoch commitment, as today's hidden-sender scheme does.
 
@@ -397,6 +428,15 @@ application domain's signer sets come from the authority domain's final cut:
 - A rotation fact at author time `r` in the authority domain takes effect for the domain from
   `from = r + 1` (for `authored-order`), or from the next height after the batch that settles the
   rotation's authority cut (for `settled-sequence`).
+- On `settled-sequence` that means: a rotation takes effect after the batch whose `authorityMs`
+  includes it, or at the height the new policy's `start` names. The old binding certifies that last
+  batch, without facts if there are none. A committee's id covers its members and the position of its
+  binding, so votes of one committee mean nothing in the next.
+- A change of lane is `domain_lane` and `domain_finality` in one authority fact
+  (`DOMAIN_LANE_FINALITY_MISMATCH` otherwise). A log that did not bind the verifier at its genesis also
+  adds its `registry_entry` and `domain_uses`, which may be in the same fact.
+- The authority domain itself always folds in authored order under an anchor quorum. That is what lets
+  a rotation reach every other domain, whatever their lanes, at one position.
 - A segment is known only once the authority domain is final through it (`signersKnownThrough`
   today). A domain's cut never passes the authority domain's final cut (`ceiling` today). So no
   replica can apply a rotation another replica has not decided yet.
@@ -422,7 +462,9 @@ application domain's signer sets come from the authority domain's final cut:
   The format is `chronolog-finality-certificate/v2`, in kernel canonical CBOR with every program,
   fact and evidence item a CAS ref in the packet closure:
   - `genesis`, `domain`, and `cut` (`{ lane: 'authored-order', finalThroughMs }` or
-    `{ lane: 'settled-sequence', height }`);
+    `{ lane: 'settled-sequence', height, head }`, whose evidence is the batch certificates up to that
+    height; it covers a domain under its genesis binding only, and one that was rotated refuses with
+    `FINALITY_CERTIFICATE_UNSUPPORTED: rotation`);
   - `segments: [{ from, binding, authority: [factRef] }]`, where `binding` is the canonical
     `VerifierBinding` the authority facts fix (read `ref` and `profile`). An `anchor-quorum`
     binding states its policy resolved: roles, keys (`{ key, weight }` past weight 1), quorum,
@@ -477,7 +519,9 @@ application domain's signer sets come from the authority domain's final cut:
 - **Checkpoints (`chronolog-checkpoint/v4`).** In addition to the state, the header records:
   - the decision record at the checkpoint: the cut or height, plus segment refs and verifier state
     roots;
-  - for `settled-sequence`, the settled order commitment through `H`.
+  - for `settled-sequence`, `sequence`: the height and head of the chain, its times and floor, and the
+    settled facts dated after the checkpoint's `throughMs`, so none of them folds twice. A checkpoint
+    in authored order has no such field.
   A reader starting from a checkpoint resumes the verifier from the recorded state. The default
   trust rule is unchanged: owners or admins claim checkpoints, and `checkpoints.trust = 'none'`
   replays. The Codex worker's partial header (`inputCommitment`, frontier hashes) fits here and
@@ -508,10 +552,9 @@ stay opt-in.
   monotonicity, that refused stays refused, and that rotations apply only behind the authority cut,
   for an adversarial verifier that may propose anything. The anchor-quorum verifier is one instance,
   which keeps today's safety properties as a refinement check.
-- New `SettledSequence.tla`:
-  - no rewind below `H`;
-  - a local speculative tail converges to the settled order once batches arrive;
-  - a device's own writes are applied immediately and are never lost, only reordered.
+- `SettledSequence.tla`: one settled history, extended only by certificates the binding in force
+  accepts, a shown decision never taken back, only held facts, and nothing past the authority cut
+  the batch names.
 - New `PrivacyRotation.tla`: a fact's exposure is fixed by the privacy segment at its author time,
   a later change never widens it, and an epoch rotation excludes removed members from later epochs.
 - `PageLogCheckpoint.tla` gains the decision record (verifier state root) in the checkpoint.

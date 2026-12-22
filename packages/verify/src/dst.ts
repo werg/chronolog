@@ -1,7 +1,7 @@
 import type { JsonValue } from '@chronolog/protocol'
 import type { DomainProgram, EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import { MemoryBytesStore } from '@chronolog/records'
-import { LogSession, domainLabel, type AnchorStatement, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from '@chronolog/peer-session'
+import { LogSession, domainLabel, type AnchorStatement, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi, type SequenceCertificate } from '@chronolog/peer-session'
 import { TraceRecorder } from './tla.js'
 
 /** Deterministic Mulberry32 PRNG for 100% seed-reproducible simulations. */
@@ -105,13 +105,14 @@ export class DstNetwork {
     return this.#partitions.has(this.#linkKey(from, to))
   }
 
-  /** The same bundle with every domain's facts, envelopes and anchors in a fresh random order. */
+  /** The same bundle with every domain's facts, envelopes, anchors and certificates in a fresh random order. */
   shuffleFacts(facts: DstFacts): DstFacts {
     return this.#rng.shuffle(facts).map(d => ({
       domain: d.domain,
       facts: this.#rng.shuffle(d.facts),
       envelopes: this.#rng.shuffle(d.envelopes),
       anchors: this.#rng.shuffle(d.anchors),
+      certificates: this.#rng.shuffle(d.certificates),
     }))
   }
 
@@ -157,12 +158,14 @@ export class DstNetwork {
   }
 }
 
-/** What one peer sends another: per readable domain, the facts (plaintext or sealed) and anchors it holds. */
+/** What one peer sends another: per readable domain, the facts (plaintext or sealed), anchors and batch certificates it holds. */
 export type DstFacts = readonly {
   readonly domain: string
   readonly facts: readonly SignedFact[]
   readonly envelopes: readonly EncryptedFactEnvelope[]
   readonly anchors: readonly AnchorStatement[]
+  /** On the `settled-sequence` lane; empty for a domain in authored order. */
+  readonly certificates: readonly SequenceCertificate[]
 }[]
 
 export interface DstPeerOptions {
@@ -279,7 +282,7 @@ export class DstCluster {
     return peer
   }
 
-  /** Everything `peerId` holds and may send: facts and anchors of each domain it shares with peers. */
+  /** Everything `peerId` holds and may send: facts, anchors and certificates of each domain it shares with peers. */
   async factsOf(peerId: string): Promise<DstFacts> {
     const session = this.peers.get(peerId)!.session
     const out: DstFacts[number][] = []
@@ -287,7 +290,7 @@ export class DstCluster {
       const ids = session.exportNegentropyItems(spec.domain).map(item => item.id)
       const { facts, envelopes } = await session.peerFacts(spec.domain, ids)
       const anchors = session.peerAnchors(spec.domain, session.peerAnchorItems(spec.domain).map(item => item.id))
-      out.push({ domain: spec.domain, facts, envelopes, anchors })
+      out.push({ domain: spec.domain, facts, envelopes, anchors, certificates: session.sequenceCertificates(spec.domain) })
     }
     return out
   }
@@ -304,6 +307,7 @@ export class DstCluster {
       if (d.facts.length > 0) await peer.session.ingestPeerFacts(d.domain, d.facts)
       if (d.envelopes.length > 0) await peer.session.ingestPeerEnvelopes(d.domain, d.envelopes)
       if (d.anchors.length > 0) await peer.session.ingestPeerAnchors(d.domain, d.anchors)
+      if (d.certificates.length > 0) await peer.session.ingestCertificates(d.certificates)
     }
   }
 

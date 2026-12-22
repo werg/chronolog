@@ -15,8 +15,9 @@
 import { utf8 } from '@chronolog/canonical'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { SEQUENCE_VERIFIER_CAS_REF } from '../../materializer/src/sequence-proof-artifact.js'
-import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
+import { ANCHOR_QUORUM_PROGRAM_REF, SEQUENCE_PROGRAM_REF } from './finality-programs.generated.js'
 import { programRef } from './program-bodies.js'
+import { SEQUENCE_KINDS, type SequenceKind } from './settled-sequence.js'
 
 export type RegistryKind = 'interpreter' | 'proof' | 'finality' | 'rules' | 'hook'
 
@@ -60,6 +61,18 @@ export const STANDARD_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'
   ['lean-kernel', { registry: 'proof', ref: LEAN_KERNEL_VERIFIER_REF, profile: 'lean4-kernel/v1' }],
   [DEFAULT_INTERPRETER, { registry: 'interpreter', ref: QUICKJS_INTERPRETER_REF, profile: REDUCER_SANDBOX_PROFILE }],
 ] as const)
+
+/** The byte ABI of a `settled-sequence` verifier program for certificates of `kind`. */
+export const sequenceProfile = (kind: SequenceKind): string => `finality-verifier-v1/sequence/${kind}`
+
+/**
+ * The `settled-sequence` verifiers this client embeds, by registry name (one program judges every
+ * kind). A genesis seeds an entry only when one of its domains binds it, so a log in authored order
+ * has the registry it always had; a log that rotates a domain to one names it first (`registry_entry`).
+ */
+export const SEQUENCE_REGISTRY: ReadonlyMap<string, Omit<RegistrySegment, 'from'>> = new Map(
+  SEQUENCE_KINDS.map(kind => [kind, { registry: 'finality' as const, ref: SEQUENCE_PROGRAM_REF, profile: sequenceProfile(kind) }]),
+)
 
 /** The names a domain uses when it lists none: every standard entry, ascending. */
 export const STANDARD_USES: readonly string[] = Object.freeze([...STANDARD_REGISTRY.keys()].sort())

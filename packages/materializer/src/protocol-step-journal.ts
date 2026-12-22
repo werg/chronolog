@@ -54,6 +54,12 @@ export class ProtocolStepJournal {
     if (!await options.store.conditionalBatch({ key, expected: before }, [{ key, value: bytes }], { durability: 'strict' })) throw new Error('CONSENSUS_FENCED')
     return new ProtocolStepJournal(options.store, prefix, head, bytes)
   }
+  /** The fence a journal stands at, or null if there is none: what a sole writer passes to take it over. */
+  static async fenceOf(options: { readonly store: BytesStore; readonly logId: string; readonly signer: string }): Promise<number | null> {
+    const identity = interpretationCommitment('consensus-session-journal', { logId: options.logId, signer: options.signer })
+    const bytes = await options.store.get('chronolog-consensus:' + identity + ':head')
+    return bytes === null ? null : (unwrap(bytes) as Head).fence
+  }
   get fence(): number { return this.#head.fence }
   async assertCurrent(): Promise<void> {
     if (this.#failed) throw new Error('CONSENSUS_JOURNAL_RECOVERY_REQUIRED')

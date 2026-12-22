@@ -33,6 +33,12 @@ export interface LogSessionSyncAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   pullDomain(domain: string): Promise<number>
   publishAnchors(): Promise<readonly AnchorStatement[]>
+  /** Read the service's certificates not read yet since the session opened. */
+  pullCertificates(): Promise<void>
+  /** Settle what is due in the `settled-sequence` domains this device sequences. */
+  publishBatches(): Promise<readonly unknown[]>
+  /** Give the service the certificates it lacks. */
+  pushCertificates(): Promise<void>
   /** Statements signed here the service has not taken yet. */
   readonly pendingAnchors: AnchorStatement[]
   readonly logId: LogSession['logId']
@@ -286,6 +292,9 @@ export async function syncWithHostOnce(session: LogSessionSyncAccess, published:
 /** Sign what this device owes as a signer and hand the service every statement it has not taken (it only stores and relays them). */
 async function pushAnchors(session: LogSessionSyncAccess): Promise<void> {
   await session.publishAnchors()
+  if (session.host && session.online) await session.pullCertificates()
+  await session.publishBatches()
+  await session.pushCertificates()
   const pending = session.pendingAnchors.splice(0)
   if (pending.length === 0 || !session.host) return
   try {

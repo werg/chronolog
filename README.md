@@ -102,7 +102,7 @@ Tables can carry row-level write policies, and rows can be sealed to selected re
 
 **Verifiable results.** Because execution is deterministic, any output can be checked by computing it again. [Derivations](docs/DERIVATIONS.md) (builds, published sites, snapshots) travel through untrusted mirrors with signed claims that anyone can challenge. [Observations](docs/PAGE_OBSERVATIONS.md) share a result from one log with another, checked by replay or by a zero-knowledge proof. Logs can also [fork](docs/FORKS.md) and mount snapshots of other logs.
 
-**Consensus engines.** Rust raft-rs and Malachite (Tendermint-family BFT) cores are kept for domains whose order a committee agrees on. They are not yet wired to page logs ([consensus engines](docs/CONSENSUS_ENGINES.md)).
+**Consensus engines.** Rust raft-rs and Malachite (Tendermint-family BFT) cores order domains whose order a committee agrees on, beside domains in authored order in the same log ([consensus engines](docs/CONSENSUS_ENGINES.md)).
 
 [Chronolog architecture](docs/ARCHITECTURE.md) is the full reference: formats, control topics, APIs, the [standard modules](docs/ARCHITECTURE.md#standard-modules) and [runtime portability](docs/ARCHITECTURE.md#runtime-architecture-and-portability). The [CRDT contract](docs/CRDT_CONTRACT.md) states the invariants every replica upholds.
 

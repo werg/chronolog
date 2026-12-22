@@ -1,6 +1,8 @@
 import type { defaultTrackRule } from './release-track.js'
 import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-signatures.js'
 import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
+import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
 import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
@@ -34,14 +36,23 @@ export interface AuthorityChange {
 
 /**
  * How a domain is ordered (docs/SOVEREIGN_DOMAINS.md §2): in authored order `(authorTime, factId)`,
- * or by certified batches. Only `authored-order` is supported so far (`DOMAIN_LANE_UNSUPPORTED`).
+ * final under anchor statements; or by the certified batches of its verifier (`settled-sequence`), with
+ * the facts none has settled yet on top in authored order.
  */
 export type OrderingLane = 'authored-order' | 'settled-sequence'
 
-/** What makes a domain final (§3): a verifier and its policy. Only the anchor quorum for now. */
+/**
+ * What makes a domain final (§3): a verifier and its policy. An anchor policy finalizes authored
+ * order, a sequence policy (`sequencerPolicy`, `bftPolicy`, `crashQuorumPolicy`) certifies batches.
+ */
 export interface VerifierBinding {
   /** A 'finality' registry name (`anchor-quorum`, the standard one), resolved where the binding starts. */
   readonly verifier: string
+  readonly policy: SettlementPolicy | SequencePolicy
+}
+
+/** A binding that finalizes authored order: the only kind the authority domain takes. */
+export interface AnchorBinding extends VerifierBinding {
   readonly policy: SettlementPolicy
 }
 
@@ -84,15 +95,15 @@ export interface DomainOptions {
   readonly domain: string
   readonly topics: readonly string[]
   readonly isDefaultDomain?: boolean
-  /** Default `authored-order`. */
+  /** Default `authored-order`, or `settled-sequence` when `finality` is a sequence policy. */
   readonly lane?: OrderingLane
-  /** Who anchors the domain; default the log's `finality`. */
-  readonly finality?: SettlementPolicy
+  /** Who anchors the domain, or certifies its order; default the log's `finality`. */
+  readonly finality?: SettlementPolicy | SequencePolicy
   /** Default `DEFAULT_DOMAIN_PRIVACY` (public, times and authors shown, stored and relayed, no exports). */
   readonly privacy?: Partial<DomainPrivacy>
   /** Most fuel one fact may spend folding; default `DEFAULT_FACT_FUEL`, at most `MAX_FACT_FUEL`. */
   readonly factFuel?: number
-  /** The registry names the domain uses; default every standard entry (`STANDARD_USES`). */
+  /** The registry names the domain uses; default every standard entry (`STANDARD_USES`), with its sequence verifier. */
   readonly uses?: readonly string[]
 }
 
@@ -144,7 +155,7 @@ export interface DomainLogGenesis {
    */
   readonly grants: readonly GenesisGrant[]
   /** What makes the authority domain final (`authorityRecordOf`). */
-  readonly authorityFinality: VerifierBinding
+  readonly authorityFinality: AnchorBinding
   /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
   readonly domains: readonly DomainRecord[]
   readonly badNoticeThreshold: number
@@ -534,6 +545,8 @@ export interface DomainReadEvidence {
     readonly provisional: number
     /** Facts refused (late, before the genesis or by the guest limits): out of the state (`DomainFinality.refused`). */
     readonly refused: number
+    /** On the `settled-sequence` lane: the settled height the final facts end at. */
+    readonly sequence?: SequenceCut
   }
   /**
    * `local-replay`: this device folded every fact itself (with the derivation answers and claims its
@@ -963,6 +976,24 @@ export interface SettledCommand {
 /** A domain's final prefix (`LogSession.queryFinal`): its last folded entry, or the checkpoint the fold started from (no time). */
 export interface FinalCut {
   readonly throughMs: number
+  /** On the `settled-sequence` lane: the settled height the prefix ends at, and its batch's digest. */
+  readonly sequence?: SequenceCut
+}
+
+/** A height of a `settled-sequence` domain and the digest of the batch settled there. */
+export interface SequenceCut { readonly height: number; readonly head: string }
+
+/** Where a `settled-sequence` domain stands (`DomainFinality.sequence`). */
+export interface DomainSequence extends SequenceCut {
+  /** The policy that certifies the next height; null while its segment has not started here. */
+  readonly policy: SequencePolicy | null
+  /** The authority cut the settled facts fold under, and the last batch's time (null before the first batch). */
+  readonly authorityMs: number | null
+  readonly atMs: number | null
+  /** Why the next height does not settle now. */
+  readonly waiting: SequenceWait | null
+  /** Certificates that contradict each other: the domain settles nothing more until governance names where to go on. */
+  readonly conflicts: readonly SequenceConflict[]
 }
 
 export interface SettledCommandRecord {
@@ -1006,6 +1037,24 @@ export interface DomainFinality {
   /** Facts refused as late. */
   readonly refused: number
   readonly equivocations: readonly AnchorEquivocation[]
+  /** For a domain that is or was on the `settled-sequence` lane. `policy` is then null while a sequence policy is in force. */
+  readonly sequence?: DomainSequence
+}
+
+/** A page of a domain's certificates a service holds (`LogService.certificatesAfter`). */
+export interface CertificatePage {
+  /** By height, those above the height asked for. */
+  readonly certificates: readonly PackedCertificate[]
+  /** Certificates that contradict one another at one height, whatever height was asked for. */
+  readonly evidence: readonly PackedCertificate[]
+  readonly more: boolean
+  /** The highest certificate the service holds (0: none). */
+  readonly height: number
+}
+
+/** Whether anything can make the domain final: anchor signers, or a verifier that certifies its batches. */
+export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>): boolean {
+  return finality.policy !== null || finality.sequence !== undefined
 }
 
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'

@@ -204,9 +204,12 @@ acknowledged after strict journal storage before any dependent transition can ru
 `step_stateright.rs` explores that actual machine under bounded crash, durability and
 acknowledgment schedules, including an unsafe publication-order mutation, and `bft_wire.rs` and
 `step_abi.rs` drive it through the step ABI. `protocol-runtime-journal.test.ts` checks
-the TypeScript journal. The engines are not yet wired to `LogSession`: the
-`settled-sequence` driver and its `bft-qc` and `crash-quorum` verifiers come with that step and need
-their own qualification. An engine model alone does not qualify those surrounding interfaces.
+the TypeScript journal. An engine model alone does not qualify what surrounds it. The drivers have
+their own tests over a faulty network (`sequence-committee.test.ts`, `crash-committee.test.ts`), the
+lane has `sequence-runtime.test.ts`, `settled-sequence-log.test.ts` and
+`settled-sequence-committees.test.ts`, `settled-sequence.property.test.ts` compares sessions under
+drops, partitions and crashes with an independent oracle, and `SettledSequence.tla` models the lane's
+rules.
 
 The retired certificate/adoption facade and its `ProtocolSafetyJournal`/`ProtocolRetirement` models
 are no longer part of the assurance inventory. Selected TLA+ and Lean contracts remain explicit

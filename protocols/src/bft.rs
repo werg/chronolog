@@ -13,11 +13,11 @@ use std::fmt::Debug;
 /// Far-future traffic remains a sender retry obligation until this bounded window advances.
 pub const FUTURE_ROUND_WINDOW: u32 = 16;
 
-/// Votes that decide in a unit-weight committee of `members`: Malachite's own 2f+1
-/// threshold, i.e. more than two thirds, floor(2n/3) + 1. Any n >= 1 is accepted; it
-/// tolerates floor((n - 1) / 3) Byzantine members.
-pub fn decision_quorum(members: usize) -> usize {
-    ThresholdParam::TWO_F_PLUS_ONE.min_expected(members as u64) as usize
+/// The weight that decides in a committee weighing `total`: Malachite's own 2f+1 threshold,
+/// i.e. more than two thirds, floor(2 * total / 3) + 1. Any total >= 1 is accepted; it
+/// tolerates Byzantine members weighing floor((total - 1) / 3) together.
+pub fn decision_quorum(total: u64) -> u64 {
+    ThresholdParam::TWO_F_PLUS_ONE.min_expected(total)
 }
 
 #[derive(Clone, Debug)]
@@ -159,9 +159,9 @@ impl<C: Context + Debug> BftHost<C> {
             let validator = members
                 .get_by_index(index)
                 .ok_or_else(|| BftError::Invalid("committee index".into()))?;
-            if validator.voting_power() != 1 || !addresses.insert(validator.address().clone()) {
+            if validator.voting_power() == 0 || !addresses.insert(validator.address().clone()) {
                 return Err(BftError::Invalid(
-                    "duplicate or non-unit voting power".into(),
+                    "duplicate member or no voting power".into(),
                 ));
             }
         }
@@ -252,12 +252,9 @@ impl<C: Context + Debug> BftHost<C> {
                 "decision anchor proposal signature".into(),
             ));
         }
-        if anchor.precommits.len() != decision_quorum(members.count()) {
-            return Err(BftError::Invalid(
-                "exact decision anchor quorum required".into(),
-            ));
-        }
+        let quorum = decision_quorum(members.total_voting_power());
         let mut previous = None;
+        let mut weight = 0u64;
         for vote in &anchor.precommits {
             if vote.height() != anchor.height
                 || vote.round() != anchor.round
@@ -274,12 +271,24 @@ impl<C: Context + Debug> BftHost<C> {
             let validator = members
                 .get_by_address(vote.validator_address())
                 .ok_or_else(|| BftError::Invalid("decision anchor voter".into()))?;
+            // The quorum is exact: no vote after the one that completes it.
+            if weight >= quorum {
+                return Err(BftError::Invalid(
+                    "exact decision anchor quorum required".into(),
+                ));
+            }
+            weight += validator.voting_power();
             if !verification.authenticate_checkpoint_vote(vote, validator) {
                 return Err(BftError::Invalid(
                     "decision anchor precommit signature".into(),
                 ));
             }
             previous = Some(vote.validator_address().clone());
+        }
+        if weight < quorum {
+            return Err(BftError::Invalid(
+                "exact decision anchor quorum required".into(),
+            ));
         }
         verification.validate_checkpoint(anchor)?;
         if verification.validate_value(anchor.height, proposal.value())? != Validity::Valid {
@@ -322,8 +331,20 @@ impl<C: Context + Debug> BftHost<C> {
                     .or_insert_with(|| vote.clone());
             }
         }
-        let quorum = decision_quorum(self.members.count());
-        if votes.len() < quorum {
+        let quorum = decision_quorum(self.members.total_voting_power());
+        let mut weight = 0u64;
+        let mut precommits = Vec::new();
+        for (peer, vote) in votes {
+            if weight >= quorum {
+                break;
+            }
+            weight += self
+                .members
+                .get_by_address(&peer)
+                .map_or(0, Validator::voting_power);
+            precommits.push(vote);
+        }
+        if weight < quorum {
             return Err(BftError::Missing(vec![
                 "protocol/decision-precommits".into(),
             ]));
@@ -332,7 +353,7 @@ impl<C: Context + Debug> BftHost<C> {
             height,
             round,
             proposal,
-            precommits: votes.into_values().take(quorum).collect(),
+            precommits,
             checkpoint: None,
         })
     }

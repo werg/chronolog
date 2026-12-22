@@ -20,6 +20,9 @@ pub const MAX_AUTHENTICATION_BYTES: usize = 64 * 1024;
 pub const MAX_EVENTS: usize = 4096;
 pub const MAX_EFFECTS: usize = 65_536;
 pub const MAX_MEMBERS: usize = 256;
+/// The most a committee may weigh together, as a policy may state it (`MAX_SETTLEMENT_WEIGHT` in
+/// `log-anchors.ts`). Thresholds are taken in `u64`, where three times it fits.
+pub const MAX_TOTAL_WEIGHT: u64 = 1 << 52;
 /// Full rounds of one height the safety transcript can hold before it must stop accepting
 /// input. A height's transcript is compacted only when the height completes, so the budget
 /// grows with the committee: each round journals a vote of each phase from every member.
@@ -349,6 +352,7 @@ impl SigningScheme for EnvelopeScheme {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Member {
     pub address: Peer,
+    pub weight: u64,
 }
 impl Validator<WireContext> for Member {
     fn address(&self) -> &Peer {
@@ -358,7 +362,7 @@ impl Validator<WireContext> for Member {
         &self.address
     }
     fn voting_power(&self) -> u64 {
-        1
+        self.weight
     }
 }
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -368,7 +372,7 @@ impl ValidatorSet<WireContext> for Members {
         self.0.len()
     }
     fn total_voting_power(&self) -> u64 {
-        self.0.len() as u64
+        self.0.iter().map(|m| m.weight).sum()
     }
     fn get_by_address(&self, peer: &Peer) -> Option<&Member> {
         self.0.iter().find(|m| &m.address == peer)
@@ -379,13 +383,26 @@ impl ValidatorSet<WireContext> for Members {
 }
 impl Members {
     pub fn from_peers(peers: Vec<Peer>) -> Result<Self, String> {
+        let weights = vec![1; peers.len()];
+        Self::weighted(peers, weights)
+    }
+    /// A committee whose votes count `weights[i]` for `peers[i]`.
+    pub fn weighted(peers: Vec<Peer>, weights: Vec<u64>) -> Result<Self, String> {
+        let total = weights.iter().try_fold(0u64, |t, w| t.checked_add(*w));
+        if weights.len() != peers.len()
+            || weights.contains(&0)
+            || total.is_none_or(|t| t > MAX_TOTAL_WEIGHT)
+        {
+            return Err("one positive weight a member, within the total bound".into());
+        }
         if peers.is_empty() || peers.len() > MAX_MEMBERS || peers.windows(2).any(|p| p[0] >= p[1]) {
             return Err("bounded ascending unique committee required".into());
         }
         Ok(Self(
             peers
                 .into_iter()
-                .map(|address| Member { address })
+                .zip(weights)
+                .map(|(address, weight)| Member { address, weight })
                 .collect(),
         ))
     }

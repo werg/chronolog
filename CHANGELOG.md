@@ -8,6 +8,14 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A domain can settle in an order others agree on.** `authored-order` stays the default and is unchanged. A domain whose `finality` is `sequencerPolicy(key)`, `bftPolicy(members)` or `crashQuorumPolicy(members)` is on the `settled-sequence` lane: certified batches fix its order, and what is not settled yet shows at once in authored order on top. Domains with different orders and finality live side by side in one log. `finality(domain).sequence` says where the chain stands and what it waits for. A domain settles no sooner than the authority domain is final, so fast batches need a short authority slack. Branches of such a domain are refused (`BRANCH_LANE_UNSUPPORTED`). See docs/SOVEREIGN_DOMAINS.md §2.
+
+- **A device can take a seat in a domain's committee.** `joinCommittee(session, options)` runs Malachite for `bft-qc` and Raft for `crash-quorum`, over the session's peer links. The driver and its engine load only when a seat is taken. Keep its journal: a member that lost it must return under a new key. See docs/CONSENSUS_ENGINES.md.
+
+- **Batch certificates travel with the facts.** Peers exchange them and a service stores them (`putCertificates`, `certificatesAfter`), so a device that was away catches up from certificates alone. Checkpoints of such a domain carry its position (`sequence`), and `createSequenceFinalityCertificate` gives an offline certificate for a domain that still has its genesis binding.
+
+- **Governance can move a domain between lanes.** `domain_lane` and `domain_finality` go in one authority fact; one without the other is refused with `DOMAIN_LANE_FINALITY_MISMATCH`. `DOMAIN_LANE_UNSUPPORTED` is gone.
+
 ### On-log modules
 
 ## [0.3.2] - 2026-12-22

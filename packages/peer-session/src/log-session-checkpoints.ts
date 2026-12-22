@@ -17,12 +17,14 @@ import {
   LOG_CHECKPOINT_FORMAT,
   readsCheckpointFormat,
   type LogCheckpointBundle,
+  checkpointPosition,
   checkpointBaseRecord,
   checkpointStateRoot,
   checkpointTopicPageHash,
   decodeCheckpointBundle,
 } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
+import { validCheckpointSequence, type CheckpointSequence } from './log-session-lane.js'
 
 export interface LogSessionCheckpointsAccess {
   readonly prunedBehind: Set<string>
@@ -58,6 +60,12 @@ export interface LogSessionCheckpointsAccess {
   startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Start them again at a later checkpoint's heads, the chains held already included (a rebase). */
   restartChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
+  /** Start the domain's heights at a checkpoint's position on the `settled-sequence` lane. */
+  startLane(domain: string, sequence: CheckpointSequence | undefined): void
+  /** `LogCheckpointHeader.sequence` at `throughMs`: undefined for a domain never on the lane, null past the bound. */
+  checkpointSequence(domain: string, throughMs: number): CheckpointSequence | null | undefined
+  /** Whether the authority states a domain was ever on the lane. */
+  onSequenceLane(domain: string): boolean
   /** Keep a checked checkpoint as a starting point for reads of the past. */
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** Drop the live fold of `domain` and the copies reads of the past kept of it. */
@@ -128,6 +136,9 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if (rows.length !== base.applied) return null
       const previous = session.checkpointBases.get(domain)
       if (previous !== undefined && previous.throughMs >= throughMs && rows.length === 0) return null
+      const sequence = session.checkpointSequence(domain, throughMs)
+      if (sequence === null) return null
+      const position = checkpointPosition({ throughMs, ...(sequence !== undefined ? { sequence } : {}) })
       const isPublic = domainLabel(spec) === 'public'
       const cas = session.modulePrograms?.options.cas
       let state: LogCheckpointHeader['state']
@@ -170,7 +181,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       }
       // A public checkpoint carries its domain's working set too: the modules, imports and
       // configuration its bindings name at the cut, so a reader runs the domain from the bundle alone
-      const bindings = isPublic ? [...session.authorityView!.bindings(throughMs).values()].filter(b => b.domain === domain) : []
+      const bindings = isPublic ? [...session.authorityView!.bindings(position).values()].filter(b => b.domain === domain) : []
       const workingSet = contentResourceHashes(bindings.flatMap(b => [b.module, b.imports, b.config]))
       // A derivation descriptor the configuration names rides alone: a reader that takes claims
       // keys them by it and never needs the program, image or packages it names, and one that runs
@@ -188,7 +199,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         state, ...(topicPages !== undefined ? { topicPages } : {}), nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size,
         ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)),
-        ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}) }
+        ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
       return { header, nodes, externalPublicRoots: allExternalRoots, stateRoot: checkpointStateRoot(header) }
   })
 }
@@ -278,9 +289,14 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   const claim = checkpoint.claim
   if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
   const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
-  if (authorityFinal === null || claim.throughMs > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
-  const regs = session.authorityView!.atTime(claim.throughMs).registers
-  if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, claim.throughMs)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
+  if (header.sequence !== undefined && (!validCheckpointSequence(header.sequence) || header.sequence.positionMs < header.throughMs)) throw new Error('CHECKPOINT_SEQUENCE_INVALID')
+  // On the `settled-sequence` lane the fold also stands on the authority its last batch named
+  const position = Math.max(checkpointPosition(header), header.sequence?.authorityMs ?? claim.throughMs)
+  if (authorityFinal === null || position > authorityFinal) throw new Error('CHECKPOINT_AUTHORITY_AHEAD')
+  // The authority is final here through the cut, so whether the domain was ever on the lane is known
+  if (session.onSequenceLane(domain) !== (header.sequence !== undefined)) throw new Error('CHECKPOINT_SEQUENCE_INVALID')
+  const regs = session.authorityView!.atTime(position).registers
+  if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, position)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
   if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
   if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
   if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
@@ -424,6 +440,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         // rebase, which drops the facts the new base settles, starts again at the new head)
         if (rebase.has(domain)) session.restartChains(domain, header.anchorHeads)
         else session.startChains(domain, header.anchorHeads)
+        session.startLane(domain, header.sequence)
         await session.rebuildDomainEngine(domain)
         installed.push(domain)
       } catch (err) { refused.push({ domain, reason: err instanceof Error ? err.message : String(err) }) }

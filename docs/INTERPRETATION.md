@@ -62,8 +62,7 @@ The runtime never silently creates a new signed request after a later authority 
 
 ## Consensus engines
 
-The Raft and Malachite cores are kept as future producers for a domain on the `settled-sequence`
-lane. They order batches and never execute the application: every replica folds an accepted batch
+The Raft and Malachite cores produce batches for a domain on the `settled-sequence` lane. They order batches and never execute the application: every replica folds an accepted batch
 through the same executor as any other domain, and accepts it only through the domain's verifier.
 Their signing journals are independent of rewindable application state. See
 [consensus engines](CONSENSUS_ENGINES.md) and

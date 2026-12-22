@@ -1,0 +1,117 @@
+import { afterEach, describe, expect, it } from 'vitest'
+import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import type { DomainProgram } from '@chronolog/kernel'
+import { admitPrincipal, createLog, createLogIdentity, LogService, sequenceBatchDigest, sequenceGenesisHead, sequencerPolicy, type LogSession, type SequenceCertificate } from '@chronolog/peer-session'
+import { MemoryBytesStore } from '@chronolog/records'
+import { DstCluster } from './dst.js'
+
+/**
+ * A `settled-sequence` domain under a lossy, reordering network with crashes (docs/SOVEREIGN_DOMAINS.md
+ * §2, §3), against an oracle that shares no code with the session: it reads the certificates and the
+ * facts' author times and settles the batches by the lane's rule.
+ */
+
+const clusters: DstCluster[] = []
+afterEach(async () => { for (const c of clusters.splice(0).reverse()) await c.close() })
+
+const LIST: DomainProgram = {
+  hash: bytesToHex(sha256Sync(utf8('dst/list/v1'))),
+  reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
+}
+const WINDOW = 2_000
+
+/** The settled order the certificates state, given each fact's author time. */
+function oracle(logId: string, certificates: readonly SequenceCertificate[], times: ReadonlyMap<string, number>): { readonly order: string[]; readonly head: string; readonly floor: number } {
+  const order: string[] = [], done = new Set<string>()
+  let head = sequenceGenesisHead(logId, 'app'), floor = Number.NEGATIVE_INFINITY, height = 0
+  for (const { batch } of [...certificates].sort((a, b) => a.batch.height - b.batch.height)) {
+    if (batch.height !== ++height || batch.prev !== head) throw new Error(`certificates break at height ${height}`)
+    floor = Math.max(floor, batch.atMs - WINDOW)
+    for (const id of batch.ids) {
+      const t = times.get(id)!
+      if (done.has(id) || t < floor || t > batch.authorityMs) continue
+      done.add(id)
+      order.push(id)
+    }
+    head = sequenceBatchDigest(logId, 'app', batch)
+  }
+  return { order, head, floor }
+}
+const settled = (s: LogSession): string[] => s.finalCommands('app', { limit: 10_000 }).map(c => c.factId)
+
+describe('a sequenced domain over a faulty network', () => {
+  it.each([7, 424, 9001])('settles one order everywhere, never takes back what it settled, and equals the oracle (seed=%i)', async seed => {
+    const cluster = new DstCluster(seed, { network: { dropRate: 0.25, duplicateRate: 0.2, maxDelayTicks: 3 } })
+    clusters.push(cluster)
+    const { rng } = cluster
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => cluster.virtualTimeMs })
+    const owner = createLogIdentity(), sequencer = createLogIdentity(), writers = [createLogIdentity(), createLogIdentity()]
+    const genesis = await createLog(service, {
+      creator: owner, creatorAccountId: 'acct:owner', createdAtMs: cluster.virtualTimeMs,
+      finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
+      domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, { windowMs: WINDOW, intervalMs: 100 }) }],
+    })
+    for (const w of [...writers, sequencer]) await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: w.publicKeyHex, role: 'writer' })
+    const base = { host: service, genesis, programs: [LIST], initialBindings: [{ domain: 'app', topic: 'list', programHash: LIST.hash, initialState: [] }] }
+    const ids = ['owner', 'sequencer', 'w0', 'w1']
+    for (const [i, identity] of [owner, sequencer, ...writers].entries()) await cluster.addPeer({ ...base, id: ids[i]!, identity })
+    for (const p of cluster.peers.values()) await p.session.syncWithHost()
+    cluster.setOnline(false)
+
+    const times = new Map<string, number>(), shown = new Map<string, string[]>()
+    const check = () => {
+      for (const p of cluster.peers.values()) {
+        if (p.crashed) continue
+        const now = settled(p.session)
+        // What a replica settled stays settled, in place, across crashes too
+        expect(now.slice(0, shown.get(p.id)?.length ?? 0)).toEqual(shown.get(p.id) ?? [])
+        shown.set(p.id, now)
+      }
+    }
+    for (let step = 0; step < 30; step++) {
+      cluster.advanceTime(rng.int(50, 400))
+      const writer = rng.pick(['owner', 'w0', 'w1'])
+      if (!cluster.peers.get(writer)!.crashed && rng.chance(0.6)) {
+        const s = cluster.peers.get(writer)!.session
+        // Some writes are dated back, a few behind a window that may have closed
+        const authorTimeMs = cluster.virtualTimeMs - (rng.chance(0.3) ? rng.int(0, 3_000) : 0)
+        const { factId } = await s.authorCommand({ domain: 'app', topic: 'list', command: 'add', input: `${step}`, authorTimeMs: Math.max(authorTimeMs, genesis.createdAtMs) })
+        times.set(factId, Math.max(authorTimeMs, genesis.createdAtMs))
+      }
+      if (rng.chance(0.15)) cluster.network.partition(rng.pick(ids), rng.pick(ids))
+      if (rng.chance(0.2)) cluster.network.healAll()
+      const victim = rng.pick(ids)
+      if (rng.chance(0.12)) cluster.crashPeer(victim)
+      for (const p of cluster.peers.values()) if (p.crashed && rng.chance(0.5)) {
+        await cluster.restartPeer(p.id)
+        // With a service, a device signs nothing before it has read what the service holds of its own
+        p.session.setOnline(true)
+        await p.session.syncWithHost()
+        p.session.setOnline(false)
+      }
+      for (const p of cluster.peers.values()) if (!p.crashed) { await p.session.publishAnchors(); await p.session.publishBatches() }
+      for (const a of ids) for (const b of ids) if (a !== b && rng.chance(0.5)) await cluster.gossip(a, b)
+      await cluster.stepNetwork()
+      check()
+    }
+    for (const p of cluster.peers.values()) if (p.crashed) { await cluster.restartPeer(p.id); p.session.setOnline(true); await p.session.syncWithHost(); p.session.setOnline(false) }
+    for (let i = 0; i < 6; i++) {
+      await cluster.healAndConverge(1)
+      cluster.advanceTime(WINDOW / 2)
+      for (const p of cluster.peers.values()) { await p.session.publishAnchors(); await p.session.publishBatches() }
+      check()
+    }
+    await cluster.healAndConverge()
+    check()
+    cluster.assertPartitionParity()
+
+    const { session } = cluster.peers.get('owner')!
+    const expected = oracle(genesis.logId, session.sequenceCertificates('app'), times)
+    expect(expected.order.length).toBeGreaterThan(3)
+    for (const p of cluster.peers.values()) {
+      expect(settled(p.session)).toEqual(expected.order)
+      expect(p.session.finality('app').sequence).toMatchObject({ head: expected.head, conflicts: [] })
+      for (const [id, t] of times) if (!expected.order.includes(id) && t < expected.floor) expect(p.session.factStatus('app', id)).toBe('refused')
+    }
+  }, 180_000)
+})

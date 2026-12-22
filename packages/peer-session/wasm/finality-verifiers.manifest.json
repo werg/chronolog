@@ -5,15 +5,22 @@
   "sources": [
     "rust/finality-verifiers/Cargo.lock",
     "rust/finality-verifiers/Cargo.toml",
-    "rust/finality-verifiers/src/lib.rs"
+    "rust/finality-verifiers/src/lib.rs",
+    "rust/finality-verifiers/src/sequence.rs"
   ],
-  "sourceSha256": "ffa724828e00f7d110efb63625c62773750a7a93ef1402525667d6b61103c13b",
+  "sourceSha256": "294fb95dc1dd1b3dfd1dcd9fd3836f8cd853fd715ae2b0950037db38629687d0",
   "programs": {
     "chronolog/finality/anchor-quorum": {
       "file": "packages/peer-session/wasm/finality-anchor-quorum.wasm",
       "bytes": 90261,
       "wasmSha256": "9e32cf6cf5962d12beba83e7fb9d54bdad60e6523b27ff42119d1d6047561c33",
       "ref": "cas:sha256-d890dc987673fc862d8e29a00b810ea1140a1226fab134bec879cedd305ec9e1"
+    },
+    "chronolog/finality/sequence": {
+      "file": "packages/peer-session/wasm/finality-sequence.wasm",
+      "bytes": 114498,
+      "wasmSha256": "865419c9e9dd9ffce8f03c2bebc4ec0ceac3305635e4593b588b33c02c707d66",
+      "ref": "cas:sha256-099e0e35d765fa2d645a80495394758c4293df34a338b54d378b2aebb668ab54"
     }
   }
 }

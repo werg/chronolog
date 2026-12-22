@@ -42,7 +42,7 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
 - [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
-- [Consensus engines](CONSENSUS_ENGINES.md) (kept, not yet wired): the Raft and Malachite cores, their durable step journal and lazily loaded WASI reactor, as future producers for `settled-sequence` domains.
+- [Consensus engines](CONSENSUS_ENGINES.md) (in progress): the Raft and Malachite cores, their drivers, durable step journal and lazily loaded WASI reactor, which certify batches for `settled-sequence` domains.
 
 ## Package guides
 

@@ -1,10 +1,10 @@
 # Consensus engine cores
 
-This crate holds the Raft and Malachite cores that Chronolog keeps as future producers for the
-`settled-sequence` lane. Malachite commits will carry a `bft-qc` certificate; Raft commits will be
-node-signed and checked by the `crash-quorum` verifier ([sovereign domains §3](../docs/SOVEREIGN_DOMAINS.md#3-finality-verifiers)).
-They are not wired to `LogSession` yet. [Consensus engines](../docs/CONSENSUS_ENGINES.md) describes
-their role, the journal and lazy loading. This page covers the crate.
+This crate holds the Raft and Malachite cores that produce batches for the `settled-sequence` lane.
+Malachite's precommits become a `bft-qc` certificate; Raft's commits are signed by each node and
+become a `crash-quorum` certificate ([sovereign domains §3](../docs/SOVEREIGN_DOMAINS.md#3-finality-verifiers)).
+`joinCommittee` connects them to a `LogSession`. [Consensus engines](../docs/CONSENSUS_ENGINES.md)
+describes their role, the drivers, the journal and lazy loading. This page covers the crate.
 
 | Component | Pinned dependency or interface | Responsibility |
 | --- | --- | --- |

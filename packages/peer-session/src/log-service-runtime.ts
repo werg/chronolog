@@ -14,6 +14,8 @@ import {
   MemoryBytesStore,
   decodeCasNode,
   plainCasTransferBody,
+  parseCasRef,
+  readBlobDag,
   type BytesStore,
   type BytesStoreEntry,
   type TransferOutcome,
@@ -26,10 +28,14 @@ import { evaluateNotificationRules } from './notification-rules.js'
 import { resourceTarget } from './log-authority-view.js'
 import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
+import { GENESIS_POSITION } from './domain-records.js'
+import { registryAt } from './datalog-authority.js'
+import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane.js'
+import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult } from './log-session-types.js'
+import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, NoticeSubscription, DeliveredNotice, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -38,7 +44,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
 import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
@@ -106,6 +112,13 @@ const EntryKeys = {
   /** How many distinct statements one signer's chain holds at one position (two prove equivocation). */
   anchorSlot: (logId: string, domain: string, signer: string, seq: number) =>
     `${LogStoreKeys.domain(logId, domain)}/as/${bytesToHex(sha256Sync(utf8(signer))).slice(0, 32)}/${logTimeKey(seq)}`,
+  /** Certificates of a `settled-sequence` domain, by height and batch digest. */
+  certificates: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qc/`,
+  /** The certificates one height holds (two prove the members' fault). */
+  certificateSlot: (logId: string, domain: string, height: number) => `${LogStoreKeys.domain(logId, domain)}/qs/${logTimeKey(height)}`,
+  certificateTip: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qt`,
+  /** The heights that hold certificates of two batches (evidence), as the keys of both. */
+  contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
@@ -126,6 +139,11 @@ export interface ExportedViewBody {
 
 /** Most statements one `putAnchors` call takes. */
 export const PUT_ANCHORS_BATCH = 256
+
+/** Most contradicting certificates one page carries. */
+const MAX_EVIDENCE_CERTIFICATES = 8
+/** Most bytes of a finality verifier's program. */
+const MAX_VERIFIER_BODY_BYTES = 16 << 20
 
 const SEQ_CURSOR = /^s(\d{15})$/u
 const TIME_CURSOR = /^t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~))$/u
@@ -2581,6 +2599,105 @@ export class LogService {
     return null
   }
 
+  // --- Certificates of the `settled-sequence` lane (docs/SOVEREIGN_DOMAINS.md §3): stored and relayed ---
+
+  /**
+   * Keep and relay certificates of `domain`'s batches, given by anyone: each must be valid by the
+   * domain's own verifier under a binding the authority states, and not be dated past that binding's
+   * future skew. Two different batches at one height are both kept (evidence); a third is refused.
+   * `accepted` counts those kept or held already.
+   */
+  putCertificates(logId: string, domain: string, certificates: readonly PackedCertificate[]): Promise<{ readonly accepted: number; readonly rejected: readonly { readonly index: number; readonly reason: string }[] }> {
+    return this.#run(async () => {
+      if (!Array.isArray(certificates) || certificates.length > PUT_CERTIFICATES_BATCH) throw new Error(`CERTIFICATES_BATCH_INVALID: at most ${PUT_CERTIFICATES_BATCH} certificates`)
+      const log = await this.#getLog(logId)
+      const segments = this.#laneSegmentsOf(log, domain)
+      let accepted = 0
+      const rejected: { index: number; reason: string }[] = []
+      for (const [index, packed] of (certificates as readonly PackedCertificate[]).entries()) {
+        const reason = await this.#putCertificate(log, domain, segments, packed)
+        if (reason === null) accepted += 1
+        else rejected.push({ index, reason })
+      }
+      return { accepted, rejected }
+    })
+  }
+
+  #laneSegmentsOf(log: HostLogState, domain: string): readonly LaneSegment[] {
+    if (domain === AUTHORITY_DOMAIN || !log.genesis.domains.some(d => d.domain === domain)) throw new Error(`UNKNOWN_DOMAIN:${domain}`)
+    const segments = laneSegments(log.authority.domainLane.get(domain) ?? [], log.authority.domainFinality.get(domain) ?? [])
+    if (!segments.some(s => s.lane === 'settled-sequence')) throw new Error(`DOMAIN_LANE_AUTHORED: ${domain} settles no batches`)
+    return segments
+  }
+
+  async #putCertificate(log: HostLogState, domain: string, segments: readonly LaneSegment[], packed: PackedCertificate): Promise<string | null> {
+    const { logId } = log.genesis
+    let c: SequenceCertificate
+    try { c = unpackCertificate(logId, domain, packed) } catch { return 'CERTIFICATE_INVALID' }
+    const prefix = EntryKeys.certificates(logId, domain)
+    const at = `${logTimeKey(c.batch.height)}-`
+    const key = prefix + at + sequenceBatchDigest(logId, domain, c.batch)
+    if ((await this.#getBytes(key)) !== null) return null
+    const lanes = new SessionLanes({ logId, onReady: () => undefined, loadBody: ref => this.#verifierBody(ref) })
+    const bindings = lanes.bindings(segments, (name, position) => registryAt(log.authority, name, Math.max(position, GENESIS_POSITION)))
+    const skew = Math.max(0, ...bindings.map(b => b.policy.maxFutureSkewMs))
+    if (c.batch.atMs > this.#now() + skew) return 'CERTIFICATE_FROM_FUTURE'
+    // The verifier alone says whose certificate it is: the service holds no rule of its own
+    if ((await lanes.runtime.take(c, bindings)) !== 'added') return 'CERTIFICATE_UNVERIFIED'
+    const slot = EntryKeys.certificateSlot(logId, domain, c.batch.height)
+    const others = (await this.#get<readonly string[]>(slot)) ?? []
+    if (others.length >= 2) return 'CERTIFICATE_HEIGHT_FULL'
+    this.#put(slot, [...others, key.slice(prefix.length)])
+    this.#put(key, packCertificate(c))
+    const tip = EntryKeys.certificateTip(logId, domain)
+    if (c.batch.height > ((await this.#get<number>(tip)) ?? 0)) this.#put(tip, c.batch.height)
+    if (others.length === 1) for (const k of [...others, key.slice(prefix.length)]) this.#put(EntryKeys.contested(logId, domain) + k, 1)
+    this.#appended.add(logId)
+    this.#announce(logId).statements = true
+    return null
+  }
+
+  async #verifierBody(ref: string): Promise<Uint8Array> {
+    const bytes = await readBlobDag(this.cas, parseCasRef(ref), 'public', { maxBytes: MAX_VERIFIER_BODY_BYTES }).catch(() => null)
+    if (bytes === null) throw new Error(`FINALITY_PROGRAM_UNAVAILABLE: ${ref}`)
+    return bytes
+  }
+
+  /**
+   * `domain`'s certificates above `height`, by height, with those that contradict one another. A
+   * height is all a reader names: it goes on from its own chain, with any service holding the log.
+   */
+  certificatesAfter(
+    logId: string,
+    domain: string,
+    height: number,
+    options?: {
+      /** Required for a non-public domain: a signed `pull` request by a reader of the log. */
+      readonly reader?: SignedHostRequest<{ readonly domain: string }>
+    },
+  ): Promise<CertificatePage> {
+    return this.#run(async () => {
+      if (!Number.isSafeInteger(height) || height < 0) throw new Error('CERTIFICATE_HEIGHT_INVALID')
+      const log = await this.#getLog(logId)
+      await this.#checkDomainRead(log, domain, options?.reader)
+      const prefix = EntryKeys.certificates(logId, domain)
+      const certificates: PackedCertificate[] = [], evidence: PackedCertificate[] = []
+      let size = 0, more = false
+      for await (const row of this.store.iteratePrefix!(prefix, { after: `${prefix}${logTimeKey(height)}-~`, limit: PULL_PAGE_ENTRIES + 1 })) {
+        if (certificates.length >= PULL_PAGE_ENTRIES || (certificates.length > 0 && size + row.value.length > LOG_BATCH_BYTES)) { more = true; break }
+        certificates.push(decodeRecord<PackedCertificate>(row.value))
+        size += row.value.length
+      }
+      const contested = EntryKeys.contested(logId, domain)
+      for await (const row of this.store.iteratePrefix!(contested, { limit: MAX_EVIDENCE_CERTIFICATES })) {
+        const held = await this.#get<PackedCertificate>(prefix + row.key.slice(contested.length))
+        if (held) evidence.push(held)
+      }
+      const last = await this.#get<number>(EntryKeys.certificateTip(logId, domain))
+      return { certificates, evidence, more, height: last ?? 0 }
+    })
+  }
+
   /** Move this service's chain head for `s.domain` past `s`, its own statement, unless it is already past it. */
   async #adoptOwnStatement(logId: string, s: AnchorStatement): Promise<void> {
     const dutyKey = EntryKeys.duty(logId, s.domain)
@@ -4243,6 +4360,8 @@ export const LOG_SERVICE_METHODS = [
   'pullAfter',
   'anchorsAfter',
   'putAnchors',
+  'certificatesAfter',
+  'putCertificates',
   'submitEntries',
   'reconcileUnsequenced',
   'getEntriesByFactIds',

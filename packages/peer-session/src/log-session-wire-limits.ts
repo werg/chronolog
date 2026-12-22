@@ -37,6 +37,12 @@ export const PULL_PAGE_ENTRIES = 1024
 /** Entries per domain a boot carries at most; the session pulls the rest page by page. */
 export const BOOT_DELTA_ENTRIES = 256
 
+/** Most certificates of the `settled-sequence` lane one `putCertificates` call takes. */
+export const PUT_CERTIFICATES_BATCH = 16
+
+/** Bytes of proofs and ids one `putCertificates` call carries at most, beyond its first certificate. */
+export const PUT_CERTIFICATES_BYTES = 512 * 1024
+
 /** Maximum facts to notarize in one submit request. */
 export const SUBMIT_BATCH_ENTRIES = 256
 
