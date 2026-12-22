@@ -1,6 +1,7 @@
 // First: this run's temporary files (its tools' included) live in an owned run directory
 import './lib/contain-tmp.mjs';
 import { bundledNpmNotices } from './lib/bundled-notices.mjs';
+import { cargoNotices } from './lib/cargo-notices.mjs';
 import { execNpmSync } from './lib/npm-cli.mjs';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
@@ -263,9 +264,9 @@ const inputs = [...new Set([
   'LICENSE', 'package.json', 'pnpm-lock.yaml', 'tsconfig.base.json',
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
-  'packages/protocol/wasm/mldsa65.wasm',
+  'packages/protocol/wasm/mldsa65.wasm', 'packages/materializer/wasm/engine.wasm', 'protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml',
   'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/sequence-verifier.wasm', 'packages/materializer/assets/sequence-verifier-metered.wasm',
-  'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs',
+  'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
 
@@ -295,6 +296,8 @@ for (const name of ['sequence-verifier.wasm', 'sequence-verifier-metered.wasm'])
 // import it statically and pass it to `installMLDSA65Module` before the first signature.
 files.set('wasm/mldsa65.wasm', await readFile(join(root, 'packages/protocol/wasm/mldsa65.wasm')));
 files.set('wasm/manifest.json', sqliteManifestBytes);
+// The Raft/Malachite reactor: read only for a device that takes a committee seat (`loadCommitteeEngine`)
+files.set('wasm/engine.wasm', await readFile(join(root, 'packages/materializer/wasm/engine.wasm')));
 files.set('LICENSE', await readFile(join(root, 'LICENSE')));
 const readme = await readFile(join(root, 'packages/peer-session/README.md'), 'utf8');
 const readmeBase = `https://github.com/werg/chronolog/blob/${source}/packages/peer-session/`;
@@ -310,6 +313,7 @@ const exportsMap = {
   './sequence-verifier.wasm': './wasm/sequence-verifier.wasm',
   './sequence-verifier-metered.wasm': './wasm/sequence-verifier-metered.wasm',
   './mldsa65.wasm': './wasm/mldsa65.wasm',
+  './engine.wasm': './wasm/engine.wasm',
   './sqlite-cas-manifest.json': './wasm/manifest.json',
   './reducer-env': { types: './reducer-env.d.ts' },
 };
@@ -320,7 +324,8 @@ const bundledNativeRtc = nativeRtc ? `werift@${weriftVersion}` : null;
 files.set('THIRD_PARTY_NOTICES.txt', await bundledNpmNotices(root, runtimeInputs)
   + '\nsqlite-vec v0.1.9 (MIT OR Apache-2.0)\n'
   + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT'), 'utf8')
-  + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE'), 'utf8'));
+  + await readFile(join(root, 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE'), 'utf8')
+  + '\n' + await cargoNotices(root, 'protocols/Cargo.toml', 'wasm32-wasip1'));
 
 files.set('package.json', JSON.stringify({
   name: '@chronolog/peer-session',

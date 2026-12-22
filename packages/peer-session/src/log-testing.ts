@@ -15,6 +15,9 @@ import {
   type LogPrincipalIdentity,
 } from './log-session.js'
 
+/** Two ends of an in-memory lane, for a `PeerFactLink` on each: what a data channel between two peers carries, in one process. */
+export { memoryFrameLanePair } from './log-peer-facts.js'
+
 export interface LogSessionTestBinding {
   readonly domain: string
   readonly topic: string
