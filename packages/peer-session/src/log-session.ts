@@ -4,7 +4,7 @@ import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from 
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } from './log-session-wire-limits.js'
-import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
+import type { FoldScratch, ForeignImportCut, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { checkPullProgress, compareAuthored, entryFactId, foldLogAuthority, logEntrySignatureHolds, wellFormedLogEntry } from './log-entries.js'
@@ -7479,13 +7479,22 @@ export class LogSession {
 
   /** Negentropy items over the domain's anchor statements: `(atMs, statement hash)`. */
   peerAnchorItems(domain: string): NegentropyItem[] {
-    return (this.#anchors.get(domain)?.statements() ?? []).map(s => ({ timestamp: s.atMs, id: anchorStatementHash(s) }))
+    return [...this.#anchors.get(domain)?.held() ?? []].map(([id, s]) => ({ timestamp: s.atMs, id }))
   }
 
-  /** The domain's anchor statements with these hashes. */
+  /** The hashes of the domain's anchor statements taken since `after` (what the last call returned; undefined: all of them). */
+  peerAnchorsSince(domain: string, after: PeerAnchorCursor | undefined): { readonly ids: readonly string[]; readonly after: PeerAnchorCursor } | null {
+    const book = this.#anchors.get(domain)
+    if (book === undefined) return null
+    // A domain dropped and read again has a new book, read from its start
+    const { hashes, at } = book.heldSince(after?.book === book ? after.at : 0)
+    return { ids: hashes, after: { book, at } }
+  }
+
+  /** The domain's anchor statements with these hashes, each signer's in the order of its chain. */
   peerAnchors(domain: string, hashes: readonly string[]): AnchorStatement[] {
-    const wanted = new Set(hashes)
-    return (this.#anchors.get(domain)?.statements() ?? []).filter(s => wanted.has(anchorStatementHash(s)))
+    const held = this.#anchors.get(domain)?.held()
+    return [...new Set(hashes)].flatMap(h => held?.get(h) ?? []).sort((a, b) => a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : a.seq - b.seq)
   }
 
   /**

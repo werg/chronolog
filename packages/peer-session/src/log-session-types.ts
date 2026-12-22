@@ -52,6 +52,9 @@ export interface VerifierBinding {
 }
 
 /** A binding that finalizes authored order: the only kind the authority domain takes. */
+/** How far a reader of a domain's anchor statements came (`LogSession.peerAnchorsSince`). */
+export interface PeerAnchorCursor { readonly book: object; readonly at: number }
+
 export interface AnchorBinding extends VerifierBinding {
   readonly policy: SettlementPolicy
 }

@@ -338,6 +338,10 @@ export class AnchorBook {
   readonly domain: string
   readonly #chains = new Map<string, Chain>()
   readonly #equivocations: AnchorEquivocation[] = []
+  /** Every statement held, by its hash. */
+  readonly #held = new Map<string, AnchorStatement>()
+  /** Hashes in the order taken, those no longer held included: a reader goes on from where it was (`heldSince`). */
+  readonly #taken: string[] = []
   #version = 0
 
   /** Called with each item the book links (a statement appended to its chain, a fork found). */
@@ -397,7 +401,7 @@ export class AnchorBook {
     const hash = anchorStatementHash(s)
     const at = s.seq - (known?.base ?? 0)
     const copy = known === undefined ? undefined : at < known.statements.length ? known.statements[at] : known.waiting.get(s.seq)
-    if (copy !== undefined && equalBytes(copy.signature, s.signature) && anchorStatementHash(copy) === hash) return 'known'
+    if (copy !== undefined && equalBytes(copy.signature, s.signature) && this.#held.get(hash) === copy) return 'known'
     // The head a checkpoint named is that statement alone
     if (known?.head != null && s.seq === known.base && hash !== known.head.hash) return 'invalid'
     if (!signatureChecked && !verifyAnchorStatement(s)) return 'invalid'
@@ -410,21 +414,29 @@ export class AnchorBook {
     }
     if (at > c.statements.length) {
       if (held !== undefined) {
-        if (anchorStatementHash(held) === hash) return 'known'
+        if (this.#held.get(hash) === held) return 'known'
         this.#fork(c, s.seq, held, s)
         return 'equivocation'
       }
       if (c.waiting.size >= 4096) return 'invalid'
       c.waiting.set(s.seq, s)
+      this.#hold(hash, s)
       return 'waiting'
     }
     const result = this.#append(c, s, hash)
     if (result !== 'added') return result
     for (let next = c.waiting.get(c.base + c.statements.length); next !== undefined; next = c.waiting.get(c.base + c.statements.length)) {
       c.waiting.delete(next.seq)
-      if (this.#append(c, next, anchorStatementHash(next)) !== 'added') break
+      const nextHash = anchorStatementHash(next)
+      if (this.#append(c, next, nextHash) !== 'added') { this.#held.delete(nextHash); break }
     }
     return 'added'
+  }
+
+  #hold(hash: string, s: AnchorStatement): void {
+    if (this.#held.has(hash)) return
+    this.#held.set(hash, s)
+    this.#taken.push(hash)
   }
 
   /** Link `s` at the chain's next position (`s.seq - c.base`); the first statement of a chain started at a head has no predecessor here. */
@@ -441,6 +453,7 @@ export class AnchorBook {
     const covers = at === 0 ? firstCovers(c.carried, s.covers) : s.covers
     c.statements.push(s)
     c.hashes.push(hash)
+    this.#hold(hash, s)
     if (at === 0) c.head = null
     for (const [id, t] of covers) if (!c.listed.has(id)) c.listed.set(id, { seq: at, t })
     this.#version++
@@ -476,6 +489,7 @@ export class AnchorBook {
     const old = this.#chains.get(head.signer)
     if (old !== undefined && old.forkedAt !== null) return false
     this.#chains.delete(head.signer)
+    for (const hash of [...old?.hashes ?? [], ...[...old?.waiting.values() ?? []].map(anchorStatementHash)]) this.#held.delete(hash)
     this.startAt(head)
     if (old !== undefined) for (const s of [...old.statements, ...old.waiting.values()]) if (s.seq >= head.seq) this.add(s, true)
     return true
@@ -486,6 +500,15 @@ export class AnchorBook {
     const out: AnchorStatement[] = []
     for (const c of this.#chains.values()) out.push(...c.statements, ...c.waiting.values())
     return out
+  }
+
+  /** Every statement held, by its hash (`anchorStatementHash`). */
+  held(): ReadonlyMap<string, AnchorStatement> { return this.#held }
+
+  /** The hashes of statements held that were taken after the first `at` ones, and the `at` to go on from. */
+  heldSince(at: number): { readonly hashes: readonly string[]; readonly at: number } {
+    // A chain started again takes its statements once more (`restartAt`)
+    return { hashes: [...new Set(this.#taken.slice(at))].filter(h => this.#held.has(h)), at: this.#taken.length }
   }
 
   /** The signer's last usable statement. */
