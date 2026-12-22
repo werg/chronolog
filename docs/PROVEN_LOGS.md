@@ -4,7 +4,11 @@ Status: design, 2026-12-22. Nothing here is built, except where the text says so
 
 Chronolog, its ledger, Namlu and Tendriller have about fifteen ways for one log to use what another
 log says. This design replaces most of them with one. It does not depend on fast proofs; they fit in later as
-one more kind of evidence. What can be proven, and how fast, is a separate study in chronolog-ledger.
+one more kind of evidence. What can be proven, and how fast, is a separate study in chronolog-ledger. What reviews found is
+in [their own list](PROVEN_LOGS_REVIEW.md).
+
+**Nothing old is supported.** Each part replaces the one before it in the same commit. A page, Home or log made
+before that is not opened by the new version, and nothing converts it.
 
 ## 1. The idea in short
 
@@ -22,7 +26,8 @@ gets a plain value and never sees a certificate.
 
 ## 2. What exists today
 
-Line counts are source lines without tests. "Trust" is what the reader believes beyond hashes and signatures.
+Line counts are source lines without tests. "Trust" is what the reader believes beyond hashes and signatures. What
+only looks alike (merging forks, key delivery, derivations) is in §6.
 
 | Mechanism | Question it answers | Used by | Trust | Cost, and what it shows | What is clumsy |
 |---|---|---|---|---|---|
@@ -37,13 +42,9 @@ Line counts are source lines without tests. "Trust" is what the reader believes 
 | `CertifiedExport`, `AcceptancePolicy`, `ClaimBundle`, proof backends (about 1,520) | Everything, in general | **Nobody**: tests, vectors and Lean only | By policy | | Eight dimensions, no reader |
 | Namlu `log_ask`, `log_answer`, `log_use` (645, and SQL) | Was this entry made? What is this total? | Built on branch `answers` | The log's signers and k members | Up to 1 MiB of evidence, checked after the transaction | Every need it lists is a missing state root |
 | Namlu's follower (readable logs) | The log's rows as tables | Spaces that connect a log | Namlu | Namlu reads the log | Fine as an option. Not evidence |
-| Fork family imports | Run these commands of a sibling here too | Tendriller copies | The command's author | One fact a command | Not a question about state (§6) |
 | Continuation chains (496, and about 95 in the derivation code) | Resume a checked computation | No user found outside Chronolog | Local | | Not cross-log. Resumable OS processes are something else and stay |
-| Derivations and claims; process proofs | Did this function give this output? | Builds, published sites, `zk verify` | Recompute, or a decider | | Not about a log's state (§6) |
-| Namlu key certificates; Home key delivery | Who is behind this key? Give me the secret | Payments; Homes | Namlu; guardians | | Not about a log's state (§6) |
 
-The missing piece is the same everywhere. **There is no root with a path to one value of a page**, so
-each mechanism made its own root and had its own people sign it.
+The missing piece is the same everywhere: **no root has a path to one value of a page**, so each made its own.
 
 ## 3. What people need
 
@@ -62,8 +63,8 @@ each mechanism made its own root and had its own people sign it.
 | An agent acts on a result | By the harm it can do | Varies | Final, and valid for large acts | Seconds | One |
 | Public components and releases | An hour; warnings sooner | No | A quorum of release keys | Seconds | Many |
 
-So roles need a signed word *before* finality: "agreed" must have an early form. And a number on a page and
-a payout from a vault differ only in what the reader accepts.
+So roles need a signed word *before* finality. And a number on a page and a payout from a vault differ only in what
+the reader accepts.
 
 ## 4. The mechanism
 
@@ -71,9 +72,11 @@ a payout from a vault differ only in what the reader accepts.
 
 One kind of tree, one kind of path and one checker, for ledgers and for pages with JavaScript reducers. It
 is a binary tree with one hash step a node, in two shapes: a **map** by hash of the key, and a **list** by
-number. A page's JSON fits without help from its author: an object is a map, an array a list. The path
-`topic/results/total` is topic `results`, member `total`. [One state tree for every domain](STATE_TREE.md) has
-the layout, the hash, checkpoints, large values, and what authors notice. The top of the tree is a map:
+number. A page's JSON fits without help from its author: an object is a map, an array a list. [One state tree
+for every domain](STATE_TREE.md) has the layout, the hash, checkpoints, large values, and what authors notice.
+
+**A path is a list of keys, never a string that gets split**: `['topic', 'results', 'total']`. A key may hold any character, and
+part of a path often comes from a stranger. This text writes `topic/results/total` only to be short. The top is a map:
 
 | Key | Value |
 |---|---|
@@ -86,7 +89,7 @@ the layout, the hash, checkpoints, large values, and what authors notice. The to
 | `last`, `quota` | What the kernel needs to judge the next fact |
 | `history` | A list with one entry a fact: its id, and what came of it |
 
-- `history` shows what came of any old fact, but not that a fact was *never* made. A device keeps only its edge.
+- `history` starts at genesis. It shows what came of any fact, but not that a fact was *never* made. A device keeps only its edge.
 - The authority domain has the same tree, with its rows in place of topics.
 - The root is computed only at positions that somebody signs or asks about, never per fact.
 - Entries of private domains are salted, so that a path does not let anyone guess its neighbours.
@@ -106,11 +109,18 @@ authority time, hash of the ids, and an optional state root (`stateBefore`) with
 - **Author-ordered domains** get the same header as a **close**: "everything through T is final, this is
   the root". It lists no facts, so the root means the same as above. Their anchor signers sign it. They
   cut at whole minutes, so that all sign the same bytes, and only when a checkpoint or a question needs it.
-- **Signers who cannot read the domain**, such as a blind host, sign the ids and no root. Then the
-  root must name that header in `at`, and the reader must ask for *valid* evidence as well.
-- **Early**: a header marked `early`, signed by keys the source names (a Home's owner, release keys),
-  about a state that is not final. It is one person's word, and shows up as that. It never moves the final line,
-  and it may take a right away but not give one, unless the reader asked for `early` ([§4](LOGS_AND_POSTGRES.md#4-freshness)).
+- **A host that cannot read is the main case.** A private Tendriller page has one signer, its host, and the host has no
+  key. So two signatures answer two questions. The host signs the ids: *this is the one history*. **A member's device signs
+  the root** over that header, which the root names in `at`: *this is what it gives*.
+  - Who may sign roots is a row in the page's authority state. By default any one owner or admin, as with checkpoints today.
+    Their device does it by itself with each checkpoint, and when somebody asks. So an author gets answers without
+    setting anything up. They rest on one person's word, and say so. `k: 2` needs two *people*, not two devices of one.
+  - If no such device is open, the answer waits. The page itself does not.
+  - Members' devices could sign the closes too (`finality: 'owners'`), but then nothing gets final while all are closed.
+- **Early**: a header marked `early` about a state that is not final. It is one person's word, and shows up as that. **A source
+  names a role for it, not a key**, and the path that shows the signer has the role comes from the last *final* authority state,
+  which must be fresh too (`maxAgeMs`). So a stolen device stops counting once it is removed. An early header may take a
+  right away but not give one, unless the reader asked for `early` ([§4](LOGS_AND_POSTGRES.md#4-freshness)).
 
 **Which signers?** The reader starts from a point it already believes, or from genesis. For every change
 of signers since then, the evidence has a *link*: a header by the old signers, and the path in the
@@ -131,22 +141,20 @@ version, limits and genesis. `steps` is the Merkle root over (input hash, root a
 | `stood` | The claim lay in the reader's log for a set time and no question went unanswered (ledger spec 07) | A watcher, bonds or members who care, and the reader's own finality | Vaults, larger L2s |
 | `own` | This device follows the source itself | Reading it | A page beside its Home |
 
-These are not equal. `signed` is somebody's word about something that could be checked. `stood` says nobody
-objected, which means nothing when nobody watched. The value a program gets always says what it rests on.
+These are not equal: `stood` means nothing when nobody watched. The value a program gets always says what it rests on.
 
-**A proof shows what its rules cover, and no more.** For a full claim the step includes admission: the
-author's signature, and the author's right to write there, checked against the `authority` root in the
-state. That root needs evidence of its own, by the same scheme. The ledger's present rules do less: they
-check who signed a payment, but not who was allowed to put it in the log, and they pin the list of role
-holders. That is enough for a vault, since no ledger rule asks who carried a payment. The rules hash says which.
+**A proof shows what its rules cover, and no more.** For a full claim the step includes admission: the author's signature
+and right to write there, checked against the `authority` root in the state, which needs evidence of its own. The
+ledger's present rules check who signed a payment, not who was allowed to put it in the log. That is enough for a
+vault. The rules hash says which.
 
 ### 4.4 Source: what the reader accepts
 
 ```ts
 { log, domain, rules: [hash], programs?: { results: [hash] },
-  agreed: 'final' | { early: { k: 1, by: [key] } },
-  valid: 'none' | { any: [...] } | { all: [...] },      // proof(system) | rerun(maxSteps) | signed(k, by) | stood(ms)
-  maxAgeMs, start: point }
+  agreed: 'final' | { early: { k: 1, role: 'owner' } }, // a role in the source's own last final authority state
+  valid: 'none' | { any: [...] } | { all: [...] },      // proof(system) | rerun(maxSteps) | signed(k, role) | stood(ms)
+  maxAgeMs, maxGapMs, start: point }
 ```
 
 A source is a value with a hash. Where it is pinned depends on who decides:
@@ -162,37 +170,45 @@ The authority domain alone is not enough: on a public ledger anyone may open a v
 the ledger's admins cannot approve each one. And the reader **keeps the last point it believed**. That ends
 whole-history evidence, stops old answers from coming back, and gives every claim a `from` that is trusted.
 
+- **It keeps two: the last final point and the last early one.** An early state may never become final. So an early point
+  never makes a final one look old, and no link and no claim starts from it.
+- **`maxGapMs` limits how old the final one may be** when a link starts from it. Beyond that, a second source must confirm the new
+  point: an admin, or another log the source names. Signers who were removed long ago can still sign (§8).
+
 ### 4.5 Answer
 
 `{ source, point or evidence for a newer one, path, value, proof }`. Four kinds of question:
 
-1. `get`: the value at a path, or that there is none.
-2. `all`: a whole map or list, or a stretch of a list, with none missing. A follower gets only the changes;
-   they must give the new root of that part. (Delegation views do this today.)
+1. `get`: the value at a path, or that there is none. A right is asked with `can`, which climbs from topic to domain
+   to page as the kernel does ([§2](LOGS_AND_POSTGRES.md#2-permissions-as-paths)).
+2. `all`: a whole map or list, or a stretch of a list, with none missing. A follower gets only the changes since the
+   root it has; they must give the new root of that part. (Delegation views do this today, with `since`.)
 3. `outcome`: whether a given fact is in the history, and what the program made of it.
 4. `compute`: a small pinned function over such rows. Evidence is `rerun` on the rows, `signed`, or later a
    proof that hides them ("over 18", "balance at least 20").
 
 The kernel does the following, in this order, the same on every replica: find the source; check the
-header, links and signatures; check valid evidence; refuse a point older than the one held; check age
+header, links and signatures; check valid evidence; refuse a point older than the one held of its kind; check age
 against the fact's own time; check the path; check `used`. Work is metered, and there are limits on bytes
 and steps. A failure refuses the fact with a clear code (`answer_old`, `answer_signers`, `answer_used`).
 Big evidence is not carried twice: a fact can move the source's point, and later answers are only paths.
 
 ## 5. For developers
 
+Each step of a path must be a string or a whole number. A list or an object there is refused, so a payload cannot add steps.
+
 **A page** shows a number from a friend's page. `follow` keeps the source on this device only.
 
 ```js
-const poll = await session.follow(friendLink, { agreed: 'final', valid: { any: [{ signed: 2, by: 'readers' }, 'rerun'] } });
-poll.watch('topic/results/total', a => { total.textContent = a.value; note.textContent = `${a.atMs} · ${a.trust}`; });
+const poll = await session.follow(friendLink, { agreed: 'final', valid: { any: [{ signed: 1, role: 'admin' }, 'rerun'] } });
+poll.watch(['topic', 'results', 'total'], a => { total.textContent = a.value; note.textContent = `${a.atMs} · ${a.trust}`; });
 ```
 
 **A reducer** in a shop's log accepts a receipt once. The declaration does the checking.
 
 ```js
 export default {
-  answers: { paid: { source: 'bank', path: p => `topic/payments/${p.payment}`, once: true } },
+  answers: { paid: { source: 'bank', path: p => ['topic', 'payments', p.payment], once: true } },
   reduce(state, tx, ctx) {
     const paid = tx.answers.paid.value;
     if (paid?.to !== 'shop' || paid.amount < state.orders[tx.payload.order].price) return { ok: false, code: 'not_paid' };
@@ -212,7 +228,7 @@ const exit = tx.answers.any(a => and(a.get('source').eq(v.get('terms').get('away
 outside the transaction; the transaction uses the answer or fails.
 
 ```sql
-select namlu.log_ask('paid', 'value', 'app', $log, p_path => 'topic/payments/*', p_members => '[["ab12…"], ["cd34…"]]', p_k => 2, p_once => true);
+select namlu.log_ask('paid', 'value', 'app', $log, p_path => array['topic', 'payments'], p_all => true, p_members => '[["ab12…"], ["cd34…"]]', p_k => 2, p_once => true);
 select namlu.log_answer($question, $log, $evidence);
 begin;
 insert into bookings (id, paid) values ('b1', namlu.log_use($answer, $question, $log, p_match => '{"booking": "b1"}', p_for => 'b1'));
@@ -220,38 +236,35 @@ commit;
 ```
 
 **Permissions, hiding who, and Postgres to a log**: see [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md). A
-permission becomes one path in a map that the kernel writes, with no proof system. Hiding *who* needs a hiding proof, but
-no signature inside it. In the other direction a log can only take Namlu's signed word, or use a log Namlu orders.
+permission is a few paths. Hiding *who* needs a hiding proof. From Postgres a log can only take Namlu's signed word.
 
-Developers no longer meet certificates, coverage, profiles, projections, consent packets, view cuts,
-committees or chunks. To publish something, a page writes it to a topic, or names an export.
+Developers no longer meet certificates, coverage, consent packets, view cuts or chunks. To publish something, a page
+writes it to a topic, or names an export.
 
 ## 6. What goes, what becomes small, what stays
 
 | Today | Then | Lines that go |
 |---|---|---|
 | Page observations, RISC Zero page guest, its tools | `answer` with `rerun` or `signed`; an outbox message is a value in a topic | 2,675, 2,185 Rust, 683 tools |
-| Exported view cuts, imports, chunking, quorum rotation | An `export/…` map at an early or final point | about 1,050 |
-| Release observations, tracks, channel follower | A source and `watch` on an export | 1,747 (about 200 stay as a helper) |
+| Exported view cuts, imports, chunking, quorum rotation, `readExportedView`, `proveExportedViewLookup` | An `export/…` map at an early or final point: `all`, its changes, `get` | about 1,050 |
+| Release observations, channel follower, tracks and their relation | A source and `watch` on an export | about 1,620 of 1,820 |
 | Finality certificate | Header, links and a path | about 540 of 790 |
 | Continuation chains | Nothing | about 590 |
-| Checkpoint claim by one admin | A header. The checkpoint format carries the tree | small. The format changes; reading v3 and v4 stays |
+| Checkpoint claim by one admin, formats v3 and v4 | A header and a signed root. The checkpoint carries the tree | about 200 |
 | Ledger `CertifiedExport` stack and proof backends | Nothing. Specs 01, 02, 03 and 06 lose the chapters | about 1,520, and some 300 Lean |
 | Ledger import certificates, `ExecutionSignable`, their committee code | The same header as everywhere | about 140 |
 | Namlu evidence codec and checks | Calls the shared check | about 340 of 442 |
-| Tendriller observation code, verifier, panel | A page that checks an answer | about 470 of 668 |
+| Tendriller observation code, and the template `verified-poll` | One port, done at once: template, panel, `verifier/`, two agent tools, capability catalogue, tests | about 470 of 668 |
 
-About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the tree (an estimate).
+About 12,300 lines go, and their tests. The new code is perhaps 3,500 with the tree (an estimate).
 
 **Becomes a thin case**
 - *Newcomer's start*: believe a point, load tree nodes as needed. **The default stays a start from a
   checkpoint, never a full replay.** `trust: 'none'` stays as `rerun` from genesis.
-- *Vault posts*: a post is a claim waiting to become `stood`. The tip is the source's held point.
-- *Copies of a page*: genesis names the parent's point, so a copy can show what it was made from.
+- *Vault posts*: a post is a claim waiting to become `stood`. *Copies of a page*: genesis names the parent's point.
 
 **Stays different, and why**
-- *Merging a fork back* moves people's signed commands, and the parent decides on each one again. It does
-  not believe the fork's result. State trees only show what differs.
+- *Merging a fork back* moves people's signed commands, and the parent decides on each one again.
 - *Key delivery* moves secrets. *Key certificates* are Namlu's word about a person, not a log's state.
 - *Derivations and process proofs* are about one computation without a log. They may share the proof verifiers.
 - *Effects on the outside world* wait for the log's own finality. They can cite an answer.
@@ -282,12 +295,8 @@ About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the t
 | Reducers compiled from Rust to WebAssembly | Later, with a machine that proves WebAssembly | `rerun`, `signed`, `stood` |
 | JavaScript reducers | No plan | `rerun`, `signed`, `stood` |
 
-  A JavaScript page still takes part in full. A mix is useful too: "these facts were allowed" proven, "and the
-  program gave this" signed.
-- **A fast proof may leak.** The fastest known system hides nothing from whoever gets the proof. For a
-  private log it must be wrapped in one that hides, or not be used. Fast and hiding are two results.
-- **A phone** checks a header and a path in milliseconds: a signature took under 1 ms in WebAssembly on a
-  [laptop](PQC_AT_SCALE.md), several times that on a phone (not measured). It should not make proofs or watch claims.
+  A mix is useful too: "these facts were allowed" proven, "and the program gave this" signed.
+- **A fast proof may leak.** The fastest known system hides nothing. A private log needs it wrapped in one that hides.
 - **An answer is about the past.** If the reader must know that something is *still* so, the source has to
   lock or use up the thing, as vault exits do. `maxAgeMs` only limits the loss.
 
@@ -307,8 +316,9 @@ About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the t
 | The same for a large sum | `all: [proof, stood]`, or two unrelated systems | Slower |
 | The source upgrades its rules or programs to something bad | `rules` and `programs` are pinned. A new one is refused until the reader adds it | The source stops until someone acts. Give notice first, as vaults do |
 | A path that shows neighbours | Salted entries | Tree height shows size; headers show times and counts |
-| The question itself shows interest | Ask off the log. Put only the answer in, in a private domain | Evidence names the source log and its signers |
 | Hiding which log it was | The header's signatures would have to be inside a hiding proof: 76 s for one today | Not offered |
+| **Removed signers write a second history** from the point a reader last held, with signers of their own, dated today. `maxAgeMs` sees nothing | `maxGapMs` (§4.4). A change of signers is pushed to known readers at once. When the true header for that height arrives, the two are proof | A reader who was away for less than that and hears only from them |
+| A removed device goes on signing early headers | Early signers are a role, looked up in the last final state | Until the removal is final and seen, at most `maxAgeMs` |
 | A removed member shows an old root | `maxAgeMs`; early headers; the reader never goes back to an older one | A removal nobody told the reader about, for that age |
 | A flood of heavy evidence | Metered by the author's quota; limits on steps and bytes; the cheap checks come first | |
 | A reads B, B reads A, and each vouches for the other | A proof about B shows that B kept its own policy, not that B's sources were right | A reader takes on the policies of what it reads |
@@ -320,30 +330,23 @@ About 12,000 lines go, and their tests. The new code is perhaps 3,500 with the t
 | Stage | What | Gain | Meets |
 |---|---|---|---|
 | 0 | Delete the ledger's `CertifiedExport` stack, then continuation chains | About 2,100 lines | `disputes` and `consensus` edit the same files and specs |
-| 1 | The state tree, for pages and for the ledger. Checkpoints carry it; `stateBefore` is its root | Lazy opening, small checkpoints, paths, cheaper payments | `sequence-format`: `stateBefore`, its format name, and the promise that a batch without facts keeps the root. The feasibility study: the node layout |
+| 1 | The state tree, for pages and for the ledger: first as a library with measurements, then in checkpoints; `stateBefore` is its root. Checkpoint formats v3 and v4 go | Lazy opening, small checkpoints, paths, cheaper payments | `sequence-format` (0.4.0) comes first. The feasibility study: the node layout |
 | 2 | One header and links for both lanes, `early` included. The finality certificate goes. Paths as evidence in Namlu | Evidence in KB, not MB; permissions for Namlu | `sequence-format`, `answers`: the four needs in its document end here |
-| 3 | `source` and `answer` in the kernel, on pages and in Namlu, with `signed`, `rerun`, `own` | Roles, releases, friends' numbers and receipts work one way. The old parts go one by one: observations, releases and tracks, Home roles last | `answers`: ship as it is, but do not extend its evidence format |
+| 3 | `source` and `answer` in the kernel, on pages and in Namlu, with `signed`, `rerun`, `own` | Roles, releases, friends' numbers and receipts work one way. The old parts go in the same step: observations with `verified-poll` and the RISC Zero guest, tracks with releases, Home roles | `answers`: ship as it is, but do not extend its evidence format |
 | 4 | The ledger's imports become answers, vault terms name a source, posts become `stood` | One certificate format | `disputes`: finish spec 07 first. Its `Claim`, steps and findings are kept |
 | 5 | `proof` for the ledger, then for admission | Payouts without a wait | The feasibility study. `disputes` already has a place for a proven finding |
 | 6 | Answers that hide the value or the person | "At least N", "some member", once | A hiding proof system |
 
-**Settle early:** the node layout, salts and hash (STATE_TREE.md); that `at` and `authority` are *in* the root; the
-claim, with (input, root after) steps; a format name on each.
-**Tracks need care:** a page can hold a `track` rule from its creation. The relation stays until it is known that
-no live page has one.
+**Keyring logs are made differently from stage 3 on.** Home lists and team rosters are created with finality `'none'` today, so no
+final point exists for them. They will name their keyring as the one signer, which is online anyway since the host keeps it.
 
-**Do not do yet:** more work on the RISC Zero page guest; proofs of JavaScript; hidden signatures;
-a general language for policies. The ledger tried that one, and nobody used it.
-**Not measured:** the tree on a phone (STATE_TREE.md, section 7), and how fast roles arrive over early points.
+**Do not do yet:** proofs of JavaScript; hidden signatures; a general language for policies (nobody used the ledger's).
 
-## 10. Open decisions
+## 10. Decided on 2026-12-22
 
-| Decision | Recommendation |
-|---|---|
-| Are sources pinned in the authority only, or also in a contract's data? | Both. Public vaults need the second |
-| Does a program need `valid` evidence by default? | Pages: `signed` by 2 or `rerun`, else shown as "their word". Anything that moves money: no default, the author must choose |
-| Who signs closes of an author-ordered page? | Its anchor signers who can read it. A blind host signs closes without a root |
-| Which hash for the tree? | BLAKE3, SHA-256 everywhere else. If no proof system becomes usable, SHA-256 alone is good enough |
-| Is every JSON member an entry, or only large ones? | Every one, if measuring allows it |
-| Do we stop supporting old observation certificates? | Yes, with no converter. One template uses them; port it in stage 3 |
-| Does the ledger's full claim include admission? | Later. The vault does not need it. The rules hash leaves room |
+- Sources are pinned in the authority and also in a contract's own data. Public vaults need the second.
+- Pages accept a root signed by one owner or admin by default, shown as "their word". For anything that moves money there is no
+  default: the author must choose.
+- The tree uses BLAKE3, everything else SHA-256, unless the study ends without a usable proof system.
+- Every JSON member is an entry of its own, if measuring allows it.
+- The ledger's full claim includes admission later. The vault does not need it, and the rules hash leaves room.

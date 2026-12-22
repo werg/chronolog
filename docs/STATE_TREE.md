@@ -19,6 +19,7 @@ of its own (written `K_…`), so no node can pass for one of another use. Any BL
 | `K_value`: a plain value | salt in private domains, then the bytes (more steps when longer) |
 
 **A map** places an entry by the hash of its key, one bit a level.
+- A key is hashed with its kind (text, bytes, whole number), so `1` and `"1"` are two keys.
 - A part of the tree with exactly one entry *is* that leaf; an empty part is a constant. So the shape depends only
   on the content, never on the order of changes.
 - A path has about log2(n) + 1.3 steps of 32 bytes: under 1 KB among a million entries (computed). A key is
@@ -38,7 +39,7 @@ why not, author, topic, command, input. So one field can be shown without the ot
 number, so whoever shows an outcome must know its place.
 
 **The authority state** is a tree of the same kind. Its registers map onto maps and lists with two small changes, and the
-kernel adds a map `can` with what each key may do, so that a permission is one path. See
+kernel adds maps with what each key holds and where, so that a permission is a few short paths. See
 [Between a log and Namlu's Postgres, §2](LOGS_AND_POSTGRES.md#2-permissions-as-paths).
 
 **Private domains** put a salt into every value and every `K_top`. It comes from a key that every reader has and
@@ -84,13 +85,22 @@ versions share every page that did not change, and two devices compare roots and
   the hash of the page's bytes.
 - In a private domain each page is encrypted by itself, under a name that only readers can compute. The host
   cannot check it. The reader does, after decrypting. The host sees which pages are read, and their sizes.
+- **The host must still know which pages are in use**, or it would delete live ones or keep them all: it cannot read the links
+  between encrypted pages. So each checkpoint brings a list of its pages' names *in the clear*: what is new and what
+  fell away since the last one, and every so often the whole list. The list says no more than the host sees anyway. Readers
+  check it too: a page that the tree needs and the list lacks makes the checkpoint invalid.
+- **Pages travel in bundles.** Object stores charge by request, so the pages that one checkpoint changes are written as one
+  object with an index, and read by range. A bundle is deleted when none of its pages is in use, and one that is mostly
+  dead is written again. §7 has the numbers.
 
 ## 4. Checkpoints
+
+Checkpoints v3 and v4 go in the same commit that brings this form, with their readers. A log has the tree from its first fact.
 
 | | Today (v4) | Then |
 |---|---|---|
 | Root | SHA-256 of the header, with all small topics inside | Root of the tree, in a signed header |
-| Who signs | Any one owner or admin | The domain's finality signers; early or admin-signed where the reader accepts that |
+| Who signs | Any one owner or admin | The domain's finality signers; where these cannot read, an owner's or admin's device beside them |
 | Public domain | Topics of 8 KB and more are one node each | Pages |
 | Private domain | One encrypted block, read whole | Encrypted pages, read as needed |
 | Next checkpoint | Every changed topic whole; a private one whole | Changed pages only |
@@ -99,9 +109,6 @@ versions share every page that did not change, and two devices compare roots and
 - The default stays: a device starts from a checkpoint and does not replay history.
 - Programs and files a domain needs travel beside the tree, as now. So does what a device needs to go on
   with the signers' statements: it can differ between devices, so it must not be in the root.
-- **Old checkpoints (v3, v4) stay readable for good**, because the facts behind them may be gone. Their tree is
-  built once from their state. `history` then starts there, and its first entry says so.
-- The kernel now hashes a whole topic each time it changes (`topicDigest`). The tree can take that over.
 
 ## 5. What a page author or an agent notices
 
@@ -113,7 +120,6 @@ versions share every page that did not change, and two devices compare roots and
 | A reducer still gets the whole topic | Lazy loading helps views that read by path. The first write to a topic loads all of it | Keep hot and old data in separate topics |
 | Values over 4 KB are cut up | Nothing | |
 | The count is visible | Whoever gets a path learns how many entries that map or list has | Do not show a path into a map whose size is a secret; publish an export |
-| Hosts need an update | An old log service refuses tree pages | The page keeps v4 checkpoints until its service says it knows trees |
 | Our own hash loop | A few KB more to download where nodes are made in bulk | |
 
 **Exports give order back.** An author names them next to the program. The kernel fills them whenever it makes a
@@ -147,6 +153,7 @@ Tables in a Space, SQLite in a page and the authority's own queries are not affe
 | A tree with a one-entry part not written as a leaf, so two roots fit one state | Readers refuse such a branch, and signers build the tree themselves |
 | Rows left out of "all" | All pages of the part must give its root, and the count must fit |
 | A path for another topic or log | The path names every key from the top. The header names log and domain |
+| A key that contains a separator (`p1/note`), to reach inside another entry | Paths are lists of keys. Nothing splits a string, and a step that is not text, bytes or a whole number is refused |
 | A host returns a wrong page | The address does not match |
 | Guessing neighbours | Salts, except by former readers |
 
@@ -156,5 +163,6 @@ Tables in a Space, SQLite in a page and the authority's own queries are not affe
   above, 100,000 entries at about four steps each would take 0.04 to 0.1 s of hashing on the laptop, without
   encoding and comparing.
 - Sizes of real checkpoints of Tendriller pages, before and after. Many tiny members cost 32 bytes each and more.
+- How many objects and requests a checkpoint takes, with an object a page and with bundles.
 - If that is too much for small objects, keep objects under a fixed size whole. That is one more rule, and it
   makes a path show the small object's other members.

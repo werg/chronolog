@@ -14,7 +14,7 @@ system. "Hidden" needs a proof that hides. Path sizes are estimates for one to t
 |---|---|---|---|
 | This entry was made by someone allowed to, and the program took it | Certificate and one member's word. Up to 1 MiB | Header, path into `history`, chosen fields of the outcome. 7 to 18 KB | Not needed |
 | The value at this path is V | Only as a result signed by k members | Header and path. 7 to 18 KB | Not needed |
-| This key holds role R, or may do X | Not offered | Header, path into `can` (§2), and the key's own signature over the question. 12 to 23 KB | §3: without the key |
+| This key holds role R, or may do X | Not offered | Header, three to five paths (§2), and the key's own signature over the question. 14 to 26 KB | §3: without the key |
 | V is at least N | A result signed by k members | Only if the page publishes that yes or no as a value of its own | V stays hidden |
 | A total by the asker's own program | k members run it and sign | **The same: k members sign** | No plan for JavaScript |
 
@@ -40,6 +40,7 @@ that asks for k members still gets k members.
 
 ```sql
 select namlu.log_ask('member', 'permission', 'authority', $log, p_can => 'write', p_on => 'topic:payments', p_max_age => '1 hour');
+select namlu.log_ask('paid', 'value', 'app', $log, p_path => array['topic', 'payments'], p_all => true);   -- a list of keys, never one string
 select namlu.log_answer($question, $log, $evidence);        -- checked outside your transaction
 begin;
 insert into bookings (id, by) values ('b1', namlu.log_use($answer, $question, $log, p_for => 'b1')->'proof'->>'key');
@@ -59,23 +60,32 @@ Today's authority registers fit the tree, with two changes.
 | `proposals`, `joinRequests`, `recoveryRequests`: maps in order of arrival, where the oldest gives way | **Change:** each entry gets a number, because a map has no order |
 
 **But a permission is not one register.** The kernel works it out from many: the device's account, keyring and
-groups, each one's grants, delegations from other logs and their age, role definitions, cut inheritance, removals,
-bans and expiry. Showing all that would take a dozen paths and reveal much of the group. So the kernel writes the outcome
-as a map of its own, next to the registers:
+groups, each one's grants, delegations from other logs and their age, role definitions, removals, bans and expiry. And
+it *climbs*: a right on the page counts for its domains and topics, except below a cut (`inherit: false`).
+Showing the raw rows would take a dozen paths and reveal much of the group. So the kernel writes two maps next to them:
 
-`can/<key id>/<target>/<capability>` → the ways this key has it, each with its end. `can/<key id>/role` → the same for
-the page role.
+| Map | Holds |
+|---|---|
+| `held/<key id>` | What this key has through itself, its account, groups and keyring, *where it was granted*: target → capability → the ways, each with its end. Or only `gone`, for a removed or banned key |
+| `target/<target>` | Each topic and domain: the domain it is in, whether it is cut, whether it is private |
 
-- One permission is one path. A removed key has no entry. `can/@anyone` holds what everybody may do.
-- It is computed by the same rules that admit facts, so it can never say more than the kernel allows.
-- It has an entry for every known key, also those a delegation brings, so up to 100,000. Only keys whose rights changed are
-  written again. What that costs has to be measured.
+`role/<key id>` holds the page role for display. It is a map of its own, so no target can be mistaken for it.
+
+- **The checker climbs, never the reader.** It is the kernel's own `can` (packages/authority). It gets its rows from paths
+  in place of registers. If it needs a row that nobody showed, the answer is an error that names the row, neither yes nor no. A
+  topic without grants of its own is no special case, and a cut cannot be overlooked: `target/<topic>` always has to be shown.
+- Three to five paths, some 3 to 5 KB in all. They share a header. A right that sits on the page is found last, so the empty
+  places below it are shown too.
+- `held/@anyone` has what everybody may do. Whoever relies on it also shows that their key is not `gone`.
+- The rows are made by the same rules that admit facts, so an answer can never say more than the kernel allows.
+- `held` has an entry for every known key, also those a delegation brings, so up to 100,000. Only keys whose rights changed are
+  written again, and a cut changes one row. What that costs has to be measured.
 - **Until when.** Each way has its own end: the earliest of the expiries along it (a group membership, then the
   group's grant). The right holds at the time of *use* if any way does, so an entry runs out without anyone writing.
 - **From when.** A root for time T holds only facts dated up to T. A grant dated later is not in it, and a grant has no start
   of its own today. A changed role definition counts from the root whose T includes it, and the kernel then rewrites every
   entry of that role. If grants ever get a start, each way gets a `from` beside its end, and a reader that does not know it
-  must refuse the entry. So `can` answers "at the time of this root", never "last week": ask for an older root.
+  must refuse the entry. So the answer is "at the time of this root", never "last week": ask for an older root.
 - **Rights that come from another log** end when that log's last word grows too old (`maxStalenessMs`). Written into every
   entry, that end would have to be rewritten up to 100,000 times whenever the source speaks. So such a way names its
   delegation, and the end stands once, in `word/<alias>`. It takes two paths, and it also runs out by itself. A delegation
@@ -141,8 +151,9 @@ by a minute at most.
 
 | | Final | Early |
 |---|---|---|
-| Signed by | The log's own signers, enough of them | One of the keys the question names |
+| Signed by | The log's own signers, enough of them | A key with the role the question names (say `owner`), shown by paths in the last final authority state, which must not be older than `p_max_age` |
 | Kept | The newest for each log. An older one is refused, so Namlu never goes back. Two for one place in the log stop it (PROVEN_LOGS.md §8) | The newest for each key. It replaces only that key's own, and never moves the final line |
+| May something start from it? | Yes: links to new signers, claims | No. It may never become final |
 | Ends | When a newer final one comes | When a final one comes whose time is not before its own: by then the log has decided every fact up to there. At `p_max_age` in any case |
 
 **An early header may take a right away and never give one.** Final state is about ten minutes behind, which is too slow for a removal.
@@ -153,10 +164,10 @@ by a minute at most.
 3. When the final line passes that time, the note ends, and the final state counts again. If the log refused the removal, the right
    is back. That is correct: the log decides, not the one who signed early.
 
-So the worst a named key can do with a wrong early header is a wrong *no* for people it points at, for as long as it goes on
-signing. The app ends that by asking a new question without this key. It can never make a wrong *yes*. **Only an app that
-asks for `early` outright** takes a right from one, and then one key's word is enough, in both directions. Tendriller's Homes work like
-that now, with the creator's key.
+So the worst an owner's key can do with a wrong early header is a wrong *no* for people it points at, for as long as it goes on
+signing. Removing that device in the log ends it, once the removal is final: the role is looked up, not the key. It can never make
+a wrong *yes*. **Only an app that asks for `early` outright** takes a right from one, and then one key's word is enough, in both
+directions. Tendriller's Homes work like that now, with the creator's key.
 
 An answer without a name (§3b) shows no key, so a note about a key cannot stop it. There the removal counts from the next final header,
 or the app fixes an early root for everybody.
@@ -186,7 +197,7 @@ others. So: put the few rows that others must believe into such a log, and leave
 
 ## 6. What to build, in order
 
-1. With the tree: `can`, and outcomes in `history` as small maps, so that one field can be shown alone.
+1. With the tree: `held` and `target`, and outcomes in `history` as small maps, so that one field can be shown alone.
 2. In Namlu: evidence of a header and paths beside today's form; the questions `value` and `permission`; the newest final
    header per log, and early removals.
 3. Signed statements by Namlu, when the first log needs one.
