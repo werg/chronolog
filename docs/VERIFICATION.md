@@ -87,8 +87,6 @@ Defined in `@chronolog/records` (`verification-objects.ts`):
 
 ### Verification commands
 
-Run `pnpm verify:changes` early. It compares the merge base of `origin/main` and HEAD with the working tree, including staged and untracked files. Use `--base <ref>` to select a different base. CI supplies the PR base SHA. The [path rules](../tools/verify-changes.mjs) accumulate. A key-group transition, for example, needs a changed implementation test, a TLA+ model and a symbolic protocol. Blank files, permission changes, whitespace edits and deletion-only diffs cannot satisfy a requirement. File matching catches omissions. Reviewers still need to check that each assertion exercises the changed behavior.
-
 For Linux x86-64, install Node 24, pnpm 10.12.4, rustup, the [pinned Rust toolchain](../rust-toolchain.toml), `zstd` and the [native proof dependencies](../specs/crypto/README.md#pinned-tool-installation). Commit your changes and fetch `origin/main` first. The WebRTC qualification checks that the working tree stays clean throughout its run. Keep the downloaded tools outside the checkout.
 
 ```sh
@@ -103,7 +101,7 @@ pnpm verify:all
 
 | Command | What must pass |
 | --- | --- |
-| `pnpm verify:formal --json artifacts/formal-summary.json` | Standard sources and reducer declarations, all symbolic proofs, Lean and all exports, every `packages/verify/src/**/*.test.ts` file, including the independent WASI checker |
+| `pnpm verify:formal --json artifacts/formal-summary.json` | All symbolic proofs, and Lean with all exports |
 | `pnpm verify:crypto` | Every declared lemma and query with matching native results, plus both negative controls |
 | `pnpm verify:lean` and `pnpm verify:lean-export` | Core proofs, then warning-checked compilation and exact regeneration of the core and both ledger exports |
 | `pnpm test:strict` and `pnpm test:tools` | Serial Vitest run with every test file and assertion accounted for, plus Node tool tests including peer subprocesses and local loopback transport |
@@ -112,11 +110,11 @@ pnpm verify:all
 | `pnpm test:verify-determinism --require-browser` | Two independent Node processes and real Chromium with identical observations and verification outputs |
 | `pnpm test:quickjs-stack --require-all` | Identical stack boundaries on Node, Chromium, Firefox, WebKit and workerd. A missing host fails the check |
 | `pnpm test:session-webrtc` | Real Chromium worker and native peer, reconnect, host shutdown, offline writes, content, signals, local reopen and checkpoint |
-| `pnpm verify:all` | Change review, commit checks, tools, all four layers, the full serial suite including fuzz cases, protocol and browser checks, build and documentation links |
+| `pnpm verify:all` | Commit checks, tools, all four layers, the full serial suite including fuzz cases, protocol and browser checks, build and documentation links |
 
-The [formal workflow](../.github/workflows/crypto-verification.yml) runs the strict four-layer command. It retains the log and the JSON report, which must be both `ok` and `complete`. A missing file, empty suite, repeated title in a file, skipped assertion, missing tool, stale export or failed control fails verification. The diagnostic options `verify:formal --skip-crypto --skip-lean` and `verify:crypto --allow-missing-tools` cannot qualify a change. The former still runs all JS verification tests, including the WASI checker.
+The [formal workflow](../.github/workflows/crypto-verification.yml) runs the native proofs when they or their tools change, and weekly. The TLA+ models, the certificate checks and the independent WASI checker are ordinary Vitest files. A missing tool, stale export or failed control fails the run. The diagnostic options `verify:formal --skip-crypto --skip-lean` and `verify:crypto --allow-missing-tools` cannot qualify a change.
 
-The [quality workflow](../.github/workflows/ci.yml) separately enforces the change review, consensus engine Rust tests, portable runtimes, packaging and benchmarks. The ordinary test run treats all unhandled errors as failures. The [browser workflow](../.github/workflows/webrtc.yml) requires all three browsers and workerd. It retains the four-phase consensus report and the WebRTC session report. CI also exercises WebKit storage, cross-platform WASM, post-quantum interoperability and, on matching paths, reproducible SQLite and sequence proof builds. The local command cannot reproduce all runner operating systems.
+The [quality workflow](../.github/workflows/ci.yml) separately runs every Vitest file, consensus engine Rust tests, portable runtimes, packaging and benchmarks. The ordinary test run treats all unhandled errors as failures. The [browser workflow](../.github/workflows/webrtc.yml) requires all three browsers and workerd. It retains the four-phase consensus report and the WebRTC session report. CI also exercises WebKit storage, cross-platform WASM, post-quantum interoperability and, on matching paths, reproducible SQLite and sequence proof builds. The local command cannot reproduce all runner operating systems.
 
 The strict commands reject incomplete Vitest reports. Keep the [verification baselines and full inventory](../tools/lib/verification-report.mjs) in sync with new coverage. Use `pnpm test` for a focused run or `pnpm test:fast` for an ordinary serial run. The latter can run on platforms that lack some required tools. Keep the strict CI checks required in the protected branch rules.
 

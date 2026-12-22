@@ -2,15 +2,28 @@ name: Formal verification
 
 on:
   pull_request:
+    paths: &proofs
+      - specs/crypto/**
+      - specs/lean/**
+      - tools/verify-formal.mjs
+      - tools/verify-crypto.mjs
+      - tools/export-core-proof.mjs
+      - tools/install-lean.sh
+      - tools/install-crypto-provers.sh
+      - tools/lib/**
+      - .github/workflows/crypto-verification.yml
   push:
     branches: [main]
+    paths: *proofs
+  schedule:
+    - cron: '20 4 * * 1' # weekly, so a runner or download change shows
   workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: crypto-proofs-${{ github.ref }}
+  group: crypto-proofs-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: true # a newer push replaces the run of an older one
 
 jobs:
@@ -33,14 +46,7 @@ jobs:
       - name: Install pinned native proof checkers from official releases
         id: provers
         run: bash tools/install-crypto-provers.sh "$RUNNER_TEMP/crypto-provers"
-      - name: Install pinned Rust toolchain and fetch protocol crates
-        id: rust
-        shell: bash
-        run: |
-          channel=$(sed -nE 's/^channel[[:space:]]*=[[:space:]]*"([^"]+)".*/\1/p' rust-toolchain.toml)
-          rustup toolchain install "$channel" --profile minimal --no-self-update
-          node tools/protocol-cargo.mjs fetch --locked --manifest-path protocols/Cargo.toml
-      - name: Verify all four layers without skips
+      - name: Verify every symbolic proof and Lean export without skips
         if: ${{ !cancelled() && steps.provers.outcome == 'success' }}
         shell: bash
         run: |

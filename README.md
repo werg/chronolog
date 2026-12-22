@@ -154,7 +154,7 @@ pnpm test:protocols                      # Rust Raft and Malachite cores and Sta
 pnpm package:session                     # standalone @chronolog/peer-session tarball
 ```
 
-Run `pnpm verify:changes` to see which checks your diff requires. The [verification guide](docs/VERIFICATION.md#verification-commands) covers native tool setup, `pnpm verify:all` and each check. Contributors and coding agents should read [AGENTS.md](AGENTS.md) first.
+The [verification guide](docs/VERIFICATION.md#verification-commands) covers native tool setup, `pnpm verify:all` and each check. Contributors and coding agents should read [AGENTS.md](AGENTS.md) first.
 
 ## License
 

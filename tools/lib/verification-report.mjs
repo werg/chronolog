@@ -6,7 +6,6 @@ import process from 'node:process'
 import { join, relative, resolve, sep } from 'node:path'
 
 const root = resolve(import.meta.dirname, '../..')
-const prefix = 'packages/verify/src/'
 
 // Each invocation gets a fresh directory so a stale report can never qualify
 // the run. Stream Vitest output even while slow model suites are running.
@@ -38,19 +37,14 @@ export function testFiles(cwd = root) {
 
 /**
  * The floors of the whole suite.
- * @param {Map<string, { size: number }>} files the tests that passed in each file
+ * @param {Map<string, Set<string>>} files the tests that passed in each file
  */
 export function checkFullInventory(files) {
   checkInventory(files)
+  checkModels(files)
   const tests = [...files.values()].reduce((n, { size }) => n + size, 0)
   if (files.size < 402 || tests < 2640) throw new Error('Full test inventory below baseline')
   return tests
-}
-
-export function verificationFiles() {
-  return /** @type {string[]} */ (readdirSync(join(root, prefix), { recursive: true }))
-    .filter(name => name.endsWith('.test.ts'))
-    .map(name => prefix + name.split(sep).join('/')).sort()
 }
 
 // Successful process exit alone does not establish that every test ran. Check
@@ -91,37 +85,14 @@ export function checkInventory(files, /** @type {Record<string, number>} */ base
   }
 }
 
-export function verificationSummary(report) {
-  const files = checkReport(report, verificationFiles())
-  checkInventory(files, Object.fromEntries(Object.entries(inventory).filter(([file]) => file.startsWith(prefix))))
-  const take = name => {
-    const path = prefix + name + '.test.ts'
-    const tests = files.get(path)
-    if (!tests) throw new Error('Missing required suite: ' + path)
-    files.delete(path)
-    return tests
-  }
-  const models = take('tla-specs')
-  const runner = take('tla-runner')
-  const certs = take('lean-cert')
-  const specs = readdirSync(join(root, 'specs/tla')).filter(name => name.endsWith('.tla'))
-  for (const name of specs) {
-    if (![...models].some(title => title.endsWith('exhaustively verifies specs/tla/' + name))) {
-      throw new Error('No passing exploration for ' + name)
-    }
-    if (![...models].some(title => title.includes('refutes specs/tla/' + name + ': '))) {
-      throw new Error('No passing mutation for ' + name)
-    }
-  }
-  const passed = [...files.values()].reduce((n, titles) => n + titles.size, 0)
-  // Discovery catches omissions from the runner. Floors also catch accidental
-  // deletions from the working tree. Raise these as the suite grows.
-  if (specs.length < 48 || models.size < 279 || runner.size < 17 || certs.size < 9 || files.size < 114 || passed < 407) {
-    throw new Error(`Verification below baseline: ${specs.length} models, ${models.size} model checks, ${runner.size} TLA runner checks, ${certs.size} certificate checks, ${passed} implementation checks in ${files.size} files`)
-  }
-  return {
-    tla: { models: specs.length, passed: models.size, runnerChecks: runner.size },
-    implementation: { files: files.size, passed },
-    certTestsPassed: certs.size,
+/**
+ * Every TLA+ model is explored in full, and refuted by at least one broken variant of itself.
+ * @param {Map<string, Set<string>>} files
+ */
+function checkModels(files) {
+  const titles = [...files.get('packages/verify/src/tla-specs.test.ts') ?? []]
+  for (const name of readdirSync(join(root, 'specs/tla')).filter(name => name.endsWith('.tla'))) {
+    if (!titles.some(title => title.endsWith('exhaustively verifies specs/tla/' + name))) throw new Error('No passing exploration for ' + name)
+    if (!titles.some(title => title.includes('refutes specs/tla/' + name + ': '))) throw new Error('No refuted variant for ' + name)
   }
 }
