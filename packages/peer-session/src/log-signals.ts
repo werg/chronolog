@@ -473,11 +473,14 @@ export class LogSignals {
   async #compose(topic: string, payload: unknown, to: string | null, ttlMs: number): Promise<LogSignalFrameFields> {
     if (!Number.isSafeInteger(ttlMs) || ttlMs < 1 || ttlMs > LOG_SIGNAL_MAX_TTL_MS) throw new LogSignalFrameError('SIGNAL_TTL_INVALID')
     if (to !== null && !/^[0-9a-f]{64,4000}$/u.test(to)) throw new LogSignalFrameError('SIGNAL_RECIPIENT_INVALID')
-    const body = await this.#host.seal(topic, encodeLogWire(payload ?? null))
+    // Numbered and dated in the order of the calls, before sealing: seals may finish in another
+    // order, and a receiver takes the higher number as the newer word (a leave after a refresh)
+    const seq = ++this.#seq
     const issuedAtMs = this.#host.now()
+    const body = await this.#host.seal(topic, encodeLogWire(payload ?? null))
     this.#diag.sent += 1
     return {
-      logId: this.#host.logId, author: this.#host.publicKeyHex, session: this.#session, seq: ++this.#seq,
+      logId: this.#host.logId, author: this.#host.publicKeyHex, session: this.#session, seq,
       issuedAtMs, expiresAtMs: issuedAtMs + ttlMs, topic, to: to === null ? null : signalRecipientDigest(to), body,
     }
   }
@@ -1136,7 +1139,9 @@ export class LogPresence {
         this.#again = false
         // Coalesce a burst of changes (link churn) into one frame
         await new Promise(resolve => setTimeout(resolve, 0))
-        if (this.#host.lifetime.aborted) return
+        // Left while this waited (`leave`): an online frame now would follow the offline one and
+        // show the device online again until it expired
+        if (!this.#active || this.#host.lifetime.aborted) return
         // This frame carries the links as they are now
         if (this.#linksTimer !== null) { clearTimeout(this.#linksTimer); this.#linksTimer = null }
         const payload = this.#payload(true)

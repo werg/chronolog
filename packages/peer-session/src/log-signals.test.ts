@@ -6,8 +6,9 @@ import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fi
 import { notaryPolicy } from './log-anchors.js'
 import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { authorityEvaluationCounters, signHostRequest } from './datalog-authority.js'
-import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame } from './log-signal-frame.js'
-import { linkDigestOf } from './log-signals.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, decodeLinkSignalFrame, decodeLogSignalFrame, isLinkSignalFrame, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame } from './log-signal-frame.js'
+import { LogSignals, linkDigestOf } from './log-signals.js'
+import { decodeLogWire } from './log-wire.js'
 
 /** Signed signals and presence (`log-signals.ts`) over peer links and the service relay. */
 closePagesAfterEach()
@@ -16,6 +17,35 @@ closePagesAfterEach()
 async function until(check: () => boolean | Promise<boolean>, timeoutMs: number): Promise<void> {
   const end = Date.now() + timeoutMs
   while (Date.now() < end && !(await check())) await new Promise(resolve => setTimeout(resolve, 50))
+}
+
+/** A session's signals on a host of its own with one link, recording the presence frames it sends; `hold` keeps seals waiting in `seals`. */
+function fakeLeaver() {
+  const self = createLogIdentity()
+  const logId = 'ab'.repeat(32)
+  const lifetime = new AbortController()
+  const frames: Uint8Array[] = []
+  const state = { seals: [] as (() => void)[], hold: true }
+  const signals = new LogSignals({
+    logId, publicKeyHex: self.publicKeyHex, signingSeed: self.signingSeed, lifetime: lifetime.signal,
+    now: () => Date.now(), mayUseSignals: () => true, resolveKey: () => null, isReader: () => true,
+    seal: (_topic, text) => new Promise(resolve => {
+      const done = () => { resolve({ kind: 'clear', text }) }
+      if (state.hold) state.seals.push(done)
+      else done()
+    }),
+    open: async () => null, relay: async () => undefined, wakeRelay: () => undefined,
+  }, { siblings: null })
+  signals.attachRoute({ peer: createLogIdentity().publicKeyHex, session: 'cd'.repeat(16), trySend: async bytes => { frames.push(bytes); return true } })
+  const sent = () => frames.map(bytes => {
+    // Signed when it announces the session, else a link frame
+    const frame = isLinkSignalFrame(bytes)
+      ? decodeLinkSignalFrame(bytes, logId, self.publicKeyHex, signals.session)
+      : decodeLogSignalFrame(bytes, logId, () => self.publicKeyHex).frame
+    const body = frame.body as { readonly text: string }
+    return { seq: frame.seq, online: (decodeLogWire(body.text) as { readonly online: boolean }).online }
+  })
+  return Object.assign(state, { signals, sent })
 }
 
 describe('signals on the mesh and the relay', () => {
@@ -740,9 +770,13 @@ describe('signals on the mesh and the relay', () => {
     const page = await meshPage(3, { presenceTtlMs: 60_000 })
     const keys = page.identities.map(id => id.publicKeyHex)
     const online = (by: number, of: number) => page.apps[by]!.presence.get(keys[of]!)?.online === true
+    // Attached at both ends, not merely connected: the network lists a link while its handshake
+    // still runs, and presence shows online over the relay by then
+    const attached = () => page.apps.map(a => a.peers.list().length)
     await until(() => JSON.stringify(page.network.links()) === JSON.stringify(expectedLinks(page, members)) &&
-      members.every(by => members.every(of => by === of || online(by, of))), 60_000)
+      attached().every(n => n === 2) && members.every(by => members.every(of => by === of || online(by, of))), 60_000)
     expect(page.network.links()).toEqual(expectedLinks(page, members))
+    expect(attached()).toEqual([2, 2, 2])
     // Links only from now on, and what 1 sends leaves its links 100 ms later: a connection closed
     // sooner drops it (as closing an RTCPeerConnection drops what SCTP has not sent)
     for (const gate of page.gates) gate.muted = true
@@ -755,6 +789,28 @@ describe('signals on the mesh and the relay', () => {
     await until(() => !online(0, 1) && !online(2, 1), 1_000)
     expect([page.apps[0]!.presence.get(keys[1]!)?.online, page.apps[2]!.presence.get(keys[1]!)?.online]).toEqual([false, false])
   }, 120_000)
+
+  it('a publication waiting when a session leaves sends nothing after the offline presence', async () => {
+    const leaver = fakeLeaver()
+    leaver.hold = false
+    const waiting = leaver.signals.presence.set('busy')
+    await Promise.all([leaver.signals.presence.leave(), waiting])
+    expect(leaver.sent().map(f => f.online)).toEqual([false])
+  })
+
+  it('a publication still sealing when a session leaves is numbered before the offline presence, however late its seal finishes', async () => {
+    const leaver = fakeLeaver()
+    const publishing = leaver.signals.presence.set('busy')
+    await until(() => leaver.seals.length === 1, 5_000)
+    expect(leaver.seals.length).toBe(1)
+    leaver.hold = false
+    await leaver.signals.presence.leave()
+    leaver.seals[0]!()
+    await publishing
+    const [offline, online] = leaver.sent()
+    expect([offline!.online, online!.online]).toEqual([false, true])
+    expect(offline!.seq).toBeGreaterThan(online!.seq)
+  })
 
   it('a closing session waits a bounded while for a stuck link to send its offline presence', async () => {
     const page = await meshPage(2, { presenceTtlMs: 60_000 })
