@@ -84,7 +84,8 @@ jobs:
       - run: npx vitest run packages/protocol/src/version.test.ts
 
   # Sharded cross-platform portable suite: 4 parallel shards per OS keep --no-file-parallelism
-  # determinism while cutting wall-clock time from ~37 min to ~9–10 min.
+  # determinism while cutting wall-clock time from ~37 min to ~9–10 min. A publication is final, so
+  # its tests all run here: no stored pass is read (docs/VERIFICATION.md, "Incremental checks").
   portable-tests:
     needs: [release-plan, preflight]
     if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
@@ -112,7 +113,35 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm test:fast -- --shard=${{ matrix.shard }}/4
+      # (no `--` before --shard: pnpm hands it on, and Vitest then takes --shard for a file name)
+      - shell: bash
+        run: pnpm test:fast --shard=${{ matrix.shard }}/4 --reporter=default --reporter=json --outputFile.json=artifacts/portable-${{ matrix.os.id }}-${{ matrix.shard }}.json
+      - uses: actions/upload-artifact@v6
+        with:
+          name: portable-tests-${{ matrix.os.id }}-${{ matrix.shard }}
+          path: artifacts/portable-*.json
+          if-no-files-found: error
+          retention-days: 90
+
+  # Every test file ran in exactly one shard on each OS
+  portable-complete:
+    needs: portable-tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+          package-manager-cache: false
+      - uses: actions/download-artifact@v6
+        with:
+          pattern: portable-tests-*
+          merge-multiple: true
+          path: artifacts/portable
+      - run: node tools/check-release-tests.mjs artifacts/portable linux-x64-gnu darwin-arm64 win32-x64
 
   # Runs in parallel with portable-tests: builds external npm archives on all 3 OSes,
   # verifies standard peer-session & external DX consumers, and attests provenance.
@@ -198,7 +227,7 @@ jobs:
           retention-days: 90
 
   publish-packages:
-    needs: [release-plan, preflight, portable-tests, portable-evidence]
+    needs: [release-plan, preflight, portable-tests, portable-complete, portable-evidence]
     if: (needs.release-plan.outputs.publish == 'true' || (github.event_name == 'workflow_dispatch' && inputs.publish)) && github.repository == 'werg/chronolog' && github.ref == 'refs/heads/main'
     environment: release
     outputs:

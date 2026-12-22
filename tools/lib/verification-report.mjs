@@ -26,6 +26,27 @@ export function runVitest(args) {
   }
 }
 
+/** Every test file `vitest.config.ts` includes. */
+export function testFiles(cwd = root) {
+  const discover = dir => readdirSync(join(cwd, dir), { withFileTypes: true }).flatMap(entry => {
+    if (['node_modules', 'dist', 'artifacts', 'vendor'].includes(entry.name)) return []
+    const path = dir + '/' + entry.name
+    return entry.isDirectory() ? discover(path) : path.endsWith('.test.ts') ? [path] : []
+  })
+  return ['packages', 'test', 'tools'].flatMap(discover).sort()
+}
+
+/**
+ * The floors of the whole suite.
+ * @param {Map<string, { size: number }>} files the tests that passed in each file
+ */
+export function checkFullInventory(files) {
+  checkInventory(files)
+  const tests = [...files.values()].reduce((n, { size }) => n + size, 0)
+  if (files.size < 402 || tests < 2640) throw new Error('Full test inventory below baseline')
+  return tests
+}
+
 export function verificationFiles() {
   return readdirSync(join(root, prefix), { recursive: true })
     .filter(name => name.endsWith('.test.ts'))
