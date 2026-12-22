@@ -83,7 +83,7 @@ describe('log sync over long logs and wrong clocks', () => {
     clock.ms += total
     const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, stateRoot: 'a'.repeat(64), signer: owner })
     expect(cp.throughMs).toBe(throughMs)
-  }, process.env.npm_lifecycle_event === 'test:coverage' ? 900_000 : 120_000)
+  }, 120_000)
 
   it('keeps every batch and page of large facts inside a request body', async () => {
     const clock = { ms: Date.now() }

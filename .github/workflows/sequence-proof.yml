@@ -29,6 +29,10 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: sequence-proof-${{ github.ref }}
+  cancel-in-progress: true # a newer push replaces the run of an older one
+
 jobs:
   qualify:
     runs-on: ubuntu-24.04

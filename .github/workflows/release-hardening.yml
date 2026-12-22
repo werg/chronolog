@@ -20,5 +20,5 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
+      # New random schedules and inputs; every push runs all the tests
       - run: pnpm test:fuzz
-      - run: pnpm test:fast

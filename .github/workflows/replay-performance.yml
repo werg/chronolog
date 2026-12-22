@@ -11,7 +11,6 @@ on:
       - 'packages/prolly/**'
       - 'packages/records/**'
       - 'packages/sqlite-cas/**'
-      - 'tools/check-bench-regression.ts'
       - '.github/workflows/replay-performance.yml'
   push:
     branches: [main]
@@ -24,7 +23,6 @@ on:
       - 'packages/prolly/**'
       - 'packages/records/**'
       - 'packages/sqlite-cas/**'
-      - 'tools/check-bench-regression.ts'
       - '.github/workflows/replay-performance.yml'
 permissions:
   contents: read
@@ -45,7 +43,7 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm bench:check
+      # (the quality workflow runs `pnpm bench:check` on every push)
       - run: pnpm bench:kernel:check --json artifacts/kernel-bench.json
       - uses: actions/upload-artifact@v6
         if: always()

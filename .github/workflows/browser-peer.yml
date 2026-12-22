@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-15, windows-latest]
+        os: [ubuntu-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     steps:
@@ -32,7 +32,9 @@ jobs:
           node-version: 24
           cache: pnpm
       - run: pnpm install --frozen-lockfile --ignore-scripts
-      - run: pnpm exec vitest run packages/sqlite-cas packages/materializer
+      # The quality workflow runs every test on Linux and macOS
+      - if: matrix.os == 'windows-latest'
+        run: pnpm exec vitest run packages/sqlite-cas packages/materializer
       - if: matrix.os == 'ubuntu-latest'
         run: pnpm exec playwright install --with-deps chromium
       - if: matrix.os == 'ubuntu-latest'
@@ -40,14 +42,3 @@ jobs:
       - name: Check the signed admission fixture
         if: matrix.os == 'ubuntu-latest'
         run: pnpm tsx examples/admission-trace.mjs
-      - name: Package relay-only portable session archive
-        run: node tools/package-peer-session.mjs --no-native-rtc --output artifacts/session-relay
-      - uses: actions/upload-artifact@v6
-        if: always()
-        with:
-          name: portable-wasm-${{ matrix.os }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            artifacts/session-relay/*.tgz
-            artifacts/session-relay/package/provenance.json
-          if-no-files-found: warn
-          retention-days: 30

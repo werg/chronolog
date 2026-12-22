@@ -6,7 +6,6 @@ import { join } from 'node:path'
 import test from 'node:test'
 import { changedPaths, requirements } from './verify-changes.mjs'
 import { checkInventory, checkReport } from './lib/verification-report.mjs'
-import { isCoverageUpdateTimeout } from './coverage-reporter.mjs'
 
 const source = 'packages/peer-session/src/key-groups.ts'
 const evidence = 'packages/verify/src/keytree-directory.test.ts'
@@ -86,13 +85,6 @@ test('a passing total cannot hide a missing file, duplicate, skipped, empty or f
   }
   assert.throws(() => checkReport({ ...report, numPendingTestSuites: 1 }, [evidence]), /inconsistent/u)
   assert.throws(() => checkReport({ ...report, numTotalTests: 2 }, [evidence]), /inconsistent/u)
-})
-
-test('only the known coverage worker RPC timeout is exempt', () => {
-  const error = { message: '[vitest-worker]: Timeout calling "onTaskUpdate"', stack: 'node_modules/vitest/dist/chunks/rpc.a.js' }
-  assert.equal(isCoverageUpdateTimeout(error), true)
-  assert.equal(isCoverageUpdateTimeout({ ...error, message: 'rejection' }), false)
-  assert.equal(isCoverageUpdateTimeout({ ...error, stack: 'application.ts' }), false)
 })
 
 test('the inventory catches a lost file or assertion even when another suite grows', () => {
