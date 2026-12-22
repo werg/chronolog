@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.3.4] - 2026-12-22
+
+### Outer shell
+
 - **A service settles a log while it is being written to.** A log whose service signs its finality (`notaryPolicy`) turned nothing final as long as writes came closer together than `slackMs`: the quiet authority domain, whose cut bounds every other, was sealed only after a pause that long. If the authority's window was longer than another domain's, the last writes stayed open until the next write. The service now seals every domain it signs once the window behind each write has passed, also for writes of domains that others sign or order. A service that starts again on the same store signs what the last one still owed, with no write and nobody opening the log. `await LogService.nextAnchorAt(logId)` says when a host with `autoAnchor: false` should run `anchor` again.
 - **Writes turn final while more writes keep coming.** A device that signs statements for several domains sealed a quiet one only after a pause in the writes as long as its window. While writes came closer together than the authority's `slackMs`, nothing in the log turned final, on either lane, and the session tried again every few milliseconds. The same held for any domain signed with the same key as a domain with a shorter window. Now each window is sealed as it passes, and `nextAnchorDueAt` names a time only when there is something to sign then: not for a guest's write past the limits, and once more for a signer a rotation replaced. A log it held up goes on by itself once its signing devices run this version. This covers devices that sign, not a service that signs.
 
