@@ -336,7 +336,8 @@ then folds it alike. Withdrawal repairs that: `app.withdrawBy(subject, { sinceMs
 withdraws the subject's facts dated from `sinceMs`, final and provisional, at once (no finality
 wait). A sweep from `banTime - slackMs` run once the slack has passed after the ban catches every such
 fact, since no fact dated before the ban is taken after that (it is `late`). A withdrawn fact never
-happened: it does not fold when delivered again, and the service never sequences it.
+happened: it does not fold when delivered again, and the service never sequences it. A log with a domain
+whose batches name its state takes no withdrawal ([why](SOVEREIGN_DOMAINS.md#the-applications-state-in-a-batch)).
 
 ## Policies
 

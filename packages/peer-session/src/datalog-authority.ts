@@ -670,7 +670,8 @@ export type AuthorityAssertion =
   /**
    * Withdraw facts (needs `moderate`): replicas fold them as if never sent, the service stops serving
    * and keeping them, and they are never sequenced again. State they changed already is restored
-   * by an administrator's checkpoint that leaves them out (`rebase`).
+   * by an administrator's checkpoint that leaves them out (`rebase`). Refused in a log with a domain
+   * whose batches name its state (`SequencePolicy.stateBefore`), now or before.
    */
   | { readonly relation: 'withdraw'; readonly factIds: readonly string[] }
   /**
@@ -3581,6 +3582,8 @@ export type AuthorityRejection =
   /** A pinned hook of the rule set in force (`authorize` or `post`) answered anything but 1. */
   | 'AUTHORITY_HOOK_REFUSED'
   | 'AUTHORITY_SEALED'
+  /** A `withdraw` in a log with a domain whose batches name its state (`SequencePolicy.stateBefore`), now or before. */
+  | 'AUTHORITY_WITHDRAW_STATE_SIGNED'
   | 'REGISTRY_NAME_UNKNOWN'
   | 'REGISTRY_NAME_UNLISTED'
   /** A `rebind` of a topic no `bind` created. */
@@ -4814,6 +4817,8 @@ export function applyAuthorityFact(
         case 'withdraw': {
           const refused = need('moderate', PAGE, 'withdrawing facts')
           if (refused !== null) return refused
+          const signed = [...next.domainFinality].find(([, segments]) => segments.some(s => isSequencePolicy(s.verifier.policy) && s.verifier.policy.stateBefore !== undefined))
+          if (signed !== undefined) return reject('AUTHORITY_WITHDRAW_STATE_SIGNED', `the batches of ${signed[0]} name its state, and no fact leaves a state others signed: undo its effect with a new fact, or keep what needs moderation in another log`)
           for (const id of a.factIds) next.withdrawn.add(id)
           break
         }

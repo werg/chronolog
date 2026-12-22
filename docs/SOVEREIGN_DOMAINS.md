@@ -188,6 +188,14 @@ with `finalCommands(domain)` elsewhere to compute the root: the chain moves befo
 
 Replicas that certify nothing supply nothing and do not compare the root.
 
+**No fact is withdrawn in such a log.** A withdrawn fact leaves the settled state as well, so the
+roots signed before and after would belong to different states of the same facts. The authority
+therefore refuses `withdraw` (`AUTHORITY_WITHDRAW_STATE_SIGNED`) in a log where any domain's policy
+has asked for a root, for all its domains (a withdrawal names facts, not their domain), and also after
+the policy changed. What was withdrawn before stays withdrawn. Instead, undo a fact's effect with a
+new fact, as a ledger books a payment back, and `ban` its author to stop more. A domain with
+`stateBefore` belongs in a log of its own, beside the one whose posts need moderation.
+
 Two things do not combine with this lane yet. Branches and forks of such a domain are refused
 (`BRANCH_LANE_UNSUPPORTED`), because a fork base names a cut in author time. The guest limits count
 only domains in authored order, because their shared cut is in author time too.

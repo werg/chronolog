@@ -3135,7 +3135,8 @@ export class LogApplicationSession {
   /**
    * Withdraw facts (needs `admin`): they never happened. Every device folds the log again without
    * them, an administrator's device publishes a checkpoint without them at its next sync, and the
-   * service drops their bodies and never sequences them again.
+   * service drops their bodies and never sequences them again. Refused in a log with a domain whose
+   * batches name its state (`AUTHORITY_WITHDRAW_STATE_SIGNED`).
    */
   async withdraw(factIds: readonly string[]): Promise<void> {
     const ids = [...new Set(factIds)].sort()

@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import type { DomainProgram } from '@chronolog/kernel'
+import { computeFactId, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact } from './datalog-authority.js'
 import { certifyDomain, verifyFinalityCertificate } from './finality-certificate.js'
 import type { SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -80,6 +80,26 @@ async function sequencedLog(extra: { domain?: Partial<DomainOptions>; policy?: P
 }
 
 describe('a domain its sequencer orders', () => {
+  it.each(['in authored order', 'in its sequencer’s order'])('loses a withdrawn fact from its final state everywhere, %s', async order => {
+    const { clock, genesis, a, q } = await sequencedLog(order === 'in authored order' ? { domain: { finality: POLICY } } : {})
+    const x = await write(a, 'x')
+    await write(a, 'y')
+    await gossip(a, q)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    expect([finalTexts(a), live(a), live(q)]).toEqual([['x', 'y'], ['x', 'y'], ['x', 'y']])
+    expect(await a.submitAuthority([{ relation: 'withdraw', factIds: [x] }])).toMatchObject({ ok: true })
+    await gossip(a, q)
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, q)
+    await write(a, 'z')
+    await gossip(a, q)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    // One that never saw it before the withdrawal has the same state as those that did
+    const n = open(genesis, createLogIdentity(), clock)
+    await gossip(a, n)
+    await n.publishBatches()
+    expect([live(a), live(q), live(n)]).toEqual([['y', 'z'], ['y', 'z'], ['y', 'z']])
+  }, 120_000)
+
   it('folds in the certified order with the undecided tail on top, the same on every replica', async () => {
     const { clock, a, w, q } = await sequencedLog()
     const t = clock.t
@@ -346,7 +366,7 @@ describe('a domain whose batches name the application’s state', () => {
     await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
     await gossip(a, q)
     clock.t += 10
-    return { clock, genesis, facts, sequencer, store, a, q }
+    return { clock, genesis, facts, owner, sequencer, store, a, q }
   }
 
   it('names it in every batch, and in one more without facts once the last ones settled; only the sequencer has to know it', async () => {
@@ -450,6 +470,49 @@ describe('a domain whose batches name the application’s state', () => {
     const batches = a.sequenceCertificates('notes').map(c => c.batch)
     expect(finalTexts(a)).toEqual(['x', 'y'])
     for (const [i, b] of batches.entries()) if (b.ids.length === 0 && i + 1 < batches.length) expect(batches[i + 1]!.stateBefore).toEqual(b.stateBefore)
+  }, 120_000)
+
+  it('takes no fact back once batches name its state, neither under such a policy nor after it, and the same on every replica', async () => {
+    const { clock, genesis, owner, sequencer, a, q } = await withState()
+    namesState(q, 'notes')
+    const x = await write(a, 'x')
+    await write(a, 'y')
+    await gossip(a, q)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    const withdraw = [{ relation: 'withdraw', factIds: [x] }] as const
+    expect(await a.submitAuthority(withdraw)).toMatchObject({ ok: false, code: 'AUTHORITY_WITHDRAW_STATE_SIGNED' })
+    // The roots signed so far stand after the domain stops naming its state
+    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(sequencer.publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    expect(await a.submitAuthority(withdraw)).toMatchObject({ ok: false, code: 'AUTHORITY_WITHDRAW_STATE_SIGNED' })
+    // An author that does not check it itself: every replica gets the fact, and none counts it
+    const forced = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: withdraw })
+    const n = open(genesis, createLogIdentity(), clock)
+    await gossip(a, q)
+    for (const s of [a, q]) await s.ingestPeerFacts(AUTHORITY_DOMAIN, [forced])
+    await gossip(a, q, n)
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, q, n)
+    for (const s of [a, q, n]) {
+      expect(s.authority!.has(computeFactId(forced))).toBe(true)
+      expect(s.authority!.latest().registers.withdrawn.size).toBe(0)
+      expect(live(s)).toEqual(['x', 'y'])
+    }
+  }, 120_000)
+
+  it('keeps out what was withdrawn before its batches named a state', async () => {
+    const { clock, sequencer, a, q } = await sequencedLog()
+    const x = await write(a, 'x')
+    await write(a, 'y')
+    await gossip(a, q)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, q)
+    expect(await a.submitAuthority([{ relation: 'withdraw', factIds: [x] }])).toMatchObject({ ok: true })
+    clock.t += 10
+    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(sequencer.publicKeyHex, { ...TIMING, stateBefore: FORMAT })) }])).toMatchObject({ ok: true })
+    q.attachAppState('notes', () => stateOf(live(q)))
+    await gossip(a, q)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    expect(a.sequenceCertificates('notes').at(-1)!.batch.stateBefore).toEqual({ format: FORMAT, root: stateOf(['y']) })
+    expect([live(a), live(q)]).toEqual([['y'], ['y']])
   }, 120_000)
 
   it('takes no batch that leaves it out, though the sequencer signed it, and none that names one unasked', async () => {
