@@ -136,7 +136,7 @@ describe('QuickJsSandbox ctx', () => {
     }))
     expect(out).toEqual({ ok: true, state: {
       frozen: true,
-      keys: ['views', 'logId', 'topic', 'query', 'can', 'reject', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'config', 'effectId'],
+      keys: ['views', 'logId', 'topic', 'query', 'can', 'reject', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'results', 'config', 'effectId'],
       logId: 'ab'.repeat(32),
       sameTopic: true,
       topic: { v: 1 }, missing: null,

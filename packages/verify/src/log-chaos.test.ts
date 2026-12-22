@@ -1156,7 +1156,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         verify: (before, after) => {
           const b = before as AppState
           const a = after as AppState
-          return a.version >= b.version && a.counter >= b.counter && a.counter >= 0
+          return a.version >= b.version && commonVerify(before, after) === true
         },
       }
       const progV2BadVerify: DomainProgram = {

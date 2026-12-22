@@ -38,9 +38,20 @@ export function checkpointTopicPageHash(page: TopicPage): string | undefined {
  */
 export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v4'
 
+/**
+ * The format before results: the same state, its topics keeping none. It is read, never written: a
+ * log's service may have pruned the history behind such a checkpoint, which then is the only way in.
+ */
+const RESULTLESS_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v3'
+
+/** Whether this version reads a checkpoint, or a stored base, of `format`. */
+export function readsCheckpointFormat(format: unknown): boolean {
+  return format === LOG_CHECKPOINT_FORMAT || format === RESULTLESS_CHECKPOINT_FORMAT
+}
+
 /** A domain's final fold through the final cut `throughMs` (author time) and its referenced content. */
 export interface LogCheckpointHeader {
-  readonly format: typeof LOG_CHECKPOINT_FORMAT
+  readonly format: typeof LOG_CHECKPOINT_FORMAT | typeof RESULTLESS_CHECKPOINT_FORMAT
   readonly logId: string
   readonly domain: string
   readonly throughMs: number

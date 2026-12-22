@@ -15,6 +15,7 @@ import type { BootCheckpoint, DomainRecord, DomainLogGenesis, TransferredCasNode
 import {
   CHECKPOINT_TOPIC_PAGE_INLINE_BYTES,
   LOG_CHECKPOINT_FORMAT,
+  readsCheckpointFormat,
   type LogCheckpointBundle,
   checkpointBaseRecord,
   checkpointStateRoot,
@@ -273,7 +274,7 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   const { header, nodes, headerText } = decodeCheckpointBundle(bundle)
   const domain = header.domain
   named(domain)
-  if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
+  if (!readsCheckpointFormat(header.format) || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
   const claim = checkpoint.claim
   if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
   const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
@@ -340,7 +341,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         if (candidate.checkpoint?.claim?.domain === AUTHORITY_DOMAIN) {
           const { header, nodes, headerText } = decodeCheckpointBundle(candidate.bundle)
           domain = header.domain
-          if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || domain !== AUTHORITY_DOMAIN || !header.authority) {
+          if (!readsCheckpointFormat(header.format) || header.logId !== session.logId || domain !== AUTHORITY_DOMAIN || !header.authority) {
             throw new Error('CHECKPOINT_NOT_THIS_LOG')
           }
           const claim = candidate.checkpoint.claim
