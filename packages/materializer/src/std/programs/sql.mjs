@@ -389,6 +389,7 @@ export const sqlDatabaseComponent = {
           const stmt = normalizeStatement(rawStmt);
           if (!stmt) return { ok: false, code: 'sql:invalid_statement' };
           for (const tbl of extractTouchedTables(stmt.sql)) touchedSet.add(tbl);
+          /** @type {import('chronolog:sqlite').SqliteExecOptions} */
           const execOpts = mode === 'admin'
             ? { mode: 'admin' }
             : cur.allowUserDdl
@@ -563,6 +564,7 @@ export const sqlDatabaseComponent = {
       const db = openDb(cur.dbRoot);
       try {
         const res = db.query("SELECT type, name, tbl_name, sql FROM sqlite_master WHERE name NOT LIKE 'sqlite_%' ORDER BY type, name", []);
+        /** @type {Record<string, any>[]} */
         const objects = res.rows.map(r => ({ type: r[0], name: r[1], table: r[2], sql: r[3] }));
         const owners = {};
         const hasOwners = objects.some(o => o.type === 'table' && o.name === '_rls_table_owners');

@@ -60,6 +60,7 @@ import {
 
 
 
+/** @typedef {{ ok: boolean, code?: string, detail?: unknown, [field: string]: any }} Outcome */
 export const DEFAULT_GROUP = 'default';
 const PRIVATE_GROUP_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
 const DEFAULT_POLICY = { rotateOnRemove: true, minSuite: SUITE_MLKEM, paddingBucketBytes: 0, hideEnvelopeAuthor: false };
@@ -78,6 +79,7 @@ const LOCKBOX_GRANT_FORMAT = 'chronolog-lockbox-grant/v1';
  * recipients is O(1) in op bytes; the boxes are validated exactly as inline ones, and a reader
  * finds its own box by reading the root and one bucket. A missing node suspends the op
  * (MissingDependency) until it syncs.
+ * @returns {Outcome}
  */
 function readLockboxSet(ref, epoch) {
   if (typeof ref !== 'string' || !CAS_REF.test(ref)) return { ok: false, code: 'boxes_ref_invalid' };
@@ -159,6 +161,7 @@ export function groupView(raw) {
 }
 
 /** Every epoch header names its cryptographic log scope and suite explicitly. */
+/** @returns {Outcome} */
 function epochHeader(input, policy, scopeLogId) {
   if (typeof input.scopeLogId !== 'string' || !HEX32.test(input.scopeLogId)) return { ok: false, code: 'epoch_scope_invalid' };
   if (input.scopeLogId !== scopeLogId) return { ok: false, code: 'epoch_scope_mismatch' };
@@ -184,6 +187,7 @@ function readCasJson(ref, maxBytes) {
 /**
  * Read a Key-Tagged TreeKEM DAG root + leaf directory from public CAS and derive its member set.
  * The full tree (internal nodes, copath boxes) is validated by readers in @chronolog/crypto.
+ * @returns {Outcome}
  */
 function readTreeMembers(treeRef, epoch, suite) {
   const root = readCasJson(treeRef, 256 * 1024);
@@ -229,6 +233,7 @@ function readTreeMembers(treeRef, epoch, suite) {
     if (chunkRefs.size > maxLeafChunks) return { ok: false, code: 'tree_invalid' };
     const chunk = readCasJson(ref, 64 * 1024);
     if (!chunk || chunk.format !== 'chronolog-keytree-leaves/v1' || !Array.isArray(chunk.leaves) || chunk.leaves.length < 1 || chunk.leaves.length > 16) return { ok: false, code: 'tree_invalid' };
+    /** @type {any} */
     let chunkIndex;
     for (const entry of chunk.leaves) {
       if (!Array.isArray(entry) || entry.length !== 3) return { ok: false, code: 'tree_invalid' };
@@ -259,6 +264,7 @@ function readTreeMembers(treeRef, epoch, suite) {
  * `recipient(pk)`). The group's `distribution` is the kind members author by default; both kinds
  * are accepted so a concurrent rotation authored before a distribution change is never lost.
  * Returns { ok, group, epoch, suite } or { ok: false, code }.
+ * @returns {Outcome}
  */
 export function rotateGroup(group, input, options) {
   const epoch = input.epoch;
@@ -357,6 +363,7 @@ function isChainLink(link) {
 function pruneEpoch(entry, nextHolders) {
   const residualBoxes = keyedMapEntries(entry.boxes).filter(e => !nextHolders.has(e[0]));
   const residualActive = Array.isArray(entry.activeMembers) ? entry.activeMembers.filter(pk => !nextHolders.has(pk)) : [];
+  /** @type {Record<string, unknown>} */
   const out = {
     epoch: entry.epoch,
     suite: entry.suite,
@@ -379,6 +386,7 @@ function pruneEpoch(entry, nextHolders) {
  * Write-once lockboxes for `input.member` in existing flat epochs (`input.epochBoxes`).
  * `memberRecord` is the member's wrap-key record (or null when unknown); `allowReplace` lets an
  * administrator overwrite a box.
+ * @returns {Outcome}
  */
 export function grantGroup(group, input, options) {
   let epochBoxes = input.epochBoxes;

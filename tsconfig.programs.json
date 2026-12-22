@@ -1,0 +1,16 @@
+{
+  // Programs that run on the log in the QuickJS sandbox: no Node globals.
+  // A verbatim program's source text is its pinned identity; tools/compile-std-programs.mjs leaves
+  // whole-line /** @type {…} */ annotations out of it, so those are the only annotations to add there.
+  // DOM stays in lib because the TypeScript the bundled programs import needs TextEncoder and WebAssembly.
+  "extends": "./tsconfig.scripts.json",
+  "compilerOptions": {
+    "types": []
+  },
+  "include": [
+    "packages/materializer/src/std/programs/**/*.mjs",
+    "packages/materializer/src/fixtures/*.mjs",
+    "packages/peer-session/src/fixtures/*.mjs",
+    "packages/materializer/reducer-env.d.ts"
+  ]
+}

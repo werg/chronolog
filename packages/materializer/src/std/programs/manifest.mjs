@@ -5,7 +5,8 @@
  * `src/std-programs.generated.ts` (sources and granted builtins) and the exact program refs into
  * `protocol/src/std-program-refs.generated.ts`. Nothing else holds reducer source text.
  *
- * - A file with no relative imports is pinned verbatim, so its audited text is its program.
+ * - A file with no relative imports is pinned verbatim, so its audited text is its program, less
+ *   whole-line `@type` annotations for the type checker.
  * - Relative imports (`./shared/*.mjs`, dependency-free protocol/authority TypeScript such as
  *   `standard-constants.ts` or `input-schema.ts`) are bundled in: host code and every replica run
  *   the same source, never a hand-kept twin.

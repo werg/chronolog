@@ -20,7 +20,8 @@ declare module 'chronolog:crypto' {
   export function hmacSha256(keyHex: string, message: string | Uint8Array): string
   export function verifyMLDSA65(pubKeyHex: string, message: string | Uint8Array, sigHex: string): boolean
   export function verifyP256(pubKeyHex: string, message: string | Uint8Array, sigHex: string, format?: 'der' | 'compact'): boolean
-  export function canonicalJson(value: unknown, limits?: { readonly maxDepth?: number; readonly maxBytes?: number }): string
+  /** `limits`, when given, names all three bounds (at most 2 MiB, 65,536 nodes and depth 32). */
+  export function canonicalJson(value: unknown, limits?: { readonly maxDepth: number; readonly maxBytes: number; readonly maxNodes: number }): string
   export function applicationEffectId(
     request: {
       readonly logId: string
@@ -43,7 +44,11 @@ declare module 'chronolog:crypto' {
 
 declare module 'chronolog:cas' {
   export function put(bytes: string | readonly number[] | Uint8Array, links?: readonly string[]): string
-  export function get(hash: string): { readonly bytes: readonly number[]; readonly links: readonly string[] } | null
+  /**
+   * The node as JSON text, `{"bytesHex":"…","links":[…]}`: parse it before use. A node this replica
+   * does not hold interrupts the call until it is fetched.
+   */
+  export function get(hash: string): string
 }
 
 declare module 'chronolog:blob' {
@@ -56,18 +61,45 @@ declare module 'chronolog:blob' {
   export function read(ref: string, offset: number, length: number): Uint8Array
 }
 
+declare module 'chronolog:derive' {
+  export interface DeriveRequest {
+    readonly fn: string
+    readonly inputs?: unknown
+    readonly context?: unknown
+    /** Answer `{ output, reads }` with the read set. Not part of any key. */
+    readonly reads?: boolean
+  }
+  /** The derivation's output (with `reads: true`, `{ output, reads }`): the same whether this replica ran it or took a claim. */
+  export function derive(request: DeriveRequest): ReturnType<typeof JSON.parse>
+}
+
 declare module 'chronolog:wasm' {
   export function invoke(wasmHashOrRef: string, exportName: string, args?: readonly unknown[]): unknown
   export function invokeJson(wasmHashOrRef: string, exportName: string, input?: unknown): unknown
 }
 
 declare module 'chronolog:sqlite' {
+  export interface SqliteDdlGrant {
+    readonly createTable?: boolean
+    /** Table names, or null for none. */
+    readonly alterTable?: readonly string[] | null
+    readonly dropTable?: readonly string[] | null
+    readonly indexOn?: readonly string[] | null
+    readonly createView?: boolean
+    readonly dropView?: readonly string[] | null
+  }
   export interface SqliteExecOptions {
     readonly mode?: 'admin' | 'user' | 'readonly'
+    readonly ddl?: SqliteDdlGrant
   }
   export interface SqliteExecResult {
     readonly changes: number
     readonly lastInsertRowid?: number
+    /** The schema objects a `mode: 'user'` statement with `ddl` created or dropped. */
+    readonly createdTables?: readonly string[]
+    readonly createdViews?: readonly string[]
+    readonly droppedTables?: readonly string[]
+    readonly droppedViews?: readonly string[]
   }
   export interface SqliteQueryResult {
     readonly columns: readonly string[]
@@ -163,7 +195,8 @@ declare module 'chronolog:prolly' {
   export function get(root: string, key: string): string | null
   export function set(root: string, key: string, value: string): string
   export function del(root: string, key: string): string
-  export function mutate(root: string, ops: readonly ProllyStringMutation[]): string
+  /** `type: string` admits plain JavaScript literals; the host refuses any other than `set` and `delete`. */
+  export function mutate(root: string, ops: readonly (ProllyStringMutation | { readonly type: string; readonly key: string; readonly value?: string })[]): string
   export function range(root: string, options?: ProllyRangeQueryOptions): readonly ProllyStringEntry[]
   export function count(root: string): number
   export function spliceTree(root: string, spec: ProllySpliceTreeSpec): ProllySpliceTreeResult
@@ -184,6 +217,8 @@ declare module 'chronolog/reducer' {
     readonly maximum?: number
     readonly minItems?: number
     readonly maxItems?: number
+    /** Strings only. */
+    readonly pattern?: string
   }
   export interface ReducerEvent {
     readonly type: string
@@ -207,6 +242,9 @@ declare module 'chronolog/reducer' {
     readonly logId?: string
     readonly visibility?: 'public' | 'encrypted'
     readonly updateIndex?: number
+    /** Set on a write imported from another log or replayed from history. */
+    readonly importedFrom?: unknown
+    readonly historyInclusion?: unknown
   }
   export interface ReducerContext<TConfig = unknown> {
     readonly logId: string | null
@@ -264,7 +302,8 @@ declare module 'chronolog/reducer' {
   export function componentProgram(component: {
     reduce?(state: unknown, tx: ReducerTx, ctx: ReducerContext): unknown
     query?(state: unknown, input: unknown, ctx: ReducerContext): unknown
-    describe(): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: InputSchema }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: InputSchema }[] }
+    /** `input` is an `InputSchema`; typed `object` so plain JavaScript literals (`type: string`) fit. */
+    describe(): { readonly commands: readonly { readonly name: string; readonly description?: string; readonly input?: object }[]; readonly queries: readonly { readonly name: string; readonly description?: string; readonly input?: object }[] }
     onConflict?(state: unknown, tx: ReducerTx, ctx: ReducerContext, failure: unknown): unknown
   }): BuiltReducer
   export default defineReducer
@@ -286,11 +325,11 @@ declare module 'chronolog/groups' {
   export function isPrivateGroupId(id: unknown): boolean
   export function normalizePolicy(policy: unknown): Record<string, unknown>
   export function normalizeDistribution(dist: unknown): 'flat' | 'tree'
-  export function emptyGroup(options?: Record<string, unknown>): Record<string, unknown>
+  export function emptyGroup(policy?: unknown, distribution?: unknown): Record<string, unknown>
   export function groupView(group: unknown): Record<string, unknown>
-  export function rotateGroup(group: unknown, input: Record<string, unknown>, tx: unknown, ctx: unknown): unknown
-  export function grantGroup(group: unknown, input: Record<string, unknown>, tx: unknown, ctx: unknown): unknown
-  export function epochHolders(group: unknown, epoch?: number): readonly string[]
+  export function rotateGroup(group: unknown, input: Record<string, unknown>, options: Record<string, unknown>): { ok: boolean; code?: string; detail?: unknown; group?: Record<string, unknown>; epoch?: number; suite?: string }
+  export function grantGroup(group: unknown, input: Record<string, unknown>, options: Record<string, unknown>): { ok: boolean; code?: string; detail?: unknown; group?: Record<string, unknown>; skipped?: unknown[] }
+  export function epochHolders(entry: unknown): readonly string[]
   export function latestEpoch(group: unknown): number | null
   export function memberEpochs(group: unknown, member: string): readonly number[]
   export const keyGroups: BuiltReducer
@@ -310,12 +349,27 @@ declare module 'chronolog/keybox' {
   export const TREE_SUITES: readonly string[]
   export const SUITE_RANK: Readonly<Record<string, number>>
   export function isTreeSuite(suite: unknown): boolean
-  export function normalizeSuite(suite: unknown): string | null
-  export function suiteAtLeast(actual: string, minimum: string): boolean
-  export function validateBox(box: unknown, minSuite?: string): { readonly ok: boolean; readonly code?: string }
-  export function recipientHoldsSuiteKey(recipient: unknown, suite: string): boolean
-  export function validateBoxesMap(boxes: unknown, options?: Record<string, unknown>): { readonly ok: boolean; readonly code?: string }
-  export function parseHexJson(hex: string): unknown
+  /** `fallback` when `suite` is absent, null when it is unknown. */
+  export function normalizeSuite<F = undefined>(suite: unknown, fallback?: F): string | F | null
+  export function suiteAtLeast(suite: string, minSuite?: string): boolean
+  export interface Lockbox {
+    readonly suite: string
+    readonly encapsulatedKey: string
+    readonly ciphertext: string
+  }
+  export function validateBox(box: unknown, minSuite?: string):
+    | { ok: true; suite: string; box: Lockbox; code?: undefined; detail?: undefined }
+    | { ok: false; code: string; detail?: undefined; suite?: undefined; box?: undefined }
+  export function recipientHoldsSuiteKey(recipient: unknown, suite: string | undefined): boolean
+  /** `detail` names a refused recipient. */
+  export function validateBoxesMap(
+    boxes: unknown,
+    options?: { readonly minSuite?: string; readonly recipient?: (publicKey: string) => unknown },
+  ):
+    | { ok: true; boxes: Record<string, Lockbox>; code?: undefined; detail?: undefined }
+    | { ok: false; code: string; detail?: string; boxes?: undefined }
+  /** The JSON value of hex-encoded printable ASCII, or null. */
+  export function parseHexJson(bytesHex: unknown): ReturnType<typeof JSON.parse>
 }
 
 declare module 'chronolog/publications' {
@@ -332,18 +386,18 @@ declare module 'chronolog/retention' {
 
 declare module 'chronolog/rls' {
   import type { SqliteDb } from 'chronolog:sqlite'
-  export function applyRls(db: SqliteDb, policies: Readonly<Record<string, unknown>>): void
+  export function applyRls(db: SqliteDb, policies: object): void
   export function ensureTableOwners(db: SqliteDb): void
-  export function getOwnedTables(db: SqliteDb): readonly string[]
-  export function recordTableOwners(db: SqliteDb, tables: readonly string[], owner: string): void
-  export function stampRowOp(db: SqliteDb, table: string, opId: string): void
+  export function getOwnedTables(db: SqliteDb, owner: string): string[]
+  export function recordTableOwners(db: SqliteDb, createdTables: readonly string[], droppedTables: readonly string[], owner: string): void
+  export function stampRowOp(db: SqliteDb, tables: string | readonly string[], options?: { readonly updatedAt?: boolean }): void
   export function ensureConflictsTable(db: SqliteDb): void
-  export function recordConflict(db: SqliteDb, entry: Record<string, unknown>): void
+  export function recordConflict(db: SqliteDb, tx: object, failure?: { readonly code?: string; readonly detail?: unknown }): void
   export function ensureAuditTable(db: SqliteDb): void
-  export function enableAuditLog(db: SqliteDb, table: string): void
-  export function queryAuditHistory(db: SqliteDb, table: string, options?: Record<string, unknown>): unknown
-  export function sealRecipientsPolicy(options?: Record<string, unknown>): Record<string, unknown>
-  export function groupBoxPolicy(options?: Record<string, unknown>): Record<string, unknown>
+  export function enableAuditLog(db: SqliteDb, tables: string | readonly string[]): void
+  export function queryAuditHistory(db: SqliteDb, options?: { readonly limit?: number; readonly table?: string; readonly [filter: string]: unknown }): unknown
+  export function sealRecipientsPolicy(column: string, allowedSubquerySql: string, options?: { readonly allowNull?: boolean }): string
+  export function groupBoxPolicy(column: string, groupIdColumn: string, groupsTopic?: string, options?: { readonly allowNull?: boolean }): string
 }
 
 declare module 'chronolog/sql' {
@@ -459,7 +513,7 @@ declare module 'chronolog/upgrade-planner' {
 
 declare module 'chronolog/quotas' {
   import type { BuiltReducer } from 'chronolog/reducer'
-  export function consumeTokenBucket(bucket: Record<string, unknown>, nowMs: number, cost?: number, config?: Record<string, unknown>): { readonly ok: boolean; readonly bucket: Record<string, unknown>; readonly code?: string }
+  export function consumeTokenBucket(buckets: unknown, actor: string, nowMs: number, options?: { readonly capacity?: number; readonly refillPerSec?: number; readonly cost?: number; readonly maxBuckets?: number }): ReturnType<typeof JSON.parse>
   export function enforcePublicQuota(buckets: unknown, tx: unknown, ctx: unknown, config?: Record<string, unknown> & { readonly moderator?: string | null }): unknown
   export function moderateItem(hidden: unknown, itemId: string, hide: boolean, tx: unknown, ctx: unknown, reason?: string, options?: { readonly moderator?: string | null }): unknown
   export const tokenBucketQuotas: BuiltReducer

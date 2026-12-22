@@ -1,0 +1,32 @@
+{
+  // Node-side hand-written JavaScript: tools, benches, proof scripts and Node examples.
+  // strictNullChecks is on because the TypeScript sources these files import only check with it.
+  "extends": "./tsconfig.base.json",
+  "compilerOptions": {
+    "noEmit": true,
+    "allowJs": true,
+    "checkJs": true,
+    "strict": false,
+    "strictNullChecks": true,
+    "useUnknownInCatchVariables": false,
+    "noUncheckedIndexedAccess": false,
+    "exactOptionalPropertyTypes": false,
+    "allowImportingTsExtensions": true,
+    "lib": ["ES2023", "DOM", "DOM.Iterable"],
+    "types": ["node"]
+  },
+  "include": [
+    "eslint.config.mjs",
+    "bench/**/*.mjs",
+    "tools/**/*.mjs",
+    "proofs/mldsa-air/scripts/*.mjs",
+    "proofs/mldsa-air/wasm/*.mjs",
+    "examples/*.mjs",
+    "examples/playground/build.mjs",
+    "examples/playground/record.mjs",
+    "examples/playground/starter.mjs",
+    "examples/playground/playwright.config.mjs",
+    "examples/playground/reservation.spec.mjs",
+    "packages/materializer/reducer-env.d.ts"
+  ]
+}

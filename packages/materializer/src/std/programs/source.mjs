@@ -619,6 +619,7 @@ export const sourceRepo = {
         db.exec('UPDATE settings SET value = ? WHERE key = ?', [JSON.stringify(nextPolicy), 'mainApproval'], { mode: 'admin' });
         events = [{ topic: 'source.recovered', payload: review.body }];
       } else if (action === 'push' || action === 'mergeMain') {
+        /** @type {any} */
         const result = action === 'push' ? push(db, ctx, tx, input) : approvedMerge(db, ctx, tx, policy, input);
         if (!result.ok) return result;
         if (ctx.config?.releaseTopic && result.outcome === 'conflict' && ctx.topic(ctx.config.releaseTopic)?.staged?.opId === tx.opId) return { ok: false, code: 'source:release_conflict' };

@@ -678,6 +678,7 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
     vmgenid: sha256('vmgenid:' + pid + ':' + tx.opId),
     createdAtMs: nowMs,
     lastTimeMs: nowMs,
+    /** @type {string | null} */
     stateRoot: null,
   };
   rememberStep(child, tx);
@@ -1092,11 +1093,13 @@ export const procTreeComponent = {
         vmgenid: sha256('vmgenid:' + pid + ':' + tx.opId),
         createdAtMs: nowMs,
         lastTimeMs: nowMs,
+        /** @type {string | null} */
         stateRoot: null,
       };
       rememberStep(proc, tx);
       proc.stateRoot = computeProcRoot(proc);
 
+      /** @type {({ type: string, payload: Record<string, unknown> } | undefined)[]} */
       const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
       const runFirst = input.runFirstQuantum !== false;
       let ran = null;

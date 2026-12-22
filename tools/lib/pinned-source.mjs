@@ -7,6 +7,12 @@ import { fileURLToPath, URL } from 'node:url';
 export const repositoryRoot = fileURLToPath(new URL('../../', import.meta.url));
 
 /**
+ * A verbatim program without its type annotations: whole lines holding one `/** @type {…} *\/`
+ * comment are for the type checker and are not part of the pinned source.
+ */
+export const stripTypeLines = text => text.replace(/^[ \t]*\/\*\* @type \{.*\} \*\/\r?\n/gmu, '');
+
+/**
  * Bundle auditable ordinary sources into one pinned ESM module. Only `chronolog:*` builtins remain
  * imports; `chronolog/*` programs are inlined from `modules`, or with `external` stay runtime imports.
  */

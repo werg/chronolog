@@ -5,7 +5,7 @@ import { readFile, writeFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import process from 'node:process';
-import { bundlePinnedSource, sourceConstants, repositoryRoot } from './lib/pinned-source.mjs';
+import { bundlePinnedSource, sourceConstants, stripTypeLines, repositoryRoot } from './lib/pinned-source.mjs';
 import { STANDARD_PROGRAMS } from '../packages/materializer/src/std/programs/manifest.mjs';
 
 const PROGRAMS = 'packages/materializer/src/std/programs';
@@ -36,7 +36,7 @@ for (const program of STANDARD_PROGRAMS) {
   } else if (RELATIVE_IMPORT.test(text)) {
     source = await bundlePinnedSource({ entryPoint, overrides, external: true });
   } else {
-    source = text;
+    source = stripTypeLines(text);
   }
   sources.set(program.name, source);
 }

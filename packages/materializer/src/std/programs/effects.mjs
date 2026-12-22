@@ -3,7 +3,9 @@ const withDb = (state, run) => withDbRoot(state?.dbRoot, run);
 import { defineReducer } from 'chronolog/reducer';
 import { normalizeEffectProgram, normalizeEffectIntention, effectPayloadDigest } from '../../../../protocol/src/effect-values.ts';
 
+/** @type {import('chronolog/reducer').InputSchema} */
 const hash = { type: 'string', pattern: '^[0-9a-f]{64}$' };
+/** @type {import('chronolog/reducer').InputSchema} */
 const effectInput = { type: 'object', additionalProperties: false, properties: { effectId: hash }, required: ['effectId'] };
 function readRelease(db, effectId) {
   if (!db.query("SELECT name FROM sqlite_master WHERE name='effect_releases'").rows.length) return null;
@@ -19,6 +21,7 @@ export const effects = defineReducer({
         effectId: hash, payloadDigest: hash, destination: { type: 'string', minLength: 1, maxLength: 256 },
       }, required: ['effectId', 'payloadDigest', 'destination'] },
       run(state, input, tx, ctx) {
+        /** @type {any} */
         const config = normalizeEffectProgram(ctx.config);
         if (!ctx.can(config.capability)) ctx.reject('effect_capability_required', config.capability);
         if (tx.logId !== ctx.logId || tx.importedFrom || tx.historyInclusion) ctx.reject('effect_original_required');
