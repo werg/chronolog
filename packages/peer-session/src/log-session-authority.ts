@@ -131,7 +131,6 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   readonly beforeCatchUp?: (response: BootResponse) => Promise<void | { readonly installing: Promise<void> }>
 }): Promise<{
   readonly response: BootResponse
-  readonly principalProofVerified: boolean
   readonly unwrappedLockboxCount: number
 }> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
@@ -247,7 +246,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       if (intact && !page && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
       await session.pullDomain(domain, page)
     }))
-    return { response, principalProofVerified: false, unwrappedLockboxCount }
+    return { response, unwrappedLockboxCount }
 }
 export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
   | {
@@ -276,7 +275,6 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
   readonly displayName?: string
 }): Promise<{
   readonly ok: boolean
-  readonly principalProofVerified: boolean
   readonly unwrappedLockboxCount: number
   readonly reason?: string
 }> {
@@ -315,10 +313,10 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
     ...(params.lockboxes !== undefined ? { lockboxes: params.lockboxes } : {}),
   })
   if (!res.ok) {
-    return { ok: false, principalProofVerified: false, unwrappedLockboxCount: 0, reason: res.reason }
+    return { ok: false, unwrappedLockboxCount: 0, reason: res.reason }
   }
     await session.ingestEntries(AUTHORITY_DOMAIN, [res.entry]); await session.pullAuthority()
     let unwrappedLockboxCount = 0
     for (const lb of res.lockboxes) { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ }
-    return { ok: true, principalProofVerified: false, unwrappedLockboxCount }
+    return { ok: true, unwrappedLockboxCount }
 }

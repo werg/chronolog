@@ -4591,7 +4591,6 @@ export class LogSession {
     readonly beforeCatchUp?: (response: BootResponse) => Promise<void | { readonly installing: Promise<void> }>
   }): Promise<{
     readonly response: BootResponse
-    readonly principalProofVerified: boolean
     readonly unwrappedLockboxCount: number
   }> {
     return this.#whileOpen(() => bootFromHost(this.#authorityAccess, options))
@@ -4658,7 +4657,6 @@ export class LogSession {
     readonly displayName?: string
   }): Promise<{
     readonly ok: boolean
-    readonly principalProofVerified: boolean
     readonly unwrappedLockboxCount: number
     readonly reason?: string
   }> {
