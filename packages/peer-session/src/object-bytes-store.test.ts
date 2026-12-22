@@ -102,6 +102,39 @@ describe('object-bytes-store', () => {
     expect(mem.counts().putCount).toBe(0)
   })
 
+  it('reads one leaf for a scan that stops, and writes sparse inserts and scattered changes as one object', async () => {
+    clearObjectStoreCaches()
+    const mem = createMemoryBucket()
+    const prefix = 'logs/sparse/', options = { tailBytes: 0 }
+    const db = createObjectLogStore(mem.bucket, prefix, 'store', options)
+    const rows = Array.from({ length: 480 }, (_, i) => ({ key: 'a/' + String(i).padStart(3, '0'), value: new Uint8Array(1024).fill(i) }))
+    await db.putMany!(rows)
+    clearObjectStoreCaches()
+    mem.resetCounts()
+    for await (const row of createObjectLogStore(mem.bucket, prefix, 'store', options).iteratePrefix!('a/', { after: 'a/001' })) {
+      expect(row).toEqual(rows[2])
+      break
+    }
+    expect(mem.counts().getKeys.filter(key => key.includes('/index/')).length).toBeLessThanOrEqual(2)
+
+    const packs = () => [...mem.objects].filter(([key]) => key.includes('/index/'))
+    const written = async (changes: { key: string; value: Uint8Array }[]) => {
+      const before = new Set(packs().map(([key]) => key))
+      await db.putMany!(changes)
+      return packs().filter(([key]) => !before.has(key)).map(([, o]) => o.bytes.byteLength)
+    }
+    // Rows between existing ones: one small object, whatever the size of their neighbours
+    const inserted = await written(rows.filter((_, i) => i % 17 === 0).map(r => ({ key: r.key + 'x', value: Uint8Array.of(1) })))
+    expect(inserted).toHaveLength(1)
+    expect(inserted[0]).toBeLessThan(4096)
+    // New values of far apart rows: their leaves, in one object
+    const changed = await written(rows.filter((_, i) => i % 96 === 0).map(r => ({ key: r.key, value: Uint8Array.of(42) })))
+    expect(changed).toHaveLength(1)
+    expect(await db.get('a/017x')).toEqual(Uint8Array.of(1))
+    expect(await db.get('a/096')).toEqual(Uint8Array.of(42))
+    expect(await db.get('a/097')).toEqual(rows[97]!.value)
+  })
+
   it('reads what a plain map holds, through folds, lost races, reopening, sweeps and a change of tail size', async () => {
     let seed = 7
     const rnd = (n: number) => { seed = Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9 | 0; return (seed >>> 0) % n }
