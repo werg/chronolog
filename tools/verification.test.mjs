@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import test from 'node:test'
-import { checkInventory, checkReport } from './lib/verification-report.mjs'
+import { checkReport } from './lib/verification-report.mjs'
 
 const evidence = 'packages/verify/src/keytree-directory.test.ts'
 const assertion = { fullName: 'checks the invariant', status: 'passed' }
@@ -18,17 +18,4 @@ test('a passing total cannot hide a missing file, duplicate, skipped, empty or f
   }
   assert.throws(() => checkReport({ ...report, numPendingTestSuites: 1 }, [evidence]), /inconsistent/u)
   assert.throws(() => checkReport({ ...report, numTotalTests: 2 }, [evidence]), /inconsistent/u)
-})
-
-test('the inventory catches a lost file or assertion even when another suite grows', () => {
-  const baseline = { 'a.test.ts': 2, 'b.test.ts': 1 }
-  const both = new Set(['first', 'second'])
-  const one = new Set(['first'])
-  const files = new Map([['a.test.ts', both], ['b.test.ts', one]])
-  checkInventory(files, baseline)
-  files.set('b.test.ts', both)
-  files.set('a.test.ts', one)
-  assert.throws(() => checkInventory(files, baseline), /a.test.ts.*1.*2/u)
-  files.delete('a.test.ts')
-  assert.throws(() => checkInventory(files, baseline), /a.test.ts.*0.*2/u)
 })

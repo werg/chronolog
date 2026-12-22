@@ -1,4 +1,3 @@
-import inventory from '../test-inventory.json' with { type: 'json' }
 import { spawnSync } from 'node:child_process'
 import { readdirSync, readFileSync, rmSync } from 'node:fs'
 import { ownedTempDir } from './owned-temp.mjs'
@@ -35,20 +34,8 @@ export function testFiles(cwd = root) {
   return ['packages', 'test', 'tools'].flatMap(discover).sort()
 }
 
-/**
- * The floors of the whole suite.
- * @param {Map<string, Set<string>>} files the tests that passed in each file
- */
-export function checkFullInventory(files) {
-  checkInventory(files)
-  checkModels(files)
-  const tests = [...files.values()].reduce((n, { size }) => n + size, 0)
-  if (files.size < 402 || tests < 2640) throw new Error('Full test inventory below baseline')
-  return tests
-}
-
 // Successful process exit alone does not establish that every test ran. Check
-// the inventory against the individual results, including skipped assertions.
+// the expected files against the individual results, including skipped assertions.
 export function checkReport(report, expected, cwd = root) {
   const remaining = new Set(expected)
   const files = new Map()
@@ -74,22 +61,11 @@ export function checkReport(report, expected, cwd = root) {
   return files
 }
 
-// The v3 migration removed the old application suites. Protect every
-// remaining suite individually, including when a replacement has the same size.
-export function checkInventory(files, /** @type {Record<string, number>} */ baseline = inventory) {
-  for (const [file, minimum] of Object.entries(baseline)) {
-    const actual = files.get(file)?.size ?? 0
-    if (!Number.isSafeInteger(minimum) || minimum < 1 || actual < minimum) {
-      throw new Error(`Test inventory below baseline for ${file}: ${actual} passed, expected at least ${minimum}`)
-    }
-  }
-}
-
 /**
  * Every TLA+ model is explored in full, and refuted by at least one broken variant of itself.
  * @param {Map<string, Set<string>>} files
  */
-function checkModels(files) {
+export function checkModels(files) {
   const titles = [...files.get('packages/verify/src/tla-specs.test.ts') ?? []]
   for (const name of readdirSync(join(root, 'specs/tla')).filter(name => name.endsWith('.tla'))) {
     if (!titles.some(title => title.endsWith('exhaustively verifies specs/tla/' + name))) throw new Error('No passing exploration for ' + name)

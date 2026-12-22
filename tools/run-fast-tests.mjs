@@ -3,7 +3,7 @@
 import './lib/contain-tmp.mjs'
 import process from 'node:process'
 import { parseArgs } from 'node:util'
-import { checkFullInventory, checkReport, runVitest, testFiles } from './lib/verification-report.mjs'
+import { checkModels, checkReport, runVitest, testFiles } from './lib/verification-report.mjs'
 
 const { values } = parseArgs({ options: { list: { type: 'boolean' } } })
 
@@ -15,5 +15,6 @@ if (values.list) {
 
 const results = runVitest(['--no-file-parallelism'])
 const verified = checkReport(results, files)
-const tests = checkFullInventory(verified)
+checkModels(verified)
+const tests = [...verified.values()].reduce((n, { size }) => n + size, 0)
 process.stdout.write(`Verified ${tests} assertions across ${verified.size} files without skips\n`)

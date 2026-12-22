@@ -116,7 +116,7 @@ The [formal workflow](../.github/workflows/crypto-verification.yml) runs the nat
 
 The [quality workflow](../.github/workflows/ci.yml) separately runs every Vitest file, consensus engine Rust tests, packaging and benchmarks, and on pull requests the portable runtime on macOS; a release runs the tests on Linux, macOS and Windows, and publishes once Linux and Windows pass. The ordinary test run treats all unhandled errors as failures. The [browser workflow](../.github/workflows/webrtc.yml) requires all three browsers and workerd. It retains the four-phase consensus report and the WebRTC session report. CI also exercises WebKit storage, cross-platform WASM, post-quantum interoperability and, on matching paths, reproducible SQLite and sequence proof builds. The local command cannot reproduce all runner operating systems.
 
-The strict commands reject incomplete Vitest reports. Keep the [verification baselines and full inventory](../tools/lib/verification-report.mjs) in sync with new coverage. Use `pnpm test` for a focused run or `pnpm test:fast` for an ordinary serial run. The latter can run on platforms that lack some required tools. Keep the strict CI checks required in the protected branch rules.
+The strict commands reject incomplete Vitest reports. [They](../tools/lib/verification-report.mjs) fail on a missing file and on a skipped test. Use `pnpm test` for a focused run or `pnpm test:fast` for an ordinary serial run. The latter can run on platforms that lack some required tools. Keep the strict CI checks required in the protected branch rules.
 
 ### Review by variant
 
