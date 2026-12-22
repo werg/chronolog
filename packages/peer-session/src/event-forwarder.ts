@@ -7,7 +7,7 @@ export type EventForwarderSession = Pick<LogApplicationSession, 'applicationId' 
 
 /** A private durable exporter checkpoint, not an application ordering cursor or a UI draft store. */
 export interface EventForwarderCheckpoint { load(): string | undefined | Promise<string | undefined>; save(state: string): void | Promise<void> }
-export type EventDeliveryObservation = Pick<LogOperationInspection, 'stored' | 'materialized' | 'retained' | 'finalized' | 'excluded'>
+export type EventDeliveryObservation = Pick<LogOperationInspection, 'stored' | 'materialized' | 'finalized' | 'excluded'>
 export interface EventProjection { readonly name: string; readonly payload: unknown }
 export type EventDeliveryProjection<Projected extends EventProjection> = Projected & { readonly observation: EventDeliveryObservation; readonly change: 'upsert' | 'retract' }
 export interface EventForwarderOptions<Projected extends EventProjection> {
@@ -49,7 +49,7 @@ export async function forwardSessionEvents<Projected extends EventProjection>(op
   const save = async (): Promise<void> => { check(entries.size <= maxEvents * 2, 'EVENT_FORWARDER_ENTRY_LIMIT'); const state: Checkpoint<Projected> = { format: 'log-event-outbox-v1', scope, entries: Object.fromEntries([...entries].sort(compareEntryKeys)) }; await awaitOwnedTask(signal, () => checkpoint.save(serialize(state))) }
   // A peer's writes have no local authoring receipt. Observe the same fold as the event.
   const observation = (event: LogEvent, revision: LogRevision, present: boolean): EventDeliveryObservation => ({
-    stored: true, retained: [], excluded: false, finalized: present && event.final,
+    stored: true, excluded: false, finalized: present && event.final,
     materialized: present ? { opId: event.opId, revision, outcome: event.outcome === 'accepted' ? 'accepted' : 'rejected',
       rejectionCode: event.reason } : null,
   })
@@ -116,7 +116,6 @@ export async function forwardSessionEvents<Projected extends EventProjection>(op
             stored: entry.observation.stored,
             outcome: entry.observation.materialized?.outcome ?? null,
             rejectionCode: entry.observation.materialized?.rejectionCode ?? null,
-            retained: entry.observation.retained,
             finalized: entry.observation.finalized,
             excluded: entry.observation.excluded,
           },

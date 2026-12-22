@@ -499,6 +499,51 @@ describe('lazy against eager replicas', () => {
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
   }, 60_000)
 
+  it('writes a late edit again beside newer writes to other records, and never over a newer one of its own', async context => {
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const owner = createLogIdentity()
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+      { domain: 'os', isDefaultDomain: true, topics: ['notes'] },
+    ] })
+    const store = new MemoryBytesStore()
+    const app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
+    const other = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
+    context.onTestFinished(async () => { await app.close(); await other.close() })
+    await app.sync()
+    const module = `cas:sha256-${await app.cas.put(utf8(`export default { reduce(s, tx) {
+      const { id, text } = tx.payload, notes = { ...(s ?? {}) }
+      if (text === null) { if (!(id in notes)) return { ok: false, code: 'unknown_note' }; delete notes[id] } else notes[id] = text
+      return { ok: true, state: notes }
+    }, query(s) { return s ?? {} } }`), [], 'public')}`
+    expect((await app.session.bindTopic({ domain: 'os', topic: 'notes', module, initialState: {} })).ok).toBe(true)
+    await app.sync()
+    await other.sync()
+    const put = (from: LogApplicationSession, id: string, text: string | null) => from.submit({ updates: [{ topic: 'notes', command: 'put', input: { id, text } }] })
+    // Written offline, delivered after the owner's other device closed its window
+    app.setOnline(false)
+    const free = await put(app, 'free', 'late'), taken = await put(app, 'taken', 'late'), gone = await put(app, 'gone', 'late')
+    await new Promise(resolve => setTimeout(resolve, SLACK_MS + 200))
+    expect((await (await put(other, 'barrier', 'x')).finalized()).outcome).toBe('accepted')
+    // In time: other notes, then the newer text of one the late edits also wrote, and one deleted since
+    const recent = [await put(app, 'recent', 'new'), await put(app, 'taken', 'new'), await put(app, 'gone', 'new'), await put(app, 'gone', null)]
+    app.setOnline(true)
+    await app.caughtUp()
+    for (const op of recent) expect((await op.finalized()).outcome).toBe('accepted')
+    expect(await free.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await taken.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    expect(await gone.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    const notes = { barrier: 'x', free: 'late', recent: 'new', taken: 'new' }
+    expect(await app.query('notes', null)).toEqual(notes)
+    await other.caughtUp()
+    expect(await other.query('notes', null)).toEqual(notes)
+    await app.close()
+    const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
+    context.onTestFinished(() => reopened.close())
+    await reopened.caughtUp()
+    await reopened.session.requeueQuotaWrites()
+    expect(await reopened.query('notes', null)).toEqual(notes)
+  }, 60_000)
+
   it('never retries an older offline edit over a newer on-time write on the same topic', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

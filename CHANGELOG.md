@@ -10,6 +10,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### On-log modules
 
+## [0.3.1] - 2026-12-22
+
+### Outer shell
+
+- **A late edit returns beside newer edits of other records.** A write that reached the signers after its window stayed refused when this device had written anything newer to the same topic, so one slow upload during steady typing lost that edit. It is now written again unless that would undo one of the newer writes. See docs/FINALITY.md.
+
+- **`retained` is gone from operations.** Breaking. `operation.retained()`, the `retained` field of an inspection and the tools' `retained` fact always answered an empty list. Content retention receipts are unchanged.
+
+### On-log modules
+
 ## [0.3.0] - 2026-12-22
 
 ### Outer shell

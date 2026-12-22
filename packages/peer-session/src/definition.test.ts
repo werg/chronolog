@@ -62,6 +62,8 @@ describe('declarative application interfaces', () => {
       await tools.execute(request, { caller: 'one' })
       await tools.execute(request, { caller: 'one' })
       expect(session.topic('messages')).toHaveLength(2)
+      await expect(tools.execute({ kind: 'wait', operationId: 'retry', fact: 'nonsense' as never }, { caller: 'one' }))
+        .rejects.toThrow('APPLICATION_TOOL_FACT_INVALID')
       await expect(tools.execute({ kind: 'inspect', operationId: 'retry' }, { caller: 'two' })).rejects.toThrow('APPLICATION_TOOL_OPERATION_FORBIDDEN')
       let released = 0
       const failing = bindApplicationSession({

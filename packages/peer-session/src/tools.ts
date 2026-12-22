@@ -16,7 +16,7 @@ export interface ScopedToolRequest {
   readonly input?: unknown
   readonly operationId?: string
   readonly basedOn?: LogRevision
-  readonly fact?: 'stored' | 'materialized' | 'retained' | 'finalized'
+  readonly fact?: 'stored' | 'materialized' | 'finalized'
 }
 
 export interface ScopedToolContext {
@@ -98,13 +98,13 @@ export function createScopedApplicationTools(
       check(operation !== null && (await operation.inspect()).author === session.publicKeyHex, 'APPLICATION_TOOL_OPERATION_FORBIDDEN')
       if (request.kind === 'wait') {
         const fact = request.fact ?? 'materialized'
-        check(['stored', 'materialized', 'retained', 'finalized'].includes(fact), 'APPLICATION_TOOL_FACT_INVALID')
+        check(['stored', 'materialized', 'finalized'].includes(fact), 'APPLICATION_TOOL_FACT_INVALID')
         if (fact !== 'stored') {
           const signals = [session.signal]
           if (context.signal) signals.push(context.signal)
           if (context.timeoutMs !== undefined) signals.push(AbortSignal.timeout(context.timeoutMs))
           const signal = AbortSignal.any(signals)
-          await awaitOwnedTask<unknown>(signal, () => fact === 'finalized' ? operation.finalized({ signal }) : operation[fact]())
+          await awaitOwnedTask<unknown>(signal, () => fact === 'finalized' ? operation.finalized({ signal }) : operation.materialized({ signal }))
         }
       } else {
         check(request.kind === 'inspect' || request.kind === 'retry', 'APPLICATION_TOOL_KIND_INVALID')

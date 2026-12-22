@@ -376,7 +376,6 @@ export interface LogOperationInspection {
   readonly pending: 'key' | null
   /** Its outcome as folded here (provisional until finalized). */
   readonly materialized: LogMaterialized | null
-  readonly retained: readonly never[]
   /** Inside its domain's final cut and folded in the final prefix. */
   readonly finalized: boolean
   /** `accepted`: its signers accepted it but the cut has not passed it yet; `refused`: refused by the service or as late. */
@@ -398,8 +397,6 @@ export interface LogOperation {
   inspect(): Promise<LogOperationInspection>
   /** Its outcome as folded here, once folded (never waits for finality; the final outcome can differ). */
   materialized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
-  /** Retention receipts from peers (none: anchor statements, not retention, make a write final). */
-  retained(): Promise<readonly never[]>
   /** The outcome once it is final (or `rejected` with `late` or the service's code if refused). */
   finalized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
 }
@@ -2539,7 +2536,6 @@ export class LogApplicationSession {
         stored: true,
         pending: materialized === null ? 'key' : null,
         materialized,
-        retained: [],
         finalized: this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null,
         status: this.#status(record),
         excluded: false,
@@ -2553,7 +2549,6 @@ export class LogApplicationSession {
       stored: true,
       inspect: () => Promise.resolve(inspect()),
       materialized: options => this.#folded(operationId, first, options?.signal).catch(error => { throw operationError(error, operationId, 'materialized') }),
-      retained: () => Promise.resolve([]),
       finalized: options => this.#settled(operationId, first, options?.signal).catch(error => { throw operationError(error, operationId, 'finalized') }),
     }
   }

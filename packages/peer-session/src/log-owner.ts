@@ -678,7 +678,6 @@ export interface RemoteLogOperation {
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
   materialized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
-  retained(): Promise<readonly never[]>
   finalized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
 }
 
@@ -1035,7 +1034,6 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
           stored: true,
           inspect: () => call<LogOperationInspection>('operation.inspect', w.operationId).catch(error => { throw operationError(error, w.operationId, 'inspect') }),
           materialized: options => abortableCall<LogMaterialized>('operation.materialized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'materialized') }),
-          retained: () => Promise.resolve([]),
           finalized: options => abortableCall<LogMaterialized>('operation.finalized', options ?? {}, w.operationId).catch(error => { throw operationError(error, w.operationId, 'finalized') }),
         }
   const can = (capability: string, principalHex: string = first.publicKeyHex) => (grants[principalHex] ?? []).includes(capability)

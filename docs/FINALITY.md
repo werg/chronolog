@@ -125,7 +125,11 @@ the signer signs no statement that would pass its window. The next statement aft
 it, so a signer never vetoes its own write. A device's write that reached the signers after its
 window (the device was offline, or its upload was slow) is refused as `late` like any other.
 Unless it was dated at a time the caller asked for (`authorTimeMs`), the device writes it again
-in the open window, as a new fact with the same command id, at most three times. The app's outcome
+in the open window, as a new fact with the same command id, at most three times. It stays refused
+where it would undo a newer write of the same device: the session tries it on a copy of the state,
+then that device's newer writes to the topic on top, and each must be accepted and change nothing.
+So a late edit of one record returns beside newer edits of others, and never over a newer edit of
+its own. The app's outcome
 follows the new fact (`LogSession.revisedWrite`). A write refused for good reads as refused
 (`refusalOf`) and is counted as `session.ownWrite.refused:<code>`.
 

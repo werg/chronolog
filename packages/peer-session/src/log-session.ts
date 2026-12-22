@@ -109,8 +109,7 @@ import {
   foldForkBase,
   forkBaseTailDigest,
   heldForkBaseTail,
-  copyFoldHeads,
-} from './log-session-branches.js'
+  copyFoldHeads, forkStateDigest } from './log-session-branches.js'
 import {
   type LogSessionDerivationsAccess, type PreparedFold, type AttestedFold,
   ingestClaims,
@@ -126,8 +125,7 @@ import {
   type ActUntil,
   policyFor,
   sampled,
-  type DerivationModule,
-} from './log-session-derivations.js'
+  type DerivationModule, commandTopics } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
 import { type LogSessionAuthorityAccess, pullAuthorityNow, bootFromHost, selfAdmit } from './log-session-authority.js'
 import { type LogSessionRecoveryAccess, exportHistory, restoreHost } from './log-session-recovery.js'
@@ -573,6 +571,8 @@ class TaggedFacts extends Map<string, SignedFact> {
  * far off that every new date is late again ends there, the write refused for good.
  */
 const MAX_LATE_REWRITES = 3
+/** Newer writes of this device a late one is tried against (`#undoesNewer`); after more, it stays refused. */
+const MAX_LATE_CHECKS = 256
 
 /** What `bindTopic` and `bindTopics` take for each topic. */
 export interface BindTopicParams {
@@ -6358,11 +6358,12 @@ export class LogSession {
    * (`#requeueNow`): refused as late (not dated before the log's genesis), dated by the clock (not
    * at a time asked for), not written again yet, and written again fewer than `MAX_LATE_REWRITES`
    * times. A write that took longer than its window to reach a signer (a device offline, or loaded)
-   * is the user's still: it goes into the open window.
+   * is the user's still: it goes into the open window, unless it would undo a newer write of this
+   * device (`#undoesNewer`, asked before it is written).
    */
   #lateRewritable(domain: string, factId: string): boolean {
     const origin = this.#origins.get(factId)
-    if (origin == null || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
+    if (origin == null || this.#superseded.has(factId) || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
     if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused') return false
     const facts = this.#knownFacts.get(domain)
     const fact = facts?.get(factId)
@@ -6374,20 +6375,65 @@ export class LogSession {
     if (this.revisedWrite(factId) !== undefined) return false
     const command = fact.commandId ?? factId
     let rewrites = 0
-    const topics = new Set(fact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : []))
-    for (const [id, f] of facts) {
-      if (id === factId) continue
-      if ((f.commandId ?? id) === command) {
-        if (bytesToHex(f.author) === me) rewrites++
-        continue
-      }
-      // Never move a refused edit past a newer live edit from this device.
-      // Other devices can share the identity, so author equality alone is insufficient.
-      const later = this.#origins.get(id)
-      if (later == null || later <= origin || this.#refusedWrites.has(id) || this.#decisions.get(domain)?.decisions.get(id) === 'refused') continue
-      if (f.parts.some(p => p.kind === 'command' && topics.has(p.topic))) return false
-    }
+    for (const [id, f] of facts) if (id !== factId && (f.commandId ?? id) === command && bytesToHex(f.author) === me) rewrites++
     return rewrites < MAX_LATE_REWRITES
+  }
+
+  /** Late writes of this device that stay refused: written again, each would undo a newer write of it. */
+  readonly #superseded = new Set<string>()
+
+  /**
+   * This device's live writes after its write `factId` on a topic that one writes, in log order.
+   * Other devices can share the identity, so author equality alone is insufficient.
+   */
+  #newerOwnWrites(domain: string, factId: string): LogRow[] {
+    const facts = this.#knownFacts.get(domain)
+    const fact = facts?.get(factId), origin = this.#origins.get(factId)
+    if (facts === undefined || fact === undefined || origin == null) return []
+    const topics = new Set(commandTopics(fact)), command = fact.commandId ?? factId
+    const newer: LogRow[] = []
+    for (const [id, f] of facts) {
+      const later = this.#origins.get(id)
+      if (id === factId || (f.commandId ?? id) === command || later == null || later <= origin) continue
+      if (this.#refusedWrites.has(id) || this.#decisions.get(domain)?.decisions.get(id) === 'refused') continue
+      if (commandTopics(f).some(t => topics.has(t))) newer.push({ id, fact: f, t: f.authorTime ?? 0 })
+    }
+    return newer.sort(compareAuthored)
+  }
+
+  /**
+   * Whether the late write `factId`, written again now, would undo one of `newer` (this device's
+   * writes after it). Topics are opaque, so it is tried on a copy of the state: the late write, then
+   * each newer one again. Where each of those is still accepted and changes nothing, what it did
+   * stands beside the late write (two notes of one topic); a second value of the same record, an
+   * append, a removed record or an assumed last write shows as a change or a refusal, and the late
+   * write stays refused. Null: the state it would be tried on is not folded yet.
+   */
+  async #undoesNewer(domain: string, factId: string, newer: readonly LogRow[]): Promise<boolean | null> {
+    if (newer.length === 0) return false
+    const fact = this.#knownFacts.get(domain)?.get(factId), live = this.#engines.get(domain)
+    if (fact === undefined || live === undefined || newer.length > MAX_LATE_CHECKS) return true
+    const engine = live.trial()
+    const tryOn = async (f: SignedFact): Promise<boolean> => {
+      const outcomes = await this.#fold(engine, [{
+        fact: f, authorityPosition: Number.MAX_SAFE_INTEGER, authority: this.#makeAuthorityOracle(), timeMs: f.authorTime ?? 0,
+      }])
+      return outcomes.length > 0 && outcomes.every(o => o.status === 'accepted')
+    }
+    try {
+      await this.#syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
+      // Refused by its own program it changes nothing: written again, it says why
+      if (!await tryOn(fact)) return false
+      const states = [...engine.topics].map(topic => [topic, engine.getTopicState(topic)] as const)
+      for (const { fact: f } of newer) if (!await tryOn(f)) return true
+      return states.some(([topic, state]) => {
+        const now = engine.getTopicState(topic)
+        return now !== state && forkStateDigest(now) !== forkStateDigest(state)
+      })
+    } catch (error) {
+      if (error instanceof FoldInterruptedError && error.reason === 'fact-unfinished') return null
+      return true
+    }
   }
 
   /**
@@ -6490,13 +6536,20 @@ export class LogSession {
     // Refused as late, dated by the clock: written again now, in the open window
     const late = new Map([...this.#ownUndecided.keys()].flatMap(d => this.#sweepOwnWrites(d)).map(w => [w.id, w] as const))
     for (const [id, w] of late) todo.set(id, { domain: w.domain, fact: w.fact })
-    let written = 0
+    let written = 0, waiting = false
+    const superseded = new Set<string>()
     // A restart enumerates stored facts by hash. Preserve the fold's original
     // order when assigning fresh times, or an older edit can overwrite a later one.
     const retries = Array.from(todo, ([id, { domain, fact }]) => ({ id, domain, fact, t: this.#origins.get(id) ?? fact.authorTime ?? 0 }))
     retries.sort(compareAuthored)
     for (const { id, domain, fact } of retries) {
       if (late.has(id)) {
+        if (!this.#lateRewritable(domain, id)) continue
+        const newer = this.#newerOwnWrites(domain, id)
+        const undoes = await this.#undoesNewer(domain, id, newer)
+        // Another write of this device came meanwhile, or what it rests on is still folding: again shortly
+        if (undoes === null || this.#newerOwnWrites(domain, id).length !== newer.length) { waiting = true; continue }
+        if (undoes) { this.#superseded.add(id); superseded.add(domain); continue }
         if (!this.#lateRewritable(domain, id)) continue
         const { signature: _signature, nonce: _nonce, content: _content, epoch: _epoch, ...rest } = fact
         const authorTime = this.#authorNow(domain)
@@ -6549,7 +6602,11 @@ export class LogSession {
       written++
     }
     if (this.#quotaBounced.size > 0) setTimeout(() => this.#scheduleRequeue(), 50)
+    else if (waiting) setTimeout(() => this.#scheduleRequeue(), 250)
+    // Refused for good now: counted, and its outcome reads as refused
+    for (const domain of superseded) this.#sweepOwnWrites(domain)
     if (written > 0) this.#notifyChange([...new Set([...todo.values()].map(v => v.domain))])
+    else if (superseded.size > 0) this.#notifyChange([...superseded])
     return written
   }
 
