@@ -19,6 +19,12 @@
  * A member that is still deciding asks its peers, now and then, for the messages it lacks (`want`)
  * and names those it holds. Peers pass on original signed messages, whoever wrote them, so it is
  * enough that some honest member got each one.
+ *
+ * ## The application's state
+ * Under a policy with `stateBefore` a batch names the application's state before it. A member takes the
+ * value for its own batches from its host (`SequenceCommitteeHost.appState`) and votes for a peer's
+ * batch only when that names the same one: another value is an invalid batch, shown in the status. A
+ * member that does not know its own state yet waits, as for a missing fact, and proposes nothing.
  */
 import { assertKnownOptions, base64ToBytes, bytesToBase64, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
@@ -28,7 +34,7 @@ import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journ
 import type { BytesStore } from '@chronolog/records'
 import { ByteReader, ByteWriter } from './finality-call.js'
 import {
-  bftVoteMessage, certificateProblem, encodeQuorumProof, sequenceBatchDigest, sequenceCommitteeId, sequenceId, sequenceMembers, sequenceQuorum,
+  maxLeadOf, bftVoteMessage, certificateProblem, encodeQuorumProof, sequenceBatchDigest, sequenceCommitteeId, sequenceId, sequenceMembers, sequenceQuorum,
   type MemberSignature, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequenceMember, type SequencePolicy,
 } from './settled-sequence.js'
 
@@ -49,9 +55,14 @@ export interface MemberEquivocation {
 export interface SequenceCommitteeHost {
   /** Where the chain this device settled stands. */
   chain(): SequenceChain
-  /** The batch to propose over `chain`, or null while there is nothing to settle. Members with nothing to settle stay quiet. */
+  /** The batch to propose over `chain` (the driver adds the application's state), or null while there is nothing to settle. Members with nothing to settle stay quiet. */
   propose(chain: SequenceChain): SequenceBatch | null | Promise<SequenceBatch | null>
-  /** Judge a peer's batch over `chain`. Its height, `prev`, times and form are checked already. */
+  /**
+   * The application's state over everything final at `chain`, or null while this device does not know
+   * it. One value for one chain head, for good. Asked only under a policy with `stateBefore`.
+   */
+  appState?(chain: SequenceChain, format: string): string | null
+  /** Judge a peer's batch over `chain`. Its height, `prev`, times, form and application state are checked already. */
   validate(batch: SequenceBatch, chain: SequenceChain): BatchVerdict | Promise<BatchVerdict>
   /** A height is decided: keep the certificate, publish it, settle it and `poke`. May be called again after a restart. */
   decided(certificate: SequenceCertificate): void | Promise<void>
@@ -104,12 +115,24 @@ export interface SequenceCommitteeOptions {
 const OPTIONS = optionKeys<SequenceCommitteeOptions>()(['logId', 'domain', 'policy', 'epoch', 'signer', 'engine', 'store', 'owner', 'create', 'host', 'clock', 'timing'])
 const TIMING = optionKeys<CommitteeTiming>()(['proposeMs', 'voteMs', 'roundMs', 'wantMs', 'tickMs'])
 
+/** A batch this member gave no vote, because it names another application state than this device's. */
+export interface AppStateMismatch {
+  readonly height: number
+  readonly own: string
+  readonly proposed: string
+}
+
 export interface SequenceCommitteeStatus {
   readonly height: number
   /** `idle`: nothing to settle. `behind`: this member left the height already and waits for its certificate. */
   readonly phase: 'idle' | 'deciding' | 'decided' | 'behind' | 'exhausted' | 'failed' | 'closed'
   readonly round: number | null
   readonly error: string | null
+  /**
+   * Null under a policy without `stateBefore`. `known`: this device knows its state at the chain's head;
+   * until it does it neither proposes nor votes. `mismatch`: the last one seen since the driver opened.
+   */
+  readonly appState: { readonly known: boolean; readonly mismatch: AppStateMismatch | null } | null
 }
 
 type MessageKind = 'proposal' | 'prevote' | 'precommit'
@@ -162,10 +185,7 @@ const placeOf = (m: Pick<Signed, 'kind' | 'round' | 'member'>): string => `${m.r
 function encodeMessage(committee: string, m: Signed): Uint8Array {
   const w = new ByteWriter().u8(FRAME[m.kind]).id(committee).u64(m.height).u32(m.round).u32(m.member).raw(m.signature)
   if (m.kind !== 'proposal') return (m.digest === null ? w.u8(0) : w.u8(1).id(m.digest)).done()
-  const b = m.batch!
-  w.u32(m.pol + 1).id(b.prev).time(b.atMs).time(b.authorityMs).u32(b.ids.length)
-  for (const id of b.ids) w.id(id)
-  return w.done()
+  return writeBatch(w.u32(m.pol + 1), m.batch!).done()
 }
 
 interface Want { readonly height: number; readonly round: number; readonly held: ReadonlySet<string> }
@@ -186,6 +206,20 @@ function readRound(r: ByteReader): number {
   const n = r.u32()
   if (n > MAX_ROUND) throw new Error('COMMITTEE_FRAME_INVALID: round')
   return n
+}
+
+/** A batch in a frame, whose head states the height. */
+export function writeBatch(w: ByteWriter, b: SequenceBatch): ByteWriter {
+  w.id(b.prev).time(b.atMs).time(b.authorityMs).u32(b.ids.length)
+  for (const id of b.ids) w.id(id)
+  return b.stateBefore === undefined ? w.u8(0) : w.u8(1).bytes(utf8(b.stateBefore.format)).id(b.stateBefore.root)
+}
+export function readBatch(r: ByteReader, height: number): SequenceBatch {
+  const prev = r.id(), atMs = r.time(), authorityMs = r.time()
+  const ids = Array.from({ length: r.count(32) }, () => r.id())
+  const flag = r.u8()
+  if (flag > 1) throw new Error('COMMITTEE_FRAME_INVALID: batch')
+  return { height, prev, atMs, authorityMs, ids, ...(flag === 1 ? { stateBefore: { format: new TextDecoder().decode(r.bytes()), root: r.id() } } : {}) }
 }
 
 /** Decode a frame of `committee` (its signature unchecked), or throw. */
@@ -216,10 +250,8 @@ function decodeFrame(bytes: Uint8Array, committee: string, members: number, logI
     r.done()
     return { kind, height, round, member, digest, pol: -1, batch: null, signature }
   }
-  const pol = readRound(r) - 1, prev = r.id(), atMs = r.time(), authorityMs = r.time()
-  const ids = Array.from({ length: r.count(32) }, () => r.id())
+  const pol = readRound(r) - 1, batch = readBatch(r, height)
   r.done()
-  const batch: SequenceBatch = { height, prev, atMs, authorityMs, ids }
   if (pol >= round || certificateProblem({ v: 1, logId, domain, batch, proof: new Uint8Array() }) !== null) throw new Error('COMMITTEE_FRAME_INVALID: batch')
   return { kind, height, round, member, digest: sequenceBatchDigest(logId, domain, batch), pol, batch, signature }
 }
@@ -301,13 +333,65 @@ export async function enterHeight(journal: ProtocolStepJournal, committee: strin
   return height
 }
 
-/** What a member makes of a batch over `chain`: its place, form and time here, the rest by the host. */
-export async function batchVerdict(options: SequenceCommitteeOptions, now: number, chain: SequenceChain, batch: SequenceBatch): Promise<BatchVerdict> {
-  if (batch.height !== chain.height + 1 || batch.prev !== chain.head || batch.atMs < chain.atMs || batch.authorityMs < chain.authorityMs) return 'invalid'
+/** The application's state here at `chain`; null while it is not known. */
+export function ownAppState({ host, policy }: SequenceCommitteeOptions, chain: SequenceChain): string | null {
+  return policy.stateBefore === undefined ? null : host.appState?.(chain, policy.stateBefore) ?? null
+}
+
+/** What `batch` over `chain` names where this member knows another state; null while they agree or it knows none. */
+export function otherAppState(options: SequenceCommitteeOptions, chain: SequenceChain, batch: SequenceBatch): AppStateMismatch | null {
+  const own = batch.stateBefore === undefined ? null : ownAppState(options, chain)
+  return own === null || own === batch.stateBefore!.root ? null : { height: batch.height, own, proposed: batch.stateBefore!.root }
+}
+
+/** This member's own batch over `chain`: null with nothing to settle, `app-state` while it does not know the state to name. */
+export async function ownBatch(options: SequenceCommitteeOptions, chain: SequenceChain): Promise<SequenceBatch | 'app-state' | null> {
+  const batch = await options.host.propose(chain)
+  const format = options.policy.stateBefore
+  if (batch === null || format === undefined) return batch
+  const root = ownAppState(options, chain)
+  return root === null ? 'app-state' : { ...batch, stateBefore: { format, root } }
+}
+
+/**
+ * How long until this member may begin the height after `chain` by itself; null with nothing to
+ * settle. A batch's time is past the last one's, and no honest member dates one ahead of its clock.
+ */
+export async function beginsIn(options: SequenceCommitteeOptions, now: number, retryMs: number, chain: SequenceChain): Promise<number | null> {
+  const due = chain.atMs + Math.max(1, options.policy.intervalMs) - now
+  if (due > 0) return due
+  const batch = await ownBatch(options, chain)
+  // The host may say sooner that it knows the state
+  return batch === null ? null : batch === 'app-state' ? retryMs : 0
+}
+
+/** What `batchVerdict` found on the way. */
+export interface VerdictNotes {
+  mismatch(m: AppStateMismatch): void
+  /** The batch waits for this member's clock alone, for `ms` more. */
+  early?(ms: number): void
+}
+
+/** What a member makes of a batch over `chain`: its place, form, time and application state here, the rest by the host. */
+export async function batchVerdict(options: SequenceCommitteeOptions, now: number, chain: SequenceChain, batch: SequenceBatch, seen: VerdictNotes): Promise<BatchVerdict> {
+  if (batch.height !== chain.height + 1 || batch.prev !== chain.head || batch.atMs <= chain.atMs || batch.authorityMs < chain.authorityMs) return 'invalid'
   if (certificateProblem({ v: 1, logId: options.logId, domain: options.domain, batch, proof: new Uint8Array() }) !== null) return 'invalid'
-  // A proposer's clock may run ahead of this one by the policy's skew; its batch waits for the rest
-  if (batch.atMs > now + options.policy.maxFutureSkewMs) return 'wait'
+  if (batch.stateBefore?.format !== options.policy.stateBefore) return 'invalid'
+  // A proposer's clock may run ahead of this one, or it lies: the batch waits for the rest, and is not
+  // given up, so a clock that is far behind delays its member's votes and loses none
+  const early = batch.atMs - now - maxLeadOf(options.policy)
+  if (early > 0) { seen.early?.(early); return 'wait' }
+  if (batch.stateBefore !== undefined) {
+    // Not known yet is no mismatch: `invalid` could give up a batch this member would certify in a moment
+    if (ownAppState(options, chain) === null) return 'wait'
+    const other = otherAppState(options, chain, batch)
+    if (other !== null) { seen.mismatch(other); return 'invalid' }
+  }
   return await options.host.validate(batch, chain)
+}
+
+export function appStateStatus(options: SequenceCommitteeOptions, mismatch: AppStateMismatch | null): SequenceCommitteeStatus['appState'] {
+  return options.policy.stateBefore !== undefined ? { known: ownAppState(options, options.host.chain()) !== null, mismatch } : null
 }
 
 /** One member of a `bft-qc` committee, for one domain under one binding. A new binding takes a new driver. */
@@ -332,12 +416,14 @@ export class SequenceCommittee {
   readonly #accused = new Set<string>()
   readonly #answered = new Map<unknown, number>()
   #wantTimer: (() => void) | null = null
+  #earlyTimer: (() => void) | null = null
   #startTimer: (() => void) | null = null
   #queue: Promise<void> = Promise.resolve()
   #frames = 0
   #poked = false
   #closed = false
   #error: string | null = null
+  #mismatch: AppStateMismatch | null = null
 
   private constructor(options: SequenceCommitteeOptions, journal: ProtocolStepJournal, floor: number) {
     const members = sequenceMembers(options.policy)
@@ -368,7 +454,7 @@ export class SequenceCommittee {
     const phase = this.#closed ? (this.#error === null ? 'closed' : 'failed')
       : this.#behind ? 'behind'
       : d === null ? 'idle' : d.certificate !== null ? 'decided' : d.exhausted ? 'exhausted' : 'deciding'
-    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.state.round ?? null, error: this.#error }
+    return { height: d?.height ?? this.#host.chain().height + 1, phase, round: d?.state.round ?? null, error: this.#error, appState: appStateStatus(this.#options, this.#mismatch) }
   }
 
   /** Look again: the chain moved, facts or authority cuts arrived, or there is something to settle. */
@@ -421,6 +507,8 @@ export class SequenceCommittee {
     this.#deciding = null
     this.#wantTimer?.()
     this.#wantTimer = null
+    this.#earlyTimer?.()
+    this.#earlyTimer = null
     if (d === null) return
     for (const cancel of d.timers.values()) cancel()
     d.controller.close()
@@ -437,12 +525,12 @@ export class SequenceCommittee {
     if (this.#deciding === null) {
       const joined = this.#floor === height && await this.#journal.get(`${this.#committee}/${height}/core`) !== null
       if (!joined && this.#early.size === 0) {
-        const due = chain.atMs + this.#options.policy.intervalMs - this.#clock.now()
-        if (due > 0) {
-          this.#startTimer ??= this.#clock.after(due, () => { this.#startTimer = null; this.poke() })
+        const wait = await beginsIn(this.#options, this.#clock.now(), this.#timing.wantMs, chain)
+        if (wait === null) return
+        if (wait > 0) {
+          this.#startTimer ??= this.#clock.after(wait, () => { this.#startTimer = null; this.poke() })
           return
         }
-        if (await this.#host.propose(chain) === null) return
       }
       await this.#join(chain)
     }
@@ -647,9 +735,9 @@ export class SequenceCommittee {
   }
 
   async #propose(d: Deciding, round: number): Promise<void> {
-    const batch = await this.#host.propose(d.chain)
-    // Nothing to propose: the round times out
-    if (batch === null || this.#deciding !== d || await this.#verdict(d, batch) !== 'valid') return
+    const batch = await ownBatch(this.#options, d.chain)
+    // Nothing to propose, or not yet: the round times out
+    if (batch === null || batch === 'app-state' || this.#deciding !== d || await this.#verdict(d, batch) !== 'valid') return
     const digest = sequenceBatchDigest(this.#options.logId, this.#options.domain, batch)
     await this.#saveBatch(d, digest, batch)
     d.inputs.push({ method: 'propose', params: { round, value: { id: digest } } })
@@ -696,7 +784,20 @@ export class SequenceCommittee {
   }
 
   async #verdict(d: Deciding, batch: SequenceBatch): Promise<BatchVerdict> {
-    return await batchVerdict(this.#options, this.#clock.now(), d.chain, batch)
+    return await batchVerdict(this.#options, this.#clock.now(), d.chain, batch, { mismatch: m => { this.#mismatch = m }, early: ms => { this.#wake(d, ms) } })
+  }
+
+  /** Vote as soon as a batch's time comes: the round may not last until the next `want`. A later one waits for that. */
+  #wake(d: Deciding, ms: number): void {
+    if (ms >= this.#timing.wantMs || this.#earlyTimer !== null) return
+    this.#earlyTimer = this.#clock.after(ms, () => {
+      this.#earlyTimer = null
+      this.#enqueue(async () => {
+        if (this.#deciding !== d || d.certificate !== null) return
+        this.#retry(d)
+        await this.#run(d)
+      })
+    })
   }
 
   /** What the engine needs done before it goes on. */

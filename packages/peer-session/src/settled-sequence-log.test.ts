@@ -30,6 +30,11 @@ const POLICY = { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 } 
 const WINDOW = 1_000
 const TIMING = { windowMs: WINDOW, intervalMs: 0 } as const
 
+const FORMAT = 'test/list/v1'
+const stateOf = (list: unknown, format = FORMAT) => bytesToHex(sha256Sync(utf8(JSON.stringify(format === FORMAT ? list : [format, list]))))
+/** What a host does for a domain whose batches name its state: here the hash of the final list. */
+const namesState = (s: LogSession, domain: string) => s.attachAppState(domain, (_at, format) => stateOf(finalTexts(s, domain), format))
+
 type Identity = ReturnType<typeof createLogIdentity>
 interface Clock { t: number }
 
@@ -131,6 +136,22 @@ describe('a domain its sequencer orders', () => {
       expect(s.factStatus('notes', held)).toBe('refused')
       expect(live(s)).toEqual(['x'])
     }
+  }, 120_000)
+
+  it('decides a fact dated at the very edge of the window the last batch left: no later batch can take it, one refuses it', async () => {
+    const { clock, a, w, q } = await sequencedLog()
+    clock.t += WINDOW
+    await write(a, 'x')
+    await gossip(a, w, q)
+    await settle(clock, SLACK + 10, a, w, q)
+    const { atMs, height } = q.finality('notes').sequence!
+    const edge = await write(w, 'edge', atMs! - WINDOW)
+    await gossip(a, w, q)
+    expect(q.factStatus('notes', edge)).toBe('provisional')
+    await settle(clock, 5, a, w, q)
+    for (const s of [a, w, q]) expect([s.factStatus('notes', edge), s.finality('notes').sequence!.height]).toEqual(['refused', height + 1])
+    await settle(clock, 5, a, w, q)
+    expect(q.finality('notes').sequence!.height).toBe(height + 1)
   }, 120_000)
 
   it('waits for a fact it does not hold instead of deciding without it', async () => {
@@ -253,9 +274,194 @@ describe('a domain its sequencer orders', () => {
       authorityStatements: a.anchorStatements(AUTHORITY_DOMAIN), statements: [], certificates: a.sequenceCertificates('notes'),
     })
     const { height, head } = a.finality('notes').sequence!
-    expect(await verifyFinalityCertificate(made.certificate, cas)).toMatchObject({ cut: { lane: 'settled-sequence', height, head }, order: [first, second] })
+    const { atMs, authorityMs } = a.sequenceCertificates('notes').at(-1)!.batch
+    const cut = { lane: 'settled-sequence', height, head, atMs, authorityMs } as const
+    expect(await verifyFinalityCertificate(made.certificate, cas)).toMatchObject({ cut, order: [first, second] })
     await expect(verifyFinalityCertificate({ ...made.certificate, evidence: made.certificate.evidence.slice(0, -1) }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-not-reached')
-    await expect(verifyFinalityCertificate({ ...made.certificate, cut: { lane: 'settled-sequence', height, head: '0'.repeat(64) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-not-reached')
+    await expect(verifyFinalityCertificate({ ...made.certificate, cut: { ...cut, head: '0'.repeat(64) } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-not-reached')
+    // Its times are the last batch's, not what whoever made the certificate says
+    for (const other of [{ atMs: atMs + 1 }, { authorityMs: authorityMs - 1 }]) await expect(verifyFinalityCertificate({ ...made.certificate, cut: { ...cut, ...other } }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:cut-times')
+    const { atMs: _, ...bare } = cut
+    await expect(verifyFinalityCertificate({ ...made.certificate, cut: bare as typeof cut }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+  }, 120_000)
+})
+
+describe('a certificate over changes of the certifying key', () => {
+  it('carries each change, certified by the key before it, and stands offline; no key certifies past its time', async () => {
+    const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
+    const second = createLogIdentity(), third = createLogIdentity()
+    const n = open(genesis, second, clock), o = open(genesis, third, clock), all = [a, w, q, n, o]
+    const x = await write(a, 'x')
+    await gossip(...all)
+    await settle(clock, SLACK + 10, ...all)
+    clock.t += 10
+    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(second.publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, ...all)
+    const y = await write(w, 'y')
+    await gossip(...all)
+    await settle(clock, SLACK + 10, ...all)
+    // The second key is gone: governance names the height the third goes on from
+    const { height, head } = a.finality('notes').sequence!
+    clock.t += 10
+    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(third.publicKeyHex, { ...TIMING, start: { height, head } })) }])).toMatchObject({ ok: true })
+    const rest = [a, w, q, o]
+    await gossip(...rest)
+    const z = await write(w, 'z')
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, ...rest)
+    expect(finalTexts(a)).toEqual(['x', 'y', 'z'])
+
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const input = {
+      genesis, domain: 'notes', authorityFacts: a.heldFacts(AUTHORITY_DOMAIN)!, facts: a.heldFacts('notes')!,
+      authorityStatements: a.anchorStatements(AUTHORITY_DOMAIN), statements: [], certificates: a.sequenceCertificates('notes'),
+    }
+    const { certificate } = await certifyDomain(cas, input)
+    const last = input.certificates.at(-1)!.batch
+    expect(certificate.segments.map(s => (s.binding as { policy: SequencePolicy }).policy.members[0])).toEqual([sequencer, second, third].map(i => i.publicKeyHex))
+    expect(certificate.segments[0]!.from).toBeNull()
+    expect(await verifyFinalityCertificate(certificate, cas)).toMatchObject({ cut: { height: last.height, atMs: last.atMs, authorityMs: last.authorityMs }, order: [x, y, z] })
+
+    // What it says of the bindings is checked against the authority facts: no change can be left out, moved or altered
+    const [one, two, three] = certificate.segments
+    for (const segments of [[one!], [one!, three!], [one!, { ...two!, from: two!.from! + 1 }, three!], [one!, two!, { ...three!, binding: two!.binding }], [{ ...one!, binding: two!.binding }, two!, three!]]) {
+      await expect(verifyFinalityCertificate({ ...certificate, segments }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+    }
+    await expect(verifyFinalityCertificate({ ...certificate, segments: [{ ...one!, authority: one!.authority.slice(1) }, two!, three!] }, cas)).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+
+    // The first key signs on after its time, over the same history: nobody can certify with that
+    const forged = signSequencerCertificate(sequencer, genesis.logId, 'notes', { ...last, ids: [] })
+    await expect(certifyDomain(cas, { ...input, certificates: [...input.certificates.slice(0, -1), forged] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID')
+  }, 180_000)
+})
+
+describe('a domain whose batches name the application’s state', () => {
+  const withState = async () => {
+    const clock = { t: 1_000_000 }, owner = createLogIdentity(), sequencer = createLogIdentity(), store = new MemoryBytesStore()
+    const { genesis, facts } = buildLogGenesis({
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
+      domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, { ...TIMING, stateBefore: FORMAT }) }],
+      initialAuthority: [...admitAs(sequencer.publicKeyHex, 'reader')],
+    })
+    const a = open(genesis, owner, clock), q = open(genesis, sequencer, clock, { store })
+    await a.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await gossip(a, q)
+    clock.t += 10
+    return { clock, genesis, facts, sequencer, store, a, q }
+  }
+
+  it('names it in every batch, and in one more without facts once the last ones settled; only the sequencer has to know it', async () => {
+    const { clock, a, q } = await withState()
+    await write(a, 'x')
+    await gossip(a, q)
+    await settle(clock, SLACK + 10, a, q)
+    // Not told the state: it orders nothing, and says why. Others wait for a certificate, as ever.
+    expect(q.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'app-state' } })
+    expect(a.finality('notes').sequence).toMatchObject({ height: 0, waiting: { kind: 'certificate' } })
+    expect(q.sequenceHost('notes').dueAt()).not.toBeNull()
+    const host = namesState(q, 'notes')
+    expect(() => namesState(q, 'notes')).toThrow('APP_STATE_ATTACHED')
+    for (let i = 0; i < 4; i++) await settle(clock, 10, a, q)
+    const batches = () => a.sequenceCertificates('notes').map(c => [c.batch.ids.length, c.batch.stateBefore!.root])
+    // Then it stops: an empty batch changes no state
+    expect(batches()).toEqual([[1, stateOf([])], [0, stateOf(['x'])]])
+    expect(q.finality('notes').sequence!.waiting).toEqual({ kind: 'certificate' })
+    await write(a, 'y')
+    await gossip(a, q)
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, q)
+    expect(batches().slice(2)).toEqual([[1, stateOf(['x'])], [0, stateOf(['x', 'y'])]])
+    host.detach()
+    expect(q.finality('notes').sequence!.waiting).toEqual({ kind: 'app-state' })
+  }, 120_000)
+
+  it('goes on after a reopen, once the state is known again', async () => {
+    const { clock, genesis, sequencer, store, a, q } = await withState()
+    namesState(q, 'notes')
+    await write(a, 'x')
+    await gossip(a, q)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, q)
+    await q.flush()
+    await q.close()
+    const again = await LogSession.open(options(genesis, sequencer, clock, { store }))
+    await write(a, 'y')
+    await gossip(a, again)
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, again)
+    expect(finalTexts(a)).toEqual(['x'])
+    expect(again.finality('notes').sequence!.waiting).toEqual({ kind: 'app-state' })
+    namesState(again, 'notes')
+    for (let i = 0; i < 4; i++) await settle(clock, SLACK + 10, a, again)
+    expect(finalTexts(a)).toEqual(['x', 'y'])
+    expect(a.sequenceCertificates('notes').at(-1)!.batch).toMatchObject({ ids: [], stateBefore: { format: FORMAT, root: stateOf(['x', 'y']) } })
+    expect(a.finality('notes').sequence!.conflicts).toEqual([])
+  }, 120_000)
+
+  it('gives a log that goes quiet one more batch without facts, which names its last state, also in a format asked for later', async () => {
+    const { clock, sequencer, a, q } = await withState()
+    namesState(q, 'notes')
+    const batches = () => a.sequenceCertificates('notes').map(c => c.batch)
+    for (const burst of [['x'], ['y', 'z'], ['u']]) {
+      for (const text of burst) await write(a, text)
+      await gossip(a, q)
+      await settle(clock, SLACK + 10, a, q)
+    }
+    // Quiet from here on, for much longer than the window
+    for (let i = 0; i < 8; i++) await settle(clock, SLACK + 10, a, q)
+    const last = { format: FORMAT, root: stateOf(['x', 'y', 'z', 'u']) }
+    expect(finalTexts(a)).toEqual(['x', 'y', 'z', 'u'])
+    expect(batches().at(-1)).toMatchObject({ ids: [], stateBefore: last })
+    // One that names it and one that closes the window behind the last fact, then none
+    const facts = batches().findLastIndex(b => b.ids.length > 0), height = batches().length
+    expect(batches()[facts + 1]).toMatchObject({ ids: [], stateBefore: last })
+    expect(height - facts - 1).toBeLessThanOrEqual(2)
+    for (let i = 0; i < 3; i++) await settle(clock, WINDOW, a, q)
+    expect(batches()).toHaveLength(height)
+    // A new policy asks for another format, and nobody writes
+    expect(await a.submitAuthority([{ relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(sequencer.publicKeyHex, { ...TIMING, stateBefore: 'test/list/v2' })) }])).toMatchObject({ ok: true })
+    for (let i = 0; i < 5; i++) await settle(clock, SLACK + 10, a, q)
+    expect(batches().at(-1)).toMatchObject({ ids: [], stateBefore: { format: 'test/list/v2', root: stateOf(['x', 'y', 'z', 'u'], 'test/list/v2') } })
+    expect(batches().slice(height).every(b => b.ids.length === 0)).toBe(true)
+  }, 120_000)
+
+  it('keeps the state over a batch without facts: no member certifies another, and a host that says otherwise is told', async () => {
+    const { clock, genesis, sequencer, store, a, q } = await withState()
+    namesState(q, 'notes')
+    await write(a, 'x')
+    await gossip(a, q)
+    for (let i = 0; i < 3; i++) await settle(clock, SLACK + 10, a, q)
+    await write(a, 'y')
+    await gossip(a, q)
+    clock.t += SLACK + 10
+    await a.publishAnchors()
+    await gossip(a, q)
+    const { batch: quiet } = q.sequenceCertificates('notes').at(-1)!, host = q.sequenceHost('notes'), next = host.propose(host.chain())!
+    expect([quiet.ids.length, next.ids.length]).toEqual([0, 1])
+    // The state before the next batch is the one the quiet batch began with, whatever this member's own host says
+    expect(host.validate({ ...next, stateBefore: quiet.stateBefore! }, host.chain())).toBe('valid')
+    expect(host.validate({ ...next, stateBefore: { format: FORMAT, root: stateOf(['other']) } }, host.chain())).toBe('invalid')
+    await q.flush()
+    await q.close()
+    const again = await LogSession.open(options(genesis, sequencer, clock, { store })), height = a.sequenceCertificates('notes').length
+    const wrong = again.attachAppState('notes', () => stateOf(['other']))
+    for (let i = 0; i < 3; i++) await settle(clock, 10, a, again)
+    expect(again.finality('notes').sequence!.waiting).toMatchObject({ kind: 'app-state', error: expect.stringContaining('APP_STATE_CHANGED') as string })
+    expect(a.sequenceCertificates('notes')).toHaveLength(height)
+    wrong.detach()
+    namesState(again, 'notes')
+    for (let i = 0; i < 4; i++) await settle(clock, 10, a, again)
+    const batches = a.sequenceCertificates('notes').map(c => c.batch)
+    expect(finalTexts(a)).toEqual(['x', 'y'])
+    for (const [i, b] of batches.entries()) if (b.ids.length === 0 && i + 1 < batches.length) expect(batches[i + 1]!.stateBefore).toEqual(b.stateBefore)
+  }, 120_000)
+
+  it('takes no batch that leaves it out, though the sequencer signed it, and none that names one unasked', async () => {
+    const { clock, genesis, sequencer, a } = await withState()
+    await settle(clock, SLACK + 10, a)
+    const batch: SequenceBatch = { height: 1, prev: a.finality('notes').sequence!.head, atMs: clock.t, authorityMs: clock.t - SLACK - 10, ids: [] }
+    expect((await a.ingestCertificates([signSequencerCertificate(sequencer, genesis.logId, 'notes', batch)])).accepted).toEqual([])
+    expect((await a.ingestCertificates([signSequencerCertificate(sequencer, genesis.logId, 'notes', { ...batch, stateBefore: { format: FORMAT, root: stateOf([]) } })])).accepted).toHaveLength(1)
+    const plain = await sequencedLog()
+    await settle(plain.clock, SLACK + 10, plain.a)
+    const bare: SequenceBatch = { ...batch, prev: plain.a.finality('notes').sequence!.head, atMs: plain.clock.t, authorityMs: plain.clock.t - SLACK - 10, stateBefore: { format: FORMAT, root: stateOf([]) } }
+    expect((await plain.a.ingestCertificates([signSequencerCertificate(plain.sequencer, plain.genesis.logId, 'notes', bare)])).accepted).toEqual([])
   }, 120_000)
 })
 

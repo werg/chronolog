@@ -103,7 +103,7 @@ Order is decided by evidence: certified batches of fact ids. The settled prefix 
 heights `1..H`, one after the other, in the certificates' order and not by author time.
 
 ```ts
-interface SequenceBatch { height; prev; atMs; authorityMs; ids }   // height from 1; prev: the batch before, or the domain's genesis head
+interface SequenceBatch { height; prev; atMs; authorityMs; ids; stateBefore? }   // height from 1; prev: the batch before, or the domain's genesis head
 interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: the signatures the domain's policy asks for
 ```
 
@@ -115,6 +115,11 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
 - **What a batch settles.** Its ids in order, less those settled before, those dated before the
   floor, and those dated after `authorityMs` (which stay pending). The floor is the highest
   `atMs - windowMs` of the chain's batches.
+- **Time goes up.** A batch is dated later than the one before it, by the verifier's rule, so a time
+  names at most one height. A producer waits for its clock to pass the last batch's time, and at least
+  `intervalMs` after it. A certificate dated more than `maxFutureSkewMs` ahead of a replica's clock is
+  held until due. In a `bft-qc` committee nobody votes for a batch dated more than `maxLeadMs` (1 s
+  by default) ahead of its own clock ([a wrong date](CONSENSUS_ENGINES.md#dates-that-are-ahead)).
 - **Refusal.** A fact dated before the floor and not settled is refused (`late`), whether a batch
   names it or not. A fact a batch leaves out is otherwise still pending.
 - **The authority cut.** `authorityMs` is the authority domain's final cut that the batch folds
@@ -124,7 +129,8 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   A sequencer never closes the window of a timely fact it holds while it waits.
 - **Facts first.** A replica that lacks a fact a batch names waits for it and does not decide without
   it. `finality(domain).sequence.waiting` says what the chain waits for: a certificate, the authority
-  domain, named facts, a verifier program, a conflict, a start height, or the group's key.
+  domain, named facts, a verifier program, a conflict, a start height, the group's key, or the application's
+  state (below).
 - **Two batches for one height** that both verify are a conflict. The replica keeps what it settled
   and stops there. Governance goes on with a binding whose policy names a `start` (`{ height, head }`):
   a replica that was not past that height follows the batches leading to that head. One that settled
@@ -132,6 +138,55 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
 - **Batch atomicity is per fact.** A batch is an order, not a transaction. Reducers see facts one at
   a time. A multi-resource transaction is *one fact* with several parts, which every lane folds
   all-or-nothing.
+
+#### The application's state in a batch
+
+A batch can carry a root over the application's state. `stateBefore` is
+`{ format, root }`: a name for the kind of root, and 32 bytes. The committee's signature covers both,
+so one header proves that state to whoever checks it, for example another log's ledger. Chronolog
+does not know what the bytes mean.
+
+**Which state.** The batch at height `h` carries the state at height `h - 1`: everything the batches
+below it settled, and nothing it settles itself. At height 1 that is the state with nothing settled.
+The state after height `h` is in the batch at `h + 1`.
+
+**The policy requires it.** A domain asks for a root by naming its format in the sequence policy, for
+example `stateBefore: 'accounts/smt/v1'` (1 to 32 of `a-z 0-9 . _ / -`, the first a letter or digit).
+Under such a policy the verifier refuses a batch without a root or with one in another format,
+whoever signed it. Under any other policy it refuses a batch with one. A new kind of root is a new
+name, and a domain changes to it with a new policy (§7).
+
+Two guarantees hold for every domain with such a policy:
+
+1. **A log that goes quiet names its last state.** After the last batch with facts, the members
+   certify one more batch without facts, which carries the state those facts led to. The same happens
+   when a new policy asks for another format and nobody writes. It takes what any batch takes: a
+   quorum of members that know their state. The exception is a domain that leaves this lane: the
+   batch that ends the lane can carry facts, and none follows it.
+2. **A batch without facts leaves the root as it is.** If the batch at `h` has no facts, the batch at
+   `h + 1` carries the same root, unless the format changed. So the root in a header with `count` 0 is
+   also the state after that batch. Every member that holds the batch at `h` checks this before it
+   signs. The verifier does not: like the root itself, it rests on the committee.
+
+A device that certifies the domain supplies the root:
+
+```ts
+const app = session.attachAppState('ledger', async (at, format) => {
+  if (at.height === 0) return EMPTY_STATE_ROOT
+  const r = await session.queryFinal('ledger', 'accounts', { root: true })
+  return r.kind === 'final' && r.cut.sequence?.head === at.head ? r.value : null
+})
+```
+
+It is asked for the state after each settled height, once the final fold got there, and not again
+over a batch without facts. Until it answers, the device neither proposes nor votes, and `waiting` is
+`{ kind: 'app-state' }` (with `error`, if it threw). Call `app.again()` when an earlier `null` would be
+an answer now. The root must be a function of the final state alone and must not depend on how the
+device got there (a restart, a checkpoint). A device that answers something else than before over a
+batch without facts gets `APP_STATE_CHANGED` and certifies nothing. Do not pair `finality(domain)`
+with `finalCommands(domain)` elsewhere to compute the root: the chain moves before the fold does.
+
+Replicas that certify nothing supply nothing and do not compare the root.
 
 Two things do not combine with this lane yet. Branches and forks of such a domain are refused
 (`BRANCH_LANE_UNSUPPORTED`), because a fork base names a cut in author time. The guest limits count
@@ -195,6 +250,40 @@ source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 The three `settled-sequence` verifiers are one program, `chronolog/finality/sequence`, under three
 registry entries whose profile names the kind (`finality-verifier-v1/sequence/<kind>`). A genesis
 seeds an entry only when one of its domains binds it (`SEQUENCE_REGISTRY`). There is no jet for it.
+
+#### What the members sign
+
+The members sign the digest of a batch's header. The header is 93 bytes, or 157 with the
+root of the application's state, however many facts the batch names. Numbers are little-endian:
+
+| Bytes | Field |
+| --- | --- |
+| 8 | `height`, u64 |
+| 32 | `prev`, the digest of the batch before (`sequenceGenesisHead` at height 1) |
+| 8 | `atMs`, i64 |
+| 8 | `authorityMs`, i64 |
+| 4 | `count`, u32: how many ids, at most 4,096 |
+| 32 | `idsHash` = SHA-256(`"chronolog/sequence-ids/v1"` ‖ `count` u32 ‖ the ids, 32 bytes each, in order) |
+| 1 | 1 if a state root follows, else 0 |
+| 32 or 0 | `stateBefore.format`: its characters, then zeros |
+| 32 or 0 | `stateBefore.root`: the state at `height - 1`, before this batch |
+
+```
+digest     = SHA-256("chronolog/sequence-header/v1" ‖ sequenceId ‖ header)
+sequenceId = SHA-256("chronolog/sequence/v1" ‖ CBOR([logId, domain]))
+```
+
+A sequencer signs the digest. A committee's members sign it with their committee's id, which covers
+the kind, log, domain, members with weights, and the position the binding is in force from.
+
+`checkSequenceHeader({ logId, domain, policy, epoch, header, proof })` checks a certificate from its
+header with the pinned verifier. It needs neither the ids nor the chain below. The caller must know
+that `policy` was in force at that height, and that the height follows a chain it trusts. Whoever has
+the ids checks them with `headerNamesIds(header, ids)`. A header alone cannot show that the ids are
+distinct: a full replica checks that and refuses a batch with a duplicate. `idsHash` is one flat
+hash, so proving that one id is in a batch takes the whole list.
+
+`test/fixtures/sequence/headers.json` holds vectors from a separate implementation (`headers.py`).
 
 `DEFAULT_SETTLEMENT` becomes `anchor-quorum` with owners and admins, a majority, and the same
 windows. `notaryPolicy` and `committeePolicy` stay as *constructors* of verifier bindings, so the
@@ -398,7 +487,8 @@ from the genesis and keeps no second switch.
   domains with other verifiers in the same log. A blind orderer is not supported.
 - **What the lane shows of a private domain.** The domain record is public: name, topics, lane, the
   certifying keys, timing and the group's label. A certificate shows the domain, height, `prev`,
-  `atMs`, `authorityMs`, how many facts it orders, their ids and who signed. Peers send it only to
+  `atMs`, `authorityMs`, how many facts it orders, their ids, the application's state if the policy
+  asks for it, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
   holders of the key and a service only to readers it may serve, but the service itself sees it. A
   checkpoint's bundle is sealed; its claim shows the domain, `throughMs` and state root.
 - **Pseudonymous authors.** Anchors, rate limits and admission checks that need the principal run
@@ -461,14 +551,19 @@ application domain's signer sets come from the authority domain's final cut:
   The format is `chronolog-finality-certificate/v2`, in kernel canonical CBOR with every program,
   fact and evidence item a CAS ref in the packet closure:
   - `genesis`, `domain`, and `cut` (`{ lane: 'authored-order', finalThroughMs }` or
-    `{ lane: 'settled-sequence', height, head }`, whose evidence is the batch certificates up to that
-    height; it covers a domain under its genesis binding only, and one that was rotated refuses with
-    `FINALITY_CERTIFICATE_UNSUPPORTED: rotation`);
+    `{ lane: 'settled-sequence', height, head, atMs, authorityMs }`, whose evidence is the batch
+    certificates from height 1 to that height; the digest and times are the last batch's, and are
+    checked against it);
   - `segments: [{ from, binding, authority: [factRef] }]`, where `binding` is the canonical
     `VerifierBinding` the authority facts fix (read `ref` and `profile`). An `anchor-quorum`
     binding states its policy resolved: roles, keys (`{ key, weight }` past weight 1), quorum,
     `equivocators` (0 when none is declared) and timing, so two policies that differ only in the
-    equivocating weight they tolerate (and so in their refusal quorum) bind differently;
+    equivocating weight they tolerate (and so in their refusal quorum) bind differently. On
+    `settled-sequence` there is one segment for each change of the certifying members. The first
+    names every authority fact, and the others name none. A verifier works the changes out from those
+    facts and refuses segments that say otherwise. Each height must be certified by the members in
+    force after the batches below it, so a new committee stands on what the one before it certified.
+    A domain that ever changed lanes refuses with `FINALITY_CERTIFICATE_UNSUPPORTED:lane`;
   - `authority`: `null` for the authority domain itself, otherwise a nested certificate for the
     authority domain. Every segment's authority facts must be in its accepted set, none in its
     refused set, and this certificate's cut is at most the nested cut (the runtime's ceiling);
@@ -602,3 +697,15 @@ The coordinator's defaults, pending the owner's review:
    authored-order final fold.
 3. Hooks (§5) read authority registers only in v1, which keeps them deterministic, cheap and
    analyzable. Widening them is possible later.
+
+## Open points
+
+- **The state after a batch, sooner.** Today it is signed with the next batch, so it comes one
+  interval and one round later ([which state](#the-applications-state-in-a-batch)). A separate state
+  vote could shorten that without a change to the header. Once a member has folded height `h`, it signs
+  its committee's id, `h`, the batch's digest, the format and the root after it. A quorum of these
+  signatures certifies the state after `h`. No agreement protocol is needed, because the settled order
+  already determines the state. A slow member would delay this proof and never the order. It costs
+  one more signature per member and height, and a second kind of certificate for the verifier.
+- **One id in a batch.** `idsHash` is one flat hash, so a short proof that one fact is in a batch
+  does not exist yet (§3).

@@ -7,6 +7,11 @@
  * A batch names its height, the digest of the batch before it, its time, the authority cut its facts
  * fold under, and the fact ids in the order they settle. Facts keep their author time: it bounds
  * which batch may settle a fact, and orders what no batch has settled yet.
+ *
+ * The members sign the digest of the batch's header (`SequenceHeader`), which holds the ids by their
+ * hash: about a hundred bytes and the signatures prove a batch to someone who holds none of its
+ * facts. Where the policy says so (`SequencePolicy.stateBefore`) the header also names the application's
+ * state before the batch, so the same signatures prove that state.
  */
 import { assertKnownOptions, bytesToHex, concatBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
@@ -33,6 +38,20 @@ export interface SequencePolicy {
   /** Facts and batches dated further ahead of a replica's clock are held until due. */
   readonly maxFutureSkewMs: number
   /**
+   * `bft-qc` alone (`DEFAULT_MAX_LEAD_MS` where absent): how far ahead of its own clock a member votes for a batch. Nobody
+   * begins the next height before a batch's time, so this is what a lying proposer can hold the chain
+   * up by when its batch passes; one dated later waits, and costs it its round. Choose it well above what honest members' clocks differ by; past `maxFutureSkewMs` it says nothing. The other kinds trust
+   * their members' clocks as they trust their word.
+   */
+  readonly maxLeadMs?: number
+  /**
+   * Every batch must carry a root over the application's state before it (`SequenceBatch.stateBefore`)
+   * in this format, and a member certifies only a root equal to its own (`LogSession.attachAppState`).
+   * A batch without one, or in another format, is invalid under such a policy, and one with a root
+   * under any other. The name is the application's to choose: what its root is, and how it is made.
+   */
+  readonly stateBefore?: string
+  /**
    * The chain position this binding starts at, for a rotation the certifying members cannot settle
    * themselves (they are gone, or certified two batches at one height). Without it a rotation takes
    * effect at the height after the batch that settles its authority cut.
@@ -40,10 +59,17 @@ export interface SequencePolicy {
   readonly start?: SequenceStart
 }
 
-export type SequencePolicyOptions = Partial<Pick<SequencePolicy, 'windowMs' | 'intervalMs' | 'maxFutureSkewMs' | 'start'>>
+export type SequencePolicyOptions = Partial<Pick<SequencePolicy, 'windowMs' | 'intervalMs' | 'maxFutureSkewMs' | 'maxLeadMs' | 'stateBefore' | 'start'>>
 
 export const DEFAULT_SEQUENCE_TIMING = Object.freeze({ windowMs: 600_000, intervalMs: 1_000, maxFutureSkewMs: 60_000 })
-const TIMING_OPTIONS = optionKeys<SequencePolicyOptions>()(['windowMs', 'intervalMs', 'maxFutureSkewMs', 'start'])
+export const DEFAULT_MAX_LEAD_MS = 1_000
+
+/** How far ahead of its own clock a member of a committee under `policy` certifies a batch. */
+export function maxLeadOf({ kind, maxLeadMs = DEFAULT_MAX_LEAD_MS, maxFutureSkewMs }: SequencePolicy): number {
+  return kind === 'bft-qc' ? Math.min(maxLeadMs, maxFutureSkewMs) : maxFutureSkewMs
+}
+
+const TIMING_OPTIONS = optionKeys<SequencePolicyOptions>()(['windowMs', 'intervalMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore', 'start'])
 
 const canonicalMember = (m: SettlementKey): SettlementKey => typeof m !== 'string' && m?.weight === 1 ? m.key : m
 
@@ -102,7 +128,7 @@ export function isSequencePolicy(policy: unknown): policy is SequencePolicy {
 export function sequencePolicyProblem(policy: unknown): string | null {
   if (policy === null || typeof policy !== 'object' || Array.isArray(policy)) return 'malformed policy'
   const p = policy as Record<string, unknown>
-  if (Object.keys(p).some(k => !['kind', 'members', 'windowMs', 'intervalMs', 'maxFutureSkewMs', 'start'].includes(k))) return 'malformed policy'
+  if (Object.keys(p).some(k => !['kind', 'members', 'windowMs', 'intervalMs', 'maxFutureSkewMs', 'maxLeadMs', 'stateBefore', 'start'].includes(k))) return 'malformed policy'
   if (!SEQUENCE_KINDS.includes(p['kind'] as SequenceKind)) return `kind is one of ${SEQUENCE_KINDS.join(', ')}`
   const members = p['members']
   if (!Array.isArray(members) || members.length === 0 || members.length > MAX_SEQUENCE_MEMBERS) return `1 to ${MAX_SEQUENCE_MEMBERS} members`
@@ -123,6 +149,11 @@ export function sequencePolicyProblem(policy: unknown): string | null {
     const v = p[name]
     if (!Number.isSafeInteger(v) || (v as number) < 0 || (v as number) > YEAR_MS) return `${name} must be a non-negative integer of at most a year`
   }
+  if ('maxLeadMs' in p) {
+    if (p['kind'] !== 'bft-qc') return 'maxLeadMs belongs to bft-qc alone'
+    if (!Number.isSafeInteger(p['maxLeadMs']) || (p['maxLeadMs'] as number) < 0 || (p['maxLeadMs'] as number) > (p['maxFutureSkewMs'] as number)) return 'maxLeadMs must be a non-negative integer of at most maxFutureSkewMs'
+  }
+  if ('stateBefore' in p && !isStateFormat(p['stateBefore'])) return `stateBefore names a format: ${STATE_FORMAT}`
   if ('start' in p) {
     const s = p['start'] as Record<string, unknown> | null
     if (s === null || typeof s !== 'object' || Object.keys(s).length !== 2 || !Number.isSafeInteger(s['height']) || (s['height'] as number) < 0 || typeof s['head'] !== 'string' || !HASH.test(s['head'])) {
@@ -134,17 +165,49 @@ export function sequencePolicyProblem(policy: unknown): string | null {
 
 // --- Batches and certificates ---
 
+/** A format of state roots: 1 to 32 characters, so a header holds it as it is. */
+const STATE_FORMAT = /^[a-z0-9][a-z0-9._/-]{0,31}$/u
+const isStateFormat = (v: unknown): v is string => typeof v === 'string' && STATE_FORMAT.test(v)
+
+/** The application's own commitment to its state at one position. Opaque here, but for its form. */
+export interface StateRoot {
+  /** What the root is (`SequencePolicy.stateBefore`): a reader that does not know the format can prove nothing with it. */
+  readonly format: string
+  /** 32 bytes, hex. */
+  readonly root: string
+}
+
 export interface SequenceBatch {
   /** 1 for a chain's first batch, then one more each. */
   readonly height: number
   /** The digest of the batch before it (`sequenceGenesisHead` at height 1). */
   readonly prev: string
-  /** The batch's time; never decreases along the chain. */
+  /** The batch's time: later than that of the batch before it. */
   readonly atMs: number
   /** The authority domain's final cut its facts fold under: every fact it settles is dated at or before it. */
   readonly authorityMs: number
   /** Fact ids, in the order they settle. */
   readonly ids: readonly string[]
+  /**
+   * The application's state at height `height - 1`: over everything the batches before this one
+   * settled, and nothing this one does. The state after this batch is in the next one. Present
+   * exactly when the policy says so (`SequencePolicy.stateBefore`).
+   */
+  readonly stateBefore?: StateRoot
+}
+
+/** What a batch's digest covers, and so what its members sign: the batch with its ids by their hash. */
+export interface SequenceHeader {
+  readonly height: number
+  readonly prev: string
+  readonly atMs: number
+  readonly authorityMs: number
+  /** How many ids the batch orders. */
+  readonly count: number
+  /** `sequenceIdsHash` of them. */
+  readonly idsHash: string
+  /** The state the batch starts from, never the one it leads to (`SequenceBatch.stateBefore`). */
+  readonly stateBefore?: StateRoot
 }
 
 /** A batch with the proof its binding's verifier checks (`encodeSequencerProof`, `encodeQuorumProof`). */
@@ -175,19 +238,77 @@ export function sequenceGenesisHead(logId: string, domain: string): string {
   return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/sequence-genesis/v1'), hexToBytes(sequenceId(logId, domain)))))
 }
 
-function writeBatch(w: ByteWriter, b: SequenceBatch): ByteWriter {
-  w.u64(b.height).id(b.prev).time(b.atMs).time(b.authorityMs).u32(b.ids.length)
-  for (const id of b.ids) w.id(id)
-  return w
+/** The hash a header names its batch's ids by: how many, and which in what order. */
+export function sequenceIdsHash(ids: readonly string[]): string {
+  const w = new ByteWriter().raw(utf8('chronolog/sequence-ids/v1')).u32(ids.length)
+  for (const id of ids) w.id(id)
+  return bytesToHex(sha256Sync(w.done()))
+}
+
+export function sequenceHeader({ height, prev, atMs, authorityMs, ids, stateBefore }: SequenceBatch): SequenceHeader {
+  return { height, prev, atMs, authorityMs, count: ids.length, idsHash: sequenceIdsHash(ids), ...(stateBefore !== undefined ? { stateBefore } : {}) }
+}
+
+/** Whether `ids` are the ones `header` commits to, in their order. */
+export function headerNamesIds(header: SequenceHeader, ids: readonly string[]): boolean {
+  return ids.length === header.count && sequenceIdsHash(ids) === header.idsHash
+}
+
+/** A state format as 32 bytes: its characters, then zeros. */
+export function encodeStateFormat(format: string): Uint8Array {
+  const out = new Uint8Array(32)
+  out.set(utf8(format))
+  return out
+}
+
+/** A header's one encoding (little-endian): 93 bytes, or 157 with a state root. */
+export function encodeSequenceHeader(h: SequenceHeader): Uint8Array {
+  const w = new ByteWriter().u64(h.height).id(h.prev).time(h.atMs).time(h.authorityMs).u32(h.count).id(h.idsHash)
+  return (h.stateBefore === undefined ? w.u8(0) : w.u8(1).raw(encodeStateFormat(h.stateBefore.format)).id(h.stateBefore.root)).done()
+}
+
+/** A batch's digest, from its header alone. What a certificate's proof signs, and the next batch's `prev`. */
+export function sequenceHeaderDigest(logId: string, domain: string, header: SequenceHeader): string {
+  return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/sequence-header/v1'), hexToBytes(sequenceId(logId, domain)), encodeSequenceHeader(header))))
 }
 
 export function sequenceBatchDigest(logId: string, domain: string, batch: SequenceBatch): string {
-  return bytesToHex(sha256Sync(writeBatch(new ByteWriter().raw(utf8('chronolog/sequence-batch/v1')).id(sequenceId(logId, domain)), batch).done()))
+  return sequenceHeaderDigest(logId, domain, sequenceHeader(batch))
 }
 
 /** A certificate as the verifier takes it (evidence bytes). */
 export function encodeCertificateEvidence(c: SequenceCertificate): Uint8Array {
-  return writeBatch(new ByteWriter(), c.batch).bytes(c.proof).done()
+  const w = new ByteWriter().raw(encodeSequenceHeader(sequenceHeader(c.batch)))
+  for (const id of c.batch.ids) w.id(id)
+  return w.bytes(c.proof).done()
+}
+
+/** A certificate as the verifier takes it to check it alone: the header and the proof. */
+export function encodeHeaderEvidence(header: SequenceHeader, proof: Uint8Array): Uint8Array {
+  return new ByteWriter().raw(encodeSequenceHeader(header)).bytes(proof).done()
+}
+
+/** What a batch and its header both state, malformed; or null. */
+function placeProblem(b: Omit<SequenceBatch, 'ids'>): string | null {
+  if (!Number.isSafeInteger(b.height) || b.height < 1) return 'height'
+  if (typeof b.prev !== 'string' || !HASH.test(b.prev)) return 'prev'
+  for (const t of [b.atMs, b.authorityMs]) if (!Number.isSafeInteger(t) || t < 0 || t >= 1e15) return 'time'
+  if (b.authorityMs > b.atMs) return 'time'
+  if (b.stateBefore !== undefined) {
+    const s = b.stateBefore as StateRoot | null
+    if (s === null || typeof s !== 'object' || Object.keys(s).length !== 2 || !isStateFormat(s.format) || typeof s.root !== 'string' || !HASH.test(s.root)) return 'stateBefore'
+  }
+  return null
+}
+
+/** Why `h` is not a well-formed header, or null. */
+export function sequenceHeaderProblem(h: unknown): string | null {
+  if (h === null || typeof h !== 'object') return 'header'
+  const header = h as SequenceHeader
+  const problem = placeProblem(header)
+  if (problem !== null) return problem
+  if (!Number.isSafeInteger(header.count) || header.count < 0 || header.count > MAX_BATCH_FACTS) return 'count'
+  return typeof header.idsHash === 'string' && HASH.test(header.idsHash) ? null : 'idsHash'
 }
 
 /** Why `c` is not a well-formed certificate, or null (its proof is the verifier's to judge). */
@@ -198,12 +319,10 @@ export function certificateProblem(c: unknown): string | null {
   if (typeof logId !== 'string' || !HASH.test(logId)) return 'logId'
   if (typeof domain !== 'string' || domain.length === 0 || domain.length > 256) return 'domain'
   if (batch === null || typeof batch !== 'object') return 'batch'
-  if (!Number.isSafeInteger(batch.height) || batch.height < 1) return 'height'
-  if (typeof batch.prev !== 'string' || !HASH.test(batch.prev)) return 'prev'
-  for (const t of [batch.atMs, batch.authorityMs]) if (!Number.isSafeInteger(t) || t < 0 || t >= 1e15) return 'time'
-  if (batch.authorityMs > batch.atMs) return 'time'
+  const place = placeProblem(batch)
+  if (place !== null) return place
   if (!Array.isArray(batch.ids) || batch.ids.length > MAX_BATCH_FACTS || !batch.ids.every(id => typeof id === 'string' && HASH.test(id)) || new Set(batch.ids).size !== batch.ids.length) return 'ids'
-  if (!(proof instanceof Uint8Array) || proof.length + 32 * batch.ids.length + 128 > MAX_CERTIFICATE_BYTES) return 'proof'
+  if (!(proof instanceof Uint8Array) || proof.length + 32 * batch.ids.length + 192 > MAX_CERTIFICATE_BYTES) return 'proof'
   return null
 }
 
@@ -215,21 +334,22 @@ export interface PackedCertificate {
   readonly authorityMs: number
   /** 32 bytes an id, in order. */
   readonly ids: Uint8Array
+  readonly stateBefore?: StateRoot
   readonly proof: Uint8Array
 }
 
 export function packCertificate({ batch, proof }: SequenceCertificate): PackedCertificate {
-  const { height, prev, atMs, authorityMs } = batch
-  return { height, prev, atMs, authorityMs, ids: concatBytes(...batch.ids.map(hexToBytes)), proof }
+  const { height, prev, atMs, authorityMs, stateBefore } = batch
+  return { height, prev, atMs, authorityMs, ids: concatBytes(...batch.ids.map(hexToBytes)), ...(stateBefore !== undefined ? { stateBefore } : {}), proof }
 }
 
 /** The certificate a packed one stands for in `domain`; throws when it is malformed. */
 export function unpackCertificate(logId: string, domain: string, packed: unknown): SequenceCertificate {
   if (packed === null || typeof packed !== 'object') throw new Error('SEQUENCE_CERTIFICATE_INVALID: packed')
-  const { height, prev, atMs, authorityMs, ids: bytes, proof } = packed as PackedCertificate
+  const { height, prev, atMs, authorityMs, ids: bytes, stateBefore, proof } = packed as PackedCertificate
   if (!(bytes instanceof Uint8Array) || bytes.length % 32 !== 0 || bytes.length > 32 * MAX_BATCH_FACTS) throw new Error('SEQUENCE_CERTIFICATE_INVALID: ids')
   const ids = Array.from({ length: bytes.length / 32 }, (_, i) => bytesToHex(bytes.subarray(32 * i, 32 * (i + 1))))
-  const certificate: SequenceCertificate = { v: 1, logId, domain, batch: { height, prev, atMs, authorityMs, ids }, proof }
+  const certificate: SequenceCertificate = { v: 1, logId, domain, batch: { height, prev, atMs, authorityMs, ids, ...(stateBefore !== undefined ? { stateBefore } : {}) }, proof }
   const problem = certificateProblem(certificate)
   if (problem !== null) throw new Error(`SEQUENCE_CERTIFICATE_INVALID: ${problem}`)
   return certificate
@@ -324,7 +444,9 @@ export function encodeSequenceState(chain: SequenceChain): Uint8Array {
 
 export function encodeSequenceContext(logId: string, domain: string, policy: SequencePolicy, epoch: number, start: SequenceChain): Uint8Array {
   const members = sequenceMembers(policy)
-  const w = writeChain(new ByteWriter().u8(KIND_BYTE[policy.kind]).id(sequenceId(logId, domain)).time(epoch).time(policy.windowMs), start).u32(members.length)
+  const form = new ByteWriter().u8(KIND_BYTE[policy.kind]).u8(policy.stateBefore === undefined ? 0 : 1)
+  if (policy.stateBefore !== undefined) form.raw(encodeStateFormat(policy.stateBefore))
+  const w = writeChain(form.id(sequenceId(logId, domain)).time(epoch).time(policy.windowMs), start).u32(members.length)
   for (const m of members) w.raw(hexToBytes(m.key)).u64(m.weight)
   return w.done()
 }

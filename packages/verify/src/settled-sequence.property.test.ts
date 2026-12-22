@@ -23,9 +23,11 @@ const WINDOW = 2_000
 /** The settled order the certificates state, given each fact's author time. */
 function oracle(logId: string, certificates: readonly SequenceCertificate[], times: ReadonlyMap<string, number>): { readonly order: string[]; readonly head: string; readonly floor: number } {
   const order: string[] = [], done = new Set<string>()
-  let head = sequenceGenesisHead(logId, 'app'), floor = Number.NEGATIVE_INFINITY, height = 0
+  let head = sequenceGenesisHead(logId, 'app'), floor = Number.NEGATIVE_INFINITY, height = 0, last = Number.NEGATIVE_INFINITY
   for (const { batch } of [...certificates].sort((a, b) => a.batch.height - b.batch.height)) {
     if (batch.height !== ++height || batch.prev !== head) throw new Error(`certificates break at height ${height}`)
+    if (batch.atMs <= last) throw new Error(`height ${height} is dated no later than the one before it`)
+    last = batch.atMs
     floor = Math.max(floor, batch.atMs - WINDOW)
     for (const id of batch.ids) {
       const t = times.get(id)!

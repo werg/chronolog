@@ -214,13 +214,15 @@ export {
 export * from './log-anchors.js'
 // The `settled-sequence` lane: policies, batches and certificates (docs/SOVEREIGN_DOMAINS.md §2, §3)
 export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequencePolicyProblem, sequenceMembers, sequenceQuorum, sequenceGenesis, sequenceGenesisHead,
-  sequenceBatchDigest, sequenceCommitteeId, sequenceId, certificateProblem, certificateSigners, signSequencerCertificate, bftVoteMessage, crashCommitMessage, encodeQuorumProof,
+  sequenceBatchDigest, sequenceHeader, sequenceHeaderDigest, sequenceHeaderProblem, sequenceIdsHash, headerNamesIds, encodeSequenceHeader, sequenceCommitteeId, sequenceId, certificateProblem, certificateSigners, signSequencerCertificate, bftVoteMessage, crashCommitMessage, encodeQuorumProof,
   packCertificate, unpackCertificate, MAX_BATCH_FACTS, MAX_CERTIFICATE_BYTES, MAX_SEQUENCE_MEMBERS,
-  type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
-export type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
+  type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceHeader, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
+export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
+// How an authority fact names a policy (`domain_finality`'s `verifier`)
+export { finalityBinding } from './domain-records.js'
 // A member of a `bft-qc` or `crash-quorum` committee (docs/CONSENSUS_ENGINES.md): the driver loads when a device takes its seat
-export { joinCommittee, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
-export type { CommitteeClock, CommitteeTiming, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
+export { joinCommittee, createCommitteeEngine, type CommitteeKind, type CommitteeMember, type CommitteeMemberOptions } from './sequence-member.js'
+export type { AppStateMismatch, CommitteeClock, CommitteeTiming, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 
 export { instantiateLocalMigrationDerivation, type LocalMigrationDerivation } from './release-migration.js'

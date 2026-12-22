@@ -26,8 +26,12 @@
  * verifiers land, they replace its internals and this version stays only as a test oracle.
  *
  * On the `settled-sequence` lane the evidence is the batches' certificates, by height, and the
- * pinned sequence verifier judges them over the held facts: the cut is the height and digest of the
- * last one, and the order the facts settled in follows from them (`FinalityVerdict.order`).
+ * pinned sequence verifier judges them over the held facts: the cut is the height, digest and times
+ * of the last one, and the order the facts settled in follows from them (`FinalityVerdict.order`).
+ * `segments` are then the domain's bindings, one a rotation: the accepted authority facts (all named
+ * by the first segment) fix them, and each height must be certified by the members in force after the
+ * batches below it, so a new committee stands only on what the one before it certified. A domain that
+ * changed lanes is not covered (`FINALITY_CERTIFICATE_UNSUPPORTED:lane`).
  */
 import { bytesToHex, concatBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { computeFactId, decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
@@ -58,14 +62,15 @@ const MAX_NODE_BYTES = 8 * 1024 * 1024
 
 export type FinalityCut =
   | { readonly lane: 'authored-order'; readonly finalThroughMs: number }
-  | { readonly lane: 'settled-sequence'; readonly height: number; readonly head: string }
+  /** The last settled batch: its height, digest, time and authority cut. */
+  | { readonly lane: 'settled-sequence'; readonly height: number; readonly head: string; readonly atMs: number; readonly authorityMs: number }
 
 export interface FinalitySegment {
   /** The first position the binding holds for (`null`: from the genesis). */
   readonly from: number | null
   /** The verifier binding, as canonical CBOR value: what the segment's authority facts fix. */
   readonly binding: unknown
-  /** The authority facts that fix the binding and the signer context, by CAS ref. */
+  /** The authority facts that fix the binding and the signer context, by CAS ref (on the `settled-sequence` lane the first segment names them for all). */
   readonly authority: readonly string[]
 }
 
@@ -152,9 +157,9 @@ export function validateFinalityCertificate(raw: unknown): FinalityCertificate {
     exact(cutRaw, ['lane', 'finalThroughMs'], 'cut')
     cut = { lane: 'authored-order', finalThroughMs: position(cutRaw.finalThroughMs, 'cut') }
   } else if (cutRaw.lane === 'settled-sequence') {
-    exact(cutRaw, ['lane', 'height', 'head'], 'cut')
+    exact(cutRaw, ['lane', 'height', 'head', 'atMs', 'authorityMs'], 'cut')
     if (typeof cutRaw.head !== 'string' || !ID.test(cutRaw.head) || !Number.isSafeInteger(cutRaw.height) || (cutRaw.height as number) < 1) fail('cut')
-    cut = { lane: 'settled-sequence', height: cutRaw.height as number, head: cutRaw.head as string }
+    cut = { lane: 'settled-sequence', height: cutRaw.height as number, head: cutRaw.head as string, atMs: position(cutRaw.atMs, 'cut'), authorityMs: position(cutRaw.authorityMs, 'cut') }
   } else return fail('cut')
   if (!Array.isArray(c.segments) || c.segments.length < 1 || c.segments.length > MAX_SEGMENTS) fail('segments')
   let last = Number.NEGATIVE_INFINITY
@@ -485,12 +490,26 @@ function stateRoot(book: AnchorBook, accepted: string, refused: string, finalThr
 
 interface SequenceOutcome { readonly order: readonly string[]; readonly refused: ReadonlySet<string>; readonly chain: SequenceChain }
 
-/** Settle `certificates` over the held facts by the binding the genesis states; every one must settle. */
-async function decideSequence(genesis: DomainLogGenesis, domain: string, held: ReadonlyMap<string, FinalityHeldFact>, certificates: readonly SequenceCertificate[], ceiling: number): Promise<SequenceOutcome> {
-  const registers = genesisRegistersOf(genesis)
+/** A lane domain's bindings as the accepted authority facts state them, oldest first. */
+type LaneBindings = ReturnType<typeof laneSegments>[number]['bindings']
+
+/** The registers `authorityFacts` lead to, and the bindings of `domain`, which must never have left the lane. */
+function sequenceBindings(genesis: DomainLogGenesis, domain: string, authorityFacts: readonly SignedFact[], ceiling: number) {
+  const view = new LogAuthorityView(genesis)
+  view.ingest(authorityFacts)
+  const { registers } = view.latest()
+  const segments = laneSegments(registers.domainLane.get(domain) ?? [], registers.domainFinality.get(domain) ?? [])
+  if (segments.length !== 1 || segments[0]!.lane !== 'settled-sequence') throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:lane')
+  // A rotation past the authority's cut is not final yet
+  const bindings: LaneBindings = segments[0]!.bindings.filter((b, i) => i === 0 || b.from - 1 <= ceiling)
+  return { registers, segments: [{ ...segments[0]!, bindings }], bindings }
+}
+
+/** Settle `certificates`, one a height from 1, over the held facts, each height by the binding in force there; every one must settle. */
+async function decideSequence(genesis: DomainLogGenesis, domain: string, authority: ReturnType<typeof sequenceBindings>, held: ReadonlyMap<string, FinalityHeldFact>, certificates: readonly SequenceCertificate[], ceiling: number): Promise<SequenceOutcome> {
+  const { registers, segments } = authority
   const lanes = new SessionLanes({ logId: genesis.logId, onReady: () => undefined, loadBody: async ref => { throw new Error(`FINALITY_CERTIFICATE_UNSUPPORTED:program ${ref}`) } })
   const resolve = (name: string, position: number) => registryAt(registers, name, Math.max(position, GENESIS_POSITION))
-  const segments = laneSegments(registers.domainLane.get(domain) ?? [], registers.domainFinality.get(domain) ?? [])
   const bindings = lanes.bindings(segments, resolve)
   for (const c of certificates) if (c.domain !== domain || await lanes.runtime.take(c, bindings) !== 'added') fail('evidence-certificate')
   const record = lanes.decide(domain, {
@@ -502,36 +521,36 @@ async function decideSequence(genesis: DomainLogGenesis, domain: string, held: R
   return { order: record.order, refused: new Set([...record.decisions].filter(([, d]) => d === 'refused').map(([id]) => id)), chain: record.chain }
 }
 
+/** The segments a certificate states for `bindings`: the first names every authority fact. */
+const sequenceSegments = (bindings: LaneBindings, authority: readonly string[]): FinalitySegment[] =>
+  bindings.map((b, i) => ({ from: i === 0 ? null : b.from, binding: b.verifier, authority: i === 0 ? authority : [] }))
+
 function sequenceStateRoot(chain: SequenceChain, order: readonly string[], refused: string): string {
   const times = [chain.atMs, chain.authorityMs, chain.floorMs].map(t => Number.isFinite(t) ? t : null)
   return casRef(computeCasHash(encodeKernelCbor({ format: SEQUENCE_STATE_FORMAT, height: chain.height, head: chain.head, times, order: [...order], refused })))
 }
 
-/** The genesis's binding of a domain on the lane, as a certificate states it; null for one in authored order. */
-function sequenceBindingOf(genesis: DomainLogGenesis, domain: string): unknown {
-  const finality = genesisRecordOf(genesis, domain)?.finality
-  return finality !== undefined && isSequencePolicy(finality.policy) ? finality : null
+/** Whether a domain is on the lane from the genesis on. */
+function startsSequenced(genesis: DomainLogGenesis, domain: string): boolean {
+  return isSequencePolicy(genesisRecordOf(genesis, domain)?.finality.policy)
 }
 
 async function verifySequenceCertificate(c: FinalityCertificate, cas: ContentAddressedStore, genesis: DomainLogGenesis, ceiling: number): Promise<FinalityVerdict> {
-  const binding = sequenceBindingOf(genesis, c.domain)
-  if (binding === null || c.cut.lane !== 'settled-sequence') return fail('cut')
+  if (!startsSequenced(genesis, c.domain) || c.cut.lane !== 'settled-sequence') return fail('cut')
   if (c.quota !== null) fail('quota')
-  if (c.segments.length !== 1 || bytesToHex(encodeKernelCbor(c.segments[0]!.binding)) !== bytesToHex(encodeKernelCbor(binding))) fail('binding')
   const authorityFacts = await readFacts(cas, c.segments[0]!.authority)
   await prepareAuthorityHooks({ facts: authorityFacts })
   const fixed = new Set(authorityFacts.map(computeFactId))
   const expected = (await verifyNested(cas, c.authority!)).decided.accepted
   if (fixed.size !== expected.length || expected.some(id => !fixed.has(id))) fail('segment-authority')
-  // One binding only: a rotation among those facts would name other members for some height
-  const view = new LogAuthorityView(genesis)
-  view.ingest(authorityFacts)
-  const latest = view.latest().registers
-  if ((latest.domainFinality.get(c.domain)?.length ?? 0) > 1 || (latest.domainLane.get(c.domain)?.length ?? 0) > 1) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:rotation')
+  // The bindings those facts state, never those the certificate does
+  const authority = sequenceBindings(genesis, c.domain, authorityFacts, ceiling)
+  if (bytesToHex(encodeKernelCbor(c.segments)) !== bytesToHex(encodeKernelCbor(sequenceSegments(authority.bindings, c.segments[0]!.authority)))) fail('binding')
   const evidence: SequenceCertificate[] = []
   for (const r of c.evidence) evidence.push(decodeKernelCbor((await node(cas, r, 'evidence')).bytes) as SequenceCertificate)
-  const { order, refused: refusedIds, chain } = await decideSequence(genesis, c.domain, await readHeldFacts(cas, c.held), evidence, ceiling)
+  const { order, refused: refusedIds, chain } = await decideSequence(genesis, c.domain, authority, await readHeldFacts(cas, c.held), evidence, ceiling)
   if (chain.height !== c.cut.height || chain.head !== c.cut.head) fail('cut-not-reached')
+  if (chain.atMs !== c.cut.atMs || chain.authorityMs !== c.cut.authorityMs) fail('cut-times')
   const [accepted, refused] = await Promise.all([readDecidedSet(cas, c.decided.accepted), readDecidedSet(cas, c.decided.refused)])
   if (accepted.length !== c.decided.count.accepted || refused.length !== c.decided.count.refused) fail('decided-count')
   const same = (a: readonly string[], b: ReadonlySet<string>) => a.length === b.size && a.every(id => b.has(id))
@@ -553,20 +572,22 @@ export async function createSequenceFinalityCertificate(cas: ContentAddressedSto
   readonly held: ReadonlyMap<string, FinalityHeldFact>
   readonly certificates: readonly SequenceCertificate[]
 }): Promise<{ readonly certificate: FinalityCertificate; readonly ref: string }> {
-  const binding = sequenceBindingOf(input.genesis, input.domain)
-  if (binding === null) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:binding')
+  if (!startsSequenced(input.genesis, input.domain)) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:binding')
   if (input.certificates.length === 0) throw new Error('FINALITY_CERTIFICATE_NOTHING_FINAL')
   const nested = await verifyNested(cas, input.authority)
   if (nested.cut.lane !== 'authored-order') return fail('authority')
   const certificates = [...input.certificates].sort((a, b) => a.batch.height - b.batch.height)
   const ceiling = Math.max(nested.cut.finalThroughMs, input.genesis.createdAtMs - 1)
-  const { order, refused: refusedIds, chain } = await decideSequence(input.genesis, input.domain, input.held, certificates, ceiling)
+  await prepareAuthorityHooks({ facts: input.authorityFacts })
+  const bindings = sequenceBindings(input.genesis, input.domain, input.authorityFacts, ceiling)
+  const { order, refused: refusedIds, chain } = await decideSequence(input.genesis, input.domain, bindings, input.held, certificates, ceiling)
+  const authorityRefs = [...new Set(await Promise.all(input.authorityFacts.map(async f => casRef(await cas.put(encodeSignedFact(f), [], 'public')))))].sort()
   const put = async (value: unknown) => casRef(await cas.put(encodeKernelCbor(value), [], 'public'))
   const [accepted, refused, held] = await Promise.all([putDecidedSet(cas, order), putDecidedSet(cas, refusedIds), putHeldFacts(cas, input.held)])
   const certificate = validateFinalityCertificate({
     format: FINALITY_CERTIFICATE_FORMAT, genesis: await put(input.genesis), domain: input.domain, authority: input.authority,
-    cut: { lane: 'settled-sequence', height: chain.height, head: chain.head },
-    segments: [{ from: null, binding, authority: [...new Set(await Promise.all(input.authorityFacts.map(async f => casRef(await cas.put(encodeSignedFact(f), [], 'public')))))].sort() }],
+    cut: { lane: 'settled-sequence', height: chain.height, head: chain.head, atMs: chain.atMs, authorityMs: chain.authorityMs },
+    segments: sequenceSegments(bindings.bindings, authorityRefs),
     evidence: await Promise.all(certificates.map(put)), held, start: null,
     decided: { accepted, refused, count: { accepted: order.length, refused: refusedIds.size } },
     end: { verifierStateRoot: sequenceStateRoot(chain, order, refused) },
@@ -773,7 +794,7 @@ export async function certifyDomain(cas: ContentAddressedStore, input: {
   })
   const authorityAccepted = new Set(await readDecidedSet(cas, authority.certificate.decided.accepted))
   if (input.domain === AUTHORITY_DOMAIN) return { ...authority, accepted: authorityAccepted }
-  if (sequenceBindingOf(input.genesis, input.domain) !== null) {
+  if (startsSequenced(input.genesis, input.domain)) {
     const domain = await createSequenceFinalityCertificate(cas, {
       genesis: input.genesis, domain: input.domain, authority: authority.ref, authorityFacts: input.authorityFacts.filter(f => authorityAccepted.has(computeFactId(f))),
       held: held(input.facts), certificates: input.certificates ?? [],

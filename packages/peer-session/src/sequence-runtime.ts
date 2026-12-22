@@ -28,10 +28,11 @@ import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { cachedPinnedWasm, callPinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { encodeVerifierCall, type VerifierHeldFact } from './finality-call.js'
+import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { MAX_VERIFIER_OUTPUT_BYTES, PINNED_OPTIONS, prepareProgram, verifierFuelBudget, type FinalityVerifierReport, type SequenceViolationRule } from './finality-runtime.js'
 import {
-  certificateProblem, certificateSigners, decodeSequenceOutput, encodeCertificateEvidence, encodeSequenceContext, encodeSequenceState, MAX_CERTIFICATE_BYTES, sequenceBatchDigest, sequenceGenesis,
-  type SequenceCertificate, type SequenceChain, type SequenceDecision, type SequencePolicy,
+  certificateProblem, certificateSigners, decodeSequenceOutput, encodeCertificateEvidence, encodeHeaderEvidence, encodeSequenceContext, encodeSequenceState, MAX_CERTIFICATE_BYTES, sequenceBatchDigest, sequenceGenesis, sequenceHeader, sequenceHeaderProblem, sequencePolicyProblem,
+  type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequenceDecision, type SequenceHeader, type SequencePolicy,
 } from './settled-sequence.js'
 
 /** A lane verifier's program: its ref and where its bytes come from. */
@@ -93,6 +94,8 @@ export type SequenceWait =
   | { readonly kind: 'closed' }
   /** This device certifies the batches of a private domain whose key it does not hold: it orders nothing (`LogSession.finality`). */
   | { readonly kind: 'key' }
+  /** This device certifies the batches of a domain whose policy asks for the application's state, and does not know it here yet (`LogSession.attachAppState`; `error`: why the host has none). */
+  | { readonly kind: 'app-state'; readonly error?: string }
 
 /** One settled batch, as decided: what a local store keeps so that a reopen verifies nothing twice. */
 export interface SettledBatch extends SequenceChain {
@@ -146,7 +149,7 @@ export function sequenceViolation(before: SequenceChain, d: SequenceDecision, as
     if (batch.height !== d.chain.height || batch.prev !== before.head || d.chain.head !== asked.digest || d.chain.atMs !== batch.atMs || d.chain.authorityMs !== batch.authorityMs) {
       return { rule: 'chain', detail: `height ${d.chain.height} is not the batch asked about` }
     }
-    if (batch.atMs < before.atMs || batch.authorityMs < before.authorityMs || d.chain.floorMs < before.floorMs) return { rule: 'chain', detail: 'the batch goes back in time' }
+    if (batch.atMs <= before.atMs || batch.authorityMs < before.authorityMs || d.chain.floorMs < before.floorMs) return { rule: 'chain', detail: 'the batch does not go on in time' }
   }
   // The settled facts are the batch's, in its order, each once
   let at = 0
@@ -353,7 +356,8 @@ export class SequenceRuntime {
       this.#unavailable(c.domain, b, err)
       return false
     }
-    const out = this.#call(c.domain, b, compiled, sequenceGenesis(c.logId, c.domain), sequenceGenesis(c.logId, c.domain), c, [], [], Number.POSITIVE_INFINITY, true)
+    const genesis = sequenceGenesis(c.logId, c.domain)
+    const out = this.#call(c.domain, b, compiled, genesis, genesis, encodeHeaderEvidence(sequenceHeader(c.batch), c.proof), [], [], Number.POSITIVE_INFINITY, true)
     return out !== null && out !== 'host' && 'valid' in out && out.valid
   }
 
@@ -480,7 +484,7 @@ export class SequenceRuntime {
       const candidates = new Set(ids)
       const held = input.held.filter(f => candidates.has(f.id) || (open(f) && f.t < batch.atMs))
       const proposal = held.filter(open)
-      const out = this.#call(domain, binding, compiled, start, e.chain, next.certificate, held, proposal, input.ceiling, false)
+      const out = this.#call(domain, binding, compiled, start, e.chain, encodeCertificateEvidence(next.certificate), held, proposal, input.ceiling, false)
       if (out === 'host') { e.waiting = { kind: 'program' }; break }
       const decision = out !== null && 'decision' in out ? this.#guard(domain, e, binding, out.decision, next, ids, proposal) : null
       if (decision === null || decision.chain.height !== height) {
@@ -512,6 +516,12 @@ export class SequenceRuntime {
       e.record = { chain: e.chain, order: e.order.slice(), refused: new Set(e.refused), waiting: e.waiting, conflicts: e.conflicts, active: e.active?.binding ?? null, ends: new Map(e.ends) }
     }
     return e.record
+  }
+
+  /** The batch settled at the chain's height; undefined before the first, or where its certificate is not held (a checkpoint's position). */
+  lastBatch(domain: string): SequenceBatch | undefined {
+    const { chain, certificates } = this.#entry(domain)
+    return certificates.get(chain.height)?.get(chain.head)?.certificate.batch
   }
 
   /** The start and binding in force at the settled height (what a checkpoint records). */
@@ -553,8 +563,7 @@ export class SequenceRuntime {
   }
 
   #call(domain: string, b: SequenceBinding, compiled: NonNullable<ReturnType<typeof cachedPinnedWasm>>, start: SequenceChain, chain: SequenceChain,
-    certificate: SequenceCertificate | null, held: readonly VerifierHeldFact[], proposal: readonly VerifierHeldFact[], ceiling: number, check: boolean) {
-    const evidence = certificate === null ? null : encodeCertificateEvidence(certificate)
+    evidence: Uint8Array | null, held: readonly VerifierHeldFact[], proposal: readonly VerifierHeldFact[], ceiling: number, check: boolean) {
     if (evidence !== null && evidence.length > MAX_CERTIFICATE_BYTES) return null
     const input = encodeVerifierCall({
       state: chain.height === start.height ? new Uint8Array() : encodeSequenceState(chain), evidence, decide: true,
@@ -571,6 +580,37 @@ export class SequenceRuntime {
     if (!out.ok) return out.reason === 'memory' ? 'host' as const : none(out.reason, `${out.instructions} instructions`)
     try { return decodeSequenceOutput(out.result as Uint8Array) } catch (err) { return none('output', err instanceof Error ? err.message : String(err)) }
   }
+}
+
+/** Who certified a header, as the domain's authority states it: `epoch` is the binding's position (`SequenceBinding.from`). */
+export interface HeaderCheck {
+  readonly logId: string
+  readonly domain: string
+  readonly policy: SequencePolicy
+  readonly epoch: number
+  readonly header: SequenceHeader
+  readonly proof: Uint8Array
+}
+
+/**
+ * Whether `proof` certifies `header` under a binding, by the pinned verifier, from these bytes alone:
+ * neither the batch's ids nor the chain below it are needed. `digest` is the batch's (the `prev` of
+ * the next one). That the binding is the one in force at that height is the caller's to know.
+ */
+export async function checkSequenceHeader(check: HeaderCheck, program: SequenceProgram = SEQUENCE_PROGRAM): Promise<{ readonly valid: boolean; readonly digest: string }> {
+  const { logId, domain, policy, epoch, header, proof } = check
+  const problem = sequencePolicyProblem(policy) ?? sequenceHeaderProblem(header) ?? (proof.length + 160 > MAX_CERTIFICATE_BYTES ? 'proof' : null)
+  if (problem !== null) throw new Error(`SEQUENCE_HEADER_INVALID: ${problem}`)
+  const compiled = await prepareProgram(program, undefined)
+  const input = encodeVerifierCall({
+    state: new Uint8Array(), evidence: encodeHeaderEvidence(header, proof), decide: true, check: true,
+    context: encodeSequenceContext(logId, domain, policy, epoch, sequenceGenesis(logId, domain)), ceiling: Number.POSITIVE_INFINITY, held: [], proposal: [],
+  })
+  const out = callPinnedWasm(compiled, 'verify_finality', input, { kind: 'verifier', maxInstructions: verifierFuelBudget(input.length), result: 'bytes', maxOutputBytes: MAX_VERIFIER_OUTPUT_BYTES })
+  if (!out.ok) throw new Error(`SEQUENCE_HEADER_UNCHECKED: ${out.reason}`)
+  const answer = decodeSequenceOutput(out.result as Uint8Array)
+  if (!('valid' in answer)) throw new Error('FINALITY_OUTPUT_INVALID: check')
+  return answer
 }
 
 function freshEntry(base: SequenceBase): Entry {

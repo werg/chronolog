@@ -6,6 +6,9 @@
  * otherwise. A rotation closes the driver of the old committee and opens one for the new. A driver and
  * its engine load when the device first takes such a seat: a session that joins no committee loads none.
  *
+ * Where the domain's policy asks for the application's state (`SequencePolicy.stateBefore`), attach it to
+ * the session first (`LogSession.attachAppState`): a member that does not know it certifies nothing.
+ *
  * The driver's only way into the session is a certificate (`LogSession.ingestCertificates`), judged
  * like a stranger's. Its frames go over the session's links to other members; certificates reach
  * everyone, members that were away included, by the links' own certificate exchange.
@@ -18,10 +21,23 @@ import type { CrashCommittee } from './crash-committee.js'
 import type { CommitteeClock, CommitteeTiming, MemberEquivocation, SequenceCommittee, SequenceCommitteeStatus } from './sequence-committee.js'
 import { sequenceCommitteeId, type SequencePolicy } from './settled-sequence.js'
 
+export type CommitteeKind = 'bft-qc' | 'crash-quorum'
+
+/**
+ * The engine a committee of `kind` runs (Malachite or Raft) from the bytes of this package's
+ * `engine.wasm`, which must be the build this version pins. Loaded and compiled only here.
+ */
+export async function createCommitteeEngine(kind: CommitteeKind, bytes: Uint8Array): Promise<ProtocolEngineFactory> {
+  const [{ createWasiProtocolEngine }, { PROTOCOL_ENGINE_MANIFESTS }] = await Promise.all([
+    import(/*! @chronolog-lazy */ '@chronolog/materializer/protocol-wasi'), import(/*! @chronolog-lazy */ '@chronolog/materializer/protocol-artifacts'),
+  ])
+  return createWasiProtocolEngine({ bytes, manifest: kind === 'bft-qc' ? PROTOCOL_ENGINE_MANIFESTS.bft : PROTOCOL_ENGINE_MANIFESTS.raft })
+}
+
 export interface CommitteeMemberOptions {
   readonly domain: string
-  /** The engine of the policy's kind (`tendermint-bft` for `bft-qc`, `raft-cft` for `crash-quorum`), or how to load it once a seat is taken. */
-  readonly engine: ProtocolEngineFactory | ((kind: 'bft-qc' | 'crash-quorum') => Promise<ProtocolEngineFactory>)
+  /** The engine of the policy's kind, or how to load it once a seat is taken: `loadCommitteeEngine` of `./native`, or `createCommitteeEngine` over bytes the caller fetches. */
+  readonly engine: ProtocolEngineFactory | ((kind: CommitteeKind) => Promise<ProtocolEngineFactory>)
   /** Where the vote journal lives. It must outlast the process: a member that lost it must not vote under the same key again. */
   readonly store: BytesStore
   /** Names this process in the journal; the last one to open it shuts out the others. */
@@ -35,7 +51,7 @@ export interface CommitteeMemberOptions {
 const OPTIONS = optionKeys<CommitteeMemberOptions>()(['domain', 'engine', 'store', 'owner', 'create', 'clock', 'timing', 'onEquivocation'])
 
 export interface CommitteeMember {
-  /** The driver's state; null while the session's key has no seat at the next height. `error` says why a seat could not be taken. */
+  /** The driver's state (`appState` tells a member that does not know its application's state, or saw another one); null while the session's key has no seat at the next height. `error` says why a seat could not be taken. */
   status(): { readonly committee: SequenceCommitteeStatus | null; readonly error: string | null }
   /** Resolves when everything given to the driver so far is dealt with. */
   settled(): Promise<void>
@@ -78,7 +94,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
       signer: { key: session.identity.publicKeyHex, signingSeed: session.identity.signingSeed },
       ...(create ? { create: true as const } : {}), ...(options.timing !== undefined ? { timing: options.timing } : {}),
       host: {
-        chain: side.chain, propose: side.propose, validate: side.validate, decided: side.decided, send: frames.send,
+        chain: side.chain, propose: side.propose, appState: side.appState, validate: side.validate, decided: side.decided, send: frames.send,
         ...(options.onEquivocation !== undefined ? { equivocation: options.onEquivocation } : {}),
       },
     })
@@ -120,9 +136,11 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
   }
 
   const detach = session.onSequence(changed => { if (changed === domain) void next().catch(() => undefined) })
+  const detachAppState = side.onAppState(() => { void next().catch(() => undefined) })
   const close = async (): Promise<void> => {
     closed = true
     detach()
+    detachAppState()
     frames.detach()
     timer?.()
     timer = null

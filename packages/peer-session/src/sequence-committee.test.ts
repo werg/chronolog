@@ -50,7 +50,8 @@ describe('a committee orders a domain', () => {
       expect(await verified(net, c)).toBe(true)
       expect(certificateSigners(net.policy, c.proof)).toHaveLength(3)
     }
-    expect(net.clock.time).toBe(1_000_000)
+    // No round timed out: each height only waited for a time past the last one's
+    expect(net.clock.time).toBe(1_000_002)
     net.close()
   })
 

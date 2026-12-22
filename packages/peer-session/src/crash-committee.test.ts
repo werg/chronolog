@@ -49,7 +49,8 @@ describe('a crash-tolerant committee orders a domain', () => {
       expect(net.sent).toEqual([])
       const began = net.clock.time
       for (let n = 1; n <= 3; n++) { net.fact(n); await net.run(10_000, net.settledBy(n)) }
-      expect(net.clock.time).toBe(began)
+      // Each height only waited for a time past the last one's
+      expect(net.clock.time).toBe(began + 2)
       expect(net.members.map(m => m.settled.map(b => b.ids))).toEqual(net.members.map(() => [[factId(1)], [factId(2)], [factId(3)]]))
       for (const c of net.members[0]!.certificates) {
         expect(await verified(net, c)).toBe(true)
@@ -66,11 +67,11 @@ describe('a crash-tolerant committee orders a domain', () => {
     const live = net.members.slice(1)
     net.fact(2); await net.run(60_000, net.settledBy(2, live))
     expect(live.map(m => m.chain.height)).toEqual([2, 2])
-    // The new leader goes on at once
+    // The new leader goes on as soon as there is a time past the last batch's
     const began = net.clock.time
     net.fact(3); await net.run(60_000, net.settledBy(3, live))
     expect(live.map(m => m.chain.height)).toEqual([3, 3])
-    expect(net.clock.time).toBe(began)
+    expect(net.clock.time).toBeLessThanOrEqual(began + 1)
     net.members[1]!.driver!.close(); net.members[1]!.driver = null
     net.fact(4); await net.run(60_000)
     expect(net.members[2]!.chain.height).toBe(3)
@@ -172,7 +173,7 @@ describe('a crash-tolerant committee orders a domain', () => {
     const commit = (id: number, signer: number) => {
       const batch = { height: 1, prev: sequenceGenesisHead(LOG, DOMAIN), atMs: 1_000_000, authorityMs: 1_000_000, ids: [factId(id)] }
       const signature = signMLDSA65Sync(keys[signer]!.signingSeed, crashCommitMessage(net.committee, sequenceBatchDigest(LOG, DOMAIN, batch)))
-      return new ByteWriter().u8(2).id(net.committee).u64(1).u32(1).id(batch.prev).time(batch.atMs).time(batch.authorityMs).u32(1).id(factId(id)).bytes(signature).done()
+      return new ByteWriter().u8(2).id(net.committee).u64(1).u32(1).id(batch.prev).time(batch.atMs).time(batch.authorityMs).u32(1).id(factId(id)).u8(0).bytes(signature).done()
     }
     driver.receive(commit(7, 2), 1)
     await driver.settled()

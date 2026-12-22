@@ -33,6 +33,8 @@ to a session and changes it with a rotation. Both work alike:
   signs anything there. After a write whose outcome is unknown it signs nothing until it is reopened.
 - **Batches wait for their facts.** A member votes for or signs a batch only when it holds what the
   batch orders, so a certificate also says that a quorum holds it.
+- **Batches wait for the state they name.** Where the policy asks for `stateBefore`, a member votes only
+  for a batch that names its own application's state before that batch ([how a host supplies it](SOVEREIGN_DOMAINS.md#the-applications-state-in-a-batch)).
 - **Lost frames are asked for** (`want`). Malachite members pass on each other's messages. Raft
   messages are for one reader, so every member of a Raft committee needs a link to every other.
 
@@ -41,6 +43,39 @@ to a session and changes it with a rotation. Both work alike:
 | One certificate a height rests on | the protocol, with fewer than a third of the weight lying | each member signing one batch a height, whatever Raft did |
 | Leader | another each height | the last height's, until it is gone |
 | Weights | yes | no: Raft counts members |
+
+### When members disagree about the application's state
+
+A member that does not know its state yet waits, as it does for a missing fact. The others go on
+without it if they are enough. It settles what they certify and votes again once it knows its state.
+
+A member that knows another state gives the batch no vote. `status().committee.appState.mismatch`
+shows the height, its own value and the proposed one. It is not blocked: it follows the certificates
+of the others. Look into it all the same, because two members computed different states from the same
+facts.
+
+If no quorum agrees, the domain stands still. In a `bft-qc` committee rounds go on, and the height
+settles as soon as enough members agree. In a `crash-quorum` committee a leader that finds no majority
+gives way after a while, so members that agree settle under another leader. But each member commits to
+one batch a height. If all of them committed to different ones, governance must name where to go on
+(`start` in a new policy).
+
+### Dates that are ahead
+
+Nobody begins a height before the last batch's time, so a batch dated ahead holds up the next one.
+
+- **`bft-qc`.** A member votes for a batch only once it is dated at most `maxLeadMs` ahead of its own
+  clock (default 1,000; at most `maxFutureSkewMs`). Until then it waits and does not refuse, and it
+  votes the moment its clock gets there. A member that dates its batches far ahead loses its round,
+  about 4 s with the default timing, when it is its turn. One that stays within the limit costs at
+  most `maxLeadMs`. Honest members whose clocks differ by more still settle: the votes come later,
+  and rounds grow longer until they fit. Keep the members' clocks closer than `maxLeadMs`.
+- **`crash-quorum` and `sequencer`** trust their members, so `maxFutureSkewMs` (default 60 s) is the
+  only limit. A Raft leader with a fast clock keeps its own pace. When another member takes over, the
+  chain stands still once, for as long as that clock was ahead. A sequencer paces only itself.
+- **`authorityMs`** gives no such hold. A member votes only when the authority domain is final through
+  it here, so a batch that names a later cut loses its round. It can't be later than `atMs`, nor
+  earlier than the last batch's.
 
 ### What the operator must keep
 
@@ -79,8 +114,19 @@ exports `chronolog_init(profile)` and the step entry points, and imports only `r
 `environ_get`, `environ_sizes_get`, `fd_write` (stderr) and `proc_exit`. It has no stdin loop,
 Asyncify transform or saved stack, and needs no SharedArrayBuffer.
 
-`@chronolog/materializer` ships it as `./engine.wasm`. Nothing imports it eagerly: a caller reads
-the bytes and asks for an engine.
+`@chronolog/peer-session` ships it for committee members. In Node, `loadCommitteeEngine` from
+`@chronolog/peer-session/native` reads it when a seat is taken. Elsewhere, fetch
+`@chronolog/peer-session/engine.wasm` and pass the bytes to `createCommitteeEngine(kind, bytes)`.
+
+```js
+import { joinCommittee } from '@chronolog/peer-session'
+import { loadCommitteeEngine } from '@chronolog/peer-session/native'
+
+await joinCommittee(session, { domain: 'pay', engine: loadCommitteeEngine, store, owner: 'server-1' })
+```
+
+`@chronolog/materializer` ships it as `./engine.wasm` too, for other hosts of the step machine.
+Nothing imports it eagerly: a caller reads the bytes and asks for an engine.
 
 ```js
 import { readFile } from 'node:fs/promises'

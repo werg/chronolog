@@ -57,7 +57,16 @@ export interface Member<D extends Driver> {
   readonly facts: Set<string>
   readonly equivocations: MemberEquivocation[]
   driver: D | null
+  /** The application's state at a height, where the policy asks for it; null while this member does not know it. */
+  appState: (height: number) => string | null
+  /** How far this member's clock is from the network's. */
+  skew: number
+  /** How far ahead of its clock this member dates its batches: a lie, which its own driver lets pass. */
+  ahead: number
 }
+
+/** The state every member that computes it right gets at a height. */
+export const stateAt = (height: number) => (0xa000 + height).toString(16).padStart(64, '0')
 
 /** A committee over a network that loses whatever `cut` says, with every member's chain kept as a session would. */
 export class Network<D extends Driver> {
@@ -72,21 +81,23 @@ export class Network<D extends Driver> {
     const policyKeys: SettlementKey[] = weights.map((weight, i) => weight === 1 ? keys[i]!.key : { key: keys[i]!.key, weight })
     this.policy = kind.policy(policyKeys, { intervalMs: 0, ...options })
     this.members = weights.map((_, index) => ({
-      index, store: new MemoryBytesStore(), chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null,
+      index, store: new MemoryBytesStore(), chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, appState: stateAt, skew: 0, ahead: 0,
     }))
   }
   get committee() { return sequenceCommitteeId(LOG, DOMAIN, this.policy, 0) }
   async start(index: number, options: { create?: true; seed?: number } = { create: true }): Promise<D> {
     const m = this.members[index]!, signer = keys[index]!
     m.driver = await this.kind.open({
-      logId: LOG, domain: DOMAIN, policy: this.policy, epoch: 0, signer, engine: this.kind.engine(), store: m.store, owner: 'test', clock: this.clock,
+      logId: LOG, domain: DOMAIN, policy: m.ahead > 0 ? { ...this.policy, maxLeadMs: this.policy.maxFutureSkewMs } : this.policy, epoch: 0, signer, engine: this.kind.engine(), store: m.store, owner: 'test', clock: { now: () => this.clock.now() + m.skew, after: this.clock.after },
       ...(options.create === true ? { create: true as const } : {}),
       host: {
         chain: () => m.chain,
         propose: chain => {
           const open = [...m.facts].filter(id => !m.settled.some(b => b.ids.includes(id))).sort()
-          return open.length === 0 ? null : { height: chain.height + 1, prev: chain.head, atMs: this.clock.now(), authorityMs: this.clock.now(), ids: open }
+          const atMs = Math.max(chain.atMs + 1, this.clock.now() + m.skew + m.ahead)
+          return open.length === 0 ? null : { height: chain.height + 1, prev: chain.head, atMs, authorityMs: atMs, ids: open }
         },
+        appState: chain => m.appState(chain.height),
         validate: (batch): BatchVerdict => batch.ids.every(id => m.facts.has(id)) ? 'valid' : 'wait',
         decided: c => { this.settle(m, c); for (const other of this.members) if (other !== m && !this.cut(index, other.index)) this.settle(other, c) },
         send: (frame, to) => {

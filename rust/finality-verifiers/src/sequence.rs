@@ -11,12 +11,20 @@
 //! State: empty (the chain starts at the context's start), or
 //! `u8 1, chain`, a chain being `u64 height, [32] head, i64 atMs, i64 authorityMs, i64 floorMs`.
 //!
-//! Context: `u8 kind (0 sequencer, 1 bft-qc, 2 crash-quorum), [32] sequence, i64 epoch, i64 windowMs,
-//! chain start, u32 n, n * ([1952] ML-DSA-65 public key, u64 weight)`.
+//! Context: `u8 kind (0 sequencer, 1 bft-qc, 2 crash-quorum), u8 stateBefore (1: headers carry it),
+//! [32] stateFormat (only when stateBefore is 1), [32] sequence, i64 epoch, i64 windowMs, chain start, u32 n, n * ([1952] ML-DSA-65 public key,
+//! u64 weight)`.
 //!
-//! Evidence (one certificate): `u64 height, [32] prev, i64 atMs, i64 authorityMs, u32 n, [32] * n ids,
-//! u32 len, proof`. Its digest is `SHA-256("chronolog/sequence-batch/v1" ‖ sequence ‖ height ‖ prev ‖
-//! atMs ‖ authorityMs ‖ n ‖ ids)`; a proof signs messages that name the digest:
+//! Header: `u64 height, [32] prev, i64 atMs, i64 authorityMs, u32 count, [32] idsHash, u8 hasStateBefore,
+//! and only when that is 1 `[32] stateFormat, [32] stateBefore`; 93 or 157 bytes. `idsHash` is
+//! `SHA-256("chronolog/sequence-ids/v1" ‖ u32 count ‖ [32] * count ids)`; `stateBefore` is the
+//! application's own root over its state before the batch (after the one at `height - 1`), and
+//! `stateFormat` names what kind of root: its characters, then zeros. A batch's digest is
+//! `SHA-256("chronolog/sequence-header/v1" ‖ sequence ‖ header)`, `sequence` naming the log and domain.
+//!
+//! Evidence (one certificate): `header, [32] * count ids, u32 len, proof`; for a check
+//! `header, u32 len, proof`, since the header and the proof are all a certificate rests on. A proof
+//! signs messages that name the digest:
 //! - sequencer: `[3309] signature` of `"chronolog/sequencer/v1" ‖ digest`;
 //! - bft-qc: `u32 round, u32 k, k * (u32 member, [3309])` of `"chronolog/bft-vote/v1" ‖ committee ‖
 //!   u8 2 (precommit) ‖ u64 height ‖ u32 round ‖ u8 1 ‖ digest`;
@@ -31,9 +39,10 @@
 //! (ascending)`, or
 //! `u8 3, u8 valid, [32] digest` for a check.
 //!
-//! Rules. A certificate extends the chain only at `height + 1`, over the current head, with times that
-//! do not go back, `authorityMs <= atMs`, distinct ids and a valid proof; anything else changes
-//! nothing. The ceiling is the authority domain's final cut: a batch whose `authorityMs` is past it
+//! Rules. A certificate extends the chain only at `height + 1`, over the current head, with an `atMs`
+//! past the last one's, an `authorityMs` not before it, `authorityMs <= atMs`, distinct ids and a valid proof; anything else changes
+//! nothing. Its ids are the header's: as many, hashing to `idsHash`. It carries an application state
+//! exactly when the context says so. The ceiling is the authority domain's final cut: a batch whose `authorityMs` is past it
 //! waits. A batch raises the floor to `atMs - windowMs` (it never falls, whatever window a later
 //! binding declares, so a fact refused on one replica is refused on all). Of the ids a batch names, in
 //! its order: one not proposed (decided already) is skipped; one dated before the floor is refused
@@ -69,6 +78,8 @@ pub struct Member<'a> {
 
 pub struct Context<'a> {
     pub kind: Kind,
+    /// The format of the state root every header must carry; none: no header carries one.
+    pub state_format: Option<Id>,
     pub sequence: Id,
     pub epoch: i64,
     pub window: i64,
@@ -109,6 +120,7 @@ impl<'a> Context<'a> {
             2 => Kind::CrashQuorum,
             _ => trap(),
         };
+        let state_format = if flag(&mut r) { Some(r.id()) } else { None };
         let sequence = r.id();
         let epoch = r.i64();
         let window = r.i64();
@@ -130,7 +142,7 @@ impl<'a> Context<'a> {
             members.push(Member { key, weight });
         }
         r.done();
-        Context { kind, sequence, epoch, window, start, members }
+        Context { kind, state_format, sequence, epoch, window, start, members }
     }
 
     /// The least weight that certifies a batch.
@@ -158,11 +170,82 @@ impl<'a> Context<'a> {
     }
 }
 
-pub struct Certificate<'a> {
+fn flag(r: &mut Reader) -> bool {
+    match r.u8() {
+        0 => false,
+        1 => true,
+        _ => trap(),
+    }
+}
+
+/// What a certificate's proof signs, through its digest: the batch, its ids by their hash alone.
+pub struct Header {
     pub height: u64,
     pub prev: Id,
     pub at: i64,
     pub authority: i64,
+    pub count: u32,
+    pub ids: Id,
+    /// The state root's format, and the root over the state before the batch.
+    pub state_before: Option<(Id, Id)>,
+}
+
+impl Header {
+    fn read(r: &mut Reader) -> Self {
+        Header {
+            height: r.u64(),
+            prev: r.id(),
+            at: r.i64(),
+            authority: r.i64(),
+            count: r.u32(),
+            ids: r.id(),
+            state_before: if flag(r) { Some((r.id(), r.id())) } else { None },
+        }
+    }
+
+    pub fn digest(&self, sequence: &Id) -> Id {
+        let mut h = Sha256::new();
+        h.update(b"chronolog/sequence-header/v1");
+        h.update(sequence);
+        h.update(self.height.to_le_bytes());
+        h.update(self.prev);
+        h.update(self.at.to_le_bytes());
+        h.update(self.authority.to_le_bytes());
+        h.update(self.count.to_le_bytes());
+        h.update(self.ids);
+        match &self.state_before {
+            None => h.update([0]),
+            Some((format, root)) => {
+                h.update([1]);
+                h.update(format);
+                h.update(root);
+            }
+        }
+        h.finalize().into()
+    }
+
+    /// Whether the header is well formed on its own, under the context.
+    fn well_formed(&self, ctx: &Context) -> bool {
+        self.height > 0
+            && self.authority <= self.at
+            && self.count as usize <= MAX_BATCH
+            && self.state_before.as_ref().map(|(format, _)| *format) == ctx.state_format
+    }
+}
+
+/// What `Header::ids` is over `ids`.
+pub fn ids_hash(ids: &[Id]) -> Id {
+    let mut h = Sha256::new();
+    h.update(b"chronolog/sequence-ids/v1");
+    h.update((ids.len() as u32).to_le_bytes());
+    for id in ids.iter() {
+        h.update(id);
+    }
+    h.finalize().into()
+}
+
+pub struct Certificate<'a> {
+    pub header: Header,
     pub ids: Vec<Id>,
     pub proof: &'a [u8],
 }
@@ -170,41 +253,22 @@ pub struct Certificate<'a> {
 impl<'a> Certificate<'a> {
     pub fn parse(bytes: &'a [u8]) -> Self {
         let mut r = Reader::new(bytes);
-        let height = r.u64();
-        let prev = r.id();
-        let at = r.i64();
-        let authority = r.i64();
-        let n = r.count(32);
-        let mut ids = Vec::with_capacity(n);
-        for _ in 0..n {
+        let header = Header::read(&mut r);
+        // Each id is taken from the bytes, so a count they cannot hold traps before it costs memory
+        let mut ids = Vec::new();
+        for _ in 0..header.count {
             ids.push(r.id());
         }
         let proof = r.bytes();
         r.done();
-        Certificate { height, prev, at, authority, ids, proof }
+        Certificate { header, ids, proof }
     }
 
-    pub fn digest(&self, sequence: &Id) -> Id {
-        let mut h = Sha256::new();
-        h.update(b"chronolog/sequence-batch/v1");
-        h.update(sequence);
-        h.update(self.height.to_le_bytes());
-        h.update(self.prev);
-        h.update(self.at.to_le_bytes());
-        h.update(self.authority.to_le_bytes());
-        h.update((self.ids.len() as u32).to_le_bytes());
-        for id in self.ids.iter() {
-            h.update(id);
-        }
-        h.finalize().into()
-    }
-
-    /// Whether the batch is well formed on its own (its proof aside).
-    fn well_formed(&self) -> bool {
-        self.height > 0
-            && self.authority <= self.at
-            && self.ids.len() <= MAX_BATCH
+    /// Whether the header is well formed and `ids` are the ones it commits to, each once (the proof aside).
+    fn well_formed(&self, ctx: &Context) -> bool {
+        self.header.well_formed(ctx)
             && self.ids.iter().collect::<BTreeSet<_>>().len() == self.ids.len()
+            && ids_hash(&self.ids) == self.header.ids
     }
 }
 
@@ -284,16 +348,17 @@ fn settle(ctx: &Context, chain: &mut Chain, call: &Call) -> (Vec<Id>, BTreeSet<I
     let mut order = Vec::new();
     let mut refused = BTreeSet::new();
     if let Some(bytes) = call.evidence {
-        let c = Certificate::parse(bytes);
-        let extends = c.well_formed()
-            && c.height == chain.height + 1
+        let certificate = Certificate::parse(bytes);
+        let c = &certificate.header;
+        let extends = c.height == chain.height + 1
             && c.prev == chain.head
-            && c.at >= chain.at
+            && c.at > chain.at
             && c.authority >= chain.authority
-            && c.authority <= call.ceiling;
+            && c.authority <= call.ceiling
+            && certificate.well_formed(ctx);
         if extends {
             let digest = c.digest(&ctx.sequence);
-            if certifies(ctx, c.height, &digest, c.proof) {
+            if certifies(ctx, c.height, &digest, certificate.proof) {
                 let floor = core::cmp::max(chain.floor, add(c.at, -ctx.window));
                 *chain = Chain { height: c.height, head: digest, at: c.at, authority: c.authority, floor };
                 let mut by_alias: BTreeMap<Id, usize> = BTreeMap::new();
@@ -303,7 +368,7 @@ fn settle(ctx: &Context, chain: &mut Chain, call: &Call) -> (Vec<Id>, BTreeSet<I
                     }
                 }
                 let mut placed: BTreeSet<Id> = BTreeSet::new();
-                for named in c.ids.iter() {
+                for named in certificate.ids.iter() {
                     let fact = match by_alias.get(named) {
                         Some(i) => &call.held[*i],
                         // Decided already, or no part of this chain: the runtime holds every id a
@@ -344,9 +409,12 @@ pub fn verify_sequence_bytes(input: &[u8]) -> Vec<u8> {
     let call = crate::parse_call(input);
     let ctx = Context::parse(call.context);
     if checking {
-        let c = Certificate::parse(call.evidence.unwrap_or_else(|| trap()));
-        let digest = c.digest(&ctx.sequence);
-        let valid = c.well_formed() && certifies(&ctx, c.height, &digest, c.proof);
+        let mut r = Reader::new(call.evidence.unwrap_or_else(|| trap()));
+        let header = Header::read(&mut r);
+        let proof = r.bytes();
+        r.done();
+        let digest = header.digest(&ctx.sequence);
+        let valid = header.well_formed(&ctx) && certifies(&ctx, header.height, &digest, proof);
         let mut out = Vec::new();
         put_len(&mut out, call.state.len());
         out.extend_from_slice(call.state);

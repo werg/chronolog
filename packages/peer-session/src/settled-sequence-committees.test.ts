@@ -124,7 +124,15 @@ class Mesh {
       if (done() || !this.clock.next(until)) break
     }
   }
-  async settle(ms = SLACK + 10): Promise<void> { this.clock.t += ms; await this.exchange(); await this.run(20_000, () => this.members.every(m => m.status().committee?.phase !== 'deciding')) }
+  async settle(ms = SLACK + 10): Promise<void> {
+    this.clock.t += ms
+    await this.exchange()
+    // A height begins once there is a time past the last one's: a moment later, and maybe more than one
+    for (let i = 0; i < 3; i++) {
+      await this.run(5)
+      await this.run(20_000, () => this.members.every(m => m.status().committee?.phase !== 'deciding'))
+    }
+  }
   async seat(s: LogSession, domain: string, options: { readonly create?: true; readonly store?: MemoryBytesStore } = { create: true }): Promise<CommitteeMember> {
     const member = await joinCommittee(s, { domain, engine: async kind => kind === 'bft-qc' ? engine : raft, store: options.store ?? new MemoryBytesStore(), owner: 'test', clock: this.clock, ...(options.create === true ? { create: true as const } : {}) })
     this.members.push(member)
@@ -252,6 +260,86 @@ describe('a bft-qc domain in a log session', () => {
     expect(genesis.domains[0]!.lane).toBe('settled-sequence')
     await mesh.close()
   }, 240_000)
+})
+
+const FORMAT = 'test/list/v1'
+const stateOf = (list: unknown) => bytesToHex(sha256Sync(utf8(JSON.stringify(list))))
+/** What a member's host does where batches name the application's state: here the hash of the final list. `base` is what the device started from (its checkpoint). */
+const namesState = (s: LogSession, domain: string, options: { readonly base?: readonly unknown[]; readonly of?: (list: unknown) => string } = {}) => s.attachAppState(domain, async at => {
+  const list = [...options.base ?? [], ...finalTexts(s, domain)]
+  await new Promise(resolve => setTimeout(resolve, 0))
+  // Asked only where the final fold stands
+  expect(at.height === 0 || list.length > 0).toBe(true)
+  return (options.of ?? stateOf)(list)
+})
+
+describe.each(['bft-qc', 'crash-quorum'] as const)('a %s domain whose batches name the application’s state', kind => {
+  const size = kind === 'bft-qc' ? 4 : 3
+  const start = () => committeeLog(size + 1, keys => [{ domain: 'pay', isDefaultDomain: true, topics: ['pay'], finality: (kind === 'bft-qc' ? bftPolicy : crashQuorumPolicy)(keys.slice(0, size), { ...TIMING, stateBefore: FORMAT }) }])
+
+  it('certifies the state after the last facts without being asked; a member with another state shows it and follows', async () => {
+    const { sessions, mesh, clock } = await start(), members = sessions.slice(0, size)
+    mesh.all(...sessions)
+    for (const s of members) await mesh.seat(s, 'pay')
+    await write(sessions[size]!, 'pay', 'one', clock.t + 1)
+    await mesh.exchange()
+    await mesh.settle()
+    // No member knows its state: nothing is certified, and each says why
+    for (const [i, s] of members.entries()) {
+      expect(s.finality('pay').sequence).toMatchObject({ height: 0, waiting: { kind: 'app-state' } })
+      expect(mesh.members[i]!.status().committee!.appState).toEqual({ known: false, mismatch: null })
+    }
+    for (const [i, s] of members.entries()) namesState(s, 'pay', i === 1 ? { of: list => stateOf([list, 'wrong']) } : {})
+    await mesh.settle()
+    await write(sessions[size]!, 'pay', 'two')
+    await mesh.exchange()
+    for (let i = 0; i < 3; i++) await mesh.settle()
+    for (const s of sessions) {
+      expect(finalTexts(s, 'pay')).toEqual(['one', 'two'])
+      expect(s.finality('pay').sequence!.head).toBe(sessions[0]!.finality('pay').sequence!.head)
+      expect(s.sequenceCertificates('pay').map(c => [c.batch.ids.length, c.batch.stateBefore!.root])).toEqual([[1, stateOf([])], [0, stateOf(['one'])], [1, stateOf(['one'])], [0, stateOf(['one', 'two'])]])
+    }
+    expect(mesh.members[1]!.status().committee!.appState!.mismatch).toMatchObject({ proposed: stateOf(['one', 'two']) })
+    expect(mesh.members[0]!.status().committee!.appState).toMatchObject({ known: true })
+    await mesh.close()
+  }, 120_000)
+
+  it('is certified by a member that joined from a checkpoint and never folded what came before', async () => {
+    const { sessions, mesh, clock, ids, genesis, facts } = await start(), members = sessions.slice(0, size), owner = sessions[0]!
+    mesh.all(...sessions)
+    const last = size - 1
+    // The last member's device has never run: no seat, no store
+    for (const s of members.slice(0, last)) { await mesh.seat(s, 'pay'); namesState(s, 'pay') }
+    await write(owner, 'pay', 'one')
+    await mesh.exchange()
+    for (let i = 0; i < 2; i++) await mesh.settle()
+    clock.t += 61_000
+    for (let i = 0; i < 3; i++) await mesh.settle()
+    const bundle = (await owner.exportCheckpoint('pay'))!, { throughMs } = bundle.header, { stateRoot } = bundle
+    const claim = signCheckpointClaim(ids[0]!, { logId: genesis.logId, domain: 'pay', throughMs, stateRoot })
+    mesh.cut(sessions[last]!)
+    const fresh = open(genesis, ids[last]!, clock)
+    await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await fresh.ingestAnchors(owner.anchorStatements(AUTHORITY_DOMAIN))
+    const checkpoint = { domain: 'pay', throughMs, stateRoot, claim }
+    expect(await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['pay'], refused: [] })
+    expect(finalTexts(fresh, 'pay')).toEqual([])
+    for (const s of sessions) if (s !== sessions[last]) mesh.link(s, fresh)
+    // One of the others stops: the new device's vote is needed
+    await mesh.members.splice(1, 1)[0]!.close()
+    await mesh.seat(fresh, 'pay')
+    await write(owner, 'pay', 'two')
+    await mesh.exchange()
+    for (let i = 0; i < 2; i++) await mesh.settle()
+    expect(finalTexts(owner, 'pay')).toEqual(['one'])
+    expect(fresh.finality('pay').sequence!.waiting).toEqual({ kind: 'app-state' })
+    namesState(fresh, 'pay', { base: ['one'] })
+    for (let i = 0; i < 3; i++) await mesh.settle()
+    expect(finalTexts(owner, 'pay')).toEqual(['one', 'two'])
+    expect(finalTexts(fresh, 'pay')).toEqual(['two'])
+    expect(owner.sequenceCertificates('pay').at(-1)!.batch).toMatchObject({ ids: [], stateBefore: { format: FORMAT, root: stateOf(['one', 'two']) } })
+    await mesh.close()
+  }, 120_000)
 })
 
 describe('different orderings in one log', () => {
