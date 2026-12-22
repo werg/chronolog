@@ -318,16 +318,13 @@ importers:
       '@chronolog/canonical':
         specifier: workspace:*
         version: link:../canonical
-      '@noble/hashes':
-        specifier: 1.8.0
-        version: 1.8.0
     devDependencies:
       '@chronolog/datalog':
         specifier: workspace:*
         version: link:../datalog
-      '@chronolog/kernel':
-        specifier: workspace:*
-        version: link:../kernel
+      '@noble/hashes':
+        specifier: 1.8.0
+        version: 1.8.0
       fast-check:
         specifier: 4.11.0
         version: 4.11.0

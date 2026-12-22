@@ -4,9 +4,8 @@ import { authorityInputFacts, can, derivedFromResult, type AuthorityState } from
 import { ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES } from '@chronolog/authority/model'
 import { authorityRuleSet } from '@chronolog/authority/rules'
 import { describe, expect, it } from 'vitest'
-import { check, prove } from './witness.js'
+import { check, Tree } from './index.js'
 import { canByPaths, heldRow, type ShownRow, targetRow } from './rights.js'
-import { treeOf } from './tree.js'
 
 const pid = (n: number): string => `pid:${n.toString(16).padStart(64, '0')}`
 const DEVICES = [1, 2, 3, 4].map(pid)
@@ -68,13 +67,13 @@ const page: fc.Arbitrary<Page> = fc.record({
 function shownBy(state: AuthorityState): { readonly read: ShownRow; readonly asked: string[][] } {
   // Device 4 has no row of its own unless it holds something: a stranger
   const held = Object.fromEntries([...DEVICES, ANYONE].map(d => [d, heldRow(state, d)] as const).filter(([, row]) => Object.keys(row).length > 0))
-  const tree = treeOf({ held, target: Object.fromEntries(TARGETS.slice(1).map(t => [t, targetRow(state, t)])) })
+  const tree = Tree.of({ held, target: Object.fromEntries(TARGETS.slice(1).map(t => [t, targetRow(state, t)])) })
   const asked: string[][] = []
   return {
     asked,
     read: path => {
       asked.push([...path])
-      const answer = check(tree.digest, path, prove(tree, path))
+      const answer = check(tree.root, path, tree.prove(path))
       if (answer.found === false) return undefined
       if (answer.found !== 'value') throw new Error('not a plain value')
       return answer.value

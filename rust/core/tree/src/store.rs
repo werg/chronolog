@@ -6,7 +6,6 @@ use crate::layout::{self, Kind, Salt, Salted, PIECE};
 use crate::{cbor, hash, keys, Digest, Error, Result, EMPTY};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::cmp::Ordering;
 
 /// A node of a `Store`.
 pub type Id = u32;
@@ -68,17 +67,17 @@ pub enum What<'a> {
     /// A value in canonical CBOR. A list grows by an edit right after its end.
     Value(&'a [u8]),
     Record(&'a [u8; 64]),
-    /// Only a map's entry can go.
+    /// Nothing is there any more: a map's entry, or items at the end of a list.
     Gone,
 }
 
 /// What a map's entry becomes: `value` is NONE when it goes.
 #[derive(Clone, Copy)]
-struct Entry {
-    place: Digest,
-    value: Id,
-    /// The leaf that has it already.
-    leaf: Id,
+pub(crate) struct Entry {
+    pub place: Digest,
+    pub value: Id,
+    /// The leaf that has it already, if it stays.
+    pub leaf: Id,
 }
 
 impl Store {
@@ -278,14 +277,8 @@ impl Store {
         let mut entries: Vec<Entry> = Vec::with_capacity(changes.len() + 1);
         entries.extend(changes.iter().filter(|c| c.value != NONE));
         if let Some(old) = old {
-            match changes.binary_search_by(|c| c.place.cmp(&old.place)) {
-                // Set to what it was
-                Ok(i) if changes[i].value == old.value => return self.with_only(changes, i, old, depth, grown),
-                Ok(_) => {}
-                Err(_) => {
-                    let at = entries.partition_point(|e| e.place < old.place);
-                    entries.insert(at, old);
-                }
+            if changes.binary_search_by(|c| c.place.cmp(&old.place)).is_err() {
+                entries.insert(entries.partition_point(|e| e.place < old.place), old);
             }
             *grown -= 1;
         }
@@ -293,19 +286,12 @@ impl Store {
         self.map_of(depth, &entries)
     }
 
-    /// `map_with` for a leaf whose own change keeps its value.
-    fn with_only(&mut self, changes: &[Entry], at: usize, old: Entry, depth: usize, grown: &mut i64) -> Result<Id> {
-        let mut entries: Vec<Entry> = changes.to_vec();
-        entries[at] = old;
-        entries.retain(|e| e.value != NONE);
-        *grown += entries.len() as i64 - 1;
-        self.map_of(depth, &entries)
-    }
-
-    fn map_of(&mut self, depth: usize, entries: &[Entry]) -> Result<Id> {
+    pub(crate) fn map_of(&mut self, depth: usize, entries: &[Entry]) -> Result<Id> {
         match entries {
             [] => Ok(NONE),
             [e] => Ok(if e.leaf != NONE { e.leaf } else { self.add(Body::Leaf { place: e.place, value: e.value }) }),
+            // Two keys with one hash of 256 bits. No change can bring this about for less than breaking the hash
+            _ if depth == 256 => Err(Error::Edit("two keys have one place")),
             _ => {
                 let (l, r) = entries.split_at(entries.partition_point(|e| !layout::turn(&e.place, depth)));
                 let left = self.map_of(depth + 1, l)?;
@@ -315,8 +301,12 @@ impl Store {
         }
     }
 
-    fn close_map(&mut self, root: Id, count: u64, salt: Option<Salt>) -> Id {
+    pub(crate) fn close_map(&mut self, root: Id, count: u64, salt: Option<Salt>) -> Id {
         self.add(Body::Map { root, count, salt: salt.map(Box::new) })
+    }
+
+    fn close_list(&mut self, root: Id, count: u64, salt: Option<Salt>) -> Id {
+        self.add(Body::List { root, count, salt: salt.map(Box::new) })
     }
 
     fn map_get(&mut self, root: Id, place: &Digest) -> Result<Id> {
@@ -402,46 +392,65 @@ impl Store {
 
     /// The tree of a value in canonical CBOR; in a private domain with the salts of its place.
     pub fn build(&mut self, value: &[u8], salted: Option<&Salted>) -> Result<Id> {
-        self.change(|s| s.value(value, salted))
+        self.change(|s| s.value(value, salted, cbor::MAX_NESTING))
     }
 
-    fn value(&mut self, item: &[u8], salted: Option<&Salted>) -> Result<Id> {
-        let (major, n, size) = cbor::head(item, 0)?;
-        if cbor::end(item, 0, cbor::MAX_NESTING)? != item.len() {
-            return Err(Error::Value("something follows its end"));
+    /// `item` is one whole value, `room` how deep it may be nested.
+    fn value(&mut self, item: &[u8], salted: Option<&Salted>, room: u32) -> Result<Id> {
+        let (node, end) = self.item(item, 0, salted, room)?;
+        if end == item.len() { Ok(node) } else { Err(Error::Value("something follows its end")) }
+    }
+
+    /// The value at `at`, and where it ends.
+    fn item(&mut self, b: &[u8], at: usize, salted: Option<&Salted>, room: u32) -> Result<(Id, usize)> {
+        let (major, n, size) = cbor::head(b, at)?;
+        let mut to = at + size;
+        if matches!(major, 4 | 5) && room == 0 {
+            return Err(Error::Value("nested too deep"));
         }
-        match major {
-            4 => {
-                let mut items = Vec::new();
-                let mut at = size;
-                for index in 0..n {
-                    let to = cbor::end(item, at, cbor::MAX_NESTING)?;
-                    items.push((index, self.value(&item[at..to], salted.map(|s| s.item(index)).as_ref())?));
-                    at = to;
-                }
-                let root = self.list_with(NONE, 0, n, &items)?;
-                Ok(self.add(Body::List { root, count: n, salt: salted.map(|s| Box::new(s.salt)) }))
+        if major == 4 {
+            let mut items = Vec::new();
+            for index in 0..n {
+                let (value, end) = self.item(b, to, salted.map(|s| s.item(index)).as_ref(), room - 1)?;
+                items.push((index, value));
+                to = end;
             }
-            5 if cbor::f64_text(item).is_none() => {
-                let mut entries = Vec::new();
-                let mut members = cbor::Members::new(item)?;
-                while let Some((key, value)) = members.next()? {
-                    let place = layout::place(&cbor::key_step(key)?);
-                    entries.push(Entry { place, value: self.value(value, salted.map(|s| s.member(&place)).as_ref())?, leaf: NONE });
-                }
-                entries.sort_unstable_by_key(|e| e.place);
-                let root = self.map_of(0, &entries)?;
-                Ok(self.close_map(root, n, salted.map(|s| s.salt)))
-            }
-            _ if !cbor::plain(item) => Err(Error::Value("not a plain value in its one form")),
-            2 | 3 if n > PIECE as u64 => {
-                let pieces = item[size..].chunks(PIECE).enumerate().map(|(i, p)| layout::piece(p, salted.map(|s| s.item(i as u64).salt).as_ref()));
-                let root = layout::list_root(pieces.collect());
-                let kind = if major == 3 { Kind::Text } else { Kind::Bytes };
-                Ok(self.add(Body::Long(Box::new(Long { kind, count: n, root, salt: salted.map(|s| s.salt) }))))
-            }
-            _ => Ok(self.plain(item, salted.map(|s| s.salt))),
+            let root = self.list_with(NONE, 0, n, &items)?;
+            return Ok((self.close_list(root, n, salted.map(|s| s.salt)), to));
         }
+        if major == 5 {
+            let mut entries = Vec::new();
+            let mut last: &[u8] = &[];
+            for _ in 0..n {
+                let from = to;
+                to = cbor::end(b, from, 0)?;
+                let key = &b[from..to];
+                // Keys rise: shorter first, then by their bytes
+                if (last.len(), last) >= (key.len(), key) {
+                    return Err(Error::Value("the keys of a map are not in order"));
+                }
+                last = key;
+                let place = layout::place(&cbor::key_step(key)?);
+                let (value, end) = self.item(b, to, salted.map(|s| s.member(&place)).as_ref(), room - 1)?;
+                entries.push(Entry { place, value, leaf: NONE });
+                to = end;
+            }
+            entries.sort_unstable_by_key(|e| e.place);
+            let root = self.map_of(0, &entries)?;
+            return Ok((self.close_map(root, n, salted.map(|s| s.salt)), to));
+        }
+        let to = cbor::end(b, at, 1)?;
+        let item = &b[at..to];
+        if !cbor::plain(item) {
+            return Err(Error::Value("not a plain value in its one form"));
+        }
+        if !matches!(major, 2 | 3) || n <= PIECE as u64 {
+            return Ok((self.plain(item, salted.map(|s| s.salt)), to));
+        }
+        let pieces = item[size..].chunks(PIECE).enumerate().map(|(i, p)| layout::piece(p, salted.map(|s| s.item(i as u64).salt).as_ref()));
+        let root = layout::list_root(pieces.collect());
+        let kind = if major == 3 { Kind::Text } else { Kind::Bytes };
+        Ok((self.add(Body::Long(Box::new(Long { kind, count: n, root, salt: salted.map(|s| s.salt) }))), to))
     }
 
     pub(crate) fn plain(&mut self, item: &[u8], salt: Option<Salt>) -> Id {
@@ -451,94 +460,6 @@ impl Store {
             return self.add(Body::Short { size: item.len() as u8, bytes });
         }
         self.add(Body::Value { bytes: item.into(), salt: salt.map(Box::new) })
-    }
-
-    /// The tree of `new`, made from `tree`, which is the one of `old`. Only what differs is hashed.
-    pub fn update(&mut self, tree: Id, old: &[u8], new: &[u8], salted: Option<&Salted>) -> Result<Id> {
-        self.change(|s| s.next(tree, old, new, salted))
-    }
-
-    fn next(&mut self, node: Id, old: &[u8], new: &[u8], salted: Option<&Salted>) -> Result<Id> {
-        if old == new {
-            return Ok(node);
-        }
-        let (was, before, old_at) = cbor::head(old, 0)?;
-        let (is, count, new_at) = cbor::head(new, 0)?;
-        let number = cbor::f64_text(old).is_some() || cbor::f64_text(new).is_some();
-        if was != is || number || !matches!(is, 4 | 5) {
-            return self.value(new, salted);
-        }
-        if cbor::end(new, 0, cbor::MAX_NESTING)? != new.len() {
-            return Err(Error::Value("something follows its end"));
-        }
-        let mismatch = Err(Error::Edit("this is not the tree of the value it is said to come from"));
-        if is == 4 {
-            let Body::List { root, count: had, .. } = *self.open(node)? else { return mismatch };
-            if had != before {
-                return mismatch;
-            }
-            let (mut a, mut b) = (old_at, new_at);
-            let mut changes = Vec::new();
-            for index in 0..count {
-                let to = cbor::end(new, b, cbor::MAX_NESTING)?;
-                let item = &new[b..to];
-                b = to;
-                let below = salted.map(|s| s.item(index));
-                if index < before {
-                    let to = cbor::end(old, a, cbor::MAX_NESTING)?;
-                    let was = &old[a..to];
-                    a = to;
-                    if was != item {
-                        let node = self.list_get(root, before, index)?;
-                        changes.push((index, self.next(node, was, item, below.as_ref())?));
-                    }
-                } else {
-                    changes.push((index, self.value(item, below.as_ref())?));
-                }
-            }
-            let root = self.list_with(root, before, count, &changes)?;
-            return Ok(self.add(Body::List { root, count, salt: salted.map(|s| Box::new(s.salt)) }));
-        }
-        let Body::Map { root, count: had, .. } = *self.open(node)? else { return mismatch };
-        if had != before {
-            return mismatch;
-        }
-        let (mut olds, mut news) = (cbor::Members::new(old)?, cbor::Members::new(new)?);
-        let (mut a, mut b) = (olds.next()?, news.next()?);
-        let mut changes = Vec::new();
-        loop {
-            // Both rise in the same order
-            let order = match (&a, &b) {
-                (None, None) => break,
-                (Some(_), None) => Ordering::Less,
-                (None, Some(_)) => Ordering::Greater,
-                (Some(a), Some(b)) => cbor::order(a.0, b.0),
-            };
-            if order == Ordering::Less {
-                changes.push(Entry { place: layout::place(&cbor::key_step(a.unwrap().0)?), value: NONE, leaf: NONE });
-                a = olds.next()?;
-                continue;
-            }
-            let (key, value) = b.unwrap();
-            let was = if order == Ordering::Equal { a.map(|a| a.1) } else { None };
-            if was != Some(value) {
-                let place = layout::place(&cbor::key_step(key)?);
-                let below = salted.map(|s| s.member(&place));
-                let value = match was {
-                    None => self.value(value, below.as_ref())?,
-                    Some(was) => match self.map_get(root, &place)? {
-                        NONE => return mismatch,
-                        node => self.next(node, was, value, below.as_ref())?,
-                    },
-                };
-                changes.push(Entry { place, value, leaf: NONE });
-            }
-            if order == Ordering::Equal {
-                a = olds.next()?;
-            }
-            b = news.next()?;
-        }
-        self.map_changed(root, before, changes, salted)
     }
 
     fn map_changed(&mut self, root: Id, count: u64, mut changes: Vec<Entry>, salted: Option<&Salted>) -> Result<Id> {
@@ -595,7 +516,7 @@ impl Store {
             return Err(Error::Edit("a step of a path is text, bytes or a whole number"));
         }
         let mut sorted: Vec<&Edit> = edits.iter().collect();
-        sorted.sort_by(|a, b| a.path.cmp(b.path));
+        sorted.sort_unstable_by(|a, b| a.path.cmp(b.path));
         self.change(|s| if sorted.is_empty() { Ok(tree) } else { s.edited(tree, 0, &sorted, salted) })
     }
 
@@ -606,7 +527,8 @@ impl Store {
                 return Err(Error::Edit("one place is changed twice"));
             }
             return match edits[0].what {
-                What::Value(item) => self.value(item, salted),
+                // A state never gets deeper than a value may be
+                What::Value(item) => self.value(item, salted, cbor::MAX_NESTING.saturating_sub(depth as u32)),
                 What::Record(bytes) => Ok(self.add(Body::Record(Box::new(*bytes)))),
                 What::Gone => Err(Error::Edit("a state cannot go")),
             };
@@ -624,6 +546,7 @@ impl Store {
         }
         let mut entries = Vec::new();
         let mut items = Vec::new();
+        let mut went = Vec::new();
         for group in edits.chunk_by(|a, b| a.path[depth] == b.path[depth]) {
             let step = &group[0].path[depth];
             // An edit that ends here sets this member, whatever it was
@@ -633,10 +556,11 @@ impl Store {
                 return Err(Error::Edit("one place is changed twice"));
             }
             if list {
-                if gone {
-                    return Err(Error::Edit("an item of a list cannot go"));
-                }
                 let index = layout::index(step, u64::MAX).ok_or(Error::Edit("an item of a list has a number"))?;
+                if gone {
+                    went.push(index);
+                    continue;
+                }
                 let old = if ends || index >= count { NONE } else { self.list_get(root, count, index)? };
                 items.push((index, self.edited(old, depth + 1, group, salted.map(|s| s.item(index)).as_ref())?));
             } else {
@@ -650,9 +574,15 @@ impl Store {
             return self.map_changed(root, count, entries, salted);
         }
         items.sort_unstable_by_key(|i| i.0);
-        let after = count.max(items.last().map_or(0, |i| i.0.saturating_add(1)));
+        went.sort_unstable();
+        let after = match went.first() {
+            // Only the end of a list can go
+            Some(&first) if went.iter().copied().ne(first..count) => return Err(Error::Edit("an item goes from the middle of a list")),
+            Some(&first) => first,
+            None => count.max(items.last().map_or(0, |i| i.0.saturating_add(1))),
+        };
         let root = self.list_with(root, count, after, &items)?;
-        Ok(self.add(Body::List { root, count: after, salt: salted.map(|s| Box::new(s.salt)) }))
+        Ok(self.close_list(root, after, salted.map(|s| s.salt)))
     }
 }
 

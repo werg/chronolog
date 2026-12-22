@@ -33,8 +33,8 @@ const NOTHING = 7
 const LEAF = 8
 const INNER = 9
 
-/** The most parts inside each other. A map of a million entries takes about 22, and calls must not run out of stack. */
-const MAX_DEPTH = 1000
+/** The most containers inside each other, as in any value. A map can be 256 levels deep in each, so there is no smaller limit on the whole. */
+const MAX_CONTAINERS = 64
 
 /** What a state has at a path. */
 export type Answer =
@@ -212,7 +212,7 @@ class Reader {
   readonly #salted: boolean
   #at = 1
   #nodes: number
-  #depth = 0
+  #containers = 0
   /** Entries seen in the part of a map being read, and whether a part of it is a stub (which has at least one). */
   #entries = 0
   #stubs = false
@@ -231,6 +231,14 @@ class Reader {
   }
 
   #node(tag: number): TreeNode {
+    if (tag !== MAP && tag !== LIST && tag !== TEXT && tag !== BYTES) return this.#plain(tag)
+    need((this.#containers += 1) <= MAX_CONTAINERS, 'it is nested too deep')
+    const container = this.#container(tag)
+    this.#containers -= 1
+    return container
+  }
+
+  #plain(tag: number): TreeNode {
     if (tag === STUB) return this.#stub()
     if (tag === VALUE) {
       const salt = this.#salt()
@@ -238,8 +246,11 @@ class Reader {
       need(plainOf(bytes) !== undefined, 'a value is not written as a plain value is')
       return { type: 'value', digest: valueDigest(bytes, salt), bytes, ...(salt && { salt }) }
     }
-    if (tag === RECORD) return recordNode(this.#bytes(64))
-    need(tag === MAP || tag === LIST || tag === TEXT || tag === BYTES, 'unknown part')
+    need(tag === RECORD, 'unknown part')
+    return recordNode(this.#bytes(64))
+  }
+
+  #container(tag: number): TreeNode {
     const count = this.#number(8)
     const salt = this.#salt()
     if (tag === MAP) {
@@ -264,7 +275,6 @@ class Reader {
     const tag = this.#tag()
     if (tag === NOTHING) return null
     if (tag === INNER) {
-      this.#deeper()
       need(turns.length < 256, 'a map is too deep')
       turns.push(0)
       const left = this.#map(turns)
@@ -273,7 +283,6 @@ class Reader {
       turns.pop()
       // Beside an empty part there must be more than one entry, and that has to be shown
       if (left === null || right === null) need((left ?? right)?.type === 'inner', 'an entry that is alone in its part is not written as one')
-      this.#depth -= 1
       return joinMap(left, right)
     }
     this.#entries += 1
@@ -284,29 +293,19 @@ class Reader {
     need(tag === LEAF, 'unknown part')
     const place = this.#digest()
     need(turns.every((t, depth) => t === turn(place, depth)), 'an entry stands where its key does not belong')
-    this.#deeper()
     const value = this.#node(this.#tag())
-    this.#depth -= 1
     return { type: 'leaf', digest: mapLeafDigest(place, value.digest), place, value }
   }
 
   #list(level: number, start: number, count: number): ListNode<TreeNode> {
     const tag = this.#tag()
-    this.#deeper()
-    let part: ListNode<TreeNode>
-    if (level === 0) part = this.#node(tag)
-    else if (tag === STUB) part = this.#stub()
-    else {
-      need(tag === INNER, 'unknown part')
-      const half = start + 2 ** (level - 1)
-      const left = this.#list(level - 1, start, count)
-      part = joinList(left, half < count ? this.#list(level - 1, half, count) : null, level)
-    }
-    this.#depth -= 1
-    return part
+    if (level === 0) return this.#node(tag)
+    if (tag === STUB) return this.#stub()
+    need(tag === INNER, 'unknown part')
+    const half = start + 2 ** (level - 1)
+    const left = this.#list(level - 1, start, count)
+    return joinList(left, half < count ? this.#list(level - 1, half, count) : null, level)
   }
-
-  #deeper(): void { need((this.#depth += 1) <= MAX_DEPTH, 'it is too deep') }
 
   #tag(): number {
     need((this.#nodes -= 1) >= 0, 'it has too many nodes')

@@ -4,7 +4,7 @@
  */
 import { blake3 } from '@noble/hashes/blake3'
 import fc from 'fast-check'
-import { encodeKernelCbor } from '@chronolog/kernel'
+import { encodeValue } from '../value.js'
 
 const text = new TextEncoder()
 const cat = (...parts: readonly Uint8Array[]): Uint8Array => Uint8Array.from(parts.flatMap(p => [...p]))
@@ -58,7 +58,7 @@ export function modelDigest(value: unknown, s?: ModelSalts): Uint8Array {
       .map(([k, v]) => { const place = modelPlace(k); return [place, modelDigest(v, under(s, place))] as const })
     return modelTop(modelMap(entries), 1, entries.length, s)
   }
-  const plain = encodeKernelCbor(value)
+  const plain = encodeValue(value)
   return s ? h('salted-value', s.salt, plain) : h('value', plain)
 }
 

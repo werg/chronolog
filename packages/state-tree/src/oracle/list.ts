@@ -38,7 +38,7 @@ export function listWith<T extends Hashed>(list: List<T>, count: number, changes
   })
   const grown = count - list.count
   if (grown > 0 && (sorted.length < grown || sorted[sorted.length - grown]!.index !== list.count)) throw new Error('STATE_TREE_GAP: a new item is missing')
-  if (count === 0) return EMPTY_LIST as List<T>
+  if (count === 0) return EMPTY_LIST
   const depth = listDepth(count)
   let root = list.root
   // Shorter: the part that stays is the leftmost. Longer: the old tree becomes the leftmost part

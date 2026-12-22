@@ -1,6 +1,6 @@
 /**
  * The state tree of a value (docs/STATE_TREE.md §1): an object or a `Map` is a map of its members, an array a list, a
- * long text or byte string a list of pieces, and anything else a plain value in the kernel's canonical encoding. There is
+ * long text or byte string a list of pieces, and anything else a plain value. There is
  * no size below which an object stays whole, so a path to one member shows no other.
  */
 import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes, utf8 } from '@chronolog/canonical'
@@ -82,12 +82,16 @@ function longNode(type: 'text' | 'bytes', bytes: Uint8Array, salted: Salted | un
   return { type, digest: topDigest(root, KIND[type], bytes.length, salted?.salt), count: bytes.length, root, list, ...(salted && { salt: salted.salt }) }
 }
 
-/** A plain value's bytes, as `encodeKernelCbor` writes them (tree.test.ts compares the two). */
+/** A plain value's bytes: canonical CBOR, and a number that is no safe whole one as a double. */
 export function plainBytes(value: unknown): Uint8Array {
   if (value === undefined || value === null) return encodeCanonicalCbor(null)
   if (typeof value === 'number') {
     if (!Number.isFinite(value)) throw new Error('STATE_TREE_VALUE: a number is not finite')
-    return encodeCanonicalCbor(Number.isSafeInteger(value) ? BigInt(value) : new Map([['$f64', String(value)]]))
+    if (Number.isSafeInteger(value)) return encodeCanonicalCbor(BigInt(value))
+    const double = new DataView(new ArrayBuffer(9))
+    double.setUint8(0, 0xfb)
+    double.setFloat64(1, value)
+    return new Uint8Array(double.buffer)
   }
   if (typeof value === 'string') keyBytes(value)
   else if (typeof value !== 'boolean' && typeof value !== 'bigint' && !(value instanceof Uint8Array)) throw new Error(`STATE_TREE_VALUE: ${typeof value} is no value`)
@@ -99,9 +103,8 @@ export type Plain = null | boolean | number | bigint | string | Uint8Array
 /** The plain value `bytes` spell, or undefined when `treeOf` would not have written them. */
 export function plainOf(bytes: Uint8Array): Plain | undefined {
   try {
-    let value: unknown = decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
-    if (value instanceof Map) value = Number(value.get('$f64'))
-    else if (typeof value === 'bigint' && Number.isSafeInteger(Number(value))) value = Number(value)
+    let value: unknown = bytes[0] === 0xfb ? new DataView(bytes.buffer, bytes.byteOffset).getFloat64(1) : decodeCanonicalCbor(bytes, DEFAULT_DECODE_LIMITS)
+    if (typeof value === 'bigint' && Number.isSafeInteger(Number(value))) value = Number(value)
     const node = plainNode(value, undefined)
     return node.type === 'value' && equalBytes(node.bytes, bytes) ? value as Plain : undefined
   } catch {
@@ -117,62 +120,15 @@ function members(value: object): readonly (readonly [Step, unknown])[] {
 }
 
 // ---------------------------------------------------------------------------------------------
-// From one state to the next
+// Changes
 
 /** What to change, found without touching the tree. */
 type Change =
   | { readonly kind: 'record'; readonly bytes: Uint8Array }
   | { readonly kind: 'steps'; readonly steps: Map<string, { readonly step: Step; change: Change | null }> }
   | { readonly kind: 'set'; readonly value: unknown }
-  | { readonly kind: 'map'; readonly members: readonly (readonly [Step, Change | null])[] }
-  | { readonly kind: 'list'; readonly count: number; readonly items: readonly (readonly [number, Change])[] }
 
-function difference(before: unknown, after: unknown): Change | null {
-  if (Object.is(before, after)) return null
-  if (Array.isArray(before) && Array.isArray(after)) {
-    const items: [number, Change][] = []
-    for (let i = 0; i < after.length; i++) {
-      const c = i < before.length ? difference(before[i] ?? null, after[i] ?? null) : { kind: 'set', value: after[i] } as const
-      if (c !== null) items.push([i, c])
-    }
-    return items.length === 0 && before.length === after.length ? null : { kind: 'list', count: after.length, items }
-  }
-  if (isObject(before) && isObject(after)) {
-    const changed: [Step, Change | null][] = []
-    if (before instanceof Map || after instanceof Map) {
-      // Seldom, so by content: an object and a `Map` with the same members have the same tree
-      const old = new Map(members(before))
-      const now = new Map(members(after))
-      for (const [key, v] of now) add(changed, key, old.has(key), old.get(key), v)
-      for (const key of old.keys()) if (!now.has(key)) changed.push([key, null])
-    } else {
-      const old = before as Record<string, unknown>
-      const now = after as Record<string, unknown>
-      const has = (o: object, key: string): boolean => Object.prototype.hasOwnProperty.call(o, key)
-      for (const key of Object.keys(now)) if (now[key] !== undefined) add(changed, key, has(old, key) && old[key] !== undefined, old[key], now[key])
-      for (const key of Object.keys(old)) if (old[key] !== undefined && (!has(now, key) || now[key] === undefined)) changed.push([key, null])
-    }
-    return changed.length === 0 ? null : { kind: 'map', members: changed }
-  }
-  if (before instanceof Uint8Array && after instanceof Uint8Array && before.length === after.length && before.every((b, i) => b === after[i])) return null
-  return { kind: 'set', value: after }
-}
-
-function add(changed: [Step, Change | null][], key: Step, known: boolean, before: unknown, after: unknown): void {
-  const c = known ? difference(before ?? null, after ?? null) : { kind: 'set', value: after } as const
-  if (c !== null) changed.push([key, c])
-}
-
-/**
- * The tree of `after`, made from `tree`, which is the one of `before`. It hashes only what differs, and shares the rest.
- * The two values are compared member by member, so parts that are the same object cost nothing.
- */
-export function treeWith(tree: TreeNode, before: unknown, after: unknown, salted?: Salted): TreeNode {
-  const c = difference(before, after)
-  return c === null ? tree : apply(tree, c, salted)
-}
-
-/** One edit: a value or a record at `path`, or nothing there any more. A list grows by an edit at its end. */
+/** One edit: a value or a record at `path`, or nothing there any more. A list grows by an edit right after its end, and only its end can go. */
 export type Edit = { readonly path: Path } & ({ readonly value: unknown } | { readonly record: Uint8Array } | { readonly gone: true })
 
 /** The tree after `edits`, all at once. Every place an edit goes through must exist; no edit may lie inside another. */
@@ -186,7 +142,7 @@ export function treeEdited(tree: TreeNode, edits: readonly Edit[], salted?: Salt
       return apply(undefined, end, salted, seen)
     }
     root ??= { kind: 'steps', steps: new Map() }
-    let at: Change & { kind: 'steps' } = root as Change & { kind: 'steps' }
+    let at: Change & { kind: 'steps' } = root
     e.path.forEach((step, i) => {
       const name = typeof step === 'string' ? `t${step}` : step instanceof Uint8Array ? `b${String(step)}` : `n${step}`
       const known = at.steps.get(name)
@@ -205,25 +161,23 @@ function apply(part: TreeNode | undefined, c: Change, salted: Salted | undefined
   if (c.kind === 'record') return recordNode(c.bytes)
   const node = part && open(part, seen)
   if (node !== undefined && 'salt' in node && salted === undefined) throw new Error('STATE_TREE_SECRET: a private state is changed only with its secret')
-  const inside = (m: Change | null, old: () => TreeNode | undefined, below: Salted | undefined): TreeNode | null =>
-    (m === null ? null : apply(m.kind === 'set' || m.kind === 'record' ? undefined : old(), m, below, seen))
-  if (node?.type === 'map' && c.kind !== 'list') {
-    const members = c.kind === 'map' ? c.members : [...c.steps.values()].map(s => [s.step, s.change] as const)
-    const { root, added } = mapWith(node.root, members.map(([key, m]): MapChange<TreeNode> => {
-      const place = placeOf(key)
-      return { place, value: inside(m, () => mapGet(node.root, place, seen), below(salted, place)) }
+  const steps = [...c.steps.values()]
+  const inside = (m: Change, old: () => TreeNode | undefined, below: Salted | undefined): TreeNode => apply(m.kind === 'steps' ? old() : undefined, m, below, seen)
+  if (node?.type === 'map') {
+    const { root, added } = mapWith(node.root, steps.map(({ step, change }): MapChange<TreeNode> => {
+      const place = placeOf(step)
+      return { place, value: change && inside(change, () => mapGet(node.root, place, seen), below(salted, place)) }
     }), seen)
-    return root === node.root ? node : closeMap(root, node.count + added, salted?.salt)
+    return closeMap(root, node.count + added, salted?.salt)
   }
-  if (node?.type === 'list' && c.kind !== 'map') {
-    const items = c.kind === 'list' ? c.items : [...c.steps.values()].map(({ step, change }) => {
-      if (typeof step !== 'number' && typeof step !== 'bigint') throw new Error('STATE_TREE_EDIT: an item of a list has a number')
-      if (change === null) throw new Error('STATE_TREE_EDIT: an item of a list cannot go')
-      return [Number(step), change] as const
-    })
-    const count = c.kind === 'list' ? c.count : items.reduce((n, [index]) => Math.max(n, index + 1), node.list.count)
-    return closeList(listWith(node.list, count, items.map(([index, m]): ListChange<TreeNode> =>
-      ({ index, value: inside(m, () => listGet(node.list, index, seen), below(salted, index))! })), seen), salted?.salt)
+  if (node?.type === 'list') {
+    if (!steps.every(s => typeof s.step === 'number' || typeof s.step === 'bigint')) throw new Error('STATE_TREE_EDIT: an item of a list has a number')
+    const items = steps.map(s => [Number(s.step), s.change] as const).sort((a, b) => a[0] - b[0])
+    const gone = items.filter(i => i[1] === null).map(i => i[0])
+    const count = gone[0] ?? items.reduce((n, [index]) => Math.max(n, index + 1), node.list.count)
+    if (gone.some((index, i) => index !== count + i) || (gone.length > 0 && count + gone.length !== node.list.count)) throw new Error('STATE_TREE_EDIT: an item goes from the middle of a list')
+    return closeList(listWith(node.list, count, items.filter(i => i[1] !== null).map(([index, m]): ListChange<TreeNode> =>
+      ({ index, value: inside(m!, () => listGet(node.list, index, seen), below(salted, index)) })), seen), salted?.salt)
   }
   throw new Error('STATE_TREE_EDIT: an edit goes through a place that is not there, or that has nothing inside')
 }

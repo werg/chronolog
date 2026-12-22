@@ -188,7 +188,7 @@ describe('trees no honest maker builds', () => {
   it('refuses what is nested too deep, before it runs out of stack', () => {
     // Lists of one item inside each other, and one map as a chain
     const nested = [0, ...Array.from({ length: 5000 }, () => [4, ...u64(1)]).flat(), 1, 1, 0, 0, 0, 1]
-    expect(() => openWitness(leaf, Uint8Array.from(nested), { maxBytes: 1 << 20, maxNodes: 1 << 20 })).toThrow('it is too deep')
+    expect(() => openWitness(leaf, Uint8Array.from(nested), { maxBytes: 1 << 20, maxNodes: 1 << 20 })).toThrow('it is nested too deep')
     const chain = [0, 3, ...u64(2), ...Array.from({ length: 300 }, () => 9)]
     expect(() => openWitness(leaf, Uint8Array.from(chain), { maxBytes: 1 << 20, maxNodes: 1 << 20 })).toThrow('a map is too deep')
   })
@@ -261,7 +261,7 @@ describe('a witness', () => {
   })
 
   it('keeps to its limits, and refuses edits that make no sense', () => {
-    const tree = treeOf({ a: { b: 1 }, list: [1] })
+    const tree = treeOf({ a: { b: 1 }, list: [1, 2] })
     const proof = prove(tree, ['a', 'b'])
     expect(() => openWitness(tree.digest, proof, { maxBytes: proof.length - 1, maxNodes: 100 })).toThrow('too many bytes')
     expect(() => openWitness(tree.digest, proof, { maxBytes: proof.length, maxNodes: 3 })).toThrow('too many nodes')

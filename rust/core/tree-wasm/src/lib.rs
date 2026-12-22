@@ -140,17 +140,6 @@ mod change {
         })
     }
 
-    /// `salts ‖ size of the old value (4) ‖ old value ‖ new value`
-    #[no_mangle]
-    pub extern "C" fn update(tree: u32, size: usize) -> i32 {
-        call(size, |store, mut args, _| {
-            let salts = args.salts()?;
-            let old = args.size()?;
-            let old = args.take(old)?;
-            Ok(store.update(tree, old, args.0, salts.as_ref())? as i32)
-        })
-    }
-
     /// `salts ‖`, then for each edit `path ‖ 0` (gone), `path ‖ 1 ‖ size (4) ‖ value` or `path ‖ 2 ‖ record (64)`
     #[no_mangle]
     pub extern "C" fn edit(tree: u32, size: usize) -> i32 {

@@ -30,6 +30,9 @@ export const USES = {
   record: use('record'),
   /** The secrets salts come from. */
   secret: use('secret'),
+  /** An unnamed member's secret as it stands in the members' list, and what they show for a purpose. */
+  commitment: use('commitment'),
+  tag: use('tag'),
 } as const
 
 /** What a `top` closes. */

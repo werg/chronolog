@@ -40,6 +40,7 @@ fn keys_places_and_nodes() {
         ("key", "key", keys::KEY), ("mapInner", "map-inner", keys::MAP_INNER), ("mapLeaf", "map-leaf", keys::MAP_LEAF), ("listInner", "list-inner", keys::LIST_INNER),
         ("top", "top", keys::TOP), ("value", "value", keys::VALUE), ("saltedValue", "salted-value", keys::SALTED_VALUE), ("piece", "piece", keys::PIECE),
         ("saltedPiece", "salted-piece", keys::SALTED_PIECE), ("record", "record", keys::RECORD), ("secret", "secret", keys::SECRET),
+        ("commitment", "commitment", keys::COMMITMENT), ("tag", "tag", keys::TAG),
     ];
     assert_eq!(uses.len(), v["uses"].as_object().unwrap().len());
     for (name, text, key) in uses {
@@ -83,18 +84,7 @@ fn states_changes_and_refusals() {
             store.release(tree);
         }
     }
-    // Any state from any other, and nothing is left behind
-    for a in states {
-        for b in states {
-            let (old, new) = (hex(&a["state"]), hex(&b["state"]));
-            let tree = store.build(&old, Some(&salted)).unwrap();
-            let next = store.update(tree, &old, &new, Some(&salted)).unwrap();
-            assert_eq!(store.digest(next), digest(&b["salted"]));
-            store.release(tree);
-            store.release(next);
-            assert_eq!(store.nodes(), 0);
-        }
-    }
+    assert_eq!(store.nodes(), 0);
     let sample = hex(&states.last().unwrap()["state"]);
     for p in list(&v["proofs"]) {
         let (root, proof, path) = (digest(&p["root"]), hex(&p["proof"]), path(&p["path"]));
@@ -123,16 +113,13 @@ fn states_changes_and_refusals() {
         store.release(tree);
     }
     for r in list(&v["refused"]) {
-        let path = path(&r["path"]);
-        let refused = match store.open_witness(&digest(&r["root"]), &hex(&r["proof"]), WIDE) {
-            Ok(tree) => {
-                let missing = matches!(store.get(tree, &path), Err(Error::Missing(_)));
-                store.release(tree);
-                missing
-            }
-            Err(e) => matches!(e, Error::Witness(_)),
-        };
-        assert!(refused, "{}", r["why"]);
+        let refused = store.open_witness(&digest(&r["root"]), &hex(&r["proof"]), WIDE);
+        assert!(matches!(refused, Err(Error::Witness(_))), "{}", r["why"]);
+    }
+    for r in list(&v["missing"]) {
+        let tree = store.open_witness(&digest(&r["root"]), &hex(&r["proof"]), WIDE).unwrap();
+        assert!(matches!(store.get(tree, &path(&r["path"])), Err(Error::Missing(_))), "{}", r["why"]);
+        store.release(tree);
     }
     for c in list(&v["changes"]) {
         let salts = (c["salted"] == true).then_some(&salted);
@@ -162,6 +149,33 @@ impl Dice {
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
         self.0 % sides
+    }
+}
+
+#[test]
+fn bytes_of_any_length_hash_as_the_library_does() {
+    let input: Vec<u8> = (0..20_000u32).map(|i| (i * 7 % 251) as u8).collect();
+    let key = &keys::VALUE;
+    for size in (0..200).chain([1007, 1008, 1009, 1023, 1024, 1025, 2047, 2048, 2049, 3072, 3073, 4096, 4097, 5120, 7000, 20_000 - 16]) {
+        for head in [0, 1, 16] {
+            let expected = blake3::keyed_hash(key, &input[..head + size]);
+            assert_eq!(hash::bytes(key, &input[..head], &input[head..head + size]), *expected.as_bytes(), "{head} + {size}");
+        }
+    }
+}
+
+#[test]
+fn numbers_have_one_form() {
+    let double = |f: f64| [&[0xfb][..], &f.to_bits().to_be_bytes()].concat();
+    for f in [1.5, -0.1, 1e300, 9_007_199_254_740_992.0, f64::MIN_POSITIVE, 5e-324] {
+        assert!(cbor::plain(&double(f)), "{f}");
+    }
+    for f in [0.0, -0.0, 1.0, -7.0, 9_007_199_254_740_991.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert!(!cbor::plain(&double(f)), "{f}");
+    }
+    // Half and single precision, a simple value written long, undefined
+    for bad in [&[0xf9, 0x3e, 0][..], &[0xfa, 0x3f, 0xc0, 0, 0], &[0xf8, 0xf5], &[0xf7]] {
+        assert!(!cbor::plain(bad));
     }
 }
 
@@ -218,4 +232,106 @@ fn a_dense_list_traces_every_change() {
         assert!(dense.update_many(&[(items.len() as u64 + 1, EMPTY)]).is_err());
         assert!(dense.update_many(&[(items.len() as u64, EMPTY), (items.len() as u64, EMPTY)]).is_err());
     }
+}
+
+#[test]
+fn a_state_has_a_greatest_depth() {
+    let mut store = Store::new();
+    let nested = |n: usize| [vec![0x81; n], vec![0]].concat();
+    let whole = store.build(&nested(64), None).unwrap();
+    assert!(store.build(&nested(65), None).is_err());
+    // Nor does it get deeper by edits
+    let path = vec![layout::number(0); 63];
+    assert!(store.edit(whole, &[Edit { path: &path, what: What::Value(&nested(1)) }], None).is_ok());
+    assert!(store.edit(whole, &[Edit { path: &path, what: What::Value(&nested(2)) }], None).is_err());
+}
+
+#[test]
+fn what_fails_leaves_nothing_behind() {
+    let mut store = Store::new();
+    let tree = store.build(&[0x83, 1, 2, 3], None).unwrap();
+    let nodes = store.nodes();
+    let at = |i| vec![layout::number(i)];
+    let (first, second, third, fifth) = (at(0), at(1), at(2), at(4));
+    let one = What::Value(&[1]);
+    for edits in [
+        &[Edit { path: &first, what: What::Gone }][..],
+        &[Edit { path: &second, what: What::Gone }, Edit { path: &third, what: one }],
+        &[Edit { path: &fifth, what: one }],
+        &[Edit { path: &first, what: one }, Edit { path: &first, what: one }],
+        &[Edit { path: &first, what: What::Value(&[0x18, 1]) }],
+        &[Edit { path: &first, what: What::Value(&[1, 1]) }],
+        &[Edit { path: &[], what: What::Gone }],
+    ] {
+        assert!(store.edit(tree, edits, None).is_err());
+        assert_eq!(store.nodes(), nodes);
+    }
+    let shorter = store.edit(tree, &[Edit { path: &second, what: What::Gone }, Edit { path: &third, what: What::Gone }], None).unwrap();
+    let expected = store.build(&[0x81, 1], None).unwrap();
+    assert_eq!(store.digest(shorter), store.digest(expected));
+}
+
+#[test]
+fn keys_ground_to_crowd_a_place_do_not_pass_the_bound() {
+    // Someone who knows the victim's key tries keys until their places share ever more bits with it. The worst places are in witness.rs
+    let victim = layout::place(&layout::text("victim"));
+    let shared = |place: &Digest| victim.iter().zip(place).map(|(a, b)| (a ^ b).leading_zeros()).scan(true, |on, z| { let was = *on; *on = z == 8; was.then_some(z) }).sum::<u32>();
+    let mut found: Vec<Option<String>> = vec![None; 17];
+    for i in 0..1_000_000u32 {
+        let key = format!("k{i}");
+        if let Some(slot) = found.get_mut(shared(&layout::place(&layout::text(&key))) as usize) {
+            slot.get_or_insert(key);
+        }
+    }
+    let mut store = Store::new();
+    let empty = store.build(&[0xa0], None).unwrap();
+    let big = [&[0x59, 0x10, 0x00][..], &[7; 4096]].concat();
+    let paths: Vec<Vec<Vec<u8>>> = found.iter().map(|k| vec![layout::text(k.as_ref().unwrap())]).collect();
+    let edits: Vec<Edit> = paths.iter().map(|path| Edit { path, what: What::Value(&big) }).collect();
+    let tree = store.edit(empty, &edits, None).unwrap();
+    let proof = store.prove(tree, &[layout::text("victim")], None).unwrap();
+    // The path really is as long as they made it, and not a byte of what they stored is in it
+    assert!(proof.len() > 17 * 33 && proof.len() < 17 * 34 + 150, "{}", proof.len());
+    assert!(proof.len() <= Limits::of(1, 1, 0, 0, 0).bytes);
+}
+
+#[test]
+fn a_witness_keeps_to_its_limits() {
+    let mut store = Store::new();
+    let tree = store.build(&[0x82, 1, 2], None).unwrap();
+    let (root, proof) = (store.digest(tree), store.prove(tree, &[layout::number(1)], None).unwrap());
+    // The list, its inner node, a stub and the value
+    for (bytes, nodes, ok) in [(proof.len(), 4, true), (proof.len() - 1, 4, false), (proof.len(), 3, false)] {
+        assert_eq!(store.open_witness(&root, &proof, Limits { bytes, nodes }).is_ok(), ok);
+    }
+}
+
+#[test]
+fn what_is_too_deep_is_refused_for_that() {
+    let mut store = Store::new();
+    let mut why = |witness: Vec<u8>| store.open_witness(&EMPTY, &witness, WIDE).unwrap_err();
+    let count = 1u64.to_le_bytes();
+    let nested = |n: usize| [vec![0], [&[4][..], &count].concat().repeat(n)].concat();
+    assert_eq!(why(nested(65)), Error::Witness("it is nested too deep"));
+    assert_eq!(why(nested(64)), Error::Witness("it ends too early"));
+    let chain = |n: usize| [&[0, 3][..], &count, &vec![9; n]].concat();
+    assert_eq!(why(chain(257)), Error::Witness("a map is too deep"));
+    assert_eq!(why(chain(256)), Error::Witness("it ends too early"));
+}
+
+#[test]
+fn a_map_has_its_keys_in_order_and_once() {
+    let mut store = Store::new();
+    assert!(store.build(&[0xa2, 0x61, b'a', 1, 0x61, b'b', 2], None).is_ok());
+    assert!(store.build(&[0xa2, 0x61, b'b', 1, 0x61, b'a', 2], None).is_err());
+    assert!(store.build(&[0xa2, 0x61, b'a', 1, 0x61, b'a', 2], None).is_err());
+    assert!(store.build(&[0xa2, 0x62, b'a', b'a', 1, 0x61, b'b', 2], None).is_err());
+}
+
+#[test]
+fn a_private_state_changes_only_with_its_secret() {
+    let mut store = Store::new();
+    let tree = store.build(&[0x81, 1], Some(&Salted::root(&[1; 32]))).unwrap();
+    let path = [layout::number(0)];
+    assert!(matches!(store.edit(tree, &[Edit { path: &path, what: What::Value(&[2]) }], None), Err(Error::Edit(_))));
 }

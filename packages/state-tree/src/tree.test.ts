@@ -1,0 +1,168 @@
+import { readFileSync } from 'node:fs'
+import fc from 'fast-check'
+import { describe, expect, it } from 'vitest'
+import { changes, check, checkWhole, type Edit, saltsOf, Tree, treeNodes } from './index.js'
+import { check as checkAlone } from './check.js'
+import * as oracle from './oracle/index.js'
+import { anyValue } from './oracle/model.test-support.js'
+import { decodePlain, encodeValue, type Path, type Step } from './value.js'
+
+const stateKey = Uint8Array.from({ length: 32 }, (_, i) => 3 * i)
+const salts = saltsOf(stateKey)
+const salted = oracle.rootSalted(stateKey)
+const LIMITS = { maxBytes: 1 << 22, maxNodes: 1 << 16 }
+const hex = (d: Uint8Array | oracle.Digest): string => Buffer.from(d instanceof Int32Array ? oracle.digestBytes(d) : d).toString('hex')
+
+/** What came of `run`: the value, or the start of the error's text. */
+const outcome = (run: () => unknown): unknown => {
+  try { return run() } catch (error) { return `threw ${/^STATE_TREE/u.exec((error as Error).message)?.[0] ?? String(error)}` }
+}
+const plainAnswer = (a: oracle.Answer | oracle.NotShown | ReturnType<Tree['get']>): object =>
+  ('digest' in a ? { ...a, digest: hex(a.digest) } : a)
+
+const step = fc.constantFrom<Step>('a', 'b', 'c', 'a/b', '1', '', 'é', 0, 1, 2, 5, -1, 1n, Uint8Array.of(1))
+const path = fc.array(step, { maxLength: 4 })
+const edit: fc.Arbitrary<Edit> = fc.oneof(
+  fc.record({ path, value: anyValue }), fc.record({ path, gone: fc.constant(true as const) }), fc.record({ path, record: fc.constant(new Uint8Array(64).fill(7)) }),
+)
+
+describe('the module and the oracle', () => {
+  it('build one tree, prove with the same bytes and read the same answers', () => {
+    fc.assert(fc.property(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), (value, paths, isPrivate) => {
+      const mine = Tree.of(value, isPrivate ? salts : undefined)
+      const theirs = oracle.treeOf(value, isPrivate ? salted : undefined)
+      expect(hex(mine.root)).toBe(hex(theirs.digest))
+      for (const p of paths) {
+        const proof = mine.prove(p)
+        expect(hex(proof)).toBe(hex(oracle.prove(theirs, p, isPrivate ? salted : undefined)))
+        const answer = oracle.check(theirs.digest, p, proof)
+        expect(plainAnswer(check(mine.root, p, proof))).toEqual(plainAnswer(answer))
+        expect(plainAnswer(checkAlone(mine.root, p, proof))).toEqual(plainAnswer(answer))
+        expect(plainAnswer(mine.get(p))).toEqual(plainAnswer(answer))
+      }
+      mine.release()
+    }), { numRuns: 400 })
+    expect(treeNodes()).toBe(0)
+  })
+
+  it('change the same way, refuse the same edits, and leave the same witness', () => {
+    let changed = 0
+    fc.assert(fc.property(anyValue, fc.array(edit, { maxLength: 5 }), fc.boolean(), (value, edits, isPrivate) => {
+      const mine = Tree.of(value, isPrivate ? salts : undefined)
+      const theirs = oracle.treeOf(value, isPrivate ? salted : undefined)
+      let root: unknown, expected: unknown, after: Tree | undefined
+      const witness = outcome(() => mine.record(t => { after = t.with(edits) as Tree; root = hex(after.root) }))
+      const theirWitness = outcome(() => oracle.recordWitness(theirs, t => { expected = hex((t.with(edits) as oracle.StateView).root) }, isPrivate ? salted : undefined))
+      expect(root).toBe(expected)
+      expect(witness instanceof Uint8Array ? hex(witness) : witness).toBe(theirWitness instanceof Uint8Array ? hex(theirWitness) : theirWitness)
+      if (after !== undefined) {
+        changed += 1
+        // From the witness alone
+        const part = Tree.open(mine.root, witness as Uint8Array, LIMITS, isPrivate ? salts : undefined)
+        const again = part.with(edits) as Tree
+        expect(hex(again.root)).toBe(root)
+        for (const t of [again, part, after]) t.release()
+      }
+      mine.release()
+    }), { numRuns: 1500 })
+    expect(changed).toBeGreaterThan(200)
+    expect(treeNodes()).toBe(0)
+  })
+
+  it('agree on a tree that went through many states', () => {
+    fc.assert(fc.property(fc.array(anyValue, { minLength: 2, maxLength: 6 }), fc.boolean(), (values, isPrivate) => {
+      let tree = Tree.of(values[0], isPrivate ? salts : undefined)
+      for (let i = 1; i < values.length; i++) {
+        const next = tree.next(values[i - 1], values[i])
+        tree.release()
+        tree = next
+        expect(hex(tree.root)).toBe(hex(oracle.treeOf(values[i], isPrivate ? salted : undefined).digest))
+      }
+      tree.release()
+    }), { numRuns: 400 })
+    expect(treeNodes()).toBe(0)
+  })
+
+  it('refuse the same damaged witnesses', () => {
+    const value = { a: { b: [1, 2, 3], c: 'x' }, d: null, long: 'x'.repeat(5000) }
+    const mine = Tree.of(value)
+    const root = oracle.digestOf(mine.root)
+    const proof = mine.prove(['a', 'b', 1])
+    fc.assert(fc.property(fc.nat(proof.length - 1), fc.nat(255), fc.constantFrom('change', 'cut', 'add', 'drop'), (at, byte, how) => {
+      const bad = how === 'change' ? proof.with(at, byte) : how === 'cut' ? proof.slice(0, at)
+        : Uint8Array.from([...proof.slice(0, at), ...(how === 'add' ? [byte] : []), ...proof.slice(how === 'add' ? at : at + 1)])
+      const run = (f: () => object): unknown => outcome(() => plainAnswer(f() as oracle.Answer))
+      const theirs = run(() => oracle.check(root, ['a', 'b', 1], bad))
+      expect(run(() => check(mine.root, ['a', 'b', 1], bad))).toEqual(theirs)
+      expect(run(() => checkAlone(mine.root, ['a', 'b', 1], bad))).toEqual(theirs)
+    }), { numRuns: 1500 })
+    mine.release()
+  })
+})
+
+describe('the wrapper', () => {
+  it('reads back every plain value it writes', () => {
+    const numbers = [0, 23, 24, 255, 256, 65535, 65536, 2 ** 32 - 1, 2 ** 32, Number.MAX_SAFE_INTEGER, 1.5, 5e-324, 2 ** 53, 1e300]
+    const big = [2n ** 53n, 2n ** 64n - 1n, 2n ** 64n, 2n ** 200n, 2n ** 2400n]
+    for (const v of [null, true, false, '', 'é', 'x'.repeat(300), new Uint8Array(3), ...numbers.flatMap(n => [n, -n || 0]), ...big.flatMap(n => [n, -n])]) {
+      expect(decodePlain(encodeValue(v))).toEqual(v)
+      const tree = Tree.of([v])
+      expect(tree.get([0])).toMatchObject({ found: 'value', value: v })
+      tree.release()
+    }
+    expect(() => encodeValue(Number.NaN)).toThrow('STATE_TREE_VALUE')
+    expect(() => encodeValue('\ud800')).toThrow('STATE_TREE_KEY')
+    expect(() => encodeValue({ '\ud800': 1 })).toThrow('STATE_TREE_KEY')
+    expect(() => encodeValue(() => 1)).toThrow('STATE_TREE_VALUE')
+  })
+
+  it('finds what changed, and looks at nothing that is the same object', () => {
+    const same = { get x(): never { throw new Error('looked') } }
+    const edits = changes({ same, list: [1, 2, 3], a: 1, b: undefined }, { same, list: [1, 5], c: 2 })
+    expect(edits).toEqual([{ path: ['list', 1], value: 5 }, { path: ['list', 2], gone: true }, { path: ['c'], value: 2 }, { path: ['a'], gone: true }])
+    expect(changes({}, { constructor: 1, toString: undefined })).toEqual([{ path: ['constructor'], value: 1 }])
+    expect(changes({ constructor: 1 }, {})).toEqual([{ path: ['constructor'], gone: true }])
+    const key = (v: unknown): Map<Step, unknown> => new Map<Step, unknown>([[Uint8Array.of(1), v], [1, v], ['1', 0]])
+    expect(changes(key(1), key(2)).map(e => e.path[0])).toEqual([Uint8Array.of(1), 1])
+  })
+
+  it('opens a whole private container with its salts, and nothing beside it', () => {
+    const value = { a: { b: [1, 'two'] }, c: 'secret' }
+    const tree = Tree.of(value, salts)
+    expect(checkWhole(tree.root, ['a'], tree.prove(['a']), value.a, tree.saltsAt(['a']))).toBe(true)
+    expect(checkWhole(tree.root, ['a'], tree.prove(['a']), { b: [1, 'three'] }, tree.saltsAt(['a']))).toBe(false)
+    expect(checkWhole(tree.root, ['c'], tree.prove(['c']), 'secret', tree.saltsAt(['a']))).toBe(false)
+    expect(checkWhole(tree.root, ['a'], tree.prove(['a']), value.a)).toBe(false)
+    tree.release()
+    expect(() => tree.root).toThrow('STATE_TREE_RELEASED')
+  })
+
+  it('tells what is missing instead of guessing, and stays usable', () => {
+    const tree = Tree.of({ a: { x: 1 }, b: { y: 2 } })
+    const part = Tree.open(tree.root, tree.prove(['a', 'x']), LIMITS)
+    expect(part.get(['a', 'x'])).toMatchObject({ value: 1 })
+    expect(part.get(['b', 'y'])).toMatchObject({ found: 'missing' })
+    expect(part.with([{ path: ['b', 'y'], value: 3 }])).toMatchObject({ found: 'missing' })
+    expect(() => part.next({ b: { y: 2 } }, { b: { y: 3 } })).toThrow('STATE_TREE_MISSING')
+    expect(() => Tree.open(tree.root, tree.prove(['a', 'x']), { maxBytes: 10, maxNodes: 99 })).toThrow('too many bytes')
+    expect(() => Tree.open(tree.root, tree.prove(['a', 'x']), { maxBytes: 999, maxNodes: 3 })).toThrow('too many nodes')
+    part.release()
+    tree.release()
+    expect(treeNodes()).toBe(0)
+  })
+
+  it('gives the answers of the shared vectors', () => {
+    const v = JSON.parse(readFileSync(new URL('../vectors/tree-v1.json', import.meta.url), 'utf8')) as {
+      proofs: { root: string; path: object[]; proof: string; answer: false | { found: string; digest: string } }[]
+      refused: { why: string; root: string; path: object[]; proof: string }[]
+      missing: { why: string; root: string; path: object[]; proof: string }[]
+    }
+    const bytes = (h: string): Uint8Array => new Uint8Array(Buffer.from(h, 'hex'))
+    const pathOf = (steps: object[]): Path => steps.map(s => ('text' in s ? s.text as string : 'number' in s ? BigInt(s.number as string) : bytes((s as { bytes: string }).bytes)))
+    for (const p of v.proofs) {
+      const answer = checkAlone(bytes(p.root), pathOf(p.path), bytes(p.proof))
+      expect(answer.found === false ? false : { found: answer.found, digest: hex(answer.digest) }).toEqual(p.answer && { found: p.answer.found, digest: p.answer.digest })
+    }
+    for (const r of [...v.refused, ...v.missing]) expect(() => checkAlone(bytes(r.root), pathOf(r.path), bytes(r.proof)), r.why).toThrow('STATE_TREE_WITNESS')
+  })
+})

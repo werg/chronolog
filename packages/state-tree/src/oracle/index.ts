@@ -1,3 +1,4 @@
+/** The rules of the tree once more, slow and plain, as the oracle of the tests. Nothing else uses it. */
 export { type Digest, digestBytes, digestOf, sameDigest } from './blake3.js'
 export {
   comparePlaces, EMPTY, emptyList, keyBytes, KIND, type Kind, listDepth, memberSalted, type Path, PIECE_BYTES, placeOf, rootSalted, type Salted, type Step, topDigest,
@@ -6,6 +7,6 @@ export {
 export { EMPTY_LIST, type List, type ListChange, listGet, listRoot, listWith } from './list.js'
 export { type Hashed, type MapChange, mapGet, type MapNode, mapRoot, mapWith } from './map.js'
 export {
-  closeList, closeMap, type Edit, type LongNode, nodeAt, type Plain, recordNode, saltedAt, type TreeList, type TreeMap, type TreeNode, treeEdited, treeOf, treeWith,
+  closeList, closeMap, type Edit, type LongNode, nodeAt, type Plain, recordNode, saltedAt, type TreeList, type TreeMap, type TreeNode, treeEdited, treeOf,
 } from './tree.js'
 export { type Answer, check, checkWhole, type NotShown, openWitness, prove, recordWitness, StateView, WitnessError, type WitnessLimits } from './witness.js'

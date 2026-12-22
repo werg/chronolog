@@ -57,7 +57,7 @@
     "bench:kernel:check": "tsx bench/kernel.bench.ts --check",
     "test:mldsa65-differential": "vitest run packages/protocol/src/mldsa65-differential.test.ts",
     "test:pq-platforms": "node tools/test-post-quantum-platforms.mjs",
-    "test:protocols": "node tools/protocol-cargo.mjs test --locked --manifest-path protocols/Cargo.toml && node tools/protocol-cargo.mjs test --locked --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-proof-core",
+    "test:protocols": "node tools/protocol-cargo.mjs test --locked --manifest-path protocols/Cargo.toml && node tools/protocol-cargo.mjs test --locked --manifest-path proofs/wasi/Cargo.toml -p chronolog-wasi-proof-core && node tools/protocol-cargo.mjs test --locked --release --manifest-path rust/core/Cargo.toml",
     "export:lean": "node tools/export-core-proof.mjs",
     "verify:lean-export": "node tools/export-core-proof.mjs --check",
     "std:generate": "node tools/compile-std-programs.mjs",

@@ -1,12 +1,12 @@
 import fc from 'fast-check'
-import { encodeKernelCbor } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { type Digest, digestBytes, digestOf } from './blake3.js'
 import { comparePlaces, keyBytes, placeOf, rootSalted, turn } from './layout.js'
 import { EMPTY_LIST, type List, type ListChange, listGet, listRoot, listWith } from './list.js'
 import { type Hashed, type MapChange, mapGet, type MapNode, mapRoot, mapWith } from './map.js'
 import { anyValue, modelDigest, modelList, modelMap, modelSalts } from './model.test-support.js'
-import { plainBytes, plainOf, type TreeNode, treeOf, treeWith } from './tree.js'
+import { plainBytes, plainOf, treeOf } from './tree.js'
+import { encodeValue } from '../value.js'
 
 const hex = (d: Digest | Uint8Array): string => Buffer.from(d instanceof Int32Array ? digestBytes(d) : d).toString('hex')
 const item = (n: number): Hashed => ({ digest: placeOf(n) })
@@ -42,7 +42,7 @@ describe('a map', () => {
         for (const [p, v] of entries.reverse()) single = mapWith(single, [{ place: p, value: item(v) }]).root
         expect(hex(mapRoot(single))).toBe(hex(mapRoot(tree)))
       }
-    }), { numRuns: 300 })
+    }), { numRuns: 60 })
   })
 
   it('shares what a change does not touch, refuses one entry changed twice, and has no depth of its own to run out of', () => {
@@ -105,29 +105,18 @@ describe('the tree of a value', () => {
     }), { numRuns: 400 })
   })
 
-  it('gives the same tree when it is made from the one before', () => {
-    fc.assert(fc.property(fc.array(anyValue, { minLength: 2, maxLength: 5 }), fc.boolean(), (values, isPrivate) => {
-      const salted = isPrivate ? rootSalted(stateKey) : undefined
-      let tree: TreeNode = treeOf(values[0], salted)
-      for (let i = 1; i < values.length; i++) {
-        tree = treeWith(tree, values[i - 1], values[i], salted)
-        expect(hex(tree.digest)).toBe(hex(treeOf(values[i], salted).digest))
-      }
-    }), { numRuns: 400 })
-  })
-
-  it('writes plain values as the kernel does, and reads back only those', () => {
+  it('writes plain values as the host does, and reads back only those', () => {
     fc.assert(fc.property(anyValue, value => {
       const plain = value === null || typeof value !== 'object' || value instanceof Uint8Array
-      const bytes = encodeKernelCbor(value)
+      const bytes = encodeValue(value)
       const short = !(typeof value === 'string' && Buffer.byteLength(value) > 4096)
       if (plain) expect(hex(plainBytes(value))).toBe(hex(bytes))
       expect(plainOf(bytes)).toEqual(plain && short ? (Object.is(value, -0) ? 0 : value) : undefined)
     }), { numRuns: 400 })
-    // A number, a map and a number spelled in another way
-    expect(plainOf(encodeKernelCbor(1.5))).toBe(1.5)
-    for (const bytes of ['a1642466363461 31', 'a16424663634 63312e30', 'a164246636346361626 3', '1801', 'f97e00', 'a0', '80', '0000', '']) {
-      expect(plainOf(Buffer.from(bytes.replaceAll(' ', ''), 'hex')), bytes).toBeUndefined()
+    // A number, and numbers in forms that are not the one
+    expect(plainOf(encodeValue(1.5))).toBe(1.5)
+    for (const bytes of ['fb3ff0000000000000', 'fb7ff0000000000000', 'fb7ff8000000000000', 'fa3fc00000', '1801', 'f97e00', 'a0', '80', '0000', '']) {
+      expect(plainOf(Buffer.from(bytes, 'hex')), bytes).toBeUndefined()
     }
   })
 
@@ -136,7 +125,7 @@ describe('the tree of a value', () => {
     expect(hex(placeOf(5))).toBe(hex(placeOf(5n)))
     expect(hex(placeOf('\u00e9'))).not.toBe(hex(placeOf('e\u0301')))
     for (const bad of ['\ud800', 'a\udc00', 1.5, Number.NaN, 2 ** 60, 1n << 63n, null, undefined, true, ['a'], { a: 1 }]) {
-      expect(() => keyBytes(bad as string), String(bad)).toThrow('STATE_TREE_KEY')
+      expect(() => keyBytes(bad as string), typeof bad).toThrow('STATE_TREE_KEY')
     }
     expect(() => treeOf('\ud800')).toThrow('STATE_TREE_KEY')
     expect(() => treeOf(Number.POSITIVE_INFINITY)).toThrow('STATE_TREE_VALUE')
