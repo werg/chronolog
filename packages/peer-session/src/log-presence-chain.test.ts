@@ -2,7 +2,7 @@ import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import {
-  checkPresenceChain, createPresenceChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame, signalKeyId,
+  LOG_SIGNAL_MAX_TTL_MS, checkPresenceChain, createPresenceChain, decodePresenceTick, encodeLinkSignalFrame, encodePresenceTick, isPresenceTick, signLogSignalFrame, signalKeyId,
   type PresenceChain,
 } from './log-signal-frame.js'
 import { LOG_PRESENCE_TOPIC, LogSignals, type LogSignalsHost } from './log-signals.js'
@@ -216,9 +216,10 @@ describe('presence hash chains', () => {
     await p.engines.a.presence.set({ v: 2 })
     await until(() => (p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state as { v?: number } | undefined)?.v === 2, 5_000)
     expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state).toEqual({ v: 2 })
-    // The relay hands b the old frame a minute later (as b reads time): beyond the agreed skew, it is
-    // read as from a clock that is behind, issued on arrival. Its session number is older: refused
-    skew.b = 60_000
+    // The relay hands b the old frame once it is past its longest life (as b reads time; an anchor
+    // lives on for its chain): it is read as from a clock that is behind, issued on arrival, so its
+    // time says newest. Its session number is older: refused
+    skew.b = LOG_SIGNAL_MAX_TTL_MS + 10_000
     expect(await p.engines.b.receiveRelayed({ f: old })).toBe(false)
     skew.b = 0
     expect(p.engines.b.presence.get(p.ids.a.publicKeyHex)?.state).toEqual({ v: 2 })

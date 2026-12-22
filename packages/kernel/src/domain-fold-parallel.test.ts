@@ -237,6 +237,13 @@ describe('DomainFoldEngine: slots', () => {
     expect(par.e.getTopicState('peek')).toBe(2)
     expect(par.calls.filter(c => c === 'run2')).toHaveLength(2)
     expect(par.calls.filter(c => c === 'peek4')).toHaveLength(2)
+    // Behind an append alone, with the rest of the state as it was: the whole read still ran again
+    const appended = [fact(5, [{ topic: 'os', command: 'slow-run5' }]), fact(6, [{ topic: 'peek', command: 'peek6' }])]
+    expect(await par.e.applyBatch(batch(appended))).toEqual(await ser.e.applyBatch(batch(appended)))
+    expect(par.e.exportState()).toEqual(ser.e.exportState())
+    expect(par.e.getTopicState('peek')).toBe(3)
+    expect(par.calls.filter(c => c === 'slow-run5')).toHaveLength(1)
+    expect(par.calls.filter(c => c === 'peek6')).toHaveLength(2)
   })
 
   it('refuses an append to a field the program does not declare, and a state that carries its slots', async () => {

@@ -11,7 +11,7 @@ import { seedStandardModules } from './std-modules.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { digestStr, driveFileList } from './wasi-proc-v3-vfs.js'
 import { HOST_CALL_FUEL, hostBytesFuel } from './wasm-sandbox.js'
-import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
+import { clearWarmContinuationInstances, putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import {
   clearCompiledWasiProcV3Modules, clearPureWasiProcV3Memo, executeWasiProcV3, putWasiProcV3Descriptor, validateWasiProcV3Reads,
   WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE,
@@ -559,7 +559,9 @@ it('resumes a process with a 30 MiB memory image from a cold store', async () =>
   })
   const first = (await run(cas, {})).output as { status: string; checkpointRoot: string }
   expect(first.status).toBe('suspended')
-  // A cold store holds the image but has none of its 7,680 pages in memory.
+  // Another process resumes it: no instance parked here, and a cold store, which holds the image
+  // but has none of its 7,680 pages in memory.
+  clearWarmContinuationInstances()
   const cold = new ContentAddressedStore({ store })
   // A failed resume is an outcome the assertion sees, not an error that ends the test.
   const resumed = await run(cold, { checkpointRoot: first.checkpointRoot, deliveries: [{ kind: 'message', data: 'go' }] })

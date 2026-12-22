@@ -257,6 +257,25 @@ describe('cold package and drive trees', () => {
     const boundedFaults = vi.spyOn(bounded, 'ensureLoaded')
     await expect(part(bounded)).resolves.toEqual(partWarm)
     expect(boundedFaults.mock.calls.length).toBeLessThanOrEqual(60)
+
+    // The same files as a package's library, where a fault on one file reads ahead in the library.
+    // The 50 read here come last in it and are more than the cache holds: the run finishes only
+    // while read-ahead leaves them room in the retained bound.
+    const lib = await putTreeDag(cas, Object.fromEntries(Object.entries(files).map(([path, content]) => [path.slice('lib/'.length), content])), 'public')
+    const library = { ...descriptor, packages: { data: (await putPackageDag(cas, { runtime: 'wasi-proc-v3', files: { 'readme': 'r' }, tool: { libRoot: lib.ref } }, 'public')).ref } }
+    const last = new Set((await cas.get(lib.hash, 'public'))!.links.slice(-50).map(casRef))
+    const lastPaths = Object.entries(lib.tree.entries).filter(([, ref]) => last.has(ref)).map(([path]) => `/pkg/data/lib/${path}`)
+    expect(lastPaths).toHaveLength(50)
+    await cas.looseSettled
+    const ofLibrary = (executionCas: ContentAddressedStore) => executeWasiProcV3({
+      cas: executionCas, descriptor: library, partition: 'public', context: { drive: mounted }, inputs: { args: ['tool', 'cat', ...lastPaths] },
+    })
+    const libraryWarm = await ofLibrary(cas)
+    expect(libraryWarm.output).toMatchObject({ exitCode: 0 })
+    const narrow = new ContentAddressedStore({ store, maxCacheBytes: 64 * 1024, maxRetainedBytes: 512 * 1024 })
+    const libraryFaults = vi.spyOn(narrow, 'ensureLoaded')
+    await expect(ofLibrary(narrow)).resolves.toEqual(libraryWarm)
+    expect(libraryFaults.mock.calls.length).toBeLessThanOrEqual(60)
   }, 120_000)
 })
 

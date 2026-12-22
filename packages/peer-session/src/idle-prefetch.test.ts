@@ -145,6 +145,21 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     small.prefetcher.enqueue(small.job('a', 'advice', 10))
     await small.settle(60_000)
     expect(small.requests).toHaveLength(2)
+
+    // One fetch of a tree takes many requests: it stops between them too, not after the whole tree
+    let rounds = 0
+    const tree = harness({ budget: { totalBytes: 2500 }, fetch: async (_hashes, { signal, onBytes }) => {
+      for (; rounds < 10; rounds++) {
+        signal.throwIfAborted()
+        await Promise.resolve()
+        onBytes(600)
+      }
+    } })
+    tree.prefetcher.enqueue(tree.job('tree', 'advice'))
+    await tree.settle(60_000)
+    expect(rounds).toBe(5)
+    expect(tree.prefetcher.spent).toBe(3000)
+    expect(tree.prefetcher.queued).toEqual([])
   })
 
   it('runs no speculative work while the user saves data, and stops it at the next request once they turn it on; a resumed image still fills', async () => {

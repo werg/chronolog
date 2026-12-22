@@ -561,9 +561,9 @@
   },
   {
     "id": "lazy-program-prefetch-alone",
-    "source": "packages/peer-session/src/log-session.ts",
-    "find": "            if (node !== null) await this.fetchContent(node.links)\n",
-    "replace": "            if (node !== null) await this.fetchContent(node.links, undefined, { links: false })\n",
+    "source": "packages/materializer/src/derivation-table.ts",
+    "find": "      if (want.length > 0) await fetch(want)\n    }\n    const roots = async",
+    "replace": "      if (want.length > 0) await fetch(want, { links: false })\n    }\n    const roots = async",
     "suite": "packages/peer-session/src/wasi-proc-v3-e2e.test.ts",
     "test": "fetches a cold executing replica's program and package in a few closure answers, not one request per tree level"
   },

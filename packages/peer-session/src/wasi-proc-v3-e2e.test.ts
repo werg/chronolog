@@ -313,14 +313,14 @@ export default {
     expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, true])
 
     // A replica that would take claims fetches the descriptor alone; with no claim to take it runs
-    // the step, and fetches the program and package the descriptor names in a closure answer.
+    // the step, and before its first attempt asks for the program in a closure answer.
     requests.mockClear()
     const truster = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(),
       prefetch: false, syncIntervalMs: 0, derive: { policy: { mode: 'trust', trustedSigners: '*', threshold: 1 }, attest: false } })
     context.onTestFinished(() => truster.close())
     await truster.sync()
     expect(await truster.query('tool', null)).toEqual(expected)
-    // The reducer's module, the descriptor alone, what it names with what that links, and the program header probe
+    // The reducer's module, the descriptor alone, the program with what it links, and the package's root alone
     expect(requests.mock.calls.map(([, , options]) => options?.closure)).toEqual([true, undefined, true, undefined])
   }, 30_000)
   it('answers derive({ reads: true }) with the same read set on an executing and a trusting replica, by content', async context => {
