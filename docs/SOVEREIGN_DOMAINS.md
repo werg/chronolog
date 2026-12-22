@@ -534,7 +534,14 @@ application domain's signer sets come from the authority domain's final cut:
 - The per-domain decision record lists, for each segment, the verifier ref and its state root. That
   record is what checkpoints, finality certificates and offline verifiers carry.
 - The authority domain's own finality is self-determined, as today (`selfDetermined`): a rotation of
-  its verifier applies only after every earlier authority fact is final.
+  its verifier applies only after every earlier authority fact is final. So the signers it replaces
+  accept or refuse the rotation itself, and the new ones decide nothing until that is done. A
+  rotation that arrives behind the cut is refused as late, and nothing changes. The old signers must
+  stay online until the rotation is final. The new ones should be online when it is made: they refuse
+  a write whose window closed before it reached them.
+- A replaced signer's statements still count for the times before the rotation. A service therefore
+  takes statements from the signers of every binding the domain ever had, and a service whose own key
+  was replaced goes on signing: it does not judge whether the replicas refused the rotation as late.
 
 ## 8. Offline and checkpoint verifiers
 
@@ -558,12 +565,18 @@ application domain's signer sets come from the authority domain's final cut:
     `VerifierBinding` the authority facts fix (read `ref` and `profile`). An `anchor-quorum`
     binding states its policy resolved: roles, keys (`{ key, weight }` past weight 1), quorum,
     `equivocators` (0 when none is declared) and timing, so two policies that differ only in the
-    equivocating weight they tolerate (and so in their refusal quorum) bind differently. On
-    `settled-sequence` there is one segment for each change of the certifying members. The first
-    names every authority fact, and the others name none. A verifier works the changes out from those
-    facts and refuses segments that say otherwise. Each height must be certified by the members in
+    equivocating weight they tolerate (and so in their refusal quorum) bind differently. There is
+    one segment for each `domain_finality` rotation the cut covers. The first names every authority
+    fact, and the others name none. A verifier works the rotations out from those facts and refuses
+    segments that say otherwise. On `settled-sequence` each height must be certified by the members in
     force after the batches below it, so a new committee stands on what the one before it certified.
-    A domain that ever changed lanes refuses with `FINALITY_CERTIFICATE_UNSUPPORTED:lane`;
+    A domain that ever changed lanes refuses with `FINALITY_CERTIFICATE_UNSUPPORTED:lane`.
+    For the authority domain itself, a reader who holds only the genesis learns each new signer set
+    from facts the signers before it accepted. Once a certificate holds a rotation, the replaced
+    signers decide nothing past it. But a quorum of them can hide the rotation: each signs a second
+    chain of statements that leaves it out, and the certificate over those still verifies, at any
+    later time. The reader can only see that by comparing with another certificate, or with a replica
+    of the log. So a replaced quorum has to be trusted not to do that, or its keys destroyed;
   - `authority`: `null` for the authority domain itself, otherwise a nested certificate for the
     authority domain. Every segment's authority facts must be in its accepted set, none in its
     refused set, and this certificate's cut is at most the nested cut (the runtime's ceiling);

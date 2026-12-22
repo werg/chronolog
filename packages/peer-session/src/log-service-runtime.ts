@@ -2,7 +2,7 @@ import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogEntry, verifyCheckpointClaim, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { verifyReleaseObservation } from './release-observation.js'
-import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
+import { anchorStatementHash, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type ResolvedSettlement } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, compareBytes, equalBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, utf8 } from '@chronolog/canonical'
 import { LOG_PRESENCE_TOPIC } from './log-signals.js'
 import { vInt, vString, type ReferenceResult } from '@chronolog/datalog'
@@ -1837,7 +1837,7 @@ export class LogService {
           const skipAnchors = known === undefined && best !== null
           const [page, statements] = await readTogether(
             this.#entryPage(logId, domain, cursor, BOOT_DELTA_ENTRIES, true),
-            skipAnchors || finalityOf(log.authority, domain) === null
+            skipAnchors || this.#policiesOf(log, domain).length === 0
               ? Promise.resolve({ anchors: [], more: false, next: '' })
               : this.#anchorPage(logId, domain, '', PULL_PAGE_ENTRIES, anchorsFromOf(request.anchorsFrom?.[domain])),
           )
@@ -2613,10 +2613,14 @@ export class LogService {
     if (!own && !verifyAnchorStatement(s)) return 'ANCHOR_INVALID'
     if (s.logId !== logId) return 'ANCHOR_WRONG_LOG'
     if (s.domain !== AUTHORITY_DOMAIN && !log.genesis.domains.some(d => d.domain === s.domain)) return 'ANCHOR_UNKNOWN_DOMAIN'
-    const policy = finalityOf(log.authority, s.domain)
-    if (policy === null) return 'ANCHOR_NO_POLICY'
-    if (s.atMs > this.#now() + policy.maxFutureSkewMs) return 'ANCHOR_FROM_FUTURE'
-    if (!own && !(await this.#maySign(log, policy, s.signer))) return 'ANCHOR_SIGNER_UNKNOWN'
+    const policies = this.#policiesOf(log, s.domain)
+    if (policies.length === 0) return 'ANCHOR_NO_POLICY'
+    if (s.atMs > this.#now() + Math.max(...policies.map(p => p.maxFutureSkewMs))) return 'ANCHOR_FROM_FUTURE'
+    if (!own) {
+      let known = false
+      for (const policy of policies) if (await this.#maySign(log, policy, s.signer)) { known = true; break }
+      if (!known) return 'ANCHOR_SIGNER_UNKNOWN'
+    }
     const hashKey = EntryKeys.anchorHash(logId, s.domain, anchorStatementHash(s))
     if ((await this.#getBytes(hashKey)) !== null) return null
     const slotKey = EntryKeys.anchorSlot(logId, s.domain, s.signer, s.seq)
@@ -2742,6 +2746,20 @@ export class LogService {
   }
 
   /**
+   * The anchor policies of every binding `domain` ever had, latest first. Not the latest alone: the
+   * signers a rotation replaces still seal what lies before it, and replicas may refuse the
+   * rotation itself as late, which this service does not judge.
+   */
+  #policiesOf(log: HostLogState, domain: string): readonly ResolvedSettlement[] {
+    return (log.authority.domainFinality.get(domain) ?? []).flatMap(b => resolveSettlement(b.verifier.policy) ?? []).reverse()
+  }
+
+  /** The policy this service signs `domain`'s statements under: the latest that names its key, if any does. */
+  #dutyPolicy(log: HostLogState, domain: string): ResolvedSettlement | null {
+    return this.#policiesOf(log, domain).find(p => p.keys.includes(this.identity.publicKeyHex)) ?? null
+  }
+
+  /**
    * Whether `signer` may sign a domain's statements under `policy`: a key it names, or a holder of
    * one of its roles at some authority state of the log (replicas decide for which times it counts).
    */
@@ -2759,15 +2777,15 @@ export class LogService {
   }
 
   /** Whether this service's key signs any of the log's domains. */
-  #signsFor(genesis: DomainLogGenesis): boolean {
-    return [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)].some(d => finalityOf(genesisRegistersOf(genesis), d)?.keys.includes(this.identity.publicKeyHex) === true)
+  #signsFor(log: HostLogState): boolean {
+    return [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].some(d => this.#dutyPolicy(log, d) !== null)
   }
 
   /** Run the anchoring duty of a log this service signs for, after `delayMs` (an earlier run wins). */
   #scheduleAnchor(logId: string, delayMs: number): void {
     if (!this.#autoAnchor) return
     const log = this.#logs.get(logId)
-    if (log === undefined || log.deleted || !this.#signsFor(log.genesis)) return
+    if (log === undefined || log.deleted || !this.#signsFor(log)) return
     this.#wakeAnchor(logId, delayMs)
   }
 
@@ -2810,7 +2828,7 @@ export class LogService {
         const owes = (at: number | null) => { if (at !== null) nextAt = nextAt === null ? at : Math.min(nextAt, at) }
         const domains = this.#anchoredDomains(log)
         // How far back a write can still wait to be sealed past
-        const longestMs = Math.max(0, ...domains.map(d => d.windowMs))
+        const longestMs = Math.max(0, ...domains.map(d => Math.max(d.windowMs, d.signs?.slackMs ?? 0)))
         for (const { domain, signs } of domains) {
           if (signs === null) owes(await this.#watchDomain(log, domain, longestMs))
           else owes(await this.#anchorDomain(log, domain, signs, longestMs, signed))
@@ -2842,10 +2860,11 @@ export class LogService {
   /** The log's domains whose writes this service's statements must seal: none when it signs for no domain. */
   #anchoredDomains(log: HostLogState): readonly AnchoredDomain[] {
     const domains = [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap((domain): AnchoredDomain[] => {
+      const signs = this.#dutyPolicy(log, domain)
       // A batch settles a fact only once the authority is final past it: a lane's fact asks for that at once
-      if (isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)) return [{ domain, windowMs: 0, signs: null }]
-      const policy = finalityOf(log.authority, domain)
-      return policy === null ? [] : [{ domain, windowMs: policy.slackMs, signs: policy.keys.includes(this.identity.publicKeyHex) ? policy : null }]
+      if (isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)) return [{ domain, windowMs: 0, signs }]
+      const policies = this.#policiesOf(log, domain)
+      return policies.length === 0 ? [] : [{ domain, windowMs: Math.max(...policies.map(p => p.slackMs)), signs }]
     })
     return domains.some(d => d.signs !== null) ? domains : []
   }

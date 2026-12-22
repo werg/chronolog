@@ -5710,10 +5710,8 @@ export class LogSession {
   #finalityBindings(domain: string): readonly { readonly from: number; readonly verifier: VerifierBinding }[] {
     const genesis = this.#genesis
     if (genesis === null) return []
-    if (domain !== AUTHORITY_DOMAIN) {
-      const segments = this.#authorityView?.latest().registers.domainFinality?.get(domain)
-      if (segments !== undefined && segments.length > 0) return segments
-    }
+    const segments = this.#authorityView?.latest().registers.domainFinality?.get(domain)
+    if (segments !== undefined && segments.length > 0) return segments
     const binding = genesisRecordOf(genesis, domain)?.finality
     return binding === undefined ? [] : [{ from: Number.NEGATIVE_INFINITY, verifier: binding }]
   }
@@ -6835,8 +6833,7 @@ export class LogSession {
 
   #decideAuthority(): DomainDecisions | null {
     const view = this.#authorityView
-    const bindings = this.#finalityBindings(AUTHORITY_DOMAIN)
-    if (view === null || bindings.length === 0) return null
+    if (view === null || this.#finalityBindings(AUTHORITY_DOMAIN).length === 0) return null
     const book = this.#anchorBook(AUTHORITY_DOMAIN)
     const base = this.#checkpointBases.get(AUTHORITY_DOMAIN)
     let facts: HeldFact[] = []
@@ -6848,7 +6845,8 @@ export class LogSession {
         .map(([id, fact]) => ({ id, aliases: [id], t: fact.authorTime ?? 0 }))
       const trial = this.#verifiers.decide(AUTHORITY_DOMAIN, {
         resolve: (name, position) => this.#resolveRegistry(name, position),
-        bindings, isAuthority: true, authorityFinal: Number.POSITIVE_INFINITY, held: facts, seed: () => book.evidence(),
+        // Read each round: a refused rotation takes its segment with it
+        bindings: this.#finalityBindings(AUTHORITY_DOMAIN), isAuthority: true, authorityFinal: Number.POSITIVE_INFINITY, held: facts, seed: () => book.evidence(),
         segmentsOf: policy => view.signerSegments(policy), commit: false,
         ...(base ? { floor: base.throughMs } : {}),
         ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),

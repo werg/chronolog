@@ -133,7 +133,10 @@ export class SessionFinality {
   decide(domain: string, input: DecideFinalityInput): DomainDecisions {
     const ceiling = input.isAuthority ? Number.POSITIVE_INFINITY : input.authorityFinal
     // A rotation applies only once the authority domain is final behind it (§7)
-    const known = input.bindings.filter((b, i) => i === 0 || input.isAuthority || b.from - 1 <= input.authorityFinal)
+    const applied = input.bindings.filter((b, i) => i === 0 || input.isAuthority || b.from - 1 <= input.authorityFinal)
+    // A segment a checkpoint covers whole has nothing left to decide, and its signers may be gone
+    const floorMs = input.floor
+    const known = floorMs === undefined ? applied : applied.filter((_, i) => i === applied.length - 1 || applied[i + 1]!.from - 1 > floorMs)
     const bindings: BindingSegmentInput[] = known.map(b => {
       const policy = resolveSettlement(b.verifier.policy)
       // The verifier name resolves where the segment starts: a later rotation of the entry never changes it
@@ -161,6 +164,7 @@ export class SessionFinality {
     const held = input.held.map(f => ({ id: f.id, t: f.t, aliases: f.aliases }))
     const evaluate = {
       held, bindings, ceiling, seed: () => input.seed().map(e => this.#evidence(e)), commit: input.commit !== false,
+      ownBindings: input.isAuthority,
       ...(input.excluded !== undefined ? { excluded: input.excluded } : {}),
     }
     const record = this.runtime.evaluate(domain, evaluate)

@@ -27,6 +27,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **An offline finality certificate outlives a change of committee.** `createSequenceFinalityCertificate` now covers a `settled-sequence` domain whose certifying members changed: the certificate lists each change, and each is certified by the members before it. Its cut also states the last batch's `atMs` and `authorityMs`, and both are checked. A domain that changed lanes is still refused (`FINALITY_CERTIFICATE_UNSUPPORTED:lane`).
 
+- **A log can change who makes its authority domain final.** Affected: every log whose authority domain itself got a `domain_finality` fact under 0.3.3 or earlier. The old signers stopped and the new ones did not count, so nothing in any domain of that log became final again. Such a log goes on once its devices and its service run this version; the old signers must come online once more to close their part. A rotation that arrives late is refused, and the old signers carry on.
+
+- **A service passes on what replaced signers still owe.** Affected: any domain that changed its signers on a log with a service. The service refused the old signers' closing statements (`ANCHOR_SIGNER_UNKNOWN`), and a service whose key a rotation named did not start signing by itself, so finality could stop at the change. A device that started from a checkpoint after such a change could also wait forever for the old signers.
+
+- **Offline finality certificates follow changed signers in authored order too.** `createFinalityCertificate` and `certifyDomain` list one segment per change, and the verifier works the changes out from the accepted authority facts. Affected: until now only the genesis signers counted, so signers a rotation had replaced could still certify new facts, and the new ones could not. A certificate made that way past a rotation no longer verifies. A domain bound to another verifier program is refused (`FINALITY_CERTIFICATE_UNSUPPORTED:program`).
+
 ### On-log modules
 
 ## [0.3.3] - 2026-12-22
