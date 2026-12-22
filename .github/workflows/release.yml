@@ -61,6 +61,10 @@ jobs:
               break
             fi
           done
+          # A version an earlier run did not get to npm is released by the next push
+          version=$(jq -er .version packages/peer-session/package.json)
+          status=$(curl --silent --show-error --retry 3 --output /dev/null --write-out '%{http_code}' "https://registry.npmjs.org/@chronolog%2fpeer-session/$version")
+          if [[ "$status" == 404 ]]; then changed=true; fi
           if [[ "$changed" == true ]]; then echo 'changed=true' >> "$GITHUB_OUTPUT"; fi
 
   # Fast 45s gate before launching the 3-OS sharded test & package matrix: catches
@@ -94,15 +98,13 @@ jobs:
         os:
           - id: linux-x64-gnu
             runner: ubuntu-24.04
-          - id: darwin-arm64
-            runner: macos-15
           - id: win32-x64
             runner: windows-latest
         shard: [1, 2, 3, 4]
     name: portable-tests (${{ matrix.os.id }}, ${{ matrix.shard }}/4)
     runs-on: ${{ matrix.os.runner }}
     timeout-minutes: 40
-    steps:
+    steps: &portable-steps
       - uses: actions/checkout@v6
         with:
           ref: ${{ github.event.pull_request.head.sha || github.sha }}
@@ -122,7 +124,24 @@ jobs:
           if-no-files-found: error
           retention-days: 90
 
-  # Every test file ran in exactly one shard on each OS
+  # The same tests on macOS. A failure fails the run and is fixed forward: publishing does not wait
+  # for them, as GitHub at times has no macOS machine for hours.
+  macos-tests:
+    needs: [release-plan, preflight]
+    if: needs.release-plan.outputs.publish == 'true' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os:
+          - id: darwin-arm64
+            runner: macos-15
+        shard: [1, 2, 3, 4]
+    name: portable-tests (${{ matrix.os.id }}, ${{ matrix.shard }}/4)
+    runs-on: ${{ matrix.os.runner }}
+    timeout-minutes: 40
+    steps: *portable-steps
+
+  # Every test file ran in exactly one shard on each OS a release waits for
   portable-complete:
     needs: portable-tests
     runs-on: ubuntu-24.04
@@ -137,10 +156,10 @@ jobs:
           package-manager-cache: false
       - uses: actions/download-artifact@v6
         with:
-          pattern: portable-tests-*
+          pattern: portable-tests-{linux-x64-gnu,win32-x64}-*
           merge-multiple: true
           path: artifacts/portable
-      - run: node tools/check-release-tests.mjs artifacts/portable linux-x64-gnu darwin-arm64 win32-x64
+      - run: node tools/check-release-tests.mjs artifacts/portable linux-x64-gnu win32-x64
 
   # Runs in parallel with portable-tests: builds the npm archives that are published,
   # verifies standard peer-session & external DX consumers, and attests provenance.
