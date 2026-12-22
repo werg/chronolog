@@ -381,6 +381,7 @@ function oracleOf(view: LogAuthorityView, spec: DomainRecord): AuthorityOracle {
     can: (principalHex, action, resource, position) => view.can(principalHex, action, resource, position),
     isSealed: (capability, resource, position) => view.isSealed(capability, resource, position),
     grants: position => view.grants(position),
+    declaredCapabilities: position => view.declaredCapabilities(position),
     guest: (fact, topic, position, timeMs) => view.guest(fact, topic, position, timeMs),
     account: (principalHex, position) => view.account(principalHex, position),
     // A withdrawn fact never happened: the covered set's latest withdrawals apply wherever it stands
@@ -489,7 +490,7 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
   const states = engine.topicStates(true)
   const value = await program.query(states.get(p.topic), p.input, {
     topics: queryTopics(states), topicPrograms: new Map(engine.topicPrograms()), label: engine.label,
-    authorityGrants: view.grants(Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(), results: engine.getTopicResults(p.topic),
+    authorityGrants: view.grants(Number.MAX_SAFE_INTEGER), declaredCapabilities: view.declaredCapabilities(Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(), results: engine.getTopicResults(p.topic),
   })
   return { present: true, value: normalizeJsonValue(value ?? null) }
 }

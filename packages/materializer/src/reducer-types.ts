@@ -17,6 +17,8 @@ export type ReducerCapability =
   | 'guardian'
   | 'agent'
   | `scope:${string}`
+  /** A capability the log declares (`capability`), such as `escrow.arbiter`. */
+  | `${string}.${string}`
 
 export interface ReducerCommandRequestIdentity {
   readonly logId: string

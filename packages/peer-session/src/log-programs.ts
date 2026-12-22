@@ -37,6 +37,8 @@ export interface ProgramReadContext {
   /** The program hash each topic runs, so a nested read of a topic runs that topic's `query`. */
   readonly topicPrograms: ReadonlyMap<string, string>
   readonly authorityGrants?: Readonly<Record<string, readonly string[]>> | undefined
+  /** The capabilities the log declares (`capability` facts), sorted: programs may ask for these besides the standard words. */
+  readonly declaredCapabilities?: readonly string[] | undefined
   /** The domain's topic and author heads: in a write, as they stood before it. */
   readonly foldHeads: DomainFoldHeads
 }
@@ -225,7 +227,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   // One host per binding: its answers serve every fold of it (re-runs, later parts, candidates)
   const derive = options.deriveHost?.(binding)
   // One invocation shape for writes and reads: only the method, its input and `tx` differ
-  const base = ({ label, topics, topicPrograms, authorityGrants, foldHeads }: ProgramReadContext) => {
+  const base = ({ label, topics, topicPrograms, authorityGrants, declaredCapabilities, foldHeads }: ProgramReadContext) => {
     const nested = topicBindings(topicPrograms)
     return {
       // A module that imports `chronolog:derive` loads for reads too
@@ -251,6 +253,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       reportUsage: true,
       ...(nested !== undefined ? { topicBindings: nested } : {}),
       ...(authorityGrants !== undefined ? { authorityGrants } : {}),
+      ...(declaredCapabilities !== undefined && declaredCapabilities.length > 0 ? { declaredCapabilities } : {}),
     }
   }
 
@@ -267,7 +270,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
     async reduce(state, command, input, ctx) {
       if (unrunnable !== null) throw unrunnable
       const invocation: ReducerInvocationInput = {
-        ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), foldHeads: ctx.foldHeads() }),
+        ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), declaredCapabilities: ctx.declaredCapabilities(), foldHeads: ctx.foldHeads() }),
         localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
         // A step runs only on state that stays: where the fold may still change what this read, it reads again first
         ...(derive === undefined ? {} : { derive: {

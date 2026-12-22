@@ -128,6 +128,9 @@ refuses a claim only from a key that has not joined and may not sign it.
 Declaring one needs `govern`, and installing a template declares its own. `defaultRoles` adds the
 name to those role definitions as ordinary role data, which can be edited later. A name that is
 neither runtime nor declared is still the program error `capability:unknown`, never a silent no.
+`ctx.can` and SQL `chronolog_can()` answer declared names today, on the page: a grant on one topic
+is not seen, until programs ask the evaluator with a target (§5). Whoever grants a role holds its
+capabilities (§2.5), so a declaration normally names `owner` among its `defaultRoles`.
 Runtime names have no dot, so the two kinds cannot collide. The standard namespaces are `os.*`
 (Chronolog OS), `tendriller.*` (host features, §7), `escrow.*` and `ledger.*` (contracts).
 

@@ -288,7 +288,7 @@ describe('fuel usage is a function of the call alone', () => {
           label: 'public', domain: 'app', topic: 'w', settled: true, meter,
           beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: 3 }),
           topicPrograms: () => new Map([['other', other.programHash]]),
-          authorityGrants: () => undefined,
+          authorityGrants: () => undefined, declaredCapabilities: () => undefined,
           foldHeads: () => undefined,
           importLocalView: () => undefined,
           intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `cmd${i}`,

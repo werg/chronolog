@@ -175,7 +175,7 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
     label: 'public', domain: 'app', topic: c.binding(s).topic, settled: true, meter,
     beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => c.topics ?? {},
     topicPrograms: () => new Map<string, string>(),
-    authorityGrants: () => undefined,
+    authorityGrants: () => undefined, declaredCapabilities: () => undefined,
     foldHeads: () => undefined,
     importLocalView: c.localView ?? (() => undefined),
     intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: 'stable-op',

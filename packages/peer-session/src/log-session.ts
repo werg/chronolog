@@ -2577,6 +2577,7 @@ export class LogSession {
       topicToDomain,
       domains,
       authorityGrants,
+      declaredCapabilities: this.#authorityView?.declaredCapabilities(Number.MAX_SAFE_INTEGER),
     }
   }
 
@@ -2599,6 +2600,7 @@ export class LogSession {
       topicPrograms,
       label: captured.label,
       authorityGrants: snapshot.authorityGrants,
+      declaredCapabilities: snapshot.declaredCapabilities,
       foldHeads: captured.foldHeads,
       results: captured.results.get(topic) ?? [],
     })))
@@ -4932,6 +4934,7 @@ export class LogSession {
         this.#authorityView !== null && this.#authorityView.isSealed(capability, resource, position),
       ...(this.#authorityView !== null ? {
         grants: (position: number) => this.#authorityView!.grants(position),
+        declaredCapabilities: (position: number) => this.#authorityView!.declaredCapabilities(position),
         guest: (fact: SignedFact, topic: string, position: number, timeMs: number) => {
           const standing = this.#authorityView!.guest(fact, topic, position, timeMs)
           if (standing?.account != null) this.#noteSignedInGuest(fact)
@@ -5152,13 +5155,14 @@ export class LogSession {
    * topic runs and the latest grants, the surfaces a write's fold context hands it
    * (`ProgramReadContext`), so nested reads and SQL `chronolog_*` functions answer alike.
    */
-  #programReadContext(engine: DomainFoldEngine, authorityTimeMs = Number.MAX_SAFE_INTEGER): { label: string; topics: Record<string, unknown>; topicPrograms: Map<string, string>; authorityGrants: Readonly<Record<string, readonly string[]>> | undefined; foldHeads: DomainFoldHeads } {
+  #programReadContext(engine: DomainFoldEngine, authorityTimeMs = Number.MAX_SAFE_INTEGER): { label: string; topics: Record<string, unknown>; topicPrograms: Map<string, string>; authorityGrants: Readonly<Record<string, readonly string[]>> | undefined; declaredCapabilities: readonly string[] | undefined; foldHeads: DomainFoldHeads } {
     const topics = queryTopics(engine.topicStates())
     return {
       label: engine.label,
       topics,
       topicPrograms: new Map(engine.topicPrograms()),
       authorityGrants: this.#authorityView?.grants(authorityTimeMs),
+      declaredCapabilities: this.#authorityView?.declaredCapabilities(authorityTimeMs),
       foldHeads: copyFoldHeads(engine.foldHeads()),
     }
   }
@@ -8877,6 +8881,7 @@ export class LogSession {
       topicToDomain,
       domains,
       authorityGrants: rawGrants === undefined ? undefined : Object.freeze(Object.fromEntries(Object.entries(rawGrants).map(([k, v]) => [k, Object.freeze([...v])]))),
+      declaredCapabilities: view?.declaredCapabilities(cut.t),
     }
     const factId = 'factId' in target ? target.factId : last?.id ?? null
     return {
