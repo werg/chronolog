@@ -29,9 +29,9 @@ import { resourceTarget } from './log-authority-view.js'
 import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { GENESIS_POSITION } from './domain-records.js'
-import { registryAt } from './datalog-authority.js'
+import { domainFinalityAt, registryAt } from './datalog-authority.js'
 import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane.js'
-import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
+import { isSequencePolicy, packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
@@ -87,8 +87,37 @@ interface AnchorDuty {
   readonly deferred: readonly AnchorCover[]
   /** When a statement next closes a window behind a listed entry (null: none open). */
   readonly closeAtMs: number | null
-  /** The latest window this signer listed an entry into (its author time, or the listing time if hidden), plus the slack. */
-  readonly windowEndMs?: number
+  /**
+   * Author times of entries reached (the time reached if hidden), ascending and thinned out
+   * (`markWrites`): every other domain this service signs is sealed past each (`#sealDomains`).
+   */
+  readonly marks?: readonly number[]
+}
+/** A domain of a log this service signs for: how long a fact of it waits, and the policy this service signs it by (null: others do). */
+interface AnchoredDomain { readonly domain: string; readonly windowMs: number; readonly signs: ResolvedSettlement | null }
+const NO_DUTY: AnchorDuty = { seq: 0, prev: null, lastAtMs: null, cursor: '', deferred: [], closeAtMs: null }
+
+/** Most entries a run of `anchor` lists of one domain, and reads of one that others sign. */
+const ANCHOR_RUN_ENTRIES = 16 * MAX_ANCHOR_COVERS, WATCH_RUN_ENTRIES = 4096
+/** A window is sealed in about this many steps while writes go on, and once behind the last. */
+const SEALS_PER_WINDOW = 8
+/**
+ * `marks` with the author times of more entries. Between the first and the last, two marks are never
+ * closer than `step`, so a busy domain keeps few; the last is always the latest entry's. Nothing is
+ * lost: sealing past a mark seals past every entry before it. So of the marks that every window
+ * (`longestMs`) has passed by `now` only the latest counts, and a duty holds about ten of them however
+ * long the log's history is.
+ */
+function markWrites(marks: readonly number[], times: Iterable<number>, longestMs: number, now: number): readonly number[] {
+  const step = longestMs / SEALS_PER_WINDOW
+  const kept = [...marks]
+  for (const t of [...times].sort((a, b) => a - b)) {
+    if (kept.length > 0 && t <= kept.at(-1)!) continue
+    // The last mark moves on until it is a step past the one before it; then it stays
+    if (kept.length > 1 && kept.at(-1)! - kept.at(-2)! < step) kept.pop()
+    kept.push(t)
+  }
+  return kept.slice(Math.max(0, kept.findLastIndex(t => t + longestMs <= now)))
 }
 
 // Do not release the service transaction on the first failure while another
@@ -120,6 +149,9 @@ const EntryKeys = {
   /** The heights that hold certificates of two batches (evidence), as the keys of both. */
   contested: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/qe/`,
   duty: (logId: string, domain: string) => `${LogStoreKeys.domain(logId, domain)}/duty`,
+  /** The logs that owe a statement with no further write, and when (service clock): a service that starts wakes just these. */
+  owed: 'anchor-owed/',
+  nextAnchor: (logId: string) => `anchor-owed/${logId}`,
   checkpoint: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}cp/${encodeURIComponent(domain)}`,
   pruned: (logId: string, domain: string) => `${LogStoreKeys.log(logId)}pruned/${encodeURIComponent(domain)}`,
   /** Guest facts held, by author time (log-guest-quota.ts): what the guest limits count. */
@@ -454,6 +486,7 @@ export class LogService {
       ...(shared.holdsManyWhole !== undefined ? { holdsManyWhole: (hashes: readonly string[]) => shared.holdsManyWhole!(hashes) } : {}),
     }
     this.#authorityCache = options?.authorityCache ?? null
+    if (this.#autoAnchor) void this.#resumeAnchors().catch(() => undefined)
   }
 
   // --- Store and calls ---
@@ -852,6 +885,8 @@ export class LogService {
     this.#storedRegisters.set(log, stored)
     this.#touched.add(logId)
     this.#logs.set(logId, log)
+    // A service that comes up again still owes what it owed: nobody has to write first
+    this.#scheduleAnchor(logId, 0)
     return log
   }
 
@@ -2701,7 +2736,7 @@ export class LogService {
   /** Move this service's chain head for `s.domain` past `s`, its own statement, unless it is already past it. */
   async #adoptOwnStatement(logId: string, s: AnchorStatement): Promise<void> {
     const dutyKey = EntryKeys.duty(logId, s.domain)
-    const duty = (await this.#get<AnchorDuty>(dutyKey)) ?? { seq: 0, prev: null, lastAtMs: null, cursor: '', deferred: [], closeAtMs: null }
+    const duty = (await this.#get<AnchorDuty>(dutyKey)) ?? NO_DUTY
     if (s.seq < duty.seq) return
     this.#put(dutyKey, { ...duty, seq: s.seq + 1, prev: anchorStatementHash(s), lastAtMs: Math.max(duty.lastAtMs ?? s.atMs, s.atMs) } satisfies AnchorDuty)
   }
@@ -2733,6 +2768,17 @@ export class LogService {
     if (!this.#autoAnchor) return
     const log = this.#logs.get(logId)
     if (log === undefined || log.deleted || !this.#signsFor(log.genesis)) return
+    this.#wakeAnchor(logId, delayMs)
+  }
+
+  /** What an earlier service on this store still owed is signed when due, with no write and nobody opening the log. */
+  #resumeAnchors(): Promise<void> {
+    return this.#run(async () => {
+      for (const row of await this.#scan(EntryKeys.owed)) this.#wakeAnchor(row.key.slice(EntryKeys.owed.length), decodeRecord<number>(row.value) - this.#now())
+    })
+  }
+
+  #wakeAnchor(logId: string, delayMs: number): void {
     const at = this.#now() + Math.max(0, delayMs)
     const pending = this.#anchorTimers.get(logId)
     if (pending !== undefined && pending.at <= at) return
@@ -2740,7 +2786,7 @@ export class LogService {
     const timer = setTimeout(() => {
       this.#anchorTimers.delete(logId)
       void this.anchor(logId).catch(() => undefined)
-    }, Math.max(0, delayMs))
+    }, Math.min(Math.max(0, delayMs), 0x7fffffff)) // the longest a timer takes; the run then sets the next
     ;(timer as { unref?: () => void }).unref?.()
     this.#anchorTimers.set(logId, { at, timer })
   }
@@ -2748,9 +2794,11 @@ export class LogService {
   /**
    * This service's duty as a settlement signer (only for domains whose policy names its key): list
    * the entries it holds and has not listed, at most once per `intervalMs` and only when something
-   * changed, and sign one closing statement `slackMs` after the last entry it listed. Entries dated
+   * changed, and sign one closing statement `slackMs` after the last entry it listed. A domain with
+   * no writes of its own is sealed past those of the others, also while they go on. Entries dated
    * ahead of its clock wait until due. Runs by itself after writes unless `autoAnchor` is off; given
-   * no log, it runs for every log loaded. Returns the statements it signed.
+   * no log, it runs for every log loaded. Returns the statements it signed; `nextAnchorAt` then says
+   * when to run it again.
    */
   anchor(logId?: string): Promise<readonly AnchorStatement[]> {
     return this.#run(async () => {
@@ -2759,15 +2807,21 @@ export class LogService {
       for (const id of logs) {
         const log = await this.#getLog(id)
         let nextAt: number | null = null
-        for (const domain of [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)]) {
-          const policy = finalityOf(log.authority, domain)
-          if (policy === null || !policy.keys.includes(this.identity.publicKeyHex)) continue
-          const due = await this.#anchorDomain(log, domain, policy, signed)
-          if (due !== null) nextAt = nextAt === null ? due : Math.min(nextAt, due)
+        const owes = (at: number | null) => { if (at !== null) nextAt = nextAt === null ? at : Math.min(nextAt, at) }
+        const domains = this.#anchoredDomains(log)
+        // How far back a write can still wait to be sealed past
+        const longestMs = Math.max(0, ...domains.map(d => d.windowMs))
+        for (const { domain, signs } of domains) {
+          if (signs === null) owes(await this.#watchDomain(log, domain, longestMs))
+          else owes(await this.#anchorDomain(log, domain, signs, longestMs, signed))
         }
-        // Every domain it signs is sealed past the latest closed window of any of them: an
-        // application domain's cut is bounded by the authority domain's, which may be quiet
-        await this.#sealDomains(log, signed)
+        // Every domain it signs is sealed past the writes of all: an application domain's cut is
+        // bounded by the authority domain's, which may be quiet
+        owes(await this.#sealDomains(log, domains, longestMs, signed))
+        // Kept with the log: a host may build a service for one call
+        if ((await this.#get<number>(EntryKeys.nextAnchor(id))) !== nextAt) {
+          if (nextAt === null) this.#del(EntryKeys.nextAnchor(id)); else this.#put(EntryKeys.nextAnchor(id), nextAt)
+        }
         if (nextAt !== null) {
           const delay = nextAt - this.#now()
           queueMicrotask(() => this.#scheduleAnchor(id, delay))
@@ -2777,36 +2831,94 @@ export class LogService {
     })
   }
 
-  async #sealDomains(log: HostLogState, signed: AnchorStatement[]): Promise<void> {
+  /**
+   * When the last `anchor` run of `logId` found the next statement due (service clock), or null: nothing
+   * is owed until a write. For a host that turned `autoAnchor` off and wakes itself.
+   */
+  nextAnchorAt(logId: string): Promise<number | null> {
+    return this.#run(() => this.#get<number>(EntryKeys.nextAnchor(logId)))
+  }
+
+  /** The log's domains whose writes this service's statements must seal: none when it signs for no domain. */
+  #anchoredDomains(log: HostLogState): readonly AnchoredDomain[] {
+    const domains = [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)].flatMap((domain): AnchoredDomain[] => {
+      // A batch settles a fact only once the authority is final past it: a lane's fact asks for that at once
+      if (isSequencePolicy(domainFinalityAt(log.authority, domain, Number.MAX_SAFE_INTEGER)?.policy)) return [{ domain, windowMs: 0, signs: null }]
+      const policy = finalityOf(log.authority, domain)
+      return policy === null ? [] : [{ domain, windowMs: policy.slackMs, signs: policy.keys.includes(this.identity.publicKeyHex) ? policy : null }]
+    })
+    return domains.some(d => d.signs !== null) ? domains : []
+  }
+
+  /** Mark the writes of a domain others sign, or that settles in batches: the authority's cut bounds its cut too. */
+  async #watchDomain(log: HostLogState, domain: string, longestMs: number): Promise<number | null> {
+    const now = this.#now(), key = EntryKeys.duty(log.genesis.logId, domain), prefix = EntryKeys.entries(log.genesis.logId, domain)
+    const duty = (await this.#get<AnchorDuty>(key)) ?? NO_DUTY
+    let cursor = duty.cursor
+    const times: number[] = [], deferred: AnchorCover[] = [], after = prefix + cursor.slice(1)
+    // As with its own (`#anchorDomain`), an entry dated ahead waits, so it holds back no other
+    const reach = (c: AnchorCover) => { if (c[1] !== null && c[1] > now) deferred.push(c); else times.push(c[1] ?? now) }
+    duty.deferred.forEach(reach)
+    // The first run on a log that others had written to for long takes it in parts, one per call
+    let read = 0, more = false
+    for await (const row of this.store.iteratePrefix!(prefix, { after })) {
+      if (row.key <= after) continue
+      if (++read > WATCH_RUN_ENTRIES) { more = true; break }
+      const entry = decodeRecord<StoredLogEntry>(row.value)
+      reach([entry.factId, shownAuthorTime(entry)])
+      cursor = `s${row.key.slice(prefix.length)}`
+    }
+    if (cursor !== duty.cursor || times.length > 0) this.#put(key, { ...duty, cursor, deferred, marks: markWrites(duty.marks ?? [], times, longestMs, now) } satisfies AnchorDuty)
+    return more ? now : deferred.length === 0 ? null : deferred.reduce((at, c) => Math.min(at, c[1]!), Infinity)
+  }
+
+  /**
+   * Seal every domain this service signs past each marked write, once the window of the write's domain
+   * and the signed domain's own have passed: a cut follows `slackMs` behind its signer's statement, so a
+   * statement made when only a shorter window had passed would leave it before the write. Returns when
+   * the next is owed (null: nothing is).
+   */
+  async #sealDomains(log: HostLogState, domains: readonly AnchoredDomain[], longestMs: number, signed: AnchorStatement[]): Promise<number | null> {
     const logId = log.genesis.logId
     const now = this.#now()
-    const domains: { domain: string; policy: ResolvedSettlement; duty: AnchorDuty | null }[] = []
-    for (const domain of [AUTHORITY_DOMAIN, ...log.genesis.domains.map(d => d.domain)]) {
-      const policy = finalityOf(log.authority, domain)
-      if (policy === null || !policy.keys.includes(this.identity.publicKeyHex)) continue
-      domains.push({ domain, policy, duty: await this.#get<AnchorDuty>(EntryKeys.duty(logId, domain)) })
+    const held: (AnchoredDomain & { readonly duty: AnchorDuty; readonly marks: readonly number[] })[] = []
+    for (const d of domains) {
+      const duty = (await this.#get<AnchorDuty>(EntryKeys.duty(logId, d.domain))) ?? NO_DUTY
+      held.push({ ...d, duty, marks: duty.marks ?? [] })
     }
-    let target = Number.NEGATIVE_INFINITY
-    for (const d of domains) if (d.duty?.windowEndMs !== undefined && d.duty.windowEndMs <= now) target = Math.max(target, d.duty.windowEndMs)
-    if (!Number.isFinite(target)) return
-    for (const { domain, duty } of domains) {
-      if (duty !== null && duty.lastAtMs !== null && duty.lastAtMs >= target) continue
-      const base = duty ?? { seq: 0, prev: null, lastAtMs: null, cursor: '', deferred: [], closeAtMs: null }
-      const atMs = Math.max(now, base.lastAtMs ?? 0)
-      const statement = signAnchorStatement(this.identity, { logId, domain, seq: base.seq, prev: base.prev, atMs, covers: [] })
-      const reason = await this.#putAnchor(log, statement, true)
-      if (reason !== null) throw new Error(`ANCHOR_SELF_REJECTED: ${reason}`)
-      signed.push(statement)
-      this.#put(EntryKeys.duty(logId, domain), { ...base, seq: base.seq + 1, prev: anchorStatementHash(statement), lastAtMs: atMs } satisfies AnchorDuty)
+    let nextAt: number | null = null
+    for (const { domain, signs, duty, marks } of held) {
+      let next = duty
+      if (signs !== null) {
+        const { slackMs } = signs
+        let sealThrough = Number.NEGATIVE_INFINITY
+        for (const other of held) for (const t of other.marks) {
+          const at = t + Math.max(slackMs, other.windowMs)
+          if (at <= now) sealThrough = Math.max(sealThrough, t + slackMs)
+          else nextAt = nextAt === null ? at : Math.min(nextAt, at)
+        }
+        if (Number.isFinite(sealThrough) && (duty.lastAtMs === null || duty.lastAtMs < sealThrough)) {
+          const atMs = Math.max(now, duty.lastAtMs ?? 0)
+          const statement = signAnchorStatement(this.identity, { logId, domain, seq: duty.seq, prev: duty.prev, atMs, covers: [] })
+          const reason = await this.#putAnchor(log, statement, true)
+          if (reason !== null) throw new Error(`ANCHOR_SELF_REJECTED: ${reason}`)
+          signed.push(statement)
+          next = { ...duty, seq: duty.seq + 1, prev: anchorStatementHash(statement), lastAtMs: atMs }
+        }
+      }
+      // A mark every window has passed is sealed everywhere by now
+      const open = marks.filter(t => t + longestMs > now)
+      if (next !== duty || open.length !== marks.length) this.#put(EntryKeys.duty(logId, domain), { ...next, marks: open } satisfies AnchorDuty)
     }
+    return nextAt
   }
 
   /** Sign what this service owes for one domain now; when it next owes something (null: nothing pending). */
-  async #anchorDomain(log: HostLogState, domain: string, policy: ResolvedSettlement, signed: AnchorStatement[]): Promise<number | null> {
+  async #anchorDomain(log: HostLogState, domain: string, policy: ResolvedSettlement, longestMs: number, signed: AnchorStatement[]): Promise<number | null> {
     const logId = log.genesis.logId
     const now = this.#now()
     const dutyKey = EntryKeys.duty(logId, domain)
-    const duty = (await this.#get<AnchorDuty>(dutyKey)) ?? { seq: 0, prev: null, lastAtMs: null, cursor: '', deferred: [], closeAtMs: null }
+    const duty = (await this.#get<AnchorDuty>(dutyKey)) ?? NO_DUTY
     const nextFree = duty.lastAtMs === null ? now : duty.lastAtMs + policy.intervalMs
     const covers: AnchorCover[] = []
     const deferred: AnchorCover[] = []
@@ -2824,7 +2936,7 @@ export class LogService {
       if (shown !== null && shown > now) deferred.push(cover)
       else covers.push(cover)
       cursor = `s${row.key.slice(prefix.length)}`
-      if (covers.length >= 16 * MAX_ANCHOR_COVERS) { pendingNew = true; break }
+      if (covers.length >= ANCHOR_RUN_ENTRIES) { pendingNew = true; break }
     }
     // When this signer next owes a statement, from `from` on (null: nothing pending)
     const nextDue = (from: number, more: boolean, closeAt: number | null, held: readonly AnchorCover[]): number | null => {
@@ -2855,10 +2967,9 @@ export class LogService {
       prev = anchorStatementHash(statement)
       seq += 1
     }
-    let windowEndMs = duty.windowEndMs
-    for (const c of covers) windowEndMs = Math.max(windowEndMs ?? Number.NEGATIVE_INFINITY, (c[1] ?? atMs) + policy.slackMs)
+    const marks = markWrites(duty.marks ?? [], covers.map(c => c[1] ?? atMs), longestMs, now)
     if (closeAtMs !== null && closeAtMs <= atMs) closeAtMs = null
-    this.#put(dutyKey, { seq, prev, lastAtMs: atMs, cursor, deferred, closeAtMs, ...(windowEndMs !== undefined ? { windowEndMs } : {}) } satisfies AnchorDuty)
+    this.#put(dutyKey, { seq, prev, lastAtMs: atMs, cursor, deferred, closeAtMs, marks } satisfies AnchorDuty)
     return nextDue(atMs + policy.intervalMs, pendingNew, closeAtMs, deferred)
   }
 
@@ -3579,6 +3690,7 @@ export class LogService {
       const checked = await this.#checkRequest(log, request, 'delete_log', 'govern')
       if (!checked.ok) throw new Error(checked.reason)
       for (const e of await this.#scan(LogStoreKeys.log(logId))) this.#del(e.key)
+      this.#del(EntryKeys.nextAnchor(logId))
       if (this.#casStore !== this.store && this.#casStore.keys) {
         for (const prefix of [LogStoreKeys.content(logId, ''), LogStoreKeys.contentComplete(logId, '')]) {
           for (const key of await this.#casStore.keys(prefix)) this.#del(key, this.#casStore)

@@ -109,7 +109,9 @@ keeps both as evidence and ignores that signer's statements from the fork on.
 - it holds valid facts it hasn't listed and it has no statement yet past their windows (dated at
   or after `t + slackMs`), or
 - a fact it holds is dated `t`, with `t + slackMs <= now`, and its latest statement is dated before
-  `t + slackMs`. One statement then closes that window.
+  `t + slackMs`. One statement then closes that window. This counts the facts of the log's other
+  domains too, once the fact's own window has also passed: a domain's cut never passes the authority
+  domain's, which may be quiet. It holds while writes go on, however close together they come.
 
 It never signs twice within `intervalMs`. An idle log gets no statements. A log that stops changing
 gets one last statement `slackMs` later, which closes the window behind the last fact. A signer
@@ -422,7 +424,11 @@ and a log creator who wants it puts that key in the policy.
 ### Server load
 
 Server load is one statement per log and domain per `intervalMs`, only while the log changes, plus
-one closing statement, not one signature per fact.
+one closing statement, not one signature per fact. A domain without writes of its own costs a service
+that signs for it about eight statements per `slackMs` while the log's other domains are written to.
+A host with its own alarm (`autoAnchor: false`) runs `anchor(logId)` after a write and again at
+`await nextAnchorAt(logId)`. That time is stored, so a service with timers of its own goes on where
+an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
 
 ## The authority domain
 

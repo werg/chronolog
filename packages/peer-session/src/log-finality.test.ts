@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { generateEpochKey } from './log-session-identity.js'
 import { computeFactId, signFact, type DomainProgram } from '@chronolog/kernel'
@@ -15,8 +15,10 @@ import { admitAs, createAuthorityFact } from './datalog-authority.js'
 import { anchorBinding } from './domain-records.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-anchor-quorum.js'
 import { verifierProgramsSettled } from './finality-runtime.js'
+import { decodeRecord, LogStoreKeys } from './log-session-storage.js'
 import { programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, STANDARD_USES } from './program-registry.js'
+import { sequencerPolicy } from './settled-sequence.js'
 
 /**
  * Order and finality with no trusted clock (docs/FINALITY.md): logs that run with no service at
@@ -935,4 +937,99 @@ describe('finality with an untrusted service', () => {
       expect(s.finality('notes').finalThroughMs).not.toBeNull()
     }
   }, 120_000)
+})
+
+describe('finality a service signs', () => {
+  const WINDOW = 1_000
+  async function hosted(slack: { readonly authority: number; readonly notes: number }, notesFinality?: DomainOptions['finality'], store = new MemoryBytesStore()) {
+    const clock = { t: 10_000 }, notary = createLogIdentity(), owner = createLogIdentity()
+    const service = new LogService({ identity: notary, store, now: () => clock.t, autoAnchor: false })
+    const by = (key: string, slackMs: number) => notaryPolicy(key, { slackMs, intervalMs: 0 })
+    const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: by(notary.publicKeyHex, slack.authority),
+      domains: [{ ...DOMAIN, finality: notesFinality ?? by(notary.publicKeyHex, slack.notes) }] })
+    const session = open(genesis, owner, clock, { host: service })
+    const settled = async () => { await service.anchor(genesis.logId); await session.syncWithHost() }
+    const statements = async (domain: string) => (await service.anchorsAfter(genesis.logId, domain, '')).anchors
+    /** Writes a quarter of a window apart, for ten windows. */
+    const busy = async (each?: () => Promise<unknown>) => {
+      for (let i = 0; i < 40; i++) {
+        clock.t += WINDOW / 4
+        await write(session, String(i))
+        await session.syncWithHost()
+        await each?.()
+        await settled()
+      }
+    }
+    return { clock, notary, owner, service, genesis, session, settled, statements, busy }
+  }
+
+  it('settles while writes go on without a pause as long as the window, and signs few statements for a quiet domain', async () => {
+    const { clock, service, genesis, session, settled, statements, busy } = await hosted({ authority: WINDOW, notes: WINDOW })
+    await busy()
+    expect(finalTexts(session).length).toBeGreaterThanOrEqual(34)
+    // The authority domain, where nothing is written, costs at most eight statements a window
+    expect((await statements('authority')).length).toBeLessThanOrEqual(80)
+    // Nothing more is written: the service says when the last window ends, then owes nothing
+    for (let at = await service.nextAnchorAt(genesis.logId); at !== null; at = await service.nextAnchorAt(genesis.logId)) { expect(at).toBeGreaterThan(clock.t); clock.t = at; await settled() }
+    expect(finalTexts(session)).toHaveLength(40)
+    const signed = [await statements('authority'), await statements('notes')].map(s => s.length)
+    clock.t += 100 * WINDOW
+    await settled()
+    expect([await statements('authority'), await statements('notes')].map(s => s.length)).toEqual(signed)
+  }, 60_000)
+
+  for (const [name, slack] of [['longer', { authority: 4 * WINDOW, notes: WINDOW }], ['shorter', { authority: WINDOW, notes: 4 * WINDOW }]] as const) {
+    it(`settles under an authority whose window is ${name}, during writes and after the last`, async () => {
+      const { clock, service, genesis, session, settled, busy } = await hosted(slack)
+      await busy()
+      expect(finalTexts(session).length).toBeGreaterThanOrEqual(20)
+      for (let at = await service.nextAnchorAt(genesis.logId); at !== null; at = await service.nextAnchorAt(genesis.logId)) { clock.t = at; await settled() }
+      expect(clock.t).toBeLessThanOrEqual(20_000 + 4 * WINDOW)
+      expect(finalTexts(session)).toHaveLength(40)
+    }, 60_000)
+  }
+
+  for (const [name, finality] of [['others sign', (key: string) => notaryPolicy(key, { slackMs: WINDOW, intervalMs: 0 })], ['a sequencer orders', (key: string) => sequencerPolicy(key, { intervalMs: 0 })]] as const) it(`seals the authority domain past writes of a domain ${name}`, async () => {
+    const signer = createLogIdentity(), { clock, service, genesis, session, settled, busy } = await hosted({ authority: WINDOW, notes: WINDOW }, finality(signer.publicKeyHex))
+    const other = open(genesis, signer, clock, { host: service }), signs = async () => { await other.syncWithHost(); await other.publishAnchors(); await other.syncWithHost() }
+    await busy(signs)
+    expect(finalTexts(session).length).toBeGreaterThanOrEqual(34)
+    // One dated an hour ahead holds back no other
+    await write(session, 'later', clock.t + 3_600_000)
+    await session.syncWithHost()
+    await settled()
+    await write(session, 'now', clock.t)
+    await session.syncWithHost()
+    clock.t += WINDOW
+    for (let i = 0; i < 3; i++) { await settled(); await signs() }
+    await settled()
+    expect([finalTexts(session).length, finalTexts(session).includes('now')]).toEqual([41, true])
+  }, 60_000)
+
+  it('its first run on a log that others wrote to for long settles all of it and keeps a small record', async () => {
+    const store = new MemoryBytesStore(), signer = createLogIdentity()
+    const { clock, service, genesis, session, settled } = await hosted({ authority: WINDOW, notes: WINDOW }, notaryPolicy(signer.publicKeyHex, { slackMs: WINDOW, intervalMs: 0 }), store)
+    const other = open(genesis, signer, clock, { host: service }), signs = async () => { await other.syncWithHost(); await other.publishAnchors(); await other.syncWithHost() }
+    for (let i = 0; i < 40; i++) { clock.t += 2 * WINDOW; await write(session, String(i)); await session.syncWithHost(); await signs() }
+    expect(finalTexts(session)).toHaveLength(0)
+    clock.t += WINDOW
+    await signs()
+    await settled()
+    expect(finalTexts(session)).toHaveLength(40)
+    const { marks } = decodeRecord<{ readonly marks: readonly number[] }>((await store.get(`${LogStoreKeys.domain(genesis.logId, 'notes')}/duty`))!)
+    expect(marks.length).toBeLessThanOrEqual(1)
+  }, 60_000)
+
+  it('a service that comes up again seals what it had not, with no new write', async () => {
+    const store = new MemoryBytesStore(), { clock, notary, genesis, session, busy } = await hosted({ authority: 4 * WINDOW, notes: WINDOW }, undefined, store)
+    await busy()
+    clock.t += 100 * WINDOW
+    const again = new LogService({ identity: notary, store, now: () => clock.t })
+    // Nobody writes and nobody opens the log: it signs all the same, and then owes nothing
+    await vi.waitFor(async () => { expect(await again.nextAnchorAt(genesis.logId)).toBeNull() }, { timeout: 10_000 })
+    const reader = open(genesis, createLogIdentity(), clock, { host: again })
+    await reader.syncWithHost()
+    expect(finalTexts(reader)).toHaveLength(40)
+    expect(finalTexts(session).length).toBeLessThan(40)
+  }, 60_000)
 })

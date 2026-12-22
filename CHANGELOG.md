@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A service settles a log while it is being written to.** A log whose service signs its finality (`notaryPolicy`) turned nothing final as long as writes came closer together than `slackMs`: the quiet authority domain, whose cut bounds every other, was sealed only after a pause that long. If the authority's window was longer than another domain's, the last writes stayed open until the next write. The service now seals every domain it signs once the window behind each write has passed, also for writes of domains that others sign or order. A service that starts again on the same store signs what the last one still owed, with no write and nobody opening the log. `await LogService.nextAnchorAt(logId)` says when a host with `autoAnchor: false` should run `anchor` again.
+
 ### On-log modules
 
 ## [0.3.3] - 2026-12-22
