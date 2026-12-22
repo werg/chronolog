@@ -1,6 +1,10 @@
 {
   "format": "chronolog-std-history/v1",
   "programs": {
+    "chronolog/accounts": {
+      "current": "cas:sha256-995b8945d5e62af01a0492beb1a6b65b72ea2d8180ef2c7c66bf140ac5991512",
+      "superseded": []
+    },
     "chronolog/admission": {
       "current": "cas:sha256-0b635613b3a50e4d568649e61ecfc10339fdc0334d3145c6c17bac12336aeb89",
       "superseded": [

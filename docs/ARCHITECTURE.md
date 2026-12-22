@@ -266,7 +266,7 @@ Chronolog pins 22 ES modules into public CAS at genesis. They are defaults, not 
 | | `chronolog/schema` | JSON schema validation (`validate`) and versioned `migrateState`. |
 | **Data structures** | `chronolog/crdt` | Out-of-order-safe LWW maps, OR-sets, PN-counters and ordered lists. |
 | | `chronolog/text` | RGA collaborative text with stable character ids. |
-| | `chronolog/ledger` | Double-entry accounts, holds and allowances. |
+| | `chronolog/accounts` | Balances inside one app: double-entry accounts, holds and allowances. Contracts between parties are `chronolog-ledger`'s. |
 | | `chronolog/workflow` | Role-gated state machines with multi-approval transitions. |
 | **Registry** | `chronolog/registry` | SQLite + FTS5 package registry with releases and signed attestations. |
 

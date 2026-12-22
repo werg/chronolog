@@ -31,7 +31,7 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/sqlite-helpers', file: 'sqlite-helpers.mjs', builtins: ['chronolog:sqlite'] },
   { name: 'chronolog/crdt', file: 'crdt.mjs', builtins: [] },
   { name: 'chronolog/text', file: 'text.mjs', builtins: [] },
-  { name: 'chronolog/ledger', file: 'ledger.mjs', builtins: [] },
+  { name: 'chronolog/accounts', file: 'accounts.mjs', builtins: [] },
   { name: 'chronolog/workflow', file: 'workflow.mjs', builtins: [] },
   { name: 'chronolog/vfs', file: 'vfs.mjs', builtins: ['chronolog:pages', 'chronolog:prolly', 'chronolog:crypto', 'chronolog:blob'] },
   { name: 'chronolog/proc', file: 'proc.mjs', builtins: ['chronolog:crypto'] },
