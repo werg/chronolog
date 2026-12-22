@@ -60,23 +60,6 @@ export interface InvocationIntent {
 }
 
 /**
- * Contract 3 — Immutable Revision Commitment.
- * Evidence about a revision is strictly separate from its semantic identity.
- */
-export interface RevisionCommitment {
-  readonly logId: string
-  readonly domain: string
-  readonly label: FactLabel
-  readonly stateRoot: string
-  readonly authorityPosition: number
-  readonly authorityRoot: string | null
-  readonly bindingsRoot: string | null
-  readonly importedViewRoots: Readonly<Record<string, string>>
-  readonly settledHeight: number
-  readonly isSettled: boolean
-}
-
-/**
  * Durable continuation checkpoint returned by a yielding/preempted execution.
  * Carries fencing fields (`incarnation`, `branchId`, `expectedCheckpointRoot`, `consumedStepId`)
  * so delayed wakes or competing runners cannot double-resume obsolete work.
@@ -90,20 +73,6 @@ export interface DurableContinuation {
   readonly kind: 'cooperative' | 'transformed-wasm' | 'interpreter' | 'machine-snapshot'
   readonly wakeAtMs?: number
   readonly wakeAtVirtualTime?: bigint
-}
-
-/**
- * Contract 4 — Staged Transition result produced by evaluating an Intent against a Revision.
- */
-export interface StagedTransition {
-  readonly intentId: string
-  readonly priorRevision: RevisionCommitment
-  readonly nextStateRoot: string
-  readonly status: 'accepted' | 'rejected' | 'fuel_exhausted' | 'yielded'
-  readonly reason?: string
-  readonly continuation?: DurableContinuation
-  readonly usage: UsageVector
-  readonly totalFuel: number
 }
 
 /**

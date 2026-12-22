@@ -184,7 +184,6 @@ const counterV2Good = {
 const engine = new DomainFoldEngine({
   domain: 'app',
   label: 'public',
-  isDefaultDomain: true,
   topics: ['counter'],
   costSchedule: DEFAULT_COST_SCHEDULE,
   logId: genesis.logId,
@@ -209,8 +208,8 @@ const badUpgrade = signFact(
   },
   alice.signingSeed,
 )
-const badUpgradeRes = await engine.applyBatch({ facts: [badUpgrade], authorityPosition: 1, authority: allowAllOracle, statementTimeMs: 100, isSettled: true, height: 1 })
-assert.equal(badUpgradeRes.outcomes[0].status, 'rejected')
+const badUpgradeRes = await engine.fold([{ fact: badUpgrade, authority: allowAllOracle, authorityPosition: 1, timeMs: 100 }])
+assert.equal(badUpgradeRes[0].status, 'rejected')
 assert.equal(engine.getBinding('counter'), v1Hash)
 assert.deepEqual(engine.getTopicState('counter'), { count: 4, version: 1 })
 
@@ -222,8 +221,8 @@ const goodUpgrade = signFact(
   },
   alice.signingSeed,
 )
-const goodUpgradeRes = await engine.applyBatch({ facts: [goodUpgrade], authorityPosition: 2, authority: allowAllOracle, statementTimeMs: 200, isSettled: true, height: 2 })
-assert.equal(goodUpgradeRes.outcomes[0].status, 'accepted')
+const goodUpgradeRes = await engine.fold([{ fact: goodUpgrade, authority: allowAllOracle, authorityPosition: 2, timeMs: 200 }])
+assert.equal(goodUpgradeRes[0].status, 'accepted')
 assert.equal(engine.getBinding('counter'), v2GoodHash)
 assert.deepEqual(engine.getTopicState('counter'), { count: 40, version: 2 })
 
@@ -235,9 +234,9 @@ const oomFact = signFact(
   },
   alice.signingSeed,
 )
-const oomRes = await engine.applyBatch({ facts: [oomFact], authorityPosition: 3, authority: allowAllOracle, statementTimeMs: 300, isSettled: true, height: 3 })
-assert.equal(oomRes.outcomes[0].status, 'fuel_exhausted')
-assert.equal(oomRes.outcomes[0].totalFuel, 500)
+const oomRes = await engine.fold([{ fact: oomFact, authority: allowAllOracle, authorityPosition: 3, timeMs: 300 }])
+assert.equal(oomRes[0].status, 'fuel_exhausted')
+assert.equal(oomRes[0].totalFuel, 500)
 assert.deepEqual(engine.getTopicState('counter'), { count: 40, version: 2 })
 
 console.log(
@@ -250,8 +249,8 @@ console.log(
       atomicUpgradeAndFuel: {
         bindingAfterUpgrade: engine.getBinding('counter'),
         stateAfterOomRollback: engine.getTopicState('counter'),
-        oomStatus: oomRes.outcomes[0].status,
-        oomFuel: oomRes.outcomes[0].totalFuel,
+        oomStatus: oomRes[0].status,
+        oomFuel: oomRes[0].totalFuel,
       },
     },
     null,

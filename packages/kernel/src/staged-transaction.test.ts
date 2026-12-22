@@ -50,7 +50,6 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     const engine = new DomainFoldEngine({
       domain: 'default',
       label: 'public',
-      isDefaultDomain: true,
       topics: ['topicA', 'topicB', 'topicC'],
       logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
@@ -77,29 +76,22 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       author.seed,
     )
 
-    const failRes = await engine.applyBatch({
-      facts: [failingFact],
-      authorityPosition: 1,
-      authority: makeOracle(),
-      statementTimeMs: 1000,
-      isSettled: true,
-      height: 1,
-    })
+    const failRes = await engine.fold([{ fact: failingFact, authority: makeOracle(), authorityPosition: 1, timeMs: 1000 }])
 
     // Zero state mutations committed from ANY part!
     expect(engine.getTopicState('topicA')).toEqual({ count: 0 })
     expect(engine.getTopicState('topicB')).toEqual({ count: 0 })
     expect(engine.getTopicState('topicC')).toEqual({ count: 0 })
 
-    expect(failRes.outcomes).toHaveLength(3)
-    expect(failRes.outcomes[0]?.status).toBe('rejected')
-    expect(failRes.outcomes[0]?.reason).toBe('ATOMIC_FACT_ROLLED_BACK')
-    expect(failRes.outcomes[0]?.totalFuel).toBeGreaterThan(0)
-    expect(failRes.outcomes[1]?.status).toBe('rejected')
-    expect(failRes.outcomes[1]?.reason).toBe('PART_2_INTENTIONAL_FAILURE')
-    expect(failRes.outcomes[2]?.status).toBe('rejected')
-    expect(failRes.outcomes[2]?.reason).toBe('ATOMIC_FACT_SKIPPED_AFTER_FAILURE')
-    expect(failRes.outcomes[2]?.totalFuel).toBe(0)
+    expect(failRes).toHaveLength(3)
+    expect(failRes[0]?.status).toBe('rejected')
+    expect(failRes[0]?.reason).toBe('ATOMIC_FACT_ROLLED_BACK')
+    expect(failRes[0]?.totalFuel).toBeGreaterThan(0)
+    expect(failRes[1]?.status).toBe('rejected')
+    expect(failRes[1]?.reason).toBe('PART_2_INTENTIONAL_FAILURE')
+    expect(failRes[2]?.status).toBe('rejected')
+    expect(failRes[2]?.reason).toBe('ATOMIC_FACT_SKIPPED_AFTER_FAILURE')
+    expect(failRes[2]?.totalFuel).toBe(0)
 
     // 2. Passing 2-part fact with an optional evidence part attached: commits atomically and passes invariant intentId
     const claimPart: FactPart = {
@@ -122,18 +114,11 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       },
       author.seed,
     )
-    const okRes = await engine.applyBatch({
-      facts: [okFact],
-      authorityPosition: 2,
-      authority: makeOracle(),
-      statementTimeMs: 2000,
-      isSettled: true,
-      height: 2,
-    })
+    const okRes = await engine.fold([{ fact: okFact, authority: makeOracle(), authorityPosition: 2, timeMs: 2000 }])
 
-    expect(okRes.outcomes).toHaveLength(2)
-    expect(okRes.outcomes[0]?.status).toBe('accepted')
-    expect(okRes.outcomes[1]?.status).toBe('accepted')
+    expect(okRes).toHaveLength(2)
+    expect(okRes[0]?.status).toBe('accepted')
+    expect(okRes[1]?.status).toBe('accepted')
     expect(engine.getTopicState('topicA')).toEqual({ count: 7 })
     expect(engine.getTopicState('topicB')).toEqual({ count: 1, seenA: 7 })
     expect(seenIntents.at(-1)).toBe(computeIntentId(okFact))
@@ -162,7 +147,6 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
     const engine = new DomainFoldEngine({
       domain: 'default',
       label: 'public',
-      isDefaultDomain: true,
       topics: ['vm'],
       logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
@@ -181,131 +165,10 @@ describe('Phase 2A: DomainFoldEngine staged atomic multipart transactions', () =
       },
       author.seed,
     )
-    const res = await engine.applyBatch({
-      facts: [fact],
-      authorityPosition: 1,
-      authority: makeOracle(),
-      statementTimeMs: 3000,
-      isSettled: true,
-      height: 1,
-    })
+    const res = await engine.fold([{ fact: fact, authority: makeOracle(), authorityPosition: 1, timeMs: 3000 }])
 
-    expect(res.outcomes[0]?.status).toBe('yielded')
-    expect(res.outcomes[0]?.continuation?.expectedCheckpointRoot).toBe('e'.repeat(64))
+    expect(res[0]?.status).toBe('yielded')
+    expect(res[0]?.continuation?.expectedCheckpointRoot).toBe('e'.repeat(64))
     expect(engine.getTopicState('vm')).toEqual({ step: 1, ramRoot: 'e'.repeat(64) })
-  })
-
-  it('supports prefix-authorized dynamic topic creation (bindPrefix) with atomic rollback on later failure', async () => {
-    const seed = new Uint8Array(32).fill(13)
-    const author = { seed, pub: mldsa65PublicKeyFromSeedSync(seed) }
-    const procProg: DomainProgram = {
-      hash: PROG_HASH,
-      reduce(state, command, input) {
-        const cur = (state as { pid?: number; status?: string } | undefined) ?? {}
-        if (command === 'spawn') {
-          return { state: { ...cur, pid: (input as { pid: number }).pid, status: 'running' } }
-        }
-        if (command === 'boom') {
-          throw new ProgramRejectedError('SPAWN_INVARIANT_FAILED')
-        }
-        throw new ProgramRejectedError(`UNKNOWN:${command}`)
-      },
-    }
-
-    const engine = new DomainFoldEngine({
-      domain: 'default',
-      label: 'public',
-      isDefaultDomain: true,
-      topics: ['proc'],
-      logId: LOG_ID,
-      costSchedule: DEFAULT_COST_SCHEDULE,
-    })
-    engine.registerProgram(procProg)
-    engine.bindInitial('proc', PROG_HASH, { count: 0 })
-    engine.bindPrefix('proc/', PROG_HASH)
-
-    // 1. Unauthorized bind fails cleanly without adding topic
-    const denyBindOracle: AuthorityOracle = {
-      can: (_actor, action) => action !== 'bind',
-      isSealed: () => false,
-      fuelBudget: () => ({ mode: 'metered', max: 10_000 }),
-    }
-    const deniedFact = signFact(
-      {
-        v: 1,
-        author: author.pub,
-        authorTime: 4000,
-        target: { kind: 'log', logId: LOG_ID },
-        label: 'public',
-        parts: [{ kind: 'command', topic: 'proc/42', command: 'spawn', input: { pid: 42 } }],
-      },
-      author.seed,
-    )
-    const deniedRes = await engine.applyBatch({
-      facts: [deniedFact],
-      authorityPosition: 1,
-      authority: denyBindOracle,
-      statementTimeMs: 4000,
-      isSettled: true,
-      height: 1,
-    })
-    expect(deniedRes.outcomes[0]?.status).toBe('rejected')
-    expect(deniedRes.outcomes[0]?.reason).toBe('UNAUTHORIZED_DYNAMIC_TOPIC_BIND:proc/42')
-    expect(engine.topics.has('proc/42')).toBe(false)
-
-    // 2. Authorized dynamic bind rolled back if part 2 fails atomically
-    const rollbackFact = signFact(
-      {
-        v: 1,
-        author: author.pub,
-        authorTime: 4100,
-        target: { kind: 'log', logId: LOG_ID },
-        label: 'public',
-        parts: [
-          { kind: 'command', topic: 'proc/42', command: 'spawn', input: { pid: 42 } },
-          { kind: 'command', topic: 'proc/42', command: 'boom', input: {} },
-        ],
-      },
-      author.seed,
-    )
-    const rollbackRes = await engine.applyBatch({
-      facts: [rollbackFact],
-      authorityPosition: 2,
-      authority: makeOracle(),
-      statementTimeMs: 4100,
-      isSettled: true,
-      height: 2,
-    })
-    expect(rollbackRes.outcomes[0]?.status).toBe('rejected')
-    expect(rollbackRes.outcomes[0]?.reason).toBe('ATOMIC_FACT_ROLLED_BACK')
-    expect(engine.topics.has('proc/42')).toBe(false)
-    expect(engine.getTopicState('proc/42')).toBeUndefined()
-
-    // 3. Authorized dynamic bind commits atomically and is preserved across clone()
-    const okFact = signFact(
-      {
-        v: 1,
-        author: author.pub,
-        authorTime: 4200,
-        target: { kind: 'log', logId: LOG_ID },
-        label: 'public',
-        parts: [{ kind: 'command', topic: 'proc/42', command: 'spawn', input: { pid: 42 } }],
-      },
-      author.seed,
-    )
-    const okRes = await engine.applyBatch({
-      facts: [okFact],
-      authorityPosition: 3,
-      authority: makeOracle(),
-      statementTimeMs: 4200,
-      isSettled: true,
-      height: 3,
-    })
-    expect(okRes.outcomes[0]?.status).toBe('accepted')
-    expect(engine.topics.has('proc/42')).toBe(true)
-    expect(engine.getTopicState('proc/42')).toEqual({ pid: 42, status: 'running' })
-    const cloned = engine.clone()
-    expect(cloned.resolvePrefixBinding('proc/99')).toBe(PROG_HASH)
-    expect(cloned.getTopicState('proc/42')).toEqual({ pid: 42, status: 'running' })
   })
 })

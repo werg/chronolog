@@ -1,11 +1,10 @@
 import { domainLabel } from './domain-records.js'
-import type { FoldScratch, ForeignImportCut, VerificationPolicy, VerifySetting } from './log-session-types.js'
+import type { FoldScratch, VerificationPolicy, VerifySetting } from './log-session-types.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import type { DomainFoldEngine, FoldInterruption } from '@chronolog/kernel'
+import { FoldInterruptedError, type DomainFoldEngine, type PendingStep } from '@chronolog/kernel'
 import {
   computeFactId,
-  type ApplyBatchParams,
-  type ApplyBatchResult,
+  type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
   type SignedFact,
@@ -49,12 +48,14 @@ export interface LogSessionDerivationsAccess {
   readonly identity: LogSession['identity']
   derivations: DerivationModule | null
   readonly engines: Map<string, DomainFoldEngine>
+  /** How many facts the live fold holds, at rest; null while one goes on. */
+  foldedCount(domain: string): number | null
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
-  readonly derivationUses: Map<string, { factId: string; answers: Map<string, DerivationAnswer>; tables: Map<string, DerivationTable> }>
+  readonly derivationUses: Map<string, { answers: Map<string, DerivationAnswer>; tables: Map<string, DerivationTable> }>
   /** The writes this device prepares that an abort may stop, by fact id (`DerivationTableOptions.abortFor`). */
   readonly abortable: Map<string, AbortSignal>
-  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
-  makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
+  fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
+  makeAuthorityOracle(): AuthorityOracle
   readonly pendingAttestations: Map<string, { readonly domain: string; readonly answer: DerivationAnswer; readonly intentId?: string }>
   /** Side module builds compiled here to claim, by build key (`sideBuildKey`). */
   readonly pendingBuildClaims: Map<string, { readonly domain: string; readonly programRef: string; readonly format: string }>
@@ -79,10 +80,13 @@ export interface LogSessionDerivationsAccess {
   readonly derivationTables: Map<string, Set<DerivationTable>>
   readonly overturnedDomains: Set<string>
   rebuildDomainEngineNow(domain: string): Promise<void>
-  /** Run the steps left pending that the domain's fold waits on, folding on, under the caller's lock. */
-  actOnPending(domain: string): Promise<void>
-  /** Domains whose fold stopped before a fact (`LogSession.interruptedFolds`). */
-  readonly interrupted: ReadonlyMap<string, FoldInterruption>
+  /** Run the steps left pending that the domain's fold (or `until`) waits on, folding on, under the caller's lock. */
+  actOnPending(domain: string, until?: ActUntil): Promise<boolean>
+  /** The steps each stopped fold waits for. */
+  readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
+  /** The next time the fold of `domain` going on finishes a fact or ends (undefined: none is going on). */
+  nextFoldMove(domain: string): Promise<void> | undefined
+  withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   /** Which claimed answers this replica runs itself (`modules.derive.verify`). */
   readonly verifyPolicy: VerifySetting | undefined
   /** The topics of `domain` a derivation table answers for (topics bound to one program share a table). */
@@ -131,9 +135,11 @@ export async function ensureDerivations(session: LogSessionDerivationsAccess): P
 export interface PreparedFold {
   readonly factId: string
   readonly base: DomainFoldEngine
+  /** How many facts `base` held. */
+  readonly items: number
   readonly engine: DomainFoldEngine
   readonly authorityVersion: number
-  readonly result: ApplyBatchResult
+  readonly result: readonly CommandOutcomeRecord[]
   readonly tables: Map<string, DerivationTable>
 }
 
@@ -143,14 +149,25 @@ export interface AttestedFold {
 }
 
 /**
- * Under the caller's domain lock, fold `fact` on a copy of live state, recording only
+ * Fold `fact` on a copy of what this device shows, while the domain folds on, recording only
  * requests actually executed here. An answer taken from another writer is theirs.
  */
 export async function attestDerivations(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold> {
+  for (;;) {
+    try { return await attestNow(session, domain, fact, nowMs, signal) } catch (err) {
+      // It rests on a fact that is not folded yet: what it would compute without that one is not
+      // this device's to claim
+      if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished') throw err
+      const move = session.nextFoldMove(domain)
+      if (move !== undefined) await move
+      else if (!await session.withDomainLock(domain, () => session.actOnPending(domain, once(commandTopics(fact))))) return { answers: new Map() }
+      signal?.throwIfAborted()
+    }
+  }
+}
+
+async function attestNow(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold> {
   const used = new Map<string, DerivationAnswer>()
-  // A fold that waits on a step left pending here is not the state the fact folds on everywhere:
-  // what it would compute on top of it is not this device's to claim
-  if (session.interrupted.get(domain)?.reason === 'derivation-pending') return { answers: used }
   const live = session.engines.get(domain)!
   const view = session.authorityView
   const authorityVersion = view?.version ?? -1
@@ -159,34 +176,56 @@ export async function attestDerivations(session: LogSessionDerivationsAccess, do
   const at = fact.authorTime ?? nowMs
   const current = at >= (view?.latestTimeMs ?? 0)
   const position = current ? at : Number.MAX_SAFE_INTEGER
-  await session.syncBindings(live, domain, position)
-  const engine = live.clone()
+  const items = session.foldedCount(domain)
+  const engine = live.trial()
+  await session.syncBindings(engine, domain, position)
   const factId = computeFactId(fact)
   const tables = new Map<string, DerivationTable>()
-  let result: ApplyBatchResult
-  session.derivationUses.set(domain, { factId, answers: used, tables })
+  let result: readonly CommandOutcomeRecord[]
+  session.derivationUses.set(factId, { answers: used, tables })
   if (signal !== undefined) session.abortable.set(factId, signal)
   try {
     // The isolated preflight demand-pages the same content as ordinary folding. A cold
     // author may know a descriptor before its code; unavailable content still interrupts
     // before any fact is authored, and advisory prefetch never determines correctness.
-    result = await session.fold(engine, {
-      facts: [fact],
+    result = await session.fold(engine, [{
+      fact,
       authorityPosition: position,
-      authority: session.makeAuthorityOracle(view ? Object.fromEntries(view.atTime(position).registers.imports) : undefined),
-      statementTimeMs: at,
-      isSettled: false,
-    })
+      authority: session.makeAuthorityOracle(),
+      timeMs: at,
+    }])
   } finally {
-    session.derivationUses.delete(domain)
+    session.derivationUses.delete(factId)
     if (signal !== undefined) session.abortable.delete(factId)
   }
   for (const [key, answer] of used) if (answer.basis !== 'executed') used.delete(key)
   // Claim ingestion may change a trusted answer. Only executed answers
   // are stable across admission of this very fact.
-  return { answers: used, ...(current && tables.size === used.size && {
-    prepared: { factId, base: live, engine, result, tables, authorityVersion },
+  return { answers: used, ...(current && items !== null && tables.size === used.size && {
+    prepared: { factId, base: live, items, engine, result, tables, authorityVersion },
   }) }
+}
+
+/** What a device acts on: the topics, and whether what it waits for there is folded (`actOnPending`). */
+export interface ActUntil {
+  readonly topics: readonly string[]
+  done(): boolean
+}
+
+/** One pass for `topics`. */
+export function once(topics: readonly string[]): ActUntil {
+  let passes = 0
+  return { topics, done: () => passes++ > 0 }
+}
+
+/** The topics `fact` writes commands to. */
+export function commandTopics(fact: SignedFact): readonly string[] {
+  return fact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : [])
+}
+
+/** The steps a stopped fold waits for: that of the fact it stopped at, then those behind it. */
+export function stepsOf(err: FoldInterruptedError): readonly PendingStep[] {
+  return [...(err.factId !== undefined && err.derivation !== undefined ? [{ factId: err.factId, derivation: err.derivation }] : []), ...err.behind]
 }
 
 /** Steps left pending that one write of this device runs in a row before it folds (each pass folds the domain on). */

@@ -53,14 +53,14 @@ const logId = bytesToHex(sha256Sync(utf8('verify:page-log-assumptions')))
 const author = createLogIdentity()
 
 function engine(): DomainFoldEngine {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: [...TOPICS], logId })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: [...TOPICS], logId })
   e.registerProgram(program)
   for (const t of TOPICS) e.bindInitial(t, program.hash, [])
   return e
 }
 
 const apply = (e: DomainFoldEngine, fact: SignedFact) =>
-  e.applyBatch({ facts: [fact], authorityPosition: 0, authority, statementTimeMs: 0, isSettled: true })
+  e.fold([{ fact, authority, authorityPosition: 0, timeMs: 0 }])
 
 describe('page-log assumptions refuse a write exactly when its topic moved', () => {
   it('matches the reference model, and a checkpoint carries the last writes', async () => {
@@ -92,7 +92,7 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
           const factId = computeFactId(fact)
           const holds = assumes.every(a => (last.get(a.topic) ?? null) === a.lastOpId)
           const expected = holds && !step.refused
-          const { outcomes } = await apply(full, fact)
+          const outcomes = await apply(full, fact)
           expect(outcomes.every(o => o.status === 'accepted')).toBe(expected)
           if (!holds) expect(outcomes.every(o => o.reason?.startsWith('ASSUMPTION_FAILED:') === true)).toBe(true)
           if (expected) {

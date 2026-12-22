@@ -7,7 +7,7 @@ import { TopicState, registerTopicMirror } from '@chronolog/kernel'
  * `{ ok, state }` or `{ ok: false, code }`; `query(state, input, ctx)` answers reads.
  */
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { FoldInterruptedError, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
+import { type WriteResult, FoldInterruptedError, RESULTS_MAX, importedFactOf, ProgramRejectedError, WASM_INSTRUCTIONS_PER_FUEL, type DomainFoldContext, type FactPart, type DomainFoldHeads, type DomainProgram, type UsageCounterKind } from '@chronolog/kernel'
 import type { DeriveHost, ReducerInvocationInput, ReducerSandbox } from '@chronolog/materializer'
 import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { contentResourceHashes, sealedContentIds, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
@@ -42,6 +42,8 @@ export interface ProgramReadContext {
 }
 
 export interface ProgramQueryOptions extends ProgramReadContext {
+  /** The results the queried topic keeps, for `ctx.results()`. */
+  readonly results: readonly WriteResult[]
   readonly maxFuel?: number
 }
 
@@ -195,17 +197,6 @@ function chargeUsage(ctx: DomainFoldContext, usage: unknown): void {
 }
 
 /** A fold program for one on-log binding. */
-/** The largest number of records one slot keeps (`config.slots`). */
-const MAX_SLOT_KEPT = 4096
-
-/** A binding's `config.slots`, or undefined; a malformed one is ignored, as unknown config is. */
-function slotsOf(value: unknown): Readonly<Record<string, number>> | undefined {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return undefined
-  const entries = Object.entries(value)
-  if (entries.length === 0 || !entries.every(([f, n]) => f.length > 0 && Number.isSafeInteger(n) && (n as number) > 0 && (n as number) <= MAX_SLOT_KEPT)) return undefined
-  return Object.freeze(Object.fromEntries(entries))
-}
-
 export function createModuleProgram(binding: BindRegister, options: ModuleProgramOptions): ModuleProgram {
   if (binding.programHash !== bindingProgramHash(binding)) throw new Error('PROGRAM_BINDING_HASH_MISMATCH')
   // Only the reducer runtime this client embeds runs a binding: another interpreter's programs are
@@ -264,22 +255,28 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
   }
 
   const instances = (binding.config as { instanceCommands?: unknown } | null)?.instanceCommands
-  // `config.slots` (`{ field: n }`): per-operation record lists the reducer appends to and never
-  // reads (kernel `DomainProgram.slots`); signed with the binding, so every replica folds alike
-  const slots = slotsOf((binding.config as { slots?: unknown } | null)?.slots)
+  // `config.results`: how many of its commands' results the topic keeps (kernel `DomainProgram.results`);
+  // signed with the binding, so every replica keeps the same. A malformed one is ignored, as unknown config is
+  const results = (binding.config as { results?: unknown } | null)?.results
   return {
     ...(Array.isArray(instances) && instances.every((v): v is string => typeof v === 'string') ? { instanceCommands: instances } : {}),
     hash: binding.programHash,
     parallel: true,
-    // Its runs are derivations the host memoizes by inputs and read set: folding it again is cheap
-    ...(derive !== undefined ? { memoized: true } : {}),
-    ...(slots !== undefined ? { slots } : {}),
+    ...(Number.isSafeInteger(results) && (results as number) >= 0 && (results as number) <= RESULTS_MAX ? { results: results as number } : {}),
     binding,
     async reduce(state, command, input, ctx) {
       if (unrunnable !== null) throw unrunnable
       const invocation: ReducerInvocationInput = {
         ...base({ label: ctx.label, topics: ctx.readableTopics(), topicPrograms: ctx.topicPrograms(), authorityGrants: ctx.authorityGrants(), foldHeads: ctx.foldHeads() }),
         localViewReader: (d, v, k) => ctx.importLocalView(d, v, k) as JsonValue | undefined,
+        // A step runs only on state that stays: where the fold may still change what this read, it reads again first
+        ...(derive === undefined ? {} : { derive: {
+          answer: (request, view, factId) => derive.answer(request, view, factId),
+          resolve: async (request, view, factId, resolving) => {
+            if (derive.answer(request, view) === undefined) ctx.beforeWork()
+            await derive.resolve(request, view, factId, resolving)
+          },
+        } }),
         method: 'reduce',
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
@@ -338,16 +335,13 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       if (applies !== undefined && (!Array.isArray(applies) || !applies.every(t => typeof t === 'string'))) {
         throw new ProgramRejectedError('vm:invalid_reducer_return', 'applies')
       }
-      // `keep: true`: the state is as it was; `append`: records for the binding's `slots`
-      const keep = rec['keep']
-      const append = rec['append']
+      // `keep: true`: the state is as it was; `result`: what the command answers, which the topic keeps
+      const { keep, result } = rec
       if (keep !== undefined && keep !== true) throw new ProgramRejectedError('vm:invalid_reducer_return', 'keep')
-      if (append !== undefined && (append === null || typeof append !== 'object' || Array.isArray(append) ||
-        !Object.values(append).every(Array.isArray))) throw new ProgramRejectedError('vm:invalid_reducer_return', 'append')
       return {
         state: keep === true || rec['state'] === undefined ? null : rec['state'],
         ...(keep === true ? { keep: true } : {}),
-        ...(append !== undefined ? { append: append as Record<string, JsonValue[]> } : {}),
+        ...(result !== undefined ? { result } : {}),
         ...(applies !== undefined && applies.length > 0 ? { applies } : {}),
       }
     },
@@ -356,6 +350,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
       const res = await options.sandbox.invoke({
         ...base(queryOptions),
         method: 'query',
+        results: queryOptions.results as unknown as JsonValue,
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
         readOnly: true,

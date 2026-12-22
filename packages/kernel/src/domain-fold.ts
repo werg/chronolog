@@ -1,5 +1,5 @@
 import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
-import { bytesToHex, encodeCanonicalCbor, hashDomainSync, hexToBytes, principalIdHexSync, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalIdHexSync } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
 import type { DurableContinuation } from './contracts.js'
@@ -11,43 +11,6 @@ import {
   type CostSchedule,
   type UsageVector,
 } from './fuel.js'
-
-/**
- * One domain's execution commitment, the nine-slot array of chronolog-ledger spec 02 §2.3. Each
- * root is 32 bytes, or null for an empty register.
- */
-export interface DomainHeader {
-  readonly logId: Uint8Array
-  readonly domainId: string
-  readonly paramsRoot: Uint8Array | null
-  readonly topicsRoot: Uint8Array | null
-  readonly prefixBindingsRoot: Uint8Array | null
-  readonly headsRoot: Uint8Array | null
-  readonly sealsRoot: Uint8Array | null
-  readonly requestRoot: Uint8Array | null
-  readonly receiptsRoot: Uint8Array | null
-}
-
-const MAX_DOMAIN_ID_BYTES = 256
-const DOMAIN_HEADER_ROOTS = ['paramsRoot', 'topicsRoot', 'prefixBindingsRoot', 'headsRoot', 'sealsRoot', 'requestRoot', 'receiptsRoot'] as const
-
-/** A header's canonical bytes: `[logId, domainId, params, topics, prefixBindings, heads, seals, request, receipts]`. */
-export function encodeDomainHeader(header: DomainHeader): Uint8Array {
-  if (!(header.logId instanceof Uint8Array) || header.logId.length !== 32) throw new RangeError('DOMAIN_HEADER_INVALID:logId')
-  if (typeof header.domainId !== 'string' || header.domainId.length === 0 ||
-      new TextEncoder().encode(header.domainId).length > MAX_DOMAIN_ID_BYTES) throw new RangeError('DOMAIN_HEADER_INVALID:domainId')
-  const roots = DOMAIN_HEADER_ROOTS.map(field => {
-    const root = header[field]
-    if (root !== null && (!(root instanceof Uint8Array) || root.length !== 32)) throw new RangeError(`DOMAIN_HEADER_INVALID:${field}`)
-    return root
-  })
-  return encodeCanonicalCbor([header.logId, header.domainId, ...roots])
-}
-
-/** `hashDomain('domainHeader', encodeDomainHeader(header))`: what a checkpoint commits a domain's state as. */
-export function computeDomainStateRoot(header: DomainHeader): Uint8Array {
-  return hashDomainSync('domainHeader', encodeDomainHeader(header))
-}
 
 const HEX64 = /^[0-9a-f]{64}$/u
 const HEX_KEY = /^[0-9a-f]{3904}$/u
@@ -63,12 +26,6 @@ export function authorHeadKey(author: string): string | null {
   return null
 }
 
-export interface PathSealRule {
-  readonly topic: string
-  readonly path: readonly string[]
-  readonly mode: 'frozen' | 'append-only'
-}
-
 export interface CommandOutcomeRecord {
   readonly factId: string
   readonly partIndex: number
@@ -78,38 +35,103 @@ export interface CommandOutcomeRecord {
   readonly continuation?: DurableContinuation
   readonly usage: UsageVector
   readonly totalFuel: number
+  /** What the command returned as its `result`, while its topic keeps it. */
+  readonly result?: unknown
 }
 
 /** A value, or a promise of one: sandboxed programs (QuickJS, WASM, SQLite-CAS) answer asynchronously. */
 export type MaybePromise<T> = T | Promise<T>
 
-/** A fact of a parallel window run ahead of its turn, from the state at the start of the window. */
-interface TopicTrial {
-  /** The topics its parts command. */
-  readonly topics: readonly string[]
+/** One run of a fact's programs: what it read, and how to commit what it staged. */
+interface FactRun {
   /**
-   * What it read: topics (a topic of a program with `slots` names only the rest of its state) and,
-   * for a whole read of such a topic, its slots (`slotKey`). Also the topics its derived applies ran on.
+   * What it read, each with the run that had last written it then (`#versions`): a topic, a head (`headKey`, `authorKey`). It stands while those are still
+   * the last writers.
    */
-  readonly reads: Set<string>
-  /**
-   * What its commit writes: its parts' and their derived applies' topics, or for a part of a
-   * program with `slots` that kept the rest of its state, only that topic's slots (`commit` sets it).
-   */
+  readonly reads: Map<string, FactRun | null>
+  /** The keys its commit writes. */
   writes: readonly string[]
-  /** Whether it read the fold heads (any earlier commit then makes it stale). */
-  heads: boolean
-  /**
-   * The largest `fuel of its earlier parts + part budget` among the statement gas checks it
-   * passed: committed at statement fuel `F`, it folds as serially iff `F + need` stays in budget.
-   */
-  need: number
-  commit?: () => void
+  readonly outcomes: CommandOutcomeRecord[]
+  /** A fact given since goes before it, and it may have read what that one writes. */
+  torn?: boolean
+  /** Put what it staged into an engine: the ordered one at its turn, or the view ahead before that. */
+  commit?: (into: DomainFoldEngine) => void
 }
 
-/** How many trials, and facts, one parallel window holds (memory bounds: no result depends on them). */
-const WINDOW_TRIALS = 32
-const WINDOW_FACTS = 128
+/** What a fact says of itself before it runs. */
+interface FactPlan {
+  /** A program of it is not `parallel`: it runs at its turn only. */
+  readonly alone: boolean
+  /** What its run starts from: it waits for unfinished facts that claim any of these. */
+  readonly needs: readonly string[]
+  /** What it will write, as far as it says. */
+  readonly claims: readonly string[]
+  /** The topics it writes commands to, each with that command of its program (`#keeps`). */
+  readonly own: readonly { readonly topic: string; readonly command: string }[]
+}
+
+/** A fact being folded, from `fold` until it is committed in log order. */
+interface FoldJob {
+  readonly row: FoldRow
+  readonly call: FoldCall
+  /** `null`: a barrier (an upgrade, an import, a topic not bound yet): nothing after it starts before it is committed. */
+  plan?: FactPlan | null
+  state: 'waiting' | 'running' | 'done' | 'failed'
+  run?: FactRun
+  error?: unknown
+  /** Its interruption is past recovering: the fold stops at its turn. */
+  final?: boolean
+  told?: boolean
+  /** It is in the view ahead. */
+  shown?: boolean
+}
+
+/** One `fold`: its facts may interleave with no other's, and end together. */
+interface FoldCall {
+  readonly outcomes: CommandOutcomeRecord[]
+  facts: number
+  readonly total: number
+  readonly recover: ((interruption: FoldInterruptedError) => Promise<boolean>) | undefined
+  resolve(outcomes: readonly CommandOutcomeRecord[]): void
+  reject(error: unknown): void
+}
+
+/** How many facts run at once, and how far past the oldest unfinished one (bounds: no result depends on them). */
+const FOLD_RUNS = 32
+
+/** Whether `a` comes before `b` in the log: by author time, then fact id. */
+function inLogOrder(a: FoldRow, b: FoldRow): boolean {
+  const ta = a.fact.authorTime ?? a.timeMs, tb = b.fact.authorTime ?? b.timeMs
+  return ta !== tb ? ta < tb : computeFactId(a.fact) < computeFactId(b.fact)
+}
+
+const FOLD_AHEAD = 128
+
+const NOTHING: ReadonlySet<string> = new Set()
+
+/** Never a version: a run that read one key before and after a change of it stands nowhere. */
+const TORN: FactRun = Object.freeze({ reads: new Map(), writes: [], outcomes: [] })
+const HEADS = '\0heads'
+const headKey = (topic: string): string => `${topic}\0head`
+const authorKey = (principal: string): string => `${principal}\0author`
+
+/** A shared map whose every read is noted: one key, or all of them. */
+class NotedMap<V> implements ReadonlyMap<string, V> {
+  readonly #map: ReadonlyMap<string, V>
+  readonly #note: (key: string | null) => void
+  constructor(map: ReadonlyMap<string, V>, note: (key: string | null) => void) { this.#map = map; this.#note = note }
+  get(key: string): V | undefined { this.#note(key); return this.#map.get(key) }
+  has(key: string): boolean { this.#note(key); return this.#map.has(key) }
+  get size(): number { this.#note(null); return this.#map.size }
+  keys() { this.#note(null); return this.#map.keys() }
+  values() { this.#note(null); return this.#map.values() }
+  entries() { this.#note(null); return this.#map.entries() }
+  [Symbol.iterator]() { return this.entries() }
+  forEach(fn: (value: V, key: string, map: ReadonlyMap<string, V>) => void, receiver?: unknown): void {
+    this.#note(null)
+    this.#map.forEach((v, k) => fn.call(receiver, v, k, this))
+  }
+}
 
 export interface DomainProgram {
   /** Commands the on-log binding permits to create a direct child using
@@ -118,19 +140,8 @@ export interface DomainProgram {
   /** A pure, reentrant reducer whose result can be discarded and retried.
    * Bindings with effectful hosts or derivation evidence must leave this off. */
   readonly parallel?: boolean
-  /**
-   * A `parallel` reducer whose expensive work is a derivation memoized by its inputs and read set
-   * (a page-log program with a derive host): running it again costs a reducer call, so the fold
-   * tries it ahead of its turn even behind an earlier write to its topic (docs/PARALLEL_FOLDS.md).
-   */
-  readonly memoized?: boolean
-  /**
-   * Fields of its state, each a list of per-operation records it keeps the newest `n` of (`{ results: 32 }`):
-   * the fold hands `reduce` the state without them and adds what it returns in `append` (the
-   * reducer never reads them, so parts that only append, and keep the rest, commute). Each
-   * appended record is the fold's at the part's turn; queries see the whole state.
-   */
-  readonly slots?: Readonly<Record<string, number>>
+  /** How many of its topic's newest results the fold keeps (`result`; default `RESULTS_KEPT`, 0: none). */
+  readonly results?: number
   readonly hash: string
   reduce(
     state: unknown,
@@ -146,10 +157,13 @@ export interface DomainProgram {
      * The part's outcome covers them, and a refused apply refuses the part.
      */
     readonly applies?: readonly string[]
-    /** The state is as it was (`state` is ignored): a part of a program with `slots` then writes only its slots. */
+    /** The state is as it was (`state` is ignored). Commands that only answer then fold at once. */
     readonly keep?: boolean
-    /** Records to add to the program's `slots` fields, in order. */
-    readonly append?: Readonly<Record<string, readonly unknown[]>>
+    /**
+     * What the command answers its author with, as data: part of its outcome, and among its topic's
+     * results (`getTopicResults`) for every replica to query. No command reads results.
+     */
+    readonly result?: unknown
   }>
   migrate?(
     prevState: unknown,
@@ -158,6 +172,23 @@ export interface DomainProgram {
   ): MaybePromise<unknown>
   verify?(before: unknown, after: unknown, ctx: DomainFoldContext): MaybePromise<boolean>
 }
+
+/** One command's `result`, as its topic keeps it. */
+export interface WriteResult<T = unknown> {
+  readonly factId: string
+  /** The request it answers (`DomainFoldContext.commandId`). */
+  readonly operationId: string
+  readonly authorHex: string
+  readonly timeMs: number
+  readonly result: T
+}
+
+/** How many results a topic keeps unless its program says (`DomainProgram.results`). */
+export const RESULTS_KEPT = 32
+/** The most it may ask to keep. */
+export const RESULTS_MAX = 4096
+/** The largest result, encoded: what is larger belongs in content, referenced. */
+export const RESULT_MAX_BYTES = 1 << 20
 
 /** An author's last accepted write in a domain fold: its fact id and effective time. Kept by principal id (`authorHeadKey`). */
 export interface DomainAuthorHead {
@@ -179,13 +210,6 @@ export interface DomainFoldHeads {
   readonly authors: ReadonlyMap<string, DomainAuthorHead>
   readonly known: boolean
 }
-
-/** Heads of a fold that keeps none (an ephemeral topic): every lookup is unknown, never "never wrote". */
-export const UNKNOWN_FOLD_HEADS: DomainFoldHeads = Object.freeze({
-  topics: new Map<string, string>(),
-  authors: new Map<string, DomainAuthorHead>(),
-  known: false,
-})
 
 export interface DomainFoldContext {
   readonly author: Uint8Array
@@ -214,8 +238,6 @@ export interface DomainFoldContext {
   readonly label: FactLabel
   /** The topic the command targets. */
   readonly topic: string
-  /** Settled (true) or provisional (false) evaluation. */
-  readonly settled: boolean
   readonly meter: SovereignFuelMeter
   /** Every topic this command may read under the flow rule, by name (states are copies). */
   readableTopics(): Readonly<Record<string, unknown>>
@@ -234,29 +256,33 @@ export interface DomainFoldContext {
    */
   readonly account?: string
   readTopic(topic: string): unknown
+  /**
+   * For a host to call before work that costs more than running the command again (a derivation):
+   * throws, to be passed on, when a fact before this one may still change what the command read.
+   * The command then runs again once none can.
+   */
+  beforeWork(): void
   importLocalView(domain: string, viewName: string, key: string): unknown
 }
 
-/** One settlement statement's facts (or the local provisional queue), as `applyBatch` takes them. */
-export interface ApplyBatchParams {
-  readonly facts: readonly SignedFact[]
-  readonly authorityPosition: number
+/** One fact to fold, and where it is judged: the authority as of its place in the log, and its time. */
+export interface FoldRow {
+  readonly fact: SignedFact
   readonly authority: AuthorityOracle
-  readonly statementTimeMs: number
-  readonly isSettled: boolean
-  readonly height?: number
-  readonly topicDomainLookup?: (topic: string) => string
+  readonly authorityPosition: number
+  /** The time of a fact that names none itself (`authorTime`). */
+  readonly timeMs: number
   /**
-   * Fuel the statement already used in an earlier call: a fold that goes on with the rest of a
-   * batch after an interruption (`FoldInterruptedError.folded`) passes what the first part used,
-   * so the statement's budget (`perStatementMaxFuel`) is the same as in one call.
+   * What it is judged by besides its place, as one value (the authority's version). A fact that
+   * finished behind one the last fold stopped at is not run again when it comes back with the same.
    */
-  readonly statementFuelUsed?: number
-}
-
-export interface ApplyBatchResult {
-  readonly outcomes: readonly CommandOutcomeRecord[]
-  readonly statementFuelUsed: number
+  readonly basis?: number
+  /** Called whenever its programs are about to run: again when a run ahead of its turn went stale. */
+  readonly begin?: () => void
+  /** Called when it is folded in order: the engine holds exactly the facts up to it. */
+  readonly committed?: () => void
+  /** Its outcomes, once it is folded: at its turn, or ahead of it when it rests on nothing unfinished. */
+  readonly shown?: (outcomes: readonly CommandOutcomeRecord[]) => void
 }
 
 export interface AuthorityOracle {
@@ -298,21 +324,6 @@ export interface GuestStanding {
   readonly joins?: { readonly words: readonly string[] }
 }
 
-export type ForkScope = 'log' | { readonly domain: string } | { readonly topic: string }
-export type ForkLifetime = 'in-memory' | 'local' | 'ephemeral' | 'persistent'
-export type ForkBaseCut = 'local' | 'current'
-
-export interface ForkDescriptor {
-  readonly scope: ForkScope
-  readonly lifetime: ForkLifetime
-  readonly baseCut: ForkBaseCut
-  readonly parentLogId: string
-  readonly parentHeight: number
-  readonly provisional: boolean
-  readonly following: 'none' | 'all' | { readonly domain: string }
-  readonly stateRoot: string
-}
-
 export class FlowRuleViolationError extends Error {
   readonly code = 'flow_rule_violation' as const
   constructor(message: string) {
@@ -325,7 +336,7 @@ export class FlowRuleViolationError extends Error {
  * A command's deterministic refusal: every replica folding the same fact from the same state
  * refuses it alike, so the fold commits it as a `rejected` outcome whose `reason` is this message.
  * A program refuses a command only by throwing this (or by running out of fuel,
- * `SovereignFuelExhaustedError`); the fold's own checks (seals, postconditions, upgrades) throw it
+ * `SovereignFuelExhaustedError`); the fold's own checks (postconditions, upgrades) throw it
  * too. Any other error a program throws is a host fault: it interrupts the fold
  * (`FoldInterruptedError`) and never becomes an outcome.
  */
@@ -349,8 +360,16 @@ export class ProgramRejectedError extends Error {
  * - `key-missing`: the fact's program reads or seals private content under a group epoch key this
  *   device does not hold yet (`key` names it), typically an older epoch's key another member still
  *   has to share; the fold goes on from this fact once the key arrives (tried again on every sync).
+ * - `fact-unfinished`: the fact, tried on a copy (`DomainFoldEngine.trial`), rests on one that is
+ *   not folded yet. Never why a domain's own fold stops.
  */
-export type FoldInterruptionReason = 'missing-content' | 'host-fault' | 'derivation-pending' | 'key-missing'
+export type FoldInterruptionReason = 'missing-content' | 'host-fault' | 'derivation-pending' | 'key-missing' | 'fact-unfinished'
+
+/** A step a fact folded ahead waits for: it rests on nothing unfinished, so the step is the fact's own. */
+export interface PendingStep {
+  readonly factId: string
+  readonly derivation: string
+}
 
 /** A private group's epoch key (`key-missing`). */
 export interface FoldInterruptionKey {
@@ -374,13 +393,10 @@ export interface FoldInterruption {
 }
 
 
-/** The part of a batch `applyBatch` folded before an interruption. */
+/** What of a fold's rows was folded before an interruption (their outcomes and state are committed). */
 export interface FoldedPrefix {
-  /** How many of the batch's facts were folded (their outcomes and state are committed). */
   readonly facts: number
   readonly outcomes: readonly CommandOutcomeRecord[]
-  /** Fuel those facts used toward the statement's budget (`ApplyBatchParams.statementFuelUsed`). */
-  readonly statementFuelUsed: number
 }
 
 /**
@@ -393,7 +409,7 @@ export interface FoldedPrefix {
  * A program raises it for a fault it detects itself, e.g. a content node it needs and cannot read:
  * `throw new FoldInterruptedError({ reason: 'missing-content', missing: [hash] })`. The fold also
  * raises it for every error that is not a deterministic outcome (`ProgramRejectedError`, fuel
- * exhaustion): `applyBatch` rejects with it, `factId` and `folded` set.
+ * exhaustion): `fold` rejects with it, `factId` and `folded` set.
  */
 export class FoldInterruptedError extends Error implements FoldInterruption {
   readonly code = 'FOLD_INTERRUPTED' as const
@@ -415,10 +431,11 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
   /** The fault, as the error that raised it described it. */
   readonly detail?: string
   /**
-   * Set by `applyBatch`: what of the batch it folded before this fact. A retry goes on with
-   * `facts.slice(folded.facts)` and `statementFuelUsed: folded.statementFuelUsed`.
+   * Set by `fold`: what it folded before this fact. A retry goes on with `rows.slice(folded.facts)`.
    */
   readonly folded?: FoldedPrefix
+  /** Set by `fold`: the steps that facts after this one wait for, which wait for nothing before them. */
+  readonly behind: readonly PendingStep[]
 
   constructor(init: {
     readonly reason: FoldInterruptionReason
@@ -429,6 +446,7 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     readonly derivation?: string
     readonly key?: FoldInterruptionKey
     readonly folded?: FoldedPrefix
+    readonly behind?: readonly PendingStep[]
     /** A description of the fault (defaults to one from `reason` and `missing`). */
     readonly detail?: string
     readonly cause?: unknown
@@ -443,12 +461,14 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     const what = init.reason === 'missing-content'
       ? `waiting for content ${missing.length > 0 ? missing.join(', ') : '(unnamed)'}`
       : init.reason === 'derivation-pending' ? `waiting for a claim of derivation ${init.derivation}`
+      : init.reason === 'fact-unfinished' ? 'it rests on a fact that is not folded yet'
       // The detail's code (CONTENT_KEY_MISSING) stays in the text, for pages that explain codes
       : init.reason === 'key-missing' ? `waiting for the key of ${init.key !== undefined ? `group ${init.key.group} epoch ${init.key.epoch}` : 'older private content'}${init.detail !== undefined ? ` (${init.detail})` : ''}`
       : `host fault${init.detail !== undefined ? `: ${init.detail}` : ''}`
     super(`FOLD_INTERRUPTED: ${what}${init.factId !== undefined ? ` (before fact ${init.factId})` : ''}`, init.cause === undefined ? undefined : { cause: init.cause })
     this.name = 'FoldInterruptedError'
     this.reason = init.reason
+    this.behind = init.behind ?? []
     this.missing = missing
     this.trees = trees
     this.nodes = nodes
@@ -457,6 +477,11 @@ export class FoldInterruptedError extends Error implements FoldInterruption {
     if (init.key !== undefined) this.key = { group: init.key.group, epoch: init.key.epoch }
     if (init.detail !== undefined) this.detail = init.detail
     if (init.folded !== undefined) this.folded = init.folded
+  }
+
+  /** The same interruption, `folded` counting what a caller folded before it too. */
+  after(folded: FoldedPrefix): FoldInterruptedError {
+    return new FoldInterruptedError({ ...this, folded, cause: this })
   }
 }
 
@@ -490,14 +515,6 @@ function interruptionOf(err: unknown, factId: string, folded: FoldInterruptedErr
   return new FoldInterruptedError({ reason: 'host-fault', detail: err instanceof Error ? err.message : String(err), ...at })
 }
 
-function getAtPath(obj: unknown, path: readonly string[]): unknown {
-  let cur: unknown = obj
-  for (const key of path) {
-    if (cur === null || typeof cur !== 'object') return undefined
-    cur = (cur as Record<string, unknown>)[key]
-  }
-  return cur
-}
 
 function cloneTopicState(value: unknown): unknown {
   if (value === null || typeof value !== 'object') return value
@@ -517,57 +534,7 @@ function cloneTopicState(value: unknown): unknown {
   return structuredClone(value)
 }
 
-function canonicalEqual(a: unknown, b: unknown): boolean {
-  return bytesToHex(sha256Sync(encodeKernelCbor(a))) === bytesToHex(sha256Sync(encodeKernelCbor(b)))
-}
 
-/** Check domain-local path-seal invariants (`frozen` and `append-only`, §12.5). */
-export function checkPathSeals(
-  topic: string,
-  before: unknown,
-  after: unknown,
-  seals: readonly PathSealRule[],
-): { readonly ok: true } | { readonly ok: false; readonly reason: string } {
-  for (const seal of seals) {
-    if (seal.topic !== topic) continue
-    const prevVal = getAtPath(before, seal.path)
-    const nextVal = getAtPath(after, seal.path)
-    if (seal.mode === 'frozen') {
-      if (prevVal !== undefined && !canonicalEqual(prevVal, nextVal)) {
-        return { ok: false, reason: `PATH_SEAL_FROZEN:${topic}.${seal.path.join('.')}` }
-      }
-    } else if (seal.mode === 'append-only') {
-      if (Array.isArray(prevVal)) {
-        if (!Array.isArray(nextVal) || nextVal.length < prevVal.length) {
-          return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}` }
-        }
-        for (let i = 0; i < prevVal.length; i++) {
-          if (!canonicalEqual(prevVal[i], nextVal[i])) {
-            return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}[${i}]` }
-          }
-        }
-      } else if (prevVal !== null && typeof prevVal === 'object') {
-        if (nextVal === null || typeof nextVal !== 'object' || Array.isArray(nextVal)) {
-          return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}` }
-        }
-        for (const [k, v] of Object.entries(prevVal as Record<string, unknown>)) {
-          if (!canonicalEqual(v, (nextVal as Record<string, unknown>)[k])) {
-            return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}.${k}` }
-          }
-        }
-      } else if (typeof prevVal === 'string') {
-        // A string only grows at its end
-        if (typeof nextVal !== 'string' || !nextVal.startsWith(prevVal)) {
-          return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}` }
-        }
-      } else if (prevVal !== undefined && prevVal !== null && !canonicalEqual(prevVal, nextVal)) {
-        // Any other value, once set, stays
-        return { ok: false, reason: `PATH_SEAL_APPEND_ONLY:${topic}.${seal.path.join('.')}` }
-      }
-    }
-  }
-  return { ok: true }
-}
 
 /**
  * The Flow Rule (§3.3):
@@ -578,62 +545,6 @@ export function checkPathSeals(
 export function flowRulePermitsRead(readerLabel: FactLabel, targetLabel: FactLabel): boolean {
   if (targetLabel === 'public') return true
   return readerLabel === targetLabel
-}
-
-/** The key a trial's reads and writes name a topic's `slots` by (topic names hold no NUL). */
-const slotKey = (topic: string): string => `${topic}\0slots`
-const isSlotKey = (key: string): boolean => key.endsWith('\0slots')
-
-const isRecord = (v: unknown): v is Record<string, unknown> => v !== null && typeof v === 'object' && !Array.isArray(v)
-
-/** A topic's state without its program's `slots` fields: what `reduce` receives. */
-function withoutSlots(state: unknown, slots: Readonly<Record<string, number>>): unknown {
-  if (!isRecord(state) || !Object.keys(slots).some(f => Object.hasOwn(state, f))) return state
-  const out: Record<string, unknown> = {}
-  for (const [k, v] of Object.entries(state)) if (!Object.hasOwn(slots, k)) out[k] = v
-  return out
-}
-
-/**
- * A slots topic's next state: `base` (the rest, without slots) with each slot of `prev` extended by
- * `append` and cut to its newest `n`. A slot `prev` lacks and nothing appends to stays absent.
- */
-function withSlots(base: unknown, prev: unknown, append: ReadonlyMap<string, readonly unknown[]>,
-  slots: Readonly<Record<string, number>>, topic: string): unknown {
-  const fields = Object.keys(slots).filter(f => (isRecord(prev) && Object.hasOwn(prev, f)) || (append.get(f)?.length ?? 0) > 0)
-  if (fields.length === 0) return base
-  if (!isRecord(base)) throw new ProgramRejectedError('SLOTS_NEED_OBJECT_STATE', topic)
-  const out: Record<string, unknown> = { ...base }
-  for (const f of fields) {
-    const before = isRecord(prev) && Array.isArray(prev[f]) ? prev[f] as unknown[] : []
-    out[f] = [...before, ...(append.get(f) ?? [])].slice(-slots[f]!)
-  }
-  return out
-}
-
-/** What one fact wrote to a slots topic: the rest of its state (or `keep`), its slot records, or all of it (`full`). */
-interface SlotsDelta {
-  full: boolean
-  base: { readonly value: unknown } | 'keep'
-  readonly append: Map<string, unknown[]>
-}
-
-/** How many records one part may append (`append`), over all slots. */
-const MAX_APPEND = 64
-
-/** A part's `append` as the fold takes it: records for declared slots, at most `MAX_APPEND` in all. */
-function appendOf(append: unknown, slots: Readonly<Record<string, number>>, topic: string): Map<string, unknown[]> {
-  const out = new Map<string, unknown[]>()
-  if (append === undefined) return out
-  if (!isRecord(append)) throw new ProgramRejectedError('APPEND_INVALID', topic)
-  let count = 0
-  for (const [f, recs] of Object.entries(append)) {
-    if (!Object.hasOwn(slots, f) || !Array.isArray(recs)) throw new ProgramRejectedError('APPEND_INVALID', topic)
-    count += recs.length
-    if (recs.length > 0) out.set(f, [...(recs as readonly unknown[])])
-  }
-  if (count > MAX_APPEND) throw new ProgramRejectedError('APPEND_INVALID', topic)
-  return out
 }
 
 /** How many topics one part may apply to (`applies`). */
@@ -654,17 +565,13 @@ function appliesOf(applies: unknown, source: string): readonly string[] {
  *  - strict flow rule & domain isolation (`cross_domain_write`),
  *  - intra-batch deterministic ordering,
  *  - atomic `upgrade(topic, newProgramHash, migrationInput)` + `verify(before, after)`,
- *  - path-seal invariants,
- *  - 3-layer sovereign fuel/gas (`SovereignFuelMeter` + `CostSchedule` + `perStatementMaxFuel`),
+ *  - 3-layer sovereign fuel/gas (`SovereignFuelMeter` + `CostSchedule` + `perFactMaxFuel`),
  *  - built-in `outcome(FactId, PartIdx, Status, Usage)` lookup map,
- *  - unified fork (`local` provisional cut vs. `settled` cut) for offline `simulate` / `forkSql` and durable forks.
  */
 /** A domain's settled state as data (`DomainFoldEngine.exportState`): what a checkpoint carries. */
 export interface DomainFoldState {
   /** `[topic, programHash or null, state]`, by topic. */
   readonly topics: readonly (readonly [string, string | null, unknown])[]
-  readonly prefixBindings: readonly (readonly [string, string])[]
-  readonly settledHeight: number
   /** `[topic, factId]`: each written topic's last accepted write (what `UnsignedFact.assumes` names), by topic. */
   readonly lastOps: readonly (readonly [string, string])[]
   /** `[principalId, factId, effectiveTimeMs]`: each author's last accepted write, by principal id. */
@@ -674,12 +581,23 @@ export interface DomainFoldState {
    * folds once, however many imports carry it and whichever replica, checkpoint or reopen folds them.
    */
   readonly imported?: readonly string[]
+  /** `[topic, results]`: the results each topic keeps, oldest first, by topic (absent when none does). */
+  readonly results?: readonly (readonly [string, readonly WriteResult[]])[]
+}
+
+const resultDigests = new WeakMap<WriteResult, string>()
+/** One digest over a topic's results: each is hashed once, however often the list moves on. */
+function resultsDigest(results: readonly WriteResult[]): string {
+  return topicDigest(results.map(r => {
+    let digest = resultDigests.get(r)
+    if (digest === undefined) resultDigests.set(r, digest = topicDigest(r))
+    return digest
+  }))
 }
 
 export class DomainFoldEngine {
   readonly domain: string
   readonly label: FactLabel
-  readonly isDefaultDomain: boolean
   readonly topics: ReadonlySet<string>
   /**
    * The log this fold belongs to: a family command enters it as itself only when it is the
@@ -698,37 +616,31 @@ export class DomainFoldEngine {
    * the bindings: not part of the state.
    */
   readonly #boundSince = new Map<string, number>()
-  readonly #prefixBindings = new Map<string, string>() // topicPrefix -> default programHash for dynamic topics
   #state = new TopicState()
   #commitment = new FoldCommitment()
+  readonly #results = new Map<string, readonly WriteResult[]>() // topic -> its newest results
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
+  #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
   readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
   readonly #authorLastOps = new Map<string, DomainAuthorHead>() // principal id hex -> its last accepted write
   readonly #imported = new Set<string>() // ids of the family facts folded as imports (`DomainFoldState.imported`)
   readonly #heads: DomainFoldHeads = { topics: this.#lastOps, authors: this.#authorLastOps, known: true }
-  readonly #pathSeals: PathSealRule[] = []
-  #costSchedule: CostSchedule
-  #verificationMaxFuel: number | undefined
-  #settledHeight = -1
+  readonly #costSchedule: CostSchedule
 
   constructor(options: {
     readonly domain: string
     readonly label: FactLabel
-    readonly isDefaultDomain: boolean
     readonly topics: readonly string[]
     readonly logId: string
     readonly familyRootLogId?: string
     readonly costSchedule?: CostSchedule
-    readonly verificationMaxFuel?: number
   }) {
     this.domain = options.domain
     this.label = options.label
-    this.isDefaultDomain = options.isDefaultDomain
     this.topics = new Set(options.topics)
     this.logId = options.logId
     this.familyRootLogId = options.familyRootLogId
     this.#costSchedule = options.costSchedule ?? DEFAULT_COST_SCHEDULE
-    this.#verificationMaxFuel = options.verificationMaxFuel
   }
 
   registerProgram(program: DomainProgram): void {
@@ -736,37 +648,12 @@ export class DomainFoldEngine {
   }
 
   bindInitial(topic: string, programHash: string, initialState: unknown = {}): void {
+    this.#results.delete(topic)
+    this.#left.clear()
     if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
     this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
     this.#state.set(topic, initialState instanceof TopicPage ? initialState : structuredClone(initialState))
-  }
-
-  /**
-   * Authorize dynamic topic instantiation under `prefix` (e.g. `proc/` for spawned processes).
-   * When a command targets an unbound topic matching the longest registered prefix, the kernel
-   * verifies `authority.can(author, 'bind', topic)` and atomically binds + initializes the topic
-   * inside the same staged transaction (rolling back cleanly if any part of the fact fails).
-   */
-  bindPrefix(prefix: string, programHash: string): void {
-    if (!prefix) throw new Error('Prefix binding must be non-empty')
-    this.#prefixBindings.set(prefix, programHash)
-  }
-
-  listPrefixBindings(): ReadonlyMap<string, string> {
-    return this.#prefixBindings
-  }
-
-  resolvePrefixBinding(topic: string): string | undefined {
-    let bestPrefix = ''
-    let bestProgram: string | undefined
-    for (const [prefix, programHash] of this.#prefixBindings) {
-      if (topic.startsWith(prefix) && prefix.length > bestPrefix.length) {
-        bestPrefix = prefix
-        bestProgram = programHash
-      }
-    }
-    return bestProgram
   }
 
   /** A root template owns exactly one level. A child cannot become a
@@ -780,30 +667,21 @@ export class DomainFoldEngine {
     return hash && this.#programs.get(hash)?.instanceCommands?.length ? name : undefined
   }
 
-  addPathSeal(seal: PathSealRule): void {
-    this.#pathSeals.push(seal)
-  }
-
-  setCostSchedule(schedule: CostSchedule): void {
-    this.#costSchedule = schedule
-  }
-
   /**
    * Bind `topic` to another program outside a command (an on-log `bind` register changed). The
    * topic keeps its state when it has one, and starts from `initialState` when it has none.
    */
   rebind(topic: string, programHash: string, initialState: unknown = {}): void {
+    if (this.#bindings.get(topic) !== programHash) this.#left.clear()
     if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
     this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
     if (!this.#state.has(topic)) this.#state.set(topic, structuredClone(initialState))
   }
 
-  /** Install a verified on-log migration atomically, subject to the same seals as an upgrade part. */
+  /** Install a verified on-log migration atomically. */
   bindMigrated(topic: string, programHash: string, state: unknown): void {
     if (!this.hasProgram(programHash)) throw new ProgramRejectedError('UPGRADE_PROGRAM_MISSING')
-    const seal = checkPathSeals(topic, this.#state.get(topic), state, this.#pathSeals)
-    if (!seal.ok) throw new ProgramRejectedError(seal.reason)
     this.bindInitial(topic, programHash, state)
   }
 
@@ -875,15 +753,28 @@ export class DomainFoldEngine {
   }
 
   getOutcome(factId: string, partIndex: number): CommandOutcomeRecord | undefined {
-    return this.#outcomes.get(`${factId}:${partIndex}`)
+    let outcome: CommandOutcomeRecord | undefined
+    for (let engine: DomainFoldEngine | null = this; engine !== null && outcome === undefined; engine = engine.#under) outcome = engine.#outcomes.get(`${factId}:${partIndex}`)
+    const kept = outcome === undefined ? undefined : this.#results.get(outcome.topic)?.findLast(r => r.factId === factId)
+    return kept === undefined ? outcome : { ...outcome!, result: kept.result }
+  }
+
+  /** The newest results of `topic`'s commands, oldest first (shared values: callers must not change them). */
+  getTopicResults(topic: string): readonly WriteResult[] {
+    return this.#results.get(topic) ?? []
+  }
+
+  /** Every topic's results (`getTopicResults`), by name. */
+  topicResults(): ReadonlyMap<string, readonly WriteResult[]> {
+    return new Map(this.#results)
   }
 
   listOutcomes(): readonly CommandOutcomeRecord[] {
-    return [...this.#outcomes.values()]
+    return [...(this.#under?.listOutcomes() ?? []), ...this.#outcomes.values()]
   }
 
   /**
-   * The domain's settled state as data: each topic's binding and state, and the settled height.
+   * The domain's settled state as data: each topic's binding, state and results.
    * A checkpoint carries it (`importState` puts it into a fresh engine); outcomes of
    * the facts before it are history, not state, and stay out.
    */
@@ -893,11 +784,10 @@ export class DomainFoldEngine {
     const byKey = ([a]: readonly [string, string], [b]: readonly [string, string]) => (a < b ? -1 : a > b ? 1 : 0)
     return {
       topics,
-      prefixBindings: [...this.#prefixBindings].sort(byKey),
-      settledHeight: this.#settledHeight,
       lastOps: [...this.#lastOps].sort(byKey),
       authorLastOps: this.#authorHeadEntries(),
       ...(this.#imported.size > 0 ? { imported: [...this.#imported].sort() } : {}),
+      ...(this.#results.size > 0 ? { results: [...this.#results].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) } : {}),
     }
   }
 
@@ -923,12 +813,16 @@ export class DomainFoldEngine {
 
   /** Put an exported state into this engine (its programs must be registered by the caller). */
   importState(state: DomainFoldState): void {
+    this.#left.clear()
     this.#state = new TopicState()
     this.#commitment = new FoldCommitment()
     this.#outcomes.clear()
+    this.#under = null
     this.#lastOps.clear()
     this.#authorLastOps.clear()
     this.#imported.clear()
+    this.#results.clear()
+    for (const [topic, results] of state.results ?? []) if (results.length > 0) this.#results.set(topic, [...results])
     for (const id of state.imported ?? []) {
       if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
       this.#imported.add(id)
@@ -943,34 +837,275 @@ export class DomainFoldEngine {
       if (binding !== null) this.#bindings.set(topic, binding)
       this.#state.set(topic, value instanceof TopicPage ? value : structuredClone(value))
     }
-    for (const [prefix, hash] of state.prefixBindings) this.#prefixBindings.set(prefix, hash)
-    this.#settledHeight = state.settledHeight
   }
 
   computeStateRoot(): string {
     return this.#commitment.root(this.topics, topic => [
       this.#bindings.get(topic) ?? '', topicDigest(this.#state.raw(topic) ?? null), this.#lastOps.get(topic) ?? null,
+      ...(this.#results.has(topic) ? [resultsDigest(this.#results.get(topic)!)] : []),
     ], this.#authorLastOps, this.#imported)
   }
 
   /**
-   * Apply a batch of facts belonging to one settlement statement (or local provisional queue).
-   * Enforces domain isolation (`cross_domain_write`), flow rule, `perStatementMaxFuel`,
-   * atomic `upgrade` + `verify(before, after)`, path seals, and deterministic `outcome` recording.
+   * Fold facts in log order, each judged at its own position. The state, outcomes and fuel are those
+   * of folding them one by one; facts that share nothing run at once (docs/PARALLEL_FOLDS.md).
+   * Facts given while others still fold go among them by `(author time, fact id)`, without waiting
+   * for them; the caller gives none that belongs before one already folded.
    *
    * Rejects with `FoldInterruptedError` (and only with it) when folding a fact fails on a fault of
-   * this device rather than with an outcome of the fact: the facts before it stay folded
-   * (`folded`), nothing of it or after it is, and the settled height does not move.
+   * this device rather than with an outcome of the fact, and `recover` does not get past it: the
+   * facts before it stay folded (`folded`), and nothing of it or after it is. `ahead` keeps showing
+   * what does not depend on it, and a fold that goes on from there runs none of that again
+   * (`FoldRow.basis`).
    */
-  async applyBatch(params: ApplyBatchParams): Promise<ApplyBatchResult> {
-    // One batch at a time: a batch folds from the state the previous one left (two concurrent
-    // writes would otherwise both start from the same state, and the later one would drop the first)
-    const run = this.#batches.then(() => this.#applyBatch(params))
-    this.#batches = run.then(() => undefined, () => undefined)
-    return run
+  fold(rows: readonly FoldRow[], recover?: (interruption: FoldInterruptedError) => Promise<boolean>): Promise<readonly CommandOutcomeRecord[]> {
+    if (rows.length === 0) return Promise.resolve([])
+    return new Promise((resolve, reject) => {
+      const left = this.#jobs.length === 0 ? new Map(this.#left) : null
+      if (left !== null) {
+        this.#left.clear()
+        if (left.size === 0) { this.#ahead = null; this.#versions.clear() }
+      }
+      const call: FoldCall = { outcomes: [], facts: 0, total: rows.length, recover, resolve, reject }
+      const held = this.#jobs.length
+      let at = 0
+      for (const row of rows) {
+        const kept = left?.get(computeFactId(row.fact))
+        const job: FoldJob = kept !== undefined && kept.basis === row.basis ? { row, call, state: 'done', run: kept.run } : { row, call, state: 'waiting' }
+        while (at < this.#jobs.length && (at >= held || inLogOrder(this.#jobs[at]!.row, row))) at++
+        if (at < this.#jobs.length) {
+          // The oldest no longer is: its run noted nothing it read
+          if (at === 0 && this.#jobs[0]!.run !== undefined) this.#jobs[0]!.run.torn = true
+          this.#jobs.splice(at, 0, job)
+        } else this.#jobs.push(job)
+        at++
+      }
+      this.#advance()
+    })
   }
 
-  #batches: Promise<void> = Promise.resolve()
+  /** Whether facts are being folded now. */
+  get folding(): boolean {
+    return this.#jobs.length > 0
+  }
+
+  /**
+   * This engine with every finished fact that rests on nothing unfinished, folded as if the
+   * unfinished ones had not arrived yet: what to show, and to go on from, while a long run holds
+   * the log order up. The engine itself holds only what is folded in order. Never fold onto it.
+   */
+  get ahead(): DomainFoldEngine {
+    return this.#ahead ?? this
+  }
+
+  /**
+   * A copy of `ahead` to try facts on, one at a time. A fact that rests on what is not folded yet is
+   * no outcome there: the fold rejects (`fact-unfinished`), before its programs run where the fact
+   * says so itself.
+   */
+  trial(): DomainFoldEngine {
+    const copy = this.ahead.clone()
+    copy.#missing = this.#open
+    return copy
+  }
+
+  /** Whether `fact` says of itself that it rests on a fact that is not folded yet (what its programs read besides shows when they run). */
+  waits(fact: SignedFact): boolean {
+    return this.#rests(this.#open, fact)
+  }
+
+  /** Whether a fact that is not folded yet may still change any of `topics`. */
+  unfinished(topics: readonly string[]): boolean {
+    return this.#open === 'all' || topics.some(t => (this.#open as ReadonlySet<string>).has(t))
+  }
+
+  #rests(open: ReadonlySet<string> | 'all', fact: SignedFact): boolean {
+    if (open !== 'all' && open.size === 0) return false
+    const plan = this.#planOf(fact)
+    return open === 'all' || plan === null || plan.alone || plan.needs.some(k => open.has(k)) || plan.own.some(o => open.has(o.topic))
+  }
+
+  /** What the facts that are not folded yet may still write, as far as they say; `'all'` when one says nothing. */
+  #open: ReadonlySet<string> | 'all' = NOTHING
+  /** On a `trial`: what the engine it copies had `#open`. */
+  #missing: ReadonlySet<string> | 'all' = NOTHING
+  /** Facts the last fold finished behind the one it stopped at, by id. */
+  readonly #left = new Map<string, { readonly run: FactRun; readonly basis: number }>()
+  readonly #jobs: FoldJob[] = []
+  #ahead: DomainFoldEngine | null = null
+  /** Who wrote each key last, of the facts folded since the last time nothing was folding. */
+  readonly #versions = new Map<string, FactRun>()
+  #active = 0
+
+  #stands(run: FactRun): boolean {
+    if (run.torn === true) return false
+    for (const [key, version] of run.reads) if ((this.#versions.get(key) ?? null) !== version) return false
+    return true
+  }
+
+  #apply(run: FactRun): void {
+    run.commit?.(this)
+    for (const rec of run.outcomes) {
+      // Its result is the topic's to keep, or to let go
+      const { result, ...outcome } = rec
+      this.#outcomes.set(`${rec.factId}:${rec.partIndex}`, result === undefined ? rec : outcome)
+    }
+  }
+
+  #start(job: FoldJob, base: DomainFoldEngine, noted: boolean): void {
+    const run: FactRun = { reads: new Map(), writes: [], outcomes: [] }
+    job.state = 'running'
+    job.run = run
+    this.#active++
+    const end = (state: 'done' | 'failed', error?: unknown) => {
+      job.state = state
+      job.error = error
+      this.#active--
+      this.#advance()
+    }
+    const missing = this.#missing, tried = missing === 'all' || missing.size > 0
+    const unfinished = () => { throw new FoldInterruptedError({ reason: 'fact-unfinished' }) }
+    const beforeWork = () => {
+      if (this.#mayChange(job, run) || (tried && [...run.reads.keys()].some(k => (missing as ReadonlySet<string>).has(k)))) unfinished()
+    }
+    void (async () => {
+      if (tried && this.#rests(missing, job.row.fact)) unfinished()
+      job.row.begin?.()
+      try { await base.#foldFact(job.row, run, noted || tried, beforeWork) } finally {
+        // Whatever came of it, it read what is not there yet
+        if (tried && [...run.reads.keys()].some(k => (missing as ReadonlySet<string>).has(k))) unfinished()
+      }
+    })().then(() => end('done'), (error: unknown) => end('failed', error))
+  }
+
+  /** Whether what `run` of `job` read so far is not what the facts before it leave, or may not be yet. */
+  #mayChange(job: FoldJob, run: FactRun): boolean {
+    if (run.reads.size === 0) return false
+    const last = new Map<string, FactRun>(), open = new Set<string>()
+    for (const before of this.#jobs) {
+      if (before === job) break
+      if (before.shown === true) for (const k of before.run!.writes) last.set(k, before.run!)
+      else if (before.plan === null) return true
+      else for (const k of [...before.plan === undefined ? [] : [...before.plan.claims, ...this.#changes(before.plan)], ...before.state === 'done' ? before.run!.writes : []]) open.add(k)
+    }
+    for (const [key, version] of run.reads) if (open.has(key) || (last.get(key) ?? this.#versions.get(key) ?? null) !== version) return true
+    return false
+  }
+
+  /** Get past the fault a run failed on (fetch what it lacked), then run it again; else it is final. */
+  #recover(job: FoldJob): void {
+    const interruption = interruptionOf(job.error, computeFactId(job.row.fact), undefined)
+    if (job.call.recover === undefined) { job.final = true; return }
+    job.state = 'running'
+    this.#active++
+    void job.call.recover(interruption).catch(() => false).then(recovered => {
+      this.#active--
+      job.state = recovered ? 'waiting' : 'failed'
+      job.final = !recovered
+      this.#advance()
+    })
+  }
+
+  /** Commit what is finished in log order, show what is finished ahead of it, and start what can run. */
+  #advance(): void {
+    const jobs = this.#jobs
+    for (let head = jobs[0]; head !== undefined && head.state === 'done' && this.#stands(head.run!); head = jobs[0]) {
+      const { call, run, row } = head
+      this.#apply(run!)
+      call.outcomes.push(...run!.outcomes)
+      jobs.shift()
+      row.committed?.()
+      if (!head.told) row.shown?.(run!.outcomes)
+      if (++call.facts === call.total) call.resolve(call.outcomes)
+    }
+    let ahead: DomainFoldEngine | null = null
+    const blocked = new Set<string>()
+    let all = false
+    const tried = this.#missing === 'all' || this.#missing.size > 0
+    const free = (keys: Iterable<string>) => { for (const k of keys) if (blocked.has(k)) return false; return true }
+    for (let i = 0; i < jobs.length; i++) {
+      if (i === FOLD_AHEAD) { all = true; break }
+      const job = jobs[i]!, base = ahead ?? this
+      job.shown = false
+      const plan = job.plan ??= this.#planOf(job.row.fact)
+      if (plan === null && i > 0) { delete job.plan; all = true; break }
+      const ended = job.state === 'done' || job.state === 'failed'
+      // It read what an unfinished fact may still write: whether it stands shows once that is done
+      const open = ended && !free(job.run!.reads.keys())
+      const stands = ended && !open && base.#stands(job.run!)
+      if (job.state === 'done' && stands && i > 0) {
+        ahead ??= this.#copy()
+        ahead.#apply(job.run!)
+        job.shown = true
+        if (!job.told) { job.told = true; job.row.shown?.(job.run!.outcomes) }
+        continue
+      }
+      // It stopped before costly work (`beforeWork`), for what is finished now
+      const early = job.state === 'failed' && !open && job.error instanceof FoldInterruptedError && job.error.reason === 'fact-unfinished' && !tried
+      if (job.state === 'failed' && stands && !early && !job.final) this.#recover(job)
+      else if (job.state === 'waiting' || early || (ended && !open && !stands)) {
+        if (this.#active < FOLD_RUNS && (plan === null || ((!plan.alone || i === 0) && free(plan.needs) && free(plan.own.map(o => o.topic))))) {
+          delete job.final
+          // A run keeps the view it started from, however far the view ahead goes on meanwhile
+          this.#start(job, ahead === null ? this : ahead.#copy(), i > 0)
+        }
+      }
+      if (plan === null) { all = true; break }
+      for (const k of plan.claims) blocked.add(k)
+      for (const k of this.#changes(plan)) blocked.add(k)
+      if (job.state === 'done') for (const k of job.run!.writes) blocked.add(k)
+    }
+    this.#ahead = ahead
+    // Where a fact stopped, what it would have changed is not known
+    for (const job of jobs) if (job.state === 'failed') for (const o of job.plan?.own ?? []) blocked.add(o.topic)
+    this.#open = all ? 'all' : blocked
+    const head = jobs[0]
+    if (head === undefined) { this.#versions.clear(); return }
+    // Stopped: what still runs behind it may finish and show first
+    if (head.state !== 'failed' || !head.final || this.#active > 0) return
+    const calls = new Set(jobs.map(j => j.call))
+    const behind: PendingStep[] = []
+    for (const job of jobs.slice(1)) {
+      const id = computeFactId(job.row.fact)
+      if (job.state === 'done' && job.told && job.row.basis !== undefined) this.#left.set(id, { run: job.run!, basis: job.row.basis })
+      if (job.state === 'failed' && job.final && job.error instanceof FoldInterruptedError && job.error.derivation !== undefined) behind.push({ factId: id, derivation: job.error.derivation })
+    }
+    jobs.length = 0
+    if (this.#left.size === 0) this.#versions.clear()
+    const factId = computeFactId(head.row.fact)
+    for (const call of calls) call.reject(new FoldInterruptedError({ ...interruptionOf(head.error, factId, { facts: call.facts, outcomes: call.outcomes }), behind, cause: head.error }))
+  }
+
+  /**
+   * Whether each command of a program left its state as it was the last time (`keep`), of this engine
+   * and its copies. Those after one that did, on its topic, do not wait
+   * for it: where it changes the state after all, they run again.
+   */
+  #keeps = new Map<string, boolean>()
+
+  /** The topics whose state `plan` is expected to change. */
+  #changes(plan: FactPlan): readonly string[] {
+    return plan.own.filter(o => this.#keeps.get(o.command) !== true).map(o => o.topic)
+  }
+
+  /** What `fact` says of itself, or `null` for a barrier. */
+  #planOf(fact: SignedFact): FactPlan | null {
+    let alone = false
+    const own: { topic: string; command: string }[] = []
+    const needs = new Set<string>(), claims = new Set<string>([authorKey(principalIdHexSync(fact.author)), HEADS])
+    for (const part of fact.parts) {
+      // A claim or another assertion changes no state
+      if (part.kind === 'assertion') continue
+      if (part.kind !== 'command' || !this.topics.has(part.topic)) return null
+      const program = this.#programs.get(this.#bindings.get(part.topic) ?? '')
+      if (program === undefined) return null
+      if (program.parallel !== true) alone = true
+      claims.add(headKey(part.topic))
+      own.push({ topic: part.topic, command: `${program.hash}\0${part.command}` })
+    }
+    for (const a of fact.assumes ?? []) needs.add(headKey(a.topic))
+    return { alone, needs: [...needs], claims: [...claims], own }
+  }
 
   /** Whether this log is the home of a family target: the copy it names, else its root, in this log's family. */
   #isHome(target: { readonly rootLogId: string; readonly logId?: string }): boolean {
@@ -978,125 +1113,41 @@ export class DomainFoldEngine {
   }
 
   /** Why `assumes` fails here (`ASSUMPTION_FAILED:<topic>`), or null when every assumption holds. */
-  #failedAssumption(assumes: readonly { readonly topic: string; readonly lastOpId: string | null }[]): string | null {
+  #failedAssumption(assumes: readonly { readonly topic: string; readonly lastOpId: string | null }[], note: (key: string) => void): string | null {
     for (const a of assumes) {
+      note(headKey(a.topic))
       if (!this.topics.has(a.topic) || (this.#lastOps.get(a.topic) ?? null) !== a.lastOpId) return `ASSUMPTION_FAILED:${a.topic}`
     }
     return null
   }
 
-  /**
-   * The parallel window from `at` (docs/PARALLEL_FOLDS.md): the plain command facts up to a barrier
-   * (an upgrade, import or assertion part, an unbound or template topic, a fact without parts).
-   * Each is a trial, run at once from the state at the start of the window, when every program it
-   * calls is `parallel`, it assumes nothing and no earlier fact of the window claimed one of its
-   * topics (a `memoized` program is tried behind such a fact too); else `null`, folded at its turn
-   * while later trials go on. A conflicting fact no longer ends the window. Facts after the last
-   * trial are left out (they fold as usual).
-   */
-  #window(facts: readonly SignedFact[], at: number): (TopicTrial | null)[] {
-    const window: (TopicTrial | null)[] = []
-    const claimed = new Set<string>()
-    let trials = 0
-    for (let i = at; i < facts.length && window.length < WINDOW_FACTS && trials < WINDOW_TRIALS; i++) {
-      const f = facts[i]!
-      if (f.parts.length === 0) break
-      const topics: string[] = []
-      let plain = true, parallel = true, memoized = true
-      for (const part of f.parts) {
-        if (part.kind !== 'command' || !this.topics.has(part.topic)) { plain = false; break }
-        const hash = this.#bindings.get(part.topic)
-        const program = hash === undefined ? undefined : this.#programs.get(hash)
-        if (program === undefined) { plain = false; break }
-        if (program.parallel !== true) parallel = false
-        if (program.memoized !== true) memoized = false
-        if (!topics.includes(part.topic)) topics.push(part.topic)
-      }
-      if (!plain) break
-      const ahead = parallel && !f.assumes?.length && (memoized || !topics.some(t => claimed.has(t)))
-      for (const t of topics) claimed.add(t)
-      if (!ahead) {
-        window.push(null)
-        continue
-      }
-      window.push({ topics, reads: new Set(), writes: topics, heads: false, need: 0 })
-      trials++
+  /** Run one fact's programs on this engine's state into `run`: nothing changes until it commits. */
+  async #foldFact(row: FoldRow, run: FactRun, noted: boolean, beforeWork: () => void): Promise<void> {
+    /** The run reads `key` now. The oldest unfinished fact notes nothing: nothing changes under it. */
+    const note = (key: string): void => {
+      if (!noted) return
+      const version = this.#versions.get(key) ?? null
+      const seen = run.reads.get(key)
+      run.reads.set(key, seen === undefined || seen === version ? version : TORN)
     }
-    while (window.length > 0 && window[window.length - 1] === null) window.pop()
-    return window
-  }
-
-  async #applyBatch(params: ApplyBatchParams, trial?: TopicTrial, nested = false, wrote?: Set<string>): Promise<ApplyBatchResult> {
-    const outcomes: CommandOutcomeRecord[] = []
-    let statementFuelUsed = params.statementFuelUsed ?? 0
-    let lastAuthor: Uint8Array | null = null
-    let lastAuthorHex = ''
-    let lastPrincipalHex = ''
-    const hasPathSeals = this.#pathSeals.length > 0
-
-    for (let factIndex = 0; factIndex < params.facts.length; factIndex++) {
-      if (!trial && factIndex + 1 < params.facts.length) {
-        const window = this.#window(params.facts, factIndex)
-        if (window.length > 1) {
-          // Trials run at once and only their canonical attempt is charged. Facts commit in log
-          // order: a trial whose reads or writes an earlier commit changed, or whose gas checks
-          // would not pass on the statement's fuel at its turn, folds again then, as does each
-          // `null` fact. Later trials go on meanwhile; their reads of what commits are checked.
-          const base = statementFuelUsed
-          const runs = window.map((task, i) => task === null ? null : this.#applyBatch({ ...params, statementFuelUsed: base, facts: [params.facts[factIndex + i]!] }, task)
-            .then(value => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error })))
-          const changed = new Set<string>()
-          try {
-            for (let i = 0; i < window.length; i++) {
-              const task = window[i]!, run = runs[i]!, fact = params.facts[factIndex + i]!
-              try {
-                const result = run === null ? null : await run
-                // Slot records commute: only a trial's reads and its whole-topic writes can go stale
-                const stale = task !== null && changed.size > 0 &&
-                  (task.heads || [...task.reads, ...task.writes.filter(k => !isSlotKey(k))].some(k => changed.has(k)))
-                if (task === null || result === null || stale || statementFuelUsed + task.need > this.#costSchedule.perStatementMaxFuel) {
-                  const serial = await this.#applyBatch({ ...params, facts: [fact], statementFuelUsed }, undefined, true, changed)
-                  statementFuelUsed = serial.statementFuelUsed
-                  outcomes.push(...serial.outcomes)
-                } else {
-                  if (!result.ok) throw result.error
-                  if (task.commit) {
-                    task.commit()
-                    for (const t of task.writes) changed.add(t)
-                  }
-                  for (const rec of result.value.outcomes) {
-                    this.#outcomes.set(`${rec.factId}:${rec.partIndex}`, rec)
-                    outcomes.push(rec)
-                  }
-                  statementFuelUsed += result.value.statementFuelUsed - base
-                }
-              } catch (error) {
-                throw interruptionOf(error, computeFactId(fact), { facts: factIndex + i, outcomes, statementFuelUsed })
-              }
-            }
-          } finally {
-            // Nothing of a trial commits after an interruption, and none runs on past the batch
-            await Promise.all(runs.filter((run): run is NonNullable<typeof run> => run !== null))
-          }
-          factIndex += window.length - 1
-          continue
-        }
-      }
-      const fact = params.facts[factIndex]!
+    const { fact } = row
+    for (;;) {
+      run.reads.clear()
+      const outcomes = run.outcomes
+      outcomes.length = 0
+      let fuelUsed = 0
       const factId = computeFactId(fact)
       // An import folds the family command it carries, as its author's, at the import's own place
       const imported = importedFactOf(fact)
       const writing = imported ?? fact
       const importedId = imported === null ? null : computeFactId(imported)
-      const outcomesBefore = outcomes.length
-      const fuelBefore = statementFuelUsed
       // Only a deterministic outcome of the fact is committed. Anything else that goes wrong while
       // folding it is a fault of this device (a missing content node, a crashed sandbox, a failed
       // fetch): the fold stops before it with nothing of it committed, and the fact stays pending
       // until a retry gets past the fault. Committing a refusal here would split replicas that
       // lack something from replicas that do not.
       try {
-        // A fact this domain must not fold (another label, or parts writing several domains) is
+        // A fact this domain must not fold (another label, or a family command of another home) is
         // refused on its own: the rest of the batch folds as usual, so no peer can stop a rebuild
         let refusal: string | null = null
         if (fact.label !== this.label) {
@@ -1113,23 +1164,14 @@ export class DomainFoldEngine {
           // A family fact folds once here: as the first import of it, never again by another
           // import of it or as itself (a checkpoint carries which were imported)
           refusal = `FAMILY_IMPORT_DUPLICATE:${importedId ?? factId}`
-        } else if (writing.parts.length > 1) {
-          // Single-domain write isolation (`cross_domain_write`, §3.4)
-          const touchedDomains = new Set<string>()
-          for (const part of writing.parts) {
-            if (part.kind === 'command' || part.kind === 'upgrade') {
-              touchedDomains.add(params.topicDomainLookup ? params.topicDomainLookup(part.topic) : this.domain)
-            }
-          }
-          if (touchedDomains.size > 1) refusal = `CROSS_DOMAIN_WRITE:${[...touchedDomains].sort().join(',')}`
         }
         if (refusal === null && imported !== null) {
           // Importing is writing: the importer writes each topic as a joined member, never as a guest
           const importerHex = bytesToHex(fact.author)
           for (const part of imported.parts) {
             if (part.kind !== 'command') continue
-            const standing = params.authority.guest?.(fact, part.topic, params.authorityPosition, fact.authorTime ?? params.statementTimeMs)
-            if (standing !== undefined || !params.authority.can(importerHex, 'write', part.topic, params.authorityPosition)) {
+            const standing = row.authority.guest?.(fact, part.topic, row.authorityPosition, fact.authorTime ?? row.timeMs)
+            if (standing !== undefined || !row.authority.can(importerHex, 'write', part.topic, row.authorityPosition)) {
               refusal = `UNAUTHORIZED_IMPORT:${part.topic}`
               break
             }
@@ -1140,35 +1182,28 @@ export class DomainFoldEngine {
             const part = writing.parts[partIndex]!
             if (part.kind === 'assertion' || part.kind === 'import') continue
             const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: refusal, usage: ZERO_USAGE, totalFuel: 0 }
-            if (!trial) this.#outcomes.set(`${factId}:${partIndex}`, rec)
             outcomes.push(rec)
           }
-          continue
+          return
         }
 
         // A withdrawn fact folds as if it was never sent: no outcome, no state
-        if (params.authority.withdrawn?.(factId, params.authorityPosition) === true) continue
+        if (row.authority.withdrawn?.(factId, row.authorityPosition) === true) return
         const intentId = computeIntentId(writing)
-        if (writing.author !== lastAuthor) {
-          lastAuthorHex = bytesToHex(writing.author)
-          lastPrincipalHex = principalIdHexSync(writing.author)
-          lastAuthor = writing.author
-        }
-        const authorHex = lastAuthorHex
-        const authorPrincipalIdHex = lastPrincipalHex
-        const effectiveTimeMs = fact.authorTime ?? params.statementTimeMs
+        const authorHex = bytesToHex(writing.author)
+        const authorPrincipalIdHex = principalIdHexSync(writing.author)
+        const effectiveTimeMs = fact.authorTime ?? row.timeMs
 
         // Optimistic concurrency: a fact assuming a topic's last write is refused whole once it moved
-        const failedAssumption = writing.assumes === undefined ? null : this.#failedAssumption(writing.assumes)
+        const failedAssumption = writing.assumes === undefined ? null : this.#failedAssumption(writing.assumes, note)
         if (failedAssumption !== null) {
           for (let partIndex = 0; partIndex < writing.parts.length; partIndex++) {
             const part = writing.parts[partIndex]!
             if (part.kind === 'assertion' || part.kind === 'import') continue
             const rec: CommandOutcomeRecord = { factId, partIndex, topic: part.topic, status: 'rejected', reason: failedAssumption, usage: ZERO_USAGE, totalFuel: 0 }
-            if (!trial) this.#outcomes.set(`${factId}:${partIndex}`, rec)
             outcomes.push(rec)
           }
-          continue
+          return
         }
 
         // Stage all parts of a multi-part SignedFact before committing so failure in any later part
@@ -1183,42 +1218,19 @@ export class DomainFoldEngine {
           stagedState.has(topic) ? stagedState.get(topic) : this.#state.get(topic)
         const getStagedBinding = (topic: string): string | undefined =>
           stagedBindings.has(topic) ? stagedBindings.get(topic) : this.#bindings.get(topic)
-        // Slots (`DomainProgram.slots`): what this fact wrote to each slots topic, merged into the
-        // topic's state at its commit (a trial's appends land after those of facts committed first)
-        const slotDeltas = new Map<string, SlotsDelta & { readonly slots: Readonly<Record<string, number>> }>()
-        const slotsOfTopic = (topic: string): Readonly<Record<string, number>> | undefined => {
-          const hash = getStagedBinding(topic)
-          return hash === undefined ? undefined : this.#programs.get(hash)?.slots
-        }
-        const readWhole = (topic: string): void => {
-          if (!trial) return
-          trial.reads.add(topic)
-          if (slotsOfTopic(topic) !== undefined) trial.reads.add(slotKey(topic))
-        }
-        /** A part's reduce on `topic`: a program with slots gets the state without them, and its result is merged. */
+        /** The topics whose state its commands left as it was: written, with nothing changed. */
+        const kept = new Set<string>()
+        const stagedResults: { readonly topic: string; readonly keep: number; readonly record: WriteResult }[] = []
         const reduceStaged = async (prog: DomainProgram, topic: string, before: unknown, command: string, input: unknown, rctx: DomainFoldContext) => {
-          const slots = prog.slots
-          if (slots === undefined) {
-            const res = await prog.reduce(cloneTopicState(before), command, input, rctx)
-            if (res.append !== undefined && Object.values(res.append).some(r => r.length > 0)) throw new ProgramRejectedError('APPEND_UNDECLARED', topic)
-            const d = slotDeltas.get(topic)
-            if (d !== undefined) d.full = true
-            return { res, next: res.keep === true ? before : res.state }
+          const res = await prog.reduce(cloneTopicState(before), command, input, rctx)
+          const { result } = res, keep = prog.results ?? RESULTS_KEPT
+          if (result !== undefined) {
+            if (encodeKernelCbor(result).length > RESULT_MAX_BYTES) throw new ProgramRejectedError('RESULT_TOO_LARGE', topic)
+            if (keep > 0) stagedResults.push({ topic, keep, record: { factId, operationId: rctx.commandId, authorHex: rctx.authorHex, timeMs: rctx.effectiveTimeMs, result } })
           }
-          // It reads the rest of its state, never its slots
-          trial?.reads.add(topic)
-          const res = await prog.reduce(cloneTopicState(withoutSlots(before, slots)), command, input, rctx)
-          const append = appendOf(res.append, slots, topic)
-          if (res.keep !== true && isRecord(res.state) && Object.keys(slots).some(f => Object.hasOwn(res.state as object, f))) {
-            throw new ProgramRejectedError('SLOT_IN_STATE', topic)
-          }
-          const next = withSlots(res.keep === true ? withoutSlots(before, slots) : res.state, before, append, slots, topic)
-          let d = slotDeltas.get(topic)
-          // A whole write earlier in the fact (a new dynamic topic, an upgrade) makes the fact's write whole
-          if (d === undefined) slotDeltas.set(topic, d = { full: stagedState.has(topic), base: 'keep', append: new Map(), slots })
-          if (res.keep !== true) d.base = { value: res.state }
-          for (const [f, recs] of append) d.append.set(f, [...(d.append.get(f) ?? []), ...recs])
-          return { res, next }
+          this.#keeps.set(`${prog.hash}\0${command}`, res.keep === true)
+          const next = res.keep === true ? before : res.state
+          return { res, next, commit: () => { if (res.keep === true) kept.add(topic); else stagedState.set(topic, next) } }
         }
 
         // The command's author is judged as if it wrote to this log, here (an import's guest counts as one)
@@ -1243,12 +1255,10 @@ export class DomainFoldEngine {
 
           if (!this.topics.has(part.topic) && !stagedDynamicTopics.has(part.topic)) {
             const template = this.instanceTemplate(part.topic)
-            const matchedProgram = template === undefined ? this.resolvePrefixBinding(part.topic) : this.#bindings.get(template)
+            const matchedProgram = template === undefined ? undefined : this.#bindings.get(template)
             if (matchedProgram !== undefined) {
-              const allowed = template === undefined
-                ? params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)
-                : part.kind === 'command' && !params.authority.reservedTopic?.(part.topic, params.authorityPosition) &&
-                  effectiveTimeMs >= (this.#boundSince.get(template) ?? 0) &&
+              const allowed = part.kind === 'command' && !row.authority.reservedTopic?.(part.topic, row.authorityPosition) &&
+                  effectiveTimeMs >= (this.#boundSince.get(template!) ?? 0) &&
                   this.#programs.get(matchedProgram)?.instanceCommands?.includes(part.command)
               if (!allowed) {
                 stagedOutcomes.push({
@@ -1287,11 +1297,11 @@ export class DomainFoldEngine {
           // as a member only where the page is open to it (`joins`: its write joins the page), else
           // only as a guest, even where `@anyone` holds `write` on the topic; a guest writes commands
           // only: never an upgrade, never a binding
-          const standing = part.kind === 'command' ? params.authority.guest?.(standingOf, part.topic, params.authorityPosition, effectiveTimeMs) : undefined
+          const standing = part.kind === 'command' ? row.authority.guest?.(standingOf, part.topic, row.authorityPosition, effectiveTimeMs) : undefined
           const joins = standing?.joins
           const guest = joins !== undefined ? undefined : standing
-          const writer = joins !== undefined || (guest === undefined && (part.kind !== 'command' || params.authority.can(authorHex, 'write', part.topic, params.authorityPosition)))
-          const account = standing !== undefined ? (standing.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
+          const writer = joins !== undefined || (guest === undefined && (part.kind !== 'command' || row.authority.can(authorHex, 'write', part.topic, row.authorityPosition)))
+          const account = standing !== undefined ? (standing.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
           if (!writer && guest === undefined) {
             stagedOutcomes.push({
               factId,
@@ -1307,40 +1317,38 @@ export class DomainFoldEngine {
           }
 
           // Resolve fuel budget from Datalog authority (§6.5)
-          const resolvedBudget = params.authority.fuelBudget(authorHex, part.topic, params.authorityPosition)
+          const resolvedBudget = row.authority.fuelBudget(authorHex, part.topic, row.authorityPosition)
           let rawBudget =
             resolvedBudget.mode === 'unmetered'
-              ? this.#costSchedule.perFactMaxFuel
-              : Math.min(resolvedBudget.max, this.#costSchedule.perFactMaxFuel)
+              ? this.#costSchedule.perPartMaxFuel
+              : Math.min(resolvedBudget.max, this.#costSchedule.perPartMaxFuel)
           if (part.kind === 'command' && part.gasLimit !== undefined) {
             rawBudget = Math.min(rawBudget, part.gasLimit)
           }
 
-          if (statementFuelUsed + rawBudget > this.#costSchedule.perStatementMaxFuel) {
+          if (fuelUsed + rawBudget > this.#costSchedule.perFactMaxFuel) {
             stagedOutcomes.push({
               factId,
               partIndex,
               topic: part.topic,
               status: 'rejected',
-              reason: 'STATEMENT_GAS_LIMIT_EXCEEDED',
+              reason: 'FACT_FUEL_EXCEEDED',
               usage: ZERO_USAGE,
               totalFuel: 0,
             })
             factFailed = true
             continue
           }
-          // What this check needs of the statement's fuel, beyond what the fact's earlier parts used
-          if (trial) trial.need = Math.max(trial.need, statementFuelUsed - (params.statementFuelUsed ?? 0) + rawBudget)
 
           const meter = new SovereignFuelMeter({
             budget: rawBudget,
             schedule: this.#costSchedule,
             unmetered: resolvedBudget.mode === 'unmetered',
-            ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
           })
 
           updates ??= writing.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
           const ctx: DomainFoldContext = {
+            beforeWork,
             author: writing.author,
             authorHex,
             authorPrincipalIdHex,
@@ -1354,21 +1362,19 @@ export class DomainFoldEngine {
             domain: this.domain,
             label: this.label,
             topic: part.topic,
-            settled: params.isSettled,
             meter,
             authorityGrants: () => {
-              const table = params.authority.grants?.(params.authorityPosition)
+              const table = row.authority.grants?.(row.authorityPosition)
               // A key whose write joins an open page holds its role's words from this write on
               return joins === undefined || joins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: joins.words }
             },
             foldHeads: () => {
               const heads = this.foldHeads()
-              if (!trial) return heads
-              return {
+              return noted ? {
                 known: heads.known,
-                get topics() { trial.heads = true; return heads.topics },
-                get authors() { trial.heads = true; return heads.authors },
-              }
+                topics: new NotedMap(heads.topics, t => note(t === null ? HEADS : headKey(t))),
+                authors: new NotedMap(heads.authors, a => note(a === null ? HEADS : authorKey(a))),
+              } : heads
             },
             topicPrograms: () => {
               if (stagedBindings.size === 0) return this.#bindings
@@ -1378,13 +1384,17 @@ export class DomainFoldEngine {
             },
             readableTopics: () => {
               const out: Record<string, unknown> = {}
+              const versionOf = (key: string) => this.#versions.get(key) ?? null
               for (const t of stagedDynamicTopics.size ? [...this.topics, ...stagedDynamicTopics] : this.topics) {
                 const raw = stagedState.has(t) ? stagedState.get(t) : this.#state.raw(t)
-                if (!trial) registerTopicMirror(out, t, raw)
+                if (!noted) registerTopicMirror(out, t, raw)
                 // Capture the immutable version now. Copy it once, only when
                 // accessed. Enumeration for serialization reads every value.
+                const version = versionOf(t)
                 Object.defineProperty(out, t, { enumerable: true, configurable: true, get() {
-                  readWhole(t)
+                  note(t)
+                  // Another write of it since: this value and what it reads next are of two states
+                  if (noted && versionOf(t) !== version) run.reads.set(t, TORN)
                   const copy = cloneTopicState(raw instanceof TopicPage ? raw.read() : raw)
                   Object.defineProperty(out, t, { value: copy, enumerable: true, configurable: true, writable: true })
                   return copy
@@ -1393,11 +1403,11 @@ export class DomainFoldEngine {
               return out
             },
             can: (action, resource, pHex) =>
-              params.authority.can(pHex ?? authorHex, action, resource, params.authorityPosition),
+              row.authority.can(pHex ?? authorHex, action, resource, row.authorityPosition),
             ...(guest !== undefined ? { guest } : {}),
             ...(account !== undefined ? { account } : {}),
             readTopic: targetTopic => {
-              readWhole(targetTopic)
+              note(targetTopic)
               if (this.topics.has(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
               // Domain isolation (§3.3, §3.4): a domain reads only its own topics
               throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
@@ -1410,16 +1420,17 @@ export class DomainFoldEngine {
           }
 
           // The reducer works on a copy, so staged state stays intact until the part succeeds.
+          note(part.topic)
           const prevState = getStagedState(part.topic)
 
           let outcome: CommandOutcomeRecord
           try {
             if (part.kind === 'upgrade') {
               // Atomic in-app reducer upgrade + migration + verify(before, after) (§3.2, §6.1)
-              if (!params.authority.can(authorHex, 'bind', part.topic, params.authorityPosition)) {
+              if (!row.authority.can(authorHex, 'bind', part.topic, row.authorityPosition)) {
                 throw new ProgramRejectedError(`UPGRADE_UNAUTHORIZED:${part.topic}`)
               }
-              if (params.authority.isSealed('bind', part.topic, params.authorityPosition)) {
+              if (row.authority.isSealed('bind', part.topic, row.authorityPosition)) {
                 throw new ProgramRejectedError(`UPGRADE_SEALED:${part.topic}`)
               }
               // The fact names the program: one this engine does not run is refused alike everywhere
@@ -1429,16 +1440,10 @@ export class DomainFoldEngine {
               const migrated = nextProgram.migrate
                 ? await nextProgram.migrate(cloneTopicState(prevState), part.migrationInput, ctx)
                 : prevState
-              if (hasPathSeals) {
-                const sealCheck = checkPathSeals(part.topic, prevState, migrated, this.#pathSeals)
-                if (!sealCheck.ok) throw new ProgramRejectedError(sealCheck.reason)
-              }
               if (nextProgram.verify && !(await nextProgram.verify(cloneTopicState(prevState), migrated, ctx))) {
                 throw new ProgramRejectedError(`UPGRADE_POSTCONDITION_FAILED:${part.topic}`)
               }
               stagedBindings.set(part.topic, part.newProgramHash)
-              const whole = slotDeltas.get(part.topic)
-              if (whole !== undefined) whole.full = true
               stagedState.set(part.topic, migrated)
               outcome = {
                 factId,
@@ -1459,15 +1464,11 @@ export class DomainFoldEngine {
               // The log bound the topic to this program: a device that does not have it cannot decide
               if (!prog) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${part.topic}@${progHash ?? 'unbound'}` })
               meter.charge('jsTicks', 5)
-              const { res, next } = await reduceStaged(prog, part.topic, prevState, part.command, part.input, ctx)
-              if (hasPathSeals) {
-                const sealCheck = checkPathSeals(part.topic, prevState, next, this.#pathSeals)
-                if (!sealCheck.ok) throw new ProgramRejectedError(sealCheck.reason)
-              }
+              const { res, next, commit } = await reduceStaged(prog, part.topic, prevState, part.command, part.input, ctx)
               if (prog.verify && !(await prog.verify(cloneTopicState(prevState), next, ctx))) {
                 throw new ProgramRejectedError(`POSTCONDITION_FAILED:${part.topic}`)
               }
-              stagedState.set(part.topic, next)
+              commit()
               // Derived applies (docs/PARALLEL_FOLDS.md): the writes this part staged for other topics
               // of the domain, applied right after it by their own programs, as its author, on its
               // meter. They are part of this part: its outcome covers them, and one refused refuses it.
@@ -1476,10 +1477,10 @@ export class DomainFoldEngine {
               const applyUpdates = [...ctx.updates]
               for (const target of applies) {
                 if (!this.topics.has(target) && !stagedDynamicTopics.has(target)) throw new ProgramRejectedError(`UNKNOWN_TOPIC_IN_DOMAIN:${target}`)
-                const targetStanding = params.authority.guest?.(standingOf, target, params.authorityPosition, effectiveTimeMs)
+                const targetStanding = row.authority.guest?.(standingOf, target, row.authorityPosition, effectiveTimeMs)
                 const targetJoins = targetStanding?.joins
                 const targetGuest = targetJoins !== undefined ? undefined : targetStanding
-                if (targetJoins === undefined && targetGuest === undefined && !params.authority.can(authorHex, 'write', target, params.authorityPosition)) {
+                if (targetJoins === undefined && targetGuest === undefined && !row.authority.can(authorHex, 'write', target, row.authorityPosition)) {
                   throw new ProgramRejectedError(`UNAUTHORIZED_WRITE:${target}`)
                 }
                 const targetSince = stagedBindings.has(target) ? undefined : this.#boundSince.get(target)
@@ -1487,12 +1488,12 @@ export class DomainFoldEngine {
                 const targetHash = getStagedBinding(target)
                 const targetProg = targetHash ? this.#programs.get(targetHash) : undefined
                 if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
-                // A refusal reads the target too: a trial's commit checks it
-                trial?.reads.add(target)
+                // A refusal reads the target too
+                note(target)
                 const before = getStagedState(target)
                 const applyInput = { command: 'applyFrom', arguments: { topic: part.topic } }
                 applyUpdates.push({ topic: target, command: 'applyFrom', input: applyInput })
-                const targetAccount = targetStanding !== undefined ? (targetStanding.account ?? undefined) : params.authority.account?.(authorHex, params.authorityPosition)
+                const targetAccount = targetStanding !== undefined ? (targetStanding.account ?? undefined) : row.authority.account?.(authorHex, row.authorityPosition)
                 const applyCtx: DomainFoldContext = {
                   author: ctx.author,
                   authorHex: ctx.authorHex,
@@ -1507,10 +1508,9 @@ export class DomainFoldEngine {
                   domain: ctx.domain,
                   label: ctx.label,
                   topic: target,
-                  settled: ctx.settled,
                   meter,
                   authorityGrants: () => {
-                    const table = params.authority.grants?.(params.authorityPosition)
+                    const table = row.authority.grants?.(row.authorityPosition)
                     return targetJoins === undefined || targetJoins.words.length === 0 ? table : { ...(table ?? {}), [authorHex]: targetJoins.words }
                   },
                   foldHeads: () => ctx.foldHeads(),
@@ -1520,20 +1520,17 @@ export class DomainFoldEngine {
                   ...(targetGuest !== undefined ? { guest: targetGuest } : {}),
                   ...(targetAccount !== undefined ? { account: targetAccount } : {}),
                   readTopic: topic => ctx.readTopic(topic),
+                  beforeWork,
                   importLocalView: (d, v, k) => ctx.importLocalView(d, v, k),
                 }
                 meter.charge('jsTicks', 5)
-                const { res: applied, next: appliedState } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx)
+                const { res: applied, next: appliedState, commit: commitApplied } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx)
                 // An apply is final: it neither yields nor applies further
                 if (applied.continuation !== undefined || (applied.applies?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
-                if (hasPathSeals) {
-                  const sealCheck = checkPathSeals(target, before, appliedState, this.#pathSeals)
-                  if (!sealCheck.ok) throw new ProgramRejectedError(sealCheck.reason)
-                }
                 if (targetProg.verify && !(await targetProg.verify(cloneTopicState(before), appliedState, applyCtx))) {
                   throw new ProgramRejectedError(`POSTCONDITION_FAILED:${target}`)
                 }
-                stagedState.set(target, appliedState)
+                commitApplied()
               }
               outcome = {
                 factId,
@@ -1541,6 +1538,7 @@ export class DomainFoldEngine {
                 topic: part.topic,
                 status: res.continuation !== undefined ? 'yielded' : 'accepted',
                 ...(res.continuation !== undefined ? { continuation: res.continuation } : {}),
+                ...(res.result !== undefined ? { result: res.result } : {}),
                 usage: meter.snapshotUsage(),
                 totalFuel: meter.totalFuel,
               }
@@ -1572,53 +1570,34 @@ export class DomainFoldEngine {
             }
           }
 
-          statementFuelUsed += outcome.totalFuel
+          fuelUsed += outcome.totalFuel
           stagedOutcomes.push(outcome)
         }
 
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
-          const written = [...stagedState.keys()]
-          // What a later trial compares its reads with: a slots topic whose part kept the rest of its
-          // state wrote only its slots, which no part's reduce reads
-          const writeKeys = written.flatMap(t => {
-            const d = slotDeltas.get(t)
-            if (d !== undefined && !d.full) return d.base === 'keep' ? [slotKey(t)] : d.append.size > 0 ? [t, slotKey(t)] : [t]
-            return slotsOfTopic(t) !== undefined ? [t, slotKey(t)] : [t]
-          })
-          const commit = () => {
+          const written = [...new Set([...stagedState.keys(), ...kept])]
+          run.writes = [...stagedState.keys(), ...(written.length > 0 ? [...written.map(headKey), authorKey(authorPrincipalIdHex), HEADS] : [])]
+          run.commit = into => {
             // Commit all staged dynamic topics, topic states and bindings atomically
-            for (const t of stagedDynamicTopics) (this.topics as Set<string>).add(t)
-            for (const [t, nextVal] of stagedState) {
-              const d = slotDeltas.get(t)
-              if (d === undefined || d.full) {
-                this.#state.set(t, nextVal)
-                continue
-              }
-              // On the state as committed now: the same as `nextVal` serially, and after a trial
-              // the slot records of facts committed since it ran come first
-              const now = this.#state.get(t)
-              this.#state.set(t, withSlots(d.base === 'keep' ? withoutSlots(now, d.slots) : d.base.value, now, d.append, d.slots, t))
-            }
-            for (const [t, nextHash] of stagedBindings) this.#bindings.set(t, nextHash)
+            for (const t of stagedDynamicTopics) (into.topics as Set<string>).add(t)
+            for (const [t, nextVal] of stagedState) into.#state.set(t, nextVal)
+            for (const { topic, keep, record } of stagedResults) into.#results.set(topic, [...into.getTopicResults(topic), record].slice(-keep))
+            for (const [t, nextHash] of stagedBindings) into.#bindings.set(t, nextHash)
             for (const t of written) {
-              this.#lastOps.set(t, factId)
-              this.#commitment.topic(t)
+              into.#lastOps.set(t, factId)
+              into.#commitment.topic(t)
             }
-            for (const k of writeKeys) wrote?.add(k)
+            for (const k of run.writes) into.#versions.set(k, run)
             if (written.length > 0) {
-              this.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
-              this.#commitment.author(authorPrincipalIdHex)
+              into.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
+              into.#commitment.author(authorPrincipalIdHex)
             }
             if (importedId !== null) {
-              this.#imported.add(importedId)
-              this.#commitment.imported(importedId)
+              into.#imported.add(importedId)
+              into.#commitment.imported(importedId)
             }
           }
-          if (trial) {
-            trial.writes = writeKeys
-            trial.commit = commit
-          } else commit()
         }
 
         for (const rec of stagedOutcomes) {
@@ -1633,32 +1612,16 @@ export class DomainFoldEngine {
                 totalFuel: rec.totalFuel,
               }
             : rec
-          if (!trial) this.#outcomes.set(`${factId}:${finalRec.partIndex}`, finalRec)
           outcomes.push(finalRec)
         }
+        return
       } catch (err) {
-        // Nothing of this fact was committed (its parts commit together, after the last one)
-        if (err instanceof TopicPageMiss) {
-          // No part has committed. A storage miss consumes no statement
-          // fuel and never becomes a deterministic rejection.
-          try {
-            await err.page.hydrate()
-            statementFuelUsed = fuelBefore
-            outcomes.length = outcomesBefore
-            factIndex--
-            continue
-          } catch (failure) {
-            throw interruptionOf(failure, factId, { facts: factIndex, outcomes: outcomes.slice(0, outcomesBefore), statementFuelUsed: fuelBefore })
-          }
-        }
-        throw interruptionOf(err, factId, { facts: factIndex, outcomes: outcomes.slice(0, outcomesBefore), statementFuelUsed: fuelBefore })
+        // No part has committed (they commit together, after the last one): state still in storage
+        // is read in, and the fact folds again
+        if (!(err instanceof TopicPageMiss)) throw err
+        await err.page.hydrate()
       }
     }
-
-    if (!trial && !nested && params.isSettled && params.height !== undefined) {
-      this.#settledHeight = params.height
-    }
-    return { outcomes, statementFuelUsed }
   }
 
   /**
@@ -1673,125 +1636,38 @@ export class DomainFoldEngine {
    * fee policy might, in which case they are copied.
    */
   clone(): DomainFoldEngine {
+    const copy = this.#copy()
+    copy.#versions.clear()
+    for (let from: DomainFoldEngine | null = this; from !== null; from = from.#under) {
+      for (const [key, outcome] of from.#outcomes) if (!copy.#outcomes.has(key)) copy.#outcomes.set(key, outcome)
+    }
+    copy.#under = null
+    return copy
+  }
+
+  /** A copy that reads earlier outcomes from this engine: as cheap as the domain has topics and authors. */
+  #copy(): DomainFoldEngine {
     const copy = new DomainFoldEngine({
       domain: this.domain,
       label: this.label,
-      isDefaultDomain: this.isDefaultDomain,
       topics: [...this.topics],
       logId: this.logId,
       ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
       costSchedule: this.#costSchedule,
-      ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
     })
     for (const [hash, prog] of this.#programs) copy.#programs.set(hash, prog)
     for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
     for (const [topic, ms] of this.#boundSince) copy.#boundSince.set(topic, ms)
-    for (const [prefix, hash] of this.#prefixBindings) copy.#prefixBindings.set(prefix, hash)
     copy.#state = this.#state.snapshot()
     copy.#commitment = this.#commitment.clone()
-    for (const [key, outcome] of this.#outcomes) copy.#outcomes.set(key, outcome)
+    copy.#under = this
+    copy.#missing = this.#missing
+    copy.#keeps = this.#keeps
+    for (const [topic, results] of this.#results) copy.#results.set(topic, results)
+    for (const [key, run] of this.#versions) copy.#versions.set(key, run)
     for (const [topic, factId] of this.#lastOps) copy.#lastOps.set(topic, factId)
     for (const [author, head] of this.#authorLastOps) copy.#authorLastOps.set(author, head)
     for (const id of this.#imported) copy.#imported.add(id)
-    copy.#pathSeals.push(...this.#pathSeals)
-    copy.#settledHeight = this.#settledHeight
     return copy
   }
-
-  fork(options: {
-    readonly parentLogId: string
-    readonly scope: ForkScope
-    readonly lifetime: ForkLifetime
-    readonly baseCut: ForkBaseCut
-    readonly following: 'none' | 'all' | { readonly domain: string }
-  }): { readonly engine: DomainFoldEngine; readonly descriptor: ForkDescriptor } {
-    const selectedTopics =
-      typeof options.scope === 'object' && 'topic' in options.scope
-        ? [options.scope.topic]
-        : [...this.topics]
-    const child = new DomainFoldEngine({
-      domain: this.domain,
-      label: this.label,
-      isDefaultDomain: this.isDefaultDomain,
-      topics: selectedTopics,
-      logId: this.logId,
-      ...(this.familyRootLogId !== undefined ? { familyRootLogId: this.familyRootLogId } : {}),
-      costSchedule: this.#costSchedule,
-      ...(this.#verificationMaxFuel !== undefined ? { verificationMaxFuel: this.#verificationMaxFuel } : {}),
-    })
-    for (const [, prog] of this.#programs.entries()) child.registerProgram(prog)
-    if (!(typeof options.scope === 'object' && 'topic' in options.scope)) {
-      for (const [prefix, hash] of this.#prefixBindings) child.bindPrefix(prefix, hash)
-    }
-    for (const t of selectedTopics) {
-      const b = this.#bindings.get(t)
-      if (b !== undefined) child.bindInitial(t, b, this.#state.raw(t))
-      const lastOp = this.#lastOps.get(t)
-      if (lastOp !== undefined) child.#lastOps.set(t, lastOp)
-    }
-    for (const [author, head] of this.#authorLastOps) child.#authorLastOps.set(author, head)
-    for (const id of this.#imported) child.#imported.add(id)
-    for (const s of this.#pathSeals) {
-      if (selectedTopics.includes(s.topic)) child.addPathSeal(s)
-    }
-    return {
-      engine: child,
-      descriptor: {
-        scope: options.scope,
-        lifetime: options.lifetime,
-        baseCut: options.baseCut,
-        parentLogId: options.parentLogId,
-        parentHeight: this.#settledHeight,
-        provisional: options.baseCut === 'local',
-        following: options.following,
-        stateRoot: child.computeStateRoot(),
-      },
-    }
-  }
-}
-
-export interface ThreeWayMergeConflict<Row> {
-  readonly key: string
-  readonly base: Row | undefined
-  readonly ours: Row | undefined
-  readonly theirs: Row | undefined
-}
-
-/**
- * Dolt-style 3-way row state merge over keyed/prolly-indexed tables (§8.5).
- * Non-conflicting edits on disjoint keys or identical edits merge automatically;
- * divergent edits on the same key are surfaced cleanly as conflicts.
- */
-export function threeWayRowMerge<Row>(
-  base: ReadonlyMap<string, Row>,
-  ours: ReadonlyMap<string, Row>,
-  theirs: ReadonlyMap<string, Row>,
-): {
-  readonly merged: ReadonlyMap<string, Row>
-  readonly conflicts: readonly ThreeWayMergeConflict<Row>[]
-} {
-  const allKeys = new Set<string>([...base.keys(), ...ours.keys(), ...theirs.keys()])
-  const merged = new Map<string, Row>()
-  const conflicts: ThreeWayMergeConflict<Row>[] = []
-
-  for (const key of [...allKeys].sort()) {
-    const b = base.get(key)
-    const o = ours.get(key)
-    const t = theirs.get(key)
-    const oChanged = !canonicalEqual(b, o)
-    const tChanged = !canonicalEqual(b, t)
-    if (!oChanged && !tChanged) {
-      if (b !== undefined) merged.set(key, b)
-    } else if (oChanged && !tChanged) {
-      if (o !== undefined) merged.set(key, o)
-    } else if (!oChanged && tChanged) {
-      if (t !== undefined) merged.set(key, t)
-    } else if (canonicalEqual(o, t)) {
-      if (o !== undefined) merged.set(key, o)
-    } else {
-      conflicts.push({ key, base: b, ours: o, theirs: t })
-    }
-  }
-
-  return { merged, conflicts }
 }

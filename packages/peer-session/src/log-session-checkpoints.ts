@@ -88,7 +88,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if (!session.settledEngines.has(domain)) await session.rebuildDomainEngine(domain)
       const engine = session.settledEngines.get(domain)?.engine
       if (engine === undefined) continue
-      for (const hash of [...engine.topicPrograms().values(), ...engine.listPrefixBindings().values()]) {
+      for (const hash of engine.topicPrograms().values()) {
         const key = `${domain}\0${hash}`
         if (atCut.has(key) || kept.has(key)) continue
         const binding = view.bindingOfProgram(domain, hash)
@@ -102,7 +102,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       domain: AUTHORITY_DOMAIN,
       throughMs,
       entryCount,
-      state: { topics: [], prefixBindings: [], lastOps: [], authorLastOps: [] },
+      state: { topics: [], lastOps: [], authorLastOps: [] },
       nodes: [],
       withdrawn: at.registers.withdrawn.size,
       ...(anchorHeads.length > 0 ? { anchorHeads } : {}),
@@ -135,8 +135,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       if (isPublic && cas !== undefined) {
         // Segment large/cold public topics into independent CAS nodes so checkpoint headers stay
         // compact and cold readers never download historical topics they do not query.
-        const rawExport = base.engine.exportState(true)
-        const { settledHeight: _kernelHeight, ...rest } = rawExport
+        const rest = base.engine.exportState(true)
         const packedTopics: [string, string | null, unknown][] = []
         const pages: Record<string, CheckpointTopicPage> = {}
         for (const [topic, binding, rawValue] of rest.topics) {
@@ -166,8 +165,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         if (Object.keys(pages).length > 0) topicPages = pages
       } else {
         await base.engine.hydrateTopics()
-        const { settledHeight: _kernelHeight, ...exported } = base.engine.exportState()
-        state = exported
+        state = base.engine.exportState()
       }
       // A public checkpoint carries its domain's working set too: the modules, imports and
       // configuration its bindings name at the cut, so a reader runs the domain from the bundle alone
@@ -222,6 +220,7 @@ async function contentClosure(session: LogSessionCheckpointsAccess, state: LogCh
     else if (v !== null && typeof v === 'object') for (const x of Object.values(v as Record<string, unknown>)) scan(x)
   }
   for (const [, , value] of state.topics) scan(value)
+  scan(state.results)
   const out: TransferredCasNode[] = []
   if (isPublic) {
     let inlineBytes = 0

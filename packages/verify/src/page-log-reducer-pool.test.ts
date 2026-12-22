@@ -286,7 +286,7 @@ describe('reducer pool overhead and workers on demand', () => {
         const meter = new SovereignFuelMeter({ budget: 10_000_000, schedule: DEFAULT_COST_SCHEDULE })
         const ctx = {
           label: 'public', domain: 'app', topic: 'counter', settled: true, meter,
-          readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
+          beforeWork: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
           authorityGrants: () => undefined, foldHeads: () => undefined, importLocalView: () => undefined,
           intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `op${i}`,
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [],

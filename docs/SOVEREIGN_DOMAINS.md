@@ -438,7 +438,7 @@ application domain's signer sets come from the authority domain's final cut:
     proposal (every held fact not yet decided) and, separately, all held facts. Decisions cover only
     the proposal, and a decision once made is kept. Cut blocking uses all held facts, decided ones
     included. The runtime uses the same rule;
-  - `start` (`null`, or a checkpoint/v3 decision record) and `end: { verifierStateRoot }`, so
+  - `start` (`null`, or a checkpoint/v4 decision record) and `end: { verifierStateRoot }`, so
     certificates chain;
   - `decided: { accepted, refused, count }`, each a hash-keyed prolly set of fact ids, so one id's
     inclusion or absence is provable on its own.
@@ -474,7 +474,7 @@ application domain's signer sets come from the authority domain's final cut:
   `verifyFinalityCertificate(cert, cas)` live in `packages/peer-session/src/finality-certificate.ts`.
   Replay observations (docs/VERIFIABLE_SHARING.md, Tier R) carry this certificate to say "complete
   through cut".
-- **Checkpoints (`chronolog-checkpoint/v3`).** In addition to the state, the header records:
+- **Checkpoints (`chronolog-checkpoint/v4`).** In addition to the state, the header records:
   - the decision record at the checkpoint: the cut or height, plus segment refs and verifier state
     roots;
   - for `settled-sequence`, the settled order commitment through `H`.
@@ -522,7 +522,7 @@ stay opt-in.
 | --- | --- | --- |
 | u64 weighted anchors (`log-anchors.ts`) | the weighting logic fits; the TypeScript policy shape does not | landed in `anchor-quorum` itself (one verifier, not a second): a policy key may be `{ key, weight }`, and every quorum counts weight ([FINALITY.md](FINALITY.md#weighted-signers)) |
 | `DomainReadEvidence`, `evidenceForDomain`, removal of `revision.basis` | fits; the owner's API mandate | kept; read evidence reads the per-domain decision record (§3) |
-| `chronolog-checkpoint/v3` header fields | fits | kept; the decision record added (§8) |
+| `chronolog-checkpoint/v4` header fields | fits | kept; the decision record added (§8) |
 | forbidFloats, proof-cert/v2, nanoda and `crl.rs` | independent | reviewed and committed separately; nanoda rebuilt with `build-lean-checker.mjs` |
 | protocols/ deletion | conflicts with keeping Malachite and Raft | protocols/ restored in full |
 

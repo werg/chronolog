@@ -387,7 +387,7 @@ export class LogAuthorityView {
 
   /**
    * A binding of `domain` that named program `programHash` at any time this view folded, newest
-   * first: a template's instance (`proc-tree/<pid>`) or a prefix-bound topic keeps the program it
+   * first: a template's instance (`proc-tree/<pid>`) keeps the program it
    * was created with after its template is bound again, so a state restored from a checkpoint or a
    * kept fold names programs the bindings at its cut no longer do.
    */

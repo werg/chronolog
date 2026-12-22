@@ -2,7 +2,7 @@ import { SessionError } from './operation-error.js'
 import { queryTopics } from './log-programs.js'
 import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
-import type { FoldScratch, ForeignImportCut, ForkBase } from './log-session-types.js'
+import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
 import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
@@ -18,8 +18,7 @@ import {
   encodeKernelCbor,
   encodeSignedFact,
   signFact,
-  type ApplyBatchParams,
-  type ApplyBatchResult,
+  type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
   type DerivationRecord,
@@ -82,9 +81,9 @@ export interface LogSessionBranchesAccess {
   /** Writes this device prepares that an abort may stop, by fact id. */
   readonly abortable: Map<string, AbortSignal>
   suppressPendingAttestations: number
-  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
-  makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
-  readonly latestForeignCut: Map<string, ForeignImportCut>
+  fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
+  foldRows(engine: DomainFoldEngine, domain: string, rows: readonly { readonly id: string; readonly fact: SignedFact; readonly t: number }[]): Promise<readonly CommandOutcomeRecord[]>
+  makeAuthorityOracle(): AuthorityOracle
   ensureDerivations(): Promise<void>
   readonly deriveOptions: NonNullable<LogSessionOptions['modules']>['derive']
   readonly derivations: DerivationModule | null
@@ -94,7 +93,6 @@ export interface LogSessionBranchesAccess {
     readonly links?: false
     readonly closure?: false | 'adaptive'
   }): Promise<number>
-  readonly openCandidate: LogSession['openCandidate']
   /** The latest derivation answer the session learned for a descriptor (`cas:sha256-…`). */
   latestAnswer(fn: string): DerivationAnswer | undefined
   readonly programs: Map<string, DomainProgram>
@@ -104,7 +102,6 @@ export interface LogSessionBranchesAccess {
   /** The domain's final cut (null: nothing final). */
   finalThroughMs(domain: string): number | null
   readonly settledHistory: Map<string, SettledCommandRecord[]>
-  readonly replaySettledPrefix: LogSession['replaySettledPrefix']
   /** The facts the live fold holds beyond the final prefix, in authored order. */
   provisionalFacts(domain: string): readonly SignedFact[]
   /** Every fact of the domain this device holds, by id. */
@@ -175,16 +172,14 @@ async function foldIsolated(
   if (signal) session.abortable.set(factId, signal)
   if (!scratch) session.suppressPendingAttestations++
   try {
-    const { outcomes } = await session.fold(engine, {
-      facts: [fact], authorityPosition: Number.MAX_SAFE_INTEGER,
-      authority: policy.authority, statementTimeMs: nowMs, isSettled: false,
-    }, undefined, scratch)
+    const outcomes = await session.fold(engine, [{ fact, authorityPosition: Number.MAX_SAFE_INTEGER, authority: policy.authority, timeMs: nowMs }], undefined, scratch)
     signal?.throwIfAborted()
     if (use === 'simulate' && key !== null && nonces && outcomes.length) {
       nonces.set(key, nonce)
       if (nonces.size > 64) nonces.delete(nonces.keys().next().value!)
     }
-    return { factId, outcomes, key }
+    // Each with what its command answered (`CommandOutcomeRecord.result`)
+    return { factId, outcomes: outcomes.map(o => engine.getOutcome(o.factId, o.partIndex) ?? o), key }
   } catch (error) {
     signal?.throwIfAborted()
     throw error
@@ -201,12 +196,13 @@ async function foldIsolated(
  * same engine and programs as the log; nothing is stored, sent or shown to the live engine. The
  * base stays as it was when the candidate opened, whatever the log does meanwhile.
  */
-export async function openCandidate(session: LogSessionBranchesAccess, domain: string, options: { readonly programs?: Readonly<Record<string, CandidateProgram>> } = {}): Promise<DomainCandidate> {
+export async function openCandidate(session: LogSessionBranchesAccess, domain: string, options: { readonly programs?: Readonly<Record<string, CandidateProgram>>; readonly trial?: boolean } = {}): Promise<DomainCandidate> {
   const spec = session.domainSpecs.get(domain)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   // The candidate starts from the live engine with the log's current bindings
-  await session.syncBindings(session.engines.get(domain)!, domain, Number.MAX_SAFE_INTEGER)
-  const base = session.engines.get(domain)!.clone()
+  const live = session.engines.get(domain)!
+  const base = options.trial === true ? live.trial() : live.ahead.clone()
+  await session.syncBindings(base, domain, Number.MAX_SAFE_INTEGER)
   // Topics the caller runs under another program in this candidate only (their state as it is)
   const overrides = Object.entries(options.programs ?? {})
   for (const [topic, p] of overrides) {
@@ -240,7 +236,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
         guest ? { ...options, target: { kind: 'log', logId: session.logId } } : options, {
           use: 'simulate', wire: true,
           nonces: options.commandId === undefined || overrides.length ? null : session.simulatedNonces,
-          authority: session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries())),
+          authority: session.makeAuthorityOracle(),
         })
       return { ...view(engine), factId, outcomes }
     },
@@ -260,7 +256,7 @@ export interface SessionOpenBranchOptions {
   readonly base?: DomainFoldEngine
 }
 const OPEN_BRANCH_OPTIONS = optionKeys<SessionOpenBranchOptions>()(['scratchpad', 'casPrefix', 'guestElevate', 'isolateCas', 'base'])
-const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['scope', 'lifetime', 'baseCut', 'following', 'forkMode', 'at', 'domain', 'cleanForkSql'])
+const FORK_OPTIONS = optionKeys<SessionForkOptions>()(['lifetime', 'forkMode', 'at', 'domain', 'cleanForkSql'])
 const CLEAN_FORK_SQL_OPTIONS = optionKeys<NonNullable<SessionForkOptions['cleanForkSql']>>()(['driver', 'cas', 'sourceDbRoot', 'permittedTables', 'permittedContentRefs'])
 
 /**
@@ -340,12 +336,11 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     abort.signal.throwIfAborted()
     if (options.base === undefined) await session.flushDeferredFolds(domain)
     // A branch from a past moment resets to that moment, never to the log as it is now
-    const live = options.base ?? session.engines.get(domain)!
+    const clone = (options.base ?? session.engines.get(domain)!.ahead).clone()
     if (overlayPrograms === null) {
-      await session.syncBindings(live, domain, Number.MAX_SAFE_INTEGER)
-      return live.clone()
+      await session.syncBindings(clone, domain, Number.MAX_SAFE_INTEGER)
+      return clone
     }
-    const clone = live.clone()
     const bindingsAtCut = session.authorityView?.bindings(Number.MAX_SAFE_INTEGER)
     const explicitTopics = bindingsAtCut ? new Set(bindingsAtCut.keys()) : undefined
     for (const binding of bindingsAtCut?.values() ?? []) {
@@ -394,15 +389,15 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     use: 'simulate' | 'apply',
   ) => {
     if (!parts.length) throw new SessionError('BRANCH_EMPTY')
-    const base = session.makeAuthorityOracle(Object.fromEntries(session.latestForeignCut.entries()))
+    const base = session.makeAuthorityOracle()
     const authority: AuthorityOracle = !guestElevate ? base : {
       ...base,
       // Local writes are admitted as guests without granting any ctx.can capability. Existing
-      // membership and role checks, path seals and program policy still apply. Include
-      // instance-template children (e.g. proc-tree/<pid>) and prefix-bound dynamic topics so
+      // membership and role checks and program policy still apply. Include
+      // instance-template children (e.g. proc-tree/<pid>) so
       // private persisted branches can spawn processes on read-only logs.
       guest: (request, topic, position, timeMs) => base.guest?.(request, topic, position, timeMs) ??
-        (engine.getBinding(topic) !== undefined || engine.instanceTemplate(topic) !== undefined || engine.resolvePrefixBinding(topic) !== undefined
+        (engine.getBinding(topic) !== undefined || engine.instanceTemplate(topic) !== undefined
           ? { account: base.account?.(session.identity.publicKeyHex, position) ?? null }
           : undefined),
     }
@@ -497,9 +492,6 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       for (const [, programHash] of state.topics) {
         if (programHash !== null && !engine.hasProgram(programHash)) return false
       }
-      for (const [, programHash] of state.prefixBindings) {
-        if (!engine.hasProgram(programHash)) return false
-      }
       lastSimulation = null
       engine.importState(state)
       return true
@@ -580,55 +572,17 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
  * state after it.
  */
 export async function simulateCommand(session: LogSessionBranchesAccess, params: CandidateSimulationOptions & {
+  /** Reject (`fact-unfinished`) rather than answer where the command rests on a fact not folded yet. */
+  readonly trial?: boolean
   readonly domain: string
   readonly parts: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
 }): Promise<{ readonly outcomes: readonly CommandOutcomeRecord[]; readonly topicStates: Readonly<Record<string, unknown>> }> {
-  const { domain, parts, ...options } = params
-  const candidate = await session.openCandidate(domain)
+  const { domain, parts, trial, ...options } = params
+  const candidate = await openCandidate(session, domain, { trial: trial === true })
   const run = await candidate.simulate(parts, options)
   const topicStates: Record<string, unknown> = {}
   for (const topic of new Set(params.parts.map(p => p.topic))) topicStates[topic] = run.topicState(topic)
   return { outcomes: run.outcomes, topicStates }
-}
-
-/** Replay the final fold through an author-time cut, looking up authority and foreign roots at each fact's author time. */
-export async function replaySettledPrefix(session: LogSessionBranchesAccess,
-  domain: string,
-  throughMs?: number,
-): Promise<{
-  readonly outcomes: readonly CommandOutcomeRecord[]
-  readonly stateRoot: string
-  readonly topicStates: Readonly<Record<string, unknown>>
-}> {
-  const base = session.checkpointBaseOf(domain)
-  if (base && throughMs !== undefined && throughMs < base.throughMs) throw new Error('LOG_HISTORY_NOT_HELD: requested time precedes checkpoint')
-  const engine = await session.baseEngine(domain)
-
-  const allOutcomes: CommandOutcomeRecord[] = []
-  const settled = session.settledHistory.get(domain) ?? []
-  for (const rec of settled) {
-    const at = rec.fact.authorTime ?? 0
-    if (throughMs !== undefined && at > throughMs) continue
-    await session.syncBindings(engine, domain, at)
-    const { outcomes } = await session.fold(engine, {
-      facts: [rec.fact],
-      authorityPosition: at,
-      authority: session.makeAuthorityOracle(session.authorityView?.atTime(at).registers.imports ? Object.fromEntries(session.authorityView.atTime(at).registers.imports) : undefined),
-      statementTimeMs: at,
-      isSettled: true,
-    })
-    allOutcomes.push(...outcomes)
-  }
-
-  const topicStates: Record<string, unknown> = {}
-  for (const t of engine.topics) {
-    topicStates[t] = engine.getTopicState(t)
-  }
-  return {
-    outcomes: allOutcomes,
-    stateRoot: engine.computeStateRoot(),
-    topicStates,
-  }
 }
 
 /** sha256 over a fork base's tail fact ids, in authored order (`ForkBase.tailDigest`). */
@@ -688,16 +642,9 @@ export async function foldForkBase(session: LogSessionBranchesAccess, base: Fork
     if (checkpoint && base.finalThroughMs < checkpoint.throughMs) throw new Error('FORK_BASE_NOT_HELD')
   }
   const engine = await session.baseEngine(domain)
-  const fold = async (fact: SignedFact, settled: boolean): Promise<void> => {
-    const at = fact.authorTime ?? 0
-    await session.syncBindings(engine, domain, at)
-    const imports = session.authorityView?.atTime(at).registers.imports
-    await session.fold(engine, { facts: [fact], authorityPosition: at, authority: session.makeAuthorityOracle(imports ? Object.fromEntries(imports) : undefined), statementTimeMs: at, isSettled: settled })
-  }
-  if (base.finalThroughMs !== null) {
-    for (const rec of session.settledHistory.get(domain) ?? []) if ((rec.fact.authorTime ?? 0) <= base.finalThroughMs) await fold(rec.fact, true)
-  }
-  for (const fact of tail) await fold(fact, false)
+  const through = base.finalThroughMs
+  const covered = through === null ? [] : (session.settledHistory.get(domain) ?? []).map(r => r.fact).filter(f => (f.authorTime ?? 0) <= through)
+  await session.foldRows(engine, domain, [...covered, ...tail].map(fact => ({ id: computeFactId(fact), fact, t: fact.authorTime ?? 0 })))
   await session.syncBindings(engine, domain, Number.MAX_SAFE_INTEGER)
   return engine
 }
@@ -707,7 +654,7 @@ export function forkStateDigest(state: unknown): string {
   return bytesToHex(sha256Sync(encodeKernelCbor(state ?? null)))
 }
 
-// --- Unified Fork Primitive (§8.4): `local` in-memory cut AND `current` child logs (full-history / clean-fork) ---
+/** Fork a domain (§8.4): in memory, or as a log of its own (full-history / clean-fork). */
 export async function fork(session: LogSessionBranchesAccess, options: SessionForkOptions): Promise<SessionForkResult> {
   assertKnownOptions(options, FORK_OPTIONS, 'LogSession.fork')
   assertKnownOptions(options.cleanForkSql, CLEAN_FORK_SQL_OPTIONS, 'LogSession.fork cleanForkSql')
@@ -715,21 +662,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const spec = session.domainSpecs.get(domainName)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domainName}`)
 
-  // 1. Exact local provisional cut (offline `simulate` / `forkSql`, works with zero host or no contract!)
-  if (options.baseCut === 'local') {
-    const currentEngine = session.engines.get(domainName)!
-    const { engine, descriptor } = currentEngine.fork({
-      parentLogId: session.logId,
-      scope: options.scope,
-      lifetime: options.lifetime,
-      baseCut: 'local',
-      following: options.following,
-    })
-    const {parentHeight:_parentHeight, ...rest} = descriptor
-    return {engine,descriptor:{...rest,parentThroughMs:session.finalThroughMs(domainName) ?? 0}}
-  }
-
-  // 2. A child log from this device's current view (`full-history` O(1) inherited-epoch OR
+  // From this device's current view (`full-history` O(1) inherited-epoch OR
   // `clean-fork` disclosure-scoped reconstruction). Its base is named (`ForkBase`): the final prefix
   // and the tail this fold holds beyond it, so every participant replays the same base. Never the
   // final cut alone, which trails what the creator sees by the settlement window (or forever).
@@ -823,13 +756,10 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   }
 
   const descriptor: SessionForkResult['descriptor'] = {
-    scope: options.scope,
     lifetime: options.lifetime,
-    baseCut: 'current',
     parentLogId: session.logId,
     parentThroughMs,
     provisional: base.tailCount > 0,
-    following: options.following,
     stateRoot: sharedStateRoot,
   }
 

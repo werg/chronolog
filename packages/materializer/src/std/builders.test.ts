@@ -30,7 +30,7 @@ async function builders(grants: Readonly<Record<string, readonly string[]>>) {
       })
       if (!result.ok) throw new Error(`${result.code}: ${result.detail ?? ''}`)
       const outcome = result.value as ReducerOutcome
-      if (outcome.ok) state = outcome.state
+      if (outcome.ok && outcome.keep !== true) state = outcome.state
       return outcome
     },
   }

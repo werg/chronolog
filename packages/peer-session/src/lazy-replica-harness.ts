@@ -58,7 +58,7 @@ export function digestReplica(app: LogApplicationSession, factIds: Readonly<Reco
   const outcomes: Record<string, string> = {}
   for (const spec of session.domains) {
     const engine = session.getEngine(spec.domain)
-    const { settledHeight: _height, ...state } = engine.exportState()
+    const state = engine.exportState()
     domains[spec.domain] = canonicalJson(JSON.parse(JSON.stringify(state)) as JsonValue)
     for (const factId of factIds[spec.domain] ?? []) {
       const parts: unknown[] = []

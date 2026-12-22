@@ -3,7 +3,16 @@ import type { DomainLogGenesis } from './log-session.js'
 import type { LogOperation, LogSimulation, LogSubmission } from './log-application.js'
 
 export type LogBranchUpdate = LogSubmission['updates'][number]
-export type LogBranchOutcome = LogSimulation['outcomes'][number]
+/** What one update of a simulated or branch write came to. */
+export interface LogBranchOutcome {
+  readonly topic: string
+  readonly command: string | null
+  readonly outcome: 'accepted' | 'rejected'
+  readonly reason: string | null
+  readonly fuel: number
+  /** What the command returned as its `result`, while its topic keeps it. */
+  readonly result?: unknown
+}
 
 /** One submission accepted on a branch and not yet published back onto the parent log. */
 export interface LogBranchEntry {
@@ -200,6 +209,7 @@ export function mapBranchOutcomes(
     outcome: o.status === 'accepted' ? 'accepted' : 'rejected',
     reason: o.status === 'accepted' ? null : (o.reason ?? o.status),
     fuel: o.totalFuel,
+    ...(o.result !== undefined ? { result: o.result } : {}),
   }))
 }
 

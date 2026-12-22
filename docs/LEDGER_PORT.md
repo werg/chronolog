@@ -39,7 +39,7 @@ The kernel and prolly files it touches are unchanged on main, so it applies clea
 | `principalIdSync` / `principalIdHexSync` | port | |
 | `ProllyMissingNodeError` (typed, `kind: node \| value`) | port | Replaces string throws. The fold maps it to `FoldInterruptedError` `missing-content`. |
 | Typed CBOR `['cas', bstr(32)]` links in `prollyValueLinks` | port | Needs a test that a non-canonical blob keeps its ASCII links and that a typed link reaches GC and export closure. |
-| `DomainHeader`, `computeDomainStateRoot` | port | It becomes the checkpoint's state commitment (see PR-A3). |
+| `DomainHeader`, `computeDomainStateRoot` | dropped | Checkpoints commit the engine's own state root. |
 | Principal-keyed author register | redesign | Upstream keeps two registers for one fact: the raw-key `authorLastOps` and a new principal-keyed map. Main keeps one. The register is keyed by `principalId`, and `ctx.authorLastOpId(key)` and SQL `chronolog_author_last_op(key)` hash the key they are asked about. Checkpoint `state.authorLastOps` rows shrink from 3904 to 64 hex characters. |
 | `ProllyHeadHydrator` and the hydrate-and-interrupt retry loop | defer | Nothing on main or on the branch opens a fold with persistent heads. Shipping it would add a second register mode with no caller. It lands with the first session that keeps heads in prolly. |
 
@@ -79,7 +79,7 @@ The upstream v3 header carries notary fields (`notaryClaim`, `authorityThroughMs
   decoding checks that re-encoding gives the same bytes.
 - `validateCheckpointHeader` runs strictly on decode and on reopen: sorted, duplicate-free
   registers, digest shapes, and no unknown fields.
-- The header commits `domainStateRoot` (`DomainHeader`) and both frontier hashes, so a reader with
+- The header commits `domainStateRoot` and both frontier hashes, so a reader with
   an empty tail can still name what it holds.
 - A stored base is verified again on reopen (claim, claimer's role at the cut, frontiers). Main
   trusts the device store's copy.
@@ -231,7 +231,7 @@ deleted. Where it does not, the piece is ported onto page-log facts.
 | Module | Classification |
 | --- | --- |
 | `authority/src/settlement.ts` (`chronolog-input-settlement/v1`), `protocol/src/partition.ts`, `authority/admission.ts` settlement use | Deleted with `SettlementAdmission` in CR-1. Anchor policies replace it. |
-| Kernel settlement-statement codec (`codec.ts`) | Deleted in CR-1. `CrossLogLink.statementHash` stays, because page-log family imports use it. |
+| Kernel settlement-statement codec (`codec.ts`) | Deleted in CR-1. |
 | `chronolog-device-checkpoint-v2` (`checkpoint*.ts`) | Kept for now. It is an encrypted backup of any device `BytesStore`, and `device.ts` uses its retirement key. It is not tied to v2 sessions. Renaming the format is left to the cleanup. |
 | `http-sync*.ts` | Deleted in CR-1. Page logs sync through the log service and peer facts. |
 | `@chronolog/signals` (`SignalChannel`) | Deleted in CR-1 (879019a0). Page logs use `log-signals.ts`. |

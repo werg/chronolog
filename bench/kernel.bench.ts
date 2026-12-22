@@ -767,20 +767,12 @@ async function benchBootCatchupAndNegentropy() {
     logId: genesis.logId,
     domain: 'app',
     label: 'public',
-    isDefaultDomain: true,
     topics: ['counter'],
-    costSchedule: { ...DEFAULT_COST_SCHEDULE, perStatementMaxFuel: 1_000_000_000 },
+    costSchedule: { ...DEFAULT_COST_SCHEDULE, perFactMaxFuel: 1_000_000_000 },
   })
   cpEngine.registerProgram(counterProg)
   cpEngine.bindInitial('counter', counterProg.hash, CHECKPOINT_AT)
-  await cpEngine.applyBatch({
-    facts: all10kFacts.slice(CHECKPOINT_AT),
-    authorityPosition: CHECKPOINT_AT,
-    authority: oracle,
-    statementTimeMs: 1_700_000_010_000,
-    isSettled: true,
-    height: TOTAL_FACTS,
-  })
+  await cpEngine.fold(all10kFacts.slice(CHECKPOINT_AT).map(fact => ({ fact, authority: oracle, authorityPosition: CHECKPOINT_AT, timeMs: 1_700_000_010_000 })))
   const catchup1kBehindCpMs = performance.now() - tCpCatchup0
   assert(cpEngine.getTopicState('counter') === TOTAL_FACTS, 'checkpoint catch-up state mismatch')
 
@@ -790,20 +782,12 @@ async function benchBootCatchupAndNegentropy() {
     logId: genesis.logId,
     domain: 'app',
     label: 'public',
-    isDefaultDomain: true,
     topics: ['counter'],
-    costSchedule: { ...DEFAULT_COST_SCHEDULE, perStatementMaxFuel: 1_000_000_000 },
+    costSchedule: { ...DEFAULT_COST_SCHEDULE, perFactMaxFuel: 1_000_000_000 },
   })
   fullEngine.registerProgram(counterProg)
   fullEngine.bindInitial('counter', counterProg.hash, 0)
-  await fullEngine.applyBatch({
-    facts: all10kFacts,
-    authorityPosition: 0,
-    authority: oracle,
-    statementTimeMs: 1_700_000_010_000,
-    isSettled: true,
-    height: TOTAL_FACTS,
-  })
+  await fullEngine.fold(all10kFacts.map(fact => ({ fact, authority: oracle, authorityPosition: 0, timeMs: 1_700_000_010_000 })))
   const catchup10kFullMs = performance.now() - tFull10k0
   assert(fullEngine.getTopicState('counter') === TOTAL_FACTS, 'full 10k catch-up state mismatch')
 
@@ -918,9 +902,8 @@ async function benchFuelAndDomainFold() {
     logId,
     domain: 'default',
     label: 'public',
-    isDefaultDomain: true,
     topics: ['ledger'],
-    costSchedule: { ...DEFAULT_COST_SCHEDULE, perStatementMaxFuel: 1_000_000_000 },
+    costSchedule: { ...DEFAULT_COST_SCHEDULE, perFactMaxFuel: 1_000_000_000 },
   })
   engine.registerProgram(progV1)
   engine.registerProgram(progV2)
@@ -953,16 +936,9 @@ async function benchFuelAndDomainFold() {
   }
 
   const tOps0 = performance.now()
-  const cmdRes = await engine.applyBatch({
-    facts: cmdFacts,
-    authorityPosition: 1,
-    authority: oracle,
-    statementTimeMs: 5000,
-    isSettled: true,
-    height: 1,
-  })
+  const cmdRes = await engine.fold(cmdFacts.map(fact => ({ fact, authority: oracle, authorityPosition: 1, timeMs: 5000 })))
   const opsMs = performance.now() - tOps0
-  assert(cmdRes.outcomes.length === OP_COUNT, 'expected all ops processed')
+  assert(cmdRes.length === OP_COUNT, 'expected all ops processed')
   assert((engine.getTopicState('ledger') as { count: number }).count === OP_COUNT, 'counter mismatch')
 
   // Benchmark 500 atomic `upgrade` + `migrate` + `verify` transitions
@@ -997,16 +973,9 @@ async function benchFuelAndDomainFold() {
   }
 
   const tUp0 = performance.now()
-  const upRes = await engine.applyBatch({
-    facts: upFacts,
-    authorityPosition: 2,
-    authority: oracle,
-    statementTimeMs: 15_000,
-    isSettled: true,
-    height: 2,
-  })
+  const upRes = await engine.fold(upFacts.map(fact => ({ fact, authority: oracle, authorityPosition: 2, timeMs: 15_000 })))
   const upMs = performance.now() - tUp0
-  assert(upRes.outcomes.every(o => o.status === 'accepted'), 'atomic upgrades must all succeed')
+  assert(upRes.every(o => o.status === 'accepted'), 'atomic upgrades must all succeed')
 
   return {
     commandOps: OP_COUNT,

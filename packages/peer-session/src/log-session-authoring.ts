@@ -1,8 +1,8 @@
 import { opensWrites } from './datalog-authority.js'
 import { domainLabel } from './domain-records.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
-import type { FoldScratch, ForeignImportCut } from './log-session-types.js'
-import type { DomainFoldEngine, FoldInterruptedError } from '@chronolog/kernel'
+import type { FoldScratch } from './log-session-types.js'
+import type { DomainFoldEngine, FoldInterruptedError, PendingStep } from '@chronolog/kernel'
 import {
   computeFactId,
   computeIntentId,
@@ -12,16 +12,13 @@ import {
   encodeSignedFact,
   signFact,
   signFactBatch,
-  type ApplyBatchParams,
-  type ApplyBatchResult,
+  type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
-  type CrossLogLink,
   type EncryptedFactEnvelope,
   type FactAssumption,
   type FactTarget,
   type SignedFact,
-  type FoldInterruption,
   type FactPart,
   type UnsignedFact,
 } from '@chronolog/kernel'
@@ -30,9 +27,9 @@ import type { ModulePrograms } from './log-programs.js'
 import { declaredContent, sealedPartContent } from './log-programs.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { previewOfPart, previewPart, previewsOf, previewsOfWrites, type PreviewAttachment } from './log-previews.js'
-import type { AttestedFold, PreparedFold } from './log-session-derivations.js'
+import type { ActUntil, AttestedFold, PreparedFold } from './log-session-derivations.js'
 import { buildClaimPart } from '@chronolog/derivations'
-import { claimContext } from './log-session-derivations.js'
+import { claimContext, commandTopics } from './log-session-derivations.js'
 import { encodeLogWire } from './log-wire.js'
 import {
   type NotificationViewSpec,
@@ -79,15 +76,17 @@ export interface LogSessionAuthoringAccess {
   attestDerivations(domain: string, fact: SignedFact, nowMs: number, signal?: AbortSignal): Promise<AttestedFold>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(fact: SignedFact, timeMs?: number): void
-  /** Run the steps left pending that the domain's fold waits on (this device acts on it), folding on. */
-  actOnPending(domain: string): Promise<void>
+  /** Run the steps left pending that `until` rests on (this device acts on it), folding on. */
+  actOnPending(domain: string, until?: ActUntil): Promise<boolean>
+  /** How often the domain's fold moved on so far. */
+  foldMoves(domain: string): number
+  /** The steps each stopped fold waits for. */
+  readonly pendingSteps: ReadonlyMap<string, readonly PendingStep[]>
   readonly deferredAttestFacts: Set<string>
   readonly engines: Map<string, DomainFoldEngine>
-  readonly latestForeignCut: Map<string, ForeignImportCut>
   syncBindings(engine: DomainFoldEngine, domain: string, cutTimeMs: number): Promise<void>
-  readonly interrupted: Map<string, FoldInterruption>
-  fold(engine: DomainFoldEngine, params: ApplyBatchParams, tried?: Set<string>, scratch?: FoldScratch): Promise<ApplyBatchResult>
-  makeAuthorityOracle(foreignImports?: Readonly<Record<string, ForeignImportCut>>): AuthorityOracle
+  fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried?: Set<string>, scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]>
+  makeAuthorityOracle(): AuthorityOracle
   setInterruption(domain: string, err: FoldInterruptedError | null): void
   readonly liveFold: Map<string, Omit<FoldedCut, 'engine'>>
   readonly activeNotificationView: NotificationViewSpec | null
@@ -95,8 +94,10 @@ export interface LogSessionAuthoringAccess {
   rebuildDomainEngine(domain: string): Promise<void>
   /** Refold a domain from what it holds; under its lock. */
   rebuildDomainEngineNow(domain: string): Promise<void>
-  /** Fold an authored fact onto the live fold when it sorts after it, else rebuild (null). */
-  appendLive(domain: string, fact: SignedFact, factId: string, prepared?: PreparedFold): Promise<ApplyBatchResult | null>
+  /** `fn` alone in `domain`, while its fold may go on: for short steps that start or join it. */
+  inDomain<T>(domain: string, fn: () => Promise<T>): Promise<T>
+  /** Fold an authored fact held by now, at its place; `outcomes` follows (null: the fold stopped before it). Within `inDomain`. */
+  appendLive(domain: string, fact: SignedFact, factId: string, prepared?: PreparedFold): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }>
   readonly pendingOutbox: PendingOutboxItem[]
   notifyChange(domains: readonly string[]): void
   /** Tell the peer fabric of this device's new write. */
@@ -126,9 +127,7 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
    */
   readonly datedByClock?: boolean
   readonly gasLimit?: number
-  readonly maxFeePerGas?: number
   readonly target?: FactTarget
-  readonly crossLinks?: readonly CrossLogLink[]
   readonly authoredEpoch?: number
   readonly authoredView?: NotificationViewSpec
   readonly overrideNoticeTags?: readonly string[]
@@ -217,14 +216,12 @@ export async function authorCommand(session: LogSessionAuthoringAccess, params: 
           command: params.command,
           input: params.input,
           ...(params.gasLimit !== undefined ? { gasLimit: params.gasLimit } : {}),
-          ...(params.maxFeePerGas !== undefined ? { maxFeePerGas: params.maxFeePerGas } : {}),
         },
         // Further commands in the same domain commit with the first, or not at all
         ...(params.more ?? []).map(m => ({ kind: 'command' as const, topic: m.topic, command: m.command, input: m.input })),
         ...(companionPreviews === undefined ? previewParts : []),
         ...credential,
       ],
-      ...(params.crossLinks !== undefined ? { crossLinks: params.crossLinks } : {}),
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)),
       ...(params.commandId !== undefined ? { commandId: params.commandId } : {}),
       ...(params.assumes !== undefined && params.assumes.length > 0 ? { assumes: params.assumes } : {}),
@@ -249,6 +246,27 @@ interface PendingSignature {
   readonly reject: (error: unknown) => void
 }
 /** Per session, the facts waiting for the end of this microtask turn's writes, by label. */
+/** How often a signed write runs again for what other writes changed under it, before its claims go apart from it. */
+const ATTEST_TRIES = 3
+
+const turns = new WeakMap<LogSessionAuthoringAccess['engines'], Map<string, Promise<void>>>()
+
+/** Wait for the writes given a turn on any of `topics` before; the returned function ends this one's. */
+async function turnOn(session: LogSessionAuthoringAccess, domain: string, topics: readonly string[]): Promise<() => void> {
+  let taken = turns.get(session.engines)
+  if (taken === undefined) turns.set(session.engines, taken = new Map<string, Promise<void>>())
+  const all = taken, keys = [...new Set(topics)].map(t => `${domain}\0${t}`)
+  const before = keys.flatMap(k => all.get(k) ?? [])
+  let end!: () => void
+  const turn = new Promise<void>(resolve => { end = resolve })
+  for (const k of keys) all.set(k, turn)
+  await Promise.all(before)
+  return () => {
+    end()
+    for (const k of keys) if (all.get(k) === turn) all.delete(k)
+  }
+}
+
 const pendingSignatures = new WeakMap<LogSessionAuthoringAccess, Map<string, PendingSignature[]>>()
 
 /**
@@ -398,91 +416,111 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
       (fact.target.kind === 'log' || fact.target.kind === 'family')) {
     session.hintOperation(domain, fact)
   }
-  const { outcomes, factId, separateClaims } = await session.withDomainLock(domain, async () => {
-    // A command folds on the state every replica reaches: the steps this replica left pending
-    // before it run now (the user acts on the domain). Claims and other assertions act on nothing.
-    if (fact.parts.some(p => p.kind === 'command')) await session.actOnPending(domain)
-    let prepared: PreparedFold | undefined
-    let separateClaims: FactPart[] | null = null
-    // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted
-    // command): whether this device may decide is asked of that target, never the command's own
-    const claimSource = fact.target.kind === 'log' ? fact : { author: fact.author, parts: fact.parts, target: { kind: 'log' as const, logId: session.logId } }
-    // On public domains, claims reference public CAS roots. On private domains, only self-contained
-    // runs whose output & reads JSON were sealed as private `authored-content-v1` ContentReferences
-    // carry inline claims (inside the domain's encrypted fact envelope — never unsealed to the host).
-    if (options.attest === true && session.canIAttest(claimSource, options.nowMs)) {
-      const initial = await attest(fact)
-      const executions = new Map(
-        [...initial.answers].filter(([, a]) => fact.label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)),
-      )
+  // A command folds on the state every replica reaches: the steps this replica left pending that it
+  // rests on run now (the user acts on its topics). Claims and other assertions act on nothing.
+  const topics = commandTopics(fact)
+  if (topics.length > 0 && session.pendingSteps.has(domain)) {
+    await session.withDomainLock(domain, () => session.actOnPending(domain, { topics, done: () => session.engines.get(domain)?.waits(fact) !== true }))
+  }
+  // Its programs run on a copy, while the domain folds on: other writes wait for none of it
+  let prepared: PreparedFold | undefined
+  let separateClaims: FactPart[] | null = null
+  // Claims are signed into a log-targeted fact (inline, or the companion of a family-targeted
+  // command): whether this device may decide is asked of that target, never the command's own
+  const claimSource = fact.target.kind === 'log' ? fact : { author: fact.author, parts: fact.parts, target: { kind: 'log' as const, logId: session.logId } }
+  // On public domains, claims reference public CAS roots. On private domains, only self-contained
+  // runs whose output & reads JSON were sealed as private `authored-content-v1` ContentReferences
+  // carry inline claims (inside the domain's encrypted fact envelope — never unsealed to the host).
+  const attesting = options.attest === true && session.canIAttest(claimSource, options.nowMs)
+  // One after another on a topic: each claims what it computes on the state the one before it left
+  const release = attesting ? await turnOn(session, domain, topics) : undefined
+  let movedAt = session.foldMoves(domain)
+  let placed: { readonly folded: Awaited<ReturnType<LogSessionAuthoringAccess['appendLive']>> | null; readonly factId: string }
+  try {
+    if (attesting) {
+      const publishable = (answers: AttestedFold['answers']) => new Map([...answers].filter(([, a]) => fact.label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)))
+      const claimsOf = (from: SignedFact, answers: AttestedFold['answers']): FactPart[] => [...answers.values()].map(a => buildClaimPart({
+        kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot,
+        runtime: a.profile, intentId: computeIntentId(from), context: claimContext(a),
+      }))
+      const bare = fact
+      const initial = await attest(bare)
+      let executions = publishable(initial.answers)
       prepared = initial.prepared
-      if (executions.size > 0) {
-        const intentId = computeIntentId(fact)
-        const claims = [...executions.values()].map(a => buildClaimPart({
-          kind: 'execution', derivationHash: a.keys.drvHash, outputRoot: a.outputRoot,
-          runtime: a.profile, intentId, context: claimContext(a),
-        }))
-        if (fact.target.kind === 'log' && fact.label === 'public') {
-          fact = decodeSignedFact(encodeSignedFact(signFact(declare({ ...fact, parts: [...fact.parts, ...claims] }), session.identity.signingSeed)))
-          // tx.factId changes when evidence is signed. Recheck the exact fact before admitting
-          // it to the index, live fold or outbox. Stable requests reuse their executed answers.
-          const final = await attest(fact)
-          const confirmed = new Map(
-            [...final.answers].filter(([, a]) => fact.label === 'public' || (a.outputContentRef !== undefined && a.readsContentRef !== undefined)),
-          )
+      const inline = bare.target.kind === 'log' && bare.label === 'public'
+      if (!inline) separateClaims = executions.size > 0 ? claimsOf(bare, executions) : null
+      // tx.factId changes when evidence is signed. Recheck the exact fact before admitting it to the
+      // index, live fold or outbox. Stable requests reuse their executed answers.
+      for (let tries = 0; inline && executions.size > 0; tries++) {
+        const signed = decodeSignedFact(encodeSignedFact(signFact(declare({ ...bare, parts: [...bare.parts, ...claimsOf(bare, executions)] }), session.identity.signingSeed)))
+        const final = await attest(signed)
+        const confirmed = publishable(final.answers)
+        if (executions.size === confirmed.size && [...executions].every(([key, a]) => {
+          const b = confirmed.get(key)
+          return b?.outputRoot === a.outputRoot && b.readsRoot === a.readsRoot
+        })) {
+          fact = signed
           prepared = final.prepared
-          if (executions.size !== confirmed.size || [...executions].some(([key, a]) => {
-            const b = confirmed.get(key)
-            return b?.outputRoot !== a.outputRoot || b.readsRoot !== a.readsRoot
-          })) throw new Error('ATTESTATION_REQUEST_CHANGED')
-        } else {
-          separateClaims = claims
+          break
+        }
+        // Other writes folded meanwhile, and it asks something else on what they left: it claims that
+        const now = session.foldMoves(domain)
+        if (now === movedAt) throw new Error('ATTESTATION_REQUEST_CHANGED')
+        movedAt = now
+        executions = confirmed
+        prepared = undefined
+        if (tries === ATTEST_TRIES) {
+          // They keep coming: its claims follow it, as true wherever it folds
+          separateClaims = claimsOf(bare, executions)
+          break
         }
       }
     }
-    // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
-    options.signal?.throwIfAborted()
-    // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
-    // in canonical order), never the caller's objects
-    fact = decodeSignedFact(encodeSignedFact(fact))
-    const factId = computeFactId(fact)
-    // A fact rides in one request body: refuse it here, before it is stored or acknowledged, rather
-    // than leave a write in the outbox that every sync fails to deliver
-    const wireBytes = encodeLogWire(fact).length
-    if (wireBytes > LOG_BATCH_BYTES) {
-      throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
-    }
+    placed = await session.inDomain(domain, async () => {
+      // Aborted while it was prepared here (its derivations ran): nothing is stored, sent or claimed.
+      options.signal?.throwIfAborted()
+      // Fold the fact as every other replica will: decoded from its canonical bytes (an input's keys
+      // in canonical order), never the caller's objects
+      fact = decodeSignedFact(encodeSignedFact(fact))
+      const factId = computeFactId(fact)
+      // A fact rides in one request body: refuse it here, before it is stored or acknowledged, rather
+      // than leave a write in the outbox that every sync fails to deliver
+      const wireBytes = encodeLogWire(fact).length
+      if (wireBytes > LOG_BATCH_BYTES) {
+        throw new Error(`FACT_TOO_LARGE:${wireBytes}>${LOG_BATCH_BYTES} (put large data in content and reference it)`)
+      }
 
-    // Before anything can refuse it: a write dated where the caller asked is never written again
-    // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`)
-    // A write of commands: a fact of claims or previews alone answers to the write it serves
-    options.onFactId?.(factId, fact)
-    if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.origin)
-    session.knownFacts.get(domain)!.set(factId, fact)
-    session.ingestClaims(fact)
-    if (deferExecution) {
-      // Shared-machine fast path: enqueue the signed intent immediately without blocking on local
-      // VM/Wasm execution or holding the domain lock. Once sequenced, the settled fold executes it
-      // once against true settled state (or adopts a faster peer's claim) and publishes the claim.
-      session.deferredAttestFacts.add(factId)
-      return { outcomes: [] as CommandOutcomeRecord[], statementFuelUsed: 0, factId, separateClaims }
-    }
-    // A domain stopped before an earlier fact folds nothing after it: the write waits too, and has
-    // no outcome until the fold gets to it (a write the fold is interrupted at waits the same way)
-    if (session.interrupted.has(domain)) {
-      const live = session.liveFold.get(domain) ?? { settled: [], settledCount: 0, provisional: [] }
-      session.liveFold.set(domain, { ...live, provisional: [...live.provisional, fact] })
-      return { outcomes: [] as CommandOutcomeRecord[], statementFuelUsed: 0, factId, separateClaims }
-    }
-    // After everything the live fold holds, it folds onto it as a rebuild would fold it there. Behind
-    // a fact the fold holds (an explicit `authorTimeMs`) it goes in at its authored place, as every
-    // replica folds it: the fold goes again from the furthest kept engine before that place
-    const applied = await session.appendLive(domain, fact, factId, prepared)
-    if (applied !== null) return { ...applied, factId, separateClaims }
-    const refolded = session.engines.get(domain)!
-    const outcomes = fact.parts.flatMap((_, i) => { const o = refolded.getOutcome(factId, i); return o === undefined ? [] : [o] })
-    return { outcomes, statementFuelUsed: 0, factId, separateClaims }
-  })
+      // Before anything can refuse it: a write dated where the caller asked is never written again
+      // at another time (a late one stays refused); a write dated by the clock is (`#requeueNow`)
+      // A write of commands: a fact of claims or previews alone answers to the write it serves
+      options.onFactId?.(factId, fact)
+      if (fact.parts.some(p => p.kind === 'command')) session.ownWrite(domain, factId, options.origin)
+      session.knownFacts.get(domain)!.set(factId, fact)
+      session.ingestClaims(fact)
+      // Others moved the fold since it ran: where that is what its programs read, it claims what they
+      // compute there too, once it is folded
+      if (attesting && session.foldMoves(domain) !== movedAt) session.deferredAttestFacts.add(factId)
+      if (deferExecution) {
+        // Shared-machine fast path: enqueue the signed intent immediately without blocking on local
+        // VM/Wasm execution or holding the domain lock. Once sequenced, the settled fold executes it
+        // once against true settled state (or adopts a faster peer's claim) and publishes the claim.
+        session.deferredAttestFacts.add(factId)
+        return { folded: null, factId }
+      }
+      // At its authored place, as every replica folds it: joined to the fold going on, or onto it
+      return { folded: await session.appendLive(domain, fact, factId, prepared), factId }
+    })
+  } finally { release?.() }
+  const { folded, factId } = placed
+  // No outcome until the fold gets to it, when it stopped before an earlier fact it rests on
+  let outcomes = (await folded?.outcomes) ?? []
+  if (folded !== null && topics.length > 0 && outcomes.length === 0 && session.pendingSteps.has(domain)) {
+    // Its programs read a topic it does not write, where a step waits. It is written by now: where
+    // the step cannot run here, the write stays pending with it (`interruptedFolds`)
+    const held = () => fact.parts.flatMap((_, i) => session.engines.get(domain)?.ahead.getOutcome(factId, i) ?? [])
+    await session.withDomainLock(domain, () => session.actOnPending(domain, { topics, done: () => held().length > 0 })).catch(() => false)
+    outcomes = held()
+  }
 
   const viewToUse = options.authoredView ?? session.activeNotificationView ?? undefined
   group.push({

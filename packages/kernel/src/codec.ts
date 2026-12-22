@@ -33,7 +33,6 @@ export type FactPart =
       readonly command: string
       readonly input: unknown
       readonly gasLimit?: number
-      readonly maxFeePerGas?: number
     }
   | {
       readonly kind: 'upgrade'
@@ -56,12 +55,6 @@ export type FactPart =
       readonly fact: SignedFact
     }
 
-export interface CrossLogLink {
-  readonly logId: string
-  readonly height: number
-  readonly statementHash: string
-}
-
 export interface OuterNoticeHeader {
   readonly v: 1
   readonly factHash: string
@@ -81,7 +74,6 @@ export interface UnsignedFact {
   readonly label: FactLabel
   readonly epoch?: number
   readonly parts: readonly FactPart[]
-  readonly crossLinks?: readonly CrossLogLink[]
   readonly nonce?: Uint8Array
   /**
    * The author's command id: the caller-chosen name of the logical request this fact carries
@@ -344,15 +336,6 @@ export function validateUnsignedFact(fact: UnsignedFact): void {
       'Authority assertions must be strictly log-targeted (never lineage or family)',
     )
   }
-  if (fact.crossLinks !== undefined) {
-    for (const link of fact.crossLinks) {
-      assertHashHex(link.logId, 'crossLink.logId')
-      assertHashHex(link.statementHash, 'crossLink.statementHash')
-      if (!Number.isSafeInteger(link.height) || link.height < 0) {
-        throw new KernelCodecError('CODEC_INVALID_CROSS_LINK', 'crossLink.height must be >= 0')
-      }
-    }
-  }
 }
 
 /**
@@ -363,7 +346,7 @@ function validateImportPart(outer: UnsignedFact, inner: unknown): void {
   const invalid = (why: string) => new KernelCodecError('CODEC_INVALID_IMPORT', why)
   if (outer.parts.length !== 1) throw invalid('an import is the only part of its fact')
   if (outer.target.kind !== 'log' || outer.label !== 'public') throw invalid('an import is a public fact of its log')
-  if (outer.assumes !== undefined || outer.content !== undefined || outer.commandId !== undefined || outer.crossLinks !== undefined || outer.epoch !== undefined) {
+  if (outer.assumes !== undefined || outer.content !== undefined || outer.commandId !== undefined || outer.epoch !== undefined) {
     throw invalid('an import names nothing but the imported fact')
   }
   if (inner === null || typeof inner !== 'object') throw invalid('an import carries a signed fact')
@@ -435,9 +418,6 @@ export function encodeUnsignedFactPayload(fact: UnsignedFact): Uint8Array {
     parts: fact.parts,
   }
   if (fact.epoch !== undefined) payload['epoch'] = fact.epoch
-  if (fact.crossLinks !== undefined && fact.crossLinks.length > 0) {
-    payload['crossLinks'] = fact.crossLinks
-  }
   if (fact.nonce !== undefined) payload['nonce'] = fact.nonce
   if (fact.commandId !== undefined) payload['commandId'] = fact.commandId
   if (fact.assumes !== undefined) payload['assumes'] = fact.assumes
@@ -534,9 +514,6 @@ export function encodeSignedFact(fact: SignedFact): Uint8Array {
     signature: fact.signature,
   }
   if (fact.epoch !== undefined) record['epoch'] = fact.epoch
-  if (fact.crossLinks !== undefined && fact.crossLinks.length > 0) {
-    record['crossLinks'] = fact.crossLinks
-  }
   if (fact.nonce !== undefined) record['nonce'] = fact.nonce
   if (fact.commandId !== undefined) record['commandId'] = fact.commandId
   if (fact.assumes !== undefined) record['assumes'] = fact.assumes
@@ -579,9 +556,6 @@ export function computeIntentId(fact: UnsignedFact): string {
     parts: semanticParts,
   }
   if (fact.epoch !== undefined) canonicalCore['epoch'] = fact.epoch
-  if (fact.crossLinks !== undefined && fact.crossLinks.length > 0) {
-    canonicalCore['crossLinks'] = fact.crossLinks
-  }
   if (fact.nonce !== undefined) canonicalCore['nonce'] = fact.nonce
   if (fact.commandId !== undefined) canonicalCore['commandId'] = fact.commandId
   if (fact.assumes !== undefined) canonicalCore['assumes'] = fact.assumes

@@ -26,7 +26,7 @@ import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import type { CommandOutcomeRecord, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
+import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
@@ -257,13 +257,7 @@ export type LogTopicAssumption = FactAssumption
 
 /** What a submission would do (`LogApplicationSession.simulate`). */
 export interface LogSimulation {
-  readonly outcomes: readonly {
-    readonly topic: string
-    readonly command: string | null
-    readonly outcome: 'accepted' | 'rejected'
-    readonly reason: string | null
-    readonly fuel: number
-  }[]
+  readonly outcomes: readonly LogBranchOutcome[]
   readonly states: Readonly<Record<string, unknown>>
   /**
    * The operation id and author time the simulation ran under: the caller's, or ones chosen for it.
@@ -1802,6 +1796,11 @@ export class LogApplicationSession {
   topic<T = unknown>(name: string): T | undefined {
     const domain = this.session.domainOfTopic(name)
     return domain === undefined ? undefined : structuredClone(this.session.getEngine(domain).getTopicState(name)) as T | undefined
+  }
+
+  /** What `topic`'s newest commands returned as their `result`, oldest first (`LogSession.results`). */
+  results<T = unknown>(topic: string, options: { readonly limit?: number } = {}): Promise<readonly WriteResult<T>[]> {
+    return this.session.results(topic, options) as Promise<readonly WriteResult<T>[]>
   }
 
   /** The fact id of `topic`'s last accepted write in the current state (`null`: none yet), for `LogSubmission.assumes`. */
@@ -5350,10 +5349,7 @@ export class LogApplicationSession {
       await this.sync()
       const forked = await this.session.fork({
         domain,
-        scope: { domain },
         lifetime: 'ephemeral',
-        baseCut: 'current',
-        following: options.follow === true ? { domain } : 'none',
         ...(at !== undefined ? { at } : {}),
       })
       if (forked.childGenesis === undefined) throw new SessionError('BRANCH_SHARED_REQUIRES_HOST')
@@ -5551,6 +5547,7 @@ export class LogApplicationSession {
             outcome: o?.status === 'accepted' || (o === undefined && done.outcome === 'accepted') ? 'accepted' : 'rejected',
             reason: o?.reason ?? done.rejectionCode,
             fuel: o?.totalFuel ?? 0,
+            ...(o?.result !== undefined ? { result: o.result } : {}),
           }
         })
         const accepted = done.outcome === 'accepted'

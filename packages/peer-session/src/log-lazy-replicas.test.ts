@@ -37,7 +37,12 @@ export default {
 type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*'; threshold: 1 }; attest?: boolean; verify?: VerifySetting; deferUnclaimedMs?: number }
 const TRUST = { mode: 'trust', trustedSigners: '*', threshold: 1 } as const
 
+/** The input of a run that lasts until its page's `finish`. */
+const LONG = 99
+
 async function page(context: TestContext) {
+  let finish!: () => void
+  const long = new Promise<void>(resolve => { finish = resolve })
   let ms = Date.now()
   const now = () => ms
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
@@ -56,7 +61,10 @@ async function page(context: TestContext) {
     /** The facts each reducer call folded, in order */
     const reduced: string[] = []
     vi.spyOn(sandbox, 'invoke').mockImplementation(async input => {
-      if (input.method === 'derive') runs.push(JSON.stringify(input.payload))
+      if (input.method === 'derive') {
+        runs.push(JSON.stringify(input.payload))
+        if ((input.payload as { inputs: { n: number } }).inputs.n === LONG) await long
+      }
       if (input.method === 'reduce' && input.tx?.factId !== undefined) reduced.push(input.tx.factId)
       return run(input)
     })
@@ -106,13 +114,96 @@ async function page(context: TestContext) {
   }
   const states = async (s: LogSession) => [await s.query('d', 'calc', null), await s.query('d', 'plain', null)]
   const advance = (byMs: number) => { ms += byMs }
-  return { host, logId, a, device, writer, write, settle, states, advance, descriptor }
+  return { host, logId, a, device, writer, write, settle, states, advance, descriptor, finish }
 }
 
 const run = (n: number, prev: number) => ({ n, prev })
 const inputs = (runs: readonly string[]) => runs.map(r => (JSON.parse(r) as { inputs: unknown }).inputs)
 
 describe('lazy replicas', () => {
+  it('writes and syncs go on while a signed long run of another topic lasts, and it runs once', async context => {
+    const { a, device, writer, write, states, finish } = await page(context)
+    const b = await device(await writer(), { policy: { mode: 'execute' } })
+    const plain = (s: LogSession) => s.query('d', 'plain', null)
+    let done = false
+    const long = write(a.session, 'calc', 'x', LONG, true).then(id => { done = true; return id })
+    await vi.waitFor(() => expect(inputs(a.runs)).toContainEqual(run(LONG, 0)))
+    // This device's own writes, signed runs of another topic among them, and another device's
+    await write(a.session, 'plain', 'k1', 1, true)
+    await write(a.session, 'plain', 'k1', 2)
+    await write(b.session, 'plain', 'k2', 3)
+    await a.session.syncWithHost()
+    expect(await plain(a.session)).toEqual({ k1: 12, k2: 3 })
+    expect(done).toBe(false)
+    finish()
+    await long
+    expect(inputs(a.runs).filter(i => (i as { n: number }).n === LONG)).toHaveLength(1)
+    // It is at its place in the log, before the writes made meanwhile, with its claim
+    await b.session.syncWithHost()
+    expect(await states(a.session)).toEqual([{ x: LONG }, { k1: 12, k2: 3 }])
+    expect(await states(b.session)).toEqual(await states(a.session))
+    const trusting = await device(createLogIdentity(), { policy: TRUST })
+    expect(inputs(trusting.runs)).not.toContainEqual(run(LONG, 0))
+    expect(await states(trusting.session)).toEqual(await states(a.session))
+  }, 30_000)
+
+  it('acting on one topic runs none of another device\'s steps on other topics, which stay pending', async context => {
+    const { a, device, writer, write, states, finish, advance } = await page(context)
+    const slow = write(a.session, 'calc', 'x', LONG)
+    await vi.waitFor(() => expect(inputs(a.runs)).toContainEqual(run(LONG, 0)))
+    finish()
+    await slow
+    const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
+    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    // A write, signed or not, and a simulation of one
+    await write(b.session, 'plain', 'y', 4)
+    await write(b.session, 'plain', 'y', 5, true)
+    advance(100)
+    await b.session.simulateCommand({ domain: 'd', parts: [{ topic: 'plain', command: 'run', input: { key: 'y', n: 6 } }] })
+    // (The first runs twice: once more with the program it fetched)
+    expect(inputs(b.runs)).toEqual([run(4, 0), run(4, 0), run(5, 4), run(6, 45)])
+    expect(await states(b.session)).toEqual([null, { y: 45 }])
+    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    // Acting on the other topic runs its step
+    await write(b.session, 'calc', 'x', 1)
+    expect(inputs(b.runs)).toContainEqual(run(LONG, 0))
+    expect(await states(b.session)).toEqual([{ x: LONG * 10 + 1 }, { y: 45 }])
+    await a.session.syncWithHost()
+    expect(await states(a.session)).toEqual(await states(b.session))
+  }, 30_000)
+
+  it('a write or simulation whose program reads a topic where a step waits runs that step', async context => {
+    const { a, device, writer, write, advance } = await page(context)
+    const reads = await putPackageDag(a.cas, { name: 'test/lazy-reads', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' }, builtins: [],
+      files: { 'index.mjs': `export default { reduce(state, tx, ctx) { return { ok: true, state: { ...(state ?? {}), [tx.payload.key]: ctx.topic('calc') } }; } };` } }, 'public')
+    expect((await a.session.bindTopic({ domain: 'd', topic: 'files', module: reads.ref, imports: {} })).ok).toBe(true)
+    await write(a.session, 'calc', 'x', 7)
+    const open = async () => device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
+    const [writes, simulates] = [await open(), await open()]
+    for (const d of [writes, simulates]) expect([d.session.pendingDerivations('d').length, d.runs.length]).toEqual([1, 0])
+    const written = await writes.session.authorCommand({ domain: 'd', topic: 'files', command: 'copy', input: { key: 'c' } })
+    expect(written.provisionalOutcome).toMatchObject({ status: 'accepted' })
+    expect(writes.session.getEngine('d').getTopicState('files')).toEqual({ c: { x: 7 } })
+    advance(100)
+    const { topicStates } = await simulates.session.simulateCommand({ domain: 'd', parts: [{ topic: 'files', command: 'copy', input: { key: 'c' } }] })
+    expect(topicStates).toEqual({ files: { c: { x: 7 } } })
+    for (const d of [writes, simulates]) expect(inputs(d.runs)).toEqual([run(7, 0)])
+  }, 30_000)
+
+  it('what a stopped fold shows stays, folded once, when its final prefix is what stops', async context => {
+    const { a, device, writer, write, settle } = await page(context)
+    await write(a.session, 'calc', 'x', 7)
+    await settle(a.session)
+    const b = await device(await writer(), { policy: TRUST, deferUnclaimedMs: Infinity })
+    for (const n of [1, 2, 3]) await write(b.session, 'plain', 'y', n)
+    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    expect(await b.session.query('d', 'plain', null)).toEqual({ y: 123 })
+    // Later ones ask nothing of an earlier one again
+    const [stopped, , , last] = [...new Set(b.reduced)]
+    expect(b.reduced.filter(id => id !== stopped).slice(-1)).toEqual([last])
+    expect(b.reduced.filter(id => id === last)).toHaveLength(1)
+  }, 30_000)
+
   it('stops before another device\'s unclaimed step, goes on from it when a claim arrives, and runs it when its own write needs it', async context => {
     const { a, device, writer, write, states, advance } = await page(context)
     const x1 = await write(a.session, 'calc', 'x', 1)
@@ -129,7 +220,9 @@ describe('lazy replicas', () => {
     expect(await states(b.session)).toEqual([null, null])
     const stop = b.session.interruptedFolds.get('d')
     expect(stop).toMatchObject({ reason: 'derivation-pending', factId: x1, missing: [] })
-    expect(b.session.pendingDerivations('d')).toEqual([stop!.derivation])
+    // The other topic's step waits for nothing but its own claim
+    expect(b.session.pendingDerivations('d')).toHaveLength(2)
+    expect(b.session.pendingDerivations('d')).toContain(stop!.derivation)
 
     // C executes everything and claims it: B takes the claims and folds on, running nothing
     const c = await device(await writer(), { policy: { mode: 'execute' }, attest: true })
@@ -154,12 +247,12 @@ describe('lazy replicas', () => {
     expect(b.runs).toEqual([])
     expect(b.reduced.slice(before).filter(id => id !== y2)).toEqual([])
 
-    // B acts on the domain (a simulation, as before a write): the step it waits on runs first
+    // B acts on the topic (a simulation, as before a write): the step it waits on runs first
     await write(a.session, 'calc', 'x', 3)
     await b.session.syncWithHost()
     expect(b.session.interruptedFolds.get('d')?.reason).toBe('derivation-pending')
-    const simulation = b.session.simulateCommand({ domain: 'd', parts: [{ topic: 'plain', command: 'run', input: { key: 'w', n: 9 } }] })
-    await expect(simulation.then(r => r.topicStates)).resolves.toEqual({ plain: { y: 56, w: 9 } })
+    const simulation = b.session.simulateCommand({ domain: 'd', parts: [{ topic: 'calc', command: 'run', input: { key: 'w', n: 9 } }] })
+    await expect(simulation.then(r => r.topicStates)).resolves.toEqual({ calc: { x: 123, w: 9 } })
     expect(inputs(b.runs)).toEqual([run(3, 12), run(9, 0)])
     expect(b.session.interruptedFolds.has('d')).toBe(false)
 
@@ -167,9 +260,9 @@ describe('lazy replicas', () => {
     await write(a.session, 'calc', 'x', 5)
     await b.session.syncWithHost()
     expect(b.session.interruptedFolds.get('d')?.reason).toBe('derivation-pending')
-    await expect(write(b.session, 'plain', 'z', 4, true)).resolves.toEqual(expect.any(String))
+    await expect(write(b.session, 'calc', 'z', 4, true)).resolves.toEqual(expect.any(String))
     expect(inputs(b.runs)).toEqual([run(3, 12), run(9, 0), run(5, 123), run(4, 0)])
-    expect(await states(b.session)).toEqual([{ x: 1235 }, { y: 56, z: 4 }])
+    expect(await states(b.session)).toEqual([{ x: 1235, z: 4 }, { y: 56 }])
     expect(b.session.interruptedFolds.has('d')).toBe(false)
 
     // Every replica ends in one state: the author, the lazy one, the attesting one, a fresh executing
@@ -177,7 +270,7 @@ describe('lazy replicas', () => {
     await c.session.syncWithHost()
     await a.session.syncWithHost()
     const final = await states(a.session)
-    expect(final).toEqual([{ x: 1235 }, { y: 56, z: 4 }])
+    expect(final).toEqual([{ x: 1235, z: 4 }, { y: 56 }])
     expect(await states(b.session)).toEqual(final)
     expect(await states(c.session)).toEqual(final)
     const d = await device(createLogIdentity(), { policy: { mode: 'execute' } })
@@ -408,29 +501,29 @@ describe('lazy replicas', () => {
     await lease.act()
     expect(inputs(b.runs)).toEqual([run(5, 0)])
     expect(b.session.pendingDerivations('d')).toEqual([])
-    // While it acts, a new step on the topic runs as it folds, and so does a step of another topic
-    // the domain's fold would stop at before it
+    // While it acts, a new step on the topic runs at once, ahead of an earlier step of another
+    // topic, which goes on waiting
     const acting = b.session.costs()
     await write(a.session, 'calc', 'x', 1)
     await write(a.session, 'plain', 'y', 6)
     await b.session.syncWithHost()
-    expect(inputs(b.runs)).toEqual([run(5, 0), run(1, 0), run(6, 5)])
+    expect(inputs(b.runs)).toEqual([run(5, 0), run(6, 5)])
     // Only the other topic's step was ever left pending; the acted-on topic's ran as it folded
     expect(b.session.costs().since(acting).pendingSteps).toBe(1)
-    expect(await states(b.session)).toEqual(await states(a.session))
+    expect(await states(b.session)).toEqual([null, (await states(a.session))[1]])
     // Back to observing, then released: the next step waits for a claim again
     lease.observe()
     await write(a.session, 'plain', 'z', 7)
     await b.session.syncWithHost()
-    expect(b.runs).toHaveLength(3)
-    expect(b.session.pendingDerivations('d')).toHaveLength(1)
+    expect(b.runs).toHaveLength(2)
+    expect(b.session.pendingDerivations('d')).toHaveLength(2)
     lease.release()
     expect(b.session.demand.held()).toEqual([])
     await expect(lease.act()).rejects.toThrow('DEMAND_LEASE_RELEASED')
     expect(() => b.session.demand.observe({ topic: 'nope' })).toThrow('DEMAND_UNKNOWN_TARGET')
     // Acting through `demand.act` on the domain answers what waits there
     const domainLease = await b.session.demand.act({ domain: 'd' })
-    expect(inputs(b.runs)).toEqual([run(5, 0), run(1, 0), run(6, 5), run(7, 0)])
+    expect(inputs(b.runs)).toEqual([run(5, 0), run(6, 5), run(1, 0), run(7, 0)])
     expect(await states(b.session)).toEqual(await states(a.session))
     domainLease.release()
   }, 60_000)
@@ -450,8 +543,8 @@ describe('lazy replicas', () => {
     expect(b.session.factAttestation(first)).toMatchObject({ factId: first, domain: 'd', basis: 'claimed', claimers: [carol.publicKeyHex], steps: [{ basis: 'claimed' }] })
     expect(b.session.factAttestation(second)?.basis).toBe('claimed')
     expect(b.session.factAttestation(unclaimed)).toMatchObject({ basis: 'pending', claimers: [], steps: [{ basis: 'pending' }] })
-    // A fact behind the step the fold stops at waits with it
-    expect(b.session.factAttestation(after)).toMatchObject({ basis: 'pending', steps: [] })
+    // So does one of another topic behind it, for its own step
+    expect(b.session.factAttestation(after)).toMatchObject({ basis: 'pending', steps: [{ basis: 'pending' }] })
     expect(b.session.attestation({ topic: 'plain' })).toMatchObject({ claimed: 2, pending: 1, executed: 0 })
     // One fact's Verify runs the claimed step its fold used, and no other, for the fuel it reports
     const before = b.session.costs()
@@ -466,6 +559,8 @@ describe('lazy replicas', () => {
     const lease = await b.session.demand.act({ topic: 'plain' })
     lease.release()
     expect(b.session.factAttestation(unclaimed)?.basis).toBe('executed')
+    expect(b.session.factAttestation(after)?.basis).toBe('pending')
+    ;(await b.session.demand.act({ topic: 'calc' })).release()
     expect(b.session.factAttestation(after)?.basis).toBe('executed')
     expect(b.session.attestation({ topic: 'plain' })).toMatchObject({ claimed: 1, verified: 1, executed: 1, pending: 0 })
     expect(await states(b.session)).toEqual(await states(a.session))

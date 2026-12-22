@@ -46,7 +46,6 @@ import {
   SovereignFuelExhaustedError,
   SovereignFuelMeter,
   toStorageKey,
-  VerifierFuelCeilingError,
   verifyAuthorityCanProof,
   verifyProllyProof,
   vInt,
@@ -1072,7 +1071,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
   // 5. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos
   // =========================================================================
   describe('5. Sovereign 3-Layer Fuel & Atomic In-App Upgrade Chaos', () => {
-    it('enforces zero partial state/binding corruption, exact UsageVector preservation on rollback, and the per-statement fuel limit across 40 randomized traces', async () => {
+    it('enforces zero partial state/binding corruption, exact UsageVector preservation on rollback, and the per-fact fuel limit across 40 randomized traces', async () => {
       const rng = mulberry32(0x60f0_e100)
       const logId = bytesToHex(sha256Sync(utf8('chaos:fuel-upgrade-log')))
       const author = ID_POOL.foldAuthor
@@ -1140,7 +1139,8 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
       const commonVerify: NonNullable<DomainProgram['verify']> = (before, after) => {
         const b = before as AppState
         const a = after as AppState
-        return a.counter >= b.counter && a.counter >= 0
+        return a.counter >= b.counter && a.counter >= 0 && a.meta.genesisTag === b.meta.genesisTag &&
+          b.auditLog.every((entry, i) => a.auditLog[i] === entry) && Object.entries(b.registry).every(([k, v]) => a.registry[k] === v)
       }
 
       const progV1: DomainProgram = { hash: hV1, reduce: makeReducer(1), verify: commonVerify }
@@ -1201,11 +1201,6 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
         verify: commonVerify,
       }
 
-      // Direct SovereignFuelMeter sanity: unmetered + verificationMaxFuel throws VerifierFuelCeilingError
-      expect(
-        () => new SovereignFuelMeter({ budget: 1000, unmetered: true, verificationMaxFuel: 5000 }),
-      ).toThrow(VerifierFuelCeilingError)
-
       let totalAccepted = 0
       let totalRejected = 0
       let totalOog = 0
@@ -1216,14 +1211,13 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
 
         const schedule: CostSchedule = {
           ...DEFAULT_COST_SCHEDULE,
-          perFactMaxFuel: 5_000,
-          perStatementMaxFuel: 10_000,
+          perPartMaxFuel: 5_000,
+          perFactMaxFuel: 10_000,
         }
 
         const engine = new DomainFoldEngine({
           domain: 'app',
           label: 'public',
-          isDefaultDomain: true,
           topics: ['ledger'],
           logId: 'b'.repeat(64),
           costSchedule: schedule,
@@ -1239,9 +1233,6 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           counter: 0,
         }
         engine.bindInitial('ledger', hV1, initialState)
-        engine.addPathSeal({ topic: 'ledger', path: ['meta', 'genesisTag'], mode: 'frozen' })
-        engine.addPathSeal({ topic: 'ledger', path: ['auditLog'], mode: 'append-only' })
-        engine.addPathSeal({ topic: 'ledger', path: ['registry'], mode: 'append-only' })
 
         let canBind = true
         let bindSealed = false
@@ -1296,7 +1287,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             expectStatus = 'accepted'
             expectedUsageMin = { jsTicks: 5, sqlSteps, pageReads }
           } else if (opRoll < 0.50) {
-            // Path-seal or verify(before, after) violation -> rejected + 100% rollback!
+            // verify(before, after) violation -> rejected + 100% rollback!
             const badCmd = pick(rng, ['tamper_frozen', 'truncate_audit', 'mutate_audit_elem', 'overwrite_registry', 'break_verify'])
             const sqlSteps = randInt(rng, 1, 10)
             currentBudgetMax = 2_000
@@ -1375,15 +1366,8 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
             }
           }
 
-          const batchRes = await engine.applyBatch({
-            facts: [fact],
-            authorityPosition: step + 1,
-            authority: oracle,
-            statementTimeMs: 1000 + step,
-            isSettled: true,
-            height: step + 1,
-          })
-          const outcome = batchRes.outcomes[0]!
+          const batchRes = await engine.fold([{ fact, authority: oracle, authorityPosition: step + 1, timeMs: 1000 + step }])
+          const outcome = batchRes[0]!
           expect(outcome.status).toBe(expectStatus)
 
           // Verify outcome lookup map matches exact UsageVector
@@ -1428,54 +1412,18 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           }
         }
 
-        // A multi-fact batch past perStatementMaxFuel refuses the facts that no longer fit
+        // A fact whose parts together pass perFactMaxFuel is refused whole; its neighbours, each
+        // with a fact's own fuel, are not (3604 fuel a part, each reserving 4000 of 10000)
         currentBudgetMax = 4_000
-        const bigBatch = Array.from({ length: 4 }, (_, i) =>
-          signFact(
-            {
-              v: 1,
-              author: author.pub,
-              authorTime: 9000 + i,
-              target: { kind: 'log', logId },
-              label: 'public',
-              parts: [{ kind: 'command', topic: 'ledger', command: 'append', input: { entry: `blk-${i}`, sqlSteps: 1 } }],
-            },
-            author.seed,
-          ),
-        )
-        // Each fact reserves 4000 budget, but note `statementFuelUsed` tracks actual fuel used;
-        // set `gasLimit: 5000` with `perStatementMaxFuel: 10000` and burn 3500+ per fact to trigger block cap!
-        const heavyBatch = Array.from({ length: 4 }, (_, i) =>
-          signFact(
-            {
-              v: 1,
-              author: author.pub,
-              authorTime: 9500 + i,
-              target: { kind: 'log', logId },
-              label: 'public',
-              parts: [
-                {
-                  kind: 'command',
-                  topic: 'ledger',
-                  command: 'append',
-                  input: { entry: `heavy-${i}`, regKey: `hk-${trace}-${i}`, pageWrites: 7 }, // 3584 + 20 = 3604 fuel each
-                  gasLimit: 4_000,
-                },
-              ],
-            },
-            author.seed,
-          ),
-        )
-        const heavyRes = await engine.applyBatch({
-          facts: heavyBatch,
-          authorityPosition: 99,
-          authority: oracle,
-          statementTimeMs: 9500,
-          isSettled: true,
-          height: 99,
-        })
-        expect(heavyRes.outcomes.some(o => o.status === 'rejected' && o.reason === 'STATEMENT_GAS_LIMIT_EXCEEDED')).toBe(true)
-        expect(bigBatch).toHaveLength(4)
+        const heavy = (n: number, parts: number) => signFact({
+          v: 1, author: author.pub, authorTime: 9500 + n, target: { kind: 'log', logId }, label: 'public',
+          parts: Array.from({ length: parts }, (_, i) => ({
+            kind: 'command' as const, topic: 'ledger', command: 'append', gasLimit: 4_000,
+            input: { entry: `heavy-${n}-${i}`, regKey: `hk-${trace}-${n}-${i}`, pageWrites: 7 },
+          })),
+        }, author.seed)
+        const heavyRes = await engine.fold([heavy(0, 2), heavy(1, 3), heavy(2, 2)].map(fact => ({ fact, authority: oracle, authorityPosition: 99, timeMs: 9500 })))
+        expect(heavyRes.map(o => o.reason)).toEqual([undefined, undefined, 'ATOMIC_FACT_ROLLED_BACK', 'ATOMIC_FACT_ROLLED_BACK', 'FACT_FUEL_EXCEEDED', undefined, undefined])
       }
 
       // Direct SovereignFuelExhaustedError check

@@ -8,6 +8,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **Facts of one domain fold at the same time, whatever topics they touch.** Breaking. `DomainFoldEngine.fold(rows)` replaces `applyBatch`, `fork` and the windowed scheduler. It takes facts from any number of calls, runs those that rest on nothing unfinished, and commits them in log order; a run stands only if everything it read is still what it read, so every replica ends as if it had folded one by one. A long command no longer holds up reads and writes of other topics, or commands on its own topic that keep the state: sessions show and write from `ahead`, the finished facts that rest on nothing unfinished. Programs declare nothing. `ctx.beforeWork()` lets a run stop before costly work whose inputs may still change. See docs/PARALLEL_FOLDS.md. Tests: domain-fold-parallel, log-topic-lanes, and the schedule property test in verify (fold-schedule).
+
+- **A command answers with a `result`; slots are gone.** Breaking. A program returns `result` (at most 1 MiB, else `RESULT_TOO_LARGE`), and `keep: true` when its state stays as it was; `append`, `config.slots` and `DomainProgram.slots` no longer exist. The result is part of the write's outcome, `simulate` and branches included, and the topic keeps the newest 32 (or `config.results`, up to 4,096) in the committed state. Read them with `app.results(topic, { limit })`, or in a program's query with `ctx.results()`, which is `null` in a command. A program that still returns `append` folds, but what it appends is not recorded.
+
+- **Attested writes to one topic take turns, and claims are published once their write has its place.** An attested write whose topic moved while it ran is tried again (3 times) instead of publishing a claim about a state it no longer has.
+
+- **Removed, unused or superseded.** Breaking. `DomainFoldEngine.fork`, `settledHeight`, `bindPrefix` and its state field, `addPathSeal`, `setAuthorityChecker`, `isDefaultDomain` as an engine option (a domain's own field stays), `setCostSchedule`, `UNKNOWN_FOLD_HEADS`, `threeWayRowMerge`, `DomainHeader`, `encodeDomainHeader`, `computeDomainStateRoot`, `RevisionCommitment`, `StagedTransition`, `VerifierFuelCeilingError` and `verificationMaxFuel`, `replaySettledPrefix`, `interleavedSettlements`, `latestForeignCut`, `maxFeePerGas` and `crossLinks`. `LogSession.fork` takes `lifetime`, `forkMode`, `at`, `domain` and `cleanForkSql`: `scope`, `baseCut`, `following` and the lifetime `'local'` are gone, and a fork starts from what the device shows (docs/FORKS.md).
+
+- **Checkpoints are `chronolog-checkpoint/v4` and device fold snapshots `chronolog/fold-snapshot/v3`.** Breaking. Both carry the kept results. Earlier ones are not read: a device replays the log and seals anew. Upgrade a log's readers and writers together.
+
 - **`bootFromHost` and `selfAdmit` no longer return `principalProofVerified`.** It was always `false`.
 
 - **A fetched content node is decoded once.** Reading which nodes the host holds decoded every node of an answer in full, once or twice, only for its links. The links are read from the node's framing (`trustedCasNodeLinks`); the store still decodes and checks each node it keeps. Tests: content-fetch.

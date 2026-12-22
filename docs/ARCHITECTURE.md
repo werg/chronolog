@@ -45,7 +45,7 @@ A page log's genesis states each domain's initial record (`DomainRecord`: topics
 Resource accounting in `@chronolog/kernel` separates measurement from pricing (`packages/kernel/src/fuel.ts`):
 
 1. **Deterministic resource vector (`UsageVector`):** fixed logical counters (`wasmOps`, `jsTicks`, `sqlSteps`, `pageReads`, `pageWrites`, `casBytes`, `bytesHashed`, `sigVerifies`) charged identically by native jets and instrumented WASM.
-2. **`CostSchedule` & parameterized `SovereignFuelMeter`:** one schedule, the same on every replica (`DEFAULT_COST_SCHEDULE`), weights each counter and sets `perFactMaxFuel` / `perStatementMaxFuel`, while verifier-local `verificationMaxFuel` ceilings (`VerifierFuelCeilingError`) bound untrusted replay work. A replica-local schedule or fee hook would let differently configured replicas disagree on `vm:fuel_exhausted`, so neither exists.
+2. **`CostSchedule` & parameterized `SovereignFuelMeter`:** one schedule, the same on every replica (`DEFAULT_COST_SCHEDULE`), weights each counter and sets `perPartMaxFuel` / `perFactMaxFuel`. A replica-local schedule or fee hook would let differently configured replicas disagree on `vm:fuel_exhausted`, so there is none.
 
 ### Derivations & Clean-Fork Reconstruction (`@chronolog/derivations`)
 

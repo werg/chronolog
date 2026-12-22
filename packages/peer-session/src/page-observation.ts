@@ -461,8 +461,7 @@ export async function foldPageDomain(input: {
   for (const fact of facts.slice(start)) {
     const at = fact.authorTime ?? 0
     await syncBindings(engine, view, programs, domain, at)
-    // Settled evaluation: the covered set is the whole input of this fold
-    await engine.applyBatch({ facts: [fact], authorityPosition: at, authority: oracle, statementTimeMs: at, isSettled: true })
+    await engine.fold([{ fact, authorityPosition: at, authority: oracle, timeMs: at }])
   }
   await syncBindings(engine, view, programs, domain, Number.MAX_SAFE_INTEGER)
   const folded = { authorityKey, domainIds, engine, view, programs }
@@ -490,7 +489,7 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
   const states = engine.topicStates(true)
   const value = await program.query(states.get(p.topic), p.input, {
     topics: queryTopics(states), topicPrograms: new Map(engine.topicPrograms()), label: engine.label,
-    authorityGrants: view.grants(Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(),
+    authorityGrants: view.grants(Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(), results: engine.getTopicResults(p.topic),
   })
   return { present: true, value: normalizeJsonValue(value ?? null) }
 }

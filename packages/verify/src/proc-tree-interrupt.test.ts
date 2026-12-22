@@ -187,9 +187,9 @@ describe('stopping a runaway job', () => {
     const prepared = new AbortController()
     const author = authoring.authorCommand
     const hook = vi.spyOn(authoring, 'authorCommand').mockImplementationOnce((session, params) =>
-      author({ ...session, async actOnPending(domain) {
-        await session.actOnPending(domain)
+      author({ ...session, inDomain(domain, fn) {
         prepared.abort()
+        return session.inDomain(domain, fn)
       } }, params))
     try {
       await expect(app.submit({ updates: updates('prepared'), attest: false, signal: prepared.signal })).rejects.toMatchObject({ name: 'AbortError' })

@@ -173,7 +173,7 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
   const meter = new SovereignFuelMeter({ budget: 200_000_000, schedule: DEFAULT_COST_SCHEDULE })
   const ctx = {
     label: 'public', domain: 'app', topic: c.binding(s).topic, settled: true, meter,
-    readableTopics: () => c.topics ?? {},
+    beforeWork: () => undefined, readableTopics: () => c.topics ?? {},
     topicPrograms: () => new Map<string, string>(),
     authorityGrants: () => undefined,
     foldHeads: () => undefined,

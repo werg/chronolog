@@ -261,11 +261,29 @@ declare module 'chronolog/reducer' {
     authorLastOpId(author: string): string | null
     authorLastOpTime(author: string): number | null
     effectId(slot: string, generation?: number): string
+    /**
+     * What this topic's newest commands returned as their `result`, oldest first. For a query an
+     * application asks; null in a command and in a query a program asks: no write depends on results.
+     */
+    results<T = unknown>(): readonly ReducerWriteResult<T>[] | null
     /** A view this device registered locally. Ephemeral topics only: a durable reduce that calls it is rejected. */
     importLocalView<T = unknown>(domain: string, viewName: string, key: string): T | undefined
   }
+  /** One kept result: what the command returned, and the write that carried it. */
+  export interface ReducerWriteResult<T = unknown> {
+    readonly factId: string
+    readonly operationId: string
+    readonly authorHex: string
+    readonly timeMs: number
+    readonly result: T
+  }
+  /**
+   * `result` is what the command answers; the topic keeps the newest (`config.results` of them).
+   * `keep: true` leaves the state as it was: such commands on one topic run at once.
+   */
   export type ReducerOutcome<TState = unknown> =
-    | { readonly ok: true; readonly state: TState; readonly events?: readonly ReducerEvent[] }
+    | { readonly ok: true; readonly keep: true; readonly state?: undefined; readonly result?: unknown }
+    | { readonly ok: true; readonly keep?: false; readonly state: TState; readonly result?: unknown; readonly events?: readonly ReducerEvent[] }
     | { readonly ok: false; readonly code: string; readonly detail?: string }
   export interface CommandSpec<TState = unknown, TArgs = Record<string, unknown>> {
     readonly description?: string

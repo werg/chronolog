@@ -63,7 +63,7 @@ describe('unknown option keys are refused: OPTION_UNKNOWN', () => {
     const session = new LogSession(loose({ ...base, host: undefined }))
     expect(session.logId).toBe(genesis.logId)
     // fork and openBranch, with fork's clean-fork SQL inputs
-    const fork = { scope: 'log', lifetime: 'in-memory', baseCut: 'local', following: 'none' }
+    const fork = { lifetime: 'in-memory' }
     await expect(session.fork(loose({ ...fork, mode: 'clean-fork' }))).rejects.toThrow(unknown('mode', 'LogSession.fork'))
     await expect(session.fork(loose({ ...fork, cleanForkSql: { sourceDbRoot: 'x', tables: [] } }))).rejects.toThrow(unknown('tables', 'LogSession.fork cleanForkSql'))
     await expect(session.openBranch('app', loose({ scratch: true }))).rejects.toThrow(unknown('scratch', 'LogSession.openBranch'))

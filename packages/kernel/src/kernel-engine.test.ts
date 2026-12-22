@@ -7,7 +7,6 @@ import {
 } from './codec.js'
 import {
   DomainFoldEngine,
-  threeWayRowMerge,
   type AuthorityOracle,
   type DomainProgram,
 } from './domain-fold.js'
@@ -71,7 +70,6 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
     const engine = new DomainFoldEngine({
       domain: 'default',
       label: 'public',
-      isDefaultDomain: true,
       topics: ['notes'],
       logId: LOG_ID,
       costSchedule: DEFAULT_COST_SCHEDULE,
@@ -95,8 +93,8 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
       },
       alice.seed,
     )
-    const badUpRes = await engine.applyBatch({ facts: [badUpFact], authorityPosition: 1, authority: oracle, statementTimeMs: 100, isSettled: true, height: 1 })
-    expect(badUpRes.outcomes[0]?.status).toBe('rejected')
+    const badUpRes = await engine.fold([{ fact: badUpFact, authority: oracle, authorityPosition: 1, timeMs: 100 }])
+    expect(badUpRes[0]?.status).toBe('rejected')
     expect(engine.getBinding('notes')).toBe(v1Hash)
     expect((engine.getTopicState('notes') as { version: number }).version).toBe(1)
 
@@ -108,8 +106,8 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
       },
       alice.seed,
     )
-    const goodUpRes = await engine.applyBatch({ facts: [goodUpFact], authorityPosition: 2, authority: oracle, statementTimeMs: 200, isSettled: true, height: 2 })
-    expect(goodUpRes.outcomes[0]?.status).toBe('accepted')
+    const goodUpRes = await engine.fold([{ fact: goodUpFact, authority: oracle, authorityPosition: 2, timeMs: 200 }])
+    expect(goodUpRes[0]?.status).toBe('accepted')
     expect(engine.getBinding('notes')).toBe(v2GoodHash)
     expect((engine.getTopicState('notes') as { version: number }).version).toBe(2)
 
@@ -121,26 +119,13 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
       },
       alice.seed,
     )
-    const oomRes = await engine.applyBatch({ facts: [oomFact], authorityPosition: 3, authority: oracle, statementTimeMs: 300, isSettled: true, height: 3 })
-    expect(oomRes.outcomes[0]?.status).toBe('fuel_exhausted')
-    expect(oomRes.outcomes[0]?.totalFuel).toBe(500)
+    const oomRes = await engine.fold([{ fact: oomFact, authority: oracle, authorityPosition: 3, timeMs: 300 }])
+    expect(oomRes[0]?.status).toBe('fuel_exhausted')
+    expect(oomRes[0]?.totalFuel).toBe(500)
     expect(engine.getOutcome(computeFactId(oomFact), 0)?.usage.pageWrites).toBe(100)
     expect((engine.getTopicState('notes') as { items: string[] }).items).toEqual(['a'])
 
-    // 4. Offline local provisional write + local-cut fork (`session.simulate`) sees unsynced write!
-    const offlineWrite = signFact(
-      {
-        v: 1, author: alice.pub, authorTime: 400, target: { kind: 'log', logId: LOG_ID }, label: 'public',
-        parts: [{ kind: 'command', topic: 'notes', command: 'add', input: { v: 'offline-draft' } }],
-      },
-      alice.seed,
-    )
-    await engine.applyBatch({ facts: [offlineWrite], authorityPosition: 3, authority: oracle, statementTimeMs: 400, isSettled: false })
-    const sim = engine.fork({ parentLogId: LOG_ID, scope: 'log', lifetime: 'in-memory', baseCut: 'local', following: 'none' })
-    expect(sim.descriptor.provisional).toBe(true)
-    expect((sim.engine.getTopicState('notes') as { items: string[] }).items).toEqual(['a', 'offline-draft'])
-
-    // 5. Cross-domain write rejected deterministically
+    // 4. Cross-domain write rejected deterministically
     const crossFact = signFact(
       {
         v: 1, author: alice.pub, authorTime: 500, target: { kind: 'log', logId: LOG_ID }, label: 'public',
@@ -152,22 +137,9 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
       alice.seed,
     )
     const before = engine.computeStateRoot()
-    const crossed = await engine.applyBatch({
-      facts: [crossFact], authorityPosition: 3, authority: oracle, statementTimeMs: 500, isSettled: false,
-      topicDomainLookup: t => (t === 'ledger' ? 'ledger-domain' : 'default'),
-    })
-    expect(crossed.outcomes.map(o => o.reason)).toEqual(['CROSS_DOMAIN_WRITE:default,ledger-domain', 'CROSS_DOMAIN_WRITE:default,ledger-domain'])
+    const crossed = await engine.fold([{ fact: crossFact, authority: oracle, authorityPosition: 3, timeMs: 500 }])
+    expect(crossed.map(o => o.reason)).toEqual(['ATOMIC_FACT_ROLLED_BACK', 'UNKNOWN_TOPIC_IN_DOMAIN:ledger'])
     expect(engine.computeStateRoot()).toBe(before)
-
-    // 6. Dolt-style 3-way row state merge
-    const base = new Map([['k1', { v: 1 }], ['k2', { v: 2 }], ['k3', { v: 3 }]])
-    const ours = new Map([['k1', { v: 10 }], ['k2', { v: 20 }], ['k3', { v: 3 }]])
-    const theirs = new Map([['k1', { v: 1 }], ['k2', { v: 200 }], ['k3', { v: 30 }]])
-    const merged = threeWayRowMerge(base, ours, theirs)
-    expect(merged.merged.get('k1')).toEqual({ v: 10 })
-    expect(merged.merged.get('k3')).toEqual({ v: 30 })
-    expect(merged.conflicts).toHaveLength(1)
-    expect(merged.conflicts[0]?.key).toBe('k2')
   })
 
   it('reconciles sets with content-intrinsic Negentropy (converging with hidden authorTime=0)', () => {

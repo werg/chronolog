@@ -89,15 +89,39 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
   authorLastOpTime(author: string): number | null
   /** Derive a deterministic, idempotent effect identifier for `(slot, generation)`. */
   effectId(slot: string, generation?: number): string
+  /**
+   * What this topic's newest commands returned as their `result`, oldest first. For a query an
+   * application asks; null in a command and in a query a program asks: no write depends on results.
+   */
+  results<T extends ReducerJsonValue = ReducerJsonValue>(): readonly ReducerWriteResult<T>[] | null
   /** Read a device-local view from an ephemeral topic. */
   importLocalView<T extends ReducerJsonValue = ReducerJsonValue>(domain: string, viewName: string, key: string): T | undefined
+}
+
+/** One kept result: what the command returned, and the write that carried it. */
+export interface ReducerWriteResult<T extends ReducerJsonValue = ReducerJsonValue> {
+  readonly factId: string
+  readonly operationId: string
+  readonly authorHex: string
+  readonly timeMs: number
+  readonly result: T
 }
 
 export type ReducerOutcome<TState extends ReducerJsonValue = ReducerJsonValue> =
   | {
       readonly ok: true
+      readonly keep?: false
       readonly state: TState
+      /** What the command answers; the topic keeps the newest (`config.results` of them). */
+      readonly result?: ReducerJsonValue
       readonly events?: readonly ReducerEvent[]
+    }
+  | {
+      readonly ok: true
+      /** The state stays as it was: such commands on one topic run at once. */
+      readonly keep: true
+      readonly state?: undefined
+      readonly result?: ReducerJsonValue
     }
   | {
       readonly ok: false

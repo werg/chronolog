@@ -1,6 +1,6 @@
 ---- MODULE SnapshotTrust ----
 \* A device's state for one domain: none, a provisional bundle ("pending"), its own replay of the
-\* original facts ("replayed"), or a page-log checkpoint ("checkpoint", chronolog-checkpoint/v3).
+\* original facts ("replayed"), or a page-log checkpoint ("checkpoint", chronolog-checkpoint/v4).
 \* A checkpoint is adopted on its claim: only from a sealer the log trusts (an owner or admin), and
 \* only when the bundle hashes to the signed root; any other is refused and the device replays.
 \* A device signs a checkpoint only from a replayed fold or from a fold continued on a checkpoint.

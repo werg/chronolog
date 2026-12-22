@@ -3,7 +3,7 @@ import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-sig
 import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
-import type { CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, ForkBaseCut, ForkDescriptor, ForkLifetime, ForkScope, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
+import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -505,6 +505,8 @@ export interface LogSessionSnapshot {
     readonly topicRoots: ReadonlyMap<string, string>
     /** The fold's topic and author heads at the capture, as programs read them. */
     readonly foldHeads: DomainFoldHeads
+    /** The results each topic keeps at the capture. */
+    readonly results: ReadonlyMap<string, readonly WriteResult[]>
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
     /** What this state rests on (`LogReadView.evidenceForDomain`), as of the capture. */
@@ -596,8 +598,6 @@ export interface FoldedCut {
   /** The final records; the state folded the first `settledCount`. */
   readonly settled: readonly SettledCommandRecord[]
   readonly settledCount: number
-  /** Final facts folded among the provisional ones (when the final prefix was not a prefix of the fold). */
-  readonly interleavedSettlements?: ReadonlySet<string>
   /** The provisional facts folded after them, in fold order. */
   readonly provisional: readonly SignedFact[]
   /** The engine holding their outcomes (outcomes of folded facts never change in it). */
@@ -866,15 +866,18 @@ export interface ForeignImportActivationResult {
   readonly targetAuthorityTimeMs: number
 }
 
+/**
+ * How long a fork lives: `in-memory` in the returned engine only, `ephemeral` and `persistent` as a
+ * log of its own on the session's service.
+ */
+export type ForkLifetime = 'in-memory' | 'ephemeral' | 'persistent'
+
+/** A fork starts from what this device shows of the domain now, its base named (`ForkBase`), or from `at`. */
 export interface SessionForkOptions {
-  readonly scope: ForkScope
   readonly lifetime: ForkLifetime
-  /** `local`: this device's live fold, in memory. `current`: a child log from this device's current view, its base named (`ForkBase`). */
-  readonly baseCut: ForkBaseCut
-  readonly following: 'none' | 'all' | { readonly domain: string }
-  /** Only for `baseCut: 'current'`: O(1) full-history inherited-epoch fork vs. disclosure-scoped clean-fork reconstruction. */
+  /** O(1) full-history inherited-epoch fork (default) vs. disclosure-scoped clean-fork reconstruction. */
   readonly forkMode?: 'full-history' | 'clean-fork'
-  /** Only for `baseCut: 'current'`: a past moment's base (`LogSession.branchBaseAt`) instead of this device's current view. */
+  /** A past moment's base (`LogSession.branchBaseAt`) instead of this device's current view. */
   readonly at?: { readonly base: ForkBase; readonly tail: readonly SignedFact[]; readonly engine: DomainFoldEngine }
   /** Domain to fork (defaults to the first domain). */
   readonly domain?: string
@@ -888,8 +891,18 @@ export interface SessionForkOptions {
   }
 }
 
+export interface ForkDescriptor {
+  readonly lifetime: ForkLifetime
+  readonly parentLogId: string
+  /** The parent's final cut the base starts from (0: nothing final there). */
+  readonly parentThroughMs: number
+  /** Whether the base holds writes beyond the final cut. */
+  readonly provisional: boolean
+  readonly stateRoot: string
+}
+
 export interface SessionForkResult {
-  readonly descriptor: Omit<ForkDescriptor, 'parentHeight'> & { readonly parentThroughMs: number }
+  readonly descriptor: ForkDescriptor
   readonly engine: DomainFoldEngine
   readonly childLogId?: string
   readonly childGenesis?: DomainLogGenesis

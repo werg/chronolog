@@ -22,7 +22,6 @@ export interface LogSessionForeignAccess {
   readonly foreignSubscriptions: Map<string, ForeignExportSubscription>
   readonly host: LogSession['host']
   readonly verifiedForeignLookups: Map<string, boolean>
-  readonly latestForeignCut: Map<string, ForeignImportCut>
   readonly authority: LogSession['authority']
   readonly logId: LogSession['logId']
   readonly identity: LogSession['identity']
@@ -145,10 +144,6 @@ export async function processForeignExportPush(session: LogSessionForeignAccess,
 
   const keyHex = bytesToHex(lookupKey)
   session.verifiedForeignLookups.set(`${localAlias}@${bundle.cutTimeMs}:${keyHex}`, keyIncluded)
-  session.latestForeignCut.set(localAlias, {
-    cutTimeMs: bundle.cutTimeMs,
-    root: bundle.viewRoot,
-  })
 
   // An import a delegation gives roles through moves only with what changed in its grants
   const held = session.authority?.latest().registers.imports.get(localAlias)

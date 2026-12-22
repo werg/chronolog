@@ -200,8 +200,8 @@ describe('a device keeps its own fold across reopen', () => {
     await settle(app)
     await app.close()
     const keptKey = (await store.keys()).find(k => k.endsWith('/fs/app'))!
-    const record = decodeKernelCbor((await store.get(keptKey))!) as { settled: { state: { settledHeight: number } } }
-    record.settled.state.settledHeight += 1
+    const record = decodeKernelCbor((await store.get(keptKey))!) as { settled: { state: { lastOps: [string, string][] } } }
+    record.settled.state.lastOps[0]![1] = 'f'.repeat(64)
     await store.put(keptKey, encodeKernelCbor(record))
 
     const before = reduces()
@@ -218,7 +218,7 @@ describe('a device keeps its own fold across reopen', () => {
     const cut = (n: number): LogFoldSnapshot<FoldWrite> => ({
       format: LOG_FOLD_SNAPSHOT_FORMAT, logId: 'log', domain: 'app',
       settled: { count: n, digest: String(n), outcomes: [], state: {
-        topics: [['a', null, { n }], ['b', null, untouched]], prefixBindings: [], settledHeight: n,
+        topics: [['a', null, { n }], ['b', null, untouched]],
         lastOps: [], authorLastOps: [],
       } },
     })
@@ -243,7 +243,7 @@ describe('a device keeps its own fold across reopen', () => {
     expect(await reopened.read(store, manifest.settled)).toEqual(cut(2).settled)
     const key = 'fold-pages/log/app/' + manifest.settled.state.topics[0]![2]
     const cold = await reopened.read(store, manifest.settled, new Set())
-    const engine = new DomainFoldEngine({ domain:'app', label:'public', isDefaultDomain:true, topics:['a','b'], logId:'log' })
+    const engine = new DomainFoldEngine({ domain:'app', label:'public', topics:['a','b'], logId:'log' })
     engine.importState(cold!.state)
     await put(key, encodeKernelCbor({ n: 99 }))
     await expect(engine.hydrateTopics(['a'])).rejects.toThrow('FOLD_PAGE_CORRUPT')

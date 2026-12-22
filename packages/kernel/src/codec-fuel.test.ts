@@ -16,7 +16,6 @@ import {
   DEFAULT_COST_SCHEDULE,
   SovereignFuelExhaustedError,
   SovereignFuelMeter,
-  VerifierFuelCeilingError,
 } from './fuel.js'
 
 function makeIdentity(tag: string): { seed: Uint8Array; pub: Uint8Array } {
@@ -131,10 +130,6 @@ describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and crypto suite reg
     expect(caught?.totalFuel).toBe(1000)
     expect(caught?.usage.pageWrites).toBe(1)
     expect(caught?.usage.sqlSteps).toBe(100)
-
-    expect(
-      () => new SovereignFuelMeter({ budget: 5000, unmetered: true, verificationMaxFuel: 10_000 }),
-    ).toThrow(VerifierFuelCeilingError)
   })
 
 })

@@ -37,8 +37,8 @@ export interface CostSchedule {
     readonly call: number
     readonly branch: number
   }
+  readonly perPartMaxFuel: number
   readonly perFactMaxFuel: number
-  readonly perStatementMaxFuel: number
 }
 
 /**
@@ -67,8 +67,8 @@ export const DEFAULT_COST_SCHEDULE: CostSchedule = Object.freeze({
     call: 8,
     branch: 2,
   }),
-  perFactMaxFuel: 5_000_000,
-  perStatementMaxFuel: 50_000_000,
+  perPartMaxFuel: 5_000_000,
+  perFactMaxFuel: 50_000_000,
 })
 
 export const ZERO_USAGE: UsageVector = Object.freeze({
@@ -118,11 +118,11 @@ export function validateCostSchedule(schedule: CostSchedule): void {
       throw new Error(`INVALID_COST_SCHEDULE: weight.${key} must be a non-negative integer`)
     }
   }
-  if (!Number.isSafeInteger(schedule.perFactMaxFuel) || schedule.perFactMaxFuel <= 0) {
-    throw new Error('INVALID_COST_SCHEDULE: perFactMaxFuel must be > 0')
+  if (!Number.isSafeInteger(schedule.perPartMaxFuel) || schedule.perPartMaxFuel <= 0) {
+    throw new Error('INVALID_COST_SCHEDULE: perPartMaxFuel must be > 0')
   }
-  if (!Number.isSafeInteger(schedule.perStatementMaxFuel) || schedule.perStatementMaxFuel < schedule.perFactMaxFuel) {
-    throw new Error('INVALID_COST_SCHEDULE: perStatementMaxFuel must be >= perFactMaxFuel')
+  if (!Number.isSafeInteger(schedule.perFactMaxFuel) || schedule.perFactMaxFuel < schedule.perPartMaxFuel) {
+    throw new Error('INVALID_COST_SCHEDULE: perFactMaxFuel must be >= perPartMaxFuel')
   }
   if (Object.isFrozen(schedule) && Object.isFrozen(schedule.weights)) {
     VALIDATED_SCHEDULES.add(schedule)
@@ -144,7 +144,6 @@ export function computeTotalFuel(usage: UsageVector, schedule: CostSchedule): nu
 }
 
 const SOVEREIGN_FUEL_EXHAUSTED_BRAND = Symbol.for('chronolog.SovereignFuelExhaustedError')
-const VERIFIER_FUEL_CEILING_BRAND = Symbol.for('chronolog.VerifierFuelCeilingError')
 
 export class SovereignFuelExhaustedError extends Error {
   readonly code = 'vm:fuel_exhausted' as const
@@ -159,21 +158,6 @@ export class SovereignFuelExhaustedError extends Error {
   }
   static override [Symbol.hasInstance](value: unknown): boolean {
     return typeof value === 'object' && value !== null && (SOVEREIGN_FUEL_EXHAUSTED_BRAND in value || Object.prototype.isPrototypeOf.call(SovereignFuelExhaustedError.prototype, value))
-  }
-}
-
-export class VerifierFuelCeilingError extends Error {
-  readonly code = 'VERIFIER_FUEL_CEILING_EXCEEDED' as const
-  readonly [VERIFIER_FUEL_CEILING_BRAND] = true
-  constructor(
-    readonly requested: number | 'unmetered',
-    readonly ceiling: number,
-  ) {
-    super(`VERIFIER_FUEL_CEILING_EXCEEDED: requested=${String(requested)} > ceiling=${ceiling}`)
-    this.name = 'VerifierFuelCeilingError'
-  }
-  static override [Symbol.hasInstance](value: unknown): boolean {
-    return typeof value === 'object' && value !== null && (VERIFIER_FUEL_CEILING_BRAND in value || Object.prototype.isPrototypeOf.call(VerifierFuelCeilingError.prototype, value))
   }
 }
 
@@ -200,20 +184,11 @@ export class SovereignFuelMeter {
     readonly budget: number
     readonly schedule?: CostSchedule
     readonly unmetered?: boolean
-    readonly verificationMaxFuel?: number
   }) {
     const schedule = options.schedule ?? DEFAULT_COST_SCHEDULE
     validateCostSchedule(schedule)
     this.#schedule = schedule
     this.#unmetered = options.unmetered === true
-    if (options.verificationMaxFuel !== undefined) {
-      if (this.#unmetered || options.budget > options.verificationMaxFuel) {
-        throw new VerifierFuelCeilingError(
-          this.#unmetered ? 'unmetered' : options.budget,
-          options.verificationMaxFuel,
-        )
-      }
-    }
     if (!this.#unmetered && (!Number.isSafeInteger(options.budget) || options.budget <= 0)) {
       throw new Error('INVALID_FUEL_BUDGET')
     }

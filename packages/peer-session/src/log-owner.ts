@@ -6,6 +6,7 @@
  * trip. The client offers the session's own application API (reads, read views, writes,
  * operations by id, members, invitations, content).
  */
+import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-history.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
@@ -134,7 +135,7 @@ export interface LogOwnerExtensions {
 export type LogOwnerAccess = 'read' | 'write' | 'admin'
 
 const READ_METHODS = new Set([
-  'snapshot', 'query', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'invites',
+  'snapshot', 'query', 'results', 'readView.open', 'pastCheckpoints.keep', 'readView.query', 'readView.queryMany', 'readView.readEvents', 'readView.release', 'members', 'invites',
   'operation.get', 'operation.inspect', 'operation.materialized', 'operation.finalized',
   'content.get', 'content.has', 'content.isPinned', 'sync', 'signals.send', 'signals.subscribe', 'signals.unsubscribe',
   'signals.join', 'signals.leave', 'interests.join', 'interests.leave', 'interests.active', 'interests.mode', 'interests.setMode', 'interests.setAlways', 'presence.set', 'presence.state', 'presence.list', 'presence.members', 'peers.list',
@@ -304,6 +305,7 @@ export function serveLogApplication(
       }
     },
     query: (topic: string, input: unknown) => session.query(topic, input),
+    results: (topic: string, options?: { readonly limit?: number }) => session.results(topic, options),
     queryFinal: (topic: string, input: unknown) => session.queryFinal(topic, input),
     jetDiagnostics: () => session.jetDiagnostics(),
     // Starting points for reads of the past: kept on this device only, the newest few per domain
@@ -700,6 +702,8 @@ export interface RemoteLogApplication {
   /** The fact id of `topic`'s last accepted write (`LogApplicationSession.topicLastOpId`). */
   topicLastOpId(topic: string): string | null
   query<T = unknown>(topic: string, input?: unknown): Promise<T>
+  /** `LogApplicationSession.results`. */
+  results<T = unknown>(topic: string, options?: { readonly limit?: number }): Promise<readonly WriteResult<T>[]>
   queryFinal(topic: string, input?: unknown): ReturnType<LogApplicationSession['queryFinal']>
   readView(): Promise<LogReadView>
   /** `LogApplicationSession.readViewAt`, served by the owner. */
@@ -1042,6 +1046,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     }
   }
   const query = <T>(topic: string, input: unknown = null) => call<T>('query', topic, input)
+  const results = <T>(topic: string, options: { readonly limit?: number } = {}) => call<readonly WriteResult<T>[]>('results', topic, options)
 
   type OpenedRemoteBranch = Pick<LogBranch, 'domain' | 'shared' | 'persisted' | 'persistId' | 'genesis' | 'logId' | 'pending'> & { id: number }
   const wrapRemoteBranch = (opened: OpenedRemoteBranch): RemoteLogBranch => {
@@ -1249,6 +1254,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       return lastOps[name] ?? null
     },
     query,
+    results,
     queryFinal: (topic, input = null) => call<Awaited<ReturnType<LogApplicationSession['queryFinal']>>>('queryFinal', topic, input),
     jetDiagnostics: () => call<ReturnType<LogApplicationSession['jetDiagnostics']>>('jetDiagnostics'),
     readView: () => openView(),

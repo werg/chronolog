@@ -7,29 +7,24 @@ and, for a fork that became a new log, the child's genesis.
 ```ts
 const result = await session.fork({
   domain: 'app',
-  scope: 'log',            // 'log' | { domain } | { topic }
-  baseCut: 'settled',      // 'local' | 'settled'
-  lifetime: 'persistent',  // 'in-memory' | 'local' | 'ephemeral' | 'persistent'
-  following: 'none',       // 'none' | 'all' | { domain }
+  lifetime: 'persistent',  // 'in-memory' | 'ephemeral' | 'persistent'
   forkMode: 'full-history',
 })
 result.childGenesis   // set when a persistent or ephemeral fork created a new log
 ```
 
-## Local and settled cuts
+## The base
 
-- **`baseCut: 'local'`** forks the device's current engine for the domain: its exact local cut,
-  provisional and unsynced writes included. It needs no service and no network. The descriptor is
-  marked `provisional` and records the domain's final cut at the time (`parentThroughMs`).
-- **`baseCut: 'settled'`** replays the domain's settled history on this device and starts the fork
-  from that state. The state comes from this replay, never from a root a service names: a published
-  checkpoint can be stale, of another height or wrong. When the parent's checkpoint is of the same
-  state it shares the same content root, so nothing is copied. The fork binds the programs the
-  domain had at genesis and the bindings in the authority's latest registers.
+A fork starts from what this device shows: the domain's final history and the writes on top of it.
+The state comes from this device's own fold, never from a root a service names: a published
+checkpoint can be stale, of another height or wrong. When the parent's checkpoint is of the same
+state it shares the same content root, so nothing is copied. The descriptor records the final cut
+(`parentThroughMs`) and whether the base holds writes beyond it (`provisional`). `at` starts the
+fork from a past moment instead (`LogSession.branchBaseAt`).
 
 ## Full-history and clean forks
 
-A settled fork has a `forkMode`:
+A fork has a `forkMode`:
 
 - **`full-history`** (the default) inherits the parent's group keys for every epoch this device
   holds (`inheritedGroupKeys`) and this member's pseudonym seeds for those epochs
@@ -48,7 +43,7 @@ tables it rebuilt.
 
 ## A fork as a new page log
 
-With a service, a settled fork whose `lifetime` is `'persistent'` or `'ephemeral'` creates a new page
+With a service, a fork whose `lifetime` is `'persistent'` or `'ephemeral'` creates a new page
 log (`createLog`). Its genesis:
 
 - copies the parent's domains, its authority finality policy (the same signers, window and quorum)
@@ -66,8 +61,8 @@ log (`createLog`). Its genesis:
   (`FORK_BASE_AFTER_GENESIS`).
 
 The child is an ordinary page log from then on: its own facts, its own authority and its own
-finality. A local fork, or a settled fork with lifetime `'in-memory'` or `'local'`, creates no log
-and lives only in the returned engine.
+finality. A fork with lifetime `'in-memory'`, or without a service, creates no log and lives only in
+the returned engine.
 
 ## Fork families: following and merging
 
@@ -128,8 +123,8 @@ import them. Importing syncs with the service; nothing waits for finality.
 
 ## What a fork does not do
 
-- `following` on `fork()` is recorded in the descriptor; it does not stream the parent's facts into
-  the child. Following is the explicit fetch and import above.
+- A fork does not stream the parent's facts into the child. Following is the explicit fetch and
+  import above.
 - A fork confers no authority in its parent, and the parent's later grants, revocations and seals
   do not reach the child.
 - Log-targeted facts stay in their log. To use another log's result without importing its facts,

@@ -1,6 +1,6 @@
 import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
-import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type SignedFact, type UsageVector } from '@chronolog/kernel'
+import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeCasHash, contentResourceHashes, parseCasRef, prefetchMerklePages, type CasPartition, type ContentAddressedStore } from '@chronolog/records'
 import { CONTINUATION_PROFILE, readContinuationDescriptor, type ContinuationDescriptor,
@@ -1290,6 +1290,20 @@ export class DerivationTable implements DeriveHost {
     const basis = a.basis === 'claimed' ? 'claimed' : a.basis === 'proven' ? 'proven'
       : this.#overturnedKeys.has(execKey) ? 'overturned' : this.#verified.has(execKey) ? 'verified' : 'executed'
     return { drvHash: a.keys.drvHash, basis, claimers: a.claimers, ...(a.proofRef === undefined ? {} : { proofRef: a.proofRef }) }
+  }
+
+  /**
+   * A fold of `factIds` ended, `steps` of them still pending. A fold runs facts ahead of their turn
+   * (docs/PARALLEL_FOLDS.md), and what such a run asked for on a state that was not the fact's is
+   * no step of the log: only `steps` stay pending for them.
+   */
+  endFold(factIds: ReadonlySet<string>, steps: readonly PendingStep[] = []): void {
+    for (const [execKey, p] of this.#pending) {
+      if (p.factId === undefined || !factIds.has(p.factId)) continue
+      const same = steps.filter(s => s.derivation === p.keys.drvHash)
+      if (same.length === 0) this.#pending.delete(execKey)
+      else if (!same.some(s => s.factId === p.factId)) this.#pending.set(execKey, { ...p, factId: same[0]!.factId })
+    }
   }
 
   /** The requests pending for the fold of `factId` (`step` names them `pending`). */

@@ -150,16 +150,10 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
       expect(fetchedHashes.has(h)).toBe(false)
     }
 
-    // Active topic has exact 1,000 updates and fork() preserves unhydrated cold pages + exact stateRoot.
+    // Active topic has exact 1,000 updates and clone() preserves unhydrated cold pages + exact stateRoot.
     const activeState = await latecomer.query('active', null)
     expect((activeState as { count: number }).count).toBe(TOTAL_UPDATES / topicNames.length)
-    const forked = latecomer.session.getEngine('app').fork({
-      parentLogId: genesis.logId,
-      scope: { domain: 'app' },
-      lifetime: 'ephemeral',
-      baseCut: 'current',
-      following: 'none',
-    }).engine
+    const forked = latecomer.session.getEngine('app').clone()
     expect(forked.computeStateRoot()).toBe(expectedRoot)
     for (const h of coldPageHashes) {
       expect(fetchedHashes.has(h)).toBe(false)

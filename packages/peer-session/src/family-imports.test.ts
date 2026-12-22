@@ -316,7 +316,7 @@ describe('a copy and the base facts its genesis names', () => {
       expect(fact!.authorTime).toBe(clock.t + aheadMs)
 
       // The copy, at this same service millisecond: its base holds the post
-      const forked = await parent.session.fork({ domain: 'board', scope: 'log', baseCut: 'current', lifetime: 'persistent', following: 'none' })
+      const forked = await parent.session.fork({ domain: 'board', lifetime: 'persistent' })
       const childGenesis = forked.childGenesis!
       expect(childGenesis.origin?.base?.tailCount).toBe(1)
       expect(childGenesis.origin?.base?.tailThrough?.factId).toBe(computeFactId(fact!))
@@ -627,13 +627,13 @@ describe('the fold applies a family command once, as itself or imported', () => 
   const oracle: AuthorityOracle = { can: () => true, isSealed: () => false, fuelBudget: () => ({ mode: 'metered', max: 10_000 }) }
   /** The fold of the family root, or of its copy. */
   const engine = (logId = ROOT) => {
-    const e = new DomainFoldEngine({ domain: 'board', label: 'public', isDefaultDomain: true, topics: ['board'], logId, familyRootLogId: ROOT })
+    const e = new DomainFoldEngine({ domain: 'board', label: 'public', topics: ['board'], logId, familyRootLogId: ROOT })
     e.registerProgram(program)
     e.bindInitial('board', program.hash, [])
     return e
   }
   const apply = async (e: DomainFoldEngine, facts: readonly SignedFact[]) =>
-    (await e.applyBatch({ facts, authorityPosition: 0, authority: oracle, statementTimeMs: 0, isSettled: true, height: 1 })).outcomes.map(o => [o.status, o.reason])
+    (await e.fold(facts.map(fact => ({ fact, authority: oracle, authorityPosition: 0, timeMs: 0 })))).map(o => [o.status, o.reason])
   const command = (text: string, target: FactTarget) => signFact({ v: 1, author: author.publicKey, authorTime: 10, target, label: 'public',
     parts: [{ kind: 'command', topic: 'board', command: 'post', input: { text } }] }, author.signingSeed)
   /** An import some device signed by hand, past every check a service or session makes. */

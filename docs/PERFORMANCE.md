@@ -1118,20 +1118,9 @@ still fetched by the session and the builtin hints at once. That double fetch pr
 
 ### Topic concurrency and live public writes
 
-Inside one batch the kernel can run up to four adjacent, single-command facts
-on distinct, already bound topics concurrently. Module bindings without a
-derivation host opt in automatically. Native DomainPrograms can opt in with
-`parallel: true` only when pure and reentrant. Worker availability determines
-whether overlapping promises also use multiple cores. Derivation hosts keep
-evidence during execution, so they stay ordered. An upgrade, import, assumption,
-dynamic topic, repeated target or multi-part transaction ends the window.
-
-Every candidate sees the same immutable prefix. Topic reads, including values
-copied for serialization, and access to history heads invalidate a candidate
-when an earlier accepted change affects its view. The kernel repeats that
-candidate against the committed prefix. Only the canonical result consumes
-statement fuel and contributes outcomes. A host interruption commits just the
-preceding prefix. A single process-tree topic remains one write target.
+Facts of one domain run at the same time and commit in log order. What a fact read decides
+whether its run stands, so nothing declares which topics it touches, and derivation hosts take
+part. See [parallel folds](PARALLEL_FOLDS.md).
 
 A live service notice can carry a complete group of public facts from one
 domain, up to 48 KiB of encoded facts. A reader without mesh links checks them
@@ -1184,7 +1173,7 @@ same tree from scratch. This changes domain roots and requires a coordinated
 upgrade across readers and writers. The tree reuses unchanged chunks, though
 its in-memory index can still copy arrays of pointers.
 
-Device fold snapshots use `chronolog/fold-snapshot/v2`. A manifest under
+Device fold snapshots use `chronolog/fold-snapshot/v3`. A manifest under
 `ls/<log>/fs/<domain>` references content-addressed topic values and groups
 of up to 64 outcomes under `fold-pages/<log>/<domain>/`. The store writes
 pages before replacing the manifest and retires superseded pages afterwards.

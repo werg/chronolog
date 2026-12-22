@@ -231,7 +231,7 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     leave()
   })
 
-  it('DomainFoldEngine.fork() preserves unhydrated TopicPage without faulting cold topics and matches computeStateRoot', async () => {
+  it('DomainFoldEngine.clone() preserves unhydrated TopicPage without faulting cold topics and matches computeStateRoot', async () => {
     const { DomainFoldEngine, TopicPage, encodeKernelCbor } = await import('@chronolog/kernel')
     const { bytesToHex, sha256Sync } = await import('@chronolog/canonical')
     const coldValue = { items: Array.from({ length: 16 }, (_, i) => `item-${i}`) }
@@ -240,22 +240,14 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     const engine = new DomainFoldEngine({
       domain: 'app',
       label: 'public',
-      isDefaultDomain: true,
       topics: ['active', 'cold'],
       logId: 'a'.repeat(64),
     })
     engine.bindInitial('active', 'cas:sha256-' + '1'.repeat(64), { count: 1 })
     engine.bindInitial('cold', 'cas:sha256-' + '2'.repeat(64), coldPage)
 
-    const { engine: forked, descriptor } = engine.fork({
-      parentLogId: 'a'.repeat(64),
-      scope: 'log',
-      lifetime: 'persistent',
-      baseCut: 'current',
-      following: 'none',
-    })
+    const forked = engine.clone()
     expect(loadSpy).not.toHaveBeenCalled()
-    expect(descriptor.stateRoot).toBe(engine.computeStateRoot())
     expect(forked.computeStateRoot()).toBe(engine.computeStateRoot())
     // Cold topic remains lazy until explicitly hydrated
     expect(forked.exportState(true).topics.find(([t]) => t === 'cold')?.[2]).toBe(coldPage)

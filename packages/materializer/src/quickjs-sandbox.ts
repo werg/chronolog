@@ -268,8 +268,6 @@ export type {
 } from './sqlite-driver.js'
 
 export interface QuickJsSandboxOptions {
-  /** Optional verifier profile: reject a larger/unmetered resolved invocation without executing it. */
-  readonly verificationMaxFuel?: number
   /** Optional static pre-compiled WebAssembly.Module (required on Cloudflare Workers). */
   readonly wasmModule?: WebAssembly.Module
   /** A loaded SQLite-CAS driver (eager). Without one, `builtins` can provide it when a program first needs it. */
@@ -365,6 +363,11 @@ export interface ReducerInvocationInput {
    * / SQL `chronolog_op` throw (`op_outcome:unavailable`).
    */
   readonly foldHeads?: InvocationFoldHeads | undefined
+  /**
+   * `ctx.results()`: the newest results of the queried topic's commands, oldest first. Only a query
+   * an application asks has them: for a command, and what a program queries, they are null.
+   */
+  readonly results?: JsonValue | undefined
   /** Optional local incremental Datalog/Prolly view lookup callback (`ctx.importLocalView`). */
   readonly localViewReader?: ((domain: string, viewName: string, key: string) => JsonValue | undefined) | undefined
   readonly imports: Readonly<Record<string, string>>
@@ -635,7 +638,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, config,
+  (topic, query, can, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, results, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, results, config,
     effectId(slot, generation = 0) {
       const result = effectId(slot, generation);
       if (result.code) __reject(result.code);
@@ -710,7 +713,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView', 'results'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -3157,6 +3160,8 @@ export class QuickJsSandbox {
               const val = input.localViewReader?.(domain, viewName, key)
               return val === undefined ? ctx.undefined : vmView(val)
             }
+            case 'results':
+              return input.results === undefined ? ctx.null : vmView(input.results)
             case 'topic':
               return readTopicCached(vmString(args[0])).dup()
             case 'query': {

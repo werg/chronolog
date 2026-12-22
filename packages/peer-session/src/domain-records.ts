@@ -278,11 +278,11 @@ export function foldEngineOptionsOf(record: DomainRecord, log: { readonly logId:
     topics: record.topics,
     logId: log.logId,
     ...(log.familyRootLogId !== undefined ? { familyRootLogId: log.familyRootLogId } : {}),
-    ...(fuel > DEFAULT_COST_SCHEDULE.perFactMaxFuel ? {
+    ...(fuel > DEFAULT_COST_SCHEDULE.perPartMaxFuel ? {
       costSchedule: {
         ...DEFAULT_COST_SCHEDULE,
-        perFactMaxFuel: fuel,
-        perStatementMaxFuel: Math.max(DEFAULT_COST_SCHEDULE.perStatementMaxFuel, fuel),
+        perPartMaxFuel: fuel,
+        perFactMaxFuel: Math.max(DEFAULT_COST_SCHEDULE.perFactMaxFuel, fuel),
       },
     } : {}),
   }

@@ -36,7 +36,7 @@ export function checkpointTopicPageHash(page: TopicPage): string | undefined {
  * device stores from it. A bundle or stored base of any other format is unreadable: a reader
  * refuses the bundle, and a device drops the base and folds the domain again from the start.
  */
-export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v3'
+export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v4'
 
 /** A domain's final fold through the final cut `throughMs` (author time) and its referenced content. */
 export interface LogCheckpointHeader {
@@ -46,7 +46,7 @@ export interface LogCheckpointHeader {
   readonly throughMs: number
   /** Facts the fold applied (those of an earlier checkpoint included). */
   readonly entryCount: number
-  readonly state: Omit<DomainFoldState, 'settledHeight'>
+  readonly state: DomainFoldState
   /** Per-topic externalized public CAS topic pages (keyed by topic name); inline value slot in `state.topics` is `null`. */
   readonly topicPages?: Readonly<Record<string, CheckpointTopicPage>>
   readonly nodes: readonly string[]

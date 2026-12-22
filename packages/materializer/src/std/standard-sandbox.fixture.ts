@@ -43,7 +43,7 @@ export async function standardSandbox(initial: Record<string, JsonValue>, grants
         logId, author, authorTimestampMs: time ?? 10 * seq, operationId: `op-${seq}`, opId: seq.toString(16).padStart(64, '0'),
         updates: [{ topic, input }], updateIndex: 0, visibility: 'public',
       }) as ReducerOutcome
-      if (result.ok) topics = { ...topics, [topic]: result.state }
+      if (result.ok && result.keep !== true) topics = { ...topics, [topic]: result.state }
       return result
     },
   }

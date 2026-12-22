@@ -76,14 +76,14 @@ const authority: AuthorityOracle = { can: () => true, isSealed: () => false, fue
 const logId = bytesToHex(sha256Sync(utf8('verify:page-log-fold-heads')))
 
 function engine(): DomainFoldEngine {
-  const e = new DomainFoldEngine({ domain: 'app', label: 'public', isDefaultDomain: true, topics: [...TOPICS], logId })
+  const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: [...TOPICS], logId })
   e.registerProgram(program)
   for (const t of TOPICS) e.bindInitial(t, program.hash, [])
   return e
 }
 
 const apply = (e: DomainFoldEngine, fact: SignedFact) =>
-  e.applyBatch({ facts: [fact], authorityPosition: 0, authority, statementTimeMs: 0, isSettled: true })
+  e.fold([{ fact, authority, authorityPosition: 0, timeMs: 0 }])
 
 const headsOf = (e: DomainFoldEngine) => {
   const h = e.foldHeads()
@@ -115,7 +115,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
               return [a.slice(0, 8), h === undefined ? null : [h.opId, h.authorTimestampMs] as const]
             })),
           }
-          const { outcomes } = await apply(full, fact)
+          const outcomes = await apply(full, fact)
           expect(outcomes.every(o => o.status === 'accepted')).toBe(!step.refused)
           if (!step.refused) {
             for (const t of step.topics) {
@@ -200,7 +200,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     time += 10
     await app.write('counter', 'add', 5)
     expect(app.session.getEngine('app').computeStateRoot()).not.toBe(replay.computeStateRoot())
-    const { settledHeight: _height, ...state } = replay.exportState()
+    const state = replay.exportState()
     expect((await app.session.exportCheckpoint('app'))?.header.state).toEqual(state)
     await cold.close()
     await app.close()
