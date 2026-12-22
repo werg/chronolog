@@ -161,7 +161,8 @@ export interface DomainProgram {
     readonly keep?: boolean
     /**
      * What the command answers its author with, as data: part of its outcome, and among its topic's
-     * results (`getTopicResults`) for every replica to query. No command reads results.
+     * results (`getTopicResults`) for every replica to query. A command reads results only of
+     * earlier updates of its own fact (`ctx.resultOf`).
      */
     readonly result?: unknown
   }>
@@ -230,6 +231,11 @@ export interface DomainFoldContext {
    */
   readonly updates: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   readonly updateIndex: number
+  /**
+   * What an earlier update of this fact answered (`result`), by its place in `updates`; undefined
+   * for one that answered nothing, this one or a later one. (Shared: callers must not change it.)
+   */
+  resultOf(updateIndex: number): unknown
   /** Content the fact declares beyond its parts (`UnsignedFact.content`; a private fact's only declarations). */
   readonly content: readonly string[]
   readonly effectiveTimeMs: number
@@ -1357,6 +1363,10 @@ export class DomainFoldEngine {
             commandId: writing.commandId ?? intentId,
             updates,
             updateIndex: writing.parts.slice(0, partIndex).filter(p => p.kind === 'command').length,
+            resultOf: i => {
+              const at = writing.parts.flatMap((p, index) => p.kind === 'command' ? [index] : [])[i]
+              return at === undefined ? undefined : stagedOutcomes.find(o => o.partIndex === at)?.result
+            },
             content: writing.content ?? [],
             effectiveTimeMs,
             domain: this.domain,
@@ -1503,6 +1513,7 @@ export class DomainFoldEngine {
                   commandId: ctx.commandId,
                   updates: [...applyUpdates],
                   updateIndex: applyUpdates.length - 1,
+                  resultOf: i => i === ctx.updateIndex ? res.result : ctx.resultOf(i),
                   content: ctx.content,
                   effectiveTimeMs: ctx.effectiveTimeMs,
                   domain: ctx.domain,

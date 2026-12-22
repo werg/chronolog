@@ -266,6 +266,11 @@ declare module 'chronolog/reducer' {
      * application asks; null in a command and in a query a program asks: no write depends on results.
      */
     results<T = unknown>(): readonly ReducerWriteResult<T>[] | null
+    /**
+     * What an earlier update of this write answered as its `result`, by its place in `tx.updates`:
+     * null when it answered nothing, for this update, a later one, and in a query.
+     */
+    resultOf<T = unknown>(updateIndex: number): T | null
     /** A view this device registered locally. Ephemeral topics only: a durable reduce that calls it is rejected. */
     importLocalView<T = unknown>(domain: string, viewName: string, key: string): T | undefined
   }

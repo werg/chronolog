@@ -368,6 +368,8 @@ export interface ReducerInvocationInput {
    * an application asks has them: for a command, and what a program queries, they are null.
    */
   readonly results?: JsonValue | undefined
+  /** `ctx.resultOf(i)`: what the updates before this one in its write answered, by their place. */
+  readonly earlierResults?: readonly JsonValue[]
   /** Optional local incremental Datalog/Prolly view lookup callback (`ctx.importLocalView`). */
   readonly localViewReader?: ((domain: string, viewName: string, key: string) => JsonValue | undefined) | undefined
   readonly imports: Readonly<Record<string, string>>
@@ -638,7 +640,7 @@ ${REDUCER_REJECTION_PRELUDE}
 const _stringify = JSON.stringify;
 ${VIEW_PRELUDE}
 [JSON, JSON.parse, _stringify, String, Object.is,
-  (topic, query, can, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, results, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, results, config,
+  (topic, query, can, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, effectId, importLocalView, results, resultOf, config, logId, views) => _freeze({ views, logId, topic, query, can, reject: __reject, opOutcome, topicLastOpId, authorLastOpId, authorLastOpTime, importLocalView, results, resultOf, config,
     effectId(slot, generation = 0) {
       const result = effectId(slot, generation);
       if (result.code) __reject(result.code);
@@ -713,7 +715,7 @@ function entryModuleSource(moduleSpecifier: string, exportName: string): string 
 type HostBuiltin = 'chronolog:crypto' | 'chronolog:cas' | 'chronolog:blob' | 'chronolog:wasm' | 'chronolog:sqlite' | 'chronolog:pages' | 'chronolog:prolly' | 'chronolog:machine' | 'chronolog:derive'
 
 /** `ctx` members implemented by host functions, in the prelude's `makeCtx` argument order. */
-const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView', 'results'] as const
+const CTX_MEMBER_NAMES = ['topic', 'query', 'can', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'effectId', 'importLocalView', 'results', 'resultOf'] as const
 type CtxMemberName = typeof CTX_MEMBER_NAMES[number]
 
 /** The per-invocation host side every VM callback of a (possibly restored) phase 1 goes through. */
@@ -3162,6 +3164,11 @@ export class QuickJsSandbox {
             }
             case 'results':
               return input.results === undefined ? ctx.null : vmView(input.results)
+            case 'resultOf': {
+              const indexH = args[0]
+              const index = indexH !== undefined && ctx.typeof(indexH) === 'number' ? ctx.getNumber(indexH) : -1
+              return vmView(input.earlierResults?.[index] ?? null)
+            }
             case 'topic':
               return readTopicCached(vmString(args[0])).dup()
             case 'query': {

@@ -278,6 +278,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           },
         } }),
         method: 'reduce',
+        ...(ctx.updateIndex > 0 ? { earlierResults: ctx.updates.slice(0, ctx.updateIndex).map((_, i) => (ctx.resultOf(i) ?? null) as JsonValue) } : {}),
         state: (state ?? null) as JsonValue,
         payload: (input ?? null) as JsonValue,
         // `opId` names this write (its intent id) and `factId` the signed fact carrying it;

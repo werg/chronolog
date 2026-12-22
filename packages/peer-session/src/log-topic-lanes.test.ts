@@ -79,6 +79,24 @@ describe('topics of one domain', () => {
     expect(await b.session.query('d', 'slow', null)).toEqual([1])
   }, 30_000)
 
+  it('a later update of a write reads what an earlier one answered, and nothing else reads it', async context => {
+    const { a } = await page(context)
+    const program = await putPackageDag(a.cas, { name: 'test/answers', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' }, files: { 'index.mjs': `export default {
+      reduce(state, tx, ctx) {
+        if (tx.payload.answer !== undefined) return { ok: true, keep: true, result: { said: tx.payload.answer } };
+        return { ok: true, state: [0, 1, 2, 7, -1, 'x'].map(i => ctx.resultOf(i)) };
+      },
+      query(state, input, ctx) { return input === 'now' ? ctx.resultOf(0) : state; }
+    };` } }, 'public')
+    for (const topic of ['slow', 'quick']) expect((await a.session.bindTopic({ domain: 'd', topic, module: program.ref, imports: {} })).ok).toBe(true)
+    await a.session.authorCommand({ domain: 'd', topic: 'slow', command: 'do', input: { answer: 'one' }, more: [{ topic: 'quick', command: 'do', input: { read: true } }] })
+    expect(await a.session.query('d', 'quick', null)).toEqual([{ said: 'one' }, null, null, null, null, null])
+    // A write of its own has no earlier update, whatever the topic keeps
+    await a.session.authorCommand({ domain: 'd', topic: 'quick', command: 'do', input: { read: true } })
+    expect(await a.session.query('d', 'quick', null)).toEqual([null, null, null, null, null, null])
+    expect(await a.session.query('d', 'slow', 'now')).toBeNull()
+  }, 30_000)
+
   it('keeps the newest results of a topic with its state: read by any device, and on from a checkpoint or a reopen', async context => {
     const { a, device, writer } = await page(context)
     const program = await putPackageDag(a.cas, { name: 'test/results', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' }, files: { 'index.mjs': `export default {

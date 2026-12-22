@@ -94,6 +94,11 @@ export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonVa
    * application asks; null in a command and in a query a program asks: no write depends on results.
    */
   results<T extends ReducerJsonValue = ReducerJsonValue>(): readonly ReducerWriteResult<T>[] | null
+  /**
+   * What an earlier update of this write answered as its `result`, by its place in `tx.updates`:
+   * null when it answered nothing, for this update, a later one, and in a query.
+   */
+  resultOf<T extends ReducerJsonValue = ReducerJsonValue>(updateIndex: number): T | null
   /** Read a device-local view from an ephemeral topic. */
   importLocalView<T extends ReducerJsonValue = ReducerJsonValue>(domain: string, viewName: string, key: string): T | undefined
 }

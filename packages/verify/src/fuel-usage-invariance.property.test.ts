@@ -286,7 +286,7 @@ describe('fuel usage is a function of the call alone', () => {
         const payload = payloadOf(o)
         const ctx = {
           label: 'public', domain: 'app', topic: 'w', settled: true, meter,
-          beforeWork: () => undefined, readableTopics: () => ({ other: 3 }),
+          beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: 3 }),
           topicPrograms: () => new Map([['other', other.programHash]]),
           authorityGrants: () => undefined,
           foldHeads: () => undefined,

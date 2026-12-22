@@ -37,7 +37,7 @@ A command may answer with a `result`: plain data, at most 1 MiB (`RESULT_TOO_LAR
 
 A command that returns `keep: true` leaves its topic's state as it was. Such commands do not conflict, so any number of them on one topic run at once. Results are added in log order at commit.
 
-No command can read results, which is what lets them commute. Applications read them with `app.results(topic, { limit })` or through the program's own `query`, where `ctx.results()` gives them oldest first. In a `reduce`, and in a query a program asks, `ctx.results()` is `null`.
+No command can read the results its topic keeps, which is what lets them commute. A later update of the same write can read what an earlier one answered, with `ctx.resultOf(i)` (`i` is its place in `tx.updates`). Applications read them with `app.results(topic, { limit })` or through the program's own `query`, where `ctx.results()` gives them oldest first. In a `reduce`, and in a query a program asks, `ctx.results()` is `null`.
 
 The OS topic (chronolog-os `os/<name>`) answers each run this way. A run that creates no account, needs no root and writes no file or staged topic keeps the state, so runs on one OS go on at once.
 
