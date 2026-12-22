@@ -13,7 +13,7 @@ A domain fold runs independent facts at the same time. Every replica still ends 
 
 `ahead` is the engine with every finished fact that rests on nothing unfinished. Sessions show it and write from it, so a long command holds up only what depends on it. It never holds a state that some set of the log's facts would not give in order. `trial()` copies it to try a fact on; a fact that rests on an unfinished one is refused there as `fact-unfinished`, not answered.
 
-A run about to do costly work calls `ctx.beforeWork()`. The engine stops it there if what it has read so far may still change, and starts it again once that is settled. A derivation that is already answered does not call it.
+A run about to do costly work calls `ctx.beforeWork()`. The engine stops it there if what it has read so far may still change, and starts it again once that is settled. A derivation that is already answered does not call it. Facts expected to change nothing (`keep`) do not count, so long runs go on beside each other. Where a trusted claim of the step does not hold on what was read, it calls `ctx.beforeWork(true)`: its author claimed it at the fact's turn, so the run waits for every fact before it and takes the claim then.
 
 ## Derived applies
 

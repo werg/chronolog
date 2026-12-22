@@ -224,6 +224,32 @@ describe('DomainFoldEngine: results', () => {
     expect(calls.filter(c => c === 'run4')).toHaveLength(1)
   })
 
+  it('a run that doubts what it read waits for every fact before it, one that does not goes on beside them', async () => {
+    const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['os'], logId: LOG_ID })
+    const worked: string[] = []
+    e.registerProgram({
+      hash: SRC, parallel: true, results: 3,
+      async reduce(state, command, input, ctx) {
+        const { n } = input as { n: number }, s = state as { accounts: number }
+        if (command === 'odd') {
+          await new Promise(resolve => setTimeout(resolve, 5))
+          // It leaves the state as it was, until it does not
+          return n < 10 ? { state: null, keep: true } : { state: { accounts: s.accounts + 1 } }
+        }
+        ctx.beforeWork(command === 'doubt')
+        worked.push(`${command}${n} on ${s.accounts}`)
+        return { state: null, keep: true, result: s.accounts }
+      },
+    })
+    e.bindInitial('os', SRC, { accounts: 0 })
+    await e.fold(batch([run(1, 'odd'), run(2, 'sure'), run(3, 'doubt')]))
+    worked.length = 0
+    await e.fold(batch([run(11, 'odd'), run(12, 'sure'), run(13, 'doubt'), run(14, 'odd'), run(15, 'doubt')]))
+    expect(worked.filter(w => w.startsWith('sure'))).toEqual(['sure12 on 0', 'sure12 on 1'])
+    expect(worked.filter(w => w.startsWith('doubt'))).toEqual(['doubt13 on 1', 'doubt15 on 2'])
+    expect(e.getTopicResults('os').map(r => r.result)).toEqual([1, 1, 2])
+  })
+
   it('refuses a result too large to keep, and it changes nothing', async () => {
     const large = run(2, 'large')
     const { e } = await both([run(1), large])

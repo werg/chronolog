@@ -82,6 +82,8 @@ interface FoldJob {
   /** Its interruption is past recovering: the fold stops at its turn. */
   final?: boolean
   told?: boolean
+  /** It doubted what it read (`beforeWork(true)`): it runs again once every fact before it is finished. */
+  wary?: boolean
   /** It is in the view ahead. */
   shown?: boolean
 }
@@ -265,9 +267,11 @@ export interface DomainFoldContext {
   /**
    * For a host to call before work that costs more than running the command again (a derivation):
    * throws, to be passed on, when a fact before this one may still change what the command read.
-   * The command then runs again once none can.
+   * The command then runs again once none can. A fact before it that is expected to change nothing
+   * (`keep`) does not count, unless `doubted`: the host has a sign that what the command read is not
+   * what it will read at its turn. Then every fact before it is to be finished first.
    */
-  beforeWork(): void
+  beforeWork(doubted?: boolean): void
   importLocalView(domain: string, viewName: string, key: string): unknown
 }
 
@@ -971,8 +975,9 @@ export class DomainFoldEngine {
     }
     const missing = this.#missing, tried = missing === 'all' || missing.size > 0
     const unfinished = () => { throw new FoldInterruptedError({ reason: 'fact-unfinished' }) }
-    const beforeWork = () => {
-      if (this.#mayChange(job, run) || (tried && [...run.reads.keys()].some(k => (missing as ReadonlySet<string>).has(k)))) unfinished()
+    const beforeWork = (doubted = false) => {
+      if (doubted && this.#mayChange(job, run, true)) job.wary = true
+      if (job.wary === true && this.#mayChange(job, run, true) || this.#mayChange(job, run) || (tried && [...run.reads.keys()].some(k => (missing as ReadonlySet<string>).has(k)))) unfinished()
     }
     void (async () => {
       if (tried && this.#rests(missing, job.row.fact)) unfinished()
@@ -984,14 +989,17 @@ export class DomainFoldEngine {
     })().then(() => end('done'), (error: unknown) => end('failed', error))
   }
 
-  /** Whether what `run` of `job` read so far is not what the facts before it leave, or may not be yet. */
-  #mayChange(job: FoldJob, run: FactRun): boolean {
+  /**
+   * Whether what `run` of `job` read so far is not what the facts before it leave, or may not be yet:
+   * by what those still to finish are expected to write or, `whatever`, by anything they could.
+   */
+  #mayChange(job: FoldJob, run: FactRun, whatever = false): boolean {
     if (run.reads.size === 0) return false
     const last = new Map<string, FactRun>(), open = new Set<string>()
     for (const before of this.#jobs) {
       if (before === job) break
       if (before.shown === true) for (const k of before.run!.writes) last.set(k, before.run!)
-      else if (before.plan === null) return true
+      else if (before.plan === null || whatever) return true
       else for (const k of [...before.plan === undefined ? [] : [...before.plan.claims, ...this.#changes(before.plan)], ...before.state === 'done' ? before.run!.writes : []]) open.add(k)
     }
     for (const [key, version] of run.reads) if (open.has(key) || (last.get(key) ?? this.#versions.get(key) ?? null) !== version) return true
@@ -1026,7 +1034,7 @@ export class DomainFoldEngine {
     }
     let ahead: DomainFoldEngine | null = null
     const blocked = new Set<string>()
-    let all = false
+    let all = false, finished = true
     const tried = this.#missing === 'all' || this.#missing.size > 0
     const free = (keys: Iterable<string>) => { for (const k of keys) if (blocked.has(k)) return false; return true }
     for (let i = 0; i < jobs.length; i++) {
@@ -1050,13 +1058,14 @@ export class DomainFoldEngine {
       const early = job.state === 'failed' && !open && job.error instanceof FoldInterruptedError && job.error.reason === 'fact-unfinished' && !tried
       if (job.state === 'failed' && stands && !early && !job.final) this.#recover(job)
       else if (job.state === 'waiting' || early || (ended && !open && !stands)) {
-        if (this.#active < FOLD_RUNS && (plan === null || ((!plan.alone || i === 0) && free(plan.needs) && free(plan.own.map(o => o.topic))))) {
+        if (this.#active < FOLD_RUNS && (job.wary !== true || finished) && (plan === null || ((!plan.alone || i === 0) && free(plan.needs) && free(plan.own.map(o => o.topic))))) {
           delete job.final
           // A run keeps the view it started from, however far the view ahead goes on meanwhile
           this.#start(job, ahead === null ? this : ahead.#copy(), i > 0)
         }
       }
       if (plan === null) { all = true; break }
+      finished = false
       for (const k of plan.claims) blocked.add(k)
       for (const k of this.#changes(plan)) blocked.add(k)
       if (job.state === 'done') for (const k of job.run!.writes) blocked.add(k)

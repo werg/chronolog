@@ -725,7 +725,14 @@ export class DerivationTable implements DeriveHost {
     const keys = this.#keys(request, d)
     if (!doesQueryLog(d) && this.#options.abortFor?.(factId) === undefined && !this.#defers(keys.execKey, factId)) {
       const existing = this.#inFlight.get(keys.execKey)
-      if (existing !== undefined) { await existing; return }
+      if (existing !== undefined) {
+        try { await existing } catch (err) {
+          // It stopped for the facts before its own (`beforeWork`), which says nothing of this one's
+          if (!(err instanceof FoldInterruptedError) || err.reason !== 'fact-unfinished') throw err
+          await this.#resolve(request, view, factId, run)
+        }
+        return
+      }
       const p = this.#resolveUncached(d, keys, request, view, factId, run)
       this.#inFlight.set(keys.execKey, p)
       try { await p } finally { if (this.#inFlight.get(keys.execKey) === p) this.#inFlight.delete(keys.execKey) }
@@ -811,6 +818,8 @@ export class DerivationTable implements DeriveHost {
         this.#learn(taken)
         return
       }
+      // Its author claimed it at its turn: turned down here, it is for a state still to come
+      if (taken === null && this.#eligibleClaimOutputs(keys.drvHash, d.profile, policy).size > 0) run?.beforeWork?.(true)
       if (policy.mode === 'claims-only') {
         throw new FoldInterruptedError({
           reason: 'host-fault',

@@ -274,7 +274,7 @@ export function createModuleProgram(binding: BindRegister, options: ModuleProgra
           answer: (request, view, factId) => derive.answer(request, view, factId),
           resolve: async (request, view, factId, resolving) => {
             if (derive.answer(request, view) === undefined) ctx.beforeWork()
-            await derive.resolve(request, view, factId, resolving)
+            await derive.resolve(request, view, factId, { ...resolving, beforeWork: doubted => { ctx.beforeWork(doubted) } })
           },
         } }),
         method: 'reduce',

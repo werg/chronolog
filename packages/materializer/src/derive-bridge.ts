@@ -165,6 +165,12 @@ export interface DeriveHost {
 export interface DeriveScheduling {
   readonly priority?: ComputePriority
   readonly nested?: boolean
+  /**
+   * Throws when a fact before the asking one may still change what the asking one read (kernel
+   * `beforeWork`). Called with `true` when an eligible claim of this step does not hold here: it was
+   * made at the fact's turn, so what a run ahead of that turn read is in doubt.
+   */
+  readonly beforeWork?: (doubted?: boolean) => void
 }
 
 const PENDING_BRAND = Symbol.for('chronolog.derivation-pending')

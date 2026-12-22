@@ -442,6 +442,31 @@ describe('chronolog:derive reading the log', () => {
     } finally { resume(); sandbox.dispose() }
   })
 
+  it('never runs, or leaves pending, what a claim answers once the topics it read are finished', async () => {
+    const { env, at } = await logSetup(true)
+    const sandbox = new QuickJsSandbox()
+    const claims = [await claim(env, { price: 4 }, { prices: [{ q: { key: 'tea' }, answer: 4 }] }, ALICE)]
+    const req = { fn: env.fn, inputs: { k: 'tea' }, context: null }
+    try {
+      for (const defer of [undefined, { forMs: 60_000, now: () => 0, applies: () => true }]) {
+        const s = counting(sandbox)
+        const t = new DerivationTable({ cas: env.cas, sandbox: s, allowed: new Set([env.fn]), claims: () => claims,
+          policy: { mode: 'trust', trustedSigners: new Set([ALICE]), threshold: 1 }, ...(defer === undefined ? {} : { defer }) })
+        // A fold ahead of its turn: the fact before it is still about to set the price the claim read
+        let read = false
+        const early = at({ get prices() { read = true; return { tea: 3 } } }, t, req)
+        const beforeWork = (doubted?: boolean) => { if (read && doubted === true) throw new Error('UNFINISHED') }
+        await expect(t.resolve(req, early, ALICE, { beforeWork })).rejects.toThrow('UNFINISHED')
+        expect([s.counts.runs, t.hasPending]).toEqual([0, false])
+        // At its turn the claim holds
+        const turn = at({ prices: { tea: 4 } }, t, req)
+        await t.resolve(req, turn, ALICE, { beforeWork: () => undefined })
+        expect(t.answer(req, turn)).toEqual({ output: { price: 4 } })
+        expect([s.counts.runs, t.hasClaimed]).toEqual([0, true])
+      }
+    } finally { sandbox.dispose() }
+  })
+
   it('checks a displaced provisional result against its original log view before finality', async () => {
     const { env, at } = await logSetup(true)
     const sandbox = new QuickJsSandbox()
