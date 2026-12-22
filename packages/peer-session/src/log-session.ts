@@ -2448,18 +2448,7 @@ export class LogSession {
   /** Where a domain's settled fold starts: its checkpoint, if it booted from one. */
   checkpointBaseOf(domain: string) {
     const base = this.#checkpointBases.get(domain)
-    if (base) return { throughMs: base.throughMs, entryCount: base.entryCount, withdrawn: base.withdrawn ?? 0 }
-  }
-
-  /**
-   * Domains whose checkpoint base is from before `LogCheckpointHeader.settled`, in a domain whose
-   * listings hide author times: a listing of a fact the checkpoint settled may hold its cut there
-   * for good. A newer checkpoint that names them replaces the base (`installCheckpoints` with `rebase`).
-   */
-  staleCheckpointBases(): readonly string[] {
-    const out: string[] = []
-    for (const [domain, base] of this.#checkpointBases) if (base.settled === undefined && metadataHiddenAt(this, domain, base.throughMs)) out.push(domain)
-    return out
+    if (base) return { throughMs: base.throughMs, entryCount: base.entryCount, withdrawn: base.withdrawn }
   }
 
   /** The chain heads the checkpoint a domain started from names (docs/FINALITY.md "Statements from a checkpoint"); empty without. */
@@ -9809,7 +9798,6 @@ export class LogSession {
       guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
       anchorHeads: (domain, throughMs) => this.#anchorHeads(domain, throughMs),
       settledTail: (domain, throughMs, heads) => this.#settledTail(domain, throughMs, heads),
-      staleCheckpointBase: domain => this.staleCheckpointBases().includes(domain),
       startChains: (domain, heads) => this.#startChains(domain, heads),
       restartChains: (domain, heads) => this.#restartChains(domain, heads),
       startLane: (domain, sequence) => this.#startLane(domain, sequence),

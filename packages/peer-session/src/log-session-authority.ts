@@ -79,7 +79,7 @@ async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise
     const known = session.knownFacts.get(domain)
     const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
     const base = session.checkpointBases.get(domain)
-    if (base !== undefined && (base.withdrawn ?? 0) < withdrawn.size) session.staleCheckpoints.add(domain)
+    if (base !== undefined && base.withdrawn < withdrawn.size) session.staleCheckpoints.add(domain)
     if (!touched) continue
     session.settledEngines.delete(domain)
     await session.rebuildDomainEngine(domain)

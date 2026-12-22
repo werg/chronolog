@@ -871,7 +871,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     await reader.caughtUp()
     expect(reader.session.checkpointBaseOf('app')).toBeDefined()
     await reader.close()
-    // A base this version does not read (an older format, without author heads), under a root of its own
+    // A base of another format, under a root of its own
     const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
     const { checkpointStateRoot } = await import('./log-session.js')
     const { decodeLogWire, encodeLogWire } = await import('./log-wire.js')
@@ -1047,9 +1047,9 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     let listingTime: number | undefined
     const { host, now, settlement, settle, clock } = anchoringService(() => listingTime ?? Date.now())
     const { createPseudonym } = await import('./log-session-identity.js')
-    const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
+    const { decodeKernelCbor } = await import('@chronolog/kernel')
     const { checkpointStateRoot } = await import('./log-session.js')
-    const { decodeLogWire, encodeLogWire } = await import('./log-wire.js')
+    const { decodeLogWire } = await import('./log-wire.js')
     const owner = createLogIdentity()
     const member = createLogIdentity()
     const groupId = 'b2'.repeat(32)
@@ -1117,53 +1117,15 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     // The checkpoint names the late write (its every alias) settled
     const header = await headerOf(store)
     expect(header.settled?.length).toBeGreaterThan(0)
-    expect(reader.session.staleCheckpointBases()).toEqual([])
     expect(await follow(reader)).toEqual({ cut: app.session.finality('app').finalThroughMs, count: app.session.finality('app').finalCount })
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(11)
-    await reader.close()
-
-    // A base from before `settled` (stripped, under a root of its own): the listing holds its cut at the checkpoint's
-    const old = new MemoryBytesStore()
-    const stuck = await LogApplicationSession.open({ genesis, identity: member, host, store: old, syncIntervalMs: 0, now })
-    await stuck.caughtUp()
-    await stuck.close()
-    const k = await baseKey(old)
-    const { settled: _settled, ...stripped } = await headerOf(old)
-    const text = encodeLogWire(stripped)
-    await old.put(k, encodeKernelCbor({ stateRoot: checkpointStateRoot(text), header: text }))
-    const again = await LogApplicationSession.open({ genesis, identity: member, host, store: old, syncIntervalMs: 0, now })
-    await again.caughtUp()
-    expect(again.session.staleCheckpointBases()).toEqual(['app'])
-    const floor = stripped.throughMs
-    expect((await follow(again)).cut).toBe(floor)
-    // While running: a newer checkpoint, asked for once the reboot interval passed, replaces the base
-    expect((await app.publishCheckpoint('app')).length).toBe(1)
-    await again.caughtUp()
-    expect(again.session.staleCheckpointBases()).toEqual(['app'])
-    clock.offsetMs += 60_000
-    expect(await follow(again)).toEqual({ cut: app.session.finality('app').finalThroughMs, count: app.session.finality('app').finalCount })
-    expect(again.session.staleCheckpointBases()).toEqual([])
-    expect((await again.query<{ n: number }>('counter', null)).n).toBe(17)
-    await again.close()
-
-    // On reopen: a device holding a base from before `settled` installs the newest checkpoint at boot
-    const older = new MemoryBytesStore()
-    const pre = await LogApplicationSession.open({ genesis, identity: member, host, store: older, syncIntervalMs: 0, now })
-    await pre.caughtUp()
-    await pre.close()
-    const k2 = await baseKey(older)
-    const { settled: _s2, ...stripped2 } = await headerOf(older)
-    const text2 = encodeLogWire(stripped2)
-    await older.put(k2, encodeKernelCbor({ stateRoot: checkpointStateRoot(text2), header: text2 }))
-    for (let i = 0; i < 2; i++) await app.write('counter', 'inc', { more: i })
-    await settle(app)
-    expect((await app.publishCheckpoint('app')).length).toBe(1)
-    const reopened = await LogApplicationSession.open({ genesis, identity: member, host, store: older, syncIntervalMs: 0, now })
-    await reopened.caughtUp()
-    expect(reopened.session.staleCheckpointBases()).toEqual([])
-    expect(await follow(reopened)).toEqual({ cut: app.session.finality('app').finalThroughMs, count: app.session.finality('app').finalCount })
-    expect((await reopened.query<{ n: number }>('counter', null)).n).toBe(22)
-    for (const s of [reopened, app]) await s.close()
+    // One that names none, where author times are hidden, is no checkpoint of this domain
+    const { settled: _settled, ...bare } = (await app.session.exportCheckpoint('app'))!.header
+    const stateRoot = checkpointStateRoot(bare), { throughMs } = bare
+    const claim = signCheckpointClaim(owner, { logId: genesis.logId, domain: 'app', throughMs, stateRoot })
+    const bundle = encodeCheckpointBundle({ header: bare, stateRoot, nodes: [] })
+    expect(await reader.session.installCheckpoints([{ checkpoint: { throughMs, stateRoot, claim }, bundle }])).toMatchObject({ installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_HEADS_INVALID' }] })
+    for (const s of [reader, app]) await s.close()
   }, 180_000)
 
   it('a reopened device reads its stored content ahead: one fault brings the faulted node\'s neighbours', async () => {

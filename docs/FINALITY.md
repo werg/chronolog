@@ -569,11 +569,9 @@ checkpoint's signed `settled` is the only source; nothing a statement says adds 
 `AnchorChainHeads.tla` checks that an honest signer's listings of a settled fact hold nothing
 outside it (`SettledTailCovers`). A signer that lists a fact twice, or shows a wrong time past the
 cut, still holds such a device's cut where a replica of the whole history passes it; no decision
-differs. A device whose base predates `settled` in a domain with sealed author times
-(`staleCheckpointBases`) asks the service for its newest checkpoint at boot and every minute, and
-moves to the first newer one that names them. Entries whose author time is sealed show none, so a
-device that started from a checkpoint takes them past the cut whatever the time shown, and decides
-them by their facts' own times.
+differs. A reader refuses a checkpoint of a domain with sealed author times that has no `settled`.
+Entries whose author time is sealed show none, so a device that started from a checkpoint takes them
+past the cut whatever the time shown, and decides them by their facts' own times.
 
 #### Checkpoints from peers
 

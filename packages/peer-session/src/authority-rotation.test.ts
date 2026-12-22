@@ -331,14 +331,14 @@ it('an offline certificate refuses a late rotation as the replicas do', async ()
   await verifyFinalityCertificate(made.certificate, cas)
 })
 
-it('a log stopped by a rotation under 0.3.3 moves again once reopened', async () => {
+it('a log whose replaced signer was away waits at the rotation, and goes on when it comes back days later', async () => {
   const { clock, owner, own, olds, youngs, open, round } = await log(people(1), people(1))
   const all = [own, ...olds, ...youngs]
   await round(all)
   const at = clock.t += 5
   const turned = await own.submitAuthority(rotation(youngs.map(s => s.identity))) as { factId: string }
   await own.submitAuthority(guest())
-  // What 0.3.3 left behind: everyone holds the rotation, the new signer signed for days, the old one never again
+  // The new signer signs for days, the old one nothing
   for (const s of [...olds, ...youngs]) await reconcilePeerSessions(own, s)
   const stopped = through(own)
   expect(stopped).toBeLessThan(at)

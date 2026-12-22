@@ -39,20 +39,9 @@ export function checkpointTopicPageHash(page: TopicPage): string | undefined {
  */
 export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v4'
 
-/**
- * The format before results: the same state, its topics keeping none. It is read, never written: a
- * log's service may have pruned the history behind such a checkpoint, which then is the only way in.
- */
-const RESULTLESS_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v3'
-
-/** Whether this version reads a checkpoint, or a stored base, of `format`. */
-export function readsCheckpointFormat(format: unknown): boolean {
-  return format === LOG_CHECKPOINT_FORMAT || format === RESULTLESS_CHECKPOINT_FORMAT
-}
-
 /** A domain's final fold through the final cut `throughMs` (author time) and its referenced content. */
 export interface LogCheckpointHeader {
-  readonly format: typeof LOG_CHECKPOINT_FORMAT | typeof RESULTLESS_CHECKPOINT_FORMAT
+  readonly format: typeof LOG_CHECKPOINT_FORMAT
   readonly logId: string
   readonly domain: string
   readonly throughMs: number
@@ -62,7 +51,8 @@ export interface LogCheckpointHeader {
   /** Per-topic externalized public CAS topic pages (keyed by topic name); inline value slot in `state.topics` is `null`. */
   readonly topicPages?: Readonly<Record<string, CheckpointTopicPage>>
   readonly nodes: readonly string[]
-  readonly withdrawn?: number
+  /** How many facts the log had withdrawn when the checkpoint was made: they are left out of it. */
+  readonly withdrawn: number
   /**
    * The guest facts at or before `throughMs` that the guest limits counted in a window reaching
    * past it (log-guest-quota.ts): a device starting from the checkpoint counts them with the facts
@@ -80,7 +70,7 @@ export interface LogCheckpointHeader {
    * In a domain whose listings hide author times: the ids of facts at or before `throughMs` a signer
    * may still list after its head (`settledTailAt`), every alias, sorted. A device starting from
    * this checkpoint takes them as decided, as a replica holding them does, so such a listing holds
-   * nothing. A base without it in such a domain is from before it (`LogSession.staleCheckpointBases`).
+   * nothing. Present exactly in such a domain.
    */
   readonly settled?: readonly string[]
   /**

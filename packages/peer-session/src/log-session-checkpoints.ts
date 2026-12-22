@@ -6,7 +6,7 @@ import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogChec
 import { encodeKernelCbor, TopicPage, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
 import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
-import { authorityGenesisOf } from './log-session-genesis.js'
+import { authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { PAGE } from '@chronolog/authority'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, type ModulePrograms } from './log-programs.js'
@@ -15,7 +15,6 @@ import type { BootCheckpoint, DomainRecord, DomainLogGenesis, TransferredCasNode
 import {
   CHECKPOINT_TOPIC_PAGE_INLINE_BYTES,
   LOG_CHECKPOINT_FORMAT,
-  readsCheckpointFormat,
   type LogCheckpointBundle,
   checkpointPosition,
   checkpointBaseRecord,
@@ -55,8 +54,6 @@ export interface LogSessionCheckpointsAccess {
   anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[]
   /** The facts a checkpoint naming `heads` settles past them (`LogCheckpointHeader.settled`): undefined for none to name, null past the bound. */
   settledTail(domain: string, throughMs: number, heads: readonly AnchorChainHead[]): readonly string[] | null | undefined
-  /** Whether `domain`'s base is from before `LogCheckpointHeader.settled` (`LogSession.staleCheckpointBases`). */
-  staleCheckpointBase(domain: string): boolean
   /** Start the domain's chains at a checkpoint's heads, before its statements are read. */
   startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Start them again at a later checkpoint's heads, the chains held already included (a rebase). */
@@ -296,7 +293,7 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   const { header, nodes, headerText } = decodeCheckpointBundle(bundle)
   const domain = header.domain
   named(domain)
-  if (!readsCheckpointFormat(header.format) || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
+  if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || !session.domainSpecs.has(domain)) throw new Error('CHECKPOINT_NOT_THIS_LOG')
   const claim = checkpoint.claim
   if (!verifyCheckpointClaim(claim) || claim.logId !== session.logId || claim.domain !== domain || claim.throughMs !== header.throughMs || claim.stateRoot !== checkpointStateRoot(headerText) || claim.stateRoot !== checkpoint.stateRoot || checkpoint.throughMs !== claim.throughMs) throw new Error('CHECKPOINT_CLAIM_INVALID')
   const authorityFinal = session.decide(AUTHORITY_DOMAIN)?.finalThroughMs ?? null
@@ -309,9 +306,9 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   const regs = session.authorityView!.atTime(position).registers
   if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, position)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
   if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
-  if ((header.withdrawn ?? 0) < session.authorityView!.latest().registers.withdrawn.size) throw new Error('CHECKPOINT_WITHDRAWN')
+  if (!(header.withdrawn >= session.authorityView!.latest().registers.withdrawn.size)) throw new Error('CHECKPOINT_WITHDRAWN')
   if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
-  if (header.settled !== undefined && !validSettledTail(header.settled)) throw new Error('CHECKPOINT_HEADS_INVALID')
+  if (metadataHiddenAt(session.authorityView!, domain, header.throughMs) ? !validSettledTail(header.settled) : header.settled !== undefined) throw new Error('CHECKPOINT_HEADS_INVALID')
   if (header.topicPages !== undefined) {
     if (header.topicPages === null || typeof header.topicPages !== 'object' || Array.isArray(header.topicPages)) {
       throw new Error('CHECKPOINT_TOPIC_PAGES_INVALID')
@@ -368,7 +365,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         if (candidate.checkpoint?.claim?.domain === AUTHORITY_DOMAIN) {
           const { header, nodes, headerText } = decodeCheckpointBundle(candidate.bundle)
           domain = header.domain
-          if (!readsCheckpointFormat(header.format) || header.logId !== session.logId || domain !== AUTHORITY_DOMAIN || !header.authority) {
+          if (header.format !== LOG_CHECKPOINT_FORMAT || header.logId !== session.logId || domain !== AUTHORITY_DOMAIN || !header.authority) {
             throw new Error('CHECKPOINT_NOT_THIS_LOG')
           }
           const claim = candidate.checkpoint.claim
@@ -419,9 +416,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         }
         const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
         if (rebase.has(domain)) {
-          // A base from before `settled` is replaced only by one that names them
-          const stale = session.staleCheckpointBase(domain)
-          if (!(session.prunedBehind.has(domain) || (stale && header.settled !== undefined)) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+          if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
         } else if (session.checkpointBases.has(domain) || [...session.knownFacts.get(domain)?.values() ?? []].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
           // A fact past the cut folds on the base as one pulled after it would (a device writes
           // while it reads the checkpoint); one at or before it is history the base would hide

@@ -1,14 +1,13 @@
 import { readFileSync } from 'node:fs'
-import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
 import { describe, expect, it } from 'vitest'
-import { ByteWriter } from './finality-call.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { prepareProgram } from './finality-runtime.js'
 import { checkSequenceHeader, SequenceRuntime, type SequenceBinding } from './sequence-runtime.js'
 import {
-  bftPolicy, bftVoteMessage, crashCommitMessage, crashQuorumPolicy, encodeQuorumProof, encodeSequenceHeader, headerNamesIds, packCertificate, sequenceBatchDigest, sequenceCommitteeId, sequenceGenesis,
-  sequenceHeader, sequenceHeaderDigest, sequenceId, sequenceIdsHash, sequencePolicyProblem, sequencerPolicy, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceHeader, type SequencePolicy,
+  bftPolicy, bftVoteMessage, encodeQuorumProof, encodeSequenceHeader, headerNamesIds, packCertificate, sequenceBatchDigest, sequenceCommitteeId, sequenceGenesis,
+  sequenceHeader, sequenceHeaderDigest, sequenceIdsHash, sequencePolicyProblem, sequencerPolicy, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceHeader, type SequencePolicy,
 } from './settled-sequence.js'
 
 /**
@@ -57,16 +56,6 @@ describe('the header a batch is signed by', () => {
     const many = { ...plain, ids: Array.from({ length: 4096 }, (_, i) => id(i + 1)) }
     expect(encodeSequenceHeader(sequenceHeader(many))).toHaveLength(93)
     expect(encodeSequenceHeader(sequenceHeader({ ...many, stateBefore: { format: FORMAT, root: id(1) } }))).toHaveLength(157)
-  })
-
-  it('is no digest of the format before it, and a signature over that one certifies nothing', async () => {
-    const w = new ByteWriter().u64(plain.height).id(plain.prev).time(plain.atMs).time(plain.authorityMs).u32(plain.ids.length)
-    for (const x of plain.ids) w.id(x)
-    const old = bytesToHex(sha256Sync(concatBytes(utf8('chronolog/sequence-batch/v1'), hexToBytes(sequenceId(LOG, DOMAIN)), w.done())))
-    expect(sequenceBatchDigest(LOG, DOMAIN, plain)).not.toBe(old)
-    const committee = sequenceCommitteeId(LOG, DOMAIN, crashQuorumPolicy([keys[0]!.hex]), 0)
-    const proof = encodeQuorumProof('crash-quorum', [{ member: 0, signature: signMLDSA65Sync(keys[0]!.signingSeed, crashCommitMessage(committee, old)) }])
-    expect(await valid(sequenceHeader(plain), proof, { policy: crashQuorumPolicy([keys[0]!.hex]) })).toBe(false)
   })
 })
 

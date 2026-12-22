@@ -1,4 +1,4 @@
-import { readsCheckpointFormat, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
+import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
@@ -90,7 +90,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
     for (const [d, b] of loaded.checkpointBases) {
-      if (b !== null && readsCheckpointFormat(b.format) && b.logId === session.logId && b.domain === d) {
+      if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) {
         if (d === AUTHORITY_DOMAIN) {
           if (!b.authority) { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d); continue }
           try {
@@ -117,7 +117,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     // A kept starting point for the past this version cannot read, or whose state no longer hashes
     // to its root, is dropped
     for (const { domain, throughMs, base } of loaded.pastCheckpoints) {
-      if (base !== null && readsCheckpointFormat(base.format) && base.logId === session.logId && base.domain === domain && base.throughMs === throughMs) session.keepPastCheckpoint(base)
+      if (base !== null && base.format === LOG_CHECKPOINT_FORMAT && base.logId === session.logId && base.domain === domain && base.throughMs === throughMs) session.keepPastCheckpoint(base)
       else session.store?.dropPastCheckpoint(domain, throughMs)
     }
     session.takeStoredAnchors(loaded.anchors)
