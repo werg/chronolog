@@ -155,6 +155,7 @@ export {
   BUILD_FORMAT_PREFIX,
   wasiProcV3Build,
   wasiProcV3BuildKey,
+  wasiProcV3BuildSource,
   WASI_PROC_V3_BUILD_FORMAT,
   type BuildSpec,
   type ProgramBuilds,

@@ -10080,6 +10080,7 @@ export class LogSession {
       get derivations() { return session.#derivations },
       fetchContentInto: (...args) => this.#fetchContentInto(...args),
       latestAnswer: fn => this.#latestAnswer(fn),
+      buildsFor: (domain, topic) => this.#buildsFor(domain, topic),
       programs: this.#programs,
       initialBindings: this.#initialBindings,
       settledHistory: this.#settledHistory,

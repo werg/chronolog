@@ -2,9 +2,10 @@ import { bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chrono
 import { decodeProllyNodeCached, getProllyValueNodeSync, rangeProllyKeysSync } from '@chronolog/prolly'
 import { canonicalJson, JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import {
-  CasContentInvalidError, casRef, computeBlobDagHash, contentListNodes, decodeTreeNode, MerklePageFile, openBlobDagSync, openContentList, parseCasRef, tryDecodePackageNode,
+  CasContentInvalidError, casRef, computeBlobDagHash, contentListNodes, MerklePageFile, openBlobDagSync, openContentList, parseCasRef,
   type BlobDagReader, type CasPartition, type ContentAddressedStore, type ContentList, type MerklePageSize,
 } from '@chronolog/records'
+import { packageNodeOf, treeNodeOf } from './decoded-nodes.js'
 import { PagedFile, type PagedFileStore, type StagedContent, type StagedFile, type StoredContent, type StoredFile } from './paged-file.js'
 import { MissingContentNodesError, MissingContentTreeError, type MissingDependencyError } from './sandbox-errors.js'
 
@@ -22,6 +23,12 @@ export function wasiDriveRoot(context: JsonValue | undefined): string | null {
  * (`writeFile { casRef }`), its blob stored with the answer.
  */
 export const DRIVE_INLINE_WRITE_BYTES = 16 * 1024
+/**
+ * The most files a run writes inline. Each inline file is a command of its own for every replica to
+ * apply; a run that writes more (a scaffold, a copy of a folder) sends them all by reference, as one
+ * `writeTree`, however small they are.
+ */
+export const DRIVE_INLINE_WRITE_FILES = 64
 /** The text of the content list a drive `writeTree` names: ASCII JSON `{ format, files: [[path, ref, size], ...] }`. */
 export const DRIVE_FILE_LIST_FORMAT = 'chronolog-file-list/v1'
 /** The most files one `writeTree` list holds. */
@@ -48,10 +55,11 @@ export function keepContent(contents: StagedContent[], { content }: StagedFile):
 
 /**
  * The commands that write a run's files (drive paths, sorted): inline (`writeFile { base64 }`)
- * while they fit DRIVE_INLINE_WRITE_BYTES, the rest by reference, their blobs pushed to `blobs`.
- * Files by reference of mode 0o644 (within one of `scopes`, drive paths, where there are any) go as
- * one `writeTree` of the deepest directory above them all, so a run that writes a thousand files
- * stages one command; a lone file, or one of another mode, as `writeFile { casRef }`.
+ * while they fit DRIVE_INLINE_WRITE_BYTES, the rest by reference, their blobs pushed to `blobs`;
+ * all by reference when there are more than DRIVE_INLINE_WRITE_FILES. Files by reference of mode
+ * 0o644 (within one of `scopes`, drive paths, where there are any) go as one `writeTree` of the
+ * deepest directory above them all, so a run that writes a thousand files stages one command; a lone
+ * file, or one of another mode, as `writeFile { casRef }`.
  * With `inlineBytes` 0 every file goes by reference.
  * A file stored in pages goes as them, holes and all (`writeFile { pageRoot }`).
  */
@@ -61,6 +69,7 @@ export function stageDriveFiles(
   const writes: DriveCommand[] = []
   const groups = new Map<string, [string, string, number][]>()
   let inline = 0
+  if (contents.length > DRIVE_INLINE_WRITE_FILES) inlineBytes = 0
   for (const [path, content, mode] of contents) {
     const size = content.byteLength
     if (inlineBytes > 0 && inline + size <= inlineBytes) {
@@ -620,7 +629,7 @@ export class PackageMounts {
       const hash = parseCasRef(this.#packages[name]!)
       const node = this.#cas.getSyncView(hash, this.#partition)
       if (node === null) return this.#unheldRoots(hash)
-      const pkg = tryDecodePackageNode(node.bytes, node.links)
+      const pkg = packageNodeOf(node)
       const lib = pkg?.tool?.libRoot === undefined ? undefined : parseCasRef(pkg.tool.libRoot)
       idx = { files: new Map(), dirs: new Set(['/']), ...(lib !== undefined ? { lib, libRoot: lib } : {}) }
       if (pkg !== null) {
@@ -630,7 +639,7 @@ export class PackageMounts {
         idx.files.set('/' + name + '.wasm', hash)
       } else {
         try {
-          indexFiles(idx, decodeTreeNode(node.bytes, node.links).entries)
+          indexFiles(idx, treeNodeOf(node).entries)
         } catch {
           // Chunked executable. Validate the blob structure at first file access.
           idx.files.set('/' + name + '.wasm', hash)
@@ -641,7 +650,7 @@ export class PackageMounts {
     if (idx.libRoot !== undefined && lib) {
       const tree = this.#cas.getSyncView(idx.libRoot, this.#partition)
       if (tree === null) return this.#unheldLibraries(idx.libRoot)
-      indexFiles(idx, decodeTreeNode(tree.bytes, tree.links).entries, '/lib')
+      indexFiles(idx, treeNodeOf(tree).entries, '/lib')
       delete idx.libRoot
     }
     return idx

@@ -364,4 +364,59 @@ describe('ContentAddressedStore.hydrateTree retained bound', () => {
       expect(await bounded.hydrateTree(small.root, 'public')).toBe(false)
     } finally { releaseBounded() }
   })
+
+  /** A tree of `count` leaves of `size` bytes in a new store, and a reader that counts what it reads of it. */
+  const stored = async (count: number, size: number, options: { readonly maxCacheBytes?: number } = {}) => {
+    const store = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store })
+    const leaves: string[] = []
+    for (let i = 0; i < count; i++) leaves.push(await writer.put(new Uint8Array(size).fill(i + 1), [], 'public'))
+    const root = await writer.put(new TextEncoder().encode('package'), leaves, 'public')
+    let reads = 0
+    const counting = new Proxy(store, { get(target, key) {
+      const value: unknown = Reflect.get(target, key, target)
+      if (typeof value !== 'function') return value
+      return (...args: unknown[]) => {
+        if (key === 'get') reads++
+        if (key === 'getMany') reads += (args[0] as readonly string[]).length
+        return Reflect.apply(value, target, args) as unknown
+      }
+    } })
+    const reader = new ContentAddressedStore({ store: counting, ...options })
+    const run = async (): Promise<number> => {
+      const before = reads
+      const release = reader.retainReads({ wholeTrees: true })
+      try {
+        expect(await reader.hydrateTree(root, 'public')).toBe(true)
+        expect(leaves.map(leaf => reader.getSync(leaf, 'public')?.bytes[0])).toEqual(leaves.map((_, i) => i + 1))
+      } finally { release() }
+      return reads - before
+    }
+    return { reader, leaves, run }
+  }
+
+  it('a second run of a program finds the tree the first one read in memory, within the cache bound', async () => {
+    const { reader, run } = await stored(40, MiB)
+    expect(await run()).toBe(41)
+    expect(await run()).toBe(0)
+    expect(reader.cacheBytes).toBeLessThanOrEqual(64 * MiB)
+  })
+
+  it('a tree larger than the cache is read again, and leaves what the cache held', async () => {
+    const { reader, leaves, run } = await stored(40, MiB, { maxCacheBytes: 8 * MiB })
+    await reader.getMany(leaves.slice(0, 3), 'public')
+    expect(await run()).toBe(38)
+    expect(await run()).toBe(38)
+    expect(reader.cacheBytes).toBeLessThanOrEqual(8 * MiB)
+  })
+
+  it('content deleted while a reader held it is not in the cache after it', async () => {
+    const { reader, leaves, run } = await stored(4, 1024)
+    const release = reader.retainReads({ wholeTrees: true })
+    await run()
+    await reader.deleteNodes([leaves[1]!], 'public')
+    release()
+    expect(reader.hasLoadedSync(leaves[1]!, 'public')).toBe(false)
+    expect(await reader.get(leaves[1]!, 'public')).toBeNull()
+  })
 })

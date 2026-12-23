@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A command that writes many files keeps them.** A shell command that wrote a hundred small files, or made a hundred folders, ran out of the fuel of its entry and lost all of them. More than 64 files now go as one `writeTree`, and the drive writes its tree once for all the changes of a command. The events of single writes no longer name a tree root.
+- **A program run again starts from memory.** What a run read of its packages goes to the read cache when it ends (`maxCacheBytes`, 64 MiB as before), where only the browser's run lane kept it, and the listing of a package is decoded once while its node is held. A `python3 -c pass` run again takes a third of the time.
+- **A page branch takes the builds its packages pin.** A private workspace or a preview looked only in its own table, and lowered and metered each program itself: 1.4 s for Python in a browser. It now fetches the pinned build when it takes it, as the session does, and keeps what it builds to itself.
+- **Breaking: a program's build is named by its content address (`chronolog-build/wasi-proc-v3/v2`),** so a device that takes a kept or pinned build no longer reads, fetches or hashes the source: a first run loads half as much. `wasiProcV3BuildSource(bytes, lowering)` is what `wasiProcV3BuildKey` takes now. Images make their pins again.
+- **A browser compresses large nodes off its thread,** with the platform's `CompressionStream`, before the write's guarded window. `encodeCasBodyAsync` is that for callers of their own.
+
 ### On-log modules
 
 ## [0.3.7] - 2026-12-23

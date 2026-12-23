@@ -49,8 +49,8 @@ async function vfsHarness(options: { readonly maxFuel?: number; readonly cas?: C
     reportUsage: true,
     onCasRead: (hash: string) => { reads.add(hash) },
   }
-  const run = async (command: string, args: Record<string, unknown>, account?: string) => {
-    seq++
+  const run = async (command: string, args: Record<string, unknown>, account?: string, as?: number) => {
+    seq = as ?? seq + 1
     const opId = seq.toString(16).padStart(64, '0')
     const batch = cas.beginBatch()
     const res = await sandbox.invoke({
@@ -616,4 +616,64 @@ it('rejects malformed path assertions rather than accepting an empty preconditio
     }
     expect(h.state()).toBeNull()
   } finally { h.sandbox.dispose() }
+})
+
+/** Run `commands` as the drive output of one operation: in one `applyFrom`, or each in its own as the same operation. */
+async function applyStaged(h: Awaited<ReturnType<typeof vfsHarness>>, topics: Record<string, JsonValue>, commands: readonly JsonValue[], as: number) {
+  topics['machine'] = { driveOutput: { opId: as.toString(16).padStart(64, '0'), commands: [...commands] } }
+  return h.run('applyFrom', { topic: 'machine' }, undefined, as)
+}
+
+it('applyFrom leaves the drive its writes leave one at a time, refusals included, for generated sequences', async () => {
+  let seed = 20261223
+  const pick = (n: number) => { seed = (Math.imul(seed, 1103515245) + 12345) >>> 0; return (seed >>> 8) % n }
+  const paths = ['/a', '/a/b', '/a/b/c', '/a/d', '/e', '/e/f', '/g']
+  const path = () => pick(12) === 0 ? '/locked/x' : paths[pick(paths.length)]!
+  const step = (): JsonValue => {
+    const at = path()
+    switch (pick(10)) {
+      case 0: case 1: case 2: return { command: 'writeFile', arguments: { path: at, text: `v${pick(4)}` } }
+      case 3: return { command: 'mkdir', arguments: { path: at } }
+      case 4: return { command: 'append', arguments: { path: at, text: '+' } }
+      case 5: return { command: 'move', arguments: { from: at, to: path(), overwrite: pick(2) === 0 } }
+      case 6: return { command: 'delete', arguments: { path: at } }
+      case 7: return { command: 'chmod', arguments: { path: at, mode: 0o600 + pick(8) } }
+      case 8: return { command: 'symlink', arguments: { path: at, target: 'b' } }
+      default: return { command: 'writeFile', arguments: { path: at, text: 'x', expectedVersion: pick(3), onConflict: 'reject' } }
+    }
+  }
+  const policy = { adminPaths: ['/locked'] }
+  const outcomes = { accepted: 0, refused: 0 }
+  const together = await vfsHarness({ policy, topics: {} }), topicsA = {} as Record<string, JsonValue>
+  const a = await vfsHarness({ policy, topics: topicsA, cas: together.cas })
+  for (let round = 1; round <= 250; round++) {
+    const before = a.state()
+    const commands = Array.from({ length: 1 + pick(5) }, step)
+    const topicsB = {} as Record<string, JsonValue>
+    const b = await vfsHarness({ policy, topics: topicsB, cas: together.cas, state: before })
+    try {
+      let single: { ok: boolean; code?: string | undefined } = { ok: true }
+      for (const command of commands) {
+        single = await applyStaged(b, topicsB, [command], round)
+        if (!single.ok) break
+      }
+      const batch = await applyStaged(a, topicsA, commands, round)
+      expect({ ok: batch.ok, code: batch.code }, JSON.stringify(commands)).toEqual({ ok: single.ok, code: single.code })
+      expect(a.state(), JSON.stringify(commands)).toEqual(single.ok ? b.state() : before)
+      outcomes[single.ok ? 'accepted' : 'refused']++
+    } finally { b.sandbox.dispose() }
+  }
+  expect(outcomes.accepted).toBeGreaterThan(20)
+  expect(outcomes.refused).toBeGreaterThan(20)
+  a.sandbox.dispose()
+  together.sandbox.dispose()
+})
+
+it('one command that writes many files fits in the fuel of one fact', async () => {
+  const topics = {} as Record<string, JsonValue>
+  const h = await vfsHarness({ topics, maxFuel: 1_000_000 })
+  const commands = Array.from({ length: 1000 }, (_, i) => ({ command: 'writeFile', arguments: { path: `/tree/d${i % 20}/f${i}`, base64: bytesToBase64(utf8(`file ${i}\n`)) } }))
+  expect(await applyStaged(h, topics, commands, 1)).toMatchObject({ ok: true })
+  expect(await h.query<unknown[]>('readdir', { path: '/tree/d7' })).toHaveLength(50)
+  h.sandbox.dispose()
 })
