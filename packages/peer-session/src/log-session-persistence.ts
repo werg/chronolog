@@ -8,7 +8,7 @@ import type { SeatSecrets } from './seat-secrets.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import { loadAfter, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
+import { loadAfter, type AddedToRestored, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
 import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
@@ -23,6 +23,7 @@ export interface LogSessionPersistenceAccess {
   readonly ownBuilds: Map<string, string>
   readonly serviceCursors: Map<string, string>
   readonly voteCursors: Map<string, string>
+  addedToRestored(added: AddedToRestored | null): void
   /** Take the votes on `domain` that this device's store kept. */
   takeStoredVotes(domain: string, votes: readonly KeptEntry[]): Promise<void>
   readonly checkpointBases: Map<string, LogBase>
@@ -130,6 +131,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   session.keys.restore(loaded.keys)
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
+  session.addedToRestored(loaded.addedToRestored)
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.voteCursors.set(d, c.votes) }
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)

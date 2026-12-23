@@ -814,6 +814,13 @@ export interface LogApplicationStatus {
    */
   readonly hostMissing: boolean
   /**
+   * The service got this log back from a device's copy after it lost it. It signs nothing in it, so what is written since isn't
+   * final. A device that holds more than that copy adds it by itself as it syncs (`LogSession.addToRestored`).
+   */
+  readonly hostRestored: boolean
+  /** While the service has a log that was given back: how many entries held here it isn't known to have. Until they are there, only this device has them. */
+  readonly onlyHere: number
+  /**
    * The service answered that the log is gone for good (`LOG_GONE`: the page it belonged to was
    * deleted). This session asks no more, on no timer and with no signal stream, until someone asks
    * it to: `sync()`, a write, `operations.retry`, `setOnline(true)` or `network.resume()`. What the
@@ -4703,6 +4710,8 @@ export class LogApplicationSession {
       wrongRoots: [...this.session.wrongRoots],
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
+      hostRestored: this.session.hostRestored !== null,
+      onlyHere: this.session.onlyHere,
       hostGone: this.#hostGone,
       canRestoreHost: this.session.canRestoreHost,
     }
@@ -4715,12 +4724,32 @@ export class LogApplicationSession {
    */
   async restoreHost(): Promise<{ readonly restored: boolean; readonly entries: number; readonly lockboxes: number }> {
     const res = await this.session.restoreHost()
-    // Lockboxes this device delivered went with the service: deliver them again
+    this.#serviceLostKeys()
+    await this.sync()
+    return res
+  }
+
+  /** The keys this device sealed for others went with the service's store: it seals them again. */
+  #serviceLostKeys(): void {
     this.#delivered.clear()
     this.session.seatSecrets.sealAgain()
     this.#needsBoot = true
-    await this.sync()
-    return res
+  }
+
+  /** The service doesn't let this device read the log. Where that is news, and the log was given back, it syncs once more, to add what it holds. */
+  #heardOutside(known: boolean): void {
+    this.#syncError = null
+    if (!known && this.session.owesRestored) this.#syncAgain = true
+  }
+
+  /** Add what this device holds beyond a log that another copy gave back, once for each time the service lost it; whoever can't add all of it looks again after others wrote. */
+  async #addToRestored(): Promise<void> {
+    if (!this.session.owesRestored && !this.session.onlyHereMoved) return
+    const first = this.session.owesRestored
+    await this.session.addToRestored()
+    if (!first || this.session.owesRestored) return
+    this.#serviceLostKeys()
+    this.#syncAgain = true
   }
 
   onStatus(listener: (status: LogApplicationStatus) => void): () => void {
@@ -5226,9 +5255,17 @@ export class LogApplicationSession {
       })
     }
     if (this.#closed || !this.session.online) return
+    const known = this.session.outside !== null
+    let adding = false
     try {
       // Known to be outside: its standing says when that is over, and costs less than a boot that is refused
-      if (this.session.outside !== null && !(await this.session.standing()).reads) { this.#syncError = null; return }
+      if (this.session.outside !== null && !(await this.session.standing()).reads) {
+        // A restored log may not know this device yet, though it governs: its entries show that
+        adding = this.session.owesRestored
+        if (adding) await this.#addToRestored()
+        adding = false
+        if (!(await this.session.standing()).reads) { this.#syncError = null; return }
+      }
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
       let afterBoot: BootResponse | undefined
@@ -5239,7 +5276,7 @@ export class LogApplicationSession {
       }
       const waited = this.#waitingFor()
       let res = await this.session.syncWithHost(afterBoot)
-      if (this.session.outside !== null) { this.#syncError = null; return }
+      if (this.session.outside !== null) { this.#heardOutside(known); return }
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there
       const behind = this.session.prunedBehind()
@@ -5248,6 +5285,7 @@ export class LogApplicationSession {
         res = await this.session.syncWithHost(response)
       }
       this.session.settlingOnly(new Set(behind))
+      await this.#addToRestored()
       if (this.isAdministrator()) for (const { domain, ids, height } of this.session.entriesToForget()) await this.#forget(domain, ids, height)
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
@@ -5274,8 +5312,8 @@ export class LogApplicationSession {
       if (this.#relayWanted()) this.#startSignalLoop()
     } catch (err) {
       // Refused because it does not read the log is no fault: `status.standing` says it
-      if (this.session.outside !== null) this.#syncError = null
-      else this.#failed(err)
+      if (this.session.outside === null || adding) this.#failed(err)
+      else this.#heardOutside(known)
     } finally {
       for (const w of [...this.#settleWaiters]) w()
       this.#emitStatus()
