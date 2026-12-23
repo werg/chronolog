@@ -5,6 +5,7 @@
  *
  * Signers are named by 64-hex ids here (the runtime uses the SHA-256 of a signer's public key).
  */
+import { fromBase64 } from '@chronolog/canonical'
 import { ByteReader, ByteWriter, U64_MAX } from './finality-call.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import { verifierJet, type VerifierJet, type VerifierProgram } from './finality-runtime.js'
@@ -129,13 +130,6 @@ export function decodeWaitingOn(bytes: Uint8Array): string[] {
   const out: string[] = []
   for (let i = 0; i < n; i++) out.push(r.id())
   r.done()
-  return out
-}
-
-export function fromBase64(text: string): Uint8Array {
-  const binary = atob(text)
-  const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
   return out
 }
 

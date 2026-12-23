@@ -9,9 +9,9 @@
  *
  * Callers go through `primitives.ts`, which fixes the context and keeps the verification memo.
  */
-import { compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, instantiateWasm, unpack, unpackAhead } from '@chronolog/canonical'
 import { HostFaultError } from './errors.js'
-import { MLDSA65_WASM_BASE64 } from './mldsa65-wasm.js'
+import { MLDSA65_WASM } from './mldsa65-wasm.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SEED_BYTES, MLDSA65_SIGNATURE_BYTES } from './standard-constants.js'
 
 // IO region layout: rust/mldsa-wasm/src/lib.rs
@@ -44,15 +44,6 @@ export function installMLDSA65Module(module: WebAssembly.Module): void {
   installed = module
 }
 
-function decodeBase64(text: string): Uint8Array<ArrayBuffer> {
-  const fromBase64 = (Uint8Array as { fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }).fromBase64
-  if (typeof fromBase64 === 'function') return fromBase64(text)
-  const binary = globalThis.atob(text)
-  const out = new Uint8Array(binary.length)
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i)
-  return out
-}
-
 /** The compiled module the current instance came from: an instance that failed is replaced from it. */
 let compiled: WebAssembly.Module | null = null
 /** Keys expanded by instances that were replaced. */
@@ -81,7 +72,7 @@ export function preloadMLDSA65(): Promise<void> {
   if (loaded !== null) return Promise.resolve()
   preloading ??= (async () => {
     try {
-      const module = installed ?? await compileWasm(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65')
+      const module = installed ?? await compileWasm(await unpackAhead(MLDSA65_WASM), 'mldsa65')
       loaded ??= instantiate(module)
     } catch (error) {
       throw hostFault(error)
@@ -96,7 +87,7 @@ export function preloadMLDSA65(): Promise<void> {
 function load(): Loaded {
   if (loaded !== null) return loaded
   try {
-    loaded = instantiate(installed ?? compiled ?? compileWasmSync(decodeBase64(MLDSA65_WASM_BASE64), 'mldsa65'))
+    loaded = instantiate(installed ?? compiled ?? compileWasmSync(unpack(MLDSA65_WASM), 'mldsa65'))
   } catch (error) {
     throw hostFault(error)
   }

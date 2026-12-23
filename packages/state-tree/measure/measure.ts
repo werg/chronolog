@@ -1,8 +1,9 @@
 /** What the tree costs in WebAssembly, in Node or a browser: the same work as rust/core/tree/examples/measure.rs. */
+import { unpack } from '@chronolog/canonical'
 import { check, Tree } from '../src/index.js'
 import { TreeModule } from '../src/module.js'
-import { TREE_CHECK_WASM_BASE64 } from '../src/tree-check-wasm.js'
-import { TREE_WASM_BASE64 } from '../src/tree-wasm.js'
+import { TREE_CHECK_WASM } from '../src/tree-check-wasm.js'
+import { TREE_WASM } from '../src/tree-wasm.js'
 
 const LIMITS = { maxBytes: 1 << 24, maxNodes: 1 << 20 }
 
@@ -16,11 +17,11 @@ export async function measure(entries = 100_000): Promise<Record<string, number>
     return last
   }
   // Start-up, from the text in the bundle to the first answer
-  for (const [name, text] of [['tree', TREE_WASM_BASE64], ['tree-check', TREE_CHECK_WASM_BASE64]] as const) {
+  for (const [name, wasm] of [['tree', TREE_WASM], ['tree-check', TREE_CHECK_WASM]] as const) {
     const start = performance.now()
     for (let i = 0; i < 10; i++) {
       // eslint-disable-next-line no-restricted-syntax -- compiles anew each time, to be timed
-      const module = await WebAssembly.compile(Uint8Array.from(atob(text), c => c.charCodeAt(0)))
+      const module = await WebAssembly.compile(unpack(wasm))
       new TreeModule(module).run(e => e.nodes())
     }
     out[`start ${name}`] = (performance.now() - start) / 10

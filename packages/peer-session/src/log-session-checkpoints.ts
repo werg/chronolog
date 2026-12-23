@@ -7,7 +7,7 @@ import type { FirstReads, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHea
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import type { DomainStates } from './log-session-states.js'
-import { decodeStateNode } from '@chronolog/materializer'
+import { decodeStateNode } from '@chronolog/materializer/state-node'
 import { contentResourceHashes, decodeCasNode, encodeCasNode, hashCasNode } from '@chronolog/records'
 import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
 import { authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'

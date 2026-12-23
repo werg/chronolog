@@ -1,9 +1,9 @@
 /** For a reader that keeps no state: check what a root has at a path. A small module of its own. */
 import { type Answer, lazily, TreeModule } from './module.js'
 import type { Path } from './value.js'
-import { TREE_CHECK_WASM_BASE64 } from './tree-check-wasm.js'
+import { TREE_CHECK_WASM } from './tree-check-wasm.js'
 
-const host = /* @__PURE__ */ lazily('tree-check', TREE_CHECK_WASM_BASE64, module => new TreeModule(module))
+const host = /* @__PURE__ */ lazily('tree-check', TREE_CHECK_WASM, module => new TreeModule(module))
 export const preloadTreeCheck = (): Promise<void> => host.preload()
 /** Takes `tree-check.wasm` ready compiled, for a runtime that compiles none itself (workerd). */
 export const installTreeCheck = (module: WebAssembly.Module): void => host.install(module)

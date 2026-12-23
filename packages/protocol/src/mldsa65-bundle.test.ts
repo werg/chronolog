@@ -1,7 +1,7 @@
 import { build } from 'esbuild'
 import { fileURLToPath } from 'node:url'
 import { describe, expect, it } from 'vitest'
-import { MLDSA65_WASM_BASE64 } from './mldsa65-wasm.js'
+import { MLDSA65_WASM } from './mldsa65-wasm.js'
 import type * as Primitives from './primitives.js'
 
 const primitives = fileURLToPath(new URL('./primitives.ts', import.meta.url))
@@ -14,8 +14,8 @@ const bundle = async (contents: string): Promise<string> => {
 }
 
 describe('the embedded ML-DSA-65 module in bundles', () => {
-  // The base64 copy is 155 KB: a tab or page bundle that only checks key shapes must not carry it
-  const marker = MLDSA65_WASM_BASE64.slice(0, 64)
+  // The packed copy is 37 KB: a tab or page bundle that only checks key shapes must not carry it
+  const marker = MLDSA65_WASM.base64.slice(0, 64)
 
   it('is dropped from a bundle that never signs or verifies', async () => {
     const text = await bundle(`import { isSigningPublicKeyHex } from ${JSON.stringify(primitives)}\nconsole.log(isSigningPublicKeyHex('00'))`)

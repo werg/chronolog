@@ -1,3 +1,4 @@
+import { unpack } from '@chronolog/canonical'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 /** Unsigned LEB128 (section and vector sizes). */
@@ -105,8 +106,8 @@ describe('ML-DSA-65: a check that the module does not finish', () => {
 
 describe('ML-DSA-65: the module itself', () => {
   it('has all its memory from the start', async () => {
-    const { MLDSA65_WASM_BASE64 } = await import('./mldsa65-wasm.js')
-    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(Uint8Array.from(atob(MLDSA65_WASM_BASE64), c => c.charCodeAt(0))))
+    const { MLDSA65_WASM } = await import('./mldsa65-wasm.js')
+    const { exports } = new WebAssembly.Instance(new WebAssembly.Module(unpack(MLDSA65_WASM)))
     const memory = exports['memory'] as WebAssembly.Memory
     expect(memory.buffer.byteLength).toBe(9 * 1024 * 1024)
     expect(() => memory.grow(1)).toThrow(RangeError)

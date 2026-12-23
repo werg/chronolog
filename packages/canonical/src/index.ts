@@ -7,6 +7,7 @@ export * from './host-fault.js'
 export * from './sync-hash.js'
 export * from './schema.js'
 export * from './strings.js'
+export * from './packed.js'
 export * from './perf.js'
 export * from './wasm-compile.js'
 
