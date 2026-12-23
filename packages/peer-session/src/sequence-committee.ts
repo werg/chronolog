@@ -26,8 +26,7 @@
  * batch only when that names the same one: another value is an invalid batch, shown in the status. A
  * member that does not know its own state yet waits, as for a missing fact, and proposes nothing.
  */
-import type { StepName } from '@chronolog/authority'
-import { assertKnownOptions, base64ToBytes, bytesToBase64, hexToBytes, optionKeys, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, base64ToBytes, bytesToBase64, hexToBytes, optionKeys, type StepName, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import type { ProtocolEffectKind, ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { ProtocolStepController } from '@chronolog/materializer/protocol-step-controller'

@@ -1,6 +1,5 @@
 import { expect } from 'vitest'
-import { NO_STEP } from '@chronolog/authority'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import { MemoryBytesStore } from '@chronolog/records'

@@ -7,7 +7,7 @@
  * time everything is decided through. A domain that was never on the lane has no record here, and
  * nothing of this module runs for it.
  */
-import { NO_STEP, type StepName } from '@chronolog/authority'
+import { NO_STEP, type StepName } from '@chronolog/canonical'
 import { compareAuthored } from './log-entries.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { laneOfPolicy } from './domain-records.js'

@@ -13,8 +13,7 @@
  * like a stranger's. Its frames go over the session's links to other members; certificates reach
  * everyone, members that were away included, by the links' own certificate exchange.
  */
-import type { StepName } from '@chronolog/authority'
-import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, type StepName } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { BytesStore } from '@chronolog/records'
 import type { LogSession } from './log-session.js'

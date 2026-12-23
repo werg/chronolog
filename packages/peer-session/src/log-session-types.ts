@@ -1004,11 +1004,11 @@ export interface DomainFinality {
 export interface CertificatePage {
   /** By height, those above the height asked for. */
   readonly certificates: readonly PackedCertificate[]
-  /** Certificates that contradict one another at one height, whatever height was asked for. */
+  /** Certificates that contradict one another, whatever height was asked for. */
   readonly evidence: readonly PackedCertificate[]
   readonly more: boolean
-  /** The highest certificate the service holds (0: none). */
-  readonly height: number
+  /** The end of the longest chain the service holds, under the log's last step if it has a batch of it; null: none. */
+  readonly tip: { readonly height: number; readonly head: string } | null
 }
 
 /** Whether anything can make the domain final: anchor signers, or a verifier that certifies its batches. */

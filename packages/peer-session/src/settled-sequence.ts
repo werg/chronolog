@@ -14,8 +14,7 @@
  * (`SequencePolicy.stateBefore`) the header also names the application's state before the batch and the
  * authority's, so the same signatures prove both.
  */
-import { NO_STEP, type StepName } from '@chronolog/authority'
-import { assertKnownOptions, bytesToHex, concatBytes, hexToBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, hexToBytes, NO_STEP, optionKeys, sha256Sync, type StepName, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { check as checkTree, Tree, WitnessError } from '@chronolog/state-tree'

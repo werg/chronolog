@@ -4764,19 +4764,19 @@ export class LogApplicationSession {
   }
 
   #detachSequence: (() => void) | null = null
-  /** The height of each domain this device last set out to give the service. */
-  readonly #givenHeights = new Map<string, number>()
+  /** The batch of each domain this device last set out to give the service. */
+  readonly #given = new Map<string, string>()
 
   /**
    * A batch this device certified reaches everybody else through the service, and one that settles no
    * entry (it closes a window) comes with nothing else to sync. One member after another looks whether
-   * the service still lacks it, so usually the first one alone gives it. Once for each height: a
+   * the service still lacks it, so usually the first one alone gives it. Once for each batch: a
    * certificate the service refuses waits for the next sync.
    */
   #giveCertificate(domain: string): void {
     const owed = this.session.owedCertificate(domain)
-    if (this.#closed || owed === null || (this.#givenHeights.get(domain) ?? 0) >= owed.height) return
-    this.#givenHeights.set(domain, owed.height)
+    if (this.#closed || owed === null || this.#given.get(domain) === owed.head) return
+    this.#given.set(domain, owed.head)
     const timer = setTimeout(() => {
       // The sync under way may give it
       void (this.#syncing ?? Promise.resolve()).then(() => { if (!this.#closed && this.session.owedCertificate(domain) !== null) this.#kick(0) }, () => undefined)

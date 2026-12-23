@@ -25,9 +25,8 @@
  *
  * One chain means one owner, or one group, for all lists of a log. Where others are to decide who signs for a part, that part is a log of its own.
  */
-import { bytesToHex, type CborValue, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, type CborValue, encodeCanonicalCbor, NO_STEP, sha256Sync, type StepName } from '@chronolog/canonical'
 import { NO_END } from './seats.js'
-import { NO_STEP, type StepName } from './step.js'
 
 export type SignersQuorum = number | 'majority' | 'all' | 'any'
 export type ProofKind = 'passkey' | 'code'

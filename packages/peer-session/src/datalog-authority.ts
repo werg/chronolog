@@ -26,58 +26,9 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, decodeUtf8, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, NO_STEP, principalIdHexSync, setOwn, sha256Sync, type StepName, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import {
-  accountSubject,
-  actsAs,
-  ANYONE,
-  authorityInputFacts,
-  authorityRuleSet,
-  can as canOn,
-  capsOf as capsOn,
-  capabilityProblem,
-  areSignerChanges,
-  checkGrant,
-  derivedFromResult,
-  directGrant,
-  governable,
-  isOwnCohort,
-  isRuntimeCapability,
-  isSignersWord,
-  isSomebody,
-  isUnboundedSubject,
-  keyringSubject,
-  listCohort,
-  MAX_AUDIENCES,
-  MAX_GROUP_DEPTH,
-  MAX_SLOTS,
-  namedOnPage,
-  NEVER,
-  orgSubject,
-  PAGE,
-  roleProblem,
-  SIGNED_IN,
-  STANDARD_AUTHORITY_RULES_REF,
-  STANDARD_ROLES,
-  STANDARD_ROLES_REF,
-  subjectKind,
-  subjectsOf,
-  sv,
-  targetKind,
-  undominated,
-  NO_STEP,
-  type AuthorityInputData,
-  type AuthorityRuleSet,
-  type AuthorityState,
-  type RoleDefinition,
-  type SignerList,
-  type Signers,
-  type SignersAsk,
-  type SignersRefusal,
-  type StepName,
-  type StepRecord,
-} from '@chronolog/authority'
+import { accountSubject, actsAs, ANYONE, authorityInputFacts, authorityRuleSet, can as canOn, capsOf as capsOn, capabilityProblem, areSignerChanges, checkGrant, derivedFromResult, directGrant, governable, isOwnCohort, isRuntimeCapability, isSignersWord, isSomebody, isUnboundedSubject, keyringSubject, listCohort, MAX_AUDIENCES, MAX_GROUP_DEPTH, MAX_SLOTS, namedOnPage, NEVER, orgSubject, PAGE, roleProblem, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES, STANDARD_ROLES_REF, subjectKind, subjectsOf, sv, targetKind, undominated, type AuthorityInputData, type AuthorityRuleSet, type AuthorityState, type RoleDefinition, type SignerList, type Signers, type SignersAsk, type SignersRefusal, type StepRecord } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, decodeKernelCbor, encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'

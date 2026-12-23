@@ -158,6 +158,11 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   If it names two batches to go on from, that is a conflict too, at whatever heights they are.
 - **A replica that settled more than the first batch goes on from** stops there
   (`waiting: { kind: 'back', height }`), because settled history does not change.
+- **After a step the later chain may be the shorter one.** So a service and a peer say where their chain ends by
+  height and digest (`CertificatePage.tip`), under the log's last step once there is a batch of it. Whoever does
+  not know that batch asks from further down, twice as deep each time, until the two chains meet. A service keeps two
+  batches of each step at one height, so nobody can fill a height up before the next orderer's batch comes.
+  When it is given batches, it says which one below them it lacks (`putCertificates`, `lacks`).
 - **Batch atomicity is per fact.** A batch is an order, not a transaction. Reducers see facts one at
   a time. A multi-resource transaction is *one fact* with several parts, which every lane folds
   all-or-nothing.

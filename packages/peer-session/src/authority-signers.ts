@@ -2,11 +2,8 @@
  * Who signs for a log, where its authority is folded: the first lists, from the genesis, and the two facts that ask
  * for a step and answer. The rule itself is `signers.ts` of `@chronolog/authority`.
  */
-import {
-  areSignerChanges, askSigners, firstSigners, isSignerKey, MAX_SIGNERS, NO_END, saySigners, signerList, signersProblem, USUAL_LIST, USUAL_WAIT_MS,
-  type Helpers, type KeyKind, type ProofKind, type SignerChange, type SignerList, type Signers, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord, type StepName,
-} from '@chronolog/authority'
-import { bytesToHex, hexToBytes, principalIdOfKeyHex } from '@chronolog/canonical'
+import { areSignerChanges, askSigners, firstSigners, isSignerKey, MAX_SIGNERS, NO_END, saySigners, signerList, signersProblem, USUAL_LIST, USUAL_WAIT_MS, type Helpers, type KeyKind, type ProofKind, type SignerChange, type SignerList, type Signers, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord } from '@chronolog/authority'
+import { bytesToHex, hexToBytes, principalIdOfKeyHex, type StepName } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters, FinalitySegment } from './datalog-authority.js'
 import type { VerifierBinding } from './log-session-types.js'

@@ -1,11 +1,10 @@
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, type StepName } from '@chronolog/canonical'
 import { computeFactId, encodeKernelCbor, type SignedFact } from '@chronolog/kernel'
 import { signerId, type GenesisSigners } from './authority-signers.js'
 import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
 import { createLogIdentity, type LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogSession } from './log-session.js'
 import type { VerifierBinding } from './log-session-types.js'
-import type { StepName } from '@chronolog/authority'
 
 const PASSKEYS = new WeakMap<Uint8Array, LogPrincipalIdentity>()
 

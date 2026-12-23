@@ -64,7 +64,7 @@ import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint } from './log-session.js'
 import type { AnchorStatement } from './log-anchors.js'
-import { packCertificate, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
+import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { ExportedViewCut } from './log-signatures.js'
 import type { ImportProofBundle } from './release-track.js'
@@ -832,20 +832,30 @@ export class PeerFactLink {
 
   /** The reach each domain's certificates were last asked past, and the domains the peer has more of. */
   readonly #asked = new Map<string, string>()
+  readonly #askedPast = new Map<string, number>()
   readonly #owed = new Set<string>()
   /** How far the peer's certificates reach, as it last said. */
   readonly #peerReach = new Map<string, { readonly height: number; readonly head: string }>()
 
   /** Tell the peer how far this device's certificates reach, unless it was told so already. */
-  #askCertificates(domain: string, again = false): void {
+  #askCertificates(domain: string, again = false, from = this.#o.session.certificateReach(domain)): void {
     const { session } = this.#o
     if (domain === AUTHORITY_DOMAIN || (!again && !session.onSequenceLane(domain))) return
-    const { height, head } = session.certificateReach(domain)
+    const { height, head } = from
     const reach = `${height}:${head}`
     if (this.#asked.get(domain) === reach) return
     this.#asked.set(domain, reach)
+    this.#askedPast.set(domain, height)
     this.#owed.delete(domain)
     this.#send({ t: 'sequence', d: domain, height, head })
+  }
+
+  /** Ask for the rest of the peer's chain, further down each time, where it branches off below this device's. */
+  #askBelow(domain: string): void {
+    const theirs = this.#peerReach.get(domain), asked = this.#askedPast.get(domain)
+    if (theirs === undefined || asked === undefined) return
+    const from = this.#o.session.certificatesLacked(domain, theirs, asked)
+    if (from !== null && from.height < asked) this.#askCertificates(domain, true, from)
   }
 
   /** Send the peer a page of the certificates it lacks, once it said how far its own reach. */
@@ -1247,8 +1257,11 @@ export class PeerFactLink {
         // It asks for everything past here, so whatever went before did not arrive or did not stand
         for (const { digest } of session.certificatesAfter(d, { height, head })) this.#peerHas.delete(`s:${digest}`)
         this.#pushCertificates(d)
-        const mine = session.certificateReach(d)
-        if (height > mine.height || (height === mine.height && head !== mine.head)) this.#askCertificates(d, true)
+        if (height > session.certificateReach(d).height) this.#askCertificates(d, true)
+        else {
+          if (!this.#askedPast.has(d)) this.#askCertificates(d, true)
+          this.#askBelow(d)
+        }
         return
       }
       case 'certificates': {
@@ -1262,7 +1275,12 @@ export class PeerFactLink {
         for (const digest of result.accepted) this.#peerHas.add(`s:${digest}`)
         this.#reject(result.rejected)
         // Asked again once this device's chain moved past the last ask: now, or when a rotation it waits for is in
-        if (message.more) { this.#owed.add(d); this.#askCertificates(d, true) }
+        if (message.more) {
+          this.#owed.add(d)
+          const last = certificates.at(-1), head = last === undefined ? '' : sequenceBatchDigest(session.logId, d, last.batch)
+          this.#askCertificates(d, true, result.accepted.includes(head) ? { height: last!.batch.height, head } : undefined)
+        }
+        else this.#askBelow(d)
         return
       }
       case 'seats':

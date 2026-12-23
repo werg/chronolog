@@ -14,7 +14,7 @@ import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate,
 import type { BatchVerdict } from './sequence-committee.js'
 import { AuthorityRoots, programsRoot } from './authority-roots.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
-import { sequenceBindingRef, type SequenceWait, type SettledBatch } from './sequence-runtime.js'
+import { sequenceBindingRef, type ChainEnd, type HeldCertificate, type SequenceWait, type SettledBatch } from './sequence-runtime.js'
 import type { StoredCertificate, StoredQuotaRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
 import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf } from './log-anchors.js'
 import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
@@ -47,10 +47,9 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, equalBytes, NO_STEP, optionKeys, perfCount, perfTime, perfTimeAsync, sameStep, sha256Sync, type StepName } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
-import { NO_STEP, sameStep, type StepName } from '@chronolog/authority'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
@@ -7952,12 +7951,18 @@ export class LogSession {
   }
 
   /** How far the certificates held for `domain` reach without a gap: what a replica tells another to get the ones after. */
-  certificateReach(domain: string): { readonly height: number; readonly head: string } {
+  certificateReach(domain: string): ChainEnd {
     return this.#lanes.runtime.reach(domain)
   }
 
+  /** What to name to a replica whose certificates reach `theirs`, to get the rest of its chain, once it was asked past `asked` (`SequenceRuntime.lacks`); null if nothing of it is missing here. */
+  certificatesLacked(domain: string, theirs: ChainEnd, asked: number): ChainEnd | null {
+    const { runtime } = this.#lanes, below = runtime.lacks(domain, theirs, asked)
+    return below === null ? null : runtime.settledAt(domain, below)
+  }
+
   /** The certificates a replica whose chain reaches `from` lacks, with those that contradict one another. */
-  certificatesAfter(domain: string, from: { readonly height: number; readonly head: string }): readonly { readonly digest: string; readonly certificate: SequenceCertificate }[] {
+  certificatesAfter(domain: string, from: ChainEnd): readonly { readonly digest: string; readonly certificate: SequenceCertificate }[] {
     return this.#laneRuntime?.runtime.after(domain, from) ?? []
   }
 
@@ -8441,8 +8446,8 @@ export class LogSession {
 
   /** Domains whose certificates the service was asked for since this session opened. */
   readonly #pulledCertificates = new Set<string>()
-  /** The height each domain's certificates reach at the service, as it last said. */
-  readonly #serviceHeights = new Map<string, number>()
+  /** Where each domain's certificates end at the service, as it last said (`CertificatePage.tip`). */
+  readonly #serviceTips = new Map<string, ChainEnd | null>()
 
   /**
    * Settle what is due in the domains this device sequences, one batch each. A batch is on this
@@ -8520,16 +8525,18 @@ export class LogSession {
     const host = this.host
     if (host === null || this.#laneSegments(domain) === null) return
     const isPublic = domainLabel(this.#domainSpecs.get(domain)) === 'public'
-    for (;;) {
-      const reach = this.certificateReach(domain)
-      const page: CertificatePage = await this.#withHostClock(() => host.certificatesAfter(this.logId, domain, reach.height, isPublic ? {} : { reader: this.#request('pull', this.logId, { domain }) }))
+    for (let asked: number | null = this.certificateReach(domain).height; asked !== null;) {
+      const from: number = asked
+      const page: CertificatePage = await this.#withHostClock(() => host.certificatesAfter(this.logId, domain, from, isPublic ? {} : { reader: this.#request('pull', this.logId, { domain }) }))
       const certificates = [...page.evidence, ...page.certificates].flatMap(c => {
         try { return [unpackCertificate(this.logId, domain, c)] } catch { return [] }
       })
       // First, so that what it brings doesn't count as something the service lacks (`owedCertificate`)
-      this.#serviceHeights.set(domain, page.height)
+      this.#serviceTips.set(domain, page.tip)
       await this.ingestCertificates(certificates)
-      if (!page.more || this.certificateReach(domain).height <= reach.height) break
+      // A page may end between two certificates of one height
+      const last = page.certificates.at(-1)?.height ?? from
+      asked = page.more && last > from ? Math.max(from + 1, last - 1) : this.#lanes.runtime.lacks(domain, page.tip, from)
     }
     this.#pulledCertificates.add(domain)
   }
@@ -8543,35 +8550,50 @@ export class LogSession {
   }
 
   /**
-   * The height of the newest batch of `domain` that this device certifies with others and the service
+   * The newest batch of `domain` that this device certifies with others and the service
    * lacks as far as it knows, and this device's place among the members; else null.
    */
-  owedCertificate(domain: string): { readonly height: number; readonly member: number } | null {
-    const served = this.#serviceHeights.get(domain), lane = this.#laneRecord(domain)
-    if (served === undefined || lane?.policy == null || lane.chain.height <= served) return null
+  owedCertificate(domain: string): { readonly head: string; readonly member: number } | null {
+    const served = this.#serviceTips.get(domain), lane = this.#laneRecord(domain)
+    if (served === undefined || lane?.policy == null || this.#lanes.runtime.owes(domain, served) === null) return null
     const member = this.#seatIn(lane.policy)
-    return member < 0 ? null : { height: lane.chain.height, member }
+    return member < 0 ? null : { head: lane.chain.head, member }
   }
 
   /** Give the service the certificates it lacks (it stores and relays them; one that lost its store gets them back). */
   async pushCertificates(): Promise<void> {
     const host = this.host
     if (host === null || this.#laneRuntime === null) return
-    for (const [domain, height] of this.#serviceHeights) {
-      const lacks = this.certificatesAfter(domain, { height, head: '' }).filter(c => c.certificate.batch.height > height || !this.#servedEvidence.has(c.digest))
-      for (let at = 0, page = lacks.slice(0, 0); at < lacks.length; at += page.length) {
+    const { runtime } = this.#lanes
+    const put = async (domain: string, certificates: readonly HeldCertificate[]): Promise<{ readonly whole: boolean; readonly lacks: number | null }> => {
+      let lacks: number | null = null
+      for (let at = 0, page = certificates.slice(0, 0); at < certificates.length; at += page.length) {
         let bytes = 0
-        page = lacks.slice(at, at + PUT_CERTIFICATES_BATCH).filter(({ certificate: c }, i) => (bytes += c.proof.length + 32 * c.batch.ids.length) <= PUT_CERTIFICATES_BYTES || i === 0)
-        const { accepted } = await this.#withHostClock(() => host.putCertificates(this.logId, domain, page.map(c => packCertificate(c.certificate))))
-        if (accepted < page.length) break
-        for (const c of page) if (c.certificate.batch.height <= height) this.#servedEvidence.add(c.digest)
-        this.#serviceHeights.set(domain, Math.max(this.#serviceHeights.get(domain)!, page.at(-1)!.certificate.batch.height))
+        page = certificates.slice(at, at + PUT_CERTIFICATES_BATCH).filter(({ certificate: c }, i) => (bytes += c.proof.length + 32 * c.batch.ids.length) <= PUT_CERTIFICATES_BYTES || i === 0)
+        const answer = await this.#withHostClock(() => host.putCertificates(this.logId, domain, page.map(c => packCertificate(c.certificate))))
+        if (answer.accepted < page.length) return { whole: false, lacks }
+        for (const c of page) this.#served.add(c.digest)
+        if (answer.lacks !== null) lacks = Math.min(lacks ?? answer.lacks, answer.lacks)
+      }
+      return { whole: true, lacks }
+    }
+    for (const [domain, tip] of this.#serviceTips) {
+      for (const c of runtime.evidence(domain)) if (!this.#served.has(c.digest)) { await put(domain, [c]); this.#served.add(c.digest) }
+      // Down from the end of the chain, twice as deep each time, until the service holds what the lowest of them goes on from
+      for (let from = runtime.owes(domain, tip); from !== null;) {
+        const chain = runtime.chain(domain, from), end = chain.at(-1), owed = chain.filter(c => !this.#served.has(c.digest))
+        if (end === undefined || owed.length === 0) break
+        const { whole, lacks } = await put(domain, owed)
+        if (!whole) break
+        const { height } = end.certificate.batch
+        this.#serviceTips.set(domain, { height, head: end.digest })
+        from = lacks === null || lacks > from ? null : Math.max(0, lacks - 1 - 2 * (height - lacks))
       }
     }
   }
 
-  /** Contradicting certificates the service was given already. */
-  readonly #servedEvidence = new Set<string>()
+  /** The certificates the service was given since this session opened. */
+  readonly #served = new Set<string>()
 
   /** Certificates dated past this device's clock, taken once due. */
   readonly #futureCertificates: SequenceCertificate[] = []

@@ -1,5 +1,4 @@
-import { NO_STEP, type StepName } from '@chronolog/authority'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, NO_STEP, sameStep, sha256Sync, type StepName, utf8 } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
 import { cachedPinnedWasm, pinnedWasmCounters } from '@chronolog/materializer/pinned-wasm'
 import { describe, expect, it } from 'vitest'
@@ -265,6 +264,58 @@ describe('a step', () => {
     expect(await r.take(sign(bob, after!), [solo, mine])).toBe('unjudged')
     expect((await r.rejudge(DOMAIN, [solo, next])).map(c => c.batch)).toEqual([after])
     expect(r.evaluate(DOMAIN, { segment: whole(solo, next), held, ceiling: 1600 }).order).toEqual([id(1), id(3)])
+  })
+})
+
+describe('two replicas on two chains', () => {
+  const step: StepName = { number: 1, hash: id(66) }
+  const blank = (from: number, to: number) => Array.from({ length: to - from + 1 }, (_, i) => ({ atMs: 1000 + 10 * (from + i), authorityMs: 1000 + 10 * (from + i), ids: [] as string[] }))
+  const old = chainOf(blank(1, 40))
+  const next = binding(sequencerPolicy(bob.hex, { windowMs: 1000 }), 1501, step), segment = whole(solo, next)
+  const later = chainOf(blank(1, 50).map(b => ({ ...b, atMs: b.atMs + 1000, authorityMs: b.authorityMs + 1000, step })), { height: 6, head: digestOf(old[5]!) })
+  const endOf = (b: SequenceBatch) => ({ height: b.height, head: digestOf(b) })
+  const holding = async (...batches: SequenceBatch[]) => {
+    const r = await runtime()
+    for (const b of batches) await r.take(sign(sameStep(b.step, step) ? bob : alice, b), segment.bindings)
+    // It settles the first chain, and then hears of the step
+    for (const ceiling of [1499, 5000]) r.evaluate(DOMAIN, { segment, held: [], ceiling })
+    return r
+  }
+
+  it('find where they part in few asks, and stop asking then', async () => {
+    const r = await holding(...old), s = await holding(...old.slice(0, 6), ...later)
+    const tip = s.reach(DOMAIN)
+    expect(tip).toEqual(endOf(later[49]!))
+    const asks: number[] = []
+    for (let asked: number | null = r.reach(DOMAIN).height; asked !== null; asked = r.lacks(DOMAIN, tip, asked)) {
+      asks.push(asked)
+      for (const { certificate } of s.after(DOMAIN, r.settledAt(DOMAIN, asked))) await r.take(certificate, segment.bindings)
+    }
+    expect(asks).toEqual([40, 6])
+    expect(r.evaluate(DOMAIN, { segment, held: [], ceiling: 5000 }).waiting).toEqual({ kind: 'back', height: 6 })
+    // A batch nobody hands out is asked for once
+    expect(r.lacks(DOMAIN, { height: 90, head: id(5) }, 89)).toBe(null)
+    expect(r.lacks(DOMAIN, { height: 20, head: id(5) }, 40)).toBe(19)
+    expect(r.lacks(DOMAIN, endOf(old[20]!), 40)).toBe(null)
+  })
+
+  it('know from where the other lacks the chain that counts', async () => {
+    const s = await holding(...old.slice(0, 20), ...later.slice(0, 5))
+    // Behind on the same chain, past its end, on it whole
+    expect(s.owes(DOMAIN, null)).toBe(0)
+    expect(s.owes(DOMAIN, endOf(old[3]!))).toBe(4)
+    expect(s.owes(DOMAIN, endOf(later[2]!))).toBe(9)
+    expect(s.owes(DOMAIN, endOf(later[4]!))).toBe(null)
+    expect(s.owes(DOMAIN, endOf(later[9]!))).toBe(null)
+    // On the one before the step, however long that is
+    expect(s.owes(DOMAIN, endOf(old[19]!))).toBe(6)
+    expect(s.chain(DOMAIN, 6).map(c => c.certificate.batch.height)).toEqual([7, 8, 9, 10, 11])
+    expect(s.chain(DOMAIN, 0)).toHaveLength(11)
+    // Without a step: the longer one has it all
+    const alone = await runtime()
+    for (const b of old.slice(0, 20)) await alone.take(sign(alice, b), [solo])
+    alone.evaluate(DOMAIN, { segment: whole(solo), held: [], ceiling: 5000 })
+    expect([alone.owes(DOMAIN, endOf(old[30]!)), alone.owes(DOMAIN, endOf(old[10]!))]).toEqual([null, 11])
   })
 })
 
