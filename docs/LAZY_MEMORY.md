@@ -214,9 +214,11 @@ that safe is preemption:
 
 - **When.** A job starts only when the platform reports idle time (`requestIdleCallback`; in a
   page's worker, a short timer), no content read anyone waits on is in flight, no domain is
-  folding, and the page is visible. A demand read or a fold stops the job in flight at once, before
+  folding, and the page is visible. A demand read, a sync or a fold stops the job in flight before
   its next request (`idlePreempted`); its fetched nodes stay, and it runs again from its start
-  later, so the nodes it already holds cost nothing. A server process has no idle signal and
+  later, so the nodes it already holds cost nothing. A demand read also cancels a pack on its way.
+  A sync or a fold lets it arrive: a pack begins again from its root, so one that takes longer than
+  the time between two syncs would be asked for again and again and never come. A server process has no idle signal and
   prefetches only when given a `schedule`.
 - **Limits.** A storage-safety ceiling of 1 GiB a session (`budget.totalBytes`), lowered to the
   store's free space where the device reports it (`navigator.storage.estimate()`); a job stops at
@@ -243,7 +245,8 @@ that safe is preemption:
   5. Content that the last facts of each fold batch of a public topic name (`cas:sha256-…` in a
      command's input, and the fact's declared content), at most 8 references a fact and 16 a
      topic, and at most 4 MiB of what each links: a reference does not say how much that is, and
-     readers of a large tree read parts of it.
+     readers of a large tree read parts of it. What the store already holds of it counts, so a page
+     opened many times does not take the tree in slices.
 
 On the gate cell at 16 MiB, the fill after a blind resume (`fuel+fill`) takes 8 requests for the
 remaining 7.5 MiB, after which a later cell fetches nothing. A 64 MiB image fills whole.

@@ -675,7 +675,7 @@ export class LogSession {
 
   async #requested<T>(work: () => Promise<T>): Promise<T> {
     this.#foreground++
-    this.#idle?.preempt('speculative')
+    this.#idle?.preempt('speculative', 'finish')
     try { return await work() } finally { if (--this.#foreground === 0) this.#idle?.poke() }
   }
   /** The request options of idle prefetch's own content requests. */
@@ -3188,6 +3188,22 @@ export class LogSession {
     }
   }
 
+  /** The bytes of the nodes this device holds under `root`, counted until they reach `most`. */
+  async #heldUnder(root: string, most: number, signal: AbortSignal): Promise<number> {
+    const cas = this.#modulePrograms?.options.cas
+    if (cas === undefined) return 0
+    const seen = new Set([root]), want = [root]
+    let bytes = 0
+    while (want.length > 0 && bytes < most && !signal.aborted) {
+      for (const node of await cas.getMany(want.splice(0, 32), 'public', { view: true })) {
+        if (node === null) continue
+        bytes += node.bytes.byteLength
+        for (const link of node.links) if (!seen.has(link)) { seen.add(link); want.push(link) }
+      }
+    }
+    return bytes
+  }
+
   /** The content the latest public facts name, kept per topic (`prefetch({ topic })`) and fetched while idle. */
   #idleRecent(facts: readonly SignedFact[]): void {
     if (this.#idle === null) return
@@ -3204,7 +3220,7 @@ export class LogSession {
         this.#recentContent.set(part.topic, kept.slice(-IDLE_REFS_PER_TOPIC))
         while (this.#recentContent.size > IDLE_TOPICS) this.#recentContent.delete(this.#recentContent.keys().next().value!)
         if (focused && !this.interests.isInterested(part.topic)) continue
-        for (const h of refs) this.#idleEnqueue({ key: `content:${h}`, priority: 'content', limit: IDLE_CONTENT_LIMIT, run: fetch => fetch([h]) })
+        for (const h of refs) this.#idleEnqueue({ key: `content:${h}`, priority: 'content', limit: IDLE_CONTENT_LIMIT, held: signal => this.#heldUnder(h, IDLE_CONTENT_LIMIT, signal), run: fetch => fetch([h]) })
       }
     }
   }
@@ -3342,6 +3358,8 @@ export class LogSession {
   async #fetchNodesInto(cas: ContentAddressedStore, host: LogServiceApi | null, hashes: readonly string[], shown: ContentReadProgress | null, progress?: {
     readonly onBytes?: (bytes: number) => void
     readonly signal?: AbortSignal
+    /** Once it aborts, the requests in flight end and no other is sent (`IdlePrefetcher.preempt`). */
+    readonly yielded?: AbortSignal
     readonly links?: false
     readonly closure?: false | 'adaptive'
     /** Idle prefetch's own: no demand read, so it does not preempt idle prefetch. */
@@ -3351,6 +3369,7 @@ export class LogSession {
     /** Best-effort batch (e.g. read-ahead): store every available node without throwing on unavailable neighbours. */
     readonly bestEffort?: true
   }): Promise<number> {
+    const goOn = (): void => { progress?.signal?.throwIfAborted(); progress?.yielded?.throwIfAborted() }
     const initialRoots = new Set(hashes)
     const want = [...initialRoots]
     const seen = new Set<string>()
@@ -3377,6 +3396,7 @@ export class LogSession {
       const receivedSet = new Set<string>()
       for (const rootHash of candidates) {
         if (packAttempted.has(rootHash)) continue
+        goOn()
         packAttempted.add(rootHash)
         const packed = await this.#tryFetchPackInto(cas, host, rootHash, shown, progress)
         if (packed === null) continue
@@ -3408,7 +3428,7 @@ export class LogSession {
       }
     }
     while (want.length > 0) {
-      progress?.signal?.throwIfAborted()
+      goOn()
       const todo: string[] = []
       let roundHits = 0
       const batch: string[] = []
@@ -3426,10 +3446,10 @@ export class LogSession {
         batch.push(h)
       }
       for (let at = 0; at < batch.length; at += 128) {
-        progress?.signal?.throwIfAborted()
+        goOn()
         const chunk = batch.slice(at, at + 128)
         const nodes = await cas.getMany(chunk, 'public', { view: true })
-        progress?.signal?.throwIfAborted()
+        goOn()
         for (let i = 0; i < chunk.length; i++) {
           const h = chunk[i]!
           const node = nodes[i] ?? null
@@ -3638,7 +3658,7 @@ export class LogSession {
         }
       }
       const workers = Array.from({ length: Math.min(FETCH_CONCURRENCY, slices.length) }, async () => {
-        while (cursor < slices.length) {
+        while (cursor < slices.length && progress?.yielded?.aborted !== true) {
           progress?.signal?.throwIfAborted()
           const index = cursor++
           let got: Awaited<ReturnType<LogServiceApi['getContent']>>
@@ -3659,6 +3679,7 @@ export class LogSession {
         }
       })
       await Promise.all(workers)
+      goOn()
       if (!isIdle) {
         for (const [index, got] of results.entries()) {
           await ingestSlice(index, got, false)
@@ -8332,7 +8353,7 @@ export class LogSession {
     this.#runCommitted.set(run, committed)
     if (run.visible) this.#engines.set(domain, run.engine)
     this.#folding.add(domain)
-    this.#idle?.preempt()
+    this.#idle?.preempt('all', 'finish')
     const work = async () => {
       let stopped: FoldInterruptedError | null = null
       try {
@@ -8595,7 +8616,7 @@ export class LogSession {
         tip !== undefined && tip.items.length === 0 && tip.authorityVersion === (view?.version ?? -1) &&
         !this.#interrupted.has(domain) && this.#engines.has(domain)) return { done: Promise.resolve() }
     this.#folding.add(domain)
-    this.#idle?.preempt()
+    this.#idle?.preempt('all', 'finish')
     try {
       const final = rows.slice(0, finalCount)
       const fresh = async () => {

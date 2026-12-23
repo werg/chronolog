@@ -8,6 +8,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A download made while idle arrives also on a slow line.** A sync or a fold cancelled the pack of a large program on its way, and the next one began at its first byte: where it took longer than the time between two syncs it was sent again and again and never came. It now goes on; only a read someone waits for cancels it.
+- **While idle, a device takes at most 4 MiB of what a recent fact names,** counting what its store already holds. Until now it took all that a reference links, however large.
+
 ### On-log modules
 
 ## [0.3.5] - 2026-12-23
