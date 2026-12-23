@@ -85,14 +85,15 @@ it('a remembered answer whose content is gone is run again', async () => {
   expect(await a.has(first.output.checkpointRoot!)).toBe(true)
 })
 
-it('a session that deleted a page of an answer it remembers has the page again with the answer', async () => {
+it.each(['itself', 'through a view of the store'])('a session whose store deleted a page of an answer it remembers, %s, has the page again with the answer', async by => {
   const a = log(0, true)
+  const collector = by === 'itself' ? a.cas : new ContentAddressedStore({ store: a.store, scope: 'a'.repeat(64) })
   const step = await counter(a)
   const { output: { checkpointRoot } } = await step()
   expect(await step()).toMatchObject({ remembered: 1, copied: 0 })
   const { memoryRoot } = JSON.parse(decodeUtf8((await a.cas.get(parseCasRef(checkpointRoot!), 'public'))!.bytes)) as { memoryRoot: string }
   const tree = (await a.cas.get(parseCasRef(memoryRoot), 'public'))!.links[0]!
-  await a.cas.deleteNodes([tree], 'public')
+  await collector.deleteNodes([tree], 'public')
   expect([await a.has(checkpointRoot!), await a.has('cas:sha256-' + tree)]).toEqual([true, false])
   await step()
   expect(await a.has('cas:sha256-' + tree)).toBe(true)

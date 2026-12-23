@@ -21,8 +21,10 @@ async function sessions(context: TestContext, count: number) {
   const all = Array.from({ length: count }, () => {
     const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), sandbox = host.sandbox({})
     /** The blob of its long stdout, how often the program ran, and how often its answer was remembered. */
+    let fn: string | undefined
     const ask = async () => {
-      const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+      // Stored once: a store learns what others deleted when it writes, and a job alone must learn it too
+      fn ??= await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
         program: 'cas:sha256-' + await cas.put(program, [], 'public'), maxFuel: 50_000_000, maxMemoryBytes: 8 << 20 })
       const table = new DerivationTable({ cas, allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' }, sandbox })
       const request = { fn, context: {}, inputs: { args: ['long'] } }
@@ -34,7 +36,7 @@ async function sessions(context: TestContext, count: number) {
     }
     // As on disk
     const read = (blob: string) => readBlobDag(new ContentAddressedStore({ store }), blob, 'public')
-    return { cas, sandbox, ask, read }
+    return { store, cas, sandbox, ask, read }
   })
   context.onTestFinished(async () => {
     for (const { sandbox } of all) sandbox.dispose()
@@ -56,16 +58,17 @@ it('a second session on a worker has the blob of a run the worker remembers', as
   expect(await b!.read(first.blob)).toEqual(long)
 }, 60_000)
 
-it('a session whose store dropped the blob has it again with the answer', async context => {
+it.for(['itself', 'through a view of the store'])('a session whose store dropped the blob, %s, has it again with the answer', { timeout: 60_000 }, async (by, context) => {
   const [a] = await sessions(context, 1)
   const { blob } = await a!.ask()
   const { links } = (await a!.cas.get(blob, 'public'))!
   expect(links.length).toBeGreaterThan(0)
-  await a!.cas.deleteNodes([blob, ...links], 'public')
+  const collector = by === 'itself' ? a!.cas : new ContentAddressedStore({ store: a!.store, scope: 'a'.repeat(64) })
+  await collector.deleteNodes([blob, ...links], 'public')
   expect(await a!.read(blob)).toBeNull()
   expect((await a!.ask()).blob).toBe(blob)
   expect(await a!.read(blob)).toEqual(long)
-}, 60_000)
+})
 
 it('a store that gave up a batch is a new one to the workers, one that kept it is not', async context => {
   const host = createSourceReducerHost({ maxWorkers: 1 })

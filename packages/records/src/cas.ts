@@ -860,14 +860,28 @@ export class ContentAddressedStore {
     this.#cache.clear()
     this.#cacheBytes = 0
     this.#partial = true
+  }
+
+  /** Content was deleted, as of the catalogue's `sweep`: epoch and identity go together. */
+  #swept(sweep: bigint): void {
+    this.#observedSweep = sweep
+    this.#sweepEpoch++
     this.#readCacheIdentity = {}
   }
 
   #observeRevision(revision: CasRetentionRevision): void {
     if (this.#observedSweep === revision.sweep) return
-    this.#observedSweep = revision.sweep
-    this.#sweepEpoch++
+    this.#swept(revision.sweep)
     this.#invalidatePresence()
+  }
+
+  /**
+   * `readCacheIdentity`, once this store has seen what others deleted: a view of the same bytes, or
+   * another session, collects in the shared catalogue. A store learns of it here and when it writes.
+   */
+  async observeSweeps(): Promise<object> {
+    if (this.retention.supported) this.#observeRevision(await this.retention.revision())
+    return this.#readCacheIdentity
   }
 
   /** Called by a branch while it owns the mutation queue. Even a failed
@@ -877,8 +891,7 @@ export class ContentAddressedStore {
     await this.looseSettled
     await this.#writeTail
     try { await this.#overlayStore.clear() } finally {
-      this.#observedSweep = 0n
-      this.#sweepEpoch++
+      this.#swept(0n)
       this.#invalidatePresence()
     }
   }
@@ -2239,11 +2252,9 @@ export class ContentAddressedStore {
           const next = await this.retention.sweep(revision, chunk, { durability: 'relaxed' })
           if (next === null) { retry = true; break }
           this.#reading.clear()
-          this.#observedSweep = next.sweep
-          this.#sweepEpoch++
-          this.#readCacheIdentity = {}
+          this.#swept(next.sweep)
           this.#forgetCollected(chunk)
-          if (physical !== this) { physical.#reading.clear(); physical.#observedSweep = next.sweep; physical.#sweepEpoch++; physical.#forgetCollected(chunk) }
+          if (physical !== this) { physical.#reading.clear(); physical.#swept(next.sweep); physical.#forgetCollected(chunk) }
           deleted += chunk.length
           revision = next
         }
