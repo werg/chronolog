@@ -1,6 +1,6 @@
 import { pushAll } from './push-all.js'
 import { assertWasmCompilable, isModuleRejection, moduleRejection } from './wasm-compile-budget.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm, joinBytes } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, getOwn, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
@@ -28,7 +28,7 @@ import {
 } from '@chronolog/records'
 import { packageNodeOf } from './decoded-nodes.js'
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
-import { isWasiProcessJournal, wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
+import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
   committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault, DRIVE_INLINE_WRITE_FILES,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
@@ -3121,10 +3121,9 @@ function runSingleWasmInstance(
       return n
     },
     // zk_verify(receipt, receiptLen, journal, journalLen, image) -> 1 valid, 0 invalid, -2 bad
-    // arguments, -3 over the fixed verifier budget, -4 a process proof (none is taken at present).
-    // `image` is 0 (the image pinned for the journal's format) or 32 bytes naming a jet image the
-    // caller has already decided to trust. The pinned verifier runs natively for a fixed charge:
-    // the verdict depends on the bytes alone.
+    // arguments, -3 over the fixed verifier budget. `image` is 0 (the pinned reference image) or
+    // 32 bytes naming a jet image the caller has already decided to trust. The pinned verifier
+    // runs natively for a fixed charge: the verdict depends on the bytes alone.
     zk_verify: (receiptPtr: number, receiptLen: number, journalPtr: number, journalLen: number, imagePtr: number) => {
       const rl = receiptLen >>> 0, jl = journalLen >>> 0, size = u8().byteLength
       if (rl === 0 || rl > 1024 * 1024 || jl > 32768 || (receiptPtr >>> 0) + rl > size || (journalPtr >>> 0) + jl > size ||
@@ -3133,7 +3132,6 @@ function runSingleWasmInstance(
       syncFuelFromWasm()
       chargeUnits(ZK_VERIFY_FUEL)
       syncFuelToWasm()
-      if (isWasiProcessJournal(readMem(journalPtr, jl))) return -4
       if (shared.zkVerifier === undefined) {
         if (shared.zkLoadable) throw new ZkVerifierPendingError()
         throw new HostFaultError('chronolog_proc.zk_verify: the pinned process-proof verifier is not loaded')
