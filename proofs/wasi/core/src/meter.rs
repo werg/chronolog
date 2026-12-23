@@ -523,8 +523,8 @@ pub struct Metered {
     pub max_memory_bytes: u64,
 }
 
-/// `instrumentWasmModule(bytes, { allowWasiImports, allowPagesImports, allowProcImports,
-/// allowExceptions: false, memoryMaxBytes })`. `validate` stands in for `WebAssembly.validate`.
+/// `instrumentWasmModule(bytes, { allowWasiImports, allowProcImports, memoryMaxBytes })`.
+/// `validate` stands in for `WebAssembly.validate`.
 pub fn instrument(bytes: &[u8], memory_max_bytes: u64, validate: impl Fn(&[u8]) -> bool) -> R<Metered> {
     let clamp_pages: u64 = memory_max_bytes / 65_536;
     if bytes.len() < 8 || bytes[0..4] != [0x00, 0x61, 0x73, 0x6d] {

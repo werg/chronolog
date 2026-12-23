@@ -309,15 +309,21 @@ paging) on `drive-cat`; for a tiny `no_std` one, 4 times. Building a jet takes 2
 independent rebuild of the `notes` jet under translator `0970f507…` reproduced its build record
 and image id (`0e3eb838…`). A run with children still needs the reference image.
 
-**Jet differential.** `tools/wasi-process-proof.ts jet-differential` builds one jet per
-(module, memory limit) and executes every proven case on it in the zkVM:
-- 28 cases commit the runtime's journal byte for byte, including drive reads, listings, writes,
-  `/tmp`, an unmounted drive, recorded log/SQL/account reads, staged writes, a salted run, fuel
-  exhaustion, a stack overflow and a trap;
-- the 7 cases that start a child (`pipe*`, `spawn*`, `pipeline*`) are refused as a child process
-  in a jet;
-- `rejected` has no jet, since metering refuses the module (the reference proves
-  `module_rejected`).
+**Differential.** `tools/wasi-process-proof.ts jet-differential` executes every proven case in the zkVM,
+on the reference image and on a jet built for its (module, memory limit). Each commits the runtime's
+journal byte for byte, except on a jet:
+- a case that starts a child process is refused as a child process in a jet;
+- a program the run refuses before it starts, or whose segments lie outside its memory or tables, has no
+  jet (the reference proves how it ends).
+
+What an engine or a host fills in by itself is compared there too:
+
+| What | Cases |
+| --- | --- |
+| What `_start` is given and returns, and a `_start` or `memory` that is an export of another kind | `start-*`, `call-offered`, `memory-global` |
+| Values things begin with (locals, references, table entries, memory, grown memory), bits of NaN, 118 operations over edge values | `numbers` |
+| Each way to crash (division, conversion, memory, tables, calls through a table, `unreachable`) | `trap-*` |
+| A call that needs a memory the program does not export or that has no pages: declined by name | `memory-missing`, `memory-empty` |
 
 A mutation of the jet guest (trap depth read as 0) turns `recurse` from `stack_exhausted` into
 `trapped`, and the prover refuses it (`ENGINE_DIVERGENCE`).
@@ -375,7 +381,8 @@ the same image id. Proving time grows with segments, so for the 49 KB runs the c
 - **The log as files.** `/src`, `/db`, `/proc`, `/sys` and `/www`, and the list of `/`, in a run that may
   ask the log, and an open of `/dev/chronolog` in any run.
 - **Programs.** One that opens libraries (`dynamic_linking`), one with a feature of Wasm that only
-  some engines have (`wasm_features`), and one over the compile budget (`module_too_complex`). Any
+  some engines have (`wasm_features`), one over the compile budget (`module_too_complex`), and one whose
+  `_start` takes a floating-point number (`start_float`): an engine passes a NaN with bits of its choice. Any
   other program the runtime refuses before it starts is proved to be refused: `admission.rs` checks a
   program as the runtime does, in the same order.
 - **Large files and outputs.** The guest holds a file whole, and records what the runtime records

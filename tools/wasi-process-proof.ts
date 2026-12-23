@@ -7,8 +7,8 @@
  *   node --import tsx tools/wasi-process-proof.ts certify <input.json> <prove-dir> <bundle.json>
  *       certificate and `zk verify` bundle from `chronolog-wasi-prover prove` output
  *   node --import tsx tools/wasi-process-proof.ts jet-differential <prover> <work-dir> [case...]
- *       build a jet per module and execute every proven case on it in the zkVM (at nice 15): each
- *       commits the runtime's journal, or the jet refuses because the run starts a child process
+ *       execute every proven case in the zkVM (at nice 15), on the reference image and on a jet built for
+ *       its module: each commits the runtime's journal, or the jet refuses because the run starts a child process
  */
 import { execFile } from 'node:child_process'
 import { createHash } from 'node:crypto'
@@ -81,6 +81,16 @@ if (process.argv[2] === 'fixtures') {
     for (const e of input.executables) e.module = abs(e.module)
     const inputPath = resolve(work, 'inputs', `${c.name}.json`)
     await writeFile(inputPath, JSON.stringify(input))
+    // The engine that matches, with its cycles
+    const compare = async (engine: string, jet: readonly string[]): Promise<void> => {
+      const { stdout } = await nice(['execute', inputPath, ...jet])
+      const out = JSON.parse(stdout.trim().split('\n').at(-1)!) as { journal: string; userCycles: number }
+      if (out.journal === c.journal) matched.push(`${c.name} (${engine}, ${out.userCycles} cycles)`)
+      else failures.push(`${c.name}:\n  runtime ${c.journal!}\n  ${engine} ${out.journal}`)
+    }
+    try { await compare('reference', []) } catch (error) {
+      failures.push(`${c.name} (reference): ${((error as { stderr?: string }).stderr ?? String(error)).trim()}`)
+    }
     const bytes = input.module.startsWith('base64:') ? Buffer.from(input.module.slice(7), 'base64') : await readFile(input.module)
     const key = `${createHash('sha256').update(bytes).digest('hex').slice(0, 16)}-${input.maxMemoryBytes}`
     if (!jets.has(key)) {
@@ -103,12 +113,7 @@ if (process.argv[2] === 'fixtures') {
       unbuilt.push(c.name)
       continue
     }
-    try {
-      const { stdout } = await nice(['execute', inputPath, '--jet', dir])
-      const out = JSON.parse(stdout.trim().split('\n').at(-1)!) as { journal: string; userCycles: number }
-      if (out.journal === c.journal) matched.push(`${c.name} (${out.userCycles} cycles)`)
-      else failures.push(`${c.name}:\n  runtime ${c.journal!}\n  jet     ${out.journal}`)
-    } catch (error) {
+    try { await compare('jet', ['--jet', dir]) } catch (error) {
       const message = (error as { stderr?: string }).stderr ?? String(error)
       if (message.includes('a child process in a jet')) refused.push(c.name)
       else failures.push(`${c.name}: ${message.trim().split('\n').slice(-3).join(' | ')}`)

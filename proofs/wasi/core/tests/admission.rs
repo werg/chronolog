@@ -60,6 +60,21 @@ fn a_module_that_only_some_engines_know_is_not_proved_to_be_refused() {
 }
 
 #[test]
+fn a_start_with_a_floating_point_number_is_not_proved() {
+    // `_start` takes one value of this type
+    let start = |ty: u8| {
+        let mut bytes = module(&[], 0, &body(0, 0));
+        bytes.splice(8..14, section(1, &[1, 0x60, 1, ty, 0]));
+        refusal(&bytes)
+    };
+    assert_eq!(start(0x7f), None);
+    assert_eq!(start(0x7e), Some(Stop::ModuleRejected));
+    for float in [0x7d, 0x7c] {
+        assert_eq!(start(float), Some(Stop::Unsupported("start_float".into())));
+    }
+}
+
+#[test]
 fn segments_fit_up_to_the_last_byte() {
     let memory = section(5, &[1, 1, 1, 1]);
     let with_data = |at: &[u8]| {

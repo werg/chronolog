@@ -20,6 +20,8 @@ const MAX_LOCALS: u64 = 50_000;
 
 const I32: u8 = 0x7f;
 const I64: u8 = 0x7e;
+const F32: u8 = 0x7d;
+const F64: u8 = 0x7c;
 
 /// A program that runs, metered.
 pub struct Program {
@@ -36,8 +38,11 @@ pub fn admit(bytes: &[u8], memory_max_bytes: u64) -> Result<Program, Stop> {
     if module.too_complex {
         return Err(Stop::Unsupported("module_too_complex".into()));
     }
-    if module.over_limit || !module.start_fits() || !module.calls_offered() {
+    if module.over_limit || module.start_takes(&[I64]) || !module.calls_offered() {
         return Err(Stop::ModuleRejected);
+    }
+    if module.start_takes(&[F32, F64]) {
+        return Err(Stop::Unsupported("start_float".into()));
     }
     let segments_fit = module.segments_fit;
     Ok(Program { metered, segments_fit })
@@ -234,10 +239,11 @@ impl<'a> Module<'a> {
         Ok(m)
     }
 
-    /// Whether a host can call `_start` (`startFits`): it passes nothing, which is 0 for a number and nothing for an i64.
-    fn start_fits(&self) -> bool {
+    /// Whether `_start` takes a value of one of `kinds`. A host passes nothing, which is 0 for an i32. It has
+    /// nothing for an i64 (`startFits`), and for a floating-point number a NaN whose bits the engine chooses.
+    fn start_takes(&self, kinds: &[u8]) -> bool {
         let ty = self.start.and_then(|f| self.functions.get(f as usize)).and_then(|&t| self.types.get(t as usize));
-        ty.is_none_or(|(params, _)| params.iter().all(|t| matches!(t, 0x7f | 0x7d | 0x7c)))
+        ty.is_some_and(|(params, _)| params.iter().any(|t| kinds.contains(t)))
     }
 
     /// Whether a one-shot run has every call the program imports, with its type (`assertCallsOffered`).
