@@ -42,7 +42,6 @@ export * from './derivation-salt.js'
 export * from './wasi-cas-runner.js'
 export * from './wasi-process-runner.js'
 
-export * from './reducer-imports.js'
 export type { ExecutionStateView } from './execution-view.js'
 export * from './prop-verify.js'
 export * from './reducer-host.js'

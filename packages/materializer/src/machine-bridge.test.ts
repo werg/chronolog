@@ -76,7 +76,7 @@ function invocation(env: Awaited<ReturnType<typeof setup>>, state: unknown, step
 type MachineState = { snapshot: string; ramRoot: string; stops: { kind: string; cycles: number }[] }
 
 describe('chronolog:machine', () => {
-  it('reproduces the exact checkpoint and meter after a cold RAM fault in the pinned legacy reactor', async () => {
+  it('reproduces the exact checkpoint and meter after a cold RAM fault in the pinned emulator', async () => {
     const env = await setup()
     const image = new MerklePageFile({ dbRoot: env.ramRoot, cas: env.cas, partition: 'public', pageSize: MACHINE_PAGE_SIZE, onMissingCas: missing })
     image.writeFrom(12, new Uint8Array(new Uint32Array([

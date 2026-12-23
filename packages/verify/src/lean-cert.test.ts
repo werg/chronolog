@@ -55,7 +55,6 @@ describe('Phase 4 — Real Rust nanoda_lib Lean 4 Dependent-Type WASI Kernel & O
 
   it('extracts deterministic Stage A contracts & body hashes across real pure Chronolog modules', async () => {
     for (const rel of [
-      'packages/protocol/src/keyed-map.ts',
       'packages/protocol/src/branch-policy.ts',
     ]) {
       const src = await readFile(resolve(repoRoot, rel), 'utf8')

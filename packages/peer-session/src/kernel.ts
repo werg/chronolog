@@ -59,9 +59,6 @@ export {
   type DerivationInputSpec,
 } from '@chronolog/materializer'
 export { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmission, type ResolvedBranch, type BranchReadPrincipal, type BranchPolicyRead, type BranchPolicyLike, type BranchStateLike, type BranchAdmissionMemberLike } from '@chronolog/protocol'
-// Keyed control maps ($keys epoch boxes) in every stored form: flat, one
-// bucket level, or two levels beyond 128 buckets. Hosts read control state with these.
-export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
 export {
   ContentAddressedStore,
   MemoryBytesStore,
@@ -116,7 +113,6 @@ export {
 export {
   signClaim,
   verifyClaim,
-  replayClaimKind,
   claimId,
   createDerivationChallenge,
   CLAIM_FORMAT,
@@ -138,15 +134,8 @@ export {
 } from '@chronolog/protocol'
 export {
   verifyMLDSA65Sync,
-  deriveEpochMailboxKeyPair,
 } from '@chronolog/crypto'
 export { UnsupportedReducerRuntimeError } from '@chronolog/materializer'
-
-/** Load a replay-capable SQLite driver through the existing platform loader, or use a supplied static WASM module. */
-export async function createReplaySqliteDriver(wasmModule?: WebAssembly.Module) {
-  const { createSqliteCasDriver } = await import(/*! @chronolog-lazy */ 'chronolog-db')
-  return createSqliteCasDriver(wasmModule === undefined ? {} : { wasmModule })
-}
 
 export { FuelMeter, FuelExhaustedError } from '@chronolog/materializer'
 /** The key a build of a program is stored and claimed under (`ProgramBuilds.find`, `built` and `claims`). */
@@ -182,7 +171,5 @@ export { contentResourceHashes } from '@chronolog/records'
 // A node's stored and transferred body: its canonical bytes, or a compressed frame of them. Hosts
 // that keep content at rest as frames (a shared image store) write and check them with these.
 export { encodeCasBody, decodeCasBody, isCompressedCasBody, compressedCasBodyPlainLength, CAS_COMPRESSION_MIN_BYTES } from '@chronolog/records'
-export { collectControlReferencedCasHashes } from './control-cas-refs.js'
-export { collectReducerModuleImports, type ReducerModuleImports } from '@chronolog/materializer'
 export { SEQUENCE_VERIFIER_SHA256, SEQUENCE_METERED_VERIFIER_SHA256, verifyPageSequenceProof, readPageSequenceJournal, pageSnapshotCommitment } from '@chronolog/materializer'
 export type { SequenceScalar, SequenceExpression, SequenceProof, SequenceProofLimits, PageSequenceProgram, PageSequenceProofBundle, PageBatchAuthentication } from '@chronolog/materializer'

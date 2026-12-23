@@ -241,7 +241,7 @@ describe('hosted log service', () => {
     const handler = createLogServiceHandler({ call })
     const base = 'https://service.test/log'
     const url = spoken(`${base}/getContent?${encodeCompactContentQuery('log', [hash])}`)
-    // POST /getContent is refused with 405 (no legacy POST content path)
+    // POST /getContent is refused with 405
     const postRefused = (await handler(new Request(spoken(`${base}/getContent`), { method: 'POST', headers: { accept: 'application/cbor' }, body: encodeLogWire(['log', [hash]]) })))!
     expect(postRefused.status).toBe(405)
     // A JSON-only GET request (no Accept, or JSON alone) is refused with 406 before any work

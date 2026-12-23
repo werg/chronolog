@@ -107,14 +107,11 @@ export type DerivePolicy =
 type ClaimPolicy = Extract<DerivePolicy, { mode: 'trust' | 'claims-only' }>
 
 export interface DerivationClaim {
-  /**
-   * Profile named by the signed claim (`runtime`). A claim that names none (`null`, as Chronolog wrote
-   * before b8781dde) counts for nothing: page logs carried over keep only re-tagged claims.
-   */
-  readonly runtime: string | null
+  /** What ran: the profile the signed claim names, or a build's format. */
+  readonly runtime: string
   readonly signerHex: string
   readonly outputRoot: string
-  /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
+  /** The claimed run's read set (`cas:sha256-`). `null` on a build's claim; a run's claim without one cannot be checked and counts for nothing. */
   readonly readsRoot: string | null
   readonly factId: string
   /** Domain label of the fact carrying this claim (`'public'` or a private key-group id). */
@@ -1986,14 +1983,14 @@ export class DerivationClaimIndex {
     // Most facts carry no claim: checking the signature again for them is work for nothing
     if (!fact.parts.some(p => p.kind === 'assertion' && p.relation === 'claim')) return
     for (const c of extractClaimAssertions(fact)) {
-      if (c.kind !== 'execution') continue
+      if (c.kind !== 'execution' || c.runtime === null) continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
       const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown; readonly outputContentRef?: JsonValue; readonly readsContentRef?: JsonValue } | null
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
       const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const outputContentRef = ctx !== null && typeof ctx === 'object' && ctx.outputContentRef !== undefined ? ctx.outputContentRef : undefined
       const readsContentRef = ctx !== null && typeof ctx === 'object' && ctx.readsContentRef !== undefined ? ctx.readsContentRef : undefined
-      const key = `${fact.label}:${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime ?? ''}`
+      const key = `${fact.label}:${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)

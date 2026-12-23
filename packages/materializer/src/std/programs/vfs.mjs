@@ -230,8 +230,7 @@ function checkReadSet(treeRoot, basedOnReads) {
  *   `readRange` answers base64 (or `text` with `encoding: 'utf8'`), so files of any size round-trip.
  * - Mode bits are metadata only (projected to Git as 100644/100755 and to guests); the reducer never
  *   enforces them. The optional binding policy constrains admitted writes by path and file size.
- * - Answers `list`, `conflicts` and `tree`, takes `resolveConflict`, and projects
- *   to/from `chronolog/source` Git remotes without requiring Linux.
+ * - Projects to/from `chronolog/source` Git remotes without requiring Linux.
  */
 export const vfsComponent = {
   reduce(state, tx, ctx) {
@@ -714,9 +713,9 @@ export const vfsComponent = {
         pf.close();
       }
     }
-    if (qKind === 'readdir' || qKind === 'list') {
+    if (qKind === 'readdir') {
       const dir = normalizePath(q.path ?? '/');
-      if (!dir || cur.treeRoot === null) return qKind === 'list' ? { path: dir ?? '/', entries: [] } : [];
+      if (!dir || cur.treeRoot === null) return [];
       const prefix = dir === '/' ? '/' : dir + '/';
       const items = prollyRange(cur.treeRoot, { prefix });
       const out = [];
@@ -725,7 +724,7 @@ export const vfsComponent = {
         const rest = item.key.slice(prefix.length);
         if (!rest.includes('/')) out.push(JSON.parse(item.value));
       }
-      return qKind === 'list' ? { path: dir, entries: out } : out;
+      return out;
     }
     if (qKind === 'conflicts') {
       if (cur.treeRoot === null) return { conflicts: [] };
@@ -770,7 +769,6 @@ export const vfsComponent = {
         { name: 'stat', description: 'Read entry metadata for a path', input: anyObj },
         { name: 'readRange', description: 'Read a byte range: { base64, size, length } (or { text } with encoding: utf8)', input: anyObj },
         { name: 'readdir', description: 'List direct children of a directory (O(k + log N) Prolly prefix scan)', input: anyObj },
-        { name: 'list', description: 'List direct children of a directory, with its path: { path, entries }', input: anyObj },
         { name: 'conflicts', description: 'List unresolved conflict forks', input: anyObj },
         { name: 'tree', description: 'List directory entries and Prolly tree root', input: anyObj },
         { name: 'treeDigest', description: 'Compute canonical SHA-256 digest of the VFS Prolly root', input: anyObj },

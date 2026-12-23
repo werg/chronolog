@@ -5,7 +5,6 @@ import { checkRuntimeManifestCompatibility, compareSemver, DEFAULT_RUNTIME_MANIF
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal, type BranchAdmissionMemberLike, type BranchReadPrincipal, type BranchStateLike } from '@chronolog/protocol'
-import { keyedMapEntries, keyedMapGet, type KeyedMap } from '@chronolog/peer-session'
 
 const arbSemver = fc.record({
   major: fc.oneof(fc.integer({ min: 0, max: 20 }), fc.bigInt({ min: 2n ** 53n, max: 10n ** 20n })),
@@ -29,7 +28,7 @@ const arbSemver = fc.record({
 }).map(({ major, minor, patch, pre, build }) =>
   `${major}.${minor}.${patch}${pre === undefined ? '' : `-${pre}`}${build === undefined ? '' : `+${build}`}`).filter(value => value.length <= 59)
 
-describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-check)', () => {
+describe('Version, sandbox and branch rules (fast-check)', () => {
   it('SemVer 2.0.0 comparator satisfies strict weak order axioms and build-metadata invariance', () => {
     fc.assert(
       fc.property(arbSemver, arbSemver, arbSemver, (a, b, c) => {
@@ -82,36 +81,7 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
     )
   })
 
-  it('KeyedMap two-level split (>128 buckets) matches flat map reads and sorted entries (commit 23ba941)', () => {
-    fc.assert(
-      fc.property(
-        fc.integer({ min: 135, max: 180 }),
-        fc.integer({ min: 1, max: 9999 }),
-        (bucketCount, seed) => {
-          const flat: Record<string, number> = {}
-          const twoLevel: Record<string, Record<string, Record<string, number>>> = {}
-          for (let i = 0; i < bucketCount; i++) {
-            const b = ((i * 7 + seed) % 256).toString(16).padStart(2, '0')
-            const pk = `${b}${i.toString(16).padStart(3902, '0')}`
-            const val = i + 1
-            flat[pk] = val
-            const d0 = pk[0]!
-            const d1 = pk[1]!
-            const lvl1 = twoLevel[d0] ?? (twoLevel[d0] = {})
-            const leaf = lvl1[d1] ?? (lvl1[d1] = {})
-            leaf[pk] = val
-          }
-          expect(keyedMapEntries(twoLevel as unknown as KeyedMap<number>)).toEqual(keyedMapEntries(flat))
-          for (const [k, v] of Object.entries(flat)) {
-            expect(keyedMapGet(twoLevel as unknown as KeyedMap<number>, k)).toBe(v)
-          }
-        },
-      ),
-      { numRuns: 20 },
-    )
-  })
-
-  it('QuickJS string bridge preserves UTF-16 code units including U+0000 and lone surrogates (commit 9b721e5)', async () => {
+  it('QuickJS string bridge preserves UTF-16 code units including U+0000 and lone surrogates', async () => {
     const sandbox = new QuickJsSandbox()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const echoSrc = 'export default { reduce(_s, tx) { return { ok: true, state: { s: tx.payload.s, len: tx.payload.s.length } }; } }'
@@ -174,7 +144,7 @@ describe('Layer 3 — Upgrade Primitives & Recent Invariant Properties (fast-che
     }
   })
 
-  it('evaluateBranchRead and resolveBranchForPrincipal fail closed for unauthorized principals (commit 16a424b)', () => {
+  it('evaluateBranchRead and resolveBranchForPrincipal fail closed for unauthorized principals', () => {
     const pkAllowed = 'aa'.repeat(1952)
     const pkStranger = 'bb'.repeat(1952)
     const members: readonly BranchAdmissionMemberLike[] = [

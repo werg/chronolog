@@ -1,5 +1,4 @@
 import { describe, expect, it } from 'vitest'
-import { buildTreeEpochUpdate, openTreeEpoch, openTreeEpochFromCas } from '@chronolog/crypto'
 import {
   BuiltinRuntime, createWasiCasRunner, createWasiProcessRunner, evaluateDerivation, verifyPageSequenceProof, verifyWasiProcessProof,
   verifyWasiProcessReceipt, type PageSequenceProgram, type WasiProcessProof,
@@ -169,11 +168,7 @@ describe('unknown option keys are refused: OPTION_UNKNOWN', () => {
     await expect(verifyWasiProcessReceipt({ receipt: new Uint8Array(), journal: new Uint8Array() }, loose({ wasm: new Uint8Array() }))).rejects.toThrow(unknown('wasm', 'verifyWasiProcessReceipt'))
   })
 
-  it('key trees and the reducer packer', async () => {
-    const tree = { scope: 's', keyCommitment: 'ab', wrapPrivateKey: new Uint8Array(), wrapPublicKeyHex: 'ab' }
-    await expect(buildTreeEpochUpdate(loose({ scope: 's', epoch: 0, updaterPublicKey: 'ab', activeMembers: [], members: [] }))).rejects.toThrow(unknown('members', 'buildTreeEpochUpdate'))
-    await expect(openTreeEpoch(loose({ ...tree, payload: {}, seeds: new Map() }))).rejects.toThrow(unknown('seeds', 'openTreeEpoch'))
-    await expect(openTreeEpochFromCas(loose({ ...tree, rootHash: 'ab', getCas: async () => null, payload: {} }))).rejects.toThrow(unknown('payload', 'openTreeEpochFromCas'))
+  it('the reducer packer', async () => {
     await expect(packReducers(loose({ entries: {}, lintMode: 'off' }))).rejects.toThrow(unknown('lintMode', 'packReducers'))
     await expect(packReducers(loose({ entries: { app: { source: '', entry: 'main' } } }))).rejects.toThrow(unknown('entry', 'packReducers entry app'))
     await expect(packReducers(loose({ entries: {}, verify: { runs: 1 } }))).rejects.toThrow(unknown('runs', 'packReducers verify'))

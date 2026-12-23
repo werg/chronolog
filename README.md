@@ -96,7 +96,7 @@ Tables can carry row-level write policies, and rows can be sealed to selected re
 
 **Permissions without a server.** Membership, grants and bindings are authority facts in the log, evaluated by one [Datalog authority model](docs/AUTHORITY_MODEL.md) at each operation's position in the order. A permission revoked at one point applies to everything after it, on every replica.
 
-**Encryption and blind hosting.** Private data is encrypted per **key group**, with numbered epochs: removing a reader rotates to a key they cannot open. Tree groups rotate in O(log N) ([sub-linear rotation](docs/SUBLINEAR_GROUP_ROTATION.md)). Public control state is committed separately, so a host without keys can still store, sync and check it. All signatures and key exchange are post-quantum: ML-DSA-65 and ML-KEM-768 ([details](docs/POST_QUANTUM_CRYPTOGRAPHY.md)).
+**Encryption and blind hosting.** Private data is encrypted per **key group**, with numbered epochs: removing a reader rotates to a key they cannot open. Public control state is committed separately, so a host without keys can still store, sync and check it. All signatures and key exchange are post-quantum: ML-DSA-65 and ML-KEM-768 ([details](docs/POST_QUANTUM_CRYPTOGRAPHY.md)).
 
 **Checkpoints.** An owner or admin device publishes signed checkpoints of each domain as operations settle. A new reader checks the signature and the state root, then folds only the tail. Set `checkpoints: { trust: 'none' }` to replay from the start instead.
 
@@ -128,7 +128,7 @@ Most applications need only `@chronolog/peer-session`. The other packages are it
 | [`@chronolog/datalog`](packages/datalog/src/index.ts) | The Datalog authority language ([specification](docs/DATALOG_SPEC.md)) |
 | [`@chronolog/prolly`](packages/prolly/src/index.ts) | Prolly trees with diffs and inclusion/absence proofs |
 | [`@chronolog/derivations`](packages/derivations/src/index.ts) | Derivation claims, challenges and clean-fork reconstruction |
-| [`@chronolog/crypto`](packages/crypto/README.md) | ML-DSA-65 signatures, ML-KEM-768, TreeKEM, envelope encryption |
+| [`@chronolog/crypto`](packages/crypto/README.md) | ML-DSA-65 signatures, ML-KEM-768, envelope encryption |
 | [`@chronolog/protocol`](packages/protocol/README.md) | Genesis, operations, encrypted envelopes, canonical order |
 | [`@chronolog/records`](packages/records/README.md) | Byte stores, the content-addressed store, framed channels |
 | [`@chronolog/canonical`](packages/canonical/README.md) | Canonical CBOR and domain-separated hashing (not on npm) |

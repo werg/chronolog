@@ -71,12 +71,41 @@ topic's live state is kept all the same, since a binding change never re-seeds a
 
 A `bind` fact only creates a topic: the log accepts the same binding again as a no-op and refuses
 a different one (`AUTHORITY_BIND_EXISTS`). `bindTopic` on a topic that is already bound therefore
-goes through `rebindTopic`, so existing callers get the guarded upgrade without a change.
+goes through `rebindTopic`.
 
 `chronolog plan-upgrade --current bindings.json` compares a log's pins (an exported
 `app.session.bindings()` array, or one binding's import map) with the template's packed bundle or
 config and lists the specifiers that would change; `--include-std` also diffs pinned `chronolog/*`
 standard modules. Bind the new version only after its tests pass against the log's current state.
+
+### Move a log to this build's standard programs
+
+Every standard program has a release number that only goes up. The first line of the program's
+source states it with a hash of the number and the rest (`// chronolog/sql release 3 <hash>`), so a
+changed copy is told from the program itself. A device that wants a topic to run the standard programs of its own build asks how the bound one stands to it:
+
+```ts
+import { standardProgramStanding } from '@chronolog/peer-session/log-service'
+
+const standing = await standardProgramStanding(app, 'chronolog/sql', binding.imports['chronolog/sql'])
+```
+
+| Answer | Meaning | Move it? |
+|---|---|---|
+| `current` | the same program | nothing to do |
+| `older` | the same program with a lower release | yes |
+| `newer` | a higher release: another device has a newer build | no |
+| `differs` | the same release with other text: two unreleased builds | no, and tell the user |
+| `foreign` | a program of the log's own, a changed copy of a standard one, or a name this build does not ship | no |
+| `unread` | its content could not be had now | no, ask again later |
+
+Move a binding only when every standard import that is not `current` is `older`. To test this, make
+a program of any release with `releaseStandardProgram(name, release, body)` from
+`@chronolog/peer-session/testing`; release 0 is older than all that shipped.
+
+Whoever changes a program in `packages/materializer/src/std/programs` raises its `release` in
+`manifest.mjs`. `pnpm std:check` compares with the parent commits and refuses a changed program that
+kept its number, also when a merge joins two changes to one program.
 
 ## Freeze a binding
 

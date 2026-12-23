@@ -1,6 +1,5 @@
-// A resident process goes on past the output limit. Its output holds all it ever printed, so up to
-// 0.3.5 any process stopped its domain once that was too much (a notebook cell with a plot at once,
-// a server after a while): now the text in the output is the last part, the step's bytes are a blob.
+// A resident process goes on past the output limit (a notebook cell with a plot at once, a server
+// after a while): the text in its output is then the last part, and the step's bytes are a blob.
 import { expect, it } from 'vitest'
 import { sha256Sync, bytesToHex, utf8, decodeUtf8, base64ToBytes } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'

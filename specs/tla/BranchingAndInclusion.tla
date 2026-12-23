@@ -28,8 +28,7 @@
 \*   (`FAMILY_IMPORT_DUPLICATE`), remembering which it took (`folded`). A checkpoint carries that set,
 \*   so a replica reopened or booted from one decides later imports alike.
 \* So a base fact, the copy's same millisecond or future-dated ones included, is applied once: from
-\* the base, never again. Only `Create` sets the base. The v2 atomic `historyInclusion` and its
-\* `$admission` source allowlist have no page-log counterpart and are gone.
+\* the base, never again. Only `Create` sets the base.
 
 EXTENDS Naturals, FiniteSets
 

@@ -108,7 +108,6 @@ export function groupEpoch(
   }
 }
 
-/** A log's id: the hash of its whole genesis, so no field can be swapped under the same id. */
 /**
  * A log's creator must hold an ML-DSA-65 key (1952 bytes, hex): the log is post-quantum from its
  * genesis, so a classical or malformed key is refused when the log is built and when a service opens it.
@@ -119,7 +118,7 @@ export function assertCreatorKey(hex: unknown): void {
 
 /**
  * Refuse a genesis of any version but 2 (`GENESIS_INVALID`), as the service does at `openLog` and
- * `beginRestore`: a session never folds an older log's records as if they were v2.
+ * `beginRestore`.
  */
 export function assertGenesisV2(genesis: unknown): void {
   if (genesis === null || typeof genesis !== 'object' || (genesis as { readonly v?: unknown }).v !== 2) {
