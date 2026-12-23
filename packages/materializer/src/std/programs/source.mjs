@@ -27,7 +27,7 @@ import { withDb } from './shared/sqlite-db.mjs';
  * administrator; the mirror setting needs a publisher.
  */
 
-const FORMAT = 'chronolog-source/v2';
+const FORMAT = 'chronolog-source/v3';
 const SHA1_HEX = /^[0-9a-f]{40}$/;
 const LIST_REF = /^cas:sha256-([0-9a-f]{64})$/;
 const B64 = /^[A-Za-z0-9+/]*={0,2}$/;
@@ -307,8 +307,6 @@ function rootOf(state) {
 const one = (db, sql, params) => { const r = db.query(sql, params); return r.rows.length ? r.rows[0] : null; };
 const setting = (db, key) => { const row = one(db, 'SELECT value FROM settings WHERE key = ?', [key]); return row ? row[0] : null; };
 const refSha = (db, name) => { const row = one(db, 'SELECT sha FROM refs WHERE name = ?', [name]); return row ? row[0] : null; };
-/** Whether `sha` is a stored commit whose root directory is a content list. One without is stored anew when it is pushed. */
-const hasDirectories = (db, sha) => one(db, `SELECT 1 FROM commits WHERE sha = ? AND tree_ref LIKE '"cas:%'`, [sha]) !== null;
 const generationOf = (db, sha) => { const row = one(db, 'SELECT generation FROM commits WHERE sha = ?', [sha]); return row ? row[0] : null; };
 const tagRowOf = (db, sha) => one(db, 'SELECT sha, raw, target_sha, target_type FROM tags WHERE sha = ?', [sha]);
 const objectExists = (db, sha) => generationOf(db, sha) !== null || tagRowOf(db, sha) !== null;
@@ -380,16 +378,16 @@ function push(db, ctx, tx, input) {
     if (!tree) return { ok: false, code: 'source:invalid_tree_ref', detail: parsed.sha };
     if (!Number.isSafeInteger(item.files) || item.files < 0 || item.files > MAX_TREE_FILES) return { ok: false, code: 'source:tree_too_large', detail: parsed.sha };
     if (!Number.isSafeInteger(item.bytes) || item.bytes < 0 || item.bytes > MAX_TREE_BYTES) return { ok: false, code: 'source:tree_too_large', detail: parsed.sha };
-    if (hasDirectories(db, parsed.sha)) continue;
+    if (one(db, 'SELECT 1 FROM commits WHERE sha = ?', [parsed.sha])) continue;
     let generation = 1;
     for (const p of parsed.parents) {
       const g = generationOf(db, p);
       if (g === null) return { ok: false, code: 'source:missing_parent', detail: p };
       if (g + 1 > generation) generation = g + 1;
     }
-    db.exec('INSERT OR REPLACE INTO commits(sha, raw, tree_sha, tree_ref, tree_hash, files, bytes, committed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, tree_hash, files, bytes, committed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
       [parsed.sha, item.raw, parsed.treeSha, JSON.stringify(item.treeRef), tree[1], item.files, item.bytes, parsed.committedAt, generation, tx.opId], { mode: 'admin' });
-    parsed.parents.forEach((p, idx) => db.exec('INSERT OR REPLACE INTO parents(child, idx, parent) VALUES(?, ?, ?)', [parsed.sha, idx, p], { mode: 'admin' }));
+    parsed.parents.forEach((p, idx) => db.exec('INSERT INTO parents(child, idx, parent) VALUES(?, ?, ?)', [parsed.sha, idx, p], { mode: 'admin' }));
     added.push(parsed.sha);
   }
 
@@ -721,7 +719,7 @@ export const sourceRepo = {
       }
       if (kind === 'has') {
         const shas = Array.isArray(q.shas) ? q.shas.filter(s => typeof s === 'string' && SHA1_HEX.test(s)).slice(0, MAX_LIST) : [];
-        return { present: shas.filter(sha => hasDirectories(db, sha) || tagRowOf(db, sha)) };
+        return { present: shas.filter(sha => objectExists(db, sha)) };
       }
       if (kind === 'request') {
         if (typeof q.author !== 'string' || typeof q.operationId !== 'string') return null;

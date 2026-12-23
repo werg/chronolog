@@ -318,6 +318,12 @@ it('writes a tree of files by reference in one command, replacing what stands at
   expect(await h.query('stat', { path: '/venv/lib' })).toMatchObject({ kind: 'dir' })
   expect(await h.query('stat', { path: '/venv/lib/x.py' })).toMatchObject({ kind: 'file', ref: alpha, size: 5 })
 
+  // Names an object has fields of its own for
+  expect(await h.run('writeTree', { path: '/odd', tree: await list([['__proto__', alpha, 5], ['constructor/__proto__', beta, 4]]) })).toMatchObject({ ok: true })
+  expect(await h.query('stat', { path: '/odd/__proto__' })).toMatchObject({ kind: 'file', ref: alpha, size: 5 })
+  expect(await h.query('stat', { path: '/odd/constructor/__proto__' })).toMatchObject({ kind: 'file', ref: beta, size: 4 })
+  expect(await h.query('stat', { path: '/odd/toString' })).toBeNull()
+
   // Nearest refusals: a list out of order, with a file that is another's directory, not ASCII,
   // or not a list at all; and, under a size policy, a file over it. Nothing is written.
   const state = h.state()

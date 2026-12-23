@@ -12,6 +12,8 @@ const CREATE = 1, ACCES = 2, INVAL = 28, MiB = 2 ** 20
 const FILES = {
   '/db/notes/exec': { topic: 'notes', text: (n: string) => `insert ${n};`, sent: (n: string) => ({ command: 'exec', arguments: { statements: [{ sql: `insert ${n}`, params: [] }] } }) },
   '/sys/topics/wm/ctl': { topic: 'wm', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
+  '/sys/topics/constructor/ctl': { topic: 'constructor', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
+  '/sys/topics/__proto__/ctl': { topic: '__proto__', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
   '/src/a': { topic: 'source', text: (n: string) => n, sent: (n: string) => n },
 } as const
 type Control = keyof typeof FILES
@@ -78,6 +80,17 @@ it('puts a file of /src into the source once, however long the process holds it 
     expect(last).toMatchObject({ exitCode: 0 })
     expect(last.writes?.source).toHaveLength(1)
   }
+})
+
+it.each(['/sys/topics/constructor/ctl', '/sys/topics/__proto__/ctl'] as const)('%s: a topic may have any name, and the writes are its own', async path => {
+  const { topic, sent } = FILES[path]
+  for (const kind of [[], [RESIDENT]]) {
+    const { exitCode, writes } = await (await machine(path, [write('a'), CLOSE, ...kind]))()
+    expect([exitCode, Object.entries(writes!)]).toEqual([0, [[topic, [sent('a')]]]])
+  }
+  const process = await machine(path, [write('a'), SYNC, WAIT, CLOSE]), { checkpointRoot } = await process()
+  const { writes } = await process({ checkpointRoot: checkpointRoot!, deliveries: [{ kind: 'message', data: 'go' }] })
+  expect(Object.entries(writes!)).toEqual([[topic, [sent('a')]]])
 })
 
 describe.each(['/db/notes/exec', '/sys/topics/wm/ctl'] as const)('%s', path => {

@@ -452,6 +452,19 @@ describe('a repository in /src', () => {
     expect(made).toMatchObject({ files: 3, bytes: 10 - 4 + 3 + 1 })
   })
 
+  it('files and directories may have any name an object has a field of its own for', async () => {
+    const { fs, commit } = await open(async (put, tree) => tree([
+      ['__proto__', '100644', SHA, await put(utf8('old'))], ['constructor', '40000', SHA, await tree([['prototype', '100644', SHA, await put(utf8('kept'))]])],
+    ]), 2)
+    expect(fs.readdir('/src')!.map(({ name }) => name).filter(name => !name.startsWith('.'))).toEqual(['__proto__', 'constructor'])
+    expect(fs.stat('/src/hasOwnProperty')).toBeNull()
+    expect([fs.mkdir('/src/toString'), fs.writeFile('/src/__proto__', utf8('new text')), fs.writeFile('/src/toString/__proto__', utf8('x')), fs.writeFile('/src/constructor/valueOf', utf8('y'))]).toEqual([0, 0, 0, 0])
+    const made = (await commit())!
+    const names = Object.entries(made.dirs).map(([dir, entries]) => [dir, entries.map(([name]) => name)])
+    expect(names).toEqual([['/', ['__proto__', 'constructor', 'toString']], ['/constructor/', ['prototype', 'valueOf']], ['/toString/', ['__proto__']]])
+    expect(made.files).toBe(4)
+  })
+
   it('stores only the directories on the way to a change, and nothing for none', async () => {
     const { fs, commit, charged } = await open(async (put, tree) => tree(await Promise.all(Array.from({ length: 50 }, async (_, i): Promise<Entry> =>
       [`d${i}`, '40000', SHA, await tree([['deep', '40000', SHA, await tree([['f', '100644', SHA, await put(utf8(`${i}`))]])]])]))), 50)

@@ -641,7 +641,7 @@ runtime would record otherwise is not adopted (`WASI_PROCESS_PROOF_OUTPUT_NOT_IN
 A directory of a source repository and the file list of a `writeTree` are texts that name other
 content. What stores or moves content follows the links of CAS nodes and reads no text, so each such
 text stands behind a node that links it and all it names (`contentListNodes` and `openContentList` in
-`@chronolog/records`). The service takes a write that names the node only when it holds everything
+`@chronolog/records`, exported by `@chronolog/peer-session`). The service takes a write that names the node only when it holds everything
 the node links, at any depth.
 
 - **The root node.** Its bytes are the JSON `{"format":"chronolog-content-list/v1","text":…}`, with
@@ -658,8 +658,9 @@ the node links, at any depth.
   (`"cas:sha256-…"`) or null for a submodule. In a commit pushed to `chronolog/source`, `treeRef` is
   the root node of its root directory (`"cas:sha256-…"`).
 - **In a private domain** the text and the files are sealed and the nodes are in clear. They show how
-  many pieces there are and which ids belong together, and no names. A sealed write declares the
-  root node of its commit by name (`submit({ updates, content: [root] })`).
+  many pieces there are and which ids belong together, and no names. The root node holds the sealed
+  text's reference, so the size, media type, group and epoch of the text are in clear too. A sealed
+  write declares the root node of its commit by name (`submit({ updates, content: [root] })`).
 
 Store the files, the texts and the nodes first, then submit. What is refused:
 
@@ -672,7 +673,8 @@ Store the files, the texts and the nodes first, then submit. What is refused:
 | Reading a directory whose node is no list, or that names content its list does not link | `IO` (29) in `/src` |
 | A `writeTree` with such a list | `vfs:invalid_tree` |
 
-A commit stored in another form is not `present` for `has`, and is stored anew when it is pushed.
+A `chronolog/source` topic whose state has another format than `chronolog-source/v3` is an empty
+repository, without branches, protection of `main` or a mirror.
 
 The last two answers are the same on every device: a reader compares all names with all links at once, and
 asks the store for no name.

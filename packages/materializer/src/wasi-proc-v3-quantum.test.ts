@@ -702,6 +702,16 @@ it('refuses /dev/chronolog calls a program may not make, and charges each reques
   expect(resident.reads.log).toEqual([])
   expect(asked).toEqual([])
 
+  // In a private domain nothing reaches `$content`, also not to store nodes in clear; in a public one it is a topic like any other.
+  const list = { action: 'list', nodes: [{ base64: 'e30=', links: [] }] }
+  const stores = await deviceDescriptors(cas, deviceGuest(`${JSON.stringify({ call: 'log_query', topic: '$content', request: list })}\n`), { queriesLog: true })
+  for (const [partition, stdout, reached] of [['private', '{"error":"content:unavailable"}\n', []], ['public', '{"value":"answered"}\n', [['$content', list]]]] as const) {
+    for (const [descriptor, inputs] of [[stores.oneShot, {}], [stores.resident, { quantum: { entry: '_start', quantumFuel: 50_000 } }]] as const) {
+      expect((await executeWasiProcV3({ cas, descriptor, inputs, context: {}, partition, queryTopic })).output).toMatchObject({ stdout })
+      expect(asked.splice(0)).toEqual(reached)
+    }
+  }
+
   // A SQL write is staged only on a topic the run may write.
   const exec = { call: 'sql_exec', request: { sql: 'insert into t values (1)' } }
   const execs = await deviceDescriptors(cas, deviceGuest(`${JSON.stringify(exec)}\n`))

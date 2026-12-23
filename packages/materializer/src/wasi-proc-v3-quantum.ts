@@ -1765,7 +1765,8 @@ function buildQuantumWasiHost(init: {
   const writeFilestat = (outPtr: number, entry: VfsEntry): void => {
     writeWasiFilestat(u8(), dv(), outPtr, entry)
   }
-  const writes = Object.fromEntries(Object.entries(init.state.writes ?? {}).filter(([topic]) => init.topicWrites.includes(topic)))
+  // No prototype: a topic may have any name
+  const writes = Object.assign(Object.create(null) as TopicWrites, Object.fromEntries(Object.entries(init.state.writes ?? {}).filter(([topic]) => init.topicWrites.includes(topic))))
   let writeCount = Object.values(writes).reduce((n, list) => n + list.length, 0)
   // A fuel poll may split a user lookup or await_http and read_last_out across two quanta.
   let keepResult = init.state.httpResultBase64 !== undefined

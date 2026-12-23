@@ -284,24 +284,19 @@ it('refuses a push whose directory links a file nobody stored, and one that name
     expect(await (await push(stored)).materialized()).toMatchObject({ outcome: 'accepted' })
     expect(await app.query('source', { kind: 'resolve', ref: 'main' })).toMatchObject({ sha: stored.sha })
 
-    // A stored commit in another form: not there for a client that asks what to push, and stored anew by its push
-    const other = casRef(await app.cas.put(new TextEncoder().encode(`import { openDb } from 'chronolog:sqlite';
-export default {
-  reduce(state) {
-    const db = openDb(state.dbRoot);
-    db.exec("UPDATE commits SET tree_ref = '{}'", [], { mode: 'admin' });
-    return { ok: true, state: { ...state, dbRoot: db.commit() } };
-  },
-};`), [], 'public'))
-    const has = async () => (await app.query<{ present: string[] }>('source', { kind: 'has', shas: [stored.sha] })).present
-    expect(await has()).toEqual([stored.sha])
-    await app.rebindTopic({ topic: 'source', module: other })
+    // A state of another format is an empty repository, which takes the same commits
+    const other = casRef(await app.cas.put(new TextEncoder().encode("export default { reduce: state => ({ ok: true, state: { ...state, format: 'chronolog-source/v2' } }) }"), [], 'public'))
+    const bind = (module: string, more: object = {}) => app.rebindTopic({ topic: 'source', module, ...more })
+    const present = async () => (await app.query<{ present: string[] }>('source', { kind: 'has', shas: [stored.sha] })).present
+    expect(await present()).toEqual([stored.sha])
+    await bind(other)
     expect(await (await app.write('source', 'do', {})).materialized()).toMatchObject({ outcome: 'accepted' })
-    await app.rebindTopic({ topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })
-    expect(await has()).toEqual([])
-    const again = await app.write('source', 'do', { action: 'push', ref: 'refs/heads/main', expectedOldSha: stored.sha, newSha: stored.sha, commits: [stored.item] })
-    expect(await again.materialized()).toMatchObject({ outcome: 'accepted' })
-    expect(await has()).toEqual([stored.sha])
+    await bind(imports['chronolog/source']!, { exportName: 'sourceRepo', imports })
+    expect(await present()).toEqual([])
+    expect(await app.query('source', { kind: 'summary' })).toMatchObject({ head: null, commitCount: 0 })
+    expect(await app.query('source', { kind: 'log', limit: 10 })).toMatchObject({ head: null, commits: [] })
+    expect(await (await push(stored)).materialized()).toMatchObject({ outcome: 'accepted' })
+    expect(await present()).toEqual([stored.sha])
     expect(await app.query('source', { kind: 'commits', shas: [stored.sha] })).toMatchObject({ commits: [{ treeRef: casRef(stored.tree) }] })
   } finally { await app.close() }
 }, 30_000)
