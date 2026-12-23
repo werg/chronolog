@@ -25,7 +25,7 @@ const manifestPath = join(root, 'packages/protocol/wasm/mldsa65.manifest.json')
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
 // Its whole memory from the start (stack, buffers and the places for keys, see src/lib.rs), so that it never grows
 const MEMORY = 9 * 1024 * 1024
-const EXPORTS = ['memory', 'io_ptr', 'chunk_ptr', 'public_key', 'sign_begin', 'absorb', 'sign_end', 'verify_begin', 'verify_end', 'verify_mu', 'forget_signer', 'forget', 'key_expansions']
+const EXPORTS = ['memory', 'io_ptr', 'chunk_ptr', 'public_key', 'sign_begin', 'absorb', 'sign_end', 'verify_begin', 'verify_end', 'forget_signer', 'forget', 'key_expansions']
 
 async function sourceDigest() {
   const files = ['Cargo.toml', 'Cargo.lock', ...(await readdir(join(crate, 'src'))).filter(f => f.endsWith('.rs')).map(f => `src/${f}`)].sort()

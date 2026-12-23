@@ -67,23 +67,14 @@
       "@chronolog/materializer/quickjs-sandbox": [
         "./packages/materializer/src/quickjs-sandbox.ts"
       ],
-      "@chronolog/materializer/attest-quorum": [
-        "./packages/materializer/src/attest-quorum.ts"
-      ],
-      "@chronolog/materializer/attest-quorum-artifact": [
-        "./packages/materializer/src/attest-quorum-artifact.ts"
-      ],
       "@chronolog/materializer/observation-projection": [
         "./packages/materializer/src/observation-projection.ts"
-      ],
-      "@chronolog/materializer/page-replay-artifact": [
-        "./packages/materializer/src/page-replay-artifact.ts"
       ],
       "@chronolog/materializer/sandbox-errors": [
         "./packages/materializer/src/sandbox-errors.ts"
       ],
-      "@chronolog/materializer/sequence-proof-artifact": [
-        "./packages/materializer/src/sequence-proof-artifact.ts"
+      "@chronolog/materializer/receipt-verifier-artifact": [
+        "./packages/materializer/src/receipt-verifier-artifact.ts"
       ],
       "@chronolog/materializer/machine-bridge": [
         "./packages/materializer/src/machine-bridge.ts"

@@ -761,7 +761,7 @@ export interface LogSessionOptions {
        */
       readonly attest?: boolean | 'deferred' | 'own'
       /**
-       * Chronolog's pinned receipt verifier (`assets/sequence-verifier.wasm`, refused
+       * Chronolog's pinned receipt verifier (`assets/receipt-verifier.wasm`, refused
        * unless it hashes to the pinned digest) and the jet images this replica trusts. With it, a
        * `wasi-proc-v3` derivation can verify a process proof in-process (`chronolog_proc.zk_verify`,
        * a fixed charge: `zk verify` in a shell); without it such a run faults and this replica

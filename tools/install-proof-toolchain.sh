@@ -30,7 +30,7 @@ proof_install_archive \
   'https://github.com/risc0/risc0/releases/download/v3.1.0/cargo-risczero-x86_64-unknown-linux-gnu.tgz' \
   '415ca205d4408f5d768b9e4d623f2aac6b869329a6cf965f0c57a88a6dbb5871' "$proof_extension"
 if [[ "$proof_mode" = all ]]; then
-  rustup toolchain install 1.93.1 --profile minimal --target wasm32-unknown-unknown
+  rustup toolchain install 1.93.1 --profile minimal --target wasm32-unknown-unknown --target wasm32-wasip1
   proof_cargo_proxy="$(command -v cargo)"
   proof_host_bin="$(dirname "$(rustup which --toolchain 1.93.1 cargo)")"
   proof_install_archive \

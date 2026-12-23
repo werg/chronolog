@@ -10,7 +10,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { FoldInterruptedError } from '@chronolog/kernel'
 import { DerivationTable, type DerivationTableOptions } from './derivation-table.js'
 import { type Case, runScenario, type Scenario, scenarioStore, type ScenarioStore, seedDrive } from './wasi-process-proof-fixture.js'
-import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID, WASI_PROCESS_ZK_COMMAND_SHA256 } from './wasi-process-proof-artifact.js'
+import { WASI_PROCESS_ZK_COMMAND_SHA256 } from './receipt-verifier-artifact.js'
+import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import {
   parseWasiProcessJournal, putWasiProcessProof, runWasiProcessForProof, verifyWasiProcessProof, wasiProcessJournal, wasiProcessProofBundle, wasiProcessReadsDigest,
   type WasiProcessJetBuild, type WasiProcessProof,
@@ -183,7 +184,7 @@ describe('process proofs as derivation answers', () => {
  */
 const proved = new URL('../../../proofs/wasi/fixtures/proofs/pipeline/', import.meta.url)
 const read = (name: string) => new Uint8Array(readFileSync(new URL(name, proved)))
-const verifierWasm = new Uint8Array(readFileSync(new URL('../assets/sequence-verifier.wasm', import.meta.url)))
+const verifierWasm = new Uint8Array(readFileSync(new URL('../assets/receipt-verifier.wasm', import.meta.url)))
 
 /** The pinned verifier itself, asked about a receipt: a genuine one passes it. */
 async function genuine(receipt: Uint8Array, journal: Uint8Array, image?: string): Promise<boolean> {
@@ -304,7 +305,7 @@ describe('a proved drive, pipe and child-process run', () => {
     await expect(run(verify)).rejects.toThrow(HostFaultError)
   }, 120_000)
 
-  it('takes no process proof through chronolog_proc.zk_verify, and page proofs as before', async () => {
+  it('takes no process proof through chronolog_proc.zk_verify', async () => {
     const st = await scenarioStore(scenario('pipeline'))
     const bundle = JSON.stringify(await wasiProcessProofBundle(st.cas, await provedCertificate(st)))
     const zk = new Uint8Array(readFileSync(new URL('../assets/wasi-process-zk.wasm', import.meta.url)))
@@ -332,10 +333,9 @@ describe('a proved drive, pipe and child-process run', () => {
       const run = await executeWasiProcV3({ cas: st.cas, descriptor: { ...descriptor, program: module }, inputs: { args: ['v'] }, context: {}, partition: 'public', zkVerifier: { verifierWasm } })
       return (run.output as { exitCode: number }).exitCode - 10
     }
-    const page = (name: string) => new Uint8Array(readFileSync(new URL(`../../../proofs/sequence/page/fixtures/${name}`, import.meta.url)))
     expect(await answer(read('receipt.bin'), read('journal.json'))).toBe(-4)
-    expect(await answer(page('page-sum.receipt'), page('page-sum.journal'))).toBe(1)
-    expect(await answer(changed(page('page-sum.receipt')), page('page-sum.journal'))).toBe(0)
+    // A journal that is no process run's has no image to hold for
+    expect(await answer(read('receipt.bin'), new TextEncoder().encode('{"format":"chronolog-page-auth/v2",}'))).toBe(0)
     // One call costs the fixed charge (fuel, not a usage counter): a module that only calls it
     // (with a 1-byte "receipt", invalid) needs just over ZK_VERIFY_FUEL.
     const caller = casRef((await putBlobDag(st.cas, new Uint8Array(readFileSync(new URL('../../../proofs/wasi/fixtures/wat/verify.wasm', import.meta.url))), 'public')).hash)

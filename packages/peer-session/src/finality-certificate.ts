@@ -1,6 +1,6 @@
 /**
  * The offline finality certificate (`chronolog-finality-certificate/v2`, SOVEREIGN_DOMAINS.md §8 as
- * agreed with the ledger runtime; docs/VERIFIABLE_SHARING.md, Tier R). It shows that a domain of a
+ * agreed with the ledger runtime). It shows that a domain of a
  * log is final through a cut, and which facts the domain's verifier accepted and refused through it,
  * with nothing but CAS content:
  * - the genesis, and for an application domain the authority domain's own certificate (`authority`),

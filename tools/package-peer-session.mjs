@@ -298,7 +298,7 @@ const inputs = [...new Set([
   'packages/peer-session/package.json', 'packages/peer-session/README.md',
   'packages/sqlite-cas/wasm/sqlite-cas.wasm', 'packages/sqlite-cas/wasm/manifest.json',
   'packages/protocol/wasm/mldsa65.wasm', 'packages/state-tree/wasm/tree.wasm', 'packages/materializer/wasm/engine.wasm', 'protocols/Cargo.toml', 'protocols/Cargo.lock', 'protocols/abi/Cargo.toml',
-  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/sequence-verifier.wasm', 'packages/materializer/assets/sequence-verifier-metered.wasm',
+  'packages/materializer/reducer-env.d.ts', 'packages/materializer/assets/receipt-verifier.wasm', 'packages/materializer/assets/receipt-verifier-metered.wasm',
   'tools/package-peer-session.mjs', 'tools/lib/npm-cli.mjs', 'tools/lib/bundled-notices.mjs', 'tools/lib/cargo-notices.mjs',
   'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-MIT', 'packages/sqlite-cas/vendor/sqlite-vec.LICENSE-APACHE',
 ])].sort();
@@ -322,7 +322,7 @@ for (const [name, sourceFile] of Object.entries(entries)) {
 }
 files.set('reducer-env.d.ts', await readFile(join(root, 'packages/materializer/reducer-env.d.ts')));
 files.set('wasm/sqlite-cas.wasm', sqliteWasmBytes);
-for (const name of ['sequence-verifier.wasm', 'sequence-verifier-metered.wasm']) {
+for (const name of ['receipt-verifier.wasm', 'receipt-verifier-metered.wasm']) {
   files.set(`wasm/${name}`, await readFile(join(root, 'packages/materializer/assets', name)));
 }
 // ML-DSA-65 as a module for runtimes that refuse to compile wasm at run time (workerd):
@@ -345,8 +345,8 @@ const exportsMap = {
     { types: `./${name}.d.ts`, import: `./${name}.mjs` },
   ])),
   './sqlite-cas.wasm': './wasm/sqlite-cas.wasm',
-  './sequence-verifier.wasm': './wasm/sequence-verifier.wasm',
-  './sequence-verifier-metered.wasm': './wasm/sequence-verifier-metered.wasm',
+  './receipt-verifier.wasm': './wasm/receipt-verifier.wasm',
+  './receipt-verifier-metered.wasm': './wasm/receipt-verifier-metered.wasm',
   './mldsa65.wasm': './wasm/mldsa65.wasm',
   './state-tree.wasm': './wasm/state-tree.wasm',
   './engine.wasm': './wasm/engine.wasm',

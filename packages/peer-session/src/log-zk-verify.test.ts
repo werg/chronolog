@@ -22,7 +22,7 @@ export default {
 };
 `
 const materializer = new URL('../../materializer/', import.meta.url)
-const verifierWasm = new Uint8Array(readFileSync(new URL('assets/sequence-verifier.wasm', materializer)))
+const verifierWasm = new Uint8Array(readFileSync(new URL('assets/receipt-verifier.wasm', materializer)))
 
 /** The committed reference proof of the `pipeline` case, as a `zk verify` bundle. */
 async function pipelineBundle(): Promise<string> {
