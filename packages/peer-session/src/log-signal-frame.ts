@@ -8,11 +8,11 @@
  *
  * Wire (canonical CBOR array):
  *   [1, 'chronolog/log-signal/v1', logId, author, session (16 B), seq, issuedAtMs,
- *    expiresAtMs, topic, to (32-byte SHA-256 of the recipient's key, or null), body, signature]
- * with `author` the sender's key id (its 32-byte principal id, `signalKeyId`) when the log's
- * authority lists the key, else the whole ML-DSA-65 key (1952 B: a guest of an open log). A
- * receiver resolves an id against the authority it folded, and checks that the key it found hashes
- * to the id; an id it cannot resolve is held until its authority changes, never trusted.
+ *    expiresAtMs, topic, to (the recipient's key id, or null), body, signature]
+ * with `author` the sender's key id (32 bytes) when the log's authority lists it, else the whole
+ * ML-DSA-65 key (1952 B: a guest of an open log, or a device whose key the relay lacks). A receiver
+ * looks an id up among the keys it has (`LogKeys`); a frame whose key is missing is held until that
+ * key came, never trusted.
  * with `body` = [0, text] (clear, `encodeLogWire` of the payload) or
  * [1, group, epoch, nonce, ciphertext] (sealed under the log's signal key group). A presence frame
  * may add `[head, steps, stepMs]` before the signature: the presence hash chain it anchors, whose
@@ -25,7 +25,7 @@
  * is the linked device, its session must be the linked session, and the link transcript binds the
  * log. A link frame is not transferable: a receiver never forwards or re-shares one.
  */
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, principalIdHexSync, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, principalIdHexSync, principalOf, sha256Sync, utf8, type CborValue, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
 
 export const LOG_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal/v1'
@@ -71,15 +71,15 @@ export type LogSignalBody =
 
 export interface LogSignalFrame {
   readonly logId: string
-  /** The sender's device key (hex). */
-  readonly author: string
+  /** The id of the sender's device key. */
+  readonly author: PrincipalId
   /** The sending session's random id (hex): sequences restart with each session. */
   readonly session: string
   readonly seq: number
   readonly issuedAtMs: number
   readonly expiresAtMs: number
   readonly topic: string
-  /** SHA-256 (hex) of the one recipient's key, or null for the topic's group. */
+  /** The id of the one recipient's key, or null for the topic's group. */
   readonly to: string | null
   readonly body: LogSignalBody
   /** The frame as signed and sent (forwarded unchanged), or as sent over one link. */
@@ -117,43 +117,15 @@ export class LogSignalFrameError extends Error {
   constructor(readonly code: string) { super(code); this.name = 'LogSignalFrameError' }
 }
 
-/**
- * A frame names its author by a key id the receiver could not resolve (its authority does not list
- * the key yet, or never will): held until the authority changes, dropped at `expiresAtMs`.
- */
+/** A frame names its author by the id of a key that the receiver doesn't have: held until it came, dropped at `expiresAtMs`. */
 export class LogSignalAuthorUnknownError extends LogSignalFrameError {
-  constructor(readonly keyId: string, readonly expiresAtMs: number) { super('SIGNAL_AUTHOR_UNKNOWN') }
+  constructor(readonly keyId: PrincipalId, readonly expiresAtMs: number) { super('SIGNAL_AUTHOR_UNKNOWN') }
 }
 
-/** A device key (hex) the log's authority lists under `keyId` (`signalKeyId`), or null. */
-export type SignalKeyResolver = (keyId: string) => string | null
-
-// Frames repeatedly name the same public keys. Cache only the two pure
-// digests, never a resolution, signature verdict or membership decision.
-const keyIds = new Map<string, string>()
-const recipients = new Map<string, string>()
-function deviceDigest(cache: Map<string, string>, key: string, compute: (bytes: Uint8Array) => string): string {
-  const prior = cache.get(key)
-  if (prior !== undefined) return prior
-  const digest = compute(hexToBytes(key))
-  if (key.length === MLDSA65_PUBLIC_KEY_BYTES * 2) {
-    if (cache.size >= 128) cache.clear()
-    cache.set(key, digest)
-  }
-  return digest
-}
-
-/** A device key's id in frames: its principal id (hex), the subject the log's authority lists it under. */
-export function signalKeyId(publicKeyHex: string): string {
-  return deviceDigest(keyIds, publicKeyHex, principalIdHexSync)
-}
+/** The key of an id, or null where it isn't here (`LogKeys.get`). */
+export type SignalKeyResolver = (keyId: string) => KeyHex | null
 
 const KEY_ID_BYTES = 32
-
-/** SHA-256 (hex) of a device key: how a frame names its recipient. */
-export function signalRecipientDigest(publicKeyHex: string): string {
-  return deviceDigest(recipients, publicKeyHex, bytes => bytesToHex(sha256Sync(bytes)))
-}
 
 function bodyCbor(body: LogSignalBody): CborValue {
   return body.kind === 'clear' ? [0n, body.text] : [1n, body.group, BigInt(body.epoch), body.nonce, body.ciphertext]
@@ -167,14 +139,14 @@ function assertFields(fields: LogSignalFrameFields): void {
   }
 }
 
-/** Sign a frame with the device's ML-DSA-65 seed. */
 /**
- * Sign a frame. `byKeyId`: name the author by its key id rather than its whole key, for a device the
- * log's authority lists (receivers resolve the id there); a guest of an open log sends its key.
+ * Sign a frame with the device's ML-DSA-65 seed. It names its author by id; `withKey` puts the whole key in the id's place, for
+ * those who can't have it yet: a guest of an open log, or a device whose key the relay lacks.
  */
-export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFrameFields, options: { readonly byKeyId?: boolean } = {}): LogSignalFrame {
+export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFrameFields, withKey?: KeyHex): LogSignalFrame {
   assertFields(fields)
-  const author = options.byKeyId === true ? hexToBytes(signalKeyId(fields.author)) : hexToBytes(fields.author)
+  if (withKey !== undefined && principalOf(withKey) !== fields.author) throw new LogSignalFrameError('SIGNAL_FRAME_FIELDS_INVALID')
+  const author = hexToBytes(withKey ?? fields.author)
   const unsigned: CborValue[] = [1n, LOG_SIGNAL_FRAME_DOMAIN, fields.logId, author, hexToBytes(fields.session), BigInt(fields.seq),
     BigInt(fields.issuedAtMs), BigInt(fields.expiresAtMs), fields.topic, fields.to === null ? null : hexToBytes(fields.to), bodyCbor(fields.body)]
   if (fields.chain !== undefined) {
@@ -237,8 +209,8 @@ function bytesEqual(a: Uint8Array, b: Uint8Array): boolean {
 /** A presence tick as decoded (its chain is the receiver's to check). */
 export interface PresenceTick {
   readonly logId: string
-  /** The author's key id (`signalKeyId`). */
-  readonly authorKeyId: string
+  /** The author's key id. */
+  readonly authorKeyId: PrincipalId
   readonly session: string
   readonly step: number
   readonly value: Uint8Array
@@ -249,8 +221,8 @@ export interface PresenceTick {
  * A tick: `[3, 'chronolog/log-presence-tick/v1', logId, author key id, session, step, value]`,
  * unsigned. It proves only what the chain's anchoring frame said, still true at step `step`.
  */
-export function encodePresenceTick(logId: string, author: string, session: string, step: number, value: Uint8Array): Uint8Array {
-  const bytes = encodeCanonicalCbor([3n, LOG_PRESENCE_TICK_DOMAIN, logId, hexToBytes(signalKeyId(author)), hexToBytes(session), BigInt(step), value])
+export function encodePresenceTick(logId: string, author: PrincipalId, session: string, step: number, value: Uint8Array): Uint8Array {
+  const bytes = encodeCanonicalCbor([3n, LOG_PRESENCE_TICK_DOMAIN, logId, hexToBytes(author), hexToBytes(session), BigInt(step), value])
   perfCount('signal.tick')
   perfCount('signal.tickBytes', bytes.byteLength)
   return bytes
@@ -275,7 +247,7 @@ export function decodePresenceTick(bytes: Uint8Array, logId: string): PresenceTi
     !(v instanceof Uint8Array) || v.length !== 32) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const step = safe(f[5])
   if (step < 1 || step > MAX_PRESENCE_CHAIN_STEPS) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
-  return { logId, authorKeyId: bytesToHex(author), session: bytesToHex(session), step, value: v.slice(), bytes: bytes.slice() }
+  return { logId, authorKeyId: bytesToHex(author) as PrincipalId, session: bytesToHex(session), step, value: v.slice(), bytes: bytes.slice() }
 }
 
 /** A frame for one link (unsigned: the link's key authenticates it). */
@@ -290,7 +262,7 @@ export function encodeLinkSignalFrame(fields: LogSignalFrameFields): LogSignalFr
 }
 
 function frameId(author: string, session: string, seq: number): string {
-  return `${signalRecipientDigest(author).slice(0, 32)}:${session}:${seq}`
+  return `${author.slice(0, 32)}:${session}:${seq}`
 }
 
 const LIMITS = { maxBytes: LOG_SIGNAL_MAX_FRAME_BYTES, maxDepth: 3, maxArrayItems: 13, maxMapItems: 0, maxTextBytes: LOG_SIGNAL_MAX_FRAME_BYTES, maxBlobBytes: LOG_SIGNAL_MAX_FRAME_BYTES }
@@ -307,7 +279,7 @@ export interface DecodedLogSignalFrame {
   readonly signed: Uint8Array
   readonly signature: Uint8Array
   readonly authorKey: Uint8Array
-  /** Whether the frame named its author by key id (resolved through the authority). */
+  /** Whether the frame named its author by key id, and not by the key. */
   readonly byKeyId: boolean
 }
 
@@ -346,18 +318,16 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, resolve: 
   const byKeyId = author.length === KEY_ID_BYTES
   let authorKey = author
   if (byKeyId) {
-    const keyId = bytesToHex(author)
+    const keyId = bytesToHex(author) as PrincipalId
     const resolved = resolve?.(keyId) ?? null
-    // The authority's key must be the one the id names: a resolver is a lookup, never trusted to hash
-    if (resolved === null || !/^[0-9a-f]+$/u.test(resolved) || resolved.length !== MLDSA65_PUBLIC_KEY_BYTES * 2 || signalKeyId(resolved) !== keyId) {
-      throw new LogSignalAuthorUnknownError(keyId, expiresAtMs)
-    }
+    // The key must be the one the id names: a resolver is a lookup, never trusted to hash
+    if (resolved === null || resolved.length !== MLDSA65_PUBLIC_KEY_BYTES * 2 || principalOf(resolved) !== keyId) throw new LogSignalAuthorUnknownError(keyId, expiresAtMs)
     authorKey = hexToBytes(resolved)
   }
-  const authorHex = bytesToHex(authorKey), sessionHex = bytesToHex(session)
+  const authorId = byKeyId ? bytesToHex(author) as PrincipalId : principalIdHexSync(authorKey), sessionHex = bytesToHex(session)
   const frame: LogSignalFrame = {
-    logId, author: authorHex, session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
-    body: decoded, bytes: bytes.slice(), id: frameId(authorHex, sessionHex, seq), signed: true, ...(chain !== undefined ? { chain } : {}),
+    logId, author: session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
+    body: decoded, bytes: bytes.slice(), id: frameId(sessionHex, seq), signed: true, ...(chain !== undefined ? { chain } : {}),
   }
   return { frame, signed: encodeCanonicalCbor(f.slice(0, last)), signature, authorKey, byKeyId }
 }
@@ -382,7 +352,7 @@ export function isLinkSignalFrame(bytes: Uint8Array): boolean {
  * bytes): its session must be that link's. Throws `LogSignalFrameError` for a malformed frame or
  * one naming another session.
  */
-export function decodeLinkSignalFrame(bytes: Uint8Array, logId: string, author: string, session: string): LogSignalFrame {
+export function decodeLinkSignalFrame(bytes: Uint8Array, logId: string, author: PrincipalId, session: string): LogSignalFrame {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   let value: CborValue
   try { value = assertCanonicalCbor(bytes, LIMITS) } catch { throw new LogSignalFrameError('SIGNAL_FRAME_INVALID') }

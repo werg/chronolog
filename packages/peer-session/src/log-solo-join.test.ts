@@ -226,7 +226,7 @@ describe('a device joins and writes with no other device online', () => {
           const at = calls.length
           await device.sync()
           midJoin = calls.slice(at)
-          const sealed = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: identity.publicKeyHex, recipientWrapPublicKey: identity.wrapPublicKey })
+          const sealed = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })
           return { ...answer, lockboxes: [...answer.lockboxes, sealed] }
         }
       },

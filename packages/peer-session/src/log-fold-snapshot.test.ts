@@ -33,7 +33,7 @@ async function page(sibling = false) {
     finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: sibling ? ['counter', 'other'] : ['counter'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -113,7 +113,7 @@ describe('a device keeps its own fold across reopen', () => {
     await device.sync(); await other.sync()
     clock.stoppedAt = Date.now()
     // Dated before the write, and heard of by this device only until it is too late
-    const revoked = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.publicKeyHex }] })
+    const revoked = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: now(), assertions: [{ relation: 'revoke_device', principalHex: writer.id }] })
     clock.offsetMs += SLACK + 500
     for (let i = 0; i < FACTS; i++) await other.write('counter', 'inc', { i })
     await other.sync()
@@ -382,6 +382,8 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     expect(given!.factsSent).toBeGreaterThanOrEqual(200)
     expect(app.session.lacksEarlier('app')).toBe(true)
     expect(fresh.session.finality('app').finalCount).toBe(200)
+    // The other device's own word on its seat goes over once
+    await linked(fresh)
     const again = await linked(fresh)
     expect(again.map(stats => stats.factsSent + stats.statementsSent)).toEqual([0, 0])
     await app.session.holdEarlier('app')

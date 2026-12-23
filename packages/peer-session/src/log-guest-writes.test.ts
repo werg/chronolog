@@ -7,7 +7,7 @@ import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession, type LogMaterialized, type LogOperation } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity, restoreLog, type DomainLogGenesis, type StoredLogEntry } from './log-session.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
-import { accountBanSubject, createAuthorityFact, credentialPart, domainFactKey, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
+import { createAuthorityFact, credentialPart, domainFactKey, guestNamePart, guestStanding, type GuestLimits } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { guestQuotaExcluded, type GuestQuotaItem } from './log-guest-quota.js'
 import { DEFAULT_GUEST_LIMITS, parseGuestLimits } from './datalog-authority.js'
@@ -174,7 +174,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect(await book(owned)).toEqual({ n: 1, last: 'acct:visitor' })
     expect((await owned.query<{ n: number }>('admin', null)).n).toBe(0)
     // The guest never joined: it holds no grant of its own, and the authority names no new device
-    expect(owned.members().some(m => m.principalHex === visitor.publicKeyHex)).toBe(false)
+    expect(owned.members().some(m => m.principalHex === visitor.id)).toBe(false)
 
     // Without a credential, a signed-in-only log refuses it
     const stranger = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -238,23 +238,23 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect((await book(owned)).n).toBe(1)
 
     // The account is banned: neither of its keys writes as a guest
-    await owned.ban(accountBanSubject('acct:spam'))
+    await owned.ban('acct:acct:spam')
     await Promise.all([g1.sync(), g2.sync()])
     await g2.write('book', 'sign', { spam: 2 })
     await g2.sync()
     await owned.sync()
     expect((await book(owned)).n).toBe(1)
-    await expect(owned.ban(owned.session.identity.publicKeyHex)).rejects.toThrow(/creator is never banned/u)
+    await expect(owned.ban(owned.session.identity.id)).rejects.toThrow(/creator is never banned/u)
 
     // Withdrawn: it never happened. The owner's device, which holds the history, folds again
     // without it; its next sync publishes a checkpoint without it, which a new reader starts from
-    const settled = (await owned.history()).commands.find(c => c.authorHex === k1.publicKeyHex)!
+    const settled = (await owned.history()).commands.find(c => c.authorHex === k1.id)!
     expect(settled.parts.map(p => p.topic)).toEqual(['book'])
     expect(settled.credentialAccount).toBe('acct:spam')
     const body = (await owned.session.peerFacts('app', [settled.factId])).facts[0]!
-    expect(await owned.withdrawBy('account:acct:spam')).toEqual([settled.factId])
+    expect(await owned.withdrawBy('acct:acct:spam')).toEqual([settled.factId])
     expect((await owned.history()).commands.some(c => c.factId === settled.factId)).toBe(false)
-    expect(await owned.withdrawBy('account:acct:spam')).toEqual([])
+    expect(await owned.withdrawBy('acct:acct:spam')).toEqual([])
     expect(owned.session.authority!.latest().registers.withdrawn.has(domainFactKey('app', settled.factId))).toBe(true)
     expect((await book(owned)).n).toBe(0)
     await owned.sync()
@@ -349,7 +349,7 @@ describe('guest writes: writing to a public log without joining it', () => {
     expect(await owned.cas.get(hash, 'public')).not.toBeNull()
 
     // Once banned, the guest can no longer upload public CAS content
-    await owned.ban(accountBanSubject('acct:cas-guest'))
+    await owned.ban('acct:acct:cas-guest')
     await guest.sync()
     const payload2 = new TextEncoder().encode('banned-guest-cas-node')
     const hash2 = await guest.cas.put(payload2, [], 'public')
@@ -591,7 +591,7 @@ describe('a visitor\'s first write', () => {
     await visitor.joining
     await visitor.sync()
     expect(visitor.isMember()).toBe(true)
-    const member = owned.members().find(m => m.principalHex === visitor.publicKeyHex)
+    const member = owned.members().find(m => m.principalHex === visitor.id)
     expect(member?.capabilities).toContain('write')
     expect(member?.capabilities).not.toContain('decide')
 
@@ -621,7 +621,7 @@ describe('a visitor\'s first write', () => {
     // It stays a guest: no join, not a member
     await visitor.sync()
     expect(visitor.isMember()).toBe(false)
-    expect(owned.members().some(m => m.principalHex === visitor.publicKeyHex)).toBe(false)
+    expect(owned.members().some(m => m.principalHex === visitor.id)).toBe(false)
     await Promise.all([visitor.close(), owned.close()])
   }, 120_000)
 })
@@ -733,7 +733,7 @@ describe('guest limits in the fold', () => {
     expect(await finalTexts(owned)).toEqual(['a', 'b'])
     // A fresh device of the owner, from the service alone, holds and finalizes the same
     const fresh = await open(createLogIdentity())
-    await owned.admitMember({ principalHex: fresh.publicKeyHex, role: 'reader' })
+    await owned.admitMember({ principalHex: fresh.id, role: 'reader' })
     await fresh.sync()
     expect(await texts(fresh)).toEqual(['a', 'b'])
     expect(await finalTexts(fresh)).toEqual(['a', 'b'])
@@ -982,10 +982,10 @@ describe('guest limits in the fold', () => {
     expect(await texts(owned)).toEqual(['old', 'early', 'a'])
     // Nothing is final yet: a sweep of final facts alone withdraws nothing (the nearest refusal)
     const sinceMs = banAt - 500
-    expect(await owned.withdrawBy(visitor.publicKeyHex, { sinceMs })).toEqual([])
+    expect(await owned.withdrawBy(visitor.id, { sinceMs })).toEqual([])
     // With provisional facts: those dated since sinceMs go, the older one stays
     const a = owned.session.provisionalCommands('app').find(c => c.parts[0]?.input === 'a')!.factId
-    expect(await owned.withdrawBy(visitor.publicKeyHex, { sinceMs, provisional: true })).toEqual([computeFactId(early), a].sort())
+    expect(await owned.withdrawBy(visitor.id, { sinceMs, provisional: true })).toEqual([computeFactId(early), a].sort())
     expect(await texts(owned)).toEqual(['old'])
     // Withdrawn for good: delivered again, it does not fold
     await owned.session.ingestPeerFacts('app', [early])
@@ -1536,7 +1536,7 @@ describe('a guest admitted while its write is on its way', () => {
     const op = await guest.write(topic, 'sign', { fork: 1 })
     const inFlight = (await op.inspect()).opId
     expect((await host.pullAfter(genesis.logId, 'app', '', { anchorsAfter: '' })).entries).toHaveLength(0)
-    await owned.admitMember({ principalHex: visitor.publicKeyHex, role: 'writer' })
+    await owned.admitMember({ principalHex: visitor.id, role: 'writer' })
     await then?.(owned, visitor.publicKeyHex)
     await owned.sync()
     // The guest learns of its admission and pushes the write after it, then everyone catches up

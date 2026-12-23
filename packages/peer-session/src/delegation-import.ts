@@ -18,8 +18,6 @@ import type { ExportedViewPage, LogServiceApi } from './log-session.js'
 /** Bytes of grant keys one import fact carries at most: a larger change spans several (`partial`). */
 export const DELEGATION_IMPORT_FACT_BYTES = 512 * 1024
 
-const keySize = (key: string): number => (key.startsWith('account:') ? key.length : key.length / 2)
-
 /** Split `changes` into facts of at most `DELEGATION_IMPORT_FACT_BYTES`, all but the last `partial`. */
 export function chunkDelegationChanges(changes: DelegationViewChanges, maxBytes = DELEGATION_IMPORT_FACT_BYTES): DelegationViewChanges[] {
   const out: { set: DelegationGrant[]; removed: string[] }[] = [{ set: [], removed: [] }]
@@ -34,8 +32,8 @@ export function chunkDelegationChanges(changes: DelegationViewChanges, maxBytes 
     bytes += size
     return last
   }
-  for (const g of changes.set) room(keySize(delegationGrantKey(g)) + 16).set.push(g)
-  for (const key of changes.removed) room(keySize(key)).removed.push(key)
+  for (const g of changes.set) room(delegationGrantKey(g).length + 16).set.push(g)
+  for (const key of changes.removed) room(key.length).removed.push(key)
   return out.map((c, i) => (i < out.length - 1 ? { ...c, partial: true as const } : c))
 }
 

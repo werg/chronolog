@@ -11,10 +11,16 @@
  */
 import { ByteReader, ByteWriter } from './finality-call.js'
 import type { VerifierJet } from './finality-runtime.js'
-import { quorumOf, segmentWeight, voteWeight, type FactDecision, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
+import { quorumOf, segmentWeight, voteWeight, type FactDecision, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 
-/** An entry a vote lists, and the author time the entry shows (null: hidden). */
-export type Listing = readonly [entryId: string, authorTime: number | null]
+/**
+ * What a vote lists: one copy of an entry (docs/ENTRY_FORMAT.md §3), and the date that shows (null: hidden).
+ * An entry sealed twice has two copies, and each is listed and counted by itself: whoever can't open it
+ * couldn't say that they are the same.
+ */
+export type Listing = readonly [copy: string, atMs: number | null]
+/** A copy that is held, and its date. */
+export interface HeldCopy { readonly id: string; readonly t: number }
 
 /**
  * What the deciding program is fed: a vote at the next place of its voter's chain, with the time the
@@ -29,11 +35,11 @@ export interface Votes {
   /** Through which author time `by` has listed all it ever will (-Infinity: none). */
   closedThrough(by: string): number
   /**
-   * What `by` says about a fact dated `t` and known by `aliases`: `accept` when it listed it, with that
+   * What `by` says about the copy `id`, dated `t`: `accept` when it listed it, with that
    * time or a hidden one, no later than in the vote that closed `t`; `veto` when it closed `t` and had
    * not; else null.
    */
-  vote(by: string, aliases: readonly string[], t: number): 'accept' | 'veto' | null
+  vote(by: string, id: string, t: number): 'accept' | 'veto' | null
   /** Through which author time `by` vetoes `id`, whatever time it carries: what it had closed before it listed it. */
   vetoesThrough(by: string, id: string): number
   /** Every id listed by a vote that counts, with the times listed for it. */
@@ -49,6 +55,12 @@ export function firstFrom(values: readonly number[], n: number, at: number): num
     else lo = mid + 1
   }
   return lo < n ? lo : null
+}
+
+/** `Votes.vote` for the first `n` votes of a chain. */
+export function says(c: { readonly closed: readonly number[]; readonly listed: Chain['listed'] }, n: number, id: string, t: number): 'accept' | 'veto' | null {
+  const at = c.listed.get(id), last = firstFrom(c.closed, n, t), listed = at !== undefined && at.place < n && (at.t === null || at.t === t) && at.place <= (last ?? n)
+  return listed ? 'accept' : last === null ? null : 'veto'
 }
 
 interface Chain {
@@ -112,17 +124,9 @@ export class VoteChains implements Votes {
     return u === null ? Number.NEGATIVE_INFINITY : u.c.closed[u.n - 1]!
   }
 
-  vote(by: string, aliases: readonly string[], t: number): 'accept' | 'veto' | null {
+  vote(by: string, id: string, t: number): 'accept' | 'veto' | null {
     const u = this.#of(by)
-    if (u === null) return null
-    let listed = Number.POSITIVE_INFINITY
-    for (const id of aliases) {
-      const at = u.c.listed.get(id)
-      if (at !== undefined && at.place < u.n && (at.t === null || at.t === t)) listed = Math.min(listed, at.place)
-    }
-    const last = firstFrom(u.c.closed, u.n, t)
-    if (last === null) return listed < Number.POSITIVE_INFINITY ? 'accept' : null
-    return listed <= last ? 'accept' : 'veto'
+    return u === null ? null : says(u.c, u.n, id, t)
   }
 
   vetoesThrough(by: string, id: string): number {
@@ -184,7 +188,7 @@ export interface VoteDecisions {
 export interface VoteQuestion {
   readonly votes: Votes
   readonly policy: VotePolicy
-  readonly facts: readonly HeldFact[]
+  readonly facts: readonly HeldCopy[]
   /** The voters for each author time (sorted by `from`, the first from -Infinity). */
   readonly segments: readonly SignerSegment[]
   /** Through which time `segments` are settled (an application domain's come from the authority's cut). */
@@ -196,7 +200,7 @@ export interface VoteQuestion {
   /** Everything through this time is settled, by a checkpoint or a decided closing (vote-closing.ts): it is final, and listings of it block nothing. */
   readonly floor?: number
   /**
-   * Ids (aliases) of facts this replica holds but decided itself, outside `facts` (past the guest
+   * Copies this replica holds but decided itself, outside `facts` (past the guest
    * limits, log-guest-quota.ts): a voter listing one does not block the cut.
    */
   readonly decidedElsewhere?: ReadonlySet<string>
@@ -250,10 +254,10 @@ export function decideVotes(q: VoteQuestion): VoteDecisions {
     if (bound < end) { sealedThrough = Math.min(sealedThrough, Math.max(bound, seg.from - 1)); break }
   }
   // Each voter of the segment counts once, with its weight
-  const tally = (seg: SignerSegment, aliases: readonly string[], t: number) => {
+  const tally = (seg: SignerSegment, id: string, t: number) => {
     let accepts = 0, vetoes = 0
     for (let i = 0; i < seg.signers.length; i++) {
-      const vote = votes.vote(seg.signers[i]!, aliases, t)
+      const vote = votes.vote(seg.signers[i]!, id, t)
       if (vote === 'accept') accepts += voteWeight(seg, i)
       else if (vote === 'veto') vetoes += voteWeight(seg, i)
     }
@@ -267,7 +271,7 @@ export function decideVotes(q: VoteQuestion): VoteDecisions {
     let decision: FactDecision = 'undecided'
     const seg = segmentAt(f.t)
     if (seg !== null && (q.selfDetermined !== true || (prefixDecided && f.t - 1 <= sealedThrough))) {
-      const { accepts, vetoes } = tally(seg, f.aliases, f.t)
+      const { accepts, vetoes } = tally(seg, f.id, f.t)
       if (accepts >= voteWeights(policy, seg).accept) decision = 'accepted'
       else if (vetoes >= voteWeights(policy, seg).refuse) decision = 'refused'
     }
@@ -279,14 +283,14 @@ export function decideVotes(q: VoteQuestion): VoteDecisions {
   }
   // A listed entry this replica does not hold blocks the cut at its listed time until it is fetched,
   // unless it is refused already: that one never folds, so a late listing of it moves nothing
-  const held = new Set(facts.flatMap(f => f.aliases))
+  const held = new Set(facts.map(f => f.id))
   for (const [id, times] of votes.listed()) {
     if (held.has(id) || q.decidedElsewhere?.has(id) === true) continue
     for (const t of times) {
       if (t === null) { cut = Math.min(cut, hiddenRefusedThrough(q, id)); continue }
       if ((q.floor !== undefined && t <= q.floor) || beforeGenesis(t)) continue
       const seg = segmentAt(t)
-      if (seg !== null && tally(seg, [id], t).vetoes >= voteWeights(policy, seg).refuse) continue
+      if (seg !== null && tally(seg, id, t).vetoes >= voteWeights(policy, seg).refuse) continue
       cut = Math.min(cut, t - 1)
     }
   }
@@ -387,7 +391,7 @@ export function voteJetCall(call: Parameters<VerifierJet<VoteChains, VoteEvidenc
   const proposal = new Set(call.proposal)
   const r = decideVotes({
     ...ctx, votes: state, policy: ctx, ceiling: call.ceiling, facts: call.held.filter(f => proposal.has(f.id)),
-    decidedElsewhere: new Set(call.held.filter(f => !proposal.has(f.id)).flatMap(f => f.aliases)),
+    decidedElsewhere: new Set(call.held.filter(f => !proposal.has(f.id)).map(f => f.id)),
   })
   const before = state.cut, finalThroughMs = before !== null && (r.finalThroughMs === null || r.finalThroughMs < before) ? before : r.finalThroughMs
   state.cut = finalThroughMs

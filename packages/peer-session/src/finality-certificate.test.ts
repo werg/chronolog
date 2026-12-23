@@ -1,7 +1,7 @@
 import { putReleaseObservationCertificate, RELEASE_OBSERVATION_FORMAT, verifyReleaseObservation } from './release-observation.js'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeFactId, encodeKernelCbor, type DomainProgram, type SignedFact } from '@chronolog/kernel'
+import { bytesToHex, principalOf, sha256Sync, utf8 } from '@chronolog/canonical'
+import { encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef } from '@chronolog/records'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import {
@@ -13,7 +13,6 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis, DomainOptions } from './log-session-types.js'
 import { admitAs } from './datalog-authority.js'
-import { createPageSequenceReplayObservation, verifyPageObservation } from './page-observation.js'
 
 /**
  * The offline finality certificate against the runtime: a log with no service whose owner and admin
@@ -75,7 +74,6 @@ async function certify(genesis: DomainLogGenesis, replica: LogSession, cas: Cont
   })
   return { notes }
 }
-const COUNT = { profile: { kind: 'signed-updates' }, filter: { op: 'eq', left: { op: 'field', path: ['command'] }, right: { op: 'literal', value: 'add' } }, output: { kind: 'count' } } as const
 
 /** A store holding only a certificate's closure: what an outsider receives. */
 async function closure(cas: ContentAddressedStore, ref: string): Promise<ContentAddressedStore> {
@@ -162,27 +160,9 @@ describe('finality certificates (chronolog-finality-certificate/v2)', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const { notes: { certificate: c } } = await certify(genesis, replica, cas)
     const verify = async (changed: FinalityCertificate) => verifyFinalityCertificate(changed, await closure(cas, await putFinalityCertificate(cas, changed)))
-    expect(c.segments[0]!.binding).toMatchObject({ policy: { roles: ['owner', 'admin'], roleWeight: 2, keys: [service] } })
+    expect(c.segments[0]!.binding).toMatchObject({ policy: { roles: ['owner', 'admin'], roleWeight: 2, keys: [principalOf(service)] } })
     expect([...(await verify(c)).decided.accepted].sort()).toEqual([...written].sort())
     const binding = anchorQuorumBinding(resolveSettlement({ slackMs: SLACK, intervalMs: 0, signers: { roles: ['owner', 'admin'], keys: [service] } })!)
     await expect(verify({ ...c, segments: [{ ...c.segments[0]!, binding }] })).rejects.toThrow('FINALITY_CERTIFICATE_INVALID:binding')
-  }, 120_000)
-
-  it('makes a page-sequence replay complete through the cut, and refuses one that covers more or less than the accepted facts', async () => {
-    const { genesis, replica, written } = await finalLog()
-    // A write after the cut: held, not yet decided
-    const late = (await replica.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: 'late' })).factId
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const { notes } = await certify(genesis, replica, cas)
-    const held = replica.heldFacts('notes')!
-    const replay = (facts: readonly SignedFact[]) => createPageSequenceReplayObservation({ genesis, domain: 'notes', program: COUNT, facts, finality: { certificate: notes.ref, cas } })
-    const accepted = held.filter(f => written.includes(computeFactId(f)))
-    const verdict = await verifyPageObservation(await replay(accepted))
-    expect(verdict).toMatchObject({ evidence: 'replay', result: { value: 3 }, finality: { certificate: notes.ref, cut: notes.certificate.cut.lane === 'authored-order' ? notes.certificate.cut.finalThroughMs : -1 } })
-    expect(held.some(f => computeFactId(f) === late)).toBe(true)
-    await expect(verifyPageObservation(await replay(held))).rejects.toThrow('PAGE_OBSERVATION_INCOMPLETE')
-    await expect(verifyPageObservation(await replay(accepted.slice(1)))).rejects.toThrow('PAGE_OBSERVATION_INCOMPLETE')
-    // Without the certificate the same facts verify, with nothing said about completeness
-    expect(await verifyPageObservation(await createPageSequenceReplayObservation({ genesis, domain: 'notes', program: COUNT, facts: held }))).toMatchObject({ result: { value: 4 }, finality: null })
   }, 120_000)
 })

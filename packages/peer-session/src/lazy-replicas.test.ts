@@ -463,8 +463,8 @@ describe('lazy against eager replicas', () => {
     const before = reader.costs()
     const listed = reader.previews.list('windows')
     expect(listed.map(p => p.bytes)).toEqual([1000, 99])
-    const latest = reader.previews.list('windows', { author: owner.publicKeyHex })[0]!
-    expect(latest).toMatchObject({ topic: 'windows', mediaType: 'image/webp', bytes: 1000, authorHex: owner.publicKeyHex, domain: 'os' })
+    const latest = reader.previews.list('windows', { author: owner.id })[0]!
+    expect(latest).toMatchObject({ topic: 'windows', mediaType: 'image/webp', bytes: 1000, authorHex: owner.id, domain: 'os' })
     expect(await reader.cas.get(latest.ref.slice('cas:sha256-'.length), 'public')).toBeNull()
     expect(reader.costs().since(before).nodes).toBe(0)
     // Shown: one node, fetched alone
@@ -538,7 +538,7 @@ describe('lazy against eager replicas', () => {
     expect(reader.previews.list('other')).toEqual([])
     expect(reader.previews.list('third')).toEqual([])
     const listed = reader.previews.list('windows')
-    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: computeFactId(write), authorHex: owner.publicKeyHex, authorTimeMs: write.authorTime }])
+    expect(listed).toEqual([{ topic: 'windows', ref, bytes: 900, mediaType: 'image/webp', domain: 'os', factId: computeFactId(write), authorHex: owner.id, authorTimeMs: write.authorTime }])
     expect(reader.costs().since(before).nodes).toBe(0)
     expect(await reader.previews.read(listed[0]!)).toEqual(thumbnail)
     // Never state
@@ -745,7 +745,7 @@ describe('lazy against eager replicas', () => {
     expect(await remote.demand.checkProof({ topic: 'process' })).toEqual({ checked: 0, failed: 0 })
     // Previews: listed for nothing, read while shown
     const shown = await remote.previews.latest('process')
-    expect(shown).toMatchObject({ bytes: 3, mediaType: 'image/png', authorHex: app.publicKeyHex })
+    expect(shown).toMatchObject({ bytes: 3, mediaType: 'image/png', authorHex: app.id })
     expect(await remote.previews.read(shown!)).toEqual(new Uint8Array([2, 2, 2]))
     // Leases live in the owner while the client holds them, and go with it
     const observing = await remote.demand.observe({ topic: 'process' })

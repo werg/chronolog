@@ -52,7 +52,7 @@ const GROUP = /^grp:[a-z0-9][a-z0-9._-]{0,63}$/u
 const ORG = /^org:[a-z][a-z0-9-]*:[^\s\0,]{1,200}$/u
 const KEYRING = /^keyring:[a-z0-9][a-z0-9._:-]{0,127}$/u
 
-/** The subject a device key acts as: `pid:<principal id>` (SHA-256 of `chronolog/principal/v1` ‖ key). */
+/** The subject a device key acts as: `pid:<principal id>` (`principalIdSync`). */
 export const deviceSubject = (principalIdHex: string): string => `pid:${principalIdHex}`
 export const accountSubject = (accountId: string): string => `acct:${accountId}`
 export const groupSubject = (name: string): string => `grp:${name}`

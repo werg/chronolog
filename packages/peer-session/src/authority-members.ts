@@ -6,7 +6,8 @@
  */
 import { NEVER, PAGE, directCohort, isOwnCohort, isSomebody, keyringSubject, listCohort, orgSubject, type Until } from '@chronolog/authority'
 import type { AuthorityRegistersRecord, DelegationGrant } from './datalog-authority.js'
-import { deviceSubjectOf, orderingKeys, ordersDomain } from './datalog-authority.js'
+import type { PrincipalId } from '@chronolog/canonical'
+import { deviceSubjectOf, orderingKeys, ordersDomain, principalOfSubject } from './datalog-authority.js'
 import { keysChanged, LayeredMap } from './layered-map.js'
 
 /** The registers that say who is where. */
@@ -31,7 +32,7 @@ export interface Members {
   readonly leading: ReadonlyMap<string, number>
   readonly lists: readonly ListGrant[]
   /** Keys that a list names, or that are banned, by subject, with the list cohorts (`listCohort`) that name the key itself. */
-  readonly otherKeys: ReadonlyMap<string, { readonly hex: string; readonly lists: readonly string[] }>
+  readonly otherKeys: ReadonlyMap<string, readonly string[]>
   /** Each end of a grant or membership, with how many have it. */
   readonly ends: ReadonlyMap<number, number>
 }
@@ -50,9 +51,8 @@ export const setTarget = (subject: string, target: string): string => `${subject
 const NOWHERE: readonly Until[] = []
 
 /** Whom a key acts for: its account's subject, or itself. */
-export function personOf(regs: Pick<MemberRegisters, 'devices' | 'accounts'>, device: string): string {
-  const hex = regs.devices.get(device)
-  const account = hex === undefined ? undefined : regs.accounts.get(hex)
+export function personOf(regs: Pick<MemberRegisters, 'accounts'>, device: string): string {
+  const account = regs.accounts.get(principalOfSubject(device))
   return account === undefined ? device : `acct:${account}`
 }
 
@@ -94,7 +94,7 @@ const EMPTY: Members = {
   leading: new LayeredMap(), lists: [], otherKeys: new LayeredMap(), ends: new LayeredMap(),
 }
 const NO_REGISTERS: MemberRegisters = {
-  devices: new Map(), accounts: new Map(), keyringScopes: new Map(), revoked: new Set(), grants: new Map(), groupMembers: new Map(),
+  devices: new Set(), accounts: new Map(), keyringScopes: new Map(), revoked: new Set(), grants: new Map(), groupMembers: new Map(),
   banned: new Set(), joinGroups: new Map(), imports: new Map(), delegations: new Map(), roleDefs: new Map(), domainFinality: new Map(),
 }
 
@@ -146,11 +146,10 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
   }
 
   // Keys and whom they act for
-  const keys = new Set(keysChanged(was.devices, now.devices))
-  for (const hex of keysChanged(was.accounts, now.accounts)) keys.add(deviceSubjectOf(hex))
-  for (const device of keys) {
+  for (const key of new Set([...keysChanged(was.devices, now.devices), ...keysChanged(was.accounts, now.accounts)])) {
+    const device = deviceSubjectOf(key)
     const [a, b] = [personOf(was, device), personOf(now, device)]
-    if (a === b && was.devices.has(device) === now.devices.has(device)) continue
+    if (a === b && was.devices.has(key) === now.devices.has(key)) continue
     if (a !== device) devices.change(a, d => d.delete(device))
     if (b !== device) devices.change(b, d => d.set(device, true))
     people.add(a).add(b).add(device)
@@ -208,32 +207,31 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
     for (const key of keysChanged(a, b)) {
       const [x, y] = [a?.get(key), b?.get(key)]
       if (x?.role === y?.role && x?.expiresAtMs === y?.expiresAtMs) continue
-      const { accountId, deviceHex } = (y ?? x)!
-      if (deviceHex !== undefined) listed.add(deviceHex)
-      again.add(accountId !== undefined ? `acct:${accountId}` : personOf(now, deviceSubjectOf(deviceHex)))
+      if (key.startsWith('pid:')) { listed.add(key); again.add(personOf(now, key)) }
+      else again.add(key)
     }
   }
   // A key that orders here is no device, whatever a list says of it
   for (const domain of keysChanged(was.domainFinality, now.domainFinality)) for (const key of orderingKeys(now.domainFinality.get(domain) ?? [])) {
-    listed.add(key)
+    listed.add(deviceSubjectOf(key))
     again.add(deviceSubjectOf(key))
   }
   for (const b of keysChanged(was.banned, now.banned)) {
-    if (b.startsWith('account:')) people.add(`acct:${b.slice(8)}`)
-    else { touch(b); listed.add(b) }
+    people.add(personOf(was, b)).add(personOf(now, b))
+    if (b.startsWith('pid:')) listed.add(b)
   }
   const taken = [...now.delegations.keys()].flatMap(alias => { const list = listOf(now, alias); return list === undefined ? [] : [[alias, list] as const] })
-  for (const hex of listed) {
-    const lists = ordersDomain(now, deviceSubjectOf(hex)) ? [] : taken.flatMap(([alias, list]) => { const g = list.get(hex); return g === undefined ? [] : [listCohort(g.role, alias)] })
-    if (lists.length > 0 || now.banned.has(hex)) otherKeys.set(deviceSubjectOf(hex), { hex, lists })
-    else otherKeys.delete(deviceSubjectOf(hex))
+  for (const key of listed) {
+    const lists = ordersDomain(now, key) ? [] : taken.flatMap(([alias, list]) => { const g = list.get(key); return g === undefined ? [] : [listCohort(g.role, alias)] })
+    if (lists.length > 0 || now.banned.has(key)) otherKeys.set(key, lists)
+    else otherKeys.delete(key)
   }
   // A list may name somebody by their account and by their keys: they have what any of these gives
   if (taken.length > 0 || before.lists.length > 0 || was.delegations.size > 0) for (const who of again) {
-    const own = who.startsWith('acct:') ? [`account:${who.slice(5)}`, ...[...(devices.all.get(who)?.keys() ?? [])].map(d => now.devices.get(d))] : [otherKeys.get(who)?.hex]
+    const own = [who, ...(devices.all.get(who)?.keys() ?? [])]
     const has = new Map<string, number>()
     if (!ordersDomain(now, who)) for (const [alias, list] of taken) for (const key of own) {
-      const g = key === undefined ? undefined : list.get(key)
+      const g = list.get(key)
       if (g !== undefined) has.set(listCohort(g.role, alias), Math.max(has.get(listCohort(g.role, alias)) ?? 0, g.expiresAtMs ?? NEVER))
     }
     for (const [set, until] of memberOf.get(who) ?? NOWHERE) if (set.startsWith('list:') && has.get(set) !== until) leave(who, set, until)
@@ -245,11 +243,11 @@ export function nextMembers(before: Members = EMPTY, was: MemberRegisters = NO_R
 
 /** Whether a list the page takes roles from names the key itself, with a role that counts here. */
 export const isListed = (members: Members, device: string): boolean =>
-  members.otherKeys.get(device)?.lists.some(cohort => members.leading.has(cohort)) === true
+  members.otherKeys.get(device)?.some(cohort => members.leading.has(cohort)) === true
 
 /** The keys that lists name (`isListed`). */
-export function* listedKeys(members: Members): Generator<string> {
-  for (const [device, { hex }] of members.otherKeys) if (isListed(members, device)) yield hex
+export function* listedKeys(members: Members): Generator<PrincipalId> {
+  for (const device of members.otherKeys.keys()) if (isListed(members, device)) yield principalOfSubject(device)
 }
 
 const own = (cohorts: readonly Until[], which: boolean): readonly Until[] => cohorts.filter(([c]) => isOwnCohort(c) === which)

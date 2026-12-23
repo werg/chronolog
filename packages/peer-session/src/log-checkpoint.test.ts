@@ -53,7 +53,7 @@ async function publicPage(options: { readonly sql?: boolean; readonly extraDomai
       ...(options.extraDomains ?? []).map(domain => ({ domain, isDefaultDomain: false, topics: [domain] })),
     ],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -985,7 +985,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     expect(reader.checkpointNotes.get('app')).toBe('CHECKPOINT_NOT_THIS_LOG')
     expect(reader.session.checkpointBaseOf('app')).toBeUndefined()
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(6)
-    expect(reader.session.getEngine('app').foldHeads().authors.get(authorHeadKey(owner.publicKeyHex)!)?.opId).toBe(app.session.topicLastOp('counter'))
+    expect(reader.session.getEngine('app').foldHeads().authors.get(authorHeadKey(owner.id)!)?.opId).toBe(app.session.topicLastOp('counter'))
     await reader.close()
     await app.close()
   }, 120_000)
@@ -1100,7 +1100,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 10 } })
     app.session.setGroupKey(groupId, 1, key)
     await app.caughtUp()
-    await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+    await app.admitMember({ principalHex: member.id, role: 'reader' })
     for (let i = 0; i < 25; i++) await app.write('counter', 'inc', { i })
     await settle(app)
     expect([...app.checkpointNotes]).toEqual([])
@@ -1261,7 +1261,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now, checkpoints: { publishEvery: 0 } })
     app.session.setGroupKey(groupId, 1, key, pseudonym.seed)
     await app.caughtUp()
-    await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+    await app.admitMember({ principalHex: member.id, role: 'reader' })
     const m = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await m.caughtUp()
     await settle(app, m)
@@ -1388,7 +1388,7 @@ describe('checkpoints with no service: peers only', () => {
     // Refused with no host as with one: a claim by a key the log does not hold as owner or admin,
     // and a bundle that does not hash to the claimed root
     const refusing = await hostlessPeer(genesis, owner, a)
-    const altered = encodeCheckpointBundle({ ...bundle, header: { ...bundle.header, entryCount: bundle.header.entryCount + 1 } })
+    const altered = encodeCheckpointBundle({ ...bundle, header: { ...bundle.header, withdrawn: bundle.header.withdrawn + 1 } })
     expect(await refusing.installCheckpoints([{ checkpoint: sign(createLogIdentity()), bundle: bytes }, { checkpoint: sign(owner), bundle: altered }])).toEqual({
       installed: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIMER_UNTRUSTED' }, { domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }],
     })

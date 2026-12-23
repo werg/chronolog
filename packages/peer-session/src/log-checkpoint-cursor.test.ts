@@ -98,7 +98,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     await author(20)
     await settle(syncs)
     expect(writer.getEngine('app').getTopicState('counter')).toBe(40)
-    const trusted = new Set([owner.publicKeyHex])
+    const trusted = new Set([owner.id])
 
     // Cold: the answer offers the claim and only the facts past it; the device installs nothing
     const store = new MemoryBytesStore()
@@ -169,8 +169,8 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     const { decodeKernelCbor, encodeKernelCbor } = await import('@chronolog/kernel')
     const key = (await store.keys()).find(k => k.endsWith('/cb/app'))!
     const record = decodeKernelCbor((await store.get(key))!) as { stateRoot: string; header: string }
-    expect(record.header).toContain('"entryCount":120')
-    await store.put(key, encodeKernelCbor({ ...record, header: record.header.replace('"entryCount":120', '"entryCount":121') }))
+    expect(record.header).toContain('"withdrawn":0')
+    await store.put(key, encodeKernelCbor({ ...record, header: record.header.replace('"withdrawn":0', '"withdrawn":1') }))
     const damaged = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store, syncIntervalMs: 0, now })
     expect(damaged.session.checkpointBaseOf('app')).toBeUndefined()
     await damaged.session.flush()
@@ -313,7 +313,7 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
       const device = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
       await device.caughtUp()
       expect(device.session.heldForCheckpoint('app')).toBe(true)
-      await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+      await app.admitMember({ principalHex: member.id, role: 'reader' })
       await device.caughtUp()
       await app.sync()
       if (peerFirst) {

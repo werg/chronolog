@@ -34,7 +34,7 @@
  * `FINALITY_VERIFIER_VIOLATION`. A program out of fuel, trapping or answering malformed bytes
  * decides nothing for that item.
  */
-import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfCount, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { getDefaultJetRegistry, JetRegistry, ZERO_USAGE, type ChronologJet, type ExecutionProfileId, type JetOutcome } from '@chronolog/kernel'
 import { cachedPinnedWasm, callPinnedWasm, compilePinnedWasmAsync, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { decodeVerifierOutput, encodeVerifierCall, encodeVerifierOutput, type VerifierDecision, type VerifierHeldFact } from './finality-call.js'
@@ -142,7 +142,7 @@ export interface DomainDecisionRecord {
   readonly segments: readonly FinalitySegmentRecord[]
   readonly decisions: ReadonlyMap<string, 'accepted' | 'refused'>
   readonly finalThroughMs: number | null
-  readonly waitingOn: readonly string[]
+  readonly waitingOn: readonly PrincipalId[]
 }
 
 /** One binding segment as the caller states it, with the verifier context for it. */
@@ -155,7 +155,7 @@ export interface BindingSegmentInput<C = unknown> {
   /** The context for the segment judging `[from, until]`. */
   readonly context: (range: { readonly from: number; readonly until: number }) => C
   /** Decode the decision extra into signers waited on (the program's own format). */
-  readonly waitingOn?: (extra: Uint8Array) => readonly string[]
+  readonly waitingOn?: (extra: Uint8Array) => readonly PrincipalId[]
 }
 
 export interface EvaluateInput {
@@ -199,7 +199,7 @@ interface Instance {
   readonly accepted: Set<string>
   readonly refused: Set<string>
   quietAboveMs: number
-  waitingOn: readonly string[]
+  waitingOn: readonly PrincipalId[]
   pending: unknown[]
   context: Uint8Array | null
   calls: number
@@ -637,7 +637,7 @@ export class FinalityRuntime {
     const segments: FinalitySegmentRecord[] = []
     const decisions = new Map<string, 'accepted' | 'refused'>()
     let cut: number | null = null
-    let waitingOn: readonly string[] = []
+    let waitingOn: readonly PrincipalId[] = []
     let open = true
     e.instances.forEach((inst, i) => {
       const v = view(inst)

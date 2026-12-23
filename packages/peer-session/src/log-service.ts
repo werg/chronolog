@@ -142,14 +142,11 @@ export {
   delegatedGrants,
   type DelegationGrant,
   groupAdmits,
-  keyFingerprint,
   parseBranchPolicy,
   type BranchPolicy,
   type AuthorityAssertion,
   // Writes without joining, bans and withdrawals
   DEFAULT_GUEST_LIMITS,
-  MAX_WITHDRAW_FACTS,
-  accountBanSubject,
   canDecideDerivation,
   credentialOf,
   credentialPart,
@@ -1451,5 +1448,5 @@ export { type LogCheckpointClaim, signCheckpointClaim, verifyCheckpointClaim, ty
 export { type AnchorStatement, signAnchorStatement, verifyAnchorStatement, type AnchorHeader, anchorHeader, verifyAnchorHeader, proveAnchorCover, anchorCoverAt, DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
-export { verifyPageObservation, createPageObservation, createPageProofObservation, createPageSequenceReplayObservation, createPageAttestedObservation, attestPageSequence, pageAttestationStatement, holdersAt, pageProofWitnesses, decodePageProofBundle, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, normalizeExportProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,
-  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageReplayCertificate, type PageProofCertificate, type PageSequenceReplayCertificate, type PageAttestedCertificate, type PageAttestationStatement, type PageObservationProjection, type PageExportProjection, type PageSequenceProjection, type PageConsent, type PageProofWitnesses, type VerifyPageObservationOptions } from './page-observation.js'
+export { verifyPageObservation, createPageObservation, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,
+  type PageObservationPacket, type PageObservationVerdict, type PageObservationCertificate, type PageObservationProjection, type PageConsent, type VerifyPageObservationOptions } from './page-observation.js'

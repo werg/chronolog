@@ -13,9 +13,9 @@
 import {
   areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersState, type SignersWord,
 } from '@chronolog/authority/signers'
-import { bytesToHex, compareBytes, sameStep, type StepName } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, compareBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, copiesRootBy, copyBySealing, entriesMessage, entryId, readVote, shownPartRoot, type EntryHead, type EntryPart, type EntrySeal, type ShownPart } from '@chronolog/kernel'
+import { copiesRootBy, copyBySealing, entriesMessage, entryId, readVote, shownPartRoot, type EntryHead, type EntryPart, type EntrySeal, type ShownPart } from '@chronolog/kernel'
 import { type Answer, check } from './check.js'
 import type { Path } from './value.js'
 
@@ -101,7 +101,7 @@ export class PathError extends Error {
 function opened({ head, key, parts, seal, sealing }: ShownEntry, log: string): { readonly id: string; readonly author: string; readonly parts: readonly EntryPart[] } {
   const no = (reason: string) => new PathError('PATH_ENTRY', reason)
   if (bytesToHex(head.log) !== log) throw no('it is from another log')
-  if (compareBytes(authorId('ml-dsa-65', key), head.by) !== 0) throw no('the key is not its author\'s')
+  if (compareBytes(principalIdSync(key), head.by) !== 0) throw no('the key is not its author\'s')
   const roots = parts.map(p => shownPartRoot(p, p.part[0])), root = roots[0]
   if (root === undefined || root === null || !roots.every(r => r !== null && compareBytes(r, root) === 0)) throw no('its parts do not belong together')
   const id = entryId(head, root), { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }

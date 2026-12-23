@@ -295,7 +295,7 @@ export async function activateForeignImport(
     readonly cut: ExportedViewCut
     /**
      * The import as the log holds it (`registers.imports`), null for the entry that declares it. The entry
-     * brings only the signers' steps past it, and names those the log knows by number (`briefCut`).
+     * brings only the signers' steps past it (`briefCut`).
      */
     readonly held: ImportRegister | null
     /** A delegation view's changes since the cut the import holds (`readDelegationImport`); a delegated import needs them. */

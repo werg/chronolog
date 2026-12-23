@@ -27,7 +27,7 @@ async function notesLog(clock?: { t: number }) {
     ...(clock !== undefined ? { createdAtMs: clock.t } : {}),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, ...time })
   await setup.bootFromHost()

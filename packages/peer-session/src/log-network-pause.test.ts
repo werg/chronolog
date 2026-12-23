@@ -49,7 +49,7 @@ describe('a device\'s tabs on one machine', () => {
     // Presence: each tab sees the other, and this device is online for it
     await first.presence.set({ name: 'left tab' })
     await settle(() => second.presence.members().find(m => m.session === first.signals.session)?.state, { name: 'left tab' }, 5_000)
-    expect(second.presence.online().map(e => e.device)).toContain(first.publicKeyHex)
+    expect(second.presence.online().map(e => e.device)).toContain(first.id)
 
     // A tab opened later asks its siblings: it hears the first tab's presence long before a refresh (ttl / 3 = 10 s)
     // Blocked from the owner too, whose link would hand it the presence it holds: only the first tab's answer can bring it
@@ -68,11 +68,11 @@ describe('a device\'s tabs on one machine', () => {
     const stop = new AbortController()
     const got = collect(app, 'cursor', stop.signal)
     await sleep(100)
-    const channel = new BroadcastChannel(siblingChannelName(app.logId, app.publicKeyHex))
+    const channel = new BroadcastChannel(siblingChannelName(app.logId, app.id))
     try {
       const now = Date.now()
       const frame = signLogSignalFrame(identity.signingSeed, {
-        logId: app.logId, author: app.publicKeyHex, session: 'ab'.repeat(16), seq: 1,
+        logId: app.logId, author: app.id, session: 'ab'.repeat(16), seq: 1,
         issuedAtMs: now, expiresAtMs: now + 10_000, topic: 'cursor', to: null, body: { kind: 'clear', text: encodeLogWire('from a tab') },
       })
       const altered = frame.bytes.slice()
@@ -109,7 +109,7 @@ describe('app.network.pause() and resume()', () => {
     expect(member.peers.list()).toEqual([])
     await settle(() => page.network.links(), [], 5_000)
     expect(member.status).toMatchObject({ network: 'paused', online: false, links: 0, signalStream: false })
-    await expect(member.peers.connect(owner.publicKeyHex)).rejects.toMatchObject({ code: 'LOG_NETWORK_PAUSED' })
+    await expect(member.peers.connect(owner.id)).rejects.toMatchObject({ code: 'LOG_NETWORK_PAUSED' })
 
     // A write stays queued; signals go neither way
     await member.write('feed', 'add', 'while paused')

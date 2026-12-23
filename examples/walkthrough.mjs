@@ -68,7 +68,7 @@ const aliceBox = await sealGroupLockbox({
   group: privateGroupId,
   epoch: 1,
   epochKey: epoch1Key,
-  recipientPublicKeyHex: alice.publicKeyHex,
+  recipientHex: alice.id,
   recipientWrapPublicKey: alice.wrapPublicKey,
 })
 const bobBox = await sealGroupLockbox({
@@ -76,7 +76,7 @@ const bobBox = await sealGroupLockbox({
   group: privateGroupId,
   epoch: 1,
   epochKey: epoch1Key,
-  recipientPublicKeyHex: bob.publicKeyHex,
+  recipientHex: bob.id,
   recipientWrapPublicKey: bob.wrapPublicKey,
 })
 await host.storeLockboxes(
@@ -139,7 +139,7 @@ const bobReturning = new LogSession({
 })
 const boot = await bobReturning.bootFromHost({
   authenticated: true,
-  trustedClaimers: new Set([host.identity.publicKeyHex]),
+  trustedClaimers: new Set([host.identity.id]),
 })
 assert.equal(boot.unwrappedLockboxCount, 1)
 const bobPrivateNotes = /** @type {{ text: string }[]} */ (bobReturning.getEngine('private').getTopicState('notes'))

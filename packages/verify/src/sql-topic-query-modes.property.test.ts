@@ -102,7 +102,7 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
       creator: owner,
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sqliteDriver = await createSqliteCasDriver()
     const session = await LogSession.open({
@@ -121,7 +121,7 @@ describe('SQL chronolog_* functions answer a read as they answer a write', () =>
     })
     await other.bootFromHost()
     await other.syncWithHost()
-    const actors = [owner.publicKeyHex, writer.publicKeyHex, createLogIdentity().publicKeyHex]
+    const actors = [owner.id, writer.id, createLogIdentity().id]
     // Dated after the bindings (authored order): explicit times past the setup's clock
     let at = Date.now() + 1
 

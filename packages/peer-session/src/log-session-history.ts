@@ -1,7 +1,7 @@
 import { checkedEntry, type CheckedEntry } from './log-entries.js'
 import { keysById, openEntry } from './entry-log.js'
 import type { WholeKey } from './log-keys.js'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { verifyAnchorStatement, type AnchorStatement } from './log-anchors.js'
 import type { LogEntry } from '@chronolog/kernel'
 import { computeGenesisLogId, familyAdmission, genesisRecordOf } from './log-session-genesis.js'
@@ -57,7 +57,7 @@ export interface VerifiedLogEntry {
   readonly copy: string
   readonly body: 'public' | 'encrypted'
   /** Who wrote it, by id (`null`: a hidden author, not opened). */
-  readonly author: string | null
+  readonly author: PrincipalId | null
   readonly authorTimeMs: number | null
   /** What it says: in clear, or opened with a key the verifier holds. */
   readonly entry: LogEntry | null
@@ -70,7 +70,7 @@ export interface VerifiedLogFact {
   readonly factId: string
   readonly domain: string
   readonly entry: LogEntry
-  readonly author: string
+  readonly author: PrincipalId
   readonly authorTimeMs: number | null
   /** The request it carries, as programs see it (`tx.operationId`). */
   readonly operationId: string
@@ -160,7 +160,7 @@ export async function verifyLogHistory(
       const entry = await read(checked, at), { row, outer: { entry: { head } } } = checked
       const out: VerifiedLogEntry = {
         domain, entryId: row.id, copy: row.copy, body: checked.entry === null ? 'encrypted' : 'public',
-        author: entry?.by ?? (head.at === null ? null : bytesToHex(head.by)), authorTimeMs: entry?.head.at ?? head.at, entry, factId: entry?.id ?? null,
+        author: entry?.by ?? (head.at === null ? null : bytesToHex(head.by) as PrincipalId), authorTimeMs: entry?.head.at ?? head.at, entry, factId: entry?.id ?? null,
       }
       verified.push(out)
       for (const id of [out.entryId, out.factId]) if (id !== null && !byId.has(`${domain}@${id}`)) byId.set(`${domain}@${id}`, out)

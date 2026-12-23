@@ -50,6 +50,8 @@ export class ProtocolStepJournal {
   #writing: Promise<unknown> = Promise.resolve()
   readonly #placing = new Map<string, Promise<unknown>>()
   readonly #fromLog: boolean
+  /** The places signed since it was opened. */
+  readonly #signedHere = new Set<string>()
   private constructor(store: BytesStore, prefix: string, head: Head, bytes: Uint8Array, fromLog: boolean) {
     this.#fromLog = fromLog; this.#store = store; this.#prefix = prefix; this.#headKey = prefix + 'head'; this.#head = head; this.#bytes = bytes
   }
@@ -134,6 +136,7 @@ export class ProtocolStepJournal {
       if (!/^[0-9a-f]{64}$/u.test(made.id)) throw new Error('CONSENSUS_PLACE_ID')
       const bytes = made.bytes.slice(), record: PlaceRecord = { n: place.n, id: made.id, bytes: bytesToHex(bytes), settled: false }
       await this.write([{ key, value: record }])
+      this.#signedHere.add(key)
       return { id: made.id, bytes }
     })
   }
@@ -141,6 +144,8 @@ export class ProtocolStepJournal {
   last(domain: string, kind: SigningPlace['kind']): Promise<LastSigned | null> {
     return this.#at({ domain, kind, n: 0 }, (_key, last) => Promise.resolve(last))
   }
+  /** Whether what the log holds would be taken over here as this key's last: opened `fromLog`, and nothing signed since. */
+  takesFromLog(domain: string, kind: SigningPlace['kind']): boolean { return this.#fromLog && !this.#signedHere.has(`place/${kind}/${domain}`) }
   /**
    * The log holds `id` by this key at `place`. Something else than was signed here means that the key
    * is in use elsewhere, and more than was signed here that this journal is a copy from before:
@@ -152,7 +157,7 @@ export class ProtocolStepJournal {
       if (last !== null && place.n < last.n) return
       if (last !== null && place.n === last.n && last.id !== id) throw new Error('CONSENSUS_SIGNED_ELSEWHERE')
       if (last?.n === place.n && last.settled) return
-      if (last?.n !== place.n && !this.#fromLog) throw new Error('CONSENSUS_JOURNAL_BEHIND')
+      if (last?.n !== place.n && !this.takesFromLog(place.domain, place.kind)) throw new Error('CONSENSUS_JOURNAL_BEHIND')
       const record: PlaceRecord = { n: place.n, id, bytes: last?.n === place.n && last.bytes !== null ? bytesToHex(last.bytes) : null, settled: true }
       await this.write([{ key, value: record }])
     })

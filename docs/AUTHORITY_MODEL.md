@@ -43,7 +43,7 @@ Summary:
 
 | Principal | Id | Comes from |
 |---|---|---|
-| Device key | `pid:<principalId>`: SHA-256(`chronolog/principal/v1` ‖ ML-DSA-65 key), 32 bytes. This is the ledger's id and the one `authority-hooks.ts` already uses. | `join`, `admit`, invite redemption, `recover` |
+| Device key | `pid:<principalId>`: 32 bytes, SHA-256(`chronolog/principal/v2` ‖ CBOR of [scheme, key]). The ledger and programs use the same id. | `join`, `admit`, invite redemption, `recover` |
 | Account | `acct:<accountId>` | A join attestation from a trusted issuer binds a device to it (`acts_as`). An agent account is an account whose issuer marks it `agent`. |
 | Pseudonym | `pn:<id>` | A key group's pseudonym list (`group_pseudonyms`). It acts only inside that key group's domains (§6.4). |
 | Group | `grp:<name>` | `group` and `group_member` facts. Members are principals or other groups. Nesting is at most 4 deep and acyclic; the fold refuses a member that would break either. |
@@ -530,11 +530,12 @@ Each secret travels in a lockbox of its own, `seat:<its digest>`, which the serv
 
 ### 2.11 Who signs for the log
 
-Signatures of a log's devices make its roots, close its authority and, in somebody's Home, keep the list of their logs. Who may give them stands in lists, `roots`, `closings` and `list`, and `roots:<domain>` or
-`closings:<domain>` where a domain has its own. **Only a step changes them,** never a grant: a new device reads and writes at once and signs nothing until a step lets it in. All steps of a
+Signatures of a log's devices make its roots, close its authority and, in somebody's Home, keep the list of their logs. Who may give them stands in lists, `roots`, `closings` and `list`, and
+`closings:<domain>` where a domain names its own. **Only a step changes them,** never a grant: a new device reads and writes at once and signs nothing until a step lets it in. All steps of a
 log form one chain, whatever they change, so two of them are never in force side by side unnoticed.
 
-The first lists come from the genesis (`signers`). After that three keys count: **the passkey, the recovery code, and more than half of the standing devices.**
+The first lists come from the genesis. `closings` is whom the finality names. **`roots` is the creator's key alone, also where a service closes:** a new device believes only the genesis at first, and a service that signs roots could show it anything.
+Where a domain has an order, whoever orders signs its roots. After that three keys count: **the passkey, the recovery code, and more than half of the standing devices.**
 
 - **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
   its word once after each list. Where nobody counts, one key alone waits for ever.
@@ -624,9 +625,9 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 
-**One encoding per state.** Each relation has one tuple form of fixed arity. `admit` is always
-`[key, account | null, keyring scope | null]`: an account or a scope, never both, and the decoder
-refuses any other arity (`AUTHORITY_MALFORMED`). The committed registers (`toRecord`, the
+**One encoding per state.** Each relation is written in one form, `[relation, { field: value }]`
+(ENTRY_FORMAT.md §12), and any other is refused (`AUTHORITY_MALFORMED`): an `admit` with both an
+account and a scope, an unknown field, a value written another way. The committed registers (`toRecord`, the
 `authority-index/v8` rows) hold every register whether it is empty or not. An unset scalar
 (`defaultRole`, `guestLimits`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
 row with its unset value. So a state has exactly one root, whatever the history that reached it,

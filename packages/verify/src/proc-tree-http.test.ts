@@ -94,10 +94,10 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
     await app.sync()
     return provisionally(op.materialized())
   }
-  type Signer = { readonly publicKeyHex: string }
+  type Signer = { readonly id: string }
   /** The delivering fact signs the receipt, which names that device as `signer`. */
   const sign = (fields: Record<string, JsonValue>, signer: Signer = identity) =>
-    ({ format: 'chronolog-http-response/v2', logId: genesis.logId, signer: signer.publicKeyHex, ...fields })
+    ({ format: 'chronolog-http-response/v2', logId: genesis.logId, signer: signer.id, ...fields })
   const requestDigest = (payload: JsonValue) =>
     bytesToHex(sha256Sync(utf8('chronolog/http/request/v2:' + canonicalJson(payload))))
   function witness(payload: JsonValue, signer: Signer = identity, extra: Record<string, JsonValue> = {}) {
@@ -111,7 +111,7 @@ async function fixture(context: TestContext, wat: string | Uint8Array, limits: R
   }
   /** Admit another device as a writer and open its replica of the same log. */
   async function member(accountId: string, who = createLogIdentity()) {
-    await admitPrincipal(host, genesis.logId, { admitter: identity, principalHex: who.publicKeyHex, role: 'writer', accountId })
+    await admitPrincipal(host, genesis.logId, { admitter: identity, principalHex: who.id, role: 'writer', accountId })
     const replica = await LogApplicationSession.open({
       genesis, identity: who, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       derive: { policy: { mode: 'execute' }, attest: true },
@@ -259,7 +259,7 @@ describe('proc-tree observations', () => {
       witness(request, undefined, { origin: 'https://EXAMPLE.org' }),
       witness(request, undefined, { headers: { 'content-type': 7 } }),
       { ...denial(request), signature: 'ab'.repeat(32) },
-      { ...witness(request), signer: createLogIdentity().publicKeyHex },
+      { ...witness(request), signer: createLogIdentity().id },
       { ...witness(request), format: 'chronolog-http-response/v1' },
     ]) expect(await send('deliver', deliver(data))).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:invalid_receipt' })
     expect(await get()).toEqual({ ...waiting })

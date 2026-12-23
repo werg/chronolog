@@ -18,7 +18,7 @@
  * With the `peers` option the session's mesh (`app.peers`) dials links itself; use
  * `app.peers.connect(peer)` there rather than a second `connectLogPeer` to the same peer.
  */
-import { assertKnownOptions, bytesToHex, optionKeys, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, optionKeys, utf8, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { openWebRtcConnection, validateRtcSignalMessage, type InBandSignalingHandle, type PeerSignaling, type PeerSignalingMessage, type WebRtcOptions, type WebRtcRoute, type WebRtcSession } from '@chronolog/transport-webrtc'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
@@ -78,7 +78,7 @@ export function randomNonce(): string {
  * carries nothing else); `live` sends disposable frames.
  */
 export interface LogPeerConnection {
-  readonly peer: string
+  readonly peer: PrincipalId
   /** The session of `peer` linked (`ConnectLogPeerOptions.peerSession`), or null when none was named. */
   readonly peerSession: string | null
   readonly session: WebRtcSession
@@ -90,7 +90,7 @@ export interface LogPeerConnection {
 }
 
 export interface ConnectLogPeerOptions extends Pick<WebRtcOptions, 'configuration' | 'createPeerConnection' | 'gatheringTimeoutMs' | 'trickle'> {
-  /** The other device's public key: it calls `connectLogPeer` with this device's. */
+  /** The other device, by its key or the key's id: it calls `connectLogPeer` with this device's. */
   readonly peer: string
   /**
    * The session of `peer` to link (`app.signals.session` there, as presence lists it): a device's
@@ -108,8 +108,8 @@ export interface ConnectLogPeerOptions extends Pick<WebRtcOptions, 'configuratio
  * and in order; the offer and the answer carry the link KEM, and `linkKeys()` gives the link's keys
  * once both went by. Exported for tests (`kem: false` leaves the KEM out, as a downgrading peer would).
  */
-export function logPeerSignaling(app: LogApplicationSession, peer: string, signal: AbortSignal, peerSession: string | null = null, testing: { readonly kem?: boolean } = {}): LogPeerSignaling {
-  if (peer === app.publicKeyHex) throw new Error('LOG_RTC_SELF')
+export function logPeerSignaling(app: LogApplicationSession, peer: PrincipalId, signal: AbortSignal, peerSession: string | null = null, testing: { readonly kem?: boolean } = {}): LogPeerSignaling {
+  if (peer === app.id) throw new Error('LOG_RTC_SELF')
   if (!app.canPeerLink(peer)) throw Object.assign(new Error('LOG_RTC_NOT_A_MEMBER'), { code: 'LOG_RTC_NOT_A_MEMBER' })
   const nonce = randomNonce()
   const offerer = offers(app, peer)
@@ -135,7 +135,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
     stop.abort(Object.assign(new LinkError(code), { code }))
     notify()
   }
-  const party = (key: string, session: string, partyNonce: string) => ({ key, session, nonce: partyNonce })
+  const party = (key: PrincipalId, session: string, partyNonce: string) => ({ key, session, nonce: partyNonce })
   const send = async (body: RtcBody): Promise<void> => {
     let kem: Uint8Array | undefined
     if (body.kind === 'rtc' && 'type' in body.message && testing.kem !== false) {
@@ -148,7 +148,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
         const answer = answerLinkKem({
           logId: app.logId,
           offerer: party(peer, offered.session, peerNonce),
-          answerer: party(app.publicKeyHex, app.signals.session, nonce),
+          answerer: party(app.id, app.signals.session, nonce),
           carrier: { kind: 'rtc', offerSdp: offered.sdp, answerSdp: body.message.sdp }, encapsulationKey: offered.encapsulationKey,
         })
         keys = answer.keys
@@ -176,7 +176,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
       try {
         keys = kemOffer.finish({
           logId: app.logId,
-          offerer: party(app.publicKeyHex, app.signals.session, nonce),
+          offerer: party(app.id, app.signals.session, nonce),
           answerer: party(peer, session, peerNonce),
           carrier: { kind: 'rtc', offerSdp, answerSdp: message.sdp }, ciphertext: kem,
         })
@@ -241,7 +241,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   void (async () => {
     try {
       for await (const s of app.signals.subscribe({ topics: [LOG_RTC_SIGNAL_TOPIC], signal: done })) {
-        accept(s.authorId, s.session, s.payload, s.sentAtMs)
+        accept(s.s.session, s.payload, s.sentAtMs)
         if (done.aborted) break
       }
     } catch { /* the session closed */ }
@@ -312,8 +312,8 @@ function linkLanes(keys: LinkKeys): { readonly facts: LinkLaneKeys; readonly liv
 }
 
 /** The lower key offers; the answerer is the polite side of later in-band negotiations. */
-function offers(app: LogApplicationSession, peer: string): boolean {
-  return app.publicKeyHex < peer
+function offers(app: LogApplicationSession, peer: PrincipalId): boolean {
+  return app.id < peer
 }
 
 /**
@@ -360,7 +360,7 @@ const CONNECT_LOG_PEER_OPTIONS = optionKeys<ConnectLogPeerOptions>()([
 export function sealDirectLogConnection(
   connection: Awaited<ReturnType<typeof openWebRtcConnection>>,
   keys: LinkKeys,
-  peer: string,
+  peer: PrincipalId,
   peerSession: string | null,
   isOfferer: boolean,
 ): LogPeerConnection {
@@ -384,7 +384,7 @@ export function sealDirectLogConnection(
 export function sealWorkerLogConnection(
   connection: WorkerWebRtcConnection,
   keys: LinkKeys,
-  peer: string,
+  peer: PrincipalId,
   peerSession: string | null,
   isOfferer: boolean,
 ): WorkerLogPeerConnection {
@@ -414,8 +414,9 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
   assertKnownOptions(options, CONNECT_LOG_PEER_OPTIONS, 'connectLogPeer')
   // The connection's lifetime (the rendezvous and negotiation are bounded by `timeoutMs` alone)
   const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
-  const signaling = logPeerSignaling(app, options.peer, signal, options.peerSession ?? null)
-  const offerer = offers(app, options.peer)
+  const peer = principalOf(options.peer)
+  const signaling = logPeerSignaling(app, peer, signal, options.peerSession ?? null)
+  const offerer = offers(app, peer)
   let connection: Awaited<ReturnType<typeof openWebRtcConnection>>
   try {
     connection = await openWebRtcConnection({
@@ -431,7 +432,7 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
     void signaling.close()
   }
   try {
-    return sealDirectLogConnection(connection, signaling.linkKeys().keys, options.peer, options.peerSession ?? null, offerer)
+    return sealDirectLogConnection(connection, signaling.linkKeys().keys, peer, options.peerSession ?? null, offerer)
   } catch (error) {
     await connection.close().catch(() => undefined)
     throw error
@@ -445,7 +446,7 @@ export async function connectLogPeer(app: LogApplicationSession, options: Connec
  * connection is listed (`peers()`, `onPeer`) once it is up.
  */
 export interface WorkerLogPeerConnection {
-  readonly peer: string
+  readonly peer: PrincipalId
   /** The session of `peer` linked (`peerSession`), or null when none was named. */
   readonly peerSession: string | null
   /** The reliable fact lane, relayed through the page. */
@@ -469,8 +470,9 @@ export type ConnectWorkerLogPeerOptions = Omit<ConnectLogPeerOptions, 'createPee
  */
 export async function connectWorkerLogPeer(app: LogApplicationSession, endpoint: ApplicationWorkerEndpoint, options: ConnectWorkerLogPeerOptions): Promise<WorkerLogPeerConnection> {
   const signal = options.signal === undefined ? app.signal : AbortSignal.any([app.signal, options.signal])
-  const signaling = logPeerSignaling(app, options.peer, signal, options.peerSession ?? null)
-  const offerer = offers(app, options.peer)
+  const peer = principalOf(options.peer)
+  const signaling = logPeerSignaling(app, peer, signal, options.peerSession ?? null)
+  const offerer = offers(app, peer)
   let connection: WorkerWebRtcConnection
   try {
     connection = await openWorkerWebRtcConnection(endpoint, { role: offerer ? 'offerer' : 'answerer', signaling, signal, ...negotiation(options) })
@@ -480,7 +482,7 @@ export async function connectWorkerLogPeer(app: LogApplicationSession, endpoint:
     void signaling.close()
   }
   try {
-    return sealWorkerLogConnection(connection, signaling.linkKeys().keys, options.peer, options.peerSession ?? null, offerer)
+    return sealWorkerLogConnection(connection, signaling.linkKeys().keys, peer, options.peerSession ?? null, offerer)
   } catch (error) {
     await connection.close().catch(() => undefined)
     throw error

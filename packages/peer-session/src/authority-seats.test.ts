@@ -168,8 +168,8 @@ describe('seats and audiences', () => {
             case 9: { const m = pick([...before.groupMembers.values(), { group: 'grp:a', member: 'acct:none' }]); return own('leave', leave(m.group, m.member)) }
             case 10: return own('role', role(pick(['odd', 'chair']), ['read', 'write', 'govern', 'admit', 'moderate'].filter(() => next(2) === 0).concat(next(2) === 0 ? [] : ['bind'])))
             case 11: return own('cut', cut(pick(['domain:team', 'topic:plans', 'topic:notes', G]), next(2) === 0))
-            case 12: return own('ban', { relation: 'ban', subject: next(2) === 0 ? `account:${pick(accounts)}` : device.publicKeyHex, banned: next(3) > 0 })
-            case 13: return own('remove a device', { relation: 'revoke_device', principalHex: device.publicKeyHex })
+            case 12: return own('ban', { relation: 'ban', subject: next(2) === 0 ? `acct:${pick(accounts)}` : `pid:${device.id}`, banned: next(3) > 0 })
+            case 13: return own('remove a device', { relation: 'revoke_device', principalHex: device.id })
             case 14: return own('remove a person', { relation: 'remove_person', accountId: pick(accounts) })
             case 15: return ['secret', p.submit(device, only(next(3) === 0 ? secretOf(1 + next(9)) : nextOf(1 + next(9))))]
             case 17: return own('new seat', { relation: 'new_seat', person: pick([...before.seats.keys()].filter(who => !who.startsWith('seat:'))) })
@@ -254,7 +254,7 @@ describe('seats and audiences', () => {
   it('a grant twice with different ends holds until the later one, and falls back when that is taken', () => {
     const p = page()
     const ann = createLogIdentity()
-    p.ok(p.owner, [{ relation: 'admit', principalHex: ann.publicKeyHex, accountId: 'ann' }, member('grp:a', 'acct:ann'), grant('grp:a', 'writer', PAGE, START + 5 * HOUR), grant('acct:ann', 'writer', PAGE, START + 9 * HOUR)])
+    p.ok(p.owner, [{ relation: 'admit', principalHex: ann.id, accountId: 'ann' }, member('grp:a', 'acct:ann'), grant('grp:a', 'writer', PAGE, START + 5 * HOUR), grant('acct:ann', 'writer', PAGE, START + 9 * HOUR)])
     expect(byRows(p.regs(), 'writer', 'acct:ann', p.now())).toBe((START + 9 * HOUR) / MIN)
     const now = p.ok(p.owner, only(revoke('acct:ann', 'writer')))
     expect([byRows(p.regs(), 'writer', 'acct:ann', now), p.regs().audiences.get('writer')!.lost]).toEqual([(START + 5 * HOUR) / MIN, now])
@@ -318,16 +318,16 @@ describe('the secret of a seat', () => {
     expect([who(), p.seat('acct:ann')!.secretSince]).toEqual([has(3), p.now() / MIN])
     expect(p.submit(eve, only(nextOf(4)))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     // Whoever the page let in, and not only the service's word, removes their own devices
-    p.ok(p.owner, [phone, laptop].map(d => ({ relation: 'admit', principalHex: d.publicKeyHex, accountId: 'ann' })))
+    p.ok(p.owner, [phone, laptop].map(d => ({ relation: 'admit', principalHex: d.id, accountId: 'ann' })))
     // A removed device knows it, so it counts no longer, and stands for nothing anybody knows
-    p.ok(phone, [{ relation: 'revoke_device', principalHex: laptop.publicKeyHex }])
+    p.ok(phone, [{ relation: 'revoke_device', principalHex: laptop.id }])
     expect([who() === has(3), p.seat('acct:ann')!.secretSince]).toEqual([false, 0])
     expect(p.submit(laptop, only(nextOf(5)))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     p.ok(phone, only(nextOf(6)))
     expect(who()).toBe(has(6))
     // Removing a device and a new secret go in one fact
     expect(p.join(eve, 'ann')).toMatchObject({ ok: true })
-    p.ok(phone, [{ relation: 'revoke_device', principalHex: eve.publicKeyHex }, nextOf(7)])
+    p.ok(phone, [{ relation: 'revoke_device', principalHex: eve.id }, nextOf(7)])
     expect([who(), p.seat('acct:ann')!.secretSince]).toEqual([has(7), p.now() / MIN])
     expectReplay(p)
   })
@@ -337,8 +337,8 @@ describe('the secret of a seat', () => {
     const ann = createLogIdentity()
     p.ok(p.owner, only({ relation: 'admission_mode', mode: 'approval' }))
     expect(p.join(ann, 'ann', [secretOf(1), { relation: 'display_name', displayName: 'Ann' }])).toMatchObject({ ok: true })
-    expect([p.seat('acct:ann'), p.regs().joinRequests.get(ann.publicKeyHex)?.displayName]).toEqual([undefined, 'Ann'])
-    p.ok(p.owner, only({ relation: 'approve_join', principalHex: ann.publicKeyHex, role: 'writer' }))
+    expect([p.seat('acct:ann'), p.regs().joinRequests.get(ann.id)?.displayName]).toEqual([undefined, 'Ann'])
+    p.ok(p.owner, only({ relation: 'approve_join', principalHex: ann.id, role: 'writer' }))
     expect([bytesToHex(p.seat('acct:ann')!.who), p.seat('acct:ann')!.secretSince]).toEqual([commitmentTo(1), p.now() / MIN])
     expectReplay(p)
   })
@@ -363,7 +363,7 @@ describe('the secret of a seat', () => {
   it('has one lasting part, that nobody changes', () => {
     const p = page({ grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }] }), [phone, laptop] = [createLogIdentity(), createLogIdentity()], other = new Uint8Array(32).fill(98)
     const lasting = () => bytesToHex(p.seat('acct:ann')!.lasting!), refused = { ok: false, code: 'AUTHORITY_SEAT_SECRET' }
-    p.ok(p.owner, [{ relation: 'admit', principalHex: phone.publicKeyHex, accountId: 'ann' }, grant('acct:ann', 'owner')])
+    p.ok(p.owner, [{ relation: 'admit', principalHex: phone.id, accountId: 'ann' }, grant('acct:ann', 'owner')])
     // The first brings both
     expect([p.seat('acct:ann')!.secretSince, p.submit(phone, only(nextOf(1)))]).toMatchObject([0, refused])
     p.ok(phone, only(secretOf(1)))
@@ -373,7 +373,7 @@ describe('the secret of a seat', () => {
     expect([bytesToHex(p.seat('acct:ann')!.who), lasting()]).toEqual([commitmentTo(2), bytesToHex(memberLasting(STAYS))])
     // While the seat stands vacant neither
     p.join(laptop, 'ann')
-    p.ok(phone, only({ relation: 'revoke_device', principalHex: laptop.publicKeyHex }))
+    p.ok(phone, only({ relation: 'revoke_device', principalHex: laptop.id }))
     expect([p.seat('acct:ann')!.changing, lasting(), p.submit(phone, only(secretOf(4, other)))]).toMatchObject([undefined, bytesToHex(memberLasting(STAYS)), refused])
     p.ok(phone, only(nextOf(4)))
     expect(bytesToHex(p.seat('acct:ann')!.who)).toBe(commitmentTo(4))
@@ -429,14 +429,14 @@ describe('removing a person', () => {
     p.ok(p.owner, [grant('acct:ann', 'writer'), member('grp:a', 'acct:ann')])
     const seat = p.seat('acct:ann')!.seat
     // Removing one device leaves the person what they have
-    p.ok(admin, [{ relation: 'revoke_device', principalHex: laptop.publicKeyHex }])
-    expect([isMember(p.genesis, p.regs(), phone.publicKeyHex), p.regs().grants.size > 0]).toEqual([true, true])
+    p.ok(admin, [{ relation: 'revoke_device', principalHex: laptop.id }])
+    expect([isMember(p.genesis, p.regs(), phone.id), p.regs().grants.size > 0]).toEqual([true, true])
     const person = (accountId: string): AuthorityAssertion[] => [{ relation: 'remove_person', accountId }]
     expect(p.submit(writer, person('ann'))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(p.submit(admin, person('owner'))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(p.submit(admin, person('nobody'))).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     const at = p.ok(admin, person('ann'))
-    expect([isMember(p.genesis, p.regs(), phone.publicKeyHex), can(p.state(), pid(phone), 'write', PAGE, at), p.regs().audiences.get('writer')!.lost]).toEqual([false, false, at])
+    expect([isMember(p.genesis, p.regs(), phone.id), can(p.state(), pid(phone), 'write', PAGE, at), p.regs().audiences.get('writer')!.lost]).toEqual([false, false, at])
     expect([...p.regs().grants.values()].some(g => g.subject === 'acct:ann') || [...p.regs().groupMembers.values()].some(m => m.member === 'acct:ann') || p.regs().joinGroups.has('ann')).toBe(false)
     expect([p.seat('acct:ann')!.cohorts, p.seat('acct:ann')!.since]).toEqual([[], 0])
     // Neither the service's word nor the older invitation lets a new device of theirs in
@@ -448,7 +448,7 @@ describe('removing a person', () => {
     expect(p.join(tablet, 'ann', [redeem(tablet, invite)])).toMatchObject({ ok: false, code: 'AUTHORITY_SELF_ADMISSION_REJECTED' })
     p.ok(admin, only({ relation: 'invite', publicKeyHex: newer.publicKeyHex, role: 'reader', maxUses: 5, expiresAtMs: START + 900 * HOUR, accountDigest: inviteAccountDigest(LOG, 'ann') }))
     expect(p.join(tablet, 'ann', [redeem(tablet, newer)])).toMatchObject({ ok: true })
-    expect([isMember(p.genesis, p.regs(), tablet.publicKeyHex), p.seat('acct:ann')!.seat]).toEqual([true, seat])
+    expect([isMember(p.genesis, p.regs(), tablet.id), p.seat('acct:ann')!.seat]).toEqual([true, seat])
     p.ok(admin, person('ann'))
     p.ok(admin, only(grant('acct:ann', 'reader')))
     const pad = createLogIdentity()
@@ -456,9 +456,9 @@ describe('removing a person', () => {
     expect([can(p.state(), pid(pad), 'read', PAGE, p.now()), can(p.state(), pid(tablet), 'read', PAGE, p.now())]).toEqual([true, false])
     // Everybody may go by themselves, with all their devices, but not by a device that only the service vouches for
     expect(p.submit(pad, person('ann'))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
-    p.ok(p.owner, only({ relation: 'admit', principalHex: pad.publicKeyHex, accountId: 'ann' }))
+    p.ok(p.owner, only({ relation: 'admit', principalHex: pad.id, accountId: 'ann' }))
     p.ok(pad, person('ann'))
-    expect(isMember(p.genesis, p.regs(), pad.publicKeyHex)).toBe(false)
+    expect(isMember(p.genesis, p.regs(), pad.id)).toBe(false)
     expectReplay(p)
   })
 })
@@ -491,9 +491,9 @@ describe('what a key is given', () => {
     const [boss, host, mine] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     p.ok(p.owner, only(role('host', ['admit', 'read', 'write'])))
     p.ok(p.owner, [...admitAs(boss.publicKeyHex, 'admin'), ...admitAs(host.publicKeyHex, 'host', 'host'), ...admitAs(mine.publicKeyHex, 'reader', 'mine')])
-    expect(p.submit(host, [{ relation: 'admit', principalHex: boss.publicKeyHex, accountId: 'mine' }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(p.submit(host, [{ relation: 'admit', principalHex: boss.id, accountId: 'mine' }])).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(can(p.state(), pid(mine), 'bind', PAGE, p.now())).toBe(false)
-    p.ok(p.owner, [{ relation: 'admit', principalHex: boss.publicKeyHex, accountId: 'mine' }])
+    p.ok(p.owner, [{ relation: 'admit', principalHex: boss.id, accountId: 'mine' }])
     expect(can(p.state(), pid(mine), 'bind', PAGE, p.now())).toBe(true)
   })
 

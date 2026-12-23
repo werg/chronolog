@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption, DomainRows } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, isTemplate, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, principalIdHexSync, principalIdOfKeyHex } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, isTemplate, principalIdOfKeyHex } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
@@ -40,7 +40,8 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { ContentProgress } from './log-content-progress.js'
 import { ContentBrokenError, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, type GroupEpochRegister, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister } from './datalog-authority.js'
+import { MAX_WITHDRAW_FACTS } from './authority-relations.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister, type GroupEpochRegister } from './datalog-authority.js'
 import type { FirstQuery } from './log-session-checkpoint-format.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
@@ -104,7 +105,7 @@ import { encodeLogWire, decodeLogWire } from './log-wire.js'
 export type OpenedCell = { readonly ok: true; readonly value: JsonValue } | { readonly ok: false; readonly reason: 'no-key' | 'damaged' }
 
 export interface LogMember {
-  readonly principalHex: string
+  readonly principalHex: PrincipalId
   /** The page role whose every capability it holds there (`pageRoleOf`), for display; null: none fits. */
   readonly role: string | null
   readonly accountId?: string
@@ -388,6 +389,7 @@ export interface LogMaterialized {
 /** Where one write stands. */
 export interface LogOperationInspection {
   readonly applicationId: string
+  /** This device, by the id of its key. */
   readonly author: string
   readonly authorTimestampMs: string | null
   readonly opId: string
@@ -496,6 +498,7 @@ export interface LogEvent {
   /** The request it carries (`LogOperation.operationId`): the caller's operation id, else the fact id. */
   readonly operationId: string
   readonly partIndex: number
+  /** Who wrote it, by the id of their key. */
   readonly author: string
   readonly authorTimeMs: number | null
   readonly topic: string
@@ -958,7 +961,6 @@ const outcomeOf = (opId: string, revision: LogRevision, outcomes: readonly Comma
     ? { opId, revision, outcome: 'accepted', rejectionCode: null }
     : { opId, revision, outcome: 'rejected', rejectionCode: refused.reason ?? refused.status }
 }
-
 
 /**
  * The events of folded commands across domains: final writes in authored order (author time, then
@@ -1593,7 +1595,7 @@ export class LogApplicationSession {
     const app = this
     this.#ice = options.ice
     this.#mesh = new LogPeerMesh({
-      publicKeyHex: this.publicKeyHex,
+      id: this.id,
       session: this.session,
       signals: this.#signalsEngine,
       lifetime: this.signal,
@@ -1672,8 +1674,8 @@ export class LogApplicationSession {
       get enabled() { return app.#mesh !== null },
       list: () => app.#mesh?.list() ?? [],
       onChange: listener => app.#mesh?.onChange(listener) ?? (() => undefined),
-      connection: (peer, session) => app.#mesh?.connection(peer, session),
-      connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(peer, options),
+      connection: (peer, session) => app.#mesh?.connection(principalOf(peer), session),
+      connect: (peer, options) => app.#mesh === null ? Promise.reject(Object.assign(new Error('LOG_PEERS_DISABLED'), { code: 'LOG_PEERS_DISABLED' })) : app.#mesh.connect(principalOf(peer), options),
       attach: (connection, options) => {
         if (app.#mesh === null) app.#startMesh({})
         return app.#mesh!.attach(connection, options)
@@ -1716,8 +1718,13 @@ export class LogApplicationSession {
     return this.genesis.logId
   }
 
-  get publicKeyHex(): string {
+  get publicKeyHex(): KeyHex {
     return this.identity.publicKeyHex
+  }
+
+  /** The id of this device's key: how the log, and everybody on it, names it. */
+  get id(): PrincipalId {
+    return this.identity.id
   }
 
   /** The application's id: its log's. */
@@ -1771,7 +1778,7 @@ export class LogApplicationSession {
 
   #viewOf(snapshot: LogSessionSnapshot, revision: LogRevision): LogReadView {
     let topics: readonly string[] | null = null
-    const selfHex = this.publicKeyHex
+    const selfHex = this.id
     let released = false
     let events: readonly LogEvent[] | null = null
     const eventsOf = (): readonly LogEvent[] => (events ??= foldedEvents([...snapshot.domains.keys()].flatMap(d => this.session.foldedCommands(snapshot, d))))
@@ -2618,7 +2625,7 @@ export class LogApplicationSession {
       const materialized = withdrawal === 'none' ? this.#outcomes(record) : this.#withdrawnOutcome(record)
       return {
         applicationId: this.applicationId,
-        author: this.publicKeyHex,
+        author: this.id,
         authorTimestampMs: String(record.authorTimeMs),
         opId: record.factId,
         operationId,
@@ -2751,20 +2758,20 @@ export class LogApplicationSession {
   }
 
   /** Whether `principalHex` holds `capability`, a name from the log's vocabulary (`LOG_CAPABILITIES`) or one the log declares, or is in the circle of that id. */
-  can(capability: string, principalHex: string = this.publicKeyHex): boolean {
+  can(capability: string, principalHex: string = this.id): boolean {
     if (!LOG_CAPABILITIES.has(capability) && !isCircle(capability) && !this.session.authority?.latest().registers.capabilities.has(capability)) throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a log capability (one of ${[...LOG_CAPABILITIES].join(', ')})`)
     return this.#grants(principalHex).includes(capability)
   }
 
-  isAdministrator(principalHex: string = this.publicKeyHex): boolean {
+  isAdministrator(principalHex: string = this.id): boolean {
     return this.can('admin', principalHex)
   }
 
-  isWriter(principalHex: string = this.publicKeyHex): boolean {
+  isWriter(principalHex: string = this.id): boolean {
     return this.can('write', principalHex)
   }
 
-  isReader(principalHex: string = this.publicKeyHex): boolean {
+  isReader(principalHex: string = this.id): boolean {
     return this.can('read', principalHex)
   }
 
@@ -2773,7 +2780,7 @@ export class LogApplicationSession {
    * an unbanned guest permitted to signal on an open public-signal log (guests receive public
    * domains only; private domains remain restricted to group-holding members).
    */
-  canPeerLink(principalHex: string = this.publicKeyHex): boolean {
+  canPeerLink(principalHex: string = this.id): boolean {
     if (this.isReader(principalHex)) return true
     if (domainLabel(logSignalDomain(this.genesis)) !== 'public') return false
     const regs = this.session.authority?.latest().registers
@@ -2786,14 +2793,14 @@ export class LogApplicationSession {
    * the end of a signed-in guest's sign-in window, or null (a reader, a guest where anyone may
    * write, or one not linkable now: only an authority change moves those).
    */
-  #peerLinkUntil(principalHex: string): number | null {
+  #peerLinkUntil(principalHex: PrincipalId): number | null {
     if (this.isReader(principalHex)) return null
     const regs = this.session.authority?.latest().registers
     if (regs === undefined || opensWrites(regs, ANYONE)) return null
     return this.session.signedInGuest(principalHex)?.expiresAtMs ?? null
   }
 
-  isMember(principalHex: string = this.publicKeyHex): boolean {
+  isMember(principalHex: string = this.id): boolean {
     return this.#grants(principalHex).length > 0
   }
 
@@ -2823,7 +2830,7 @@ export class LogApplicationSession {
     if (at === undefined) return []
     const grants = this.session.authority!.grants(Number.MAX_SAFE_INTEGER)
     const out: LogMember[] = []
-    for (const [principalHex, capabilities] of Object.entries(grants)) {
+    for (const [principalHex, capabilities] of (Object.entries(grants) as [PrincipalId, readonly string[]][])) {
       const accountId = at.registers.accounts.get(principalHex)
       const keyringScope = at.registers.keyringScopes.get(principalHex)
       const displayName = at.registers.displayNames.get(displayNameKey(principalHex, accountId))
@@ -2850,7 +2857,7 @@ export class LogApplicationSession {
   }
 
   /** The keyrings of the account `accountId` that were removed: whose fact did it, and when. Enrolled again, one is a member once more. */
-  removedKeyrings(accountId: string): readonly (RemovedKeyring & { readonly keyringHex: string })[] {
+  removedKeyrings(accountId: string): readonly (RemovedKeyring & { readonly keyringHex: PrincipalId })[] {
     return [...this.session.authority?.latest().registers.removedKeyrings ?? []].filter(([, k]) => k.accountId === accountId)
       .map(([keyringHex, k]) => ({ keyringHex, ...k })).sort((x, y) => y.removedAtMs - x.removedAtMs || (x.keyringHex < y.keyringHex ? -1 : 1))
   }
@@ -2885,7 +2892,7 @@ export class LogApplicationSession {
 
   /**
    * Grant `role` on `target` (the page by default; `domain:`, `keys:`, `branch:`, `topic:`) to
-   * `subject`: a key (`pid:`, or a device key in hex), `acct:<id>`, a group (`grp:`), the keyrings
+   * `subject`: a key (`pid:<id>`, or the key or its id in hex), `acct:<id>`, a group (`grp:`), the keyrings
    * of a scope (`keyring:<scope>`, `enrollKeyring`), `@anyone`, `@signed-in` or an attested
    * organization group (`org:<kind>:<id>`). Needs `admit` on the target
    * and every capability of the role there; `untilMs` lapses it at that authority time. A grant that
@@ -3024,7 +3031,7 @@ export class LogApplicationSession {
   // --- key groups ---
 
   /** Whether `principalHex` (this device by default) is a member entitled to `group`'s keys. */
-  holdsGroup(group: string, principalHex: string = this.publicKeyHex): boolean {
+  holdsGroup(group: string, principalHex: string = this.id): boolean {
     const at = this.session.authority?.latest()
     if (at === undefined) return false
     return this.can('read', principalHex) && groupAdmits(this.#authorityGenesis, at.registers, group, principalHex, this.#keyTime(at))
@@ -3060,7 +3067,7 @@ export class LogApplicationSession {
     // member never waits for finality. Should the log refuse an admission later (late), the
     // device that keyed it rotates the group (`#keysToProvisional`)
     // A keyring gets its own keys too: whoever comes in as it next has nothing of this session
-    const self = latest.registers.keyringScopes.has(this.publicKeyHex) ? null : this.publicKeyHex
+    const self = latest.registers.keyringScopes.has(this.id) ? null : this.id
     return this.members().filter(m => {
       if (m.principalHex === self || except.has(m.principalHex) || !m.wrapKey || !m.capabilities.includes('read')) return false
       if (added.has(m.principalHex)) return true
@@ -3072,7 +3079,7 @@ export class LogApplicationSession {
   }
 
   /** Whether the final authority admits `principalHex` to `group` with the wrap key it has now. */
-  #finallyAdmitted(group: string, principalHex: string): boolean {
+  #finallyAdmitted(group: string, principalHex: PrincipalId): boolean {
     const authority = this.session.authority
     if (!authority) return false
     const finality = this.session.finality(AUTHORITY_DOMAIN)
@@ -3089,13 +3096,13 @@ export class LogApplicationSession {
   }
 
   /** Keys this device sealed to members whose admission was not final yet: `group` → recipient → newest epoch sealed. */
-  async #provisionalKeys(): Promise<Map<string, Map<string, number>>> {
+  async #provisionalKeys(): Promise<Map<string, Map<PrincipalId, number>>> {
     const raw = await this.#store.get(this.#provisionalKeysKey())
-    const out = new Map<string, Map<string, number>>()
+    const out = new Map<string, Map<PrincipalId, number>>()
     if (raw === null) return out
     try {
       for (const [group, recipients] of Object.entries(JSON.parse(new TextDecoder().decode(raw)) as Record<string, Record<string, number>>)) {
-        out.set(group, new Map(Object.entries(recipients).filter(([, e]) => Number.isSafeInteger(e))))
+        out.set(group, new Map(Object.entries(recipients).filter((r): r is [PrincipalId, number] => isPrincipalId(r[0]) && Number.isSafeInteger(r[1]))))
       }
     } catch { /* unreadable: nothing to watch */ }
     return out
@@ -3110,12 +3117,12 @@ export class LogApplicationSession {
   }
 
   /** Follow keys sealed now to members whose admission is not final yet (`#keysToProvisional`). */
-  async #watchProvisional(sealed: readonly { readonly group: string; readonly epoch: number; readonly recipientHex: string }[]): Promise<void> {
+  async #watchProvisional(sealed: readonly { readonly group: string; readonly epoch: number; readonly recipientHex: PrincipalId }[]): Promise<void> {
     const provisional = sealed.filter(t => !this.#finallyAdmitted(t.group, t.recipientHex))
     if (provisional.length === 0) return
     const watch = await this.#provisionalKeys()
     for (const t of provisional) {
-      const recipients = watch.get(t.group) ?? new Map<string, number>()
+      const recipients = watch.get(t.group) ?? new Map<PrincipalId, number>()
       recipients.set(t.recipientHex, Math.max(recipients.get(t.recipientHex) ?? 0, t.epoch))
       watch.set(t.group, recipients)
     }
@@ -3203,7 +3210,7 @@ export class LogApplicationSession {
         const pseudonym = seeds.get(r.principalHex)
         lockboxes.push(await sealGroupLockbox({
           logId: this.logId, group, epoch, epochKey: key,
-          recipientPublicKeyHex: r.principalHex,
+          recipientHex: r.principalHex,
           recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(r.principalHex)!),
           ...(pseudonym ? { pseudonymSeed: pseudonym.seed } : {}),
         }))
@@ -3305,9 +3312,9 @@ export class LogApplicationSession {
     const at = this.session.authority?.latest()
     if (this.#joiningOpen !== undefined || at === undefined) return
     const cred = this.#guestCredential
-    if (!pageOpensTo(this.#authorityGenesis, at.registers, this.publicKeyHex, cred?.accountId ?? null)) return
+    if (!pageOpensTo(this.#authorityGenesis, at.registers, this.id, cred?.accountId ?? null)) return
     const name = cred?.displayName !== undefined ? { displayName: cred.displayName } : {}
-    this.#joiningOpen = this.join(cred !== null && !pageOpensTo(this.#authorityGenesis, at.registers, this.publicKeyHex, null)
+    this.#joiningOpen = this.join(cred !== null && !pageOpensTo(this.#authorityGenesis, at.registers, this.id, null)
       ? { accountId: cred.accountId, attestation: cred.attestation, ...name }
       : { open: true, ...name })
       .catch(() => undefined)
@@ -3335,20 +3342,20 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'audience', name, question }])
   }
 
-  /** Banned guest keys and accounts (`account:<id>`). */
+  /** Who is banned: `pid:<key id>` and `acct:<id>`. */
   banned(): ReadonlySet<string> {
     return this.session.authority?.latest().registers.banned ?? new Set()
   }
 
   /**
-   * Ban a key or an account (`accountBanSubject`), or lift it: whoever it names holds nothing here,
+   * Ban a key (or its id) or an account (`acct:<id>`), or lift it: whoever it names holds nothing here,
    * joins no more and uses neither signals nor direct links. Needs `moderate` or `admit`, and every
    * capability the banned one holds, an account's with those of each of its devices not removed; the
    * creator is never banned. It keeps nobody out of a page that anyone may join or write to: who is
    * banned there comes back with a new key.
    */
   async ban(subject: string, banned = true): Promise<void> {
-    await this.#authority([{ relation: 'ban', subject, banned }])
+    await this.#authority([{ relation: 'ban', subject: subjectOf(subject), banned }])
   }
 
   /**
@@ -3436,7 +3443,7 @@ export class LogApplicationSession {
   }
 
   /**
-   * Withdraw the facts this device holds by `subject`: a key (hex) or `account:<id>` (the account a
+   * Withdraw the facts this device holds by `subject`: a key (or its id) or `acct:<id>` (the account a
    * guest's credential names). Final facts always; with `provisional`, also those not final yet
    * (its current fold's), so an administrator undoes a vandal at once instead of after finality.
    * With `sinceMs`, only facts dated at or after it ("undo this guest's changes since T"). In a
@@ -3447,13 +3454,13 @@ export class LogApplicationSession {
    * no fact dated before the ban is taken any more (docs/FINALITY.md#bans-and-withdrawal).
    */
   async withdrawBy(subject: string, options: { readonly sinceMs?: number; readonly provisional?: boolean } = {}): Promise<readonly string[]> {
-    const account = subject.startsWith('account:') ? subject.slice('account:'.length) : null
-    if (account === null && !/^[0-9a-f]{64,}$/u.test(subject)) throw new Error('WITHDRAW_SUBJECT_INVALID: a key (hex) or account:<id>')
+    const who = subjectOf(subject), account = who.startsWith('acct:') ? who.slice('acct:'.length) : null
+    if (account === null && !who.startsWith('pid:')) throw new Error('WITHDRAW_SUBJECT_INVALID: a key, its id or acct:<id>')
     const since = options.sinceMs ?? Number.NEGATIVE_INFINITY
     const withdrawn = new Set<string>(), hidden = new Set<string>()
     const take = (c: SettledCommand) => {
       if (c.hidden === true || (c.authorTimeMs ?? 0) < since) return
-      if (account !== null ? c.credentialAccount === account : c.authorHex === subject) (this.session.settlesBatches(c.domain) ? hidden : withdrawn).add(c.factId)
+      if (account !== null ? c.credentialAccount === account : `pid:${c.authorHex}` === who) (this.session.settlesBatches(c.domain) ? hidden : withdrawn).add(c.factId)
     }
     for (const { domain } of this.genesis.domains) {
       if (since <= this.session.startsAfter(domain)) await this.session.holdEarlier(domain)
@@ -3496,7 +3503,7 @@ export class LogApplicationSession {
   }
 
   /** Signed-in devices waiting for approval (the log requires it), oldest first. */
-  joinRequests(): readonly (Omit<JoinRequest, 'role'> & { readonly principalHex: string; readonly role: string | null })[] {
+  joinRequests(): readonly (Omit<JoinRequest, 'role'> & { readonly principalHex: PrincipalId; readonly role: string | null })[] {
     const at = this.session.authority?.latest()
     if (at === undefined) return []
     return oldestFirst(at.registers.joinRequests, r => r.requestedAtMs).map(([principalHex, r]) => ({ principalHex, ...r, role: this.#requestedRole(r) }))
@@ -3510,7 +3517,7 @@ export class LogApplicationSession {
    * let in reads the whole history (`admitMember`).
    */
   async approveJoin(principalHex: string, role?: string): Promise<void> {
-    const request = this.session.authority?.latest().registers.joinRequests.get(principalHex)
+    const request = this.session.authority?.latest().registers.joinRequests.get(principalOf(principalHex))
     if (request === undefined) throw Object.assign(new Error('JOIN_REQUEST_UNKNOWN'), { code: 'JOIN_REQUEST_UNKNOWN' })
     const fixed = role === 'inherit' ? null : (role ?? this.#requestedRole(request))
     await this.#authority([{ relation: 'approve_join', principalHex, ...(fixed !== null ? { role: fixed } : {}) }])
@@ -3524,7 +3531,7 @@ export class LogApplicationSession {
    */
   async approveJoinWith(keyring: LogPrincipalIdentity): Promise<{ readonly applied: boolean }> {
     const as = async (assertion: AuthorityAssertion): Promise<AuthorityFactResult> => this.session.submitAuthorityAs(keyring, [assertion])
-    const approve = { relation: 'approve_join', principalHex: this.publicKeyHex } as const
+    const approve = { relation: 'approve_join', principalHex: this.id } as const
     let res = await as(approve)
     if (!res.ok && res.code === 'AUTHORITY_QUORUM_REQUIRED') {
       const pending = this.approvalByProposal()?.proposalId ?? null
@@ -3534,7 +3541,7 @@ export class LogApplicationSession {
     }
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
     await this.sync()
-    return { applied: this.session.authority?.latest().registers.joinRequests.has(this.publicKeyHex) !== true }
+    return { applied: this.session.authority?.latest().registers.joinRequests.has(this.id) !== true }
   }
 
   /**
@@ -3542,9 +3549,9 @@ export class LogApplicationSession {
    * in as, and how many approvers have to confirm still. It tells this device about itself, and an
    * approver about any device; null otherwise, and where an admitter alone may approve.
    */
-  approvalByProposal(principalHex: string = this.publicKeyHex): ApprovalByProposal | null {
+  approvalByProposal(principalHex: string = this.id): ApprovalByProposal | null {
     const at = this.session.authority?.latest()
-    if (at === undefined || (principalHex !== this.publicKeyHex && !quorumApproves(this.#authorityGenesis, at.registers, this.publicKeyHex))) return null
+    if (at === undefined || (principalOf(principalHex) !== this.id && !quorumApproves(this.#authorityGenesis, at.registers, this.id))) return null
     return approvalByProposal(this.#authorityGenesis, at.registers, principalHex)
   }
 
@@ -3689,7 +3696,7 @@ export class LogApplicationSession {
     return this.session.authority?.latest().registers.quorum ?? null
   }
 
-  /** The accounts that approve under the log's quorum now (`account:<id>`, or `pk:<device>`). */
+  /** The accounts that approve under the log's quorum now (`acct:<id>`, or `pid:<key id>` of a key without one). */
   quorumApprovers(): readonly string[] {
     const at = this.session.authority?.latest()
     return at === undefined ? [] : [...quorumApproverAccounts(this.#authorityGenesis, at.registers)].sort()
@@ -3802,7 +3809,7 @@ export class LogApplicationSession {
   }
 
   /** The match code of a requesting device (this one by default), as it and every guardian compute it. */
-  recoveryMatchCode(principalHex: string = this.publicKeyHex): string {
+  recoveryMatchCode(principalHex: string = this.id): string {
     return recoveryMatchCode(this.logId, principalHex)
   }
 
@@ -3820,7 +3827,7 @@ export class LogApplicationSession {
       ...(options.label !== undefined ? { label: options.label } : {}),
       ...(options.attestation !== undefined ? { attestation: options.attestation } : {}),
     }])
-    const request = this.recoveryRequests().find(r => r.principalHex === this.publicKeyHex)
+    const request = this.recoveryRequests().find(r => r.principalHex === this.id)
     if (request === undefined) throw Object.assign(new Error('AUTHORITY_RECOVERY_REQUEST_UNKNOWN'), { code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
     return { matchCode: request.matchCode, readyAtMs: request.readyAtMs }
   }
@@ -3836,9 +3843,9 @@ export class LogApplicationSession {
     const regs = this.session.authority!.latest().registers
     const g = regs.guardians
     if (g === null) throw Object.assign(new Error('AUTHORITY_RECOVERY_NOT_SET'), { code: 'AUTHORITY_RECOVERY_NOT_SET' })
-    const mine = g.guardians.find(x => x.principalHex === guardian.publicKeyHex)
+    const mine = g.guardians.find(x => x.principalHex === guardian.id)
     if (mine === undefined) throw Object.assign(new Error('AUTHORITY_RECOVERY_NOT_GUARDIAN'), { code: 'AUTHORITY_RECOVERY_NOT_GUARDIAN' })
-    const request = regs.recoveryRequests.get(requestDeviceHex)
+    const request = regs.recoveryRequests.get(principalOf(requestDeviceHex))
     if (request === undefined) throw Object.assign(new Error('AUTHORITY_RECOVERY_REQUEST_UNKNOWN'), { code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
     const share = await openRecoveryShare({ logId: this.logId, keyringHex: g.keyringHex, shareIndex: mine.shareIndex, sealed: mine.sealedShare, recipient: guardian })
     try {
@@ -3871,14 +3878,14 @@ export class LogApplicationSession {
     const regs = this.session.authority!.latest().registers
     const g = regs.guardians
     if (g === null) throw Object.assign(new Error('AUTHORITY_RECOVERY_NOT_SET'), { code: 'AUTHORITY_RECOVERY_NOT_SET' })
-    const request = regs.recoveryRequests.get(this.publicKeyHex)
+    const request = regs.recoveryRequests.get(this.id)
     if (request === undefined) throw Object.assign(new Error('AUTHORITY_RECOVERY_REQUEST_UNKNOWN'), { code: 'AUTHORITY_RECOVERY_REQUEST_UNKNOWN' })
     const keyring = await rebuildRecoveryKeyring({ logId: this.logId, guardians: g, shares: request.shares, recipient: this.identity })
-    const res = await this.session.submitAuthorityAs(keyring, [{ relation: 'recover', principalHex: this.publicKeyHex }])
+    const res = await this.session.submitAuthorityAs(keyring, [{ relation: 'recover', principalHex: this.id }])
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
     const keys = await this.session.adoptGroupKeys(keyring)
     await this.sync()
-    return { role: pageRoleOf(this.#authorityGenesis, this.session.authority!.latest().registers, this.publicKeyHex), keys }
+    return { role: pageRoleOf(this.#authorityGenesis, this.session.authority!.latest().registers, this.id), keys }
   }
 
   /** Boot from the host once, for a device that is not a member yet. */
@@ -4167,9 +4174,9 @@ export class LogApplicationSession {
     for (const view of options.views ?? []) for (const hex of keys) await this.updateViewSigners(view, { without: hex })
     const removal: AuthorityAssertion = { relation: 'remove_person', accountId }
     // Whoever leaves starts no epoch any more: the groups are stale until somebody who stays does
-    if (keys.has(this.publicKeyHex)) await this.#authority([removal])
+    if (keys.has(this.id)) await this.#authority([removal])
     else await this.#remove(keys, removal)
-    if (!keys.has(this.publicKeyHex)) for (const view of options.views ?? []) await this.updateViewSigners(view)
+    if (!keys.has(this.id)) for (const view of options.views ?? []) await this.updateViewSigners(view)
   }
 
   /**
@@ -4179,8 +4186,8 @@ export class LogApplicationSession {
   async newSeat(person: string): Promise<void> { await this.#authority([{ relation: 'new_seat', person }]) }
 
   async #removeDevice(principalHex: string): Promise<void> {
-    if (this.session.authority?.latest().registers.keyringScopes.has(principalHex) === true) return this.revokeKeyring(principalHex)
-    await this.#remove(new Set([principalHex]), { relation: 'revoke_device', principalHex })
+    if (this.session.authority?.latest().registers.keyringScopes.has(principalOf(principalHex)) === true) return this.revokeKeyring(principalHex)
+    await this.#remove(new Set([principalOf(principalHex)]), { relation: 'revoke_device', principalHex })
   }
 
   /**
@@ -4189,17 +4196,17 @@ export class LogApplicationSession {
    * device knowing of them is out too: an approval signed before and shown only later does not count.
    */
   async revokeKeyring(principalHex: string): Promise<void> {
-    const known = cameInThrough(this.session.authority?.latest().registers.returned ?? new Map(), principalHex)
-    const keeps = [...known].map(p => principalIdHexSync(hexToBytes(p))).sort()
-    await this.#remove(new Set([principalHex]), { relation: 'revoke_keyring', principalHex, keeps })
+    const known = cameInThrough(this.session.authority?.latest().registers.returned ?? new Map(), principalOf(principalHex))
+    const keeps = [...known].sort()
+    await this.#remove(new Set([principalOf(principalHex)]), { relation: 'revoke_keyring', principalHex, keeps })
   }
 
-  async #remove(keys: ReadonlySet<string>, removal: AuthorityAssertion): Promise<void> {
+  async #remove(keys: ReadonlySet<PrincipalId>, removal: AuthorityAssertion): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined) throw new Error('SESSION_NOT_SYNCED')
     // Rotate, in the same fact, every group whose key this device holds and may start; a group it
     // cannot key stays marked stale until an entitled admitter rotates it
-    const groups = [...at.registers.groups].filter(([group, g]) => (!isCircle(group) || [...keys].some(key => inCircle(at.registers, group, key))) && capable(this.#authorityGenesis, at.registers, this.publicKeyHex, 'courier', `keys:${group}`, this.#keyTime(at)) && this.holdsGroup(group) && this.session.getGroupKey(group, g.currentEpoch) !== null).map(([group]) => group)
+    const groups = [...at.registers.groups].filter(([group, g]) => (!isCircle(group) || [...keys].some(key => inCircle(at.registers, group, key))) && capable(this.#authorityGenesis, at.registers, this.id, 'courier', `keys:${group}`, this.#keyTime(at)) && this.holdsGroup(group) && this.session.getGroupKey(group, g.currentEpoch) !== null).map(([group]) => group)
     await this.#startEpochs(groups, keys, [removal])
     // A device of this person's own took their secret with it
     await this.#tendSeat()
@@ -4227,7 +4234,7 @@ export class LogApplicationSession {
     // A keyring is labelled by its scope, never by an account (`keyring:<scope>` names none)
     if (typeof (options as unknown) === 'string') throw keyringError('KEYRING_SCOPE_REQUIRED', 'enrollKeyring takes { scope, role? }, not an account label')
     if (!isKeyringScope(options?.scope)) throw keyringError('KEYRING_SCOPE_INVALID', 'name what the keyring is kept for: lowercase letters, digits and . _ : -')
-    const principalHex = keyring.publicKeyHex
+    const principalHex = keyring.id
     const mine = bytesToHex(keyring.wrapPublicKey)
     const existing = this.members().find(m => m.principalHex === principalHex)
     const created = existing === undefined
@@ -4275,10 +4282,10 @@ export class LogApplicationSession {
   async #keyringLockboxes(keyring: LogPrincipalIdentity): Promise<{ readonly missing: number }> {
     const at = this.session.authority?.latest()
     if (at === undefined) throw keyringError('SESSION_NOT_SYNCED', 'the log authority is not loaded')
-    const held = new Map((await this.session.listLockboxes(keyring.publicKeyHex, keyring)).map(lb => [`${lb.group}@${lb.epoch}`, lb]))
+    const held = new Map((await this.session.listLockboxes(keyring.id, keyring)).map(lb => [`${lb.group}@${lb.epoch}`, lb]))
     let missing = 0
     for (const [group, g] of at.registers.groups) {
-      if (!this.holdsGroup(group, keyring.publicKeyHex)) continue
+      if (!this.holdsGroup(group, keyring.id)) continue
       for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null) continue
@@ -4352,7 +4359,7 @@ export class LogApplicationSession {
     await this.#authority([{ relation: 'unrelease', branch }])
   }
 
-  /** Route participants matching `key` (`account:…`, `pk:…`, `invite:…`, `link:…`, `default`) to `branch`; null removes it (needs `admin`). */
+  /** Route participants matching `key` (`acct:…`, `pid:…`, `invite:…`, `link:…`, `default`) to `branch`; null removes it (needs `admin`). */
   async setRoute(key: string, branch: string | null): Promise<void> {
     await this.#authority([{ relation: 'route', key, branch }])
   }
@@ -4406,7 +4413,7 @@ export class LogApplicationSession {
       const inviteId = inviteIdOf(bytesToHex(key.publicKey()))
       key.destroy()
       res = await this.session.selfAdmit({
-        invite: { inviteId, signatureHex: signInviteRedeem(seed, { logId: this.logId, inviteId, deviceHex: this.publicKeyHex }) },
+        invite: { inviteId, signatureHex: signInviteRedeem(seed, { logId: this.logId, inviteId, deviceHex: this.id }) },
         ...(how.accountId !== undefined && how.attestation !== undefined ? { accountId: how.accountId, attestation: how.attestation } : {}),
         ...name,
       })
@@ -4425,7 +4432,7 @@ export class LogApplicationSession {
     const at = this.session.authority?.latest()
     if (at === undefined || !this.isReader()) return
     const mine = bytesToHex(this.identity.wrapPublicKey)
-    if (at.registers.wrapKeys.get(this.publicKeyHex) === mine) return
+    if (at.registers.wrapKeys.get(this.id) === mine) return
     await this.#authority([{ relation: 'wrap_key', wrapKeyHex: mine }])
   }
 
@@ -4508,7 +4515,7 @@ export class LogApplicationSession {
         }
         lockboxes.push(await sealGroupLockbox({
           logId: this.logId, group: t.group, epoch: t.epoch, epochKey: t.key,
-          recipientPublicKeyHex: t.member.principalHex,
+          recipientHex: t.member.principalHex,
           recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(t.member.principalHex)!),
           ...(pseudonym !== null ? { pseudonymSeed: pseudonym.seed } : {}),
         }))
@@ -4551,7 +4558,7 @@ export class LogApplicationSession {
     const linked = new Set(mesh.list().map(info => info.peer))
     if (linked.size === 0) return
     const lockboxes: GroupLockbox[] = []
-    const sealed: { group: string; epoch: number; recipientHex: string; id: string }[] = []
+    const sealed: { group: string; epoch: number; recipientHex: PrincipalId; id: string }[] = []
     for (const [group, g] of this.#groupsToDeliver(at)) {
       const members = this.#recipients(group).filter(m => linked.has(m.principalHex))
       for (let epoch = this.#firstToDeliver(group, g); epoch <= g.currentEpoch; epoch++) {
@@ -4564,7 +4571,7 @@ export class LogApplicationSession {
           if (this.#delivered.has(id) || this.#linkDelivered.has(id)) continue
           lockboxes.push(await sealGroupLockbox({
             logId: this.logId, group, epoch, epochKey: key.key,
-            recipientPublicKeyHex: m.principalHex,
+            recipientHex: m.principalHex,
             recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(m.principalHex)!),
           }))
           sealed.push({ group, epoch, recipientHex: m.principalHex, id })
@@ -4594,7 +4601,7 @@ export class LogApplicationSession {
       syncError: this.#syncError,
       ...(this.#contentPublishError !== null && { contentPublishError: this.#contentPublishError }),
       ...(this.#lastPrefetchError !== null && { lastPrefetchError: this.#lastPrefetchError }),
-      canAuthor: this.session.authority === null || this.isWriter() || (!this.session.authority.latest().registers.banned.has(this.publicKeyHex) && opensWrites(this.session.authority.latest().registers, ANYONE)),
+      canAuthor: this.session.authority === null || this.isWriter() || (!this.session.authority.latest().registers.banned.has(this.id) && opensWrites(this.session.authority.latest().registers, ANYONE)),
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
@@ -5371,8 +5378,8 @@ export class LogApplicationSession {
       // Offered to linked peers too: a device that cannot reach the service starts from it
       this.session.notePeerCheckpoint(published)
       out.push(published)
-      this.#checkpointedAt.set(d, bundle.header.entryCount)
-      this.#checkpointCovers.set(d, bundle.header.entryCount)
+      this.#checkpointedAt.set(d, bundle.count)
+      this.#checkpointCovers.set(d, bundle.count)
       this.#checkpointThrough.set(d, bundle.header.throughMs)
       if (bundle.header.sequence !== undefined) this.#checkpointedHeight.set(d, bundle.header.sequence.height)
       this.#checkpointTime.set(d, (this.#openOptions.now ?? Date.now)())
@@ -5552,12 +5559,16 @@ export class LogApplicationSession {
     const now = this.#openOptions.now ?? Date.now
     this.#signalEngine = new LogSignals({
       logId: this.logId,
+      id: this.id,
       publicKeyHex: this.publicKeyHex,
       signingSeed: this.identity.signingSeed,
       lifetime: this.signal,
       now,
       mayUseSignals: author => app.#mayUseSignals(author),
-      resolveKey: keyId => app.session.authority?.latest().registers.devices.get(`pid:${keyId}`) ?? null,
+      resolveKey: id => app.session.keys.get(id),
+      missesKey: id => { void app.session.wantKeys([id]) },
+      heardKey: (id, key) => { if (app.session.authority?.latest().registers.devices.has(id) === true) app.session.keys.learn(key) },
+      isListed: () => app.session.authority?.latest().registers.devices.has(app.id) === true,
       isReader: device => app.canPeerLink(device),
       seal: (topic, text) => app.#sealSignal(topic, text),
       open: (topic, body) => app.#openSignal(topic, body),
@@ -5573,8 +5584,10 @@ export class LogApplicationSession {
       ...(this.#openOptions.presence?.ttlMs !== undefined ? { presenceTtlMs: this.#openOptions.presence.ttlMs } : {}),
       ...(this.#openOptions.presence?.siblings !== undefined ? { siblings: this.#openOptions.presence.siblings } : {}),
     })
-    if (this.#paused) this.#signalEngine.setPaused(true)
-    return this.#signalEngine
+    const engine = this.#signalEngine
+    this.session.onKeys(() => engine.authorityChanged())
+    if (this.#paused) engine.setPaused(true)
+    return engine
   }
 
   #relayChain: Promise<void> = Promise.resolve()
@@ -5591,7 +5604,7 @@ export class LogApplicationSession {
     // This device before it read the log's authority from anywhere (a cold device the service does
     // not answer): it cannot know its own admission yet, so it announces itself; every receiver (and
     // the relay) judges its frames by its own authority, so a link that brings the authority starts
-    if (author === this.publicKeyHex && !this.#serviceAnswered && (this.session.authority?.size ?? 0) === 0) return true
+    if (author === this.id && !this.#serviceAnswered && (this.session.authority?.size ?? 0) === 0) return true
     if (domainLabel(logSignalDomain(this.genesis)) !== 'public') return false
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) return false
@@ -5898,7 +5911,7 @@ export class LogApplicationSession {
       start: () => { app.#signalsEngine.presence.start() },
       list: () => app.#signalsEngine.presence.entries(),
       online: () => app.#signalsEngine.presence.online(),
-      get: device => app.#signalsEngine.presence.get(device),
+      get: device => app.#signalsEngine.presence.get(principalOf(device)),
       members: () => app.#signalsEngine.presence.members(),
       onChange: listener => app.#signalsEngine.presence.onChange(listener),
       get ttlMs() { return app.#signalsEngine.presence.ttlMs },
@@ -6268,9 +6281,9 @@ function simulationKey(submission: Pick<LogSubmission, 'updates' | 'assumes'>): 
   } catch { return null }
 }
 
-/** A grant subject as the authority names it: a device key given in hex becomes its `pid:`. */
+/** Somebody as the authority names them: a key or its id, in hex, becomes `pid:<id>`. */
 function subjectOf(subject: string): string {
-  return /^(?:[0-9a-f]{2}){32,}$/u.test(subject) && subject.length > 64 ? deviceSubjectOf(subject) : subject
+  return /^(?:[0-9a-f]{2}){32,}$/u.test(subject) ? deviceSubjectOf(subject) : subject
 }
 
 /** The default delegation map: each of the page's roles that `max` holds every capability of, as itself. */

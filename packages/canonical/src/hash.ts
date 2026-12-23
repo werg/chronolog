@@ -1,4 +1,5 @@
 import { bytesToHex, concatBytes, hexToBytes, utf8 } from './bytes.js'
+import { encodeCanonicalCbor } from './cbor.js'
 import { hasNativeSha256, sha256TwoSync } from './sync-hash.js'
 import { finePerfTimers, perfCount, perfNow } from './perf.js'
 
@@ -80,25 +81,46 @@ export async function hashDomainMany(domain: HashDomainKey, payloads: readonly U
   return out
 }
 
-// Principal IDs use a raw ASCII prefix, without hashDomain's length and separator.
-const PRINCIPAL_PREFIX = utf8('chronolog/principal/v1')
+/** The one kind of signature so far. */
+export const KEY_SCHEME = 'ml-dsa-65'
+const ID_LABEL = utf8('chronolog/principal/v2')
+/** What stands before a key of this kind in what its id is the hash of. */
+const ID_HEAD = concatBytes(ID_LABEL, encodeCanonicalCbor([KEY_SCHEME, new Uint8Array(1952)]).slice(0, -1952))
 
-export function principalIdSync(pubKeyBytes: Uint8Array): Uint8Array {
-  return sha256TwoSync(PRINCIPAL_PREFIX, pubKeyBytes)
+/** The id of whoever signs (docs/ENTRY_FORMAT.md §4): it covers the scheme's name, so one id never stands for two kinds of signature. */
+export function authorId(scheme: string, key: Uint8Array): Uint8Array {
+  return scheme === KEY_SCHEME && key.length === 1952 ? sha256TwoSync(ID_HEAD, key) : sha256TwoSync(ID_LABEL, encodeCanonicalCbor([scheme, key]))
 }
 
-export function principalIdHexSync(pubKeyBytes: Uint8Array): string {
-  return bytesToHex(principalIdSync(pubKeyBytes))
+export const principalIdSync = (pubKeyBytes: Uint8Array): Uint8Array => authorId(KEY_SCHEME, pubKeyBytes)
+
+/** The id of a signing key, and a key itself, both in hex. Whoever compares one with the other, or looks one up by the other, makes a mistake that the compiler sees. */
+export type PrincipalId = string & { readonly [KEY_FORM]: 'id' }
+export type KeyHex = string & { readonly [KEY_FORM]: 'key' }
+declare const KEY_FORM: unique symbol
+
+export function principalIdHexSync(pubKeyBytes: Uint8Array): PrincipalId {
+  return bytesToHex(principalIdSync(pubKeyBytes)) as PrincipalId
 }
 
-const PRINCIPAL_IDS = new Map<string, string>()
+const PRINCIPAL_IDS = new Map<string, PrincipalId>()
 
-/** `principalIdHexSync` of a key given as hex, hashed once per key: folds and authority hooks ask for the same few authors again and again. */
-export function principalIdOfKeyHex(keyHex: string): string {
-  let id = PRINCIPAL_IDS.get(keyHex)
+/** Whether `value` is written as the id of a key. */
+export function isPrincipalId(value: unknown): value is PrincipalId {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/u.test(value)
+}
+
+/**
+ * The id of a key, or the id itself: whoever names somebody may use either. Anything else has the id of nobody. A key is hashed
+ * once: folds ask for the same few authors again and again.
+ */
+export function principalOf(keyOrId: string): PrincipalId {
+  if (keyOrId.length === 64) return keyOrId as PrincipalId
+  let id = PRINCIPAL_IDS.get(keyOrId)
   if (id === undefined) {
+    if (!/^(?:[0-9a-f]{2})+$/u.test(keyOrId)) return '0'.repeat(64) as PrincipalId
     if (PRINCIPAL_IDS.size >= 1 << 14) PRINCIPAL_IDS.clear()
-    PRINCIPAL_IDS.set(keyHex, id = principalIdHexSync(hexToBytes(keyHex)))
+    PRINCIPAL_IDS.set(keyOrId, id = principalIdHexSync(hexToBytes(keyOrId)))
   }
   return id
 }

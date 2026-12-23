@@ -1,5 +1,5 @@
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
-import { authorId, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { principalIdSync, bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished } from 'vitest'
 import { sealFor, votedOn, votesDomain } from './entry-log.js'
@@ -29,7 +29,7 @@ async function log() {
   const admit = async (who: LogPrincipalIdentity, role: string) => { clock.t += 5; await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: who.publicKeyHex, role }) }
   /** A vote on `domain`, sealed under `epoch` where one is given. */
   const vote = async (who: LogPrincipalIdentity, domain: string, text: string, sealed?: { readonly epoch: number; readonly key: Uint8Array }) => {
-    const head: EntryHead = { log: hexToBytes(genesis.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', who.publicKey), at: clock.t }
+    const head: EntryHead = { log: hexToBytes(genesis.logId), domain: votesDomain(domain), by: principalIdSync(who.publicKey), at: clock.t }
     const seed = crypto.getRandomValues(new Uint8Array(32)), parts = said(text), root = entryRoot(seed, parts), id = entryId(head, root)
     const sealing = sealed === undefined ? null : await sealFor(GROUP, sealed.epoch, sealed.key, entryContents(seed, parts), id)
     const [seal] = sealEntries([entryCopy(id, sealing)], who.signingSeed)

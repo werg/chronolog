@@ -85,10 +85,10 @@ bundle. Separately packaged sessions and authority can share a handle;
 secret bytes remain inside its closure, export honors extractability, and
 destruction invalidates all consumers.
 
-Storage and authorization compare the complete public key. Fact-pack author
-tables store 1,952-byte entries separately from 32-byte operation/log digests;
-branch policies, event origins, checkpoint metadata and retained operation
-references retain the full signer. Local source handles remain bounded opaque
+Everybody is named by the id of their key, 32 bytes (ENTRY_FORMAT.md §4), in storage, in
+the authority, in branch policies and towards programs. A log keeps each whole key once
+and checks every signature with it. Fact-pack author tables store 1,952-byte entries
+separately from 32-byte operation/log digests. Local source handles remain bounded opaque
 identifiers, with authentication checked against the complete key.
 
 The verification tree includes official NIST ACVP ML-KEM-768 key-generation, encapsulation, decapsulation and key-validation vectors
@@ -216,9 +216,8 @@ FIPS validation or a guarantee about external infrastructure.
 
 ## Sequence proofs
 
-The backend verifies a page's original ML-DSA-65 signed facts, with their signatures private or
-disclosed, then computes bounded attributes or snapshot commitments of a records topic. See
-[page observations](PAGE_OBSERVATIONS.md#proof-evidence) and the [current qualification status](../proofs/sequence/README.md).
+One verifier checks the receipts of what a [WASI process](WASI_PROCESS_PROOFS.md) computed. See the
+[current qualification status](../proofs/sequence/README.md).
 
 Only resolved transparent succinct STARKs are accepted. Fake/dev, composite,
 Groth16, unresolved assumptions, publisher-selected image IDs and unsupported

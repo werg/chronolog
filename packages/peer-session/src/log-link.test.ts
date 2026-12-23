@@ -1,4 +1,4 @@
-import { perfCounters } from '@chronolog/canonical'
+import { perfCounters, type PrincipalId } from '@chronolog/canonical'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { openWebRtcConnection } from '@chronolog/transport-webrtc'
 import { describe, expect, it, vi } from 'vitest'
@@ -14,7 +14,7 @@ import type { LogApplicationSession } from './log-application.js'
 /** The post-quantum link layer (`log-link.ts`): the KEM in the rendezvous, sealed lanes, link frames. */
 closePagesAfterEach()
 
-const party = (tag: string): LinkParty => ({ key: tag.repeat(64), session: tag.repeat(32), nonce: `${tag}f`.repeat(16) })
+const party = (tag: string): LinkParty => ({ key: tag.repeat(64) as PrincipalId, session: tag.repeat(32), nonce: `${tag}f`.repeat(16) })
 const base = { logId: '1'.repeat(64), offerer: party('a'), answerer: party('b'), carrier: { kind: 'rtc', offerSdp: 'v=0 offer', answerSdp: 'v=0 answer' } as LinkCarrier }
 
 /** Both ends of one exchange; `answererView` changes what the answerer binds (a spliced transcript). */
@@ -81,7 +81,7 @@ describe('link keys', () => {
   })
 
   it('binds both parties, both sessions, both SDPs and the log: a spliced transcript yields keys that open nothing', async () => {
-    for (const view of [{ offerer: { ...party('a'), session: 'c'.repeat(32) } }, { carrier: { kind: 'rtc', offerSdp: 'v=0 offer', answerSdp: 'v=0 other answer' } as const }, { carrier: { kind: 'stream' } as const }, { logId: '2'.repeat(64) }, { offerer: { ...party('a'), key: 'd'.repeat(64) } }]) {
+    for (const view of [{ offerer: { ...party('a'), session: 'c'.repeat(32) } }, { carrier: { kind: 'rtc', offerSdp: 'v=0 offer', answerSdp: 'v=0 other answer' } as const }, { carrier: { kind: 'stream' } as const }, { logId: '2'.repeat(64) }, { offerer: { ...party('a'), key: 'd'.repeat(64) as PrincipalId } }]) {
       const { offerer, answerer } = handshake(view)
       const sealer = new LinkSealer(answerer.lane('facts').send)
       const opener = new LinkOpener(offerer.lane('facts').receive, 'strict')
@@ -240,26 +240,26 @@ describe('links between members', () => {
   it('a peer that leaves the KEM out of its offer, or out of its answer, is refused: no link without the key', async () => {
     const page = await meshPage(2, { mesh: false })
     const [x, y] = page.apps as [LogApplicationSession, LogApplicationSession]
-    // The lower key offers
-    const [low, high] = x.publicKeyHex < y.publicKeyHex ? [x, y] : [y, x]
+    // The lower id offers
+    const [low, high] = x.id < y.id ? [x, y] : [y, x]
     const factory = (name: string) => page.network.createPeerConnection(name)
     for (const [downgrading, honest, role] of [[low, high, 'offerer'], [high, low, 'answerer']] as const) {
       const stop = new AbortController()
       const downgraded = openWebRtcConnection({
         role, signal: stop.signal, timeoutMs: 15_000, trickle: false,
-        signaling: logPeerSignaling(downgrading, honest.publicKeyHex, stop.signal, null, { kem: false }),
+        signaling: logPeerSignaling(downgrading, honest.id, stop.signal, null, { kem: false }),
         createPeerConnection: factory(downgrading === x ? 'x' : 'y'),
       })
       void downgraded.catch(() => undefined)
-      await expect(connectLogPeer(honest, { peer: downgrading.publicKeyHex, createPeerConnection: factory(honest === x ? 'x' : 'y'), timeoutMs: 15_000 }))
+      await expect(connectLogPeer(honest, { peer: downgrading.id, createPeerConnection: factory(honest === x ? 'x' : 'y'), timeoutMs: 15_000 }))
         .rejects.toMatchObject({ code: 'LINK_KEM_MISSING' })
       stop.abort()
       await downgraded.then(c => c.close(), () => undefined)
     }
     // Both honest: the link comes up
     const [left, right] = await Promise.all([
-      connectLogPeer(x, { peer: y.publicKeyHex, createPeerConnection: factory('x') }),
-      connectLogPeer(y, { peer: x.publicKeyHex, createPeerConnection: factory('y') }),
+      connectLogPeer(x, { peer: y.id, createPeerConnection: factory('x') }),
+      connectLogPeer(y, { peer: x.id, createPeerConnection: factory('y') }),
     ])
     const read = right.facts.frames()[Symbol.asyncIterator]()
     await left.facts.send(bytes(1, 2, 3))
@@ -276,12 +276,12 @@ describe('links between members', () => {
     const got = new Map<string, unknown[]>([['b', []], ['c', []]])
     const stop = new AbortController()
     for (const [name, app] of [['b', b], ['c', c]] as const) void (async () => { for await (const s of app.signals.subscribe({ topics: ['room'], signal: stop.signal })) got.get(name)!.push([s.payload, s.via]) })()
-    for (const app of [b, c]) await vi.waitFor(() => expect(a.presence.get(app.publicKeyHex)?.topics ?? []).toContain('room'), { timeout: 15_000 })
+    for (const app of [b, c]) await vi.waitFor(() => expect(a.presence.get(app.id)?.topics ?? []).toContain('room'), { timeout: 15_000 })
     const signs = () => perfCounters()['signal.sign:room'] ?? 0
     // Addressed to the linked member: a link frame, no signature
     let before = signs()
     const diag0 = a.signals.diagnostics()
-    await a.signals.send('room', 'to b', { to: b.publicKeyHex })
+    await a.signals.send('room', 'to b', { to: b.id })
     await vi.waitFor(() => expect(got.get('b')).toEqual([['to b', 'peer']]), { timeout: 10_000 })
     expect(signs() - before).toBe(0)
     expect(a.signals.diagnostics().linkOnly - diag0.linkOnly).toBe(1)
@@ -300,38 +300,38 @@ describe('links between members', () => {
     const [author, member, third] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const lifetime = new AbortController()
     const signals = new LogSignals({
-      logId, publicKeyHex: member.publicKeyHex, signingSeed: member.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, resolveKey: () => null,
+      logId, id: member.id, publicKeyHex: member.publicKeyHex, signingSeed: member.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: id => [author, third].find(k => k.id === id)?.publicKeyHex ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async () => undefined, wakeRelay: () => undefined,
     })
     // A link onward to a third member, which records what is forwarded to it
     const onward: Uint8Array[] = []
-    signals.attachRoute({ peer: third.publicKeyHex, session: 'c'.repeat(32), trySend: async frame => { onward.push(frame); return true } })
+    signals.attachRoute({ peer: third.id, session: 'c'.repeat(32), trySend: async frame => { onward.push(frame); return true } })
     const session = 'a'.repeat(32)
     const now = Date.now()
     const fields = (frameSession: string, seq: number, state: unknown) => ({
-      logId, author: author.publicKeyHex, session: frameSession, seq, issuedAtMs: now, expiresAtMs: now + 20_000, topic: LOG_PRESENCE_TOPIC, to: null,
+      logId, author: author.id, session: frameSession, seq, issuedAtMs: now, expiresAtMs: now + 20_000, topic: LOG_PRESENCE_TOPIC, to: null,
       body: { kind: 'clear' as const, text: encodeLogWire({ online: true, state, topics: [], links: [] }) },
     })
     const invalid = () => signals.diagnostics().dropped.invalid
     // Another session's frame over the author's link
-    expect(await signals.receiveFromLink(encodeLinkSignalFrame(fields('e'.repeat(32), 1, 'x')).bytes, author.publicKeyHex, session)).toBe(false)
+    expect(await signals.receiveFromLink(encodeLinkSignalFrame(fields('e'.repeat(32), 1, 'x')).bytes, author.id, session)).toBe(false)
     expect(invalid()).toBe(1)
     // A link frame through the relay
     expect(await signals.receiveRelayed({ f: encodeLinkSignalFrame(fields(session, 2, 'x')).bytes })).toBe(false)
     expect(invalid()).toBe(2)
     // The genuine link frame: taken, not forwarded, not re-shared with a new link
     const genuine = encodeLinkSignalFrame(fields(session, 3, 'linked')).bytes
-    expect(await signals.receiveFromLink(genuine, author.publicKeyHex, session)).toBe(true)
-    expect(signals.presence.member(author.publicKeyHex, session)?.state).toBe('linked')
+    expect(await signals.receiveFromLink(genuine, author.id, session)).toBe(true)
+    expect(signals.presence.member(author.id, session)?.state).toBe('linked')
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(onward).toEqual([])
     expect(signals.diagnostics().forwarded).toBe(0)
     expect(signals.presence.frames()).toEqual([])
     // The same presence signed: forwarded onward and re-shared (the control)
     const signed = signLogSignalFrame(author.signingSeed, fields(session, 4, 'signed')).bytes
-    expect(await signals.receiveFromLink(signed, author.publicKeyHex, session)).toBe(true)
+    expect(await signals.receiveFromLink(signed, author.id, session)).toBe(true)
     await expect.poll(() => onward.length, { timeout: 2_000 }).toBe(1)
     expect(signals.presence.frames()).toEqual([signed])
     lifetime.abort()
@@ -358,8 +358,8 @@ describe('link frames and sibling tabs', () => {
     const [device, peer] = [createLogIdentity(), createLogIdentity()]
     const lifetime = new AbortController()
     const tab = (siblings: LogSignalSiblingsFactory) => new LogSignals({
-      logId, publicKeyHex: device.publicKeyHex, signingSeed: device.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
-      mayUseSignals: () => true, isReader: () => true, resolveKey: () => null,
+      logId, id: device.id, publicKeyHex: device.publicKeyHex, signingSeed: device.signingSeed, lifetime: lifetime.signal, now: () => Date.now(),
+      mayUseSignals: () => true, isReader: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: id => [device, peer].find(k => k.id === id)?.publicKeyHex ?? null,
       seal: async (_topic, text) => ({ kind: 'clear', text }), open: async (_topic, body) => (body.kind === 'clear' ? body.text : null),
       relay: async () => undefined, wakeRelay: () => undefined,
     }, { presenceTtlMs: 30_000, siblings })
@@ -367,13 +367,13 @@ describe('link frames and sibling tabs', () => {
     const linked = async (signals: LogSignals) => {
       const onLink: Uint8Array[] = []
       const session = 'b'.repeat(32)
-      signals.attachRoute({ peer: peer.publicKeyHex, session, trySend: async frame => { onLink.push(frame); return true } })
+      signals.attachRoute({ peer: peer.id, session, trySend: async frame => { onLink.push(frame); return true } })
       const now = Date.now()
       const presence = signLogSignalFrame(peer.signingSeed, {
-        logId, author: peer.publicKeyHex, session, seq: 1, issuedAtMs: now, expiresAtMs: now + 20_000, topic: LOG_PRESENCE_TOPIC, to: null,
+        logId, author: peer.id, session, seq: 1, issuedAtMs: now, expiresAtMs: now + 20_000, topic: LOG_PRESENCE_TOPIC, to: null,
         body: { kind: 'clear', text: encodeLogWire({ online: true, state: null, topics: ['room'], links: [] }) },
       })
-      expect(await signals.receiveFromLink(presence.bytes, peer.publicKeyHex, session)).toBe(true)
+      expect(await signals.receiveFromLink(presence.bytes, peer.id, session)).toBe(true)
       signals.presence.start()
       await expect.poll(() => onLink.length, { timeout: 2_000 }).toBeGreaterThan(0)
       return onLink
@@ -396,7 +396,7 @@ describe('link frames and sibling tabs', () => {
     const heard: LogSignal[] = []
     void (async () => { for await (const s of second.subscribe({ topics: ['room'], signal: lifetime.signal })) heard.push(s) })()
     // The second tab holds the first's presence from the channel, as a checked frame
-    await expect.poll(() => second.presence.member(device.publicKeyHex, first.session)?.online, { timeout: 2_000 }).toBe(true)
+    await expect.poll(() => second.presence.member(device.id, first.session)?.online, { timeout: 2_000 }).toBe(true)
     const before = first.diagnostics()
     await first.send('room', 'to the room')
     expect(isLinkSignalFrame(onLink.at(-1)!)).toBe(true)

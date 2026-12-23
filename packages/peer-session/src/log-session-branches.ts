@@ -662,7 +662,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   if (session.host && (options.lifetime === 'persistent' || options.lifetime === 'ephemeral')) {
     const parent = await session.logGenesis()
     // The child's creator is this device under the account the parent log knows it as, if any
-    const account = session.authorityView?.latest().registers.accounts.get(session.identity.id)
+    const account = session.authorityView?.latest().registers.accountOf(session.identity.id)
     childGenesis = await createLog(session.host, {
       creator: session.identity,
       ...(account !== undefined ? { creatorAccountId: account } : {}),

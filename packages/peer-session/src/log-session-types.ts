@@ -1,4 +1,5 @@
 import type { defaultTrackRule } from './release-track.js'
+import type { PrincipalId } from '@chronolog/canonical'
 import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-signatures.js'
 import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
@@ -256,12 +257,13 @@ export interface BootRequest {
   readonly logId: string
   /** Who asks, signed for this request alone (`boot`): a member's answer holds what it may read. Without it, or from someone who may read nothing, the public part. */
   readonly reader?: SignedHostRequest<null>
-  readonly trustedClaimers?: ReadonlySet<string>
+  /** Whose checkpoints it takes, by the ids of their keys; everybody's without it. */
+  readonly trustedClaimers?: ReadonlySet<PrincipalId>
   /** The service cursor this device holds per domain: the answer's delta starts after it. */
   readonly cursors?: Readonly<Record<string, string>>
   /**
    * Per domain whose chains this device holds from a checkpoint's heads: per signer
-   * (`[SHA-256 of its key, hex, seq]`), the first statement it reads (`pullAfter`'s `anchorsFrom`).
+   * (`[id of its key, seq]`), the first statement it reads (`pullAfter`'s `anchorsFrom`).
    */
   readonly anchorsFrom?: Readonly<Record<string, readonly (readonly [string, number])[]>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
@@ -427,7 +429,7 @@ export interface RelayedSignal {
   }
   readonly seq: number
   /**
-   * The sender's key id (`signalKeyId`, 64 hex: its principal id), as the relay read it from the
+   * The id of the sender's key, as the relay read it from the
    * frame; or the service's own, for its notices. Receivers verify the frame, never this field.
    */
   readonly from: string
@@ -658,13 +660,14 @@ export interface DomainCandidate extends CandidateState {
 export interface ImportedCommand {
   readonly factId: string
   readonly authorTimeMs: number | null
-  readonly importerHex: string
+  readonly importerHex: PrincipalId
 }
 
 export interface FoldedCommand {
   readonly domain: string
   readonly factId: string
-  readonly authorHex: string
+  /** Who wrote it, by the id of their key. */
+  readonly authorHex: PrincipalId
   readonly authorTimeMs: number | null
   /** The request it carries, as programs see it (`tx.operationId`). */
   readonly operationId: string
@@ -929,7 +932,8 @@ export interface PendingOutboxItem {
 export interface SettledCommand {
   readonly domain: string
   readonly factId: string
-  readonly authorHex: string
+  /** Who wrote it, by the id of their key. */
+  readonly authorHex: PrincipalId
   readonly authorTimeMs: number | null
   /**
    * The account a guest write's sign-in credential names, as the fact carries it (whether it held is
@@ -1024,7 +1028,7 @@ export interface DomainFinality {
   /** The signers for the next time to finalize. */
   readonly signers: readonly string[]
   /** Signers whose statements would move the cut. */
-  readonly waitingOn: readonly string[]
+  readonly waitingOn: readonly PrincipalId[]
   /**
    * What this device lacks to decide anything past the domain's base: `authority-history`, the
    * authority's facts behind the authority checkpoint it started from. Until it has them nothing

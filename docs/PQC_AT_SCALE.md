@@ -128,17 +128,16 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 
 ## Key ids
 
-- **Signal frames.** A signed frame's author field is the key's 32-byte id (its principal id,
-  `signalKeyId`, the subject the authority lists the device under) when the sender's own authority
-  lists it, else the whole key (a guest of an open log). The signature covers the frame as sent,
-  id included. A receiver resolves the id in the authority it folded (`devices`, `pid:<id>`) and
-  checks that the key it found hashes to the id, so a resolver is a lookup, never trusted to hash.
-  An id it cannot resolve is held unverified (bounded, like an unauthorized frame) until the
-  authority changes, and dropped at its expiry. The service relay resolves against the log's
-  authority and refuses an id it does not list (`SIGNAL_AUTHOR_UNKNOWN`).
+- **Signal frames.** A signed frame's author field is the id of the key when the sender's own
+  authority lists it, else the whole key (a guest of an open log). The signature covers the frame
+  as sent, id included. A receiver takes the key from those it keeps for the log and checks that it
+  hashes to the id, so a lookup is never trusted to hash. A frame whose key it lacks is held
+  unverified (bounded, like an unauthorized frame) while it asks for the key, and dropped at its
+  expiry. The service relay refuses an id whose key it doesn't have (`SIGNAL_AUTHOR_UNKNOWN`), and
+  the sender sends that frame once more with the whole key.
 - **Fact lane.** Per link and direction (`LinkKeyIds`), a fact's or envelope's author and a
   statement's signer go whole the first time the link carries them and as the 32-byte id after.
-  Both ends start with the two linked devices' keys (the rendezvous authenticated them). The lane
+  The other end's own key goes as its id from the start (the rendezvous named it). The lane
   is reliable and ordered, so both ends agree on what was carried. A message that fails to encode
   carries nothing, and both ends stop at 1,024 keys, after which keys go whole. The receiver puts
   each key back before anything reads the message, so what is checked, stored and re-shared is the

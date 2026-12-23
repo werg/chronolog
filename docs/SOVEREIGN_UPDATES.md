@@ -16,15 +16,16 @@ source repository is the topic named `source`. Keep the private administration
 interface on a separate log from publicly readable release evidence.
 
 An administrator submits `{ action: 'protectMain', mode: 'dual', server, recovery }`
-before accepting writes. The server is a distinct ML-DSA-65 public key in
-lowercase hex. Dual control pins the enrolling device as the author. Server
+before accepting writes. `server` and `recovery` are whole ML-DSA-65 public keys in
+lowercase hex, since each signs a message that the program checks. Everybody else is named
+by the id of their key. Dual control pins the enrolling device as the author. Server
 mode (`mode: 'server'`) allows any otherwise authorized writer to present a
 service approval. Without enrollment the ordinary branch policy applies.
 Enrollment requires a distinct offline ML-DSA-65 recovery public key and fixes the mode.
 A current administrator on the replacement device queries
-`{ kind: 'recoveryReview', topic, owner, server, recovery }` with their own
-public key and a fresh offline key. Independently check the log, topic, revision
-and fingerprints. The current offline signer signs the UTF-8 message
+`{ kind: 'recoveryReview', topic, owner, server, recovery }` with the id of their own
+key as `owner` and a fresh offline key. Independently check the log, topic, revision
+and the ids of the keys. The current offline signer signs the UTF-8 message
 `chronolog/source/recover/v1:` followed by the lowercase SHA-256 of the canonical
 review body. Submit only `{ action: 'recoverMain', server, recovery, signature }`
 from the reviewed device. This replaces the policy keys, consumes the revision
@@ -36,7 +37,7 @@ permanent. Preserve the keys and test recovery before choosing it.
 1. Push a fast-forward candidate to a different branch. Resolve conflicts in
    Git and push the revised proposal there.
 2. Query `{ kind: 'mergeReview', from: 'refs/heads/review', topic, author }`
-   using the actual repository topic and submitting device key. Review the
+   using the actual repository topic and the id of the submitting device's key. Review the
    returned commits and tree. The message commits to the log, topic, policy
    revision, author, both ref revisions and content. A move away and back
    invalidates the review even when the commit hash matches.
@@ -159,7 +160,7 @@ outer-shell verification** remain split across host-trusted or manual pipelines:
 | Source development & release pipeline | GitHub repo + manual release scripts + host D1 changelog compilation | **Chronolog-as-Git** (`chronolog/source` + `git-remote-chronolog`) with branch-scoped authority, on-log CI derivations, and atomic `dev → staging → production` promotion on Chronolog itself (GitHub optional lossless mirror) |
 | Software & security advisories | Host D1 `system_broadcasts` signed by host-managed keys refreshed from the same origin | Quorum-verified `advisory/*` entries in a **Release Channel Log** (`chronolog-release-view/v1`), verified via Prolly prefix/range proofs (no silent omission at a cut); D1 kept only for host-local operational notices |
 | Outer-shell CLI / kit / `home-bundle` / host bundles | `tendril upgrade` trusts HTTPS `SHA256SUMS`; `home-bundle` requires an out-of-band `manifestHash` | Quorum-settled `shell/*` and `template/home` entries in the pinned Release Channel Log with ≥2 independent reproducible builder claims |
-| Cross-log `import` cuts & verification | Single-signer `ExportedViewCut` (`creatorPublicKeyHex`); `import` only ingests `grants` (`chronolog-delegation-view/v1`) | Unified `ExportedViewCut` (`v: 2`) supporting **both** M-of-N `quorum` (1-of-1 for single-exporter views, with complete signed rotation transcripts) and `chronolog-release-observation/v1` (anchored replay or RISC Zero `page-proof/v1`) + **selective Prolly inclusion and prefix/range proofs** |
+| Cross-log `import` cuts & verification | Single-signer `ExportedViewCut` (`creatorPublicKeyHex`); `import` only ingests `grants` (`chronolog-delegation-view/v1`) | Unified `ExportedViewCut` (`v: 2`) supporting **both** M-of-N `quorum` (1-of-1 for single-exporter views, with complete signed rotation transcripts) and `chronolog-release-observation/v1` (anchored replay) + **selective Prolly inclusion and prefix/range proofs** |
 | Cross-log outbox & followers | `chronolog.outbox` rejects `to: '*'`; `PageFollower` uses ephemeral `MemoryBytesStore` and timer polling | Broadcast `to: '*'` / `channel:<name>` outbox deliveries + shared, durable, checkpointed **`ChannelFollowerPool`** supporting public **and private (encrypted org)** channels with a strict confidentiality boundary, live push, Paranoid polling, and WebRTC cut gossip |
 | Page updates & diverged merges | Fast-forward browser banner + manual CLI/agent handoff for diverged forks and migrations | **Default `policy: 'auto'` across all self-sovereign components** via governed, source-pinned `track` rules + in-VM `wasi-proc-v3` clean 3-way merges/rebuilds and locally instantiated `auto-drv` state migrations |
 | Runtime SDK (`/_tendril/sdk/*`) | Host-served ES modules trusted by origin | CAS-pinned `pkg/tendriller-sdk` (`chronolog-tree/v1`), with host HTTP & Service Worker acting purely as untrusted byte caches |
@@ -429,9 +430,9 @@ export interface ExportedViewCut {
       }
     | {
         readonly kind: 'observation'
-        /** `chronolog-release-observation/v1` certificate ref (anchored replay or risc0-page/v1 proof). */
+        /** `chronolog-release-observation/v1` certificate ref (anchored replay). */
         readonly certificateRef: string
-        readonly profile: 'release-replay/v1' | 'release-proof/v1'
+        readonly profile: 'release-replay/v1'
       }
 }
 ```
@@ -451,9 +452,8 @@ export interface ExportedViewCut {
     and excludes derivations/foreign imports (`PAGE_OBSERVATIONS.md`).
   * Define a dedicated **`chronolog-release-observation/v1`** profile committing to:
     `{ sourceLogId, domain: 'release', viewName, authorityCutThroughMs, domainCutThroughMs, anchorChain, projectionProgramRef, coverage, viewRoot }`,
-    verified by either `release-replay/v1` (replaying the pure `releases` projection over the
-    covered finalized facts, which uses no `chronolog:derive` or foreign imports) or
-    `release-proof/v1` (RISC Zero `page-proof/v1` proof of the exact same projection).
+    verified by `release-replay/v1`: replaying the pure `releases` projection over the
+    covered finalized facts, which uses no `chronolog:derive` or foreign imports.
   * `anchorChain` carries the source settlement signers’ anchor statement chain proving that
     `coverage` equals the **complete accepted prefix** of `domain: 'release'` through
     `domainCutThroughMs` under the source’s finality verifier at `authorityCutThroughMs`.

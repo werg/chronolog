@@ -1,14 +1,13 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { computeDerivationHash, type DerivationRecord } from '@chronolog/kernel'
-import { authorId } from '../../kernel/src/entry.js'
 import { entryBy } from '../../kernel/src/entry.fixture.js'
 import { challengeNote, challengesIn, claimNote, claimsIn, collectDerivationRetentionPins, evaluateClaims, type Claim } from './derivations.js'
 
 function makeSigner(fill: number) {
   const seed = new Uint8Array(32).fill(fill)
-  return { seed, id: bytesToHex(authorId('ml-dsa-65', mldsa65PublicKeyFromSeedSync(seed))) }
+  return { seed, id: bytesToHex(principalIdSync(mldsa65PublicKeyFromSeedSync(seed))) }
 }
 const claimBy = (who: ReturnType<typeof makeSigner>, claim: Claim) => entryBy(who.seed, 1000, { notes: [claimNote(claim)] })
 

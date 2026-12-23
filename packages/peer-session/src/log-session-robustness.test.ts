@@ -45,13 +45,13 @@ async function teamLog(program: DomainProgram = notes) {
   const group = 'e'.repeat(64)
   const key = generateEpochKey()
   const box = (logId: string, who: LogPrincipalIdentity) =>
-    sealGroupLockbox({ logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
+    sealGroupLockbox({ logId, group, epoch: 1, epochKey: key, recipientHex: who.id, recipientWrapPublicKey: who.wrapPublicKey })
   const genesis = await createLog(host, {
     creator: owner, creatorAccountId: 'acct:owner',
     domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
     initialGroups: [groupEpoch(group, key, 1)],
   })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [await box(genesis.logId, member)] })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [await box(genesis.logId, member)] })
   const session = (who: LogPrincipalIdentity, store?: MemoryBytesStore) =>
     new LogSession({
       logId: genesis.logId,
@@ -169,7 +169,7 @@ describe('log session robustness', () => {
     await first.close()
     // The group rotates while the device is closed: epoch 1 may no longer be written
     const key2 = generateEpochKey()
-    const seal = (who: LogPrincipalIdentity) => sealGroupLockbox({ logId: genesis.logId, group, epoch: 2, epochKey: key2, recipientPublicKeyHex: who.publicKeyHex, recipientWrapPublicKey: who.wrapPublicKey })
+    const seal = (who: LogPrincipalIdentity) => sealGroupLockbox({ logId: genesis.logId, group, epoch: 2, epochKey: key2, recipientHex: who.id, recipientWrapPublicKey: who.wrapPublicKey })
     await rotateGroupEpoch(host, genesis.logId, { rotator: owner, next: groupEpoch(group, key2, 2), newLockboxes: [await seal(member), await seal(owner)] })
     const second = await openSession(member, store)
     await second.bootFromHost()
@@ -211,7 +211,7 @@ describe('log session robustness', () => {
     await writer.syncWithHost()
     // A member admitted without a lockbox: it holds no key for the domain yet
     const late = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: late.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: late.id, role: 'reader' })
     const pulls: string[] = []
     const counted = new Proxy(host, {
       get(target, prop) {
@@ -236,7 +236,7 @@ describe('log session robustness', () => {
     const admin = session(owner)
     admin.setGroupKey(group, 1, key)
     await admin.bootFromHost()
-    await admin.storeLockboxes([await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: late.publicKeyHex, recipientWrapPublicKey: late.wrapPublicKey })])
+    await admin.storeLockboxes([await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: late.id, recipientWrapPublicKey: late.wrapPublicKey })])
     await reader.syncWithHost()
     expect(texts(reader)).toHaveLength(20)
     expect(reader.awaitingKeys.has('team')).toBe(false)
@@ -473,9 +473,9 @@ describe('log session robustness', () => {
     })
     await admitPrincipal(host, genesis.logId, {
       admitter: owner,
-      principalHex: reader.publicKeyHex,
+      principalHex: reader.id,
       role: 'reader',
-      lockboxes: [await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: reader.publicKeyHex, recipientWrapPublicKey: reader.wrapPublicKey, pseudonymSeed: readerPseudonym.seed })],
+      lockboxes: [await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: reader.id, recipientWrapPublicKey: reader.wrapPublicKey, pseudonymSeed: readerPseudonym.seed })],
     })
     const session = (who: LogPrincipalIdentity) =>
       new LogSession({
@@ -585,26 +585,26 @@ describe('log session robustness', () => {
       initialGroups: [groupEpoch(group, key, 1)],
     })
     await admitPrincipal(host, genesis.logId, {
-      admitter: owner, principalHex: member.publicKeyHex, role: 'writer',
-      lockboxes: [await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: member.publicKeyHex, recipientWrapPublicKey: member.wrapPublicKey })],
+      admitter: owner, principalHex: member.id, role: 'writer',
+      lockboxes: [await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })],
     })
     // Unsigned, or signed by someone else: no answer about who is in the group
-    await expect(host.fetchLockbox(genesis.logId, group, 1, member.publicKeyHex)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
+    await expect(host.fetchLockbox(genesis.logId, group, 1, member.id)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
     const session = (who: LogPrincipalIdentity) => new LogSession({
       logId: genesis.logId, identity: who, host, domains: genesis.domains, programs: [notes],
       initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }],
     })
     const prober = session(stranger)
     await prober.bootFromHost({ authenticated: false })
-    await expect(prober.fetchLockbox(group, 1, member.publicKeyHex)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
+    await expect(prober.fetchLockbox(group, 1, member.id)).rejects.toThrow('LOCKBOX_FETCH_UNAUTHORIZED')
     // The recipient reads its own; the owner (a key courier) can check whose keys are delivered
     const own = session(member)
     await own.bootFromHost()
     expect(metadataHiddenAt(own, 'team', Date.now())).toBe(true)
-    expect(await own.fetchLockbox(group, 1, member.publicKeyHex)).not.toBeNull()
+    expect(await own.fetchLockbox(group, 1, member.id)).not.toBeNull()
     const courier = session(owner)
     await courier.bootFromHost()
-    expect(await courier.fetchLockbox(group, 1, member.publicKeyHex)).not.toBeNull()
+    expect(await courier.fetchLockbox(group, 1, member.id)).not.toBeNull()
     // The member reads the group's notes with the key from its lockbox
     await own.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'hidden' } })
     await own.syncWithHost()

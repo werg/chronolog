@@ -144,23 +144,11 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
   })
 
   it('evaluateBranchRead and resolveBranchForPrincipal fail closed for unauthorized principals', async () => {
-    const pkAllowed = 'aa'.repeat(1952)
-    const pkStranger = 'bb'.repeat(1952)
+    const pkAllowed = 'aa'.repeat(32)
+    const pkStranger = 'bb'.repeat(32)
     const members: readonly BranchAdmissionMemberLike[] = [
-      {
-        publicKey: pkAllowed,
-        attested: {
-          accountId: 'acc-allowed',
-          attestation: { payload: { publicKey: pkAllowed, groups: ['team:core'] } },
-        },
-      },
-      {
-        publicKey: pkStranger,
-        attested: {
-          accountId: 'acc-stranger',
-          attestation: { payload: { publicKey: pkStranger, groups: ['team:other'] } },
-        },
-      },
+      { id: pkAllowed, accountId: 'acc-allowed', groups: ['team:core'] },
+      { id: pkStranger, accountId: 'acc-stranger', groups: ['team:other'] },
     ]
 
     await fc.assert(
@@ -181,7 +169,7 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
                 },
               },
             },
-            routes: { 'account:acc-stranger': 'main', [`pk:${pkStranger}`]: 'main' },
+            routes: { 'acct:acc-stranger': 'main', [`pid:${pkStranger}`]: 'main' },
           }
           const stranger: BranchReadPrincipal = isAnonymous
             ? { isAnonymous: true }

@@ -54,7 +54,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
       finality: settlement,
       domains: [{ domain: 'app', isDefaultDomain: true, topics: topicNames }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.id, role: 'reader' })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({
@@ -156,7 +156,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     expect((activeState as { count: number }).count).toBe(TOTAL_UPDATES / topicNames.length)
     const forked = latecomer.session.getEngine('app').clone()
     expect(exported!.header.state!.root).toBe(expectedRoot)
-    expect(latecomer.session.checkpointBaseOf('app')).toMatchObject({ throughMs: exported!.header.throughMs, entryCount: exported!.header.entryCount })
+    expect(latecomer.session.checkpointBaseOf('app')).toMatchObject({ throughMs: exported!.header.throughMs, entryCount: exported!.count })
     expect(forked.rows().states.raw(one)).toBe(latecomer.session.getEngine('app').rows().states.raw(one))
     expect(loaded()).toEqual(along)
     expect(fetchedHashes.size).toBe(asked)

@@ -53,7 +53,7 @@ async function exchange(facts) {
 /** @param {{ action?: string, input?: any }} message */
 async function handle({ action, input }) {
   switch (action) {
-    case 'identity': return identity.publicKeyHex
+    case 'identity': return identity.id
     case 'create': {
       const genesis = await createLog(host, {
         creator: identity, finality: 'none',

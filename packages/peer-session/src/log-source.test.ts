@@ -45,8 +45,8 @@ describe('chronolog/source on the page log', () => {
     const admin = createLogIdentity()
     const writer = createLogIdentity()
     const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const setupStore = new MemoryBytesStore()
     const setupCas = new ContentAddressedStore({ store: setupStore })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains,
@@ -68,7 +68,7 @@ describe('chronolog/source on the page log', () => {
     const main = async (app: LogApplicationSession) => (await app.query<{ sha: string | null }>('source', { kind: 'resolve', ref: 'main' })).sha
     try {
       // The capability grammar on the page log: the admin role binds, so it publishes and administers
-      expect([o, a, w].map(app => ['administrator', 'publisher', 'writer', 'reader'].filter(c => o.can(c, app.publicKeyHex))))
+      expect([o, a, w].map(app => ['administrator', 'publisher', 'writer', 'reader'].filter(c => o.can(c, app.id))))
         .toEqual([['administrator', 'publisher', 'writer', 'reader'], ['administrator', 'publisher', 'writer', 'reader'], ['writer', 'reader']])
 
       const c0 = await commit(setupCas, [], 1_700_000_000, 'Base\n')
@@ -79,7 +79,7 @@ describe('chronolog/source on the page log', () => {
       await w.sync()
       // A writer pushes, and finds its request by the id it chose
       expect(await push(w, 'writer-push', { ref: 'refs/heads/main', expectedOldSha: c0.sha, newSha: c1.sha, commits: [c1.item] })).toMatchObject({ outcome: 'accepted' })
-      const first = await request(w, writer.publicKeyHex, 'writer-push')
+      const first = await request(w, writer.id, 'writer-push')
       expect(first).toMatchObject({ outcome: 'updated', sha: c1.sha })
       // ... but neither picks the default branch nor force-pushes it: an administrator does
       const setDefault = async (app: LogApplicationSession, id: string) =>
@@ -99,7 +99,7 @@ describe('chronolog/source on the page log', () => {
         expect((await retry.inspect()).opId).not.toBe(first!.opId)
         expect(await main(elsewhere)).toBe(c2.sha)
         expect((await elsewhere.query<{ refs: unknown[] }>('source', { kind: 'refs', prefix: 'refs/conflicts/' })).refs).toEqual([])
-        expect(await request(elsewhere, writer.publicKeyHex, 'writer-push')).toEqual(first)
+        expect(await request(elsewhere, writer.id, 'writer-push')).toEqual(first)
       } finally { await elsewhere.close() }
 
       // A push of the most commits the program takes fits one page-log write's fuel
@@ -228,10 +228,10 @@ it('protects main against direct writes and merges only the reviewed branch once
     for (const action of ['push', 'deleteRef', 'setDefaultBranch']) {
       expect(await write({ action, ref, newSha: next.sha, force: true, branch: 'review' })).toMatchObject({ rejectionCode: 'source:approval_required' })
     }
-    const review = await app.query<{ message: string; head: string }>('source', { kind: 'mergeReview', topic: 'source', from: branch, author: owner.publicKeyHex })
+    const review = await app.query<{ message: string; head: string }>('source', { kind: 'mergeReview', topic: 'source', from: branch, author: owner.id })
     expect(review.head).toBe(next.sha)
-    expect(await app.query('source', { kind: 'mergeReview', topic: 'other', from: branch, author: owner.publicKeyHex })).toBeNull()
-    expect(await app.query('source', { kind: 'mergeReview', topic: 'source', from: branch, author: server.publicKeyHex })).toBeNull()
+    expect(await app.query('source', { kind: 'mergeReview', topic: 'other', from: branch, author: owner.id })).toBeNull()
+    expect(await app.query('source', { kind: 'mergeReview', topic: 'source', from: branch, author: server.id })).toBeNull()
     const issued = Date.now()
     const merge = { action: 'mergeMain', ref, from: branch, issued, message: review.message }
     const sign = (message: string) => Buffer.from(signMLDSA65Sync(server.signingSeed, new TextEncoder().encode(message + ':' + issued))).toString('hex')
@@ -239,7 +239,7 @@ it('protects main against direct writes and merges only the reviewed branch once
     const approved = { ...merge, signature: sign(review.message) }
     const replacement = createLogIdentity()
     const rotate = { action: 'recoverMain', server: replacement.publicKeyHex, recovery: createLogIdentity().publicKeyHex }
-    const request = await app.query<{ message: string }>('source', { ...rotate, kind: 'recoveryReview', topic: 'source', owner: owner.publicKeyHex })
+    const request = await app.query<{ message: string }>('source', { ...rotate, kind: 'recoveryReview', topic: 'source', owner: owner.id })
     const signature = Buffer.from(signMLDSA65Sync(recovery.signingSeed, new TextEncoder().encode(request.message))).toString('hex')
     const signed = { ...rotate, signature }
     expect(await write({ ...signed, server: server.publicKeyHex })).toMatchObject({ outcome: 'rejected' })
@@ -249,7 +249,7 @@ it('protects main against direct writes and merges only the reviewed branch once
     expect(await app.query('source', { kind: 'mainApproval' })).toMatchObject({ server: rotate.server, recovery: rotate.recovery })
     expect(await app.query('source', { kind: 'resolve', ref })).toMatchObject({ sha: null })
     expect(await write(approved)).toMatchObject({ outcome: 'rejected' })
-    const fresh = await app.query<{ message: string }>('source', { kind: 'mergeReview', topic: 'source', from: branch, author: owner.publicKeyHex })
+    const fresh = await app.query<{ message: string }>('source', { kind: 'mergeReview', topic: 'source', from: branch, author: owner.id })
     expect(fresh.message).not.toBe(review.message)
     const renewed = { ...merge, message: fresh.message }
     expect(await write({ ...renewed, signature: sign(fresh.message) })).toMatchObject({ outcome: 'rejected' })

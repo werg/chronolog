@@ -1,8 +1,8 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { authorId, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryPart } from '@chronolog/kernel'
+import { encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryPart } from '@chronolog/kernel'
 import { DEFAULT_DOMAIN_PRIVACY } from '../../peer-session/src/domain-records.js'
 import { EntryLogs, sealFor, votesDomain, votesRecord, type KeptEntry } from '../../peer-session/src/entry-log.js'
 import type { DomainRecord } from '../../peer-session/src/log-session-types.js'
@@ -13,7 +13,7 @@ const authors = [1, 2, 3].map(n => { const seed = new Uint8Array(32).fill(n); re
 
 /** Entry `n` by one of the authors, sealed for epoch 1: genuine, or with a signature of another author. */
 async function made(n: number, author: number, genuine: boolean) {
-  const head = { log: hexToBytes(LOG), domain: DOMAIN, by: authorId('ml-dsa-65', authors[author]!.key), at: 1_000 + n }, seed = new Uint8Array(32).fill(n), parts: EntryPart[] = [['request', String(n)]]
+  const head = { log: hexToBytes(LOG), domain: DOMAIN, by: principalIdSync(authors[author]!.key), at: 1_000 + n }, seed = new Uint8Array(32).fill(n), parts: EntryPart[] = [['request', String(n)]]
   const root = entryRoot(seed, parts), id = entryId(head, root), sealing = await sealFor(GROUP, 1, KEY, entryContents(seed, parts), id)
   const [seal] = sealEntries([entryCopy(id, sealing)], authors[genuine ? author : (author + 1) % 3]!.seed)
   return { id: bytesToHex(id), genuine, author, bytes: encodeSentEntry({ head, root, content: null, sealing, seal: seal! }) }
@@ -25,7 +25,7 @@ function device() {
   const start = () => {
     const logs = new EntryLogs({
       logId: LOG, record: () => record,
-      keyOf: (_, by) => authors.find((a, i) => known.has(i) && bytesToHex(authorId('ml-dsa-65', a.key)) === bytesToHex(by))?.key ?? null,
+      keyOf: (_, by) => authors.find((a, i) => known.has(i) && bytesToHex(principalIdSync(a.key)) === bytesToHex(by))?.key ?? null,
       seedOf: () => null, groupKey: () => Promise.resolve(state.key ? KEY : null), newestKey: () => null, isFuture: (_, at) => at > state.now,
       keep: row => { store.set(row.factId, row) }, drop: row => { store.delete(row.factId) }, stored: () => Promise.resolve(), taken: () => undefined,
     })

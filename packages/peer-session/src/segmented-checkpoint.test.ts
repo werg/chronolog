@@ -1,3 +1,4 @@
+import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { SharedMap, TopicPage, TopicState } from '@chronolog/kernel'
 import { QuickJsSandbox, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -60,7 +61,7 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
       finality: settlement,
       domains: [{ domain: 'app', isDefaultDomain: true, topics: topicNames }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.id, role: 'reader' })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({
@@ -199,12 +200,12 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     expect((await setup.bindTopic({ domain: 'app', topic: 'counter', module: counterRef, initialState: { items: [] } })).ok).toBe(true)
     expect((await setup.bindTopic({ domain: 'app', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
 
-    const sqliteLoad = vi.fn(async () => ({ builtinId: 'sqlite-cas@1#sha256-972cd7a37ab329d2fcfd6abfa0db71407b70324b4c79730f69949669420f4e63' } as never))
+    const sqliteLoad = vi.fn(async () => ({ builtinId: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']! } as never))
     const { createBuiltinRuntime } = await import('./builtin-providers.js')
     const builtins = createBuiltinRuntime({
       providers: [{
         builtin: 'chronolog:sqlite',
-        id: 'sqlite-cas@1#sha256-972cd7a37ab329d2fcfd6abfa0db71407b70324b4c79730f69949669420f4e63',
+        id: DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']!,
         label: 'SQLite',
         load: sqliteLoad,
       }],

@@ -1,12 +1,10 @@
-import { concatBytes, hexToBytes, utf8 } from '@chronolog/canonical'
+import { concatBytes, isPrincipalId, principalIdHexSync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
 
 type Signer = { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-type HexSigner = Signer & { readonly publicKeyHex: string }
 
 const HEX64 = /^[0-9a-f]{64}$/u
-const PUBKEY_HEX = /^[0-9a-f]{3904}$/u
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
 
 /** Fixed-width millisecond coordinates sort lexicographically in both storage backends. */
@@ -48,29 +46,24 @@ export function verifyCheckpointClaim(claim: LogCheckpointClaim): boolean {
 /** Active signer set & threshold of a source log's release/export quorum at `authoritySeq`. */
 export interface QuorumState {
   readonly authoritySeq: number
-  /** Canonical sorted, distinct valid ML-DSA-65 public keys (hex). */
-  readonly signers: readonly string[]
+  /** The ids of their keys, sorted, each once. A signature brings the key itself: one that never signed anything can be named too. */
+  readonly signers: readonly PrincipalId[]
   /** Required distinct valid signatures (`1 <= threshold <= signers.length`). */
   readonly threshold: number
 }
 
-/**
- * A signer in a step or beside a signature: its key in full, or its number in the set of signers that is
- * asked, which whoever checks holds already (`briefCut`). The signature covers the keys in full either way,
- * so a wrong number is a wrong signature.
- */
-export type SignerRef = string | number
-const signerOf = (state: QuorumState, ref: SignerRef): string | undefined => typeof ref === 'number' ? state.signers[ref] : ref
+/** A signature with the key it holds under, whose id the set of signers names. */
+export interface KeyedSignature { readonly key: Uint8Array; readonly signature: Uint8Array }
 
 /** One signed step in a source log's quorum rotation transcript (`authoritySeq = prev + 1`). */
 export interface QuorumRotationCert {
   readonly logId: string
   readonly authoritySeq: number
-  readonly nextSigners: readonly SignerRef[]
+  readonly nextSigners: readonly PrincipalId[]
   readonly nextThreshold: number
   readonly effectiveAtMs: number
   /** >= prevThreshold distinct signatures from the previous active signer set. */
-  readonly signatures: readonly { readonly key: SignerRef; readonly signature: Uint8Array }[]
+  readonly signatures: readonly KeyedSignature[]
 }
 
 /** Auth payload for a quorum-signed `ExportedViewCut`. */
@@ -80,7 +73,7 @@ export interface ExportedViewCutQuorumAuth {
   /** Contiguous rotation transcript from the verifier's held `authoritySeq` to `authoritySeq`. */
   readonly rotationChain: readonly QuorumRotationCert[]
   /** >= active threshold distinct signatures from the signer set at `authoritySeq`. */
-  readonly signers: readonly { readonly key: SignerRef; readonly signature: Uint8Array }[]
+  readonly signers: readonly KeyedSignature[]
 }
 
 /** Auth payload for an observation-verified `ExportedViewCut` (`chronolog-release-observation/v1`). */
@@ -88,7 +81,7 @@ export interface ExportedViewCutObservationAuth {
   readonly kind: 'observation'
   /** CAS ref of the `chronolog-release-observation/v1` certificate. */
   readonly certificateRef: string
-  readonly profile: 'release-replay/v1' | 'release-proof/v1'
+  readonly profile: 'release-replay/v1'
   /** CAS ref of the `chronolog-finality-certificate/v2` proving complete finalized coverage. */
   readonly finalityCertRef: string
   /** CAS ref of the pinned pure projection program (`chronolog/release-channel`). */
@@ -113,16 +106,13 @@ export interface ExportedViewCut {
 
 type ViewBody = Omit<ExportedViewCut, 'v' | 'auth'>
 
-/** Validate and canonicalize a signer list & threshold (`1 <= threshold <= signers.length`, distinct valid keys). */
+/** Validate and canonicalize a signer list & threshold (`1 <= threshold <= signers.length`, distinct ids). */
 export function canonicalQuorumState(state: QuorumState): QuorumState | null {
   if (!Number.isSafeInteger(state.authoritySeq) || state.authoritySeq < 0) return null
   if (!Array.isArray(state.signers) || state.signers.length === 0 || state.signers.length > 128) return null
   if (!Number.isSafeInteger(state.threshold) || state.threshold < 1 || state.threshold > state.signers.length) return null
-  const seen = new Set<string>()
-  for (const key of state.signers) {
-    if (typeof key !== 'string' || !PUBKEY_HEX.test(key) || seen.has(key)) return null
-    seen.add(key)
-  }
+  const seen = new Set(state.signers)
+  if (seen.size !== state.signers.length || !state.signers.every(isPrincipalId)) return null
   return {
     authoritySeq: state.authoritySeq,
     signers: [...seen].sort(),
@@ -133,8 +123,26 @@ export function canonicalQuorumState(state: QuorumState): QuorumState | null {
 // Keep readonly element types when validating arrays at runtime. Array.isArray narrows them to any[].
 const isArray: (value: unknown) => boolean = Array.isArray
 
-/** What the signers before sign: the next ones by their keys in full. */
-type QuorumRotation = Omit<QuorumRotationCert, 'signatures' | 'nextSigners'> & { readonly nextSigners: readonly string[] }
+type QuorumRotation = Omit<QuorumRotationCert, 'signatures'>
+
+/** `payload` signed by each of `signers` once, in the order of their ids. */
+function signaturesOf(signers: readonly Signer[], payload: Uint8Array): KeyedSignature[] {
+  const byId = new Map(signers.map(s => [principalIdHexSync(s.publicKey), s]))
+  return [...byId].sort(([a], [b]) => (a < b ? -1 : 1)).map(([, s]) => ({ key: s.publicKey, signature: signMLDSA65Sync(s.signingSeed, payload) }))
+}
+
+/** How many of `state`'s signers signed `payload`, or null: an entry is none. Others' signatures and wrong ones don't count. */
+function countSigned(state: QuorumState, payload: Uint8Array, signatures: readonly KeyedSignature[]): number | null {
+  const verified = new Set<PrincipalId>()
+  for (const s of signatures) {
+    if (!(s?.key instanceof Uint8Array) || !(s.signature instanceof Uint8Array)) return null
+    const id = principalIdHexSync(s.key)
+    if (!state.signers.includes(id) || verified.has(id)) continue
+    // A malformed one counts for nobody; a fault of this device is no answer about it
+    try { if (verifyMLDSA65Sync(s.key, payload, s.signature)) verified.add(id) } catch (error) { throwHostFault(error) }
+  }
+  return verified.size
+}
 
 function quorumRotationBytes(cert: QuorumRotation): Uint8Array {
   logTimeKey(cert.effectiveAtMs)
@@ -155,7 +163,7 @@ function viewV2QuorumBytes(body: ViewBody & { readonly authoritySeq: number }): 
 
 /** Sign one quorum rotation certificate (`authoritySeq = prev.authoritySeq + 1`) with the approving previous signers. */
 export function signQuorumRotationCert(
-  approvers: readonly HexSigner[],
+  approvers: readonly Signer[],
   body: QuorumRotation,
 ): QuorumRotationCert {
   const next = canonicalQuorumState({
@@ -173,16 +181,7 @@ export function signQuorumRotationCert(
     nextThreshold: next.threshold,
     effectiveAtMs: body.effectiveAtMs,
   }
-  const payload = quorumRotationBytes(canonicalBody)
-  const seen = new Set<string>()
-  const signatures: { readonly key: string; readonly signature: Uint8Array }[] = []
-  for (const signer of approvers) {
-    if (seen.has(signer.publicKeyHex)) continue
-    seen.add(signer.publicKeyHex)
-    signatures.push({ key: signer.publicKeyHex, signature: signMLDSA65Sync(signer.signingSeed, payload) })
-  }
-  signatures.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-  return { ...canonicalBody, signatures }
+  return { ...canonicalBody, signatures: signaturesOf(approvers, quorumRotationBytes(canonicalBody)) }
 }
 
 /** Verify one quorum rotation step from `current` to `cert.authoritySeq === current.authoritySeq + 1`. */
@@ -199,8 +198,7 @@ export function verifyQuorumRotationCert(
   if (!isArray(cert.nextSigners)) return { ok: false, reason: 'invalid next quorum state' }
   const next = canonicalQuorumState({
     authoritySeq: cert.authoritySeq,
-    // A number that names nobody is no key, which `canonicalQuorumState` refuses
-    signers: cert.nextSigners.map(ref => signerOf(cur, ref) ?? ''),
+    signers: cert.nextSigners,
     threshold: cert.nextThreshold,
   })
   if (next === null) return { ok: false, reason: 'invalid next quorum state' }
@@ -219,22 +217,9 @@ export function verifyQuorumRotationCert(
   } catch {
     return { ok: false, reason: 'invalid rotation timestamp' }
   }
-  const active = new Set(cur.signers)
-  const verified = new Set<string>()
-  for (const s of cert.signatures) {
-    const key = s ? signerOf(cur, s.key) : undefined
-    if (typeof key !== 'string' || !(s.signature instanceof Uint8Array)) return { ok: false, reason: 'malformed rotation signature' }
-    if (!active.has(key) || verified.has(key)) continue
-    try {
-      if (verifyMLDSA65Sync(hexToBytes(key), payload, s.signature)) verified.add(key)
-    } catch (error) {
-      // A malformed one counts for nobody
-      throwHostFault(error)
-    }
-  }
-  if (verified.size < cur.threshold) {
-    return { ok: false, reason: `rotation quorum not met (${verified.size}/${cur.threshold})` }
-  }
+  const verified = countSigned(cur, payload, cert.signatures)
+  if (verified === null) return { ok: false, reason: 'malformed rotation signature' }
+  if (verified < cur.threshold) return { ok: false, reason: `rotation quorum not met (${verified}/${cur.threshold})` }
   return { ok: true, next }
 }
 
@@ -282,21 +267,13 @@ export function verifyQuorumRotationChain(
 
 /** Sign a quorum-authenticated exported view cut with the approving active signers. */
 export function signExportedViewCutQuorum(
-  approvers: readonly HexSigner[],
+  approvers: readonly Signer[],
   body: ViewBody & {
     readonly authoritySeq: number
     readonly rotationChain?: readonly QuorumRotationCert[]
   },
 ): ExportedViewCut {
   const payload = viewV2QuorumBytes(body)
-  const seen = new Set<string>()
-  const signers: { readonly key: string; readonly signature: Uint8Array }[] = []
-  for (const signer of approvers) {
-    if (seen.has(signer.publicKeyHex)) continue
-    seen.add(signer.publicKeyHex)
-    signers.push({ key: signer.publicKeyHex, signature: signMLDSA65Sync(signer.signingSeed, payload) })
-  }
-  signers.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
   return {
     v: 2,
     logId: body.logId,
@@ -308,13 +285,13 @@ export function signExportedViewCutQuorum(
       kind: 'quorum',
       authoritySeq: body.authoritySeq,
       rotationChain: body.rotationChain ? [...body.rotationChain] : [],
-      signers,
+      signers: signaturesOf(approvers, payload),
     },
   }
 }
 
 /** Sign a single-exporter (1-of-1 quorum) exported view cut. */
-export function signExportedViewCut(signer: HexSigner, body: ViewBody): ExportedViewCut {
+export function signExportedViewCut(signer: Signer, body: ViewBody): ExportedViewCut {
   return signExportedViewCutQuorum([signer], { ...body, authoritySeq: 0 })
 }
 
@@ -370,58 +347,23 @@ export function verifyExportedViewCutQuorum(
   } catch {
     return { ok: false, reason: 'invalid cutTimeMs' }
   }
-  const allowed = new Set(activeState.signers)
-  const verified = new Set<string>()
-  for (const s of cut.auth.signers) {
-    const key = s ? signerOf(activeState, s.key) : undefined
-    if (typeof key !== 'string' || !(s.signature instanceof Uint8Array)) {
-      return { ok: false, reason: 'malformed cut signature entry' }
-    }
-    if (!allowed.has(key) || verified.has(key)) continue
-    try {
-      if (verifyMLDSA65Sync(hexToBytes(key), payload, s.signature)) verified.add(key)
-    } catch (error) {
-      // A malformed one counts for nobody
-      throwHostFault(error)
-    }
-  }
-  if (verified.size < activeState.threshold) {
-    return { ok: false, reason: `cut quorum not met (${verified.size}/${activeState.threshold})` }
-  }
+  const verified = countSigned(activeState, payload, cut.auth.signers)
+  if (verified === null) return { ok: false, reason: 'malformed cut signature entry' }
+  if (verified < activeState.threshold) return { ok: false, reason: `cut quorum not met (${verified}/${activeState.threshold})` }
   return { ok: true, state: activeState }
 }
 
-/**
- * `cut` for whoever holds the signers `held`: without the steps up to them, and with numbers for the keys
- * they know from there on. A key takes 8 KB in an entry that relays the cut, and a step names all of them.
- */
+/** `cut` for whoever holds the signers `held`: without the steps up to them. */
 export function briefCut(cut: ExportedViewCut, held: QuorumState): ExportedViewCut {
   if (cut.auth.kind !== 'quorum') return cut
-  let state = canonicalQuorumState(held)
-  if (state === null) return cut
-  const rotationChain: QuorumRotationCert[] = []
-  for (const step of cut.auth.rotationChain.filter(c => c.authoritySeq > held.authoritySeq)) {
-    const before: QuorumState = state, brief = (ref: SignerRef): SignerRef => briefSigner(before, ref)
-    const next = canonicalQuorumState({ authoritySeq: step.authoritySeq, signers: step.nextSigners.map(ref => signerOf(before, ref) ?? ''), threshold: step.nextThreshold })
-    if (next === null) return cut
-    rotationChain.push({ ...step, nextSigners: next.signers.map(brief), signatures: step.signatures.map(s => ({ ...s, key: brief(s.key) })) })
-    state = next
-  }
-  const last = state
-  return { ...cut, auth: { ...cut.auth, rotationChain, signers: cut.auth.signers.map(s => ({ ...s, key: briefSigner(last, s.key) })) } }
-}
-function briefSigner(state: QuorumState, ref: SignerRef): SignerRef {
-  const at = typeof ref === 'string' ? state.signers.indexOf(ref) : ref
-  return at < 0 ? ref : at
+  return { ...cut, auth: { ...cut.auth, rotationChain: cut.auth.rotationChain.filter(c => c.authoritySeq > held.authoritySeq) } }
 }
 
-/** Whether `cut` is a valid 1-of-1 quorum cut signed by `exporterHex` (or its named sole signer). */
-export function verifyExportedViewCut(cut: ExportedViewCut, exporterHex?: string): boolean {
+/** Whether `cut` is a valid 1-of-1 quorum cut signed by `exporter` (or the one who signed it first). */
+export function verifyExportedViewCut(cut: ExportedViewCut, exporter?: PrincipalId): boolean {
   try {
     if (cut === null || typeof cut !== 'object' || cut.v !== 2 || cut.auth?.kind !== 'quorum') return false
-    const key = exporterHex ?? cut.auth.signers[0]?.key
-    if (typeof key !== 'string' || key === '') return false
-    return verifyExportedViewCutQuorum(cut, { authoritySeq: cut.auth.authoritySeq, signers: [key], threshold: 1 }).ok
+    return verifyExportedViewCutQuorum(cut, { authoritySeq: cut.auth.authoritySeq, signers: [exporter ?? principalIdHexSync(cut.auth.signers[0]!.key)], threshold: 1 }).ok
   } catch { return false }
 }
 
@@ -438,7 +380,7 @@ export function isWellFormedObservationCut(cut: ExportedViewCut): boolean {
     && CAS_REF.test(a.certificateRef)
     && CAS_REF.test(a.finalityCertRef)
     && CAS_REF.test(a.projectionProgramRef)
-    && (a.profile === 'release-replay/v1' || a.profile === 'release-proof/v1')
+    && a.profile === 'release-replay/v1'
     && Number.isSafeInteger(a.authorityCutThroughMs) && a.authorityCutThroughMs >= 0
     && Number.isSafeInteger(a.domainCutThroughMs) && a.domainCutThroughMs >= 0
     && Number.isSafeInteger(a.coverageCount) && a.coverageCount >= 0

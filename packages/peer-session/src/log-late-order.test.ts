@@ -43,7 +43,7 @@ async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, se
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list', 'other'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
-  await admitPrincipal(host, genesis.logId, { admitter: creator, principalHex: second.publicKeyHex, role: writerAway ? 'writer' : 'admin' })
+  await admitPrincipal(host, genesis.logId, { admitter: creator, principalHex: second.id, role: writerAway ? 'writer' : 'admin' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: creator, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -568,7 +568,7 @@ describe('what a write says of itself', () => {
   it('sealed writes go out in order under the key of a rotation made meanwhile', async () => {
     const p = await page({ sealed: true })
     const carol = createLogIdentity()
-    await admitPrincipal(p.host, p.logId, { admitter: p.creator, principalHex: carol.publicKeyHex, role: 'reader' })
+    await admitPrincipal(p.host, p.logId, { admitter: p.creator, principalHex: carol.id, role: 'reader' })
     await away(p, ['one'])
     await p.b.sync()
     await p.b.removeDevice(carol.publicKeyHex)

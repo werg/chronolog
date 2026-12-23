@@ -1,5 +1,5 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import type { DomainFoldEngine } from '@chronolog/kernel'
 import type { EntryLogs } from './entry-log.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
@@ -10,7 +10,7 @@ import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord
 import { computeGenesisLogId } from './log-session-genesis.js'
 import { domainLabel } from './domain-records.js'
 import { PULL_PAGE_ENTRIES } from './log-session-wire-limits.js'
-import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
+import type { LogBase } from './log-session-checkpoint-format.js'
 import type { LogSession } from './log-session.js'
 import type { ServiceCursor } from './log-session-store.js'
 
@@ -36,7 +36,7 @@ export interface LogSessionAuthorityAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly settledHistory: Map<string, SettledCommandRecord[]>
   readonly entries: EntryLogs
-  readonly checkpointBases: Map<string, LogCheckpointBase>
+  readonly checkpointBases: Map<string, LogBase>
   readonly staleCheckpoints: Set<string>
   /** `LogSession.holdEarlier`. */
   holdEarlier(domain: string): Promise<void>
@@ -132,7 +132,7 @@ export function bootFirstPage(response: BootResponse, domain: string): PullAfter
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
 export async function bootFromHost(session: LogSessionAuthorityAccess, options?: {
   readonly authenticated?: boolean
-  readonly trustedClaimers?: ReadonlySet<string>
+  readonly trustedClaimers?: ReadonlySet<PrincipalId>
   /** `false`: replay from the genesis; the boot answer offers no checkpoints. */
   readonly checkpoints?: boolean
   /**

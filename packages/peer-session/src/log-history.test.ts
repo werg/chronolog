@@ -74,8 +74,8 @@ beforeAll(async () => {
     ],
     initialGroups: [groupEpoch(group, key1)],
   })
-  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key1, recipientPublicKeyHex: member.publicKeyHex, recipientWrapPublicKey: member.wrapPublicKey })
-  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'writer', lockboxes: [lockbox] })
+  const lockbox = await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key1, recipientHex: member.id, recipientWrapPublicKey: member.wrapPublicKey })
+  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: member.id, role: 'writer', lockboxes: [lockbox] })
   // The member's writes are dated after its admission
   clock.ms += 1
   ownerSession = await open(owner)
@@ -103,7 +103,7 @@ describe('exporting and verifying a log history', () => {
     expect(feed).toHaveLength(3)
     for (const e of feed) {
       expect(e.body).toBe('public')
-      expect(e.author).toBe(owner.publicKeyHex)
+      expect(e.author).toBe(owner.id)
       expect(e.factId).toBe(e.entryId)
     }
   })
@@ -113,7 +113,7 @@ describe('exporting and verifying a log history', () => {
     const blind = await verifyLogHistory(history, { logId: genesis.logId })
     const [fact] = blind.facts
     expect(fact!.factId).toBe(teamFact)
-    expect(fact!.author).toBe(member.publicKeyHex)
+    expect(fact!.author).toBe(member.id)
     expect(fact!.settlement!.binding).toBe('envelope')
     expect(fact!.settlement!.body).toBe('encrypted')
     const reader = await verifyLogHistory(history, { logId: genesis.logId, groupKey: (g, epoch) => (g === group && epoch === 1 ? key1 : null) })

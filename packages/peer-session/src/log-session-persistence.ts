@@ -1,4 +1,7 @@
-import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
+import type { LogKeys } from './log-keys.js'
+import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase, type LogBase } from './log-session-checkpoint-format.js'
+import { NO_LOG_ROWS } from './log-rows.js'
+import type { DomainStates } from './log-session-states.js'
 import { keptEntry, type EntryLogs, type KeptEntry } from './entry-log.js'
 import type { SeatSecrets } from './seat-secrets.js'
 import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
@@ -6,7 +9,6 @@ import type { LogEntry } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { loadAfter, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
-import type { CheckpointSequence } from './log-session-lane.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
@@ -21,7 +23,8 @@ export interface LogSessionPersistenceAccess {
   readonly voteCursors: Map<string, string>
   /** Take the votes on `domain` that this device's store kept. */
   takeStoredVotes(domain: string, votes: readonly KeptEntry[]): Promise<void>
-  readonly checkpointBases: Map<string, LogCheckpointBase>
+  readonly checkpointBases: Map<string, LogBase>
+  readonly states: DomainStates
   /** The checkpoints this device offers peers (`LogSession.peerCheckpoint`). */
   readonly peerCheckpoints: Map<string, LogCheckpoint>
   /** Keep a checked checkpoint as a starting point for reads of the past. */
@@ -32,9 +35,9 @@ export interface LogSessionPersistenceAccess {
   takeStoredAuthority(entries: readonly KeptEntry[]): Promise<number>
   /** Take statements from the store into their books without folding (signatures not checked again); returns the domains that took any. */
   /** Start `domain` from this device's own base (`OwnBase`), which lies on `published`. */
-  startFromOwn(domain: string, base: LogCheckpointBase, record: OwnBase, published: LogCheckpointBase | undefined): void
+  startFromOwn(domain: string, base: LogBase, record: OwnBase, published: LogBase | undefined): void
   /** The published checkpoint `domain` starts from, whatever own base lies on it. */
-  publishedBase(domain: string): LogCheckpointBase | undefined
+  publishedBase(domain: string): LogBase | undefined
   ownBaseHolds(domain: string): Promise<boolean>
   /** `LogSession.holdEarlier`. */
   holdEarlier(domain: string): Promise<void>
@@ -42,7 +45,7 @@ export interface LogSessionPersistenceAccess {
   /** Start a domain's chains at its checkpoint's heads, before its statements are read. */
   startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Start a `settled-sequence` domain's heights at its checkpoint's position, before its certificates are read. */
-  startLane(domain: string, sequence: CheckpointSequence | undefined): void
+  startLane(domain: string, base: LogBase): void
   /** Take certificates, settled batches and void entries this device's store kept, judged before they were written; returns the domains that took any. */
   restoreLanes(certificates: readonly StoredCertificate[], batches: ReadonlyMap<string, readonly SettledBatch[]>, voided: ReadonlyMap<string, readonly string[]>): Set<string>
   readonly store: LogSessionStore | null
@@ -52,6 +55,7 @@ export interface LogSessionPersistenceAccess {
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   readonly seatSecrets: SeatSecrets
+  readonly keys: LogKeys
   readonly domainSpecs: Map<string, DomainRecord>
   readonly entries: EntryLogs
   ingestClaims(domain: string, entry: LogEntry): void
@@ -111,38 +115,39 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     byEpoch.set(k.epoch, k.key)
   }
   session.seatSecrets.restore(loaded.seatSecrets)
+  session.keys.restore(loaded.keys)
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.anchorCursors.set(d, c.anchors); session.voteCursors.set(d, c.votes) }
     // A base is the state the domain's cursor stands on: one this version cannot read, or whose
     // state no longer hashes to its root, goes with its cursor (the domain is read from the start)
+    const without = (d: string): void => {
+      for (const cursors of [session.serviceCursors, session.anchorCursors, session.voteCursors]) cursors.delete(d)
+      session.store?.dropCheckpointBase(d)
+    }
     for (const [d, b] of loaded.checkpointBases) {
-      if (b !== null && b.format === LOG_CHECKPOINT_FORMAT && b.logId === session.logId && b.domain === d) {
+      if (b === null || b.format !== LOG_CHECKPOINT_FORMAT || b.logId !== session.logId || b.domain !== d) { without(d); continue }
+      let base: LogBase
+      try {
         if (d === AUTHORITY_DOMAIN) {
-          if (!b.authority) { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.voteCursors.delete(d); session.store?.dropCheckpointBase(d); continue }
-          try {
-            const registers = AuthorityRegisters.fromRecord(b.authority.registers)
-            session.ensureAuthorityView(genesis).installBase({
-              throughMs: b.throughMs,
-              entryCount: b.entryCount,
-              history: b.authority.history,
-              registers,
-              ...(b.authority.inlineBodies !== undefined ? { inlineBodies: b.authority.inlineBodies } : {}),
-              ...(Array.isArray(b.authority.programBindings) ? { programBindings: b.authority.programBindings } : {}),
-            })
-          } catch {
-            session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.voteCursors.delete(d); session.store?.dropCheckpointBase(d); continue
-          }
-        }
-        session.checkpointBases.set(d, b)
-        if (!loaded.ownBases.has(d)) { session.startChains(d, b.anchorHeads); session.startLane(d, b.sequence) }
-      }
-      else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.voteCursors.delete(d); session.store?.dropCheckpointBase(d) }
+          const { registers, history, entryCount, inlineBodies, programBindings } = b.authority!
+          session.ensureAuthorityView(genesis).installBase({
+            throughMs: b.throughMs, entryCount, history, registers: AuthorityRegisters.fromRecord(registers),
+            ...(inlineBodies !== undefined ? { inlineBodies } : {}),
+            ...(Array.isArray(programBindings) ? { programBindings } : {}),
+          })
+          base = { ...b, log: NO_LOG_ROWS }
+        } else base = { ...b, log: await session.states.log(d, b.state!) }
+      } catch { without(d); continue }
+      session.checkpointBases.set(d, base)
+      if (!loaded.ownBases.has(d)) { session.startChains(d, b.anchorHeads); session.startLane(d, base) }
     }
     for (const [d, own] of loaded.ownBases) {
-      session.startFromOwn(d, own, loaded.foldSnapshots.get(d)!.own!, session.checkpointBases.get(d))
+      // One whose state is not here any more is left again below (`ownBaseHolds`)
+      const base = { ...own, log: await session.states.log(d, own.state!).catch(() => NO_LOG_ROWS) }
+      session.startFromOwn(d, base, loaded.foldSnapshots.get(d)!.own!, session.checkpointBases.get(d))
       session.startChains(d, own.anchorHeads)
-      session.startLane(d, own.sequence)
+      session.startLane(d, base)
     }
     // Offered to peers as stored: a peer checks the claim and the bundle itself
     for (const [d, c] of loaded.peerCheckpoints) if (session.domainSpecs.has(d)) session.peerCheckpoints.set(d, c)
@@ -196,6 +201,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     session.setGroupKey(k.group, k.epoch, k.key, k.pseudonymSeed)
   }
   session.seatSecrets.restore(loaded.seatSecrets)
+  session.keys.restore(loaded.keys)
   const changed: string[] = []
   session.changeSource = 'store'
   try {

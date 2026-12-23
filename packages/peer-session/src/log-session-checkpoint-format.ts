@@ -3,7 +3,8 @@ import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { AnchorChainHead } from './log-anchors.js'
-import type { AuthorityRegistersRecord, BindRegister, GuestLimits } from './datalog-authority.js'
+import type { LogRows } from './log-rows.js'
+import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 
 /**
@@ -19,18 +20,10 @@ export interface LogCheckpointHeader {
   readonly logId: string
   readonly domain: string
   readonly throughMs: number
-  /** Facts the fold applied (those of an earlier checkpoint included). */
-  readonly entryCount: number
   /** The state's root, and where its parts are found (domain-tree.ts). Absent for the authority, whose registers stand below. */
   readonly state?: StateRef
   /** How many ids of the domain the log had withdrawn when the checkpoint was made: they are left out of it. */
   readonly withdrawn: number
-  /**
-   * The guest facts at or before `throughMs` that the guest limits counted in a window reaching
-   * past it (log-guest-quota.ts): a device starting from the checkpoint counts them with the facts
-   * after the cut.
-   */
-  readonly guestQuota?: readonly GuestQuotaCarried[]
   /**
    * Per signer of the domain's statements, where a device starting from this checkpoint starts its
    * chain (`AnchorChainHead`: the last statement at or before `throughMs`, and the listings before it
@@ -47,13 +40,15 @@ export interface LogCheckpointHeader {
   readonly settled?: readonly string[]
   /**
    * In a domain that has been on the `settled-sequence` lane: the chain position the fold stands at.
-   * `throughMs` is then the author time every fact is decided through, and the facts settled past it
-   * are named here, so a device starting from this checkpoint folds none of them again.
+   * `throughMs` is then the author time every fact is decided through; the state names the facts
+   * settled past it (log-rows.ts).
    */
   readonly sequence?: CheckpointSequence
   /** For `domain === 'authority'`: lossless `AuthorityRegisters.toRecord()` snapshot and active inline program bodies at `throughMs`. */
   readonly authority?: {
     readonly registers: AuthorityRegistersRecord
+    /** How many statements they were folded from. */
+    readonly entryCount: number
     /** Digest of the ids of the facts the registers were folded from, in order (`LogAuthorityView.historyThrough`): a reader given the history knows whether it is all of it. */
     readonly history: string
     readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
@@ -65,17 +60,6 @@ export interface LogCheckpointHeader {
      */
     readonly programBindings?: readonly BindRegister[]
   }
-}
-
-/** A counted guest fact a checkpoint carries (`LogCheckpointHeader.guestQuota`). */
-export interface GuestQuotaCarried {
-  readonly id: string
-  readonly t: number
-  readonly key: string
-  readonly account: string | null
-  readonly bytes: number
-  /** The guest limits at its time: the reader's authority may start after it. */
-  readonly limits: Required<GuestLimits>
 }
 
 /** A question every device of a page asks when it opens it (`OpenLogApplicationOptions.firstQueries`). */
@@ -91,6 +75,8 @@ export interface FirstReads {
 export interface LogCheckpointBundle {
   readonly header: LogCheckpointHeader
   readonly stateRoot: string
+  /** How many entries are in it. */
+  readonly count: number
   /** The parts of the state that the page asks for first (`askFirst`), then those on top, as many as go along (`FIRST_PARTS_BYTES`). Another choice of them costs a reader time and nothing else. */
   readonly first: readonly Uint8Array[]
   /** What the page's first queries answered to this state. It stays on this device. */
@@ -105,8 +91,10 @@ export const PROGRAMS_BYTES = 2 * 1024 * 1024
 /** So many bytes of a state go along with the checkpoint: a small one whole, and a reader of a larger one asks for what it looks at. */
 export const FIRST_PARTS_BYTES = 96 * 1024
 
-/** Where a domain's final fold starts when it booted from a checkpoint. */
+/** A checkpoint a fold may start from. */
 export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string }
+/** The one a domain's final fold starts from here, with what the log goes by there, out of its state. The authority's has none. */
+export interface LogBase extends LogCheckpointBase { readonly log: LogRows }
 
 /** The position of the bindings a checkpoint's fold stands under. */
 export function checkpointPosition(base: Pick<LogCheckpointHeader, 'throughMs' | 'sequence'>): number {

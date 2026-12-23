@@ -139,6 +139,8 @@ export interface SequenceRecord {
   readonly order: readonly string[]
   /** For each of them the authority cut of the batch that settled it. */
   readonly cuts: readonly number[]
+  /** For each of them the floor of that batch: nothing dated before it settles any more. */
+  readonly floors: readonly number[]
   readonly refused: ReadonlySet<string>
   readonly waiting: SequenceWait
   readonly conflicts: readonly SequenceConflict[]
@@ -232,6 +234,7 @@ interface Entry {
   readonly heads: Map<number, string>
   order: string[]
   readonly cuts: number[]
+  readonly floors: number[]
   settled: Set<string>
   refused: Set<string>
   conflicts: SequenceConflict[]
@@ -686,7 +689,7 @@ export class SequenceRuntime {
       for (const f of input.held) if (open(f)) { e.refused.add(f.id); e.record = null }
     }
     if (e.record === null || JSON.stringify(before) !== JSON.stringify(e.waiting)) {
-      e.record = { chain: e.chain, order: e.order.slice(), cuts: e.cuts.slice(), refused: new Set(e.refused), waiting: e.waiting, conflicts: e.conflicts, active: e.active?.binding ?? null, begun: begun(), ends: new Map(e.ends) }
+      e.record = { chain: e.chain, order: e.order.slice(), cuts: e.cuts.slice(), floors: e.floors.slice(), refused: new Set(e.refused), waiting: e.waiting, conflicts: e.conflicts, active: e.active?.binding ?? null, begun: begun(), ends: new Map(e.ends) }
     }
     return e.record
   }
@@ -707,7 +710,7 @@ export class SequenceRuntime {
     e.chain = chain
     e.bindingRef = sequenceBindingRef(binding)
     e.heads.set(chain.height, chain.head)
-    for (const id of order) { e.order.push(id); e.cuts.push(chain.authorityMs); e.settled.add(id) }
+    for (const id of order) { e.order.push(id); e.cuts.push(chain.authorityMs); e.floors.push(chain.floorMs); e.settled.add(id) }
     for (const id of refused) e.refused.add(id)
     e.record = null
     e.restored.delete(chain.height)
@@ -792,7 +795,7 @@ export async function checkSequenceHeader(check: HeaderCheck, program: SequenceP
 
 function freshEntry(base: SequenceBase): Entry {
   return {
-    base, chain: base.chain, bindingRef: base.bindingRef, certificates: new Map(), firsts: new Map(), tips: new Map(), heads: new Map(), order: [], cuts: [], settled: new Set(base.settled), refused: new Set(), conflicts: [], waiting: { kind: 'certificate' },
+    base, chain: base.chain, bindingRef: base.bindingRef, certificates: new Map(), firsts: new Map(), tips: new Map(), heads: new Map(), order: [], cuts: [], floors: [], settled: new Set(base.settled), refused: new Set(), conflicts: [], waiting: { kind: 'certificate' },
     active: null, last: null, unjudged: [], restored: new Map(), lateKey: '', ends: new Map(), record: null,
   }
 }

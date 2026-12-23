@@ -14,6 +14,7 @@
  */
 
 import { canonicalJson, sha256, verifyMLDSA65 } from 'chronolog:crypto';
+import { KEY_ID, WHOLE_KEY, idList, idOf } from './shared/key-id.mjs';
 
 const STREAM_RE = /^channel\/[a-z0-9][a-z0-9._-]{0,63}$/;
 const KEY_RE = /^(?:std|pkg|template|verifier|shell|advisory)\/[A-Za-z0-9._:/-]{1,127}$/;
@@ -200,19 +201,19 @@ function rotationBytes(log, seq, keys, threshold, at) {
   return new Uint8Array(bytes);
 }
 
-function rotate(s, p, tx, ctx) {
+function rotate(s, p, tx, ctx, author) {
   const { logId, authoritySeq, nextSigners, nextThreshold, effectiveAtMs, signatures } = p;
   const cfg = s.config;
   const invalid = { ok: false, code: 'release:invalid_rotation' };
   const chain = s.rotationChain || [];
-  if (!isAdmin(ctx, tx.author) || !cfg.maintainers.includes(tx.author) || !ctx.logId || logId !== ctx.logId ||
+  if (!isAdmin(ctx, author) || !cfg.maintainers.includes(author) || !ctx.logId || logId !== ctx.logId ||
       authoritySeq !== chain.length + 1 || !Number.isSafeInteger(effectiveAtMs) || effectiveAtMs <= (chain.at(-1)?.effectiveAtMs || 0) ||
       effectiveAtMs > tx.authorTimestampMs || !Array.isArray(nextSigners) || nextSigners.length !== cfg.maintainers.length ||
       nextThreshold !== cfg.quorumThreshold || !Array.isArray(signatures) || signatures.length < cfg.quorumThreshold ||
       signatures.length > cfg.maintainers.length) return invalid;
   for (let i = 0; i < nextSigners.length; i++) {
     const key = nextSigners[i];
-    if (typeof key !== 'string' || !/^[0-9a-f]{3904}$/.test(key) || (i > 0 && key <= nextSigners[i - 1]) ||
+    if (typeof key !== 'string' || !KEY_ID.test(key) || (i > 0 && key <= nextSigners[i - 1]) ||
         !ctx.can('administrator', key) || cfg.builders?.includes(key) || cfg.requiredStagingVerifiers.includes(key)) return invalid;
   }
   if (nextSigners.every(k => cfg.maintainers.includes(k))) return invalid;
@@ -220,10 +221,12 @@ function rotate(s, p, tx, ctx) {
   const seen = new Set();
   const votes = [];
   for (const vote of signatures) {
-    if (!vote || !cfg.maintainers.includes(vote.key) || seen.has(vote.key) || !ctx.can('administrator', vote.key) ||
+    // A vote brings its signer's whole key: that is what its signature is checked with
+    const voter = vote && typeof vote.key === 'string' && WHOLE_KEY.test(vote.key) ? idOf(vote.key) : null;
+    if (voter === null || !cfg.maintainers.includes(voter) || seen.has(voter) || !ctx.can('administrator', voter) ||
         typeof vote.signature !== 'string' || !/^[0-9a-f]{6618}$/.test(vote.signature) ||
         !verifyMLDSA65(vote.key, bytes, vote.signature)) return invalid;
-    seen.add(vote.key);
+    seen.add(voter);
     votes.push({ key: vote.key, signature: vote.signature });
   }
   const cert = { logId, authoritySeq, nextSigners, nextThreshold, effectiveAtMs, signatures: votes };
@@ -239,17 +242,18 @@ export const releaseChannel = {
     if (!p) return { ok: false, code: 'release:invalid_payload' };
     const action = KNOWN_ACTIONS.has(tx.intent) ? tx.intent : (typeof p.action === 'string' ? p.action : tx.intent);
 
-    if (action === 'rotate') return rotate(s, p, tx, ctx);
+    const { author } = tx;
+    if (action === 'rotate') return rotate(s, p, tx, ctx, author);
     if (action === 'configure') {
       if (s.config.maintainers.length) return { ok: false, code: 'release:rotation_required' };
-      if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'release:admin_required' };
+      if (!isAdmin(ctx, author)) return { ok: false, code: 'release:admin_required' };
       const cfg = {
         ...s.config,
-        ...(Array.isArray(p.maintainers) ? { maintainers: [...new Set(p.maintainers.filter(x => typeof x === 'string'))].sort() } : {}),
+        ...(Array.isArray(p.maintainers) ? { maintainers: idList(p.maintainers) } : {}),
         ...(typeof p.quorumThreshold === 'number' && Number.isSafeInteger(p.quorumThreshold) && p.quorumThreshold >= 1 ? { quorumThreshold: p.quorumThreshold } : {}),
         ...(typeof p.minBuilders === 'number' && Number.isSafeInteger(p.minBuilders) && p.minBuilders >= 1 ? { minBuilders: p.minBuilders } : {}),
-        ...(Array.isArray(p.builders) ? { builders: [...new Set(p.builders.filter(x => typeof x === 'string'))].sort() } : {}),
-        ...(Array.isArray(p.requiredStagingVerifiers) ? { requiredStagingVerifiers: [...new Set(p.requiredStagingVerifiers.filter(x => typeof x === 'string'))].sort() } : {}),
+        ...(Array.isArray(p.builders) ? { builders: idList(p.builders) } : {}),
+        ...(Array.isArray(p.requiredStagingVerifiers) ? { requiredStagingVerifiers: idList(p.requiredStagingVerifiers) } : {}),
         ...(Array.isArray(p.streams) ? { streams: [...new Set(p.streams.filter(x => typeof x === 'string' && STREAM_RE.test(x)))].sort() } : {}),
       };
       const streams = { ...s.streams };
@@ -271,18 +275,18 @@ export const releaseChannel = {
     }
 
     if (action === 'recordBuild') {
-      if (s.config.builders && !s.config.builders.includes(tx.author)) return { ok: false, code: 'release:not_a_builder' };
+      if (s.config.builders && !s.config.builders.includes(author)) return { ok: false, code: 'release:not_a_builder' };
       const artifact = s.streams['channel/staging'][p.key];
       if (['pkgRef', 'treeRoot', 'drvRef'].some(k => p[k] !== undefined && p[k] !== artifact[k])) {
         return { ok: false, code: 'release:artifact_mismatch' };
       }
-      if (!canPublish(ctx, tx.author) && !ctx.can('writer', tx.author)) return { ok: false, code: 'release:writer_required' };
+      if (!canPublish(ctx, author) && !ctx.can('writer', author)) return { ok: false, code: 'release:writer_required' };
       if (typeof p.commitSha !== 'string' || !SHA1_OR_HEX64.test(p.commitSha)) return { ok: false, code: 'release:invalid_commit' };
       if (typeof p.key !== 'string' || !KEY_RE.test(p.key)) return { ok: false, code: 'release:invalid_key' };
       if (typeof p.artifactHash !== 'string' || p.artifactHash.length < 16) return { ok: false, code: 'release:invalid_artifact_hash' };
       const commitBuilds = { ...(s.builds[p.candidateId] || {}) };
       const keyBuilds = { ...(commitBuilds[p.key] || {}) };
-      keyBuilds[tx.author] = {
+      keyBuilds[author] = {
         artifactHash: p.artifactHash,
         ...(typeof p.drvRef === 'string' ? { drvRef: p.drvRef } : {}),
         ...(typeof p.treeRoot === 'string' ? { treeRoot: p.treeRoot } : {}),
@@ -295,11 +299,11 @@ export const releaseChannel = {
     }
 
     if (action === 'recordAudit') {
-      if (!canPublish(ctx, tx.author) && !ctx.can('writer', tx.author)) return { ok: false, code: 'release:writer_required' };
+      if (!canPublish(ctx, author) && !ctx.can('writer', author)) return { ok: false, code: 'release:writer_required' };
       if (typeof p.commitSha !== 'string' || !SHA1_OR_HEX64.test(p.commitSha)) return { ok: false, code: 'release:invalid_commit' };
       if (p.verdict !== 'pass' && p.verdict !== 'fail') return { ok: false, code: 'release:invalid_verdict' };
       const commitAudits = { ...(s.audits[p.candidateId] || {}) };
-      commitAudits[tx.author] = {
+      commitAudits[author] = {
         verdict: p.verdict,
         stream: typeof p.stream === 'string' ? p.stream : 'channel/staging',
         ...(typeof p.notes === 'string' ? { notes: p.notes.slice(0, 512) } : {}),
@@ -312,7 +316,7 @@ export const releaseChannel = {
     }
 
     if (action === 'stage') {
-      if (!canPublish(ctx, tx.author)) return { ok: false, code: 'release:publisher_required' };
+      if (!canPublish(ctx, author)) return { ok: false, code: 'release:publisher_required' };
       const stream = typeof p.stream === 'string' ? p.stream : 'channel/staging';
       if (!STREAM_RE.test(stream)) return { ok: false, code: 'release:invalid_stream' };
       if (stream === 'channel/production') {
@@ -358,20 +362,20 @@ export const releaseChannel = {
     }
 
     if (action === 'approve') {
-      if (!canPublish(ctx, tx.author)) return { ok: false, code: 'release:publisher_required' };
+      if (!canPublish(ctx, author)) return { ok: false, code: 'release:publisher_required' };
       const commitSha = p.commitSha;
       const fromStream = typeof p.fromStream === 'string' ? p.fromStream : 'channel/staging';
       const toStream = typeof p.toStream === 'string' ? p.toStream : 'channel/production';
       if (typeof commitSha !== 'string' || !SHA1_OR_HEX64.test(commitSha)) return { ok: false, code: 'release:invalid_commit' };
       if (fromStream !== 'channel/staging' || toStream !== 'channel/production') return { ok: false, code: 'release:invalid_stream' };
       const maintainers = s.config.maintainers || [];
-      if (maintainers.length > 0 && !maintainers.includes(tx.author)) {
+      if (maintainers.length > 0 && !maintainers.includes(author)) {
         return { ok: false, code: 'release:not_a_maintainer' };
       }
       const approvalKey = p.candidateId;
       const nextApprovals = {
         ...s.approvals,
-        [approvalKey]: { ...(s.approvals[approvalKey] || {}), [tx.author]: tx.authorTimestampMs },
+        [approvalKey]: { ...(s.approvals[approvalKey] || {}), [author]: tx.authorTimestampMs },
       };
       let nextState = { ...s, approvals: nextApprovals };
       const promoted = maybeAutoPromote(nextState, commitSha, fromStream, toStream, tx.authorTimestampMs);
@@ -380,7 +384,7 @@ export const releaseChannel = {
     }
 
     if (action === 'publishAdvisory') {
-      if (!canPublish(ctx, tx.author)) return { ok: false, code: 'release:publisher_required' };
+      if (!canPublish(ctx, author)) return { ok: false, code: 'release:publisher_required' };
       const stream = typeof p.stream === 'string' ? p.stream : 'channel/production';
       if (!STREAM_RE.test(stream)) return { ok: false, code: 'release:invalid_stream' };
       if (typeof p.id !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(p.id)) return { ok: false, code: 'release:invalid_advisory_id' };
@@ -413,7 +417,7 @@ export const releaseChannel = {
     }
 
     if (action === 'yank') {
-      if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'release:admin_required' };
+      if (!isAdmin(ctx, author)) return { ok: false, code: 'release:admin_required' };
       const stream = typeof p.stream === 'string' ? p.stream : 'channel/production';
       const key = p.key;
       if (!STREAM_RE.test(stream) || typeof key !== 'string' || !KEY_RE.test(key)) return { ok: false, code: 'release:invalid_yank' };

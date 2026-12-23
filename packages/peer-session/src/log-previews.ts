@@ -6,6 +6,7 @@
  * agree on everything whether or not they fetched it. Folding an entry fetches nothing of it; a
  * reader fetches the one node when it shows the preview (a visible summary), and never before.
  */
+import type { PrincipalId } from '@chronolog/canonical'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { EntryStatement, LogEntry } from '@chronolog/kernel'
 
@@ -29,7 +30,7 @@ export interface PreviewAttachment {
 export interface LogPreview extends PreviewAttachment {
   readonly domain: string
   readonly factId: string
-  readonly authorHex: string
+  readonly authorHex: PrincipalId
   readonly authorTimeMs: number | null
 }
 

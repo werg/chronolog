@@ -173,10 +173,10 @@ try {
   const connect = async () => {
     const [link, peer] = await Promise.all([
       owned.peers.connect(browserKey, { signal: AbortSignal.timeout(45_000) }),
-      call<string>('connect', owner.publicKeyHex),
+      call<string>('connect', owner.id),
     ])
     assert.equal(link.peer, browserKey)
-    assert.equal(peer, owner.publicKeyHex)
+    assert.equal(peer, owner.id)
     return link
   }
   const publish = async (id: string, text: string) => {
@@ -225,9 +225,9 @@ try {
   assert.equal(await publish('browser-offline', 'browser with host stopped'), browserId)
   passed('encrypted-facts-and-retries-converge-after-host-shutdown')
 
-  await call('signal', owner.publicKeyHex)
+  await call('signal', owner.id)
   await owned.signals.send('typing', 'native live', { to: browserKey })
-  await waitFor(async () => nativeSignals.includes(browserKey) && (await current()).signals.includes(owner.publicKeyHex), 'signed peer signals')
+  await waitFor(async () => nativeSignals.includes(browserKey) && (await current()).signals.includes(owner.id), 'signed peer signals')
   assert.equal((await current()).root, converged.root)
   assert.equal(owned.session.computeStateRoot(), converged.root)
   passed('signed-live-signals-leave-application-history-unchanged')

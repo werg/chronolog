@@ -1,5 +1,5 @@
-import { bytesToHex, compareBytes, hexToBytes } from '@chronolog/canonical'
-import { authorId, entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
+import { bytesToHex, compareBytes, hexToBytes, principalIdSync, type PrincipalId } from '@chronolog/canonical'
+import { entryCopy, EntryError, entryFromPart, entryId, entryPart, entryRoot, isDigest, readRequest, sealEntries, type Entry, type EntryHead, type EntryPart, type EntryRequest } from './entry.js'
 
 /** One command of an entry (`do/n`). */
 export interface EntryCommand {
@@ -21,7 +21,7 @@ export interface LogEntry {
   readonly copy: string
   readonly head: EntryHead
   /** `head.by` in hex. */
-  readonly by: string
+  readonly by: PrincipalId
   readonly parts: readonly EntryPart[]
   /** Null only in an entry nobody signs (`enters: program`) and where its value is wrong. */
   readonly request: EntryRequest | null
@@ -96,7 +96,7 @@ function takenOf(part: EntryPart, parts: readonly EntryPart[]): NonNullable<LogE
 export function readEntry(entry: Pick<Entry, 'head' | 'seed' | 'parts'>, known?: { readonly id: Uint8Array; readonly copy: Uint8Array }): LogEntry {
   const { head, parts } = entry, id = known?.id ?? entryId(head, entryRoot(entry.seed, parts))
   const commands: EntryCommand[] = [], says: EntryStatement[] = [], notes: EntryStatement[] = []
-  const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by), parts, request: readRequest(parts) }
+  const base = { id: bytesToHex(id), copy: bytesToHex(known?.copy ?? entryCopy(id, null)), head, by: bytesToHex(head.by) as PrincipalId, parts, request: readRequest(parts) }
   const nothing = { commands: [], says: [], notes: [], expects: [], content: [], along: [], family: null, takes: null }
   let expects: EntryExpectation[] = [], content: string[] = [], along: Uint8Array[] = [], family: string | null = null, takes: LogEntry['takes'] = null
   if (base.request === null) return { ...base, ...nothing, wrong: 'request' }
@@ -158,7 +158,7 @@ export function draftParts(draft: EntryDraft): EntryPart[] {
 
 /** `drafts` as entries in clear by one author, under one signature. */
 export function signDrafts(author: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, drafts: readonly (EntryDraft & Omit<EntryHead, 'by'>)[]): Entry[] {
-  const by = authorId('ml-dsa-65', author.publicKey)
+  const by = principalIdSync(author.publicKey)
   const open = drafts.map(({ log, domain, at, ...draft }) => ({ head: { log, domain, by, at }, seed: random(), parts: draftParts(draft) }))
   const seals = sealEntries(open.map(e => entryId(e.head, entryRoot(e.seed, e.parts))), author.signingSeed)
   return open.map((e, i) => ({ ...e, seal: seals[i]! }))

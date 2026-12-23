@@ -8,7 +8,7 @@
  * Its members are single keys: a member's new device is in no circle until a keeper adds it, or a
  * device of the same person that is in it.
  */
-import { principalIdOfKeyHex } from '@chronolog/canonical'
+import { principalOf } from '@chronolog/canonical'
 import { isCircle } from '@chronolog/protocol/primitives'
 
 /** Members of one circle, devices and codes counted singly: each gets a box with every new key. */
@@ -38,19 +38,6 @@ export interface CircleAssertion {
 
 /** The id of the circle that the key with principal id `starter` starts with `random` (16 bytes in hex). */
 export const circleId = (starter: string, random: string): string => `circle:${starter}:${random}`
-
-const ID = /^[0-9a-f]{64}$/u
-const inOrder = (ids: readonly string[]): boolean => ids.every((id, i) => ID.test(id) && (i === 0 || ids[i - 1]! < id))
-
-export const circleTuple = (a: CircleAssertion): string[] => [a.circle, a.keepers.join(), a.members.join(), a.gone.join()]
-/** The assertion a tuple holds, in its one form, or null. */
-export function circleOfTuple(t: readonly unknown[]): CircleAssertion | null {
-  if (t.length !== 4 || !t.every(v => typeof v === 'string' && v.length <= 65 * CIRCLE_MAX_MEMBERS) || !isCircle(t[0] as string)) return null
-  const [keepers, members, gone] = (t.slice(1) as string[]).map(list => (list === '' ? [] : list.split(','))) as [string[], string[], string[]]
-  const all = [...keepers, ...members, ...gone]
-  if (all.length === 0 || new Set(all).size < all.length || ![keepers, members, gone].every(inOrder)) return null
-  return { relation: 'circle', circle: t[0] as string, keepers, members, gone }
-}
 
 export interface CircleRefusal { readonly code: 'AUTHORITY_MALFORMED' | 'AUTHORITY_UNAUTHORIZED'; readonly reason: string }
 
@@ -113,7 +100,7 @@ export function settleCircles(before: Circles, after: Circles, reads: (id: strin
 }
 
 /** Whether the key is in the circle. */
-export const inCircle = (registers: { readonly circles: Circles }, circle: string, keyHex: string): boolean => registers.circles.get(circle)?.has(principalIdOfKeyHex(keyHex)) === true
+export const inCircle = (registers: { readonly circles: Circles }, circle: string, keyOrId: string): boolean => registers.circles.get(circle)?.has(principalOf(keyOrId)) === true
 
 /** A circle as the page's members see it: who is in it, by their keys (`LogApplicationSession.circles`). */
 export interface LogCircle {

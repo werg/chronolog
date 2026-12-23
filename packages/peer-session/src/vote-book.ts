@@ -1,16 +1,25 @@
 /**
  * The votes one replica holds about one domain, chained per voter (docs/FINALITY.md).
  *
- * A vote is an entry of the domain's votes domain: "I hold these entries, I have now listed all I ever
- * will that are dated up to `closed`, and my vote before this one is `after`". Whoever passes an entry
+ * A vote is an entry of the domain's votes domain (docs/ENTRY_FORMAT.md §11): "I hold these copies, I have now listed
+ * all I ever will that are dated up to `closed`, and my vote before this one is `after`". Whoever passes an entry
  * in has checked its id, and says whether its signature was right. An id covers all its vote says, so a
  * signature stands for every vote before it as well: a voter's history needs only its last one checked.
  *
  * A voter has one history, and its dates go up: two votes after the same one, or one dated no later
  * than the one it follows, prove that it lied, and from there on nothing it says counts. When a voter
  * closes a time is its own business: here only what it signed counts, and no clock.
+ *
+ * A history goes on over all steps of the log (`under`), and means the same under each. Only what a vote
+ * answers goes by its step: here the roots, which stand beside the history and need none of it
+ * (`latestRoot`). First words on places and steps of an agreement are for `VoteAgreements`.
  */
-import { firstFrom, type Listing, type VoteEvidence, type Votes } from './vote-decision.js'
+import { bytesToHex, compareBytes, NO_STEP, sameStep, type StepName } from '@chronolog/canonical'
+import { readVote, readVoteRoot, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { firstFrom, says, type HeldCopy, type Listing, type VoteEvidence, type Votes } from './vote-decision.js'
+
+/** A domain's root as a voter signed it, by the date `through` and under the authority as of `authority`. With `through` null it is an early one, over what its chain lists up to there: that takes the chain, so it stays with the vote. */
+export interface VotedRoot { readonly through: number | null; readonly authority: number | null; readonly root: string }
 
 /** What a votes entry says, read from its parts. */
 export interface Vote {
@@ -22,12 +31,30 @@ export interface Vote {
   readonly after: string | null
   /** The voter's clock, later than in the vote before. */
   readonly atMs: number
-  /** Entries it lists for the first time, ascending by id, each with the author time the entry shows (null: hidden). */
+  /** The log's last step as the voter knew it. A later vote can name an earlier one: that is no lie. */
+  readonly under: StepName
+  /** Copies it lists for the first time, ascending. */
   readonly lists: readonly Listing[]
   /** Other votes, ascending by id, whose `lists` it takes over: it holds all they list. Not what they take over themselves. */
   readonly also: readonly string[]
   /** Through which author time it has listed all it ever will; null when it says nothing about that. The highest one in a chain so far counts. */
   readonly closed: number | null
+  readonly root: VotedRoot | null
+}
+
+/**
+ * What an entry of `votes/<domain>` says to a book. One with a wrong part says nothing and keeps its
+ * place in the chain, but a root with a cut in it counts: its signer did sign that. Null for an entry
+ * that can stand in no chain of votes.
+ */
+export function voteOf({ id, head, parts }: { readonly id: Uint8Array; readonly head: EntryHead; readonly parts: readonly EntryPart[] }): Vote | null {
+  if (head.at === null) return null
+  const said = readVote(head, parts), alone = said === null ? readVoteRoot(parts) : null, root = said?.root ?? alone?.root ?? null, after = parts.find(p => p[0] === 'after')?.[1]
+  return {
+    id: bytesToHex(id), by: bytesToHex(head.by), after: after instanceof Uint8Array ? bytesToHex(after) : null, atMs: head.at, under: said?.under ?? alone?.under ?? NO_STEP,
+    lists: [...said?.list ?? []].sort((a, b) => compareBytes(a.copy, b.copy)).map(l => [bytesToHex(l.copy), l.at] as const),
+    also: (said?.also ?? []).map(bytesToHex), closed: said?.closed ?? null, root: root === null ? null : { ...root, root: bytesToHex(root.root) },
+  }
 }
 
 /** Two votes of one voter that no honest one signs both: they follow the same vote, or `b` follows `a` and is dated no later. */
@@ -63,6 +90,8 @@ export interface VoteHead {
  * everybody go through them.
  */
 export const MAX_LISTED = 4096
+/** The most roots kept of one signer. Past it the one with the earliest cut goes. */
+export const MAX_ROOTS = 4096
 /** The most votes held of one voter whose vote before is missing. */
 export const MAX_WAITING_VOTES = 4096
 /** The most votes kept that nobody's signature stands for yet. Past it the oldest goes, and is taken again when it comes with a signature. */
@@ -83,7 +112,8 @@ const validLists = (lists: unknown, limit = Number.POSITIVE_INFINITY): boolean =
 /** Whether an entry's parts make a vote (its id and signature are the entry's own business). */
 export function validVote(v: Vote): boolean {
   const id = (x: unknown) => typeof x === 'string' && ID.test(x)
-  return id(v.id) && id(v.by) && (v.after === null || id(v.after)) && v.after !== v.id && time(v.atMs) && v.atMs < 1e15 && (v.closed === null || time(v.closed)) && validLists(v.lists)
+  const root = (r: VotedRoot | null) => r === null || (typeof r === 'object' && id(r.root) && (r.authority === null ? r.through === null : time(r.authority)) && (r.through === null || time(r.through)))
+  return id(v.id) && id(v.by) && (v.after === null || id(v.after)) && v.after !== v.id && time(v.atMs) && v.atMs < 1e15 && time(v.under?.number) && id(v.under.hash) && (v.closed === null || time(v.closed)) && root(v.root) && validLists(v.lists)
     && Array.isArray(v.also) && v.also.every((x, i) => id(x) && x !== v.id && (i === 0 || v.also[i - 1]! < x))
 }
 
@@ -108,6 +138,21 @@ interface Chain {
   forkedAt: number | null
 }
 
+/** Two votes, by their ids, of one signer that give one cut two roots under the same step: no honest one signs both. */
+export interface TwoRoots { readonly by: string; readonly a: string; readonly b: string }
+/** Somebody whose roots count, with its weight there and when that right ends, if it does: from then on neither its votes nor a cut counts. */
+export interface RootSigner { readonly weight: number; readonly untilMs?: number }
+/** The root that enough signers gave a domain. */
+export interface AgreedRoot {
+  readonly through: number
+  readonly authority: number
+  readonly root: string
+  /** The fewest votes that show it to anybody, ascending by id: of the heaviest signers who gave it. One that isn't signed itself takes a later signed one of the same signer along. */
+  readonly votes: readonly string[]
+}
+/** What a signer gave the cut `through` under one step and one state of the authority. */
+interface CutRoot { readonly under: StepName; readonly through: number; readonly authority: number; readonly root: string; vote: string; atMs: number; two: boolean }
+
 /** `unsigned`: it counts for nothing until a signed vote of the same voter follows it. */
 export type VoteAdded = 'added' | 'known' | 'waiting' | 'fork' | 'invalid' | 'unsigned'
 
@@ -124,6 +169,9 @@ export class VoteBook implements Votes {
   readonly #unsigned = new Map<string, Vote>()
   /** Votes held that stand in no chain: from before a head. They go once nothing needs them (`settle`). */
   readonly #loose = new Set<string>()
+  /** The roots with a cut of each signer, by step, cut and authority. A lie in its history takes none of them away. */
+  readonly #roots = new Map<string, Map<string, CutRoot>>()
+  readonly #twoRoots: TwoRoots[] = []
   /** Called with each vote linked and each fork found, for a verifier that is fed as they come. */
   readonly #onEvidence: ((e: VoteEvidence) => void) | undefined
   #version = 0
@@ -137,6 +185,8 @@ export class VoteBook implements Votes {
   /** For each voter that lied, the proof that ends its history. */
   get forks(): readonly VoteFork[] { return [...new Map(this.#forks.map(f => [f.by, f])).values()] }
   voters(): string[] { return [...this.#chains.keys()] }
+  /** For each signer that gave one cut two roots, the first proof of it found here. */
+  get twoRoots(): readonly TwoRoots[] { return this.#twoRoots }
 
   /**
    * Take a vote whose id was checked, in whatever order they come. `signed`: its signature was right.
@@ -193,6 +243,7 @@ export class VoteBook implements Votes {
   #add(v: Vote, proof: boolean): VoteAdded {
     if (this.#votes.has(v.id)) return 'known'
     this.#votes.set(v.id, v)
+    this.#takeRoot(v)
     for (const id of v.also) if (!this.#votes.has(id)) this.#naming.set(id, [...this.#naming.get(id) ?? [], v])
     const c = this.#chain(v.by), added = c.places.has(v.id) ? 'known' : this.#place(c, v, proof)
     if (added === 'known') this.#loose.add(v.id)
@@ -207,6 +258,48 @@ export class VoteBook implements Votes {
       this.#release(theirs, w)
     }
     return added
+  }
+
+  /** A root with a cut says by itself all there is to say, so it counts at once, whatever is missing before its vote. */
+  #takeRoot(v: Vote): void {
+    const r = v.root
+    if (r === null || r.through === null || r.authority === null) return
+    const key = `${v.under.number}/${v.under.hash}/${r.through}/${r.authority}`, roots = this.#roots.get(v.by) ?? new Map<string, CutRoot>(), held = roots.get(key)
+    if (held === undefined) {
+      this.#roots.set(v.by, roots.set(key, { under: v.under, through: r.through, authority: r.authority, root: r.root, vote: v.id, atMs: v.atMs, two: false }))
+      if (roots.size > MAX_ROOTS) roots.delete([...roots].reduce((a, b) => (b[1].through < a[1].through ? b : a))[0])
+    } else if (!held.two && held.root !== r.root) {
+      held.two = true
+      if (!this.#twoRoots.some(t => t.by === v.by)) this.#twoRoots.push({ by: v.by, a: held.vote, b: v.id })
+    } else if (!held.two && v.atMs < held.atMs) [held.vote, held.atMs] = [v.id, v.atMs]
+    else return
+    this.#version++
+  }
+
+  /**
+   * The latest cut whose root signers weighing `enough` agree on, under the step `under`. Who signs, with
+   * what weight, and how much is enough is in that step (docs/ENTRY_FORMAT.md §11). Of a signer that gave
+   * one cut two roots, neither counts there. An early root never does. It doesn't get old: with a signer away it stays the latest.
+   */
+  latestRoot({ under, signers, enough }: { readonly under: StepName; readonly signers: ReadonlyMap<string, RootSigner>; readonly enough: number }): AgreedRoot | null {
+    const given = new Map<string, { readonly at: CutRoot; readonly votes: { readonly id: string; readonly weight: number }[] }>()
+    for (const [by, { weight, untilMs = Number.POSITIVE_INFINITY }] of signers) for (const at of this.#roots.get(by)?.values() ?? []) {
+      if (at.two || !sameStep(at.under, under) || Math.max(at.atMs, at.through) >= untilMs) continue
+      const key = `${at.through}/${at.authority}/${at.root}`, one = given.get(key) ?? { at, votes: [] }
+      one.votes.push({ id: at.vote, weight })
+      given.set(key, one)
+    }
+    const [last] = [...given.values()].filter(g => g.votes.reduce((sum, v) => sum + v.weight, 0) >= enough).sort((a, b) => b.at.through - a.at.through || b.at.authority - a.at.authority || (a.at.root < b.at.root ? -1 : 1))
+    if (last === undefined) return null
+    const votes: string[] = []
+    let left = enough
+    for (const { id, weight } of last.votes.sort((a, b) => b.weight - a.weight || (a.id < b.id ? -1 : 1))) { if (left <= 0) break; votes.push(id); left -= weight }
+    return { through: last.at.through, authority: last.at.authority, root: last.at.root, votes: votes.sort() }
+  }
+
+  /** Forget the roots of cuts before `throughMs`, once this device goes by one there. */
+  forgetRoots(throughMs: number): void {
+    for (const roots of this.#roots.values()) for (const [key, { through }] of roots) if (through < throughMs) roots.delete(key)
   }
 
   /** Find `v` its place in `c`, or have it wait for one. */
@@ -286,7 +379,7 @@ export class VoteBook implements Votes {
     if (old !== undefined && old.forkedAt !== null && (old.places.get(head.id) ?? old.forkedAt) >= old.forkedAt) return false
     const c = chain(head.atMs)
     this.#chains.set(head.by, c)
-    this.#link(c, { id: head.id, by: head.by, after: null, atMs: head.atMs, closed: head.closed, lists: head.carried, also: [] })
+    this.#link(c, { id: head.id, by: head.by, after: null, atMs: head.atMs, under: NO_STEP, closed: head.closed, root: null, lists: head.carried, also: [] })
     for (const v of old === undefined ? [] : [...old.votes, ...old.pending === null ? [] : [old.pending], ...[...old.waiting.values()].flat()]) {
       // The head an earlier checkpoint named is no vote held here
       if (this.#votes.get(v.id) === v && (c.places.has(v.id) || this.#place(c, v) === 'known')) this.#loose.add(v.id)
@@ -335,30 +428,32 @@ export class VoteBook implements Votes {
 
   /**
    * What the votes `ids` say, each with its voter's votes before it, and nothing else. It is the same
-   * for everybody, also when a voter has lied since, or here. `missing`: one of these votes is not held.
+   * for everybody, also when a voter has lied since, or here. `missing`: these votes are not held, as far as can be told.
    * `invalid`: two are of one voter, or one breaks the rules by itself.
    */
-  asOf(ids: readonly string[]): VoteBook | 'missing' | 'invalid' {
-    const book = new VoteBook()
-    for (const id of ids) {
+  asOf(ids: readonly string[]): VoteBook | { readonly missing: readonly string[] } | 'invalid' {
+    const book = new VoteBook(), voters = new Set<string>(), missing = new Set<string>()
+    each: for (const id of ids) {
       const v = this.#votes.get(id)
-      if (v === undefined) return 'missing'
-      if (book.#chains.has(v.by)) return 'invalid'
+      if (v === undefined) { missing.add(id); continue }
+      if (voters.has(v.by)) return 'invalid'
+      voters.add(v.by)
       const c = this.#chain(v.by), place = c.places.get(id), run: Vote[] = []
       if (place !== undefined) { book.#chains.set(v.by, { ...c, forkedAt: place + 1 }); continue }
       // Of a second history: what it has in common with the one here, and then its own
       let before: Vote = v
       for (;;) {
-        if (!this.#complete(before)) return 'missing'
+        for (const other of before.also) if (!this.#votes.has(other)) missing.add(other)
         run.push(before)
         if (before.after === null || c.places.has(before.after)) break
         const next = this.#votes.get(before.after)
-        if (next === undefined) return 'missing'
+        if (next === undefined) { missing.add(before.after); continue each }
         if (next.by !== v.by || next.atMs >= before.atMs) return 'invalid'
         before = next
       }
       const shared = before.after === null ? 0 : c.places.get(before.after)! + 1
       if (shared > 0 && c.votes[shared - 1]!.atMs >= before.atMs) return 'invalid'
+      if (missing.size > 0) continue
       const other = chain(null)
       for (const [n, w] of c.votes.slice(0, shared).entries()) {
         other.votes.push(w)
@@ -369,26 +464,17 @@ export class VoteBook implements Votes {
       for (const w of run.reverse()) this.#append(other, w)
       book.#chains.set(v.by, other)
     }
-    return book
+    return missing.size > 0 ? { missing: [...missing] } : book
   }
 
-  /** Whether `by` listed any of `aliases`. */
-  listedBy(by: string, aliases: readonly string[]): boolean {
+  listedBy(by: string, id: string): boolean {
     const u = this.#of(by)
-    return u !== null && aliases.some(id => (u.c.listed.get(id)?.place ?? u.n) < u.n)
+    return u !== null && (u.c.listed.get(id)?.place ?? u.n) < u.n
   }
 
-  vote(by: string, aliases: readonly string[], t: number): 'accept' | 'veto' | null {
+  vote(by: string, id: string, t: number): 'accept' | 'veto' | null {
     const u = this.#of(by)
-    if (u === null) return null
-    let listed = Number.POSITIVE_INFINITY
-    for (const id of aliases) {
-      const at = u.c.listed.get(id)
-      if (at !== undefined && at.place < u.n && (at.t === null || at.t === t)) listed = Math.min(listed, at.place)
-    }
-    const last = firstFrom(u.c.closed, u.n, t)
-    if (last === null) return listed < Number.POSITIVE_INFINITY ? 'accept' : null
-    return listed <= last ? 'accept' : 'veto'
+    return u === null ? null : says(u.c, u.n, id, t)
   }
 
   vetoesThrough(by: string, id: string): number {
@@ -477,12 +563,12 @@ export const MAX_SETTLED_TAIL = 4096
 
 /**
  * The ids of facts at or before a checkpoint's cut that a voter named in `heads` may still list after
- * it, every alias of each: those past what it had closed that it had not listed. A reader that starts
+ * it: those past what it had closed that it had not listed. A reader that starts
  * from the checkpoint holds none of these facts, and such a listing would hold its cut where a
  * replica holding the fact passes it, so it takes these ids as decided. `placed` are the facts the
  * checkpoint settles whose listings hide their time. Null when there are more than `MAX_SETTLED_TAIL`.
  */
-export function settledVotesAt(book: VoteBook, heads: readonly VoteHead[], placed: Iterable<{ readonly aliases: readonly string[]; readonly t: number }>): string[] | null {
+export function settledVotesAt(book: VoteBook, heads: readonly VoteHead[], placed: Iterable<HeldCopy>): string[] | null {
   const chains = new Map(book.histories().map(c => [c.by, c]))
   const named = heads.map(h => {
     const c = chains.get(h.by), at = c?.votes.findIndex(v => v.id === h.id) ?? -1
@@ -490,8 +576,8 @@ export function settledVotesAt(book: VoteBook, heads: readonly VoteHead[], place
   })
   const out = new Set<string>()
   for (const f of placed) {
-    if (!named.some(n => f.t > n.from && !f.aliases.some(a => n.listed.has(a)))) continue
-    for (const a of f.aliases) out.add(a)
+    if (!named.some(n => f.t > n.from && !n.listed.has(f.id))) continue
+    out.add(f.id)
     if (out.size > MAX_SETTLED_TAIL) return null
   }
   return [...out].sort()

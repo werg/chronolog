@@ -1,12 +1,12 @@
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { decodeKernelCbor, encodeKernelCbor, signFact, type DomainProgram, computeFactId } from '@chronolog/kernel'
-import { bytesToHex, perfCounters, utf8 } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, type PrincipalId, utf8 } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
+import { signLogSignalFrame } from './log-signal-frame.js'
 import { notaryPolicy } from './log-anchors.js'
-import { signalKeyId, signalRecipientDigest, signLogSignalFrame } from './log-signal-frame.js'
 import { admitAs, createAuthorityFact } from './datalog-authority.js'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { decodeRecord, encodeRecord, LogStoreKeys } from './log-session-storage.js'
@@ -120,9 +120,9 @@ describe('hosted log service', () => {
     const genesis = await createLog(client, { creator: owner })
     const session = new LogSession({ logId: genesis.logId, identity: owner, host: client, domains: genesis.domains })
     await session.bootFromHost()
-    const first = createLogIdentity().publicKeyHex
+    const first = createLogIdentity().id
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: first, role: 'writer' })
-    const second = createLogIdentity().publicKeyHex
+    const second = createLogIdentity().id
     transport.requests.length = 0
     expect(await session.submitAuthority(admitAs(second, 'reader'))).toMatchObject({ ok: true })
     expect(transport.requests).toEqual(['/log/submitAuthorityFact'])
@@ -206,7 +206,7 @@ describe('hosted log service', () => {
     const first = openLogServiceHost({ identity, store })
     const owner = createLogIdentity(), corrupted = createLogIdentity(), intact = createLogIdentity()
     const { logId } = await createLog(first, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
-    await admitPrincipal(first, logId, { admitter: owner, principalHex: corrupted.publicKeyHex, role: 'writer' })
+    await admitPrincipal(first, logId, { admitter: owner, principalHex: corrupted.id, role: 'writer' })
     // The admission's record is altered in storage (one signature byte): it no longer hashes to its id
     const prefix = `${LogStoreKeys.domain(logId, 'authority')}/e/`
     const records: { key: string, value: Uint8Array }[] = []
@@ -218,7 +218,7 @@ describe('hosted log service', () => {
     // A service opened over the store folds the stored facts (a running one extends the fold it
     // holds for a fact at the tip, so it reads none of them back)
     const host = openLogServiceHost({ identity, store })
-    await admitPrincipal(host, logId, { admitter: owner, principalHex: intact.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, logId, { admitter: owner, principalHex: intact.id, role: 'writer' })
     const write = (author: LogPrincipalIdentity) => host.submitEntries(logId, { domain: 'feed', items: [{ publicFact: signFact(
       { v: 1, author: author.publicKey, authorTime: Date.now(), target: { kind: 'log', logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: {} }] },
       author.signingSeed,
@@ -430,7 +430,7 @@ describe('hosted log service', () => {
         group,
         epoch: 1,
         epochKey: key,
-        recipientPublicKeyHex: who.publicKeyHex,
+        recipientHex: who.id,
         recipientWrapPublicKey: who.wrapPublicKey,
         pseudonymSeed,
       })
@@ -444,7 +444,7 @@ describe('hosted log service', () => {
     })
     await admitPrincipal(client, genesis.logId, {
       admitter: owner,
-      principalHex: member.publicKeyHex,
+      principalHex: member.id,
       role: 'writer',
       lockboxes: [await box(genesis.logId, member, memberPseudonym.seed)],
     })
@@ -610,7 +610,7 @@ describe('hosted log service', () => {
     // The lockbox names an epoch the creator's facts do not start: the log is not opened at all
     const stray = await sealGroupLockbox({
       logId: '0'.repeat(64), group, epoch: 2, epochKey: generateEpochKey(),
-      recipientPublicKeyHex: owner.publicKeyHex, recipientWrapPublicKey: owner.wrapPublicKey,
+      recipientHex: owner.id, recipientWrapPublicKey: owner.wrapPublicKey,
     })
     await expect(
       createLog(host, { creator: owner, initialGroups: [groupEpoch(group, generateEpochKey())], initialLockboxes: [stray] }),
@@ -664,10 +664,10 @@ describe('hosted log service', () => {
       await host.pullAfter(logId, 'authority', '', { reader: signPull() })
       await host.reconcileUnsequenced(logId, 'authority', { v: 1, ranges: [] }, { reader: signPull() })
       await host.getEntriesByFactIds(logId, 'authority', [], { reader: signPull() })
-      const box = { group: 'team', epoch: 1, recipientHex: owner.publicKeyHex }
+      const box = { group: 'team', epoch: 1, recipientHex: owner.id }
       await host.fetchLockbox(logId, box.group, box.epoch, box.recipientHex, { reader: signHostRequest({ ...signed, action: 'fetch_lockbox', body: box }) })
       await host.lockboxPresence(logId, signHostRequest({ ...signed, action: 'lockbox_presence', body: { epochs: [] } }))
-      await host.listLockboxes(logId, signHostRequest({ ...signed, action: 'list_lockboxes', body: { recipientHex: owner.publicKeyHex } }))
+      await host.listLockboxes(logId, signHostRequest({ ...signed, action: 'list_lockboxes', body: { recipientHex: owner.id } }))
       expect(writes).toBe(0)
       expect(keys.slice(readStart).filter(k => k.startsWith('nonce'))).toEqual([])
       expect(await host.deleteLog(signHostRequest({ ...signed, action: 'delete_log', body: {} }))).toMatchObject({ deletedNodes: 1 })
@@ -825,7 +825,7 @@ describe('hosted log service', () => {
       const { logId } = await createLog(host, { creator: owner })
       const renewed = signHostRequest({ action: 'put_content', logId, signer: owner, issuedAtMs: now, body: { nodes: [], roots: [] } })
       // Its previous, already-expired use lies beyond the first GC page.
-      const key = `request:${logId}:${owner.publicKeyHex}:${renewed.nonce}`
+      const key = `request:${logId}:${owner.id}:${renewed.nonce}`
       await store.put(LogStoreKeys.nonce(key), encodeRecord(now - 1))
       await store.put(LogStoreKeys.nonceExpiry(now - 1, key), encodeRecord(1))
       for (let i = 0; i < 80; i++) await store.put(LogStoreKeys.nonceExpiry(1, `test${i}`), encodeRecord(1))
@@ -946,9 +946,9 @@ describe('hosted log service', () => {
     const frame = (signer = owner) => {
       const issuedAtMs = Date.now()
       return signLogSignalFrame(signer.signingSeed, {
-        logId, author: signer.publicKeyHex, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+        logId, author: signer.id, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
         topic: 'presence', to: null, body: { kind: 'clear', text: '"here"' },
-      }).bytes
+      }, signer === owner ? undefined : signer.publicKeyHex).bytes
     }
     const served = signalService(host)
     // A frame waits for a stream at most `timeoutMs` (here 300 ms) before it fails
@@ -986,7 +986,7 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), member = createLogIdentity()
     const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: member.id, role: 'reader' })
     const forA = signalService(host), forB = signalService(host)
     const open = (identity: LogPrincipalIdentity, served: ReturnType<typeof signalService>) => LogApplicationSession.open({
       genesis, identity, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -999,7 +999,7 @@ describe('hosted log service', () => {
       const signalRequests = () => [...forA.requests, ...forB.requests].filter(path => /Signal/u.test(path))
       a.presence.start()
       b.presence.start()
-      await vi.waitFor(() => expect(b.presence.get(owner.publicKeyHex)?.online).toBe(true), { timeout: 5_000 })
+      await vi.waitFor(() => expect(b.presence.get(owner.id)?.online).toBe(true), { timeout: 5_000 })
       // b's socket drops: it opens another within the first retry (250 ms, a quarter more at most)
       const before = forB.sockets.length
       const droppedAt = Date.now()
@@ -1008,7 +1008,7 @@ describe('hosted log service', () => {
       expect(Date.now() - droppedAt).toBeLessThan(1_000)
       // a's presence reaches b on the new stream
       await a.presence.set({ name: 'ada' })
-      await vi.waitFor(() => expect(b.presence.get(owner.publicKeyHex)?.state).toEqual({ name: 'ada' }), { timeout: 5_000 })
+      await vi.waitFor(() => expect(b.presence.get(owner.id)?.state).toEqual({ name: 'ada' }), { timeout: 5_000 })
       expect(signalRequests()).toEqual([])
     } finally {
       await a.close()
@@ -1070,17 +1070,17 @@ describe('hosted log service', () => {
     const send = (signer: LogPrincipalIdentity, text: string) => {
       const issuedAtMs = Date.now()
       return signLogSignalFrame(signer.signingSeed, {
-        logId, author: signer.publicKeyHex, session: 'cd'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+        logId, author: signer.id, session: 'cd'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
         topic: 'presence', to: null, body: { kind: 'clear', text: JSON.stringify(text) },
-      }).bytes
+      }, signer === guest ? guest.publicKeyHex : undefined).bytes
     }
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
     const hello = send(owner, 'hello')
     await host.relaySignalFrame(logId, hello, null)
     await expect(host.relaySignalFrame(logId, send(guest, 'here'), null)).resolves.toMatchObject({ seq: 2 })
-    const signals = [{ from: signalKeyId(owner.publicKeyHex), payload: { f: hello } }]
-    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.publicKeyHex, signerId: signalKeyId(guest.publicKeyHex), cursor: 2, signals })
-    expect(await host.service.canReadLog(logId, guest.publicKeyHex)).toBe(true)
+    const signals = [{ from: owner.id, payload: { f: hello } }]
+    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.id, cursor: 2, signals })
+    expect(await host.service.canReadLog(logId, guest.id)).toBe(true)
   })
 
   it('relays a signed signal frame on the frame\'s own signature, and refuses a forged, misaddressed, replayed or outsider\'s frame', async () => {
@@ -1090,42 +1090,43 @@ describe('hosted log service', () => {
     const outsider = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner, initialAuthority: admitAs(member.publicKeyHex, 'reader') })
     let seq = 0
-    const frame = (signer: LogPrincipalIdentity, to: string | null, signedLogId = logId) => {
+    const frame = (signer: LogPrincipalIdentity, to: PrincipalId | null, signedLogId = logId, withKey?: LogPrincipalIdentity['publicKeyHex']) => {
       const issuedAtMs = Date.now()
       return signLogSignalFrame(signer.signingSeed, {
-        logId: signedLogId, author: signer.publicKeyHex, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
-        topic: 'chat', to: to === null ? null : signalRecipientDigest(to), body: { kind: 'clear', text: '"hi"' },
-      }).bytes
+        logId: signedLogId, author: signer.id, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+        topic: 'chat', to, body: { kind: 'clear', text: '"hi"' },
+      }, withKey).bytes
     }
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer: member, issuedAtMs: Date.now(), body: {} })
     // Addressed to the member: relayed to it, as the frame itself
-    const addressed = frame(owner, member.publicKeyHex)
-    await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).resolves.toMatchObject({ seq: 1 })
-    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [{ from: signalKeyId(owner.publicKeyHex), to: signalKeyId(member.publicKeyHex), topic: 'chat', payload: { f: addressed } }] })
+    const addressed = frame(owner, member.id)
+    await expect(host.relaySignalFrame(logId, addressed, member.id)).resolves.toMatchObject({ seq: 1 })
+    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [{ from: owner.id, to: member.id, topic: 'chat', payload: { f: addressed } }] })
     // The same frame again is a replay
-    await expect(host.relaySignalFrame(logId, addressed, member.publicKeyHex)).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
+    await expect(host.relaySignalFrame(logId, addressed, member.id)).rejects.toThrow('SIGNAL_REQUEST_REPLAYED')
     // Handed to another recipient than the one it names
-    await expect(host.relaySignalFrame(logId, frame(owner, member.publicKeyHex), owner.publicKeyHex)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
-    await expect(host.relaySignalFrame(logId, frame(owner, member.publicKeyHex), null)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
+    await expect(host.relaySignalFrame(logId, frame(owner, member.id), owner.id)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
+    await expect(host.relaySignalFrame(logId, frame(owner, member.id), null)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
     // A group frame may go to any one member
-    await expect(host.relaySignalFrame(logId, frame(owner, null), member.publicKeyHex)).resolves.toMatchObject({ seq: 2 })
+    await expect(host.relaySignalFrame(logId, frame(owner, null), member.id)).resolves.toMatchObject({ seq: 2 })
     // A forged signature, a frame of another log, and an outsider's frame
     const forged = frame(owner, null)
     forged[forged.length - 10]! ^= 1
     await expect(host.relaySignalFrame(logId, forged, null)).rejects.toThrow('SIGNAL_REQUEST_INVALID')
     await expect(host.relaySignalFrame(logId, frame(owner, null, 'f'.repeat(64)), null)).rejects.toThrow('SIGNAL_REQUEST_INVALID')
-    await expect(host.relaySignalFrame(logId, frame(outsider, null), null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-    // A recipient the log's authority lists goes by key id, resolved by the relay
-    const byId = frame(owner, member.publicKeyHex)
-    await expect(host.relaySignalFrame(logId, byId, signalKeyId(member.publicKeyHex))).resolves.toMatchObject({ seq: 3 })
-    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [{ payload: { f: addressed } }, { seq: 2 }, { to: signalKeyId(member.publicKeyHex), payload: { f: byId } }] })
-    // An id the authority does not list, and a listed id of another than the frame names
-    await expect(host.relaySignalFrame(logId, frame(owner, outsider.publicKeyHex), signalKeyId(outsider.publicKeyHex))).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
-    await expect(host.relaySignalFrame(logId, frame(owner, member.publicKeyHex), signalKeyId(owner.publicKeyHex))).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
-    // A group frame handed to an unlisted id is refused, never widened to every reader
-    await expect(host.relaySignalFrame(logId, frame(owner, null), signalKeyId(outsider.publicKeyHex))).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
-    // An unlisted recipient still goes by its whole key
-    await expect(host.relaySignalFrame(logId, frame(owner, outsider.publicKeyHex), outsider.publicKeyHex)).resolves.toMatchObject({ seq: 4 })
+    await expect(host.relaySignalFrame(logId, frame(outsider, null), null)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
+    await expect(host.relaySignalFrame(logId, frame(outsider, null, logId, outsider.publicKeyHex), null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    // Another one to the member
+    const again = frame(owner, member.id)
+    await expect(host.relaySignalFrame(logId, again, member.id)).resolves.toMatchObject({ seq: 3 })
+    await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signals: [{ payload: { f: addressed } }, { seq: 2 }, { to: member.id, payload: { f: again } }] })
+    // A listed id of another than the frame names
+    await expect(host.relaySignalFrame(logId, frame(owner, member.id), owner.id)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
+    // On a public log anyone may listen, so a guest is written to as well, and only the one named gets it
+    await expect(host.relaySignalFrame(logId, frame(owner, outsider.id), outsider.id)).resolves.toMatchObject({ seq: 4 })
+    expect((await host.service.authorizeSignalWatch(poll())).signals).toHaveLength(3)
+    // A recipient is named by its id, never by its key
+    await expect(host.relaySignalFrame(logId, frame(owner, member.id), member.publicKeyHex)).rejects.toThrow('SIGNAL_RECIPIENT_INVALID')
   })
 
   it.each([
@@ -1153,17 +1154,17 @@ describe('hosted log service', () => {
     const poll = () => signHostRequest({ action: 'signal_poll', logId, signer, issuedAtMs: Date.now(), body: {} })
     const issuedAtMs = Date.now()
     const frame = signLogSignalFrame(signer.signingSeed, {
-      logId, author: signer.publicKeyHex, session: 'ef'.repeat(16), seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
+      logId, author: signer.id, session: 'ef'.repeat(16), seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
       topic: 'presence', to: null, body: { kind: 'clear', text: '"here"' },
-    }).bytes
+    }, signer.publicKeyHex).bytes
     await expect(host.relaySignalFrame(logId, frame, null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     if (!privateDefault && !suspended) {
-      await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: signer.publicKeyHex, signals: [] })
-      expect(await host.service.canReadLog(logId, signer.publicKeyHex)).toBe(true)
+      await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: signer.id, signals: [] })
+      expect(await host.service.canReadLog(logId, signer.id)).toBe(true)
       return
     }
     await expect(host.service.authorizeSignalWatch(poll())).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-    expect(await host.service.canReadLog(logId, signer.publicKeyHex)).toBe(false)
+    expect(await host.service.canReadLog(logId, signer.id)).toBe(false)
   })
 
   it('backs off unauthorized signal watches and resumes on an authority grant', async () => {
@@ -1196,7 +1197,7 @@ describe('hosted log service', () => {
       expect(attempts).toEqual([mode])
       await vi.advanceTimersByTimeAsync(20_000) // One retry at 10s; the next isn't due until 30s.
       expect(attempts).toEqual([mode, mode])
-      await admitPrincipal(host, logId, { admitter: owner, principalHex: guest.publicKeyHex, role: 'reader' })
+      await admitPrincipal(host, logId, { admitter: owner, principalHex: guest.id, role: 'reader' })
       app.session.setGroupKey(group, 1, key)
       await sender.signals.send('presence', 'hello')
       await app.sync()
@@ -1272,7 +1273,7 @@ describe('hosted log service', () => {
     await expect(pull()).resolves.toBeDefined()
     suspended.add('agent:a1')
     await expect(pull()).rejects.toThrow('PULL_UNAUTHORIZED:PRINCIPAL_SUSPENDED')
-    expect(await host.service.canReadLog(genesis.logId, owner.publicKeyHex)).toBe(false)
+    expect(await host.service.canReadLog(genesis.logId, owner.id)).toBe(false)
     const fact = signFact(
       { v: 1, author: owner.publicKey, authorTime: Date.now(), target: { kind: 'log', logId: genesis.logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: {} }] },
       owner.signingSeed,
@@ -1281,7 +1282,7 @@ describe('hosted log service', () => {
     expect(refused).toMatchObject({ ok: false, code: 'PRINCIPAL_SUSPENDED' })
     suspended.delete('agent:a1')
     await expect(pull()).resolves.toBeDefined()
-    expect(await host.service.canReadLog(genesis.logId, owner.publicKeyHex)).toBe(true)
+    expect(await host.service.canReadLog(genesis.logId, owner.id)).toBe(true)
   })
 
   it('answers a retry of a fact it holds with that entry, though the author was suspended since', async () => {

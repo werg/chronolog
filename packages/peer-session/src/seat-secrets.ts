@@ -9,11 +9,11 @@
  * from one that others can open, and whoever has this secret finds all that the person ever did without their name.
  */
 import { accountSubject } from '@chronolog/authority'
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { memberChanging, memberLasting } from '@chronolog/crypto'
 import { personOf } from './authority-members.js'
 import { SEAT_GROUP, type SeatRegister } from './authority-seats.js'
-import { deviceSubjectOf, seatDevices, type AuthorityRegisters } from './datalog-authority.js'
+import { deviceSubjectOf, principalOfSubject, seatDevices, type AuthorityRegisters } from './datalog-authority.js'
 import { openGroupLockbox, sealGroupLockbox, type GroupLockbox, type LogPrincipalIdentity } from './log-session-identity.js'
 import type { LogSessionStore } from './log-session-store.js'
 
@@ -45,10 +45,10 @@ export function seatOf(regs: AuthorityRegisters, principalHex: string): { readon
   return seat !== undefined && seatDevices(regs, who).includes(device) ? { who, seat } : null
 }
 
-const devicesOf = (regs: AuthorityRegisters, who: string): string[] => seatDevices(regs, who).map(d => regs.devices.get(d)!)
+const devicesOf = (regs: AuthorityRegisters, who: string): PrincipalId[] => seatDevices(regs, who).map(principalOfSubject)
 
 /** The keyrings a person keeps themselves (`central` is the service's). */
-function keyringsOf(regs: AuthorityRegisters, who: string): string[] {
+function keyringsOf(regs: AuthorityRegisters, who: string): PrincipalId[] {
   return !who.startsWith('acct:') ? [] : [...regs.keyringOwners].flatMap(([hex, { accountId }]) =>
     (accountId === who.slice(5) && regs.keyringScopes.get(hex) !== 'central' && !regs.revoked.has(hex) ? [hex] : []))
 }
@@ -141,11 +141,12 @@ export class SeatSecrets {
    */
   async keepLastingWith(keyrings: readonly string[]): Promise<void> {
     while (this.#running !== null) await this.#running
-    const regs = this.#host.registers(), person = regs === undefined ? null : seatOf(regs, this.#host.identity.publicKeyHex), lasting = this.#of(person?.seat.lasting)
+    const regs = this.#host.registers(), person = regs === undefined ? null : seatOf(regs, this.#host.identity.id), lasting = this.#of(person?.seat.lasting)
     if (regs === undefined || person === null || lasting === undefined) throw new Error('SEAT_SECRET_MISSING: this device does not hold the lasting secret')
     const own = keyringsOf(regs, person.who)
-    if (!keyrings.every(hex => own.includes(hex))) throw new Error('SEAT_SECRET_KEYRING: only a keyring of this person')
-    this.#keep({ ...lasting, keyrings: [...keyrings] })
+    const picked = keyrings.map(principalOf)
+    if (!picked.every(hex => own.includes(hex))) throw new Error('SEAT_SECRET_KEYRING: only a keyring of this person')
+    this.#keep({ ...lasting, keyrings: picked })
   }
 
   /** Whether `group` is one of this person's secrets on the log. */
@@ -193,7 +194,7 @@ export class SeatSecrets {
       if (!(await this.#host.submit(this.make()))) return
       this.#made = null
     }
-    const regs = this.#host.registers(), me = this.#host.identity.publicKeyHex
+    const regs = this.#host.registers(), me = this.#host.identity.id
     const person = regs === undefined ? null : seatOf(regs, me)
     if (regs === undefined || person === null || person.seat.changing === undefined) return
     const [changing, lasting] = [this.#of(person.seat.changing), this.#of(person.seat.lasting)]
@@ -205,7 +206,7 @@ export class SeatSecrets {
         if (hex === me || wrapKeyHex === undefined || held!.sealed.includes(mark!)) continue
         given.push({ held: held!, to: hex, mark: mark! })
         boxes.push(await sealGroupLockbox({
-          logId: this.#host.logId, group: SEAT_GROUP + held!.digestHex, epoch: 1, epochKey: held!.secret, recipientPublicKeyHex: hex, recipientWrapPublicKey: hexToBytes(wrapKeyHex),
+          logId: this.#host.logId, group: SEAT_GROUP + held!.digestHex, epoch: 1, epochKey: held!.secret, recipientHex: hex, recipientWrapPublicKey: hexToBytes(wrapKeyHex),
         }))
       }
     }
@@ -219,7 +220,7 @@ export class SeatSecrets {
 
   #seat(): SeatRegister | undefined {
     const regs = this.#host.registers()
-    return regs === undefined ? undefined : seatOf(regs, this.#host.identity.publicKeyHex)?.seat
+    return regs === undefined ? undefined : seatOf(regs, this.#host.identity.id)?.seat
   }
   #of(digest: Uint8Array | undefined): HeldSeatSecret | undefined { return digest === undefined ? undefined : this.#held.get(bytesToHex(digest)) }
   #hold(digestOf: (secret: Uint8Array) => Uint8Array): string {

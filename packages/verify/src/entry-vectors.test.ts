@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
-import { bytesToHex as hex, hexToBytes, NO_STEP, sameStep, utf8 } from '@chronolog/canonical'
+import { principalIdSync, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, readVote, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, byStep, effectId, headBytes, requestId, shownPartRoot } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 /**
@@ -62,7 +62,7 @@ describe('vectors/entry-v2.json', () => {
     for (const s of file.signers) {
       const text = signed('chronolog/principal/v2', encodeKernelCbor(['ml-dsa-65', keyOf(s.name)]))
       expect(createHash('sha256').update(text).digest('hex')).toBe(s.id)
-      expect(hex(authorId('ml-dsa-65', keyOf(s.name)))).toBe(s.id)
+      expect(hex(principalIdSync(keyOf(s.name)))).toBe(s.id)
     }
     for (const v of file.entries) expect(v.values.by).toBe(file.signers.find(s => s.name === v.author)!.id)
   })
