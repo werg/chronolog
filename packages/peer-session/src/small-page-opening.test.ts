@@ -75,10 +75,9 @@ it.each([
   const until = [...calls]
   expect(until.map(call => call.name)).toEqual(['boot'])
   expect(until[0]!.bytes).toBeLessThan(kb * 1_000)
-  // What it checks afterwards changes nothing
+  // What it reads afterwards changes nothing
   goOn()
   await fresh.caughtUp()
-  await fresh.session.authorityCheckpointChecked()
-  expect([fresh.checkpointNotes.size, fresh.session.authorityCheckpointWarnings.length, (await fresh.query<unknown[]>('notes', null)).length]).toEqual([0, 0, 10])
+  expect([fresh.checkpointNotes.size, fresh.session.wrongRoots.length, (await fresh.query<unknown[]>('notes', null)).length]).toEqual([0, 0, 10])
   for (const app of [...apps, fresh]) await app.close()
 })

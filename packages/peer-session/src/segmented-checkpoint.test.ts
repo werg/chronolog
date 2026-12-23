@@ -106,7 +106,7 @@ describe('per-topic segmented checkpoints and focused builtin hints', () => {
     await tinyOp.finalized()
     const exported = await writer.session.exportCheckpoint('app')
     expect(exported).not.toBeNull()
-    const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.header)).byteLength
+    const headerBytes = new TextEncoder().encode(JSON.stringify(exported!.base)).byteLength
     expect(headerBytes).toBeLessThan(2_048)
     await writer.publishCheckpoint('app')
 

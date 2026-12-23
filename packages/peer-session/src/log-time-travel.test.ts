@@ -343,8 +343,8 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     const stop = serveLogApplication(reader, serverPort)
     const remote = await connectLogApplication(clientPort)
     try {
-      const forged = { ...first!, claim: { ...first!.claim, throughMs: first!.throughMs + 1 } }
-      expect(await remote.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_CLAIM_INVALID' }] })
+      const forged = { ...first!, votes: second!.votes }
+      expect(await remote.keepPastCheckpoints([forged])).toEqual({ kept: [], refused: [{ domain: 'app', reason: 'CHECKPOINT_STATE_INVALID' }] })
       expect(await remote.keepPastCheckpoints([first!])).toEqual({ kept: ['app'], refused: [] })
       const view = await remote.readViewAt({ atMs: first!.throughMs })
       try { expect({ n: view.topic('counter'), root: view.stateRoot, cost: view.cost }).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } }) } finally { view.release() }

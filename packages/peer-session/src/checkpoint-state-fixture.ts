@@ -1,8 +1,16 @@
 /** For tests: what a checkpoint says, read from the parts that came along with it, and one that says something else. */
 import { decodeCasNode, encodeCasNode, hashCasNode } from '@chronolog/records'
-import { TopicPage, type DomainRows } from '@chronolog/kernel'
+import { hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { authorId, type EntryPart, TopicPage, voteParts, type DomainRows } from '@chronolog/kernel'
+import { authorityRoot } from './authority-roots.js'
+import { AuthorityRegisters, signHostRequest, type AuthorityRegistersRecord } from './datalog-authority.js'
 import { DomainTree, type StateKey, type StateNode } from './domain-tree.js'
-import type { LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import { votesDomain } from './entry-log.js'
+import type { LogCheckpointBase, LogCheckpointBundle } from './log-session-checkpoint-format.js'
+import type { LogServiceApi } from './log-service-runtime.js'
+import type { BootCheckpoint, LogCheckpoint } from './log-session-types.js'
+import { signVote } from './own-votes.js'
+import { showRoot } from './signed-root.js'
 
 type Bundle = Pick<LogCheckpointBundle, 'base' | 'first'>
 
@@ -41,3 +49,7 @@ export function otherAuthority(bundle: LogCheckpointBundle, change: Partial<Auth
   const { base } = bundle, registers = { ...base.authority!.registers, ...change }
   return { ...bundle, base: { ...base, stateRoot: authorityRoot(AuthorityRegisters.fromRecord(registers)), authority: { ...base.authority!, registers } } }
 }
+
+/** Give `said` (`saidBy`) to the service, as the device of `key` would. */
+export const offerSaid = (host: Pick<LogServiceApi, 'publishCheckpoint'>, base: LogCheckpointBase, said: LogCheckpoint, key: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, nowMs: number): Promise<BootCheckpoint | null> =>
+  host.publishCheckpoint(base.logId, signHostRequest({ action: 'publish_checkpoint', logId: base.logId, body: { ...said, state: base.state?.hash ?? null }, issuedAtMs: nowMs, signer: key }))

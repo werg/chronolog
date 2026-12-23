@@ -33,7 +33,7 @@ async function page(programs: Readonly<Record<string, string>> = { notes: LIST }
     await host.vote()
     for (const app of apps) await app.sync()
   }
-  const published = async () => Promise.all([AUTHORITY_DOMAIN, 'app'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.claim))
+  const published = async () => Promise.all([AUTHORITY_DOMAIN, 'app'].map(async domain => (await host.getLatestCheckpoint(genesis.logId, domain))?.throughMs))
   return { clock, host, genesis, owner, second, writer, open, settle, published }
 }
 
@@ -55,7 +55,7 @@ it('a few entries are published once nothing more settles, and a new device fold
   expect(await published()).toEqual([undefined, undefined])
   await a.sync()
   const first = await published()
-  expect(first.every(claim => claim !== undefined)).toBe(true)
+  expect(first.every(cut => cut !== undefined)).toBe(true)
 
   const reduced = reduces(), n = await open()
   await n.caughtUp()
@@ -65,9 +65,9 @@ it('a few entries are published once nothing more settles, and a new device fold
   expect(n.session.checkpointBaseOf(AUTHORITY_DOMAIN)).toBeDefined()
   // Quiet stays quiet
   for (let i = 0; i < 4; i++) { clock.t += DEFAULT_CHECKPOINT_QUIET_MS; await a.sync() }
-  expect((await published()).map(claim => claim!.throughMs)).toEqual(first.map(claim => claim!.throughMs))
+  expect(await published()).toEqual(first)
   // Nothing under a root changes by time alone
-  const root = async () => (await a.session.exportCheckpoint('app'))!.header.state!.root, before = await root()
+  const root = async () => (await a.session.exportCheckpoint('app'))!.base.stateRoot, before = await root()
   clock.t += 100 * 86_400_000
   await settle(a)
   expect(await root()).toBe(before)
@@ -93,7 +93,8 @@ it('administrators take turns: one publishes, and another when that one does not
   await a.close()
   clock.t += 2 * DEFAULT_CHECKPOINT_QUIET_MS
   await b.sync()
-  expect((await published())[1]!.signer).toEqual(b.identity.publicKey)
+  // It signs no roots
+  expect(publish).toHaveBeenCalledTimes(2)
   await b.close()
 }, 120_000)
 

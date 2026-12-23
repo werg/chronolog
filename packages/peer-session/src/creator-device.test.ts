@@ -396,8 +396,8 @@ describe('a list other pages follow', () => {
       expect(app.session.authority!.latest().registers.imports.get('home')!.quorum).toEqual(h.signers())
       const until = bytes, registers = encodeLogWire([...app.session.authority!.latest().registers.imports]).length
       answer()
-      await app.session.authorityCheckpointChecked()
-      expect(app.session.authorityCheckpointWarnings).toEqual([])
+      await app.caughtUp()
+      expect(app.session.wrongRoots).toEqual([])
       await app.close()
       return { until, history, registers }
     }
