@@ -300,3 +300,34 @@ it('refuses a push whose directory links a file nobody stored, and one that name
     expect(await app.query('source', { kind: 'commits', shas: [stored.sha] })).toMatchObject({ commits: [{ treeRef: casRef(stored.tree) }] })
   } finally { await app.close() }
 }, 30_000)
+
+it('lists no commit after its parent, whatever their clocks say, and unrelated ones by their time', async () => {
+  const { host, finality } = anchoringService(), owner = createLogIdentity()
+  const genesis = await createLog(host, { creator: owner, finality, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['source'] }] })
+  const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  try {
+    await app.sync()
+    const imports = await seedStandardModules(app.cas)
+    expect(await app.session.bindTopic({ domain: 'app', topic: 'source', module: imports['chronolog/source']!, exportName: 'sourceRepo', imports })).toMatchObject({ ok: true })
+    const at = 1_700_000_000, first = await commit(app.cas, [], at, 'First'), line = [first]
+    // Six of the same second, and one whose clock was slow
+    for (const time of [at, at, at, at, at, at - 500]) line.push(await commit(app.cas, [line.at(-1)!.sha], time, `Next ${line.length}`))
+    const early = await commit(app.cas, [first.sha], at - 100, 'Early'), late = await commit(app.cas, [first.sha], at + 100, 'Late')
+    const merge = await commit(app.cas, [line.at(-1)!.sha, early.sha, late.sha], at, 'Merge'), all = [...line, early, late, merge]
+    await app.session.publishContent(all.map(({ tree }) => tree))
+    const op = await app.submit({ updates: [{ topic: 'source', input: { action: 'push', ref: 'refs/heads/main', expectedOldSha: null, newSha: merge.sha, commits: all.map(({ item }) => item) } }] })
+    expect(await op.materialized()).toMatchObject({ outcome: 'accepted' })
+    for (const limit of [3, 32]) {
+      const listed: string[] = []
+      let cursor: string | null = null
+      do {
+        const page: { commits: { sha: string }[]; cursor: string | null } = await app.query('source', { kind: 'log', limit, ...(cursor === null ? {} : { cursor }) })
+        listed.push(...page.commits.map(({ sha }) => sha))
+        cursor = page.cursor
+      } while (cursor !== null)
+      expect(listed.filter(sha => sha !== early.sha)).toEqual([merge, late, ...line.slice().reverse()].map(({ sha }) => sha))
+      expect(listed).toHaveLength(all.length)
+      expect(listed.indexOf(early.sha)).toBeLessThan(listed.indexOf(first.sha))
+    }
+  } finally { await app.close() }
+}, 20_000)

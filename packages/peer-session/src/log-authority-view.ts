@@ -21,6 +21,7 @@ import { domainFactKey,
   domainLaneAt,
   domainPrivacyAt,
   evaluationOf,
+  expiriesBefore,
   guestStanding,
   isJoined,
   partToAssertion,
@@ -403,8 +404,8 @@ export class LogAuthorityView {
     return out
   }
 
-  /** By evaluation, and the declared names it was made with: declaring one may leave the evaluation as it was. */
-  readonly #grants = new WeakMap<ReferenceResult, { readonly declared: string; readonly table: Readonly<Record<string, readonly string[]>> }>()
+  /** By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`) and the declared names: declaring one may leave the evaluation as it was. */
+  readonly #grants = new WeakMap<ReferenceResult, Map<string, Readonly<Record<string, readonly string[]>>>>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
@@ -412,9 +413,11 @@ export class LogAuthorityView {
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
-    const declared = this.declaredCapabilities(cutTimeMs).join()
-    const known = this.#grants.get(at.evaluation)
-    if (known?.declared === declared) return known.table
+    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs).join()}`
+    let tables = this.#grants.get(at.evaluation)
+    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, Readonly<Record<string, readonly string[]>>>())
+    const known = tables.get(key)
+    if (known !== undefined) return known
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
@@ -423,7 +426,7 @@ export class LogAuthorityView {
       if (caps.length > 0) table[p] = caps
     }
     Object.freeze(table)
-    this.#grants.set(at.evaluation, { declared, table })
+    tables.set(key, table)
     return table
   }
 

@@ -7,7 +7,7 @@ import {
   type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
-import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
+import { isWasiProcessJournal, wasiProcessReceiptVerifier, WASI_PROCESS_PROOFS_OFF, WASI_PROCESS_VERIFIER_MEMORY, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { WASI_PROCESS_JET_TRANSLATOR, WASI_PROCESS_REFERENCE_IMAGE_ID } from './wasi-process-proof-artifact.js'
 import { SEQUENCE_VERIFIER_CAS_REF } from './sequence-proof-artifact.js'
 import { PendingWasmCompileError } from './sandbox-errors.js'
@@ -662,6 +662,7 @@ export interface WasiProcessVerdict {
  * caller trusts (`trustedJetImages`, data such as a registry of reproduced jet builds) whose build
  * record names this statement's module and the pinned translator. The statement must name the
  * expected module, pre-state, input and output; disclosed output and reads must match it.
+ * None is accepted at present: one that passes all this fails with `WASI_PROCESS_PROOFS_OFF`.
  */
 export async function verifyWasiProcessProof(
   cas: ContentAddressedStore,
@@ -727,6 +728,7 @@ export async function verifyWasiProcessReceipt(
   options: VerifyWasiProcessReceiptOptions = {},
 ): Promise<void> {
   assertKnownOptions(options, VERIFY_WASI_PROCESS_RECEIPT_OPTIONS, 'verifyWasiProcessReceipt')
+  if (isWasiProcessJournal(input.journal)) throw new Error(WASI_PROCESS_PROOFS_OFF)
   const verifier = await wasiProcessReceiptVerifier(options)
   verifier.verify(input, { ...(options.fuel === undefined ? {} : { fuel: options.fuel }), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
 }

@@ -359,11 +359,10 @@ for (const initial of ['initialized', 'empty']) {
         halt: { mode: 'quantum', quantumFuel: 50_000, awaitInput: true },
       },
     })
-    const apply = update('vfs', 'applyFrom', { topic: 'procs' })
-    expect((await submit(spawn, apply, update('vfs', 'delete', { path: '/missing' }))).outcome).toBe('rejected')
+    expect((await submit(spawn, update('vfs', 'delete', { path: '/missing' }))).outcome).toBe('rejected')
     if (initial === 'initialized') expect(await file()).toMatchObject({ text: 'A' })
     else expect(await file()).toBeNull()
-    expect((await submit(spawn, apply)).outcome).toBe('accepted')
+    expect((await submit(spawn)).outcome).toBe('accepted')
     expect(await proc()).toMatchObject({ status: 'waiting' })
     expect(await file()).toMatchObject({ text: 'X' })
     expect((await submit(update('vfs', 'writeFile', { path: '/note/a', text: 'B' }))).outcome).toBe('accepted')
@@ -916,7 +915,7 @@ it('applies a link with the step that made it, and the next step reads the files
       halt: { mode: 'quantum', quantumFuel: 50_000, awaitInput: true },
     },
   })
-  expect((await submit(spawn, update('vfs', 'applyFrom', { topic: 'procs' }))).outcome).toBe('accepted')
+  expect((await submit(spawn)).outcome).toBe('accepted')
   const stat = (path: string) => app.query('vfs', { query: 'stat', arguments: { path } })
   expect(await stat('/note/site/a.py')).toMatchObject({ kind: 'file', size: 8, ref: casRef(computeBlobDagHash(utf8('print(1)'))) })
   expect(await stat('/note/site/sub')).toMatchObject({ kind: 'dir' })

@@ -19,6 +19,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { DEFAULT_CHECKPOINT_QUIET_MS, LogApplicationSession, wantedNeighbours } from './log-application.js'
+// Loaded now: the mesh imports it lazily at its first dial, in real time, while the simulated clock runs on
+import './log-rtc.js'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogPrincipalIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { createMemoryRtcNetwork } from './memory-rtc.js'
 
