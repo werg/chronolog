@@ -4,6 +4,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   AUTHORITY_DOMAIN, LogApplicationSession, LogService, LogSession, createAuthorityFact, createLog, createLogIdentity, deviceSubjectOf, encodeCheckpointBundle, generateEpochKey, groupEpoch, notaryPolicy, publishCheckpointClaim,
 } from './index.js'
+import { PeerFactLink, memoryFrameLanePair } from './log-peer-facts.js'
 
 /**
  * A device starting from checkpoints against one replaying the log, where the authority's
@@ -111,7 +112,7 @@ async function log(byRoles = false) {
   }
   const close = async () => { await Promise.all([...apps, setup].map(a => a.close())) }
   const opened = (app: LogApplicationSession) => { apps.push(app) }
-  return { opened, helpers, publishAuthority, host, genesis, owner, reader, own, open, admit, step, settle, role, bind, finality, write, written, clock, now, close }
+  return { group, opened, helpers, publishAuthority, host, genesis, owner, reader, own, open, admit, step, settle, role, bind, finality, write, written, clock, now, close }
 }
 type Log = Awaited<ReturnType<typeof log>>
 
@@ -486,6 +487,44 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     expect(shownIn).toBeGreaterThan(0)
     await l.close()
   }, 120_000)
+
+  it('a sealed write from before the authority\'s checkpoint that only another device has comes over the link they have, once the history is here', async () => {
+    const l = await removedBetween('p')
+    const old = await l.own.write('tp', 'add', 'old', { authorTimeMs: l.clock.ms }), at = l.own.session.knownFact('p', old.id)!.authorTime
+    await l.own.caughtUp()
+    await l.settle()
+    await l.own.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
+    await l.settle()
+    await l.publishAuthority(l.own, l.owner)
+    const partial = withoutHistory(l.host)
+    const kept = <T extends { readonly authorTime: number }>(entries: readonly T[]) => entries.filter(e => e.authorTime !== at)
+    const forgetful = through(partial.host, async (args, answer) => { const page = await answer(); return args[1] === 'p' ? { ...page, entries: kept(page.entries) } : page }, async answer => {
+      const boot = await answer()
+      return { ...boot, deltaEntries: { ...boot.deltaEntries, p: kept(boot.deltaEntries['p'] ?? []) } }
+    })
+    const app = await l.open(l.admin, { host: forgetful })
+    // The removal made a second key
+    for (const epoch of [1, 2]) app.session.setGroupKey(l.group, epoch, l.own.session.getGroupKey(l.group, epoch)!.key)
+    await app.sync()
+    await vi.waitFor(() => { expect(app.session.heldForCheckpoint('p')).toBe(false) })
+    const stop = new AbortController(), [left, right] = memoryFrameLanePair()
+    onTestFinished(() => stop.abort())
+    const [theirs, ours] = [[l.own.session, left] as const, [app.session, right] as const].map(([session, lane], i) =>
+      new PeerFactLink({ session, lane, peerMayRead: () => true, selfReads: () => true, initiator: i === 0, signal: stop.signal })) as [PeerFactLink, PeerFactLink]
+    theirs.start()
+    ours.start()
+    await vi.waitFor(() => { expect(theirs.stats.factsSent).toBeGreaterThan(0) }, { timeout: 10_000 })
+    await Promise.all([theirs.settled(), ours.settled()])
+    expect(app.session.knownFact('p', old.id)).toBeUndefined()
+    partial.state.lost = false
+    const real = Date.now
+    vi.spyOn(Date, 'now').mockImplementation(() => real() + 60_000)
+    onTestFinished(() => { vi.restoreAllMocks() })
+    await app.caughtUp()
+    await app.session.authorityCheckpointChecked()
+    await vi.waitFor(() => { expect(app.session.knownFact('p', old.id)).toBeDefined() }, { timeout: 10_000 })
+    await l.close()
+  }, 60_000)
 
   it('a later authority checkpoint does not take the place of what it holds, nor does a service without the bodies', async () => {
     const l = await removedBetween('a')

@@ -542,6 +542,7 @@ export class PeerFactLink {
   /** Bounded set of public CAS node hashes already exchanged with this peer (prunes CoW subtrees on `packResults`). */
   readonly #peerHasNodes = new Set<string>()
   readonly #reconcilers = new Map<string, NegentropyReconciler>()
+  readonly #stopChecked: () => void
   #sendTail: Promise<void> = Promise.resolve()
   #pending = 0
   readonly #idle = new Set<() => void>()
@@ -580,7 +581,9 @@ export class PeerFactLink {
     this.#o = options
     // Both ends know both keys only from a handshake that named the peer: without one, nothing is assumed
     this.#keys = new LinkKeyIds(options.peerKey === undefined ? [] : [options.session.identity.publicKeyHex, options.peerKey])
-    options.signal.addEventListener('abort', () => { this.#closed = true; this.#clearBackground(); this.#endBodies(); this.#wakeIdle() }, { once: true })
+    // What this device could not judge without the authority's history was passed over: the peer sends it again
+    this.#stopChecked = options.session.onAuthorityCheckpointChecked(() => this.reconcileShared())
+    options.signal.addEventListener('abort', () => { this.#closed = true; this.#stopChecked(); this.#clearBackground(); this.#endBodies(); this.#wakeIdle() }, { once: true })
   }
 
   /**
@@ -1106,6 +1109,7 @@ export class PeerFactLink {
       failed(error)
     } finally {
       this.#closed = true
+      this.#stopChecked()
       this.#reconcilers.clear()
       this.#endBodies()
       await ordered

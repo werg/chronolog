@@ -9643,7 +9643,7 @@ export class LogSession {
       if (this.#authorityView !== null) {
         const view = this.#authorityView
         const t = fact.authorTime ?? 0
-        // Not judged before the history is held: whoever sent it offers it again
+        // Not judged before the history is held: the link asks for it again then (`PeerFactLink`)
         if (t < view.startsAtMs) try { await this.#coverAuthority([], t) } catch { continue }
         const registers = view.registersAt(t)
         const minWriteEpoch = registers.groups.get(env.label)?.minWriteEpoch
