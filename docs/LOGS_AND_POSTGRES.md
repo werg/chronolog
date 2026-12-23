@@ -66,8 +66,8 @@ Showing the raw rows would take a dozen paths and reveal much of the group. So t
 
 | Map | Holds |
 |---|---|
-| `held/<key id>` | What this key has through itself, its account, groups and keyring, *where it was granted*: target → capability → the ways, each with its end. Or only `gone`, for a removed or banned key |
-| `target/<target>` | Each topic and domain: the domain it is in, whether it is cut, whether it is private |
+| `held/<subject>` | What this key, account or group has through itself, its account, `@signed-in`, groups and keyring, *where it was granted*: target → capability → the ways, each with its end. And `gone`: `true`, with nothing else, for a removed or banned key or a banned account, `false` for all others |
+| `target/<target>` | Each topic and domain: the `domain` it is in (null if in none), whether it is `cut`, whether it is `private` |
 
 `role/<key id>` holds the page role for display. It is a map of its own, so no target can be mistaken for it.
 
@@ -76,11 +76,12 @@ Showing the raw rows would take a dozen paths and reveal much of the group. So t
   topic without grants of its own is no special case, and a cut cannot be overlooked: `target/<topic>` always has to be shown.
 - Three to five paths, some 3 to 5 KB in all. They share a header. A right that sits on the page is found last, so the empty
   places below it are shown too.
-- `held/@anyone` has what everybody may do. Whoever relies on it also shows that their key is not `gone`.
+- `held/@anyone` has what everybody may do. The checker asks there first. If that is enough, it needs only `gone` from the key's own row, because a ban would take the right away.
 - **"Missing" is a usual answer here, and shows a neighbour's place** ([State tree §1](STATE_TREE.md#1-two-shapes)). For a key with a row, the neighbours are other
-  targets it or `@anyone` has rights on, and the few names in a target's row. A key *without* a row is usual only where `@anyone` may do something. There
-  Namlu sees the place of some other key in `held`, and knows that it belongs to the page if it has met that key before.
-  Rows that are always there avoid it in part: `gone`, `cut` and `private` written as `false`, and a row for each key the page knows. A true stranger has none.
+  targets that it or `@anyone` has rights on. `gone`, `cut`, `private` and `domain` are always written, as `false` or null where they don't apply, so asking for them shows no neighbour,
+  and every key and account the page knows has a row. So whoever gets in by a right that `@anyone` has right there shows none at all.
+  A true stranger has no row, and that has to be shown, because a ban would stand there. So Namlu then sees the place of some other key in `held`, and knows that it
+  belongs to the page if it has met that key before.
 - The rows are made by the same rules that admit facts, so an answer can never say more than the kernel allows.
 - `held` has an entry for every known key, also those a delegation brings, so up to 100,000. Only keys whose rights changed are
   written again, and a cut changes one row. What that costs has to be measured.
