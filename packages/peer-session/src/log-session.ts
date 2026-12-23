@@ -4855,11 +4855,11 @@ export class LogSession {
   /** Waiting writes that are being sealed for a new key: none of them is sent meanwhile. */
   #sealing: Promise<void> = Promise.resolve()
 
-  /** A key of `group` came. Own writes that wait, sealed for none or for an older one, are sealed for it and given to the links. */
+  /** A key of `group` came. Own writes that wait and the service was never given are sealed for it and go to the links. Of others it says itself which copy it takes. */
   #sealWaiting(group: string): void {
     if (!this.#pendingOutbox.some(({ row }) => row.label === group)) return
     this.#sealing = Promise.allSettled([this.#sealing, this.#publishing]).then(() => this.#whileOpen(async () => {
-      const waiting = this.#pendingOutbox.filter(({ factId, row }) => row.label === group && !this.#storing.has(factId)), before = new Map(waiting.map(item => [item, item.row.copy]))
+      const waiting = this.#pendingOutbox.filter(({ factId, row }) => row.label === group && (row.entry === undefined || row.unsent === true) && !this.#storing.has(factId)), before = new Map(waiting.map(item => [item, item.row.copy]))
       await sealForNow(this.#authoringAccess, waiting)
       const fresh = new Map<string, string[]>()
       for (const item of waiting) if (item.row.copy !== before.get(item) && !this.#heldBack.get(item.domain)?.has(item.factId)) fresh.set(item.domain, [...fresh.get(item.domain) ?? [], item.factId])
@@ -11416,6 +11416,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       now: this.#now,
       getGroupKey: (...args) => this.getGroupKey(...args),
+      lowestEpochAt: (...args) => this.#epochAt(...args),
       get authorityView() { return session.#authorityView },
       authorityAllowsMe: (...args) => this.#authorityAllowsMe(...args),
       guestCredentialNotes: spec => this.#guestCredentialNotes(spec),

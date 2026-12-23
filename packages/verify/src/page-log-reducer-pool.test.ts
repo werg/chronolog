@@ -289,7 +289,7 @@ describe('reducer pool overhead and workers on demand', () => {
           label: 'public', domain: 'app', topic: 'counter', settled: true, meter,
           expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
           authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
-          intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `op${i}`,
+          factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `op${i}` },
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [],
         } as unknown as FoldContext
         state = (await program.reduce(state, 'add', { by: 1 }, ctx)).state

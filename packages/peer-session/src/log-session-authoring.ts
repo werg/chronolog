@@ -34,6 +34,8 @@ export interface LogSessionAuthoringAccess {
   readonly domainSpecs: Map<string, DomainRecord>
   readonly now: () => number
   readonly getGroupKey: LogSession['getGroupKey']
+  /** The lowest epoch of a group that the log takes a write of `atMs` under. */
+  readonly lowestEpochAt: (group: string, atMs: number) => number
   readonly authorityView: LogAuthorityView | null
   authorityAllowsMe(action: string): boolean
   guestCredentialNotes(spec: DomainRecord): readonly EntryStatement[]
@@ -518,24 +520,27 @@ export async function signAgain(session: LogSessionAuthoringAccess, domain: stri
 
 /**
  * Private writes that wait in the outbox, each sealed for the newest epoch this device has a key of, under one
- * signature: one written without a key, or before a rotation. Its id stays. A copy somebody has already says the same.
+ * signature: one written without a key, or before a rotation. Its id stays. The copy before stays too where the log still
+ * takes it: a link may have it, and a signer may have listed it.
  */
 export async function sealForNow(session: LogSessionAuthoringAccess, items: readonly PendingOutboxItem[]): Promise<void> {
-  const old = items.filter(({ row }) => {
-    if (row.label === 'public') return false
+  const old = items.flatMap(item => {
+    const { row } = item
+    if (row.label === 'public') return []
     const newest = session.getGroupKey(row.label)
-    if (newest === null || (metadataHiddenAt(session, row.domain, row.at) && session.pseudonymFor(row.label, newest.epoch) === null)) return false
+    if (newest === null || (metadataHiddenAt(session, row.domain, row.at) && session.pseudonymFor(row.label, newest.epoch) === null)) return []
     const sent = row.entry === undefined ? null : decodeAnyEntry(row.entry)
-    return sent === null || ('sealing' in sent && sent.sealing.epoch < newest.epoch)
+    return sent === null || ('sealing' in sent && sent.sealing.epoch < newest.epoch) ? [{ item, sent }] : []
   })
-  const rows = await signOwn(session, old.map(({ row }) => ownEntryOf(row)))
-  for (const [i, item] of old.entries()) {
+  const rows = await signOwn(session, old.map(({ item: { row } }) => ownEntryOf(row)))
+  for (const [i, { item, sent }] of old.entries()) {
     const row = { ...rows[i]!, ...(item.row.unsent === true ? { unsent: true as const } : {}) }, before = item.row.copy
     // Refused or taken back meanwhile: it isn't held any more
     if (session.entries.row(item.domain, before) === undefined) continue
     item.row = row
     item.entry = { ...item.entry, copy: row.copy }
-    session.entries.replace(item.domain, before, row, item.entry)
+    session.entries.hold(item.domain, row, item.entry)
+    if (sent === null || !('sealing' in sent) || sent.sealing.epoch < session.lowestEpochAt(row.label, row.at)) session.entries.forget(item.domain, [before])
     if (session.store !== null) await session.store.putSealedAgain(item)
   }
 }

@@ -212,7 +212,7 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
     topicPrograms: () => new Map<string, string>(),
     authorityGrants: () => undefined, declaredCapabilities: () => undefined,
     foldHeads: () => undefined,
-    intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: 'stable-op',
+    factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: 'stable-op' },
     effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topics[0]!, command: 'do', input: payload }], updateIndex: 0, content: [],
   } as unknown as FoldContext
   let outcome: unknown

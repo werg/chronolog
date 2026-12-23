@@ -290,7 +290,7 @@ describe('fuel usage is a function of the call alone', () => {
           topicPrograms: () => new Map([['other', other.programHash]]),
           authorityGrants: () => undefined, declaredCapabilities: () => undefined,
           foldHeads: () => undefined,
-          intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `cmd${i}`,
+          factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), request: { id: `cmd${i}` },
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'w', command: 'w', input: payload }], updateIndex: 0, content: [],
         } as unknown as FoldContext
         let outcome: unknown

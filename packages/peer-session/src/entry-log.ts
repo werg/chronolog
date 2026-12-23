@@ -348,12 +348,6 @@ export class EntryLogs {
     return isNew
   }
 
-  /** The same entry in another copy, in the place of the one it was held in. */
-  replace(domain: string, before: string, row: KeptEntry, entry: LogEntry): void {
-    this.hold(domain, row, entry)
-    if (row.copy !== before) this.forget(domain, [before])
-  }
-
   /** The copies held of the entry its readers know as `id`, the first one first. */
   rows(domain: string, id: string): readonly KeptEntry[] {
     return (this.#copies.get(domain)?.get(id) ?? []).map(copy => this.#held.get(domain)!.get(copy)!.row)
