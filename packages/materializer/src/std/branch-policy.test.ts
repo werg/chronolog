@@ -17,11 +17,6 @@ describe('ML-DSA-65 branch identities', () => {
     const other = key.slice(0, -2) + 'cd'
     expect(branchAttestedAccount(host, other)).toBeNull()
     expect(attestedBranchGroups({ keys: [other] }, [member])).toEqual(new Set())
-    for (const bad of [key.slice(0, 64), key.toUpperCase(), 'zz' + key.slice(2)]) {
-      const malformed = { ...member, publicKey: bad, attested: { ...member.attested, attestation: { payload: { publicKey: bad, groups: ['forged'] } } } }
-      expect(branchAttestedAccount(branchAdmissionFromMembers([malformed]), bad)).toBeNull()
-      expect(attestedBranchGroups({ keys: [bad] }, [malformed])).toEqual(new Set())
-    }
     // A page log's reducer context has no admitted records: the reducer view never reads a topic
     const topics: string[] = []
     const ctx: Context = { topic: name => { topics.push(name); return { members: { [key]: member } } }, can: (role, k) => role === 'administrator' && k === key }

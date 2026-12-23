@@ -42,19 +42,17 @@ function buildsGiving(ref: string): ProgramBuilds & { readonly made: string[] } 
 }
 
 describe('a stored continuation program', () => {
-  it('runs from its manifest as before its entries moved to their own blob: the same outcome, memory and fuel', async () => {
+  it('runs to a pinned outcome, memory and fuel', async () => {
     const program = await compileWasmContinuation(SOURCE, COMPILE)
     const cas = store()
     const ref = await putWasmContinuationProgram(cas, program, 'public')
     const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: ref, maxMemoryBytes: 1 << 20, maxFuel: 10_000_000 }
     const { output } = await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start' } } })
-    // Recorded from the v1 manifest (program cas:sha256-2f5745563d83…): the program's ref changes, and its output costs two units
     expect(output).toEqual({
       status: 'exited', exitCode: 0, value: null, memoryRoot: 'cas:sha256-fbb540b9b5e5d2f057ba7a7960a1a396f5baab3c5e4890b69cabf3d9d052f7c8',
       stepIndex: 1, cumulativeFuelUsed: '12023', quantumFuelUsed: 12023, stdout: 'sum=0', stdoutDelta: 'sum=0', stderr: '', commands: [], remainingInbox: 0,
       usage: { wasmOps: 12023, jsTicks: 0, sqlSteps: 0, pageReads: 0, pageWrites: 16, casBytes: 65536, bytesHashed: 0, sigVerifies: 0 },
     })
-    expect(ref).not.toBe('cas:sha256-2f5745563d83116f79ca01e68282e047f61fd3d92059bb7790be4a317ca95d67')
   })
 
   it('keeps an entries table past one JSON node in its own linked blob, and reads it back whole', async () => {

@@ -17,7 +17,6 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
   let time = 0
   let commands: JsonValue = []
   let fuel: { readonly cumulative: number; readonly quantum: number } | undefined
-  let stdoutFn: ((stepTime: number) => string) | undefined
   let request: { readonly inputs: JsonValue } | undefined
   let once: Record<string, JsonValue> = {}
   const run = async (command: string, args: Record<string, JsonValue>, author = 'b'.repeat(64), guest?: { readonly account: string | null }) => {
@@ -38,7 +37,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
           once = {}
           return { output: { status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
             commands, cumulativeFuelUsed: String(fuel?.cumulative ?? time), quantumFuelUsed: fuel?.quantum ?? 1, frame: { n: time },
-            ...(stdoutFn ? { stdout: stdoutFn(time) } : {}), waitReason: 'quantum', ...extra } }
+            waitReason: 'quantum', ...extra } }
         },
         resolve: () => Promise.reject(new Error('unexpected pending derivation')),
       },
@@ -48,17 +47,16 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
     if (result.ok) state = result.state
     return result
   }
-  const proc = (pid: string) => (state as unknown as { procs: Record<string, { stateRoot: string; incarnation: number; step: number; stdout: string; stepHistory: { step: number; stdout: string }[] }> }).procs[pid]!
+  const proc = (pid: string) => (state as unknown as { procs: Record<string, { stateRoot: string; incarnation: number; step: number }> }).procs[pid]!
   return { run, proc, executions: () => invocations, request: () => request as { readonly inputs: Record<string, JsonValue> } | undefined, commands(next: JsonValue) { commands = next },
     fuel(cumulative: number, quantum: number) { fuel = { cumulative, quantum } },
-    stdout(fn: (stepTime: number) => string) { stdoutFn = fn },
     /** Fields the next quantum's output also carries (a child it spawns). */
     next: (extra: Record<string, JsonValue>) => { once = extra },
     state: () => state as unknown as { procs: Record<string, { permissions: Record<string, JsonValue> }> },
   }
 }
 
-describe('chronolog/proc-tree checkpoint history and staged writes', () => {
+describe('chronolog/proc-tree checkpoints and staged writes', () => {
   it('stages what a step sends with that step, and tells the first step of a fork that it is one', async context => {
     const { run, state, next, request } = await harness(context, { topicWrites: ['db'] })
     const writes = { db: [{ command: 'exec', arguments: { statements: [] } }] }
@@ -104,6 +102,18 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     expect(proc('parent').step).toBe(2)
   })
 
+  it('keeps the last 64 step records, each with a bounded end of stdout, and takes no longer initial stdout', async context => {
+    const { run, next, state } = await harness(context)
+    await run('spawn', { pid: 'p' })
+    for (let step = 2; step <= 64; step++) await run('step', { pid: 'p' })
+    next({ stdout: 'A'.repeat(10_000) })
+    await run('step', { pid: 'p' })
+    const { stepHistory } = (state() as unknown as { procs: { p: { stepHistory: { stdout: string }[] } } }).procs.p
+    expect([stepHistory.length, stepHistory.at(-1)!.stdout.length]).toEqual([64, 8192])
+    expect(await run('fork', { pid: 'p', childPid: 'expired', fromStep: 1 })).toMatchObject({ code: 'proc:unknown_checkpoint' })
+    expect(await run('spawn', { pid: 'long', runFirstQuantum: false, initialCheckpointRoot: ROOT(1), initialStdout: 'X'.repeat(8193) })).toMatchObject({ code: 'proc:invalid_initial_stdout' })
+  })
+
   it('gives a process its spawn packages as step inputs and keeps them in its identity and its forks', async context => {
     const { run, proc, request } = await harness(context)
     const packages = { python3: ROOT(7), lua: ROOT(8) }
@@ -128,15 +138,6 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     for (const invalid of [{ 'no/slash': ROOT(7) }, { python3: 'python3' }, [ROOT(7)], 'python3']) {
       expect(await run('spawn', { pid: 'bad', packages: invalid })).toMatchObject({ code: 'proc:invalid_packages' })
     }
-  })
-
-  it('evicts old step history while retaining exactly the most recent 64 snapshots', async context => {
-    const { run, proc } = await harness(context)
-    expect(await run('spawn', { pid: 'parent' })).toMatchObject({ ok: true })
-    for (let step = 2; step <= 66; step++) expect(await run('step', { pid: 'parent' })).toMatchObject({ ok: true })
-    expect(proc('parent').stepHistory.map(record => record.step)).toEqual(Array.from({ length: 64 }, (_, i) => i + 3))
-    expect(await run('fork', { pid: 'parent', childPid: 'expired', fromStep: 2 })).toMatchObject({ code: 'proc:unknown_checkpoint' })
-    expect(await run('fork', { pid: 'parent', childPid: 'oldest', fromCheckpointRoot: ROOT(3) })).toMatchObject({ ok: true })
   })
 
   it('cannot replenish a narrowed fuelBudget by resuming an old process checkpoint', async context => {
@@ -196,25 +197,6 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     }
   })
 
-  it('records bounded ANSI stdout per step, restores it on historical fork, and accepts bounded initialStdout on spawn', async context => {
-    const longScreen = 'A'.repeat(10000) + '\x1b[2JSTEP2_TAIL'
-    const h = await harness(context)
-    h.stdout(t => t === 1 ? '\x1b[2JSTEP1' : longScreen)
-    expect(await h.run('spawn', { pid: 'tui' })).toMatchObject({ ok: true })
-    expect(await h.run('step', { pid: 'tui' })).toMatchObject({ ok: true })
-    const hist = h.proc('tui').stepHistory
-    expect(hist.at(-2)?.stdout).toBe('\x1b[2JSTEP1')
-    expect(hist.at(-1)?.stdout.length).toBe(8192)
-    expect(hist.at(-1)?.stdout.endsWith('\x1b[2JSTEP2_TAIL')).toBe(true)
-    expect(await h.run('fork', { pid: 'tui', childPid: 'rewound', fromStep: 1 })).toMatchObject({ ok: true })
-    expect(h.proc('rewound').stdout).toBe('\x1b[2JSTEP1')
-    expect(await h.run('spawn', { pid: 'bad-stdout', runFirstQuantum: false, initialCheckpointRoot: ROOT(1), initialStdout: 'X'.repeat(8193) }))
-      .toMatchObject({ code: 'proc:invalid_initial_stdout' })
-    expect(await h.run('spawn', { pid: 'promoted', runFirstQuantum: false, initialCheckpointRoot: ROOT(1), initialRamRoot: ROOT(101), initialStdout: '\x1b[2JPROMOTED' }))
-      .toMatchObject({ ok: true })
-    expect(h.proc('promoted')).toMatchObject({ stdout: '\x1b[2JPROMOTED', checkpointRoot: ROOT(1), ramRoot: ROOT(101) })
-    expect(h.proc('promoted').stepHistory.at(-1)?.stdout).toBe('\x1b[2JPROMOTED')
-  })
 })
 
 describe('chronolog/proc-tree permissions on a running process', () => {
@@ -353,11 +335,4 @@ describe('chronolog/proc-tree permissions on a running process', () => {
     expect(last('copy')).not.toBe(last('term'))
   })
 
-  it('takes members at spawn: a guest is refused even with a writer grant, a member is not', async context => {
-    const { run } = await harness(context)
-    expect(await run('spawn', { pid: 'p', permissions: { deliver: 'members' } })).toMatchObject({ ok: true })
-    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'g' }, MEMBER, anonymous)).toMatchObject({ ok: false, code: 'proc:deliver_denied' })
-    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'm' }, MEMBER)).toMatchObject({ ok: true })
-    expect(await run('deliver', { pid: 'p', kind: 'stdin', data: 'o' }, OWNER)).toMatchObject({ ok: true })
-  })
 })

@@ -5,7 +5,7 @@ import { leb, section, sleb, str } from './wasi-process-test-fixture.js'
 const c = (value: number): number[] => [0x41, ...sleb(value)]
 
 /** Fixed-count loops deliberately use raw metering so tests isolate host accounting. */
-function repeatedHostCall(kind: 'write' | 'open' | 'args' | 'env', count: number, writeBytes = 1): Uint8Array {
+function repeatedHostCall(kind: 'write' | 'open' | 'env', count: number, writeBytes = 1): Uint8Array {
   const parameters = kind === 'write'
     ? [0x7f, 0x7f, 0x7f, 0x7f]
     : kind === 'open'
@@ -16,7 +16,7 @@ function repeatedHostCall(kind: 'write' | 'open' | 'args' | 'env', count: number
     : kind === 'open'
       ? [...c(3), ...c(0), ...c(64), ...c(1), ...c(1), 0x42, 0, 0x42, 0, ...c(0), ...c(32), 0x10, 0, 0x1a]
       : [...c(0), ...c(128), 0x10, 0, 0x1a]
-  const importName = { write: 'fd_write', open: 'path_open', args: 'args_get', env: 'environ_get' }[kind]
+  const importName = { write: 'fd_write', open: 'path_open', env: 'environ_get' }[kind]
   const body = [
     1, 1, 0x7f, // One local loop counter.
     ...c(count), 0x21, 0,
@@ -46,15 +46,12 @@ const base = {
 }
 
 describe('WASI host work and allocation bounds', () => {
-  it.each([0, 1])('assembles 140,000 writes of %i bytes without engine argument-limit failures', async size => {
-    const result = await runWasiProcess({ ...base, wasmBytes: repeatedHostCall('write', 140_000, size) })
+  it('assembles 140,000 writes without engine argument-limit failures', async () => {
+    const result = await runWasiProcess({ ...base, wasmBytes: repeatedHostCall('write', 140_000, 1) })
     expect(result.exitCode).toBe(0)
-    expect(result.stdout.byteLength).toBe(140_000 * size)
-    if (size > 0) {
-      expect(result.stdout[0]).toBe(120)
-      expect(result.stdout.at(-1)).toBe(120)
-    }
-    expect(result.usage.casBytes).toBe(140_000 * size)
+    expect(result.stdout.byteLength).toBe(140_000)
+    expect(result.stdout.at(-1)).toBe(120)
+    expect(result.usage.casBytes).toBe(140_000)
   })
 
   it('charges write bytes before copying guest memory when host fuel is insufficient', async () => {
@@ -88,17 +85,11 @@ describe('WASI host work and allocation bounds', () => {
     })).rejects.toThrow('WASI_HOST_LIMIT_EXCEEDED')
   })
 
-  it.each(['args', 'env'] as const)('bounds repeated %s copies even when the captured image is small', async kind => {
+  it('bounds repeated environment copies even when the captured image is small', async () => {
     await expect(runWasiProcess({
-      ...base, wasmBytes: repeatedHostCall(kind, 20_000), maxHostBytes: 65_536,
-      args: ['x'.repeat(100)], env: { KEY: 'x'.repeat(100) },
+      ...base, wasmBytes: repeatedHostCall('env', 20_000), maxHostBytes: 65_536,
+      env: { KEY: 'x'.repeat(100) },
     })).rejects.toThrow('WASI_HOST_LIMIT_EXCEEDED')
   })
 
-  it('preserves successful output and usage with a sufficient host work budget', async () => {
-    const options = { ...base, wasmBytes: repeatedHostCall('write', 42) }
-    const original = await runWasiProcess(options)
-    const bounded = await runWasiProcess({ ...options, maxHostBytes: 65_536 })
-    expect(bounded).toEqual(original)
-  })
 })

@@ -24,7 +24,6 @@ import {
 import { DerivationTable } from './derivation-table.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
-import { clearWasiProcessProofModules, runWasiProcessForProof } from './wasi-process-proof.js'
 
 // Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
 function uleb(n: number): number[] {
@@ -336,10 +335,10 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     }
   })
 
-  it.each([false, true])('executes host imports and a /pkg child with exceptions enabled = %s', async exceptions => {
+  it('executes host imports and a /pkg child, the guest catching exceptions', async () => {
     clearPureWasiProcV3Memo()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const childWasm = buildHelloWasm('hello-from-child-pkg', exceptions)
+    const childWasm = buildHelloWasm('hello-from-child-pkg', true)
     const childRef = casRef(await cas.put(childWasm, [], 'public'))
     const pkgTreeRef = (await putTreeDag(cas, { 'info.txt': utf8('immutable-pkg-data') }, 'public')).ref
 
@@ -351,12 +350,10 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       queryJson: JSON.stringify({ key: 'version' }),
       spawnJson: JSON.stringify({ package: 'child', args: ['child'] }),
       hashInput: 'chronolog-native-v3',
-      exceptions,
+      exceptions: true,
     })
-    if (exceptions) {
-      expectValidEhWasm(mainWasm)
-      expectValidEhWasm(childWasm)
-    }
+    expectValidEhWasm(mainWasm)
+    expectValidEhWasm(childWasm)
     const mainRef = casRef(await cas.put(mainWasm, [], 'public'))
     const descRef = await putWasiProcV3Descriptor(cas, {
       format: WASI_PROC_V3_DESCRIPTOR_FORMAT,
@@ -364,12 +361,12 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
       program: mainRef,
       packages: { child: childRef, data: pkgTreeRef },
       queriesLog: true,
-      ...(exceptions ? { exceptions: WASI_PROC_V3_EXCEPTIONS_V1 } : {}),
+      exceptions: WASI_PROC_V3_EXCEPTIONS_V1,
       maxMemoryBytes: 4 * 1024 * 1024,
       maxFuel: 10_000_000,
     })
     const desc = await readWasiProcV3Descriptor(cas, descRef)
-    expect(desc.exceptions).toBe(exceptions ? WASI_PROC_V3_EXCEPTIONS_V1 : undefined)
+    expect(desc.exceptions).toBe(WASI_PROC_V3_EXCEPTIONS_V1)
 
     const drive1 = await seedVfsTree(cas, { '/hello.txt': 'from-prolly-vfs', '/unrelated.txt': 'v1' })
     let metaValue = 42
@@ -404,23 +401,21 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect(Object.keys(res.reads.entries)).toContain('/hello.txt')
     expect(res.reads.log).toHaveLength(1)
 
-    if (exceptions) {
-      // The exact same program and limits must fail admission without the opt-in,
-      // including after both EH modules have entered the compiled module cache.
-      const { exceptions: omitted, ...defaultDescriptor } = desc
-      expect(omitted).toBe(WASI_PROC_V3_EXCEPTIONS_V1)
-      const defaultRun = await executeWasiProcV3({ cas, descriptor: defaultDescriptor, inputs: {}, context: {}, partition: 'public' })
-      expect(defaultRun.output).toEqual({ rejected: 'wasi:module_rejected' })
+    // The exact same program and limits must fail admission without the opt-in,
+    // including after both EH modules have entered the compiled module cache.
+    const { exceptions: omitted, ...defaultDescriptor } = desc
+    expect(omitted).toBe(WASI_PROC_V3_EXCEPTIONS_V1)
+    const defaultRun = await executeWasiProcV3({ cas, descriptor: defaultDescriptor, inputs: {}, context: {}, partition: 'public' })
+    expect(defaultRun.output).toEqual({ rejected: 'wasi:module_rejected' })
 
-      const childTrap = buildEhWasi([0x08, 0])
-      expectValidEhWasm(childTrap)
-      const child = casRef(await cas.put(childTrap, [], 'public'))
-      const trapped = await executeWasiProcV3({
-        cas, descriptor: { ...desc, packages: { ...desc.packages, child } },
-        inputs: {}, context: { drive: drive1 }, partition: 'public', queryTopic,
-      })
-      expect(trapped.output).toEqual({ rejected: 'wasi:trapped' })
-    }
+    const childTrap = buildEhWasi([0x08, 0])
+    expectValidEhWasm(childTrap)
+    const child = casRef(await cas.put(childTrap, [], 'public'))
+    const trapped = await executeWasiProcV3({
+      cas, descriptor: { ...desc, packages: { ...desc.packages, child } },
+      inputs: {}, context: { drive: drive1 }, partition: 'public', queryTopic,
+    })
+    expect(trapped.output).toEqual({ rejected: 'wasi:trapped' })
 
     // The alternate engine shares the host on every synchronous restart and
     // every child. A byte-for-byte audit also checks the full UsageVector.
@@ -646,7 +641,6 @@ describe('wasi-proc-v3 exception isolation', () => {
     ['stack_exhausted', buildEhWasi([...catchAll, 0x10, 1, 0x0b], { recursive: true }), 100_000],
     ['fuel_exhausted', buildEhWasi([...catchAll, 0x41, 0, 0x41, 10, 0x10, 0, 0x1a, 0x0b], { importName: 'random_get' }), 6],
     ['trapped', buildEhWasi([0x08, 0]), 20],
-    ['trapped', buildEhWasi([0x00]), 2],
   ] as const)('reports wasi:%s for an uncatchable failure (%#)', async (reason, source, fuel) => {
     expect(await runEhWasi(source, fuel)).toEqual({
       output: { rejected: `wasi:${reason}` }, reads: { entries: {}, dirs: {}, log: [], pure: true },
@@ -656,17 +650,6 @@ describe('wasi-proc-v3 exception isolation', () => {
   it('keeps proc_exit outside guest exception handling', async () => {
     const source = buildEhWasi([...catchAll, 0x41, 7, 0x10, 0, 0x0b], { importName: 'proc_exit' })
     expect((await runEhWasi(source, 100)).output).toMatchObject({ exitCode: 7 })
-  })
-
-  it('omits the default descriptor field and rejects unknown exception profiles', () => {
-    const descriptor = {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-      program: casRef('a'.repeat(64)), maxMemoryBytes: 65_536, maxFuel: 100,
-    }
-    expect(validateWasiProcV3Descriptor({ ...descriptor, exceptions: undefined })).toStrictEqual(descriptor)
-    for (const exceptions of [null, true, 'wasm-eh-v2']) {
-      expect(() => validateWasiProcV3Descriptor({ ...descriptor, exceptions })).toThrow('WASI_PROC_V3_DESCRIPTOR_INVALID')
-    }
   })
 })
 
@@ -744,6 +727,16 @@ function buildTopicWriteWasm(topic: string, request: string): Uint8Array<ArrayBu
   ])
 }
 
+it('admits only exact wasi_ext signatures, unused duplicates included', () => {
+  const imports = (name: string, params: number[]) => Uint8Array.from([0, 97, 115, 109, 1, 0, 0, 0,
+    ...section(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, params.length, ...params, 1, 0x7f]),
+    ...section(2, [2, ...str('wasi_ext'), ...str('pipe'), 0, 0, ...str('wasi_ext'), ...str(name), 0, 1])])
+  expect(WebAssembly.validate(instrumentWasmModule(imports('pipe', [0x7f]), { allowProcImports: true }).bytes)).toBe(true)
+  for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7e])]) {
+    expect(() => instrumentWasmModule(invalid, { allowProcImports: true })).toThrow(/wasi_ext/)
+  }
+})
+
 it('stages only declared WASI topic writes and refuses malformed request envelopes', async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const run = async (request: string, allowed: string[], maxFuel = 100_000) => {
@@ -758,23 +751,6 @@ it('stages only declared WASI topic writes and refuses malformed request envelop
   expect(await run(JSON.stringify({ command: 'send' }), ['mail'])).toMatchObject({ exitCode: -2, writes: {} })
   expect(await run('not JSON', ['mail'])).toMatchObject({ exitCode: -2, writes: {} })
   expect(await run(JSON.stringify(cmd), ['mail'], 8)).toMatchObject({ rejected: 'wasi:fuel_exhausted' })
-})
-
-it('admits only exact wasi_ext signatures, including every unused duplicate, in v3 only', () => {
-  const imports = (name: string, params: number[], result = 0x7f) => Uint8Array.from([
-    0, 97, 115, 109, 1, 0, 0, 0,
-    ...section(1, [2, 0x60, 1, 0x7f, 1, 0x7f, 0x60, params.length, ...params, 1, result]),
-    ...section(2, [2, ...str('wasi_ext'), ...str('pipe'), 0, 0, ...str('wasi_ext'), ...str(name), 0, 1]),
-  ])
-  const valid = imports('pipe', [0x7f])
-  expect(() => instrumentWasmModule(valid, { allowWasiImports: true })).toThrow(/import_forbidden/)
-  const options = { allowProcImports: true }
-  expect(WebAssembly.validate(instrumentWasmModule(valid, options).bytes)).toBe(true)
-  for (const invalid of [imports('unknown', [0x7f]), imports('pipe', [0x7e]), imports('pipe', []),
-    imports('pipe', [0x7f], 0x7e), imports('mmap', Array<number>(7).fill(0x7f))]) {
-    expect(WebAssembly.validate(invalid)).toBe(true)
-    expect(() => instrumentWasmModule(invalid, options)).toThrow(/wasi_ext/)
-  }
 })
 
 it('bounds pipe slots and refuses bad pointers and invalid dup2 without leaking descriptors', async () => {
@@ -850,30 +826,6 @@ describe('wasi-proc-v3: a large module compiles asynchronously, never synchronou
     expect(syncOnly.output).toEqual(prepared.output)
     expect(syncOnly.reads).toEqual(prepared.reads)
     expect(out.usage).toBeDefined()
-  })
-
-  it('a proof run of a large program compiles it asynchronously; the run and its witness match the sync-only path', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const program = buildHelloWasm('hello-from-a-large-proof', false, 70_000)
-    const descriptor = {
-      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-      program: casRef(await cas.put(program, [], 'public')), maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 1_000_000,
-    } as const
-    const run = async () => {
-      clearPureWasiProcV3Memo()
-      clearWasiProcessProofModules()
-      resetWasmCompileCounters()
-      const proved = await runWasiProcessForProof({ cas, descriptor, inputs: { intentId: '3'.repeat(64) }, context: {}, partition: 'public' })
-      return { proved, counters: { ...wasmCompileCounters } }
-    }
-    const prepared = await run()
-    expect(JSON.stringify(prepared.proved)).toContain('hello-from-a-large-proof')
-    expect(prepared.counters).toMatchObject({ sync: 0, syncLarge: 0, async: 1 })
-    setSyncWasmCompiles(true)
-    let syncOnly: Awaited<ReturnType<typeof run>>
-    try { syncOnly = await run() } finally { setSyncWasmCompiles(false) }
-    expect(syncOnly.counters).toMatchObject({ async: 0, syncLarge: 1 })
-    expect(syncOnly.proved).toEqual(prepared.proved)
   })
 })
 

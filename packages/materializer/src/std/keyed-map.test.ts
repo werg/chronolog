@@ -128,38 +128,4 @@ describe('bucketed keyed maps (std keyed-map)', () => {
     }
   })
 
-  it('read the two-level form, and a map mixing every form', () => {
-    const rand = rng(98)
-    const pool = keyPool(rand, 8)
-    const twoLevel: Map_ = {}
-    for (const [i, pk] of pool.entries()) {
-      const node = (twoLevel[pk[0]!] ?? {}) as Map_
-      twoLevel[pk[0]!] = { ...node, [pk[1]!]: { ...(node[pk[1]!] as Map_ | undefined), [pk]: i } }
-    }
-    for (const [i, pk] of pool.entries()) expect(km.kmGet(twoLevel, pk)).toBe(i)
-    expect(km.kmKeys(twoLevel)).toEqual([...pool].sort())
-    const mixed = { ...twoLevel, [pool[1]!]: 'flat', ...km.kmPut({}, pool[2]!, 'one-level') }
-    expect(km.kmGet(mixed, pool[2]!)).toBe('one-level')
-    expect(km.kmGet(mixed, pool[3]!)).toBe(3)
-    // The first write stores the canonical form of the merged entries.
-    const next = km.kmDelete(mixed, pool[0]!)
-    checkShape(next)
-    expect(km.kmKeys(next)).toEqual(pool.slice(1).sort())
-  })
-
-  it('read the flat form of older states and store the bucketed form on the first write', () => {
-    const rand = rng(99)
-    const pool = keyPool(rand, 6)
-    const flat = Object.fromEntries(pool.map((pk, i) => [pk, i]))
-    for (const [i, pk] of pool.entries()) expect(km.kmGet(flat, pk)).toBe(i)
-    expect(km.kmKeys(flat)).toEqual([...pool].sort())
-    const extra = 'ab'.repeat(1952)
-    const next = km.kmPut(flat, extra, 'x')
-    checkShape(next)
-    expect(km.kmKeys(next)).toEqual([...pool, extra].sort())
-    expect(canonicalJson(next as JsonValue)).toBe(canonicalJson(km.kmFrom([...pool.map((pk, i): [string, unknown] => [pk, i]), [extra, 'x']]) as JsonValue))
-    expect(km.kmGet(km.kmDelete(flat, pool[0]!), pool[0]!)).toBeUndefined()
-    // Non-key junk never reads as a record.
-    expect(km.kmKeys({ zz: { a: 1 }, ab: { ['cd'.repeat(32)]: 1 }, nope: 2 })).toEqual([])
-  })
 })

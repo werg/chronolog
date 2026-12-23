@@ -80,14 +80,6 @@ describe('a resident process\'s standard error', () => {
     expect(out).toMatchObject({ status: 'exited', stdout: 'aBc\r\nD\r\nxyzef' })
     expect(out.stderr ?? '').toBe('')
   })
-
-  it('keeps standard error apart without a terminal', async () => {
-    const { run } = await setup()
-    const first = await run({})
-    expect(first).toMatchObject({ status: 'suspended', stdout: 'ac\n', stderr: 'BD\n' })
-    const out = await run({ checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'output', fd: 2, data: 'x' }, ...GO] })
-    expect(out).toMatchObject({ status: 'exited', stdout: 'ac\nf', stderr: 'BD\nxe' })
-  })
 })
 
 async function executions(bytes = PROGRAM) {

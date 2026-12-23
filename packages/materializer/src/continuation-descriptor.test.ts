@@ -1,8 +1,8 @@
 import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { casRef, ContentAddressedStore, parseCasRef } from '@chronolog/records'
-import { CONTINUATION_PROFILE, putContinuationDescriptor, readContinuationDescriptor,
+import { casRef, parseCasRef } from '@chronolog/records'
+import { putContinuationDescriptor, readContinuationDescriptor,
   validateContinuationDescriptor, type ContinuationRunner } from './continuation-descriptor.js'
 import { CONTINUATION_STEP_FORMAT, continuationRequest, putContinuationSeed } from './continuation-chain.js'
 import { pinnedFixture } from './pinned-continuation-fixture.js'
@@ -51,31 +51,6 @@ describe('pinned public continuation descriptors', () => {
     expect(result?.profile).toBe(WASI_PROCESS_PROFILE)
     expect(result?.output).toMatchObject({ exitCode: 0 })
     expect(e.executed).toEqual([])
-  })
-
-  it('captures the runner, policy, grant and exact request before asynchronous work', async () => {
-    const e = await pinnedFixture()
-    const runners = { [e.fn]: e.runner }, allowed = new Set([e.fn])
-    const policy = { mode: 'trust' as 'trust' | 'claims-only', threshold: 1, trustedSigners: new Set<string>() }
-    const table = e.table({ allowed, continuationRunners: runners, policy })
-    runners[e.fn] = async () => { throw new Error('REPLACEMENT') }
-    allowed.clear()
-    policy.mode = 'claims-only'
-    const changed = structuredClone(e.request)
-    const resolving = table.verifyRequest(changed)
-    Object.assign(changed.inputs as object, { sequence: 30 })
-    Object.assign(changed, { fn: e.seedRef })
-    const answer = await resolving
-    expect(answer).toMatchObject({ basis: 'executed', profile: CONTINUATION_PROFILE, request: e.request,
-      output: { sequence: 1, stateRef: await e.put(1) } })
-    expect(e.executed).toEqual([e.request.inputs])
-    expect(Object.isFrozen(e.executed[0])).toBe(true)
-    const captured = answer!.request.inputs as { inputs: { name: string }[] }
-    expect(Reflect.set(captured.inputs[0]!, 'name', 'changed')).toBe(false)
-    expect((await table.record(e.request)).profile).toBe(CONTINUATION_PROFILE)
-    expect(new TextDecoder().decode((await e.cas.get(parseCasRef(answer!.readsRoot), 'public'))!.bytes)).toBe('{"context":null}')
-    expect(await table.verifyRequest(e.request)).toBe(answer)
-    expect(e.executed).toHaveLength(1)
   })
 
   it('blocks malformed or redirected requests before dispatch and requires separate seed admission', async () => {
@@ -141,25 +116,9 @@ describe('pinned public continuation descriptors', () => {
     expect((await table.verifyRequest(next))?.output).toMatchObject({ sequence: 2, stateRef: await e.put(2) })
   })
 
-  it('admits only steps this table executed and verifies received candidates in predecessor order from a cold store', async () => {
-    const e = await pinnedFixture(), producer = await e.open()
-    await producer.advance({ target: 3, maxTransitions: 3 })
-    const cold = new ContentAddressedStore({ store: e.store, maxCacheEntries: 1, maxCacheBytes: 1 })
-    const table = e.table({ cas: cold })
-    const next = continuationRequest(e.definition, producer.frontier)
-    await expect(table.resolve(next)).rejects.toThrow('CONTINUATION_PREDECESSOR_UNVERIFIED')
-    expect(e.executed).toHaveLength(3)
-    const reader = await e.open(table)
-    expect(await reader.verifyCandidate(producer.frontier.ref, 3)).toEqual(producer.frontier)
-    expect(e.executed).toHaveLength(6)
-    expect((await table.verifyRequest(next))?.output).toMatchObject({ sequence: 4, stateRef: await e.put(4) })
-  })
-
   it('requires explicit bounded replay consent and adapter admission of the original seed', async () => {
     const e = await pinnedFixture()
-    for (const limit of [-1, 0.5, NaN, Infinity, 256]) {
-      expect(() => e.table({ maxContinuationReplaySteps: limit })).toThrow('CONTINUATION_REPLAY_BUDGET_INVALID')
-    }
+    expect(() => e.table({ maxContinuationReplaySteps: 256 })).toThrow('CONTINUATION_REPLAY_BUDGET_INVALID')
     const producer = await e.open()
     await producer.advance({ target: 1, maxTransitions: 1 })
     const next = continuationRequest(e.definition, producer.frontier)

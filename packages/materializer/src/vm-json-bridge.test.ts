@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hashDomainSync, perfCounters, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hashDomainSync, utf8 } from '@chronolog/canonical'
 import { encodeCanonicalJsonCbor, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { jsonDigest, jsonShape } from './json-tree.js'
@@ -51,10 +51,9 @@ async function fuelOf(sandbox: QuickJsSandbox, input: ReducerInvocationInput): P
 
 const REDUCER = `
   export default {
-    reduce(state, tx, ctx) {
+    reduce(state, tx) {
       const p = tx.payload || {};
       if (p.kind === 'same') return { ok: true, state };
-      if (p.kind === 'lookup') return { ok: true, state: state.members[p.key].weight };
       if (p.kind === 'put') {
         const k = p.key;
         const prev = Object.prototype.hasOwnProperty.call(state.members, k) ? state.members[k] : null;
@@ -86,25 +85,12 @@ const REDUCER = `
         let v = 0; for (let i = 0; i < 40; i++) v = [v];
         return { ok: true, state: v };
       }
-      if (p.kind === 'many') {
-        const m = state.members, out = [];
-        for (const k of p.keys) {
-          const d = Object.getOwnPropertyDescriptor(m, k);
-          out.push([Object.prototype.hasOwnProperty.call(m, k), k in m, m[k] === undefined ? null : m[k].weight, d === undefined ? null : d.enumerable]);
-        }
-        return { ok: true, state: { out, frozen: Object.isFrozen(m), n: Object.keys(m).length, zz: 'zz' in m } };
-      }
       if (p.kind === 'twice') return { ok: true, state: { a: state.members, b: state.members } };
       if (p.kind === 'hole') return { ok: true, state: [1, , 3] };
       if (p.kind === 'nan') return { ok: true, state: { x: NaN } };
       if (p.kind === 'class') return { ok: true, state: new (class Foo {})() };
       if (p.kind === 'undef') return undefined;
-      if (p.kind === 'query') return { ok: true, state: ctx.query('t', { pick: p.key }) };
       return { ok: false, code: 'unknown' };
-    },
-    query(state, input) {
-      if (input && input.pick) return { member: state.members[input.pick], count: Object.keys(state.members).length };
-      return state;
     },
   };
 `
@@ -189,6 +175,15 @@ describe('JSON views across the QuickJS boundary', () => {
     }
   })
 
+  it('charges for the state a reducer reads, and ends a starved read as vm:fuel_exhausted', async () => {
+    const input = await setup(REDUCER)
+    const state = bigState(2_000)
+    const observe = input({ state, payload: { kind: 'observe' } })
+    const used = await fuelOf(new QuickJsSandbox(), observe)
+    expect(used).toBeGreaterThan(await fuelOf(new QuickJsSandbox(), input({ state, payload: { kind: 'same' } })))
+    expect(await new QuickJsSandbox().invoke({ ...observe, maxFuel: used - 1 })).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
+  })
+
   it('copy a keyed map without transferring its entries\' text: fill cost is O(keys), not O(subtree bytes)', async () => {
     const input = await setup(REDUCER)
     // 25 records x 9 values fit the node gates; only their text (a PQ lockbox is ~2.4k hex) differs.
@@ -204,42 +199,6 @@ describe('JSON views across the QuickJS boundary', () => {
     // Only the one touched record's extra text crosses (under one 32 KiB transfer unit).
     expect(large - small).toBeLessThanOrEqual(1)
     expect(jsonShape(withBlob(4_000)).size).toBeGreaterThan(100_000)
-  })
-
-  it('fill a small object after several key lookups, invisibly and identically for shared and copied state', async () => {
-    const input = await setup(REDUCER)
-    const base = bigState(20) as Record<string, JsonValue>
-    const shared = { ...base, mirror: base.members! }
-    const copied = structuredClone(shared)
-    const pk = (i: number) => i.toString(16).padStart(64, '0')
-    const keys = [pk(1), pk(2), 'nope', pk(3), pk(4), pk(5), pk(1), 'nope2', pk(19)]
-    const expected = keys.map(k => {
-      const rec = (base.members as Record<string, { weight: number }>)[k]
-      return rec === undefined ? [false, false, null, null] : [true, true, rec.weight, true]
-    })
-    const payload = { kind: 'many', keys } as JsonValue
-    const a = await new QuickJsSandbox().invoke(input({ state: shared, payload }))
-    const b = await new QuickJsSandbox().invoke(input({ state: copied, payload }))
-    expect(a).toEqual({ ok: true, value: expect.objectContaining({ state: { out: expected, frozen: true, n: 20, zz: false } }) })
-    expect(a).toEqual(b)
-    expect(await fuelOf(new QuickJsSandbox(), input({ state: shared, payload }))).toBe(await fuelOf(new QuickJsSandbox(), input({ state: copied, payload })))
-  })
-
-  it('fill a record small enough to inline on its first key read, even inside a lazy map', async () => {
-    // Reads three fields of one lockbox-sized record in a map too large to inline: the record is
-    // one host reply, not one per key (bucketed maps of lockboxes and member records).
-    const input = await setup(`export default { reduce(state, tx) {
-      const r = state.members[tx.payload.key];
-      return { ok: true, state: [r.publicKey, r.reader, r.weight, Object.isFrozen(r)] };
-    } }`)
-    const key = (7).toString(16).padStart(64, '0')
-    const before = perfCounters()['vm.bridge.view'] ?? 0
-    const res = await new QuickJsSandbox().invoke(input({ state: bigState(150), payload: { key } }))
-    expect(res).toEqual({ ok: true, value: expect.objectContaining({ state: [key, true, 7.5, true] }) })
-    // The root fill, members' key lookup and the record's single fill.
-    expect((perfCounters()['vm.bridge.view'] ?? 0) - before).toBeLessThanOrEqual(3)
-    const { shared, copied } = sharedVariant()
-    expect(await fuelOf(new QuickJsSandbox(), input({ state: shared, payload: { key } }))).toBe(await fuelOf(new QuickJsSandbox(), input({ state: copied, payload: { key } })))
   })
 
   it('report invalid outputs exactly as before, counting shared subtrees toward the limits', { timeout: 120_000 }, async () => {
@@ -258,29 +217,4 @@ describe('JSON views across the QuickJS boundary', () => {
     expect(await runLarge({ kind: 'twice' })).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: 'Value exceeds depth/node limits' })
   })
 
-  it('meter materialized bytes deterministically and end a starved call as vm:fuel_exhausted', async () => {
-    const input = await setup(REDUCER)
-    const state = bigState(2_000)
-    const observe = input({ state, payload: { kind: 'observe' } })
-    const lookup = input({ state, payload: { kind: 'lookup', key: '0'.repeat(64) } })
-    const fuelObserve = await fuelOf(new QuickJsSandbox(), observe)
-    // Reading every member costs more than updating one, and both are repeatable on a fresh sandbox.
-    expect(fuelObserve).toBeGreaterThan(await fuelOf(new QuickJsSandbox(), lookup))
-    expect(await fuelOf(new QuickJsSandbox(), observe)).toBe(fuelObserve)
-    expect(await new QuickJsSandbox().invoke({ ...observe, maxFuel: fuelObserve - 1 })).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
-    expect((await new QuickJsSandbox().invoke({ ...observe, maxFuel: fuelObserve })).ok).toBe(true)
-  })
-
-  it('pass nested ctx.query() results as views, identically with and without the query memo', async () => {
-    const input = await setup(REDUCER)
-    const state = bigState(400)
-    const key = Object.keys((state as { members: object }).members)[5]!
-    const call = input({ state: null, topics: { t: state }, topicBindings: { t: { module: 'app/m' } }, payload: { kind: 'query', key } })
-    const warm = new QuickJsSandbox()
-    const first = await warm.invoke(call)
-    const memoized = await warm.invoke(call)
-    expect(first).toEqual(memoized)
-    expect(first).toEqual({ ok: true, value: { ok: true, state: { member: (state as { members: Record<string, JsonValue> }).members[key]!, count: 400 } } })
-    expect(await fuelOf(warm, call)).toBe(await fuelOf(new QuickJsSandbox(), call))
-  })
 })

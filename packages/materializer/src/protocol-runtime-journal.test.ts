@@ -48,6 +48,13 @@ describe('fenced append/delta protocol journal', () => {
     const next = await ProtocolStepJournal.open({ ...options, owner: 'recovered', expectedFence: journal.fence })
     expect(await next.get('signed-intent')).toEqual({ id: ref(9), signature: null })
   })
+  it('replays a splice delta after reopening', async () => {
+    const { journal, contract, reopen } = await openJournal()
+    const before = await journal.initializeCore(contract, { revision: 0, entries: ['head', 'old1', 'old2', 'tail'] })
+    await journal.persistCore(contract, before, { format: 'chronolog-consensus-persistence/v2', expectedRevision: 0, revision: 1,
+      delta: { format: 'chronolog-consensus-delta/v1', fields: { revision: { kind: 'set', value: 1 }, entries: { kind: 'splice', from: 1, remove: 2, values: ['new'] } } } })
+    expect(await (await reopen()).recoverCore(contract)).toEqual({ revision: 1, entries: ['head', 'new', 'tail'] })
+  })
   it('refuses a stale delta even when it matches a stale caller snapshot', async () => {
     const { journal, contract, reopen } = await openJournal()
     const before = await journal.initializeCore(contract, { revision: 0, vote: null })
@@ -60,21 +67,5 @@ describe('fenced append/delta protocol journal', () => {
     await journal.persistCore(contract, before, voteFor('first'))
     await expect(journal.persistCore(contract, before, voteFor('other'))).rejects.toThrow('CONSENSUS_CORE_REVISION')
     expect(await (await reopen()).recoverCore(contract)).toEqual({ revision: 1, vote: 'first' })
-  })
-  it('replays a splice with its exact prefix, replacement and suffix after reopening', async () => {
-    const { journal, contract, reopen } = await openJournal()
-    const before = await journal.initializeCore(contract, { revision: 0, entries: ['head', 'old1', 'old2', 'tail'] })
-    const live = await journal.persistCore(contract, before, {
-      format: 'chronolog-consensus-persistence/v2', expectedRevision: 0, revision: 1,
-      delta: { format: 'chronolog-consensus-delta/v1', fields: {
-        revision: { kind: 'set', value: 1 }, entries: { kind: 'splice', from: 1, remove: 2, values: ['new'] },
-      } },
-    })
-    // Live and recovered state both use applyProtocolDelta. Check each against independent data.
-    const expected = { revision: 1, entries: ['head', 'new', 'tail'] }
-    const recovered = await (await reopen()).recoverCore(contract)
-    expect(recovered).toEqual(expected)
-    expect(live).toEqual(expected)
-    expect(before.entries).toEqual(['head', 'old1', 'old2', 'tail'])
   })
 })

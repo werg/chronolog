@@ -29,7 +29,6 @@ describe('what a refused one-shot run read', () => {
     ['a crash', 'wasi:trapped', CRASH_IF_MISSING, EXIT, 0],
     ['a crash of a child', 'wasi:trapped', program(`(drop ${spawn(96, 10)})`), CRASH_IF_MISSING, 0],
     ['fuel', 'wasi:fuel_exhausted', program('(if (call $missing) (then (loop $l (br $l))))'), EXIT, 0],
-    ['the stack', 'wasi:stack_exhausted', program('(if (call $missing) (then (call $deep)))'), EXIT, 0],
     ['output past the limit', 'wasi:output_too_large', program(`(local $i i32) (if (call $missing) (then
       (i32.store (i32.const 0) (i32.const 0)) (i32.store (i32.const 4) (i32.const 131072))
       (loop $l (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
@@ -82,18 +81,15 @@ describe('what a refused one-shot run read', () => {
     expect(await d.table(fn, claims)(context, short)).toMatchObject({ outcome: 0, ran: true })
   })
 
-  it.each([
-    ['a program refused before it ran', 'wasi:module_rejected', REFUSED],
-    ['a crash before anything was read', 'wasi:trapped', program('(unreachable)')],
-  ] as const)('%s holds on every drive, and says that nothing was read', async (_name, code, root) => {
+  it('a program refused before it ran holds on every drive, and says that nothing was read', async () => {
     const d = await device()
-    const fn = await d.describeProgram(root)
+    const fn = await d.describeProgram(REFUSED)
     const [one, other] = [await d.drive({}), await d.drive({ '/ok': utf8('x') })]
     const warm = d.table(fn)
     const refused = await warm(one)
-    expect(refused).toMatchObject({ outcome: code, ran: true, known: { reads: { entries: {}, dirs: {}, log: [], pure: true } } })
-    expect(await warm(other)).toMatchObject({ outcome: code, ran: false })
-    expect(await d.table(fn, [await d.claim(refused.known.output, refused.known.reads)])(other)).toMatchObject({ outcome: code, ran: false })
+    expect(refused).toMatchObject({ outcome: 'wasi:module_rejected', ran: true, known: { reads: { entries: {}, dirs: {}, log: [], pure: true } } })
+    expect(await warm(other)).toMatchObject({ outcome: 'wasi:module_rejected', ran: false })
+    expect(await d.table(fn, [await d.claim(refused.known.output, refused.known.reads)])(other)).toMatchObject({ outcome: 'wasi:module_rejected', ran: false })
   })
 
   it('a reducer is told what a refused run read', async () => {

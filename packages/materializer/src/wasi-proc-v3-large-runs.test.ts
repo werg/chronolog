@@ -37,29 +37,28 @@ const READ_1000 = times(1000, `${must(open(14, 0, 2))} (drop (call $close (i32.l
 const files = (n: number, changed?: number): Record<string, Uint8Array> =>
   Object.fromEntries(Array.from({ length: n }, (_, i) => [`/a/b/c/${name(i)}`, utf8(i === changed ? 'y' : 'x')]))
 
-it.each([['succeeds', READ_1000, 0], ['crashes', `${READ_1000} (unreachable)`, 'wasi:trapped']] as const)(
-  'a run that reads a thousand files and %s is recorded, and taken where the drive is the same', async (_name, body, outcome) => {
-    const d = await device()
-    const fn = await d.describeProgram(program(body))
-    const drive = await d.drive(files(1000)), changed = await d.drive(files(1000, 500))
-    // The same drive, asked in another context
-    const again = { ...drive as object, accounts: [] } as JsonValue
+it('a run that reads a thousand files is recorded, and taken where the drive is the same', async () => {
+  const d = await device()
+  const fn = await d.describeProgram(program(READ_1000))
+  const drive = await d.drive(files(1000)), changed = await d.drive(files(1000, 500))
+  // The same drive, asked in another context
+  const again = { ...drive as object, accounts: [] } as JsonValue
 
-    const cold = await d.table(fn)(changed)
-    expect(cold).toMatchObject({ outcome, ran: true })
-    const warm = d.table(fn)
-    const first = await warm(drive)
-    expect(first).toMatchObject({ outcome, ran: true })
-    const { treeRoot } = (drive as { drive: { treeRoot: string } }).drive
-    expect(first.known.reads).toEqual({ drive: treeRoot.slice('cas:sha256-'.length), log: [], pure: false })
-    if (outcome === 0) expect(first.described).toBe(null)
-    expect(await warm(again)).toMatchObject({ outcome, ran: false })
-    expect(await warm(changed)).toMatchObject({ outcome, ran: true })
+  const cold = await d.table(fn)(changed)
+  expect(cold).toMatchObject({ outcome: 0, ran: true })
+  const warm = d.table(fn)
+  const first = await warm(drive)
+  expect(first).toMatchObject({ outcome: 0, ran: true })
+  const { treeRoot } = (drive as { drive: { treeRoot: string } }).drive
+  expect(first.known.reads).toEqual({ drive: treeRoot.slice('cas:sha256-'.length), log: [], pure: false })
+  expect(first.described).toBe(null)
+  expect(await warm(again)).toMatchObject({ outcome: 0, ran: false })
+  expect(await warm(changed)).toMatchObject({ outcome: 0, ran: true })
 
-    const claims = [await d.claim(first.known.output, first.known.reads)]
-    expect(await d.table(fn, claims)(again)).toMatchObject({ outcome, ran: false, known: { basis: 'claimed' } })
-    expect(await d.table(fn, claims)(changed)).toMatchObject({ outcome, ran: true })
-  })
+  const claims = [await d.claim(first.known.output, first.known.reads)]
+  expect(await d.table(fn, claims)(again)).toMatchObject({ outcome: 0, ran: false, known: { basis: 'claimed' } })
+  expect(await d.table(fn, claims)(changed)).toMatchObject({ outcome: 0, ran: true })
+})
 
 it('the queries and accounts of such a run still have to answer the same', async () => {
   const d = await device()

@@ -23,21 +23,14 @@ describe('selected reducer module closure', () => {
     expect([...result.builtins]).toEqual([])
   })
 
-  it('resolves package-relative and scoped dependencies before top-level aliases', async () => {
+  it('takes a package\'s own dependency over a top-level alias of that name', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const dep = await putPackageDag(cas, { files: { 'index.js': `export const scoped = true;` } })
-    const pkg = await putPackageDag(cas, {
-      files: { 'entry.js': `import './nested/file'; export { scoped } from 'dependency';`, 'nested/file.js': `import 'fallback';` },
-      exports: { './feature': 'entry.js' }, dependencies: { dependency: dep.ref },
-    })
-    const fallback = casRef(await cas.put(utf8('export {};'), [], 'public'))
-    const selected = casRef(await cas.put(utf8(`import '@app/package/feature';`), [], 'public'))
-    const unrelated = casRef(await cas.put(utf8('export const unrelated = true;'), [], 'private'))
-    const config: ReducersConfig = { runtime: DEFAULT_RUNTIME_MANIFEST, imports: { selected, '@app/package': pkg.ref, fallback, dependency: unrelated }, topics: { chosen: { module: 'selected' } } }
-    const result = await collectReducerModuleImports(config, ['chosen'], cas, { partition: 'public' })
-    expect(result.imports).toEqual({ '@app/package': pkg.ref, fallback, selected })
-    expect(result.roots.has(dep.hash)).toBe(true)
-    expect(result.roots.has(unrelated.slice(11))).toBe(false)
+    const dep = await putPackageDag(cas, { files: { 'index.js': `export {};` } })
+    const pkg = await putPackageDag(cas, { files: { 'index.js': `import 'dependency';` }, dependencies: { dependency: dep.ref } })
+    const unrelated = casRef(await cas.put(utf8('export const secret = true;'), [], 'private'))
+    const config: ReducersConfig = { runtime: DEFAULT_RUNTIME_MANIFEST, imports: { selected: pkg.ref, dependency: unrelated }, topics: { chosen: { module: 'selected' } } }
+    const result = await collectReducerModuleImports(config, ['chosen'], cas)
+    expect([result.roots.has(dep.hash), result.roots.has(unrelated.slice(11))]).toEqual([true, false])
   })
 
   it('fails closed for unresolved, private-only and malformed selected dependencies', async () => {

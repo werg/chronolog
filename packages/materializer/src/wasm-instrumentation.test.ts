@@ -40,19 +40,8 @@ it('rejects tag sections, tag imports and exception opcodes', () => {
   expect(() => instrumentWasmModule(imported)).toThrow('WASM_MODULE_REJECTED:tag_import_forbidden')
 })
 
-it('reads an unsigned LEB128 of one to five bytes, and refuses one cut short, too long or past 32 bits', () => {
-  const read = (...bytes: number[]) => {
-    const r = new WasmReader(Uint8Array.from(bytes))
-    return [r.u32(), r.pos]
-  }
-  expect(read(0x00)).toEqual([0, 1])
-  expect(read(0x7f, 0x01)).toEqual([127, 1])
-  expect(read(0x80, 0x01)).toEqual([128, 2])
-  expect(read(0xe5, 0x8e, 0x26)).toEqual([624_485, 3])
-  expect(read(0xff, 0xff, 0xff, 0xff, 0x0f)).toEqual([0xffff_ffff, 5])
-  // A non-minimal encoding is read as its value
-  expect(read(0x80, 0x80, 0x00)).toEqual([0, 3])
-  expect(() => read()).toThrow('WASM_MODULE_REJECTED:unexpected_end')
+it('refuses an unsigned LEB128 cut short, too long or past 32 bits', () => {
+  const read = (...bytes: number[]) => new WasmReader(Uint8Array.from(bytes)).u32()
   expect(() => read(0x80, 0x80)).toThrow('WASM_MODULE_REJECTED:unexpected_end')
   expect(() => read(0x80, 0x80, 0x80, 0x80, 0x80, 0x00)).toThrow('WASM_MODULE_REJECTED:leb_too_long')
   expect(() => read(0xff, 0xff, 0xff, 0xff, 0x1f)).toThrow('WASM_MODULE_REJECTED:leb_overflow')

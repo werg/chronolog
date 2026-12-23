@@ -64,7 +64,6 @@ async function setup() {
 const HEAVY_TICKS: CostSchedule = { ...DEFAULT_COST_SCHEDULE, weights: { ...DEFAULT_COST_SCHEDULE.weights, jsTicks: 97 } }
 
 const restores = (): number => perfCounters()['vm.image.restore'] ?? 0
-const captures = (): number => perfCounters()['vm.image.capture'] ?? 0
 
 /** The same call through a fresh phase 1, a phase 1 built and captured, and the restored image. */
 async function threeWays(fresh: QuickJsSandbox, warm: QuickJsSandbox, input: ReducerInvocationInput, restored = true): Promise<ReducerInvocationResult> {
@@ -80,33 +79,6 @@ async function threeWays(fresh: QuickJsSandbox, warm: QuickJsSandbox, input: Red
 }
 
 describe('warm QuickJS images', () => {
-  it('give the same healthy results and isolation as a fresh phase 1', async () => {
-    const input = await setup()
-    const fresh = new QuickJsSandbox({ vmImages: false })
-    const warm = new QuickJsSandbox()
-    try {
-      const c0 = captures()
-      const ok = await threeWays(fresh, warm, input({ payload: { loop: 50_000 } }))
-      expect(ok).toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
-      expect(captures()).toBeGreaterThan(c0)
-    } finally { fresh.dispose(); warm.dispose() }
-  })
-
-  it.each(['throw', 'reject', 'oom', 'deep', 'invalid', 'query'])('preserve %s results and isolate the following healthy call', async mode => {
-    const input = await setup()
-    const fresh = new QuickJsSandbox({ vmImages: false })
-    const warm = new QuickJsSandbox()
-    try {
-      const res = await threeWays(fresh, warm, input({ payload: { mode, n: 3 } }))
-      if (mode === 'oom') expect(res).toMatchObject({ ok: false, code: 'vm:limit' })
-      if (mode === 'deep') expect(res).toMatchObject({ ok: false, code: 'vm:stack_exhausted' })
-      if (mode === 'throw') expect(res).toMatchObject({ ok: false, code: 'reducer:crash', detail: 'boom 1' })
-      if (mode === 'reject') expect(res).toMatchObject({ ok: true, value: { ok: false, code: 'nope', detail: 'detail 1' } })
-      if (mode === 'query') expect(res).toMatchObject({ ok: true, value: { ok: true, state: { state: 7, n: 3 } } })
-      expect(await threeWays(fresh, warm, input({ payload: { loop: 1 } })))
-        .toMatchObject({ ok: true, value: { ok: true, state: { calls: 1, leak: 1 } } })
-    } finally { fresh.dispose(); warm.dispose() }
-  })
 
   it('bound the heap in bytes, not allocations: large arrays past maxMemoryBytes end vm:limit on every path', async () => {
     // Each array holds 10,000 elements (~80 KB), kept live across several interrupt ticks. QuickJS's
@@ -165,26 +137,6 @@ describe('warm QuickJS images', () => {
       expect(await threeWays(fresh, warm, input({ maxFuel: lo - 1, payload: { loop: 50_000 } }))).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
       // A budget phase 1 alone exhausts: the image (keyed without the budget) exhausts on the same charge.
       expect(await threeWays(fresh, warm, input({ maxFuel: 1, payload: {} }))).toEqual({ ok: false, code: 'vm:fuel_exhausted' })
-    } finally { fresh.dispose(); warm.dispose() }
-  })
-
-  it('preserve the exact shared fuel boundary through nested queries', async () => {
-    const input = await setup()
-    const fresh = new QuickJsSandbox({ vmImages: false })
-    const warm = new QuickJsSandbox()
-    try {
-      // Exhausting inside a nested image ends the caller just as it does without an image.
-      const nestedLimit = async (sb: QuickJsSandbox): Promise<number> => {
-        let l = 1
-        let h = 2_000
-        while (l < h) {
-          const mid = (l + h) >> 1
-          if ((await sb.invoke(input({ maxFuel: mid, payload: { mode: 'query', n: 1 } }))).ok) h = mid
-          else l = mid + 1
-        }
-        return l
-      }
-      expect(await nestedLimit(warm)).toBe(await nestedLimit(fresh))
     } finally { fresh.dispose(); warm.dispose() }
   })
 

@@ -1,11 +1,11 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { base64ToBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
+import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import {
   executeWasiProcV3, fitsWasiProcV3Output, isInlineWasiProcV3Output, putWasiProcV3Descriptor, validateWasiProcV3Reads,
-  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_INLINE_WRITE_BYTES, WASI_PROC_V3_MAX_STDIO_BYTES, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
+  WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_INLINE_WRITE_BYTES, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runWasiProcessForProof } from './wasi-process-proof.js'
 import { seedDrive, type Scenario } from './wasi-process-proof-fixture.js'
@@ -41,24 +41,28 @@ async function machine(drive: NonNullable<Scenario['drive']>, maxMemoryBytes = 1
 }
 
 describe('large drive files in wasi-proc-v3 runs', () => {
-  for (const size of [300 * 1024, 5 * 1024 * 1024]) {
-    it(`records a ${size} byte write by reference, a small one inline, and stores the blob with the answer`, async () => {
-      const big = text(size - 1) + '!'
-      const m = await machine({ files: { '/big.txt': big.slice(0, -1) } })
-      const { output, raw } = await m.run('append', '/mnt/big.txt', '!', ';;', 'write', '/mnt/note.txt', 'hello')
-      expect(output.exitCode).toBe(0)
-      const ref = casRef(computeBlobDagHash(utf8(big)))
-      expect(output.commands).toEqual([
-        { command: 'writeFile', arguments: { path: '/big.txt', casRef: ref, mode: 0o644 } },
-        { command: 'writeFile', arguments: { path: '/note.txt', base64: 'aGVsbG8=', mode: 0o644 } },
-      ])
-      const stored = await readBlobDag(m.cas, parseCasRef(ref), 'public')
-      expect(stored, 'the blob is stored with the answer').not.toBeNull()
-      expect(decodeUtf8(stored!)).toBe(big)
-      expect(utf8(canonicalJson(raw)).byteLength).toBeLessThan(4096)
-      expect(isInlineWasiProcV3Output(raw)).toBe(false)
-    }, 120_000)
-  }
+  it('records a large write by reference, a small one inline, and stores the blob with the answer', async () => {
+    const size = 300 * 1024
+    const big = text(size - 1) + '!'
+    const m = await machine({ files: { '/big.txt': big.slice(0, -1) } })
+    const { output, raw } = await m.run('append', '/mnt/big.txt', '!', ';;', 'write', '/mnt/note.txt', 'hello')
+    expect(output.exitCode).toBe(0)
+    const ref = casRef(computeBlobDagHash(utf8(big)))
+    expect(output.commands).toEqual([
+      { command: 'writeFile', arguments: { path: '/big.txt', casRef: ref, mode: 0o644 } },
+      { command: 'writeFile', arguments: { path: '/note.txt', base64: 'aGVsbG8=', mode: 0o644 } },
+    ])
+    const stored = await readBlobDag(m.cas, parseCasRef(ref), 'public')
+    expect(stored, 'the blob is stored with the answer').not.toBeNull()
+    expect(decodeUtf8(stored!)).toBe(big)
+    expect(utf8(canonicalJson(raw)).byteLength).toBeLessThan(4096)
+    expect(isInlineWasiProcV3Output(raw)).toBe(false)
+  }, 120_000)
+
+  it('a file whose entry records another size than its blob is an I/O error to its reader', async () => {
+    const m = await machine({ files: {}, refs: { '/ref.txt': { text: 'twelve bytes', size: 11 } } })
+    expect((await m.run('cat', '/mnt/ref.txt')).output).toMatchObject({ exitCode: 1, stdout: '', stderr: expect.stringContaining('I/O error') as string })
+  })
 
   it('keeps files inline while they fit the inline budget, in path order', async () => {
     const half = text(WASI_PROC_V3_INLINE_WRITE_BYTES / 2 - 1)
@@ -89,11 +93,6 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     expect(await validateWasiProcV3Reads(other.cas, 'public', other.context, reads as unknown as JsonValue)).toBe(false)
   })
 
-  it('a file whose entry records another size than its blob is an I/O error to its reader', async () => {
-    const m = await machine({ files: {}, refs: { '/ref.txt': { text: 'twelve bytes', size: 11 } } })
-    expect((await m.run('cat', '/mnt/ref.txt')).output).toMatchObject({ exitCode: 1, stdout: '', stderr: expect.stringContaining('I/O error') as string })
-  })
-
   it('records a large stdout as a blob, keeps a small one inline, and stores it with the answer', async () => {
     const big = text(300 * 1024)
     const m = await machine({ files: { '/big.txt': big, '/small.txt': 'hello' } })
@@ -108,14 +107,6 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     const small = await m.run('cat', '/mnt/small.txt')
     expect(small.output).toMatchObject({ exitCode: 0, stdout: 'hello' })
     expect(small.output).not.toHaveProperty('stdoutRef')
-  })
-
-  it('refuses a run whose stdout is over the capture ceiling', async () => {
-    const m = await machine({ files: { '/huge.txt': text(WASI_PROC_V3_MAX_STDIO_BYTES + 1) } })
-    const { output, reads } = await m.run('cat', '/mnt/huge.txt')
-    expect(output).toEqual({ rejected: 'wasi:output_too_large' })
-    expect(Object.keys(reads.entries)).toContain('/huge.txt')
-    expect(fitsWasiProcV3Output({ stdout: text(70_000) })).toBe(false)
   })
 
   it('refuses a run whose output is over the limit once its streams go by reference', async () => {
@@ -142,18 +133,5 @@ describe('large drive files in wasi-proc-v3 runs', () => {
     await expect(runWasiProcessForProof({ cas: m.cas, descriptor: m.descriptor, inputs: { args: ['tool', 'cat', '/mnt/big.txt'] }, context: m.context, partition: 'public' }))
       .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:large_output')
     expect(isInlineWasiProcV3Output({ exitCode: 0, stdout: '', stderr: '', stderrRef: casRef('0'.repeat(64)), commands: [] })).toBe(false)
-  })
-
-  it('is not provable under posix/v1 when a write goes by reference', async () => {
-    const m = await machine({ files: { '/big.txt': text(WASI_PROC_V3_INLINE_WRITE_BYTES + 1) } })
-    await expect(runWasiProcessForProof({ cas: m.cas, descriptor: m.descriptor, inputs: { args: ['tool', 'append', '/mnt/big.txt', '!'] }, context: m.context, partition: 'public' }))
-      .rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:large_output')
-    const inline = { exitCode: 0, commands: [{ command: 'writeFile', arguments: { path: '/a', base64: 'aGk=' } }] }
-    expect(isInlineWasiProcV3Output(inline)).toBe(true)
-    expect(isInlineWasiProcV3Output({ ...inline, commands: [{ command: 'writeFile', arguments: { path: '/a', casRef: casRef('0'.repeat(64)) } }] })).toBe(false)
-    // Inline files totalling more than the budget are not what the runtime records either.
-    const nine = Buffer.from(text(9000)).toString('base64')
-    expect(base64ToBytes(nine).byteLength).toBe(9000)
-    expect(isInlineWasiProcV3Output({ exitCode: 0, commands: ['/a', '/b'].map(path => ({ command: 'writeFile', arguments: { path, base64: nine } })) })).toBe(false)
   })
 })

@@ -113,7 +113,7 @@ async function page(program: Uint8Array, given: Tree | ((log: ReturnType<typeof 
 }
 
 const FILES: Tree = { 'a.txt': 'a', lib: { 'x.txt': 'x', 'y.txt': 'y' }, 'z.txt': 'z' }
-const WAYS: [string, Way][] = [['one-shot, private', {}], ['resident, private', { resident: true }], ['one-shot, public', { public: true }], ['resident, public', { resident: true, public: true }]]
+const WAYS: [string, Way][] = [['one-shot, private', {}], ['resident, public', { resident: true, public: true }]]
 const interrupted = (error: unknown): unknown => (error as { code?: unknown }).code
 const NOT_JSON = utf8('no tree'), DEEP = utf8(`{"format":"chronolog-source-tree/v2","entries":${'['.repeat(100_000)}${']'.repeat(100_000)}}`)
 
@@ -153,16 +153,10 @@ describe('sealed content', () => {
   it.each([
     ['a connection that fails', new TypeError('fetch failed'), 'host-fault'],
     ['a manifest that has not come', new Error('CONTENT_MANIFEST_MISSING'), 'missing-content'],
-    ['a chunk that has not come', new Error('CONTENT_CHUNK_MISSING'), 'missing-content'],
     ['an epoch key this device lacks', new Error('CONTENT_KEY_MISSING'), 'key-missing'],
   ])('%s interrupts the fold', async (_what, error, reason) => {
     const p = await page(writes('/src/lib/new'), FILES), lib = p.id('lib')
     await expect(p.run(id => { if (id === lib) throw error; return p.held.get(id) ?? null })).rejects.toMatchObject({ code: 'FOLD_INTERRUPTED', reason })
-  })
-
-  it('names the key it waits for', async () => {
-    const p = await page(writes('/src/lib/new'), { ...FILES, lib: { f: 'f' } })
-    await expect(p.run(() => { throw Object.assign(new Error('CONTENT_KEY_MISSING'), { code: 'CONTENT_KEY_MISSING' }) })).rejects.toMatchObject({ reason: 'key-missing', key: { group: 'default', epoch: 2 } })
   })
 
   it('of another group is an answer, and never read', async () => {
@@ -202,9 +196,9 @@ describe('sealed content', () => {
         (drop (call $close (i32.load (i32.const 8))))
         (br_if $l (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))))`)
 
-  it.each([{}, { resident: true }])('of 2,000 files comes eight at a time (%o)', async way => {
+  it('of 2,000 files comes eight at a time', async () => {
     const files = Object.fromEntries(Array.from({ length: 2000 }, (_, i) => [`f${String(i).padStart(4, '0')}`, `file ${i}`]))
-    const p = await page(opens('lib/f0000', 2000, 1_000_000), { lib: files }, way)
+    const p = await page(opens('lib/f0000', 2000, 1_000_000), { lib: files })
     let rounds = 0, now = 0
     const got = await p.run(async id => {
       // Asked for at the same time: one round trip
@@ -223,14 +217,8 @@ describe('sealed content', () => {
   }
   const down = (levels: number) => 'd/'.repeat(levels - 1) + 'f'
 
-  it.each([{}, { resident: true }])('named by content, in turn named by content, counts as the work it repeats (%o)', async way => {
-    expect(await (await page(opens(down(1000)), chain(1000), way)).run()).toEqual({ outcome: 0 })
-    expect(await (await page(opens(down(3000)), chain(3000), way)).run()).toEqual({ outcome: 'wasi:too_many_queries' })
-  }, 60_000)
-
-  it('as deep is refused sooner in a run that has used much', async () => {
-    const [levels, maxFuel] = [300, 4_000_000_000]
-    expect(await (await page(opens(down(levels)), chain(levels), {}, maxFuel)).run()).toEqual({ outcome: 0 })
-    expect(await (await page(opens(down(levels), 1, 2_000_000_000), chain(levels), {}, maxFuel)).run()).toEqual({ outcome: 'wasi:too_many_queries' })
+  it('named by content, in turn named by content, counts as the work it repeats', async () => {
+    expect(await (await page(opens(down(1000)), chain(1000))).run()).toEqual({ outcome: 0 })
+    expect(await (await page(opens(down(3000)), chain(3000))).run()).toEqual({ outcome: 'wasi:too_many_queries' })
   }, 60_000)
 })

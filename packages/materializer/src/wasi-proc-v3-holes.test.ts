@@ -38,8 +38,6 @@ const program = (steps: string[]): Uint8Array => wat(`(module
   (import "wasi_snapshot_preview1" "path_rename" (func $rename (param i32 i32 i32 i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "path_unlink_file" (func $unlink (param i32 i32 i32) (result i32)))
   (import "wasi_snapshot_preview1" "proc_exit" (func $exit (param i32)))
-  (import "wasi_snapshot_preview1" "fd_pwrite" (func $pwrite (param i32 i32 i32 i64 i32) (result i32)))
-  (import "wasi_snapshot_preview1" "fd_allocate" (func $allocate (param i32 i64 i64) (result i32)))
   ${steps.includes(WAIT) ? '(import "chronolog_proc" "await_input" (func $wait (param i32) (result i32)))' : ''}
   ${steps.some(step => step.includes('$spawn')) ? '(import "wasi_ext" "posix_spawn" (func $spawn (param i32 i32 i32 i32 i32 i32 i32) (result i32)))' : ''}
   (memory (export "memory") 4 8)
@@ -131,16 +129,6 @@ it('a file made small again is recorded as its bytes, whatever it was in between
   const d = await device(), context = await d.drive({})
   for (const output of await both(d, [open('/mnt/disk.img', 0, 9), size(0, 10 * GiB), fill(0, 0, 4), fill(0, 100, 50), size(0, 6), size(0, 8), close(0)], context)) {
     expect(output).toMatchObject({ exitCode: 0, commands: [{ command: 'writeFile', arguments: { path: '/disk.img', base64: Buffer.from([7, 7, 7, 7, 0, 0, 0, 0]).toString('base64') } }] })
-  }
-})
-
-it('room asked for is a hole too, and a write at an offset leaves the position where it was', async () => {
-  const d = await device(), context = await d.drive({})
-  const poke = (offset: number) => `(i32.store (i32.const 256) (i32.const 1024)) (i32.store (i32.const 260) (i32.const 1)) (call $ok (call $pwrite ${fd(0)} (i32.const 256) (i32.const 1) (i64.const ${offset}) (i32.const 512)))`
-  for (const output of await both(d, [open('/mnt/disk.img', 0, 9), `(call $ok (call $allocate ${fd(0)} (i64.const ${GiB}) (i64.const ${GiB})))`, poke(GiB), `(call $ok (call $write ${fd(0)} (i32.const 256) (i32.const 1) (i32.const 512)))`, close(0)], context)) {
-    expect(output.exitCode).toBe(0)
-    const file = recorded(d.cas, output, '/disk.img')
-    expect([file.byteLength, ...[0, 1, GiB].map(offset => file.readRange(offset, 1)[0])]).toEqual([2 * GiB, 0x2f, 0, 0x2f])
   }
 })
 

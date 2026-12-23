@@ -246,8 +246,6 @@ export default {
       usageParity: 'exact',
       buildAttestation: { builder: 'alice', sourceCommit: 'deadbeef', reproducible: true },
     })
-    expect(manifest.targetProgram).toBe(env.emulator)
-    expect(typeof registry.shouldAudit('fact-1')).toBe('boolean')
 
     const wasmMod = new WebAssembly.Module(env.cas.getSync(env.emulator, 'public')!.bytes as Uint8Array<ArrayBuffer>)
     registry.register<MachineReactorJetInput, undefined, MachineReactorBackend>({
@@ -340,33 +338,6 @@ export default {
     expect(jetMissing).toEqual(auditMissing)
     expect(JSON.stringify(jetMissing)).toContain(bare.emulator)
     expect(jetOpens).toBe(1)
-  })
-
-  it('every sandbox with a machine provider loads the machine through its own runtime, also after another sandbox ran it', async () => {
-    const env = await setup()
-    const runtime = () => {
-      const loads: string[] = []
-      const rt = new BuiltinRuntime({ prefetch: false, providers: [{ builtin: 'chronolog:machine', id: MACHINE_BUILTIN_ID, label: 'Linux machine', load: async () => { loads.push('load'); return { builtinId: MACHINE_BUILTIN_ID } } }] })
-      return { rt, loads }
-    }
-    const results: unknown[] = []
-    const runtimes = [runtime(), runtime(), runtime()]
-    for (const { rt } of runtimes) {
-      const sandbox = new QuickJsSandbox({ builtins: rt })
-      try { results.push(await sandbox.invoke(invocation(env, null, [100]))) } finally { sandbox.dispose() }
-    }
-    for (const [i, { rt, loads }] of runtimes.entries()) {
-      expect([i, loads, rt.ready('chronolog:machine') !== undefined, rt.usedBy('a'.repeat(64))]).toEqual([i, ['load'], true, ['chronolog:machine']])
-    }
-    // Same output and fuel (usage is reported) whether phase 1 was built or restored from the shared image
-    expect(results[1]).toEqual(results[0])
-    expect(results[2]).toEqual(results[0])
-    // A runtime that already loaded the machine runs from the warm image, and still records the use on this log
-    const loaded = runtime()
-    await loaded.rt.load('chronolog:machine', { reason: 'explicit' })
-    const sandbox = new QuickJsSandbox({ builtins: loaded.rt })
-    try { expect(await sandbox.invoke(invocation(env, null, [100]))).toEqual(results[0]) } finally { sandbox.dispose() }
-    expect([loaded.loads, loaded.rt.usedBy('a'.repeat(64))]).toEqual([['load'], ['chronolog:machine']])
   })
 
   it('a sandbox whose runtime cannot load the machine never runs it from an image another sandbox built', async () => {

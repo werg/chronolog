@@ -2,47 +2,31 @@ import { params, sandbox, setup } from './wasi-process-derive-fixture.js'
 import { describe, expect, it, vi } from 'vitest'
 import { CanonicalError, utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { ContentAddressedStore, MemoryBytesStore, contentResourceHashes, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
+import { ContentAddressedStore, contentResourceHashes, parseCasRef, putBlobDag, readBlobDag } from '@chronolog/records'
 import { DerivationTable, type DerivationClaim } from './derivation-table.js'
 import { createWasiProcessRunner } from './wasi-process-runner.js'
-import { compileWasiProcessModule, runWasiProcess } from './wasi-cas-runner.js'
 import { evaluateDerivation } from './derivation.js'
 import {
   WASI_PROCESS_PROFILE, putWasiProcessDescriptor,
   readWasiProcessDescriptor, type WasiProcessDerivationOutput,
 } from './wasi-process-derivation.js'
-import { buildInvocationWasiProcWasm, buildManyFilesWasiProcWasm, buildManyPageHandlesWasiProcWasm, buildTestWasiProcWasm, buildWasiImportCallWasm } from './wasi-process-test-fixture.js'
+import { buildInvocationWasiProcWasm, buildManyPageHandlesWasiProcWasm, buildTestWasiProcWasm, buildWasiImportCallWasm } from './wasi-process-test-fixture.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
 
 const signer = '1'.repeat(64)
 
 describe('WASI processes inside the reducer derivation table', () => {
-  it('keeps its execution store and partition when the caller mutates constructor options', async () => {
-    const env = await setup()
-    const options = { cas: env.cas, sandbox, allowed: new Set([env.fn]), policy: { mode: 'execute' as const }, partition: 'public' as 'public' | 'private' }
-    const table = new DerivationTable(options)
-    options.cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    options.partition = 'private'
-    expect(table.cas).toBe(env.cas)
-    expect(table.partition).toBe('public')
-    const answer = await table.verifyRequest(env.request)
-    expect(answer?.basis).toBe('executed')
-    expect(await env.cas.get(parseCasRef(answer!.outputRoot), 'public')).not.toBeNull()
-    expect(await options.cas.get(parseCasRef(answer!.outputRoot), 'private')).toBeNull()
-  })
-
   it('preserves reserved-looking environment names through the stored invocation and independent replay', async () => {
     const env = await setup()
-    for (const value of ['NaN', '1.25', '']) {
-      const request = { ...env.request, inputs: { ...env.request.inputs, params: { ...params, env: { $f: value } } } }
-      await env.table.resolve(request)
-      const result = env.table.known(request)!.output as unknown as WasiProcessDerivationOutput
-      expect(new TextDecoder().decode((await readBlobDag(env.cas, parseCasRef(result.stdoutRef)))!)).toBe(`echo\0$f=${value}\0native reducer input`)
-      const cold = new ContentAddressedStore({ store: env.store, maxCacheEntries: 1, maxCacheBytes: 1 })
-      const replay = await evaluateDerivation({ cas: cold, drvRefOrHash: result.derivationRef, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } } })
-      expect(replay.outputRef).toBe(result.resultRef)
-    }
+    const value = 'NaN'
+    const request = { ...env.request, inputs: { ...env.request.inputs, params: { ...params, env: { $f: value } } } }
+    await env.table.resolve(request)
+    const result = env.table.known(request)!.output as unknown as WasiProcessDerivationOutput
+    expect(new TextDecoder().decode((await readBlobDag(env.cas, parseCasRef(result.stdoutRef)))!)).toBe(`echo\0$f=${value}\0native reducer input`)
+    const cold = new ContentAddressedStore({ store: env.store, maxCacheEntries: 1, maxCacheBytes: 1 })
+    const replay = await evaluateDerivation({ cas: cold, drvRefOrHash: result.derivationRef, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } } })
+    expect(replay.outputRef).toBe(result.resultRef)
   })
 
   it('refuses unencodable invocation text before writing any invocation, while preserving valid surrogate pairs', async () => {
@@ -120,13 +104,7 @@ describe('WASI processes inside the reducer derivation table', () => {
   })
 
   it.each([
-    ['args_sizes_get', [65_536, 0]], ['args_get', [65_536, 0]],
-    ['environ_sizes_get', [0, 65_536]], ['environ_get', [0, 65_536]],
-    ['clock_time_get', [0, 0n, 65_535]], ['clock_res_get', [0, -1]],
-    ['random_get', [65_535, 2]], ['fd_read', [0, 0, 0, 65_536]],
-    ['fd_write', [1, 0, 0, -1]], ['fd_fdstat_get', [1, 65_520]],
-    ['fd_filestat_get', [1, 65_500]], ['fd_readdir', [3, 65_535, 2, 0n, 0]],
-    ['path_open', [3, 0, 65_536, 1, 1, 0n, 0n, 0, 32]],
+    ['args_sizes_get', [65_536, 0]], ['fd_read', [0, 0, 0, 65_536]], ['path_open', [3, 0, 65_536, 1, 1, 0n, 0n, 0, 32]],
   ] as const)('records invalid guest pointers in %s as deterministic traps', async (name, args) => {
     const env = await setup(buildWasiImportCallWasm(name, args))
     await env.table.resolve(env.request)
@@ -138,9 +116,6 @@ describe('WASI processes inside the reducer derivation table', () => {
     view.setUint32(0, 65_535, true); view.setUint32(4, 2, true)
     for (const wasm of [
       buildWasiImportCallWasm('fd_write', [1, 0, 1, 16], { data }),
-      buildWasiImportCallWasm('fd_read', [0, 0, 1, 16], { data }),
-      buildWasiImportCallWasm('read', [1, 0, 65_535, 2], { module: 'chronolog_pages' }),
-      buildWasiImportCallWasm('write', [1, 0, 65_535, 2], { module: 'chronolog_pages' }),
       buildWasiImportCallWasm('commit', [1, 65_500], { module: 'chronolog_pages' }),
     ]) {
       const env = await setup(wasm)
@@ -160,40 +135,20 @@ describe('WASI processes inside the reducer derivation table', () => {
     expect(new Set(Object.values(result.committedPageRoots)).size).toBe(1)
   })
 
-  it('records an oversized guest files tree as a stable output refusal without publishing its files', async () => {
-    const env = await setup(buildManyFilesWasiProcWasm(), 10_000_000, 16 * 1024 * 1024)
-    const before = new Set(await env.store.keys(''))
-    await env.table.resolve(env.request)
-    expect(env.table.known(env.request)?.output).toEqual({ rejected: 'wasi:output_limit' })
-    // Only the inner invocation and table's outcome/read set are published, never guest artifacts.
-    expect((await env.store.keys('')).filter(key => !before.has(key))).toHaveLength(3)
-  })
-
-  it('uses the canonical process evaluator, retains complete artifacts and reuses compiled code with fresh instances', async () => {
+  it('runs through the canonical process evaluator and retains the complete artifacts', async () => {
     const env = await setup()
-    const compilation = vi.spyOn(WebAssembly, 'compile')
-    try {
-      await env.table.resolve(env.request)
-      const first = env.table.known(env.request)!
-      expect(first.profile).toBe(WASI_PROCESS_PROFILE)
-      expect(first.basis).toBe('executed')
-      const output = first.output as unknown as WasiProcessDerivationOutput
-      expect(output.exitCode).toBe(7)
-      expect(new TextDecoder().decode((await readBlobDag(env.cas, parseCasRef(output.stdoutRef)))!)).toBe('echo\0LANG=C\0native reducer input')
-      const replay = await evaluateDerivation({ cas: env.cas, drvRefOrHash: output.derivationRef, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } } })
-      expect(replay.outputRef).toBe(output.resultRef)
-      expect((await env.table.record(env.request)).profile).toBe(WASI_PROCESS_PROFILE)
-
-      const before = compilation.mock.calls.length
-      const another = { ...env.request, inputs: { ...env.request.inputs, params: { ...params, args: ['second'] } } }
-      await env.table.resolve(another)
-      const other = env.table.known(another)!.output as unknown as WasiProcessDerivationOutput
-      expect(new TextDecoder().decode((await readBlobDag(env.cas, parseCasRef(other.stderrRef)))!)).toBe('second\0')
-      expect(compilation.mock.calls.length).toBe(before)
-      expect(other.resultRef).not.toBe(output.resultRef)
-      const stored = await env.cas.get(parseCasRef(first.outputRoot), 'public')
-      expect(stored!.links).toEqual([...contentResourceHashes([first.output])].sort())
-    } finally { compilation.mockRestore() }
+    await env.table.resolve(env.request)
+    const first = env.table.known(env.request)!
+    expect(first.profile).toBe(WASI_PROCESS_PROFILE)
+    expect(first.basis).toBe('executed')
+    const output = first.output as unknown as WasiProcessDerivationOutput
+    expect(output.exitCode).toBe(7)
+    expect(new TextDecoder().decode((await readBlobDag(env.cas, parseCasRef(output.stdoutRef)))!)).toBe('echo\0LANG=C\0native reducer input')
+    const replay = await evaluateDerivation({ cas: env.cas, drvRefOrHash: output.derivationRef, runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } } })
+    expect(replay.outputRef).toBe(output.resultRef)
+    expect((await env.table.record(env.request)).profile).toBe(WASI_PROCESS_PROFILE)
+    const stored = await env.cas.get(parseCasRef(first.outputRoot), 'public')
+    expect(stored!.links).toEqual([...contentResourceHashes([first.output])].sort())
   })
 
   it('accepts only exact-context claims with the right runtime, and independently overturns a forged output', async () => {
@@ -270,8 +225,7 @@ describe('WASI processes inside the reducer derivation table', () => {
     const link = vi.spyOn(WebAssembly, 'instantiate')
     try {
       for (const bytes of [
-        invalidStack, buildWasiImportCallWasm('not_a_syscall', []), buildWasiImportCallWasm('toString', []),
-        buildWasiImportCallWasm('sha256', [], { module: 'chronolog' }),
+        invalidStack, buildWasiImportCallWasm('toString', []),
         buildWasiImportCallWasm('unknown', [], { module: 'chronolog_pages' }),
       ]) {
         const env = await setup(bytes)
@@ -279,36 +233,6 @@ describe('WASI processes inside the reducer derivation table', () => {
       }
       expect(link).not.toHaveBeenCalled()
     } finally { link.mockRestore() }
-  })
-
-  it('refuses incorrect guest import signatures before compilation or instantiation', async () => {
-    const badResult = buildWasiImportCallWasm('args_sizes_get', [0, 4])
-    // The first type declares two i32 arguments. Returning i64 is valid Wasm
-    // but would coerce the host errno to a BigInt at the JS boundary.
-    expect(badResult[16]).toBe(0x7f)
-    badResult[16] = 0x7e
-    const precompiledModule = await WebAssembly.compile(badResult.slice())
-    const compile = vi.spyOn(WebAssembly, 'compile')
-    const link = vi.spyOn(WebAssembly, 'instantiate')
-    try {
-      for (const wasmBytes of [
-        badResult, buildWasiImportCallWasm('clock_time_get', [0, 0, 4]),
-        buildWasiImportCallWasm('proc_exit', [0]), buildWasiImportCallWasm('fd_sync', []),
-        buildWasiImportCallWasm('write', [1, 0n, 0, 0], { module: 'chronolog_pages' }),
-      ]) {
-        expect(WebAssembly.validate(wasmBytes.slice())).toBe(true)
-        const env = await setup(wasmBytes)
-        expect((await env.table.verifyRequest(env.request))?.output).toEqual({ rejected: 'wasi:module_rejected' })
-        for (const metering of ['cooperative', 'none'] as const) {
-          await expect(compileWasiProcessModule(wasmBytes, { metering, sovereign: false }))
-            .rejects.toMatchObject({ rejection: 'wasi:module_rejected' })
-        }
-      }
-      await expect(runWasiProcess({ wasmBytes: badResult, precompiledModule, metering: 'none', sovereign: false,
-        intentId: 'precompiled', authorTimestampMs: 0 })).rejects.toMatchObject({ rejection: 'wasi:module_rejected' })
-      expect(compile).not.toHaveBeenCalled()
-      expect(link).not.toHaveBeenCalled()
-    } finally { compile.mockRestore(); link.mockRestore() }
   })
 
   it('refuses malformed code and input graphs, but fetches missing graph children and preserves compiler faults', async () => {

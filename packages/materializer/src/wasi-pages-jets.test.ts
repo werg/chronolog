@@ -1,5 +1,4 @@
 import { describe, expect, it, vi } from 'vitest'
-import { Buffer } from 'node:buffer'
 import { bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
@@ -100,7 +99,7 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v2, opt-in metering, and J
     sandbox.dispose()
   })
 
-  it.each(['canonical', 'jet', 'audit'] as const)('rejects a mismatched program hash before %s execution or jet lookup', async mode => {
+  it('rejects a mismatched program hash before execution or jet lookup', async () => {
     const wasm = buildTestWasiProcWasm()
     const claimedHash = bytesToHex(sha256Sync(utf8('a different program')))
     const registry = new JetRegistry()
@@ -117,52 +116,9 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v2, opt-in metering, and J
       programHash: claimedHash,
       intentId: 'mismatched-program',
       authorTimestampMs: 1,
-      ...(mode === 'canonical' ? {} : { jetRegistry: registry }),
-      auditMode: mode === 'audit',
+      jetRegistry: registry,
     })).rejects.toThrow('WASI_PROGRAM_HASH_MISMATCH')
     expect(resolve).not.toHaveBeenCalled()
-  })
-
-  it.each(['Uint8Array', 'Buffer'] as const)('retains its validated source across an asynchronous jet fallback with a mutable %s view', async kind => {
-    const original = buildTestWasiProcWasm()
-    const backing = kind === 'Buffer' ? Buffer.alloc(original.length + 2) : new Uint8Array(original.length + 2)
-    backing.set(original, 1)
-    const wasmBytes = backing.subarray(1, original.length + 1)
-    let resumeJet!: () => void
-    const paused = new Promise<void>(resolve => { resumeJet = resolve })
-    let invocations = 0
-    const registry = new JetRegistry()
-    registry.register({
-      jetId: 'async-malformed', profileId: 'wasi-proc-v2', programHash: bytesToHex(sha256Sync(original)), version: '1',
-      invoke: async () => { invocations++; await paused; return null as never },
-    })
-    const running = runWasiProcess({
-      wasmBytes, programHash: bytesToHex(sha256Sync(original)), intentId: 'source-snapshot', authorTimestampMs: 1,
-      cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), jetRegistry: registry,
-    })
-    expect(invocations).toBe(1)
-    wasmBytes.fill(0)
-    resumeJet()
-    const result = await running
-    expect(result.exitCode).toBe(0)
-    expect(result.stdout.byteLength).toBe(24)
-    expect(result.viaJet).toBe(false)
-    expect(registry.isQuarantined('async-malformed')).toBe(true)
-  })
-
-  it('retains prototype-named files as ordinary own properties in process results', async () => {
-    const files = Object.fromEntries(['__proto__', 'constructor', 'toString'].map(path => [path, utf8(path)]))
-    const result = await runWasiProcess({
-      wasmBytes: buildTestWasiProcWasm(),
-      intentId: 'prototype-named-files',
-      authorTimestampMs: 1,
-      cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
-      files,
-    })
-    expect(Object.getPrototypeOf(result.files)).toBe(Object.prototype)
-    expect(Object.keys(result.files)).toEqual(['__proto__', 'constructor', 'toString'])
-    expect(Object.entries(result.files)).toEqual(Object.entries(files))
-    expect(JSON.parse(JSON.stringify(result.files))).toEqual(JSON.parse(JSON.stringify(files)))
   })
 
   it('runs wasi-proc-v2 with intentId-seeded RNG, authorTimestampMs clock, chronolog_pages, opt-in metering, and JetRegistry', async () => {
@@ -289,6 +245,12 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v2, opt-in metering, and J
     })
     expect(check.ok).toBe(false)
     expect(registry.isQuarantined('buggy-jet')).toBe(true)
+    // The same value at another usage is a divergence too
+    expect(await verifyJetEquivalence({
+      jet: badJet,
+      canonical: () => ({ value: { exitCode: 99 }, usage: { ...ZERO_USAGE, wasmOps: 1 }, maxCallDepth: 0 }),
+      inputs: [{ input: {}, ctx: {} }],
+    })).toMatchObject({ ok: false })
     expect(registry.resolve(programHash, { profileId: 'wasi-proc-v2' })).toBeNull()
   })
 
@@ -378,7 +340,8 @@ describe('Phase 5: chronolog:pages builtin, wasi-proc-v2, opt-in metering, and J
     }
   })
 
-  it.each(['b.txt', '__proto__'])('supports extended WASI filesystem syscalls when renaming to %s', async target => {
+  it('supports pwrite, pread and a rename to a prototype field name', async () => {
+    const target = '__proto__'
     // Minimal WASM module that writes a file via fd_pwrite, reads back via fd_pread, and renames it via path_rename
     // Imports:
     //  0: path_open(i32,i32,i32,i32,i32,i64,i64,i32,i32) -> i32

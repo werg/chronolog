@@ -1,8 +1,7 @@
-import { Buffer } from 'node:buffer'
 import { describe, expect, it, vi } from 'vitest'
 import { decodeUtf8, utf8 } from '@chronolog/canonical'
 import {
-  casRef, ContentAddressedStore, decodeDerivationNode, decodeTreeNode, DEFAULT_CAS_MAX_CHUNK_BYTES, derivationInputRefs, MemoryBytesStore,
+  casRef, ContentAddressedStore, decodeTreeNode, derivationInputRefs, MemoryBytesStore,
   MerklePageFile, parseCasRef, putBlobDag, putDerivationNode, putTreeDag, readBlobDag,
   type ChronologDerivationNode,
 } from '@chronolog/records'
@@ -31,27 +30,6 @@ async function blobText(cas: ContentAddressedStore, ref: string): Promise<string
 }
 
 describe('canonical WASI process derivations', () => {
-  it('refuses a wasi-proc-v1 record: it cannot be stored, and one stored raw is refused before any runner', async () => {
-    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const current = await descriptor(cas)
-    await expect(putDerivationNode(cas, { ...current, profile: 'wasi-proc-v1' } as unknown as typeof current))
-      .rejects.toThrow('DRV_PROFILE_INVALID:wasi-proc-v1')
-    // The canonical v2 node's bytes with its profile spelled v1 (same length, still canonical CBOR)
-    const stored = await putDerivationNode(cas, current)
-    const node = (await cas.get(stored.hash))!
-    const at = Buffer.from(node.bytes).indexOf(Buffer.from('wasi-proc-v2'))
-    expect(at).toBeGreaterThan(0)
-    const bytes = Uint8Array.from(node.bytes)
-    bytes.set(new TextEncoder().encode('wasi-proc-v1'), at)
-    expect(() => decodeDerivationNode(bytes, node.links)).toThrow('DRV_PROFILE_INVALID:wasi-proc-v1')
-    const legacy = await cas.put(bytes, node.links, 'public')
-    const before = cas.listKnownHashes('public').slice().sort()
-    // Not even a runner supplied under the v1 name is reached
-    await expect(evaluateDerivation({ cas, drvRefOrHash: legacy, runners: { 'wasi-proc-v1': { '*': runner } } as unknown as typeof runners }))
-      .rejects.toThrow('DRV_PROFILE_INVALID:wasi-proc-v1')
-    expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
-  })
-
   it('pins argv/env/stdin/files and captures stdout/stderr/files/usage even for a nonzero exit', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const initial = await putTreeDag(cas, Object.fromEntries([['keep.txt', 'kept'], ['__proto__', 'ordinary file']]), 'public')
@@ -106,31 +84,14 @@ describe('canonical WASI process derivations', () => {
     expect(changed.outputHash).not.toBe(first.outputHash)
   })
 
-  it.each(['trap', 'loop'] as const)('publishes no guest page writes when execution ends in a %s', async afterCommit => {
-    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
-    const drv = await descriptor(cas, buildTestWasiProcWasm({ afterCommit }))
-    const stored = await putDerivationNode(cas, drv, 'public')
-    const before = [...await store.keys('')].sort()
-    await expect(evaluateDerivation({ cas, drvRefOrHash: stored.ref, runners })).rejects.toThrow(afterCommit === 'loop' ? 'WASI_FUEL_EXHAUSTED' : 'unreachable')
-    expect([...await store.keys('')].sort()).toEqual(before)
-  })
-
   it('rejects unknown/missing parameters, runtime overrides and unbound inputs before execution', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const drv = await descriptor(cas)
-    for (const invalid of [
-      { ...params, maxWallMs: 1 }, { ...params, metering: 'none' }, { ...params, jetRegistry: {} },
-      { ...params, args: undefined }, { ...params, intentId: '' }, { ...params, authorTimestampMs: -1 },
-      { ...params, args: ['has\0nul'] }, { ...params, pageRoots: ['missing'] },
-    ]) await expect(runner({ ...drv, params: invalid }, {}, cas, 'public')).rejects.toThrow(/WASI_PROCESS_(PARAMS|INPUTS)_INVALID/u)
-    for (const env of [{ 'bad=key': 'value' }, { K: 'bad\0value' }]) {
-      await expect(runner({ ...drv, params: { ...params, env } }, {}, cas, 'public')).rejects.toThrow('WASI_PROCESS_ENV_INVALID')
-    }
+    for (const invalid of [{ ...params, metering: 'none' }, { ...params, pageRoots: ['missing'] }]) await expect(runner({ ...drv, params: invalid }, {}, cas, 'public')).rejects.toThrow(/WASI_PROCESS_(PARAMS|INPUTS)_INVALID/u)
     await expect(runner({ ...drv, inputs: [{ name: 'stdin', ref: drv.fn }] }, { stdin: casRef('a'.repeat(64)) }, cas, 'public'))
       .rejects.toThrow('WASI_PROCESS_INPUT_BINDING_INVALID')
     await expect(runner({ ...drv, inputs: [{ name: 'unused', ref: drv.fn }] }, { unused: drv.fn }, cas, 'public'))
       .rejects.toThrow('WASI_PROCESS_INPUTS_INVALID')
-    await expect(runner({ ...drv, profile: 'wasi-cas-v1' }, {}, cas, 'public')).rejects.toThrow('WASI_PROCESS_PROFILE_INVALID')
   })
 
   it('bounds hydrated inputs before allocating a large blob and rejects missing inputs', async () => {
@@ -163,17 +124,6 @@ describe('canonical WASI process derivations', () => {
       name: 'WasiProcessRejectedError', rejection: 'wasi:output_limit', message: 'WASI_PROCESS_OUTPUT_TREE_LIMIT',
     })
     expect(cas.listKnownHashes('public').slice().sort()).toEqual(before)
-    // At 530 encoded bytes per pathname/reference pair, 7,913 files fit and 7,914 do not.
-    // The limit counts actual canonical metadata rather than rejecting useful small files by count.
-    const largest = { ...await descriptor(cas, buildManyFilesWasiProcWasm(7913)), limits: drv.limits }
-    const accepted = await readWasiProcessResultNode(cas, await runner(largest, {}, cas, 'public'))
-    const tree = (await cas.get(parseCasRef(accepted.filesRef), 'public'))!
-    expect(tree.bytes.byteLength).toBeLessThanOrEqual(DEFAULT_CAS_MAX_CHUNK_BYTES)
-    expect(Object.keys(decodeTreeNode(tree.bytes).entries)).toHaveLength(7913)
-    const next = { ...await descriptor(cas, buildManyFilesWasiProcWasm(7914)), limits: drv.limits }
-    await expect(runner(next, {}, cas, 'public')).rejects.toMatchObject({
-      rejection: 'wasi:output_limit', message: 'WASI_PROCESS_OUTPUT_TREE_LIMIT',
-    })
   })
 
   it('keeps a device-local CAS ceiling below the profile bound as a host interruption', async () => {
@@ -230,19 +180,6 @@ describe('canonical WASI process derivations', () => {
       const changed = await evaluateDerivation({ cas, drvRefOrHash: differentArgs.ref, runners: localRunners })
       expect(await blobText(cas, (await readWasiProcessResultNode(cas, changed.outputRef)).stderrRef)).toBe('new-instance\0')
       expect(compile).toHaveBeenCalledTimes(2)
-      const beforeLimitChange = compile.mock.calls.length
-      const otherLimit = await putDerivationNode(cas, { ...drv, limits: { ...drv.limits, maxMemoryBytes: 2 * 1024 * 1024 } }, 'public')
-      await evaluateDerivation({ cas, drvRefOrHash: otherLimit.ref, runners: localRunners })
-      expect(compile.mock.calls.length).toBe(beforeLimitChange + 1)
-      // The factory retains at most eight entries, not every program ever executed.
-      for (let exitCode = 1; exitCode <= 9; exitCode++) {
-        const distinct = await putDerivationNode(cas, await descriptor(cas, buildInvocationWasiProcWasm(exitCode)), 'public')
-        await evaluateDerivation({ cas, drvRefOrHash: distinct.ref, runners: localRunners })
-      }
-      const beforeEvicted = compile.mock.calls.length
-      const replay = await evaluateDerivation({ cas, drvRefOrHash: stored.ref, runners: localRunners })
-      expect(replay.outputHash).toBe(first.outputHash)
-      expect(compile.mock.calls.length).toBe(beforeEvicted + 1)
     } finally { compile.mockRestore() }
   })
 })

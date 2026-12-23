@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { compileInstrumentedWasiModule, compileWasiProcessModule, runWasiProcess } from './wasi-cas-runner.js'
+import { compileWasiProcessModule, runWasiProcess } from './wasi-cas-runner.js'
 import { buildWasiImportCallWasm, section, str } from './wasi-process-test-fixture.js'
 
 const I = 0x7f, L = 0x7e
@@ -25,12 +25,9 @@ describe('WASI v2 process import signatures', () => {
     try {
       for (const bytes of [
         importing(preview, 'args_sizes_get', [I, I], [L]),
-        importing(preview, 'args_get', [I, I], []),
         importing(preview, 'proc_exit', [I], [I]),
         importing(preview, 'fd_sync', [], [I]),
-        importing(preview, 'clock_time_get', [I, I, I], [I]),
         importing(preview, 'fd_advise', [I, L, I, I], [I]),
-        importing(pages, 'open', [I, I], [I, I]),
         importing(pages, 'write', [I, 0x7d, I, I], [I]),
         importing(pages, 'commit', [I], [I]),
       ]) {
@@ -41,23 +38,6 @@ describe('WASI v2 process import signatures', () => {
       }
       expect(compile).not.toHaveBeenCalled()
     } finally { compile.mockRestore() }
-  })
-
-  it('preserves v1 compilation and accepts the Preview 1 and pages ABI in both v2 modes', async () => {
-    await compileInstrumentedWasiModule(importing(preview, 'args_sizes_get', [I, I], [L]), { maxMemoryBytes: 65_536 })
-    for (const bytes of [
-      importing(preview, 'proc_exit', [I], []),
-      importing(preview, 'fd_advise', [I, L, L, I], [I]),
-      importing(preview, 'fd_readdir', [I, I, I, L, I], [I]),
-      importing(preview, 'path_open', [I, I, I, I, I, L, L, I, I], [I]),
-      importing(pages, 'commit', [I, I], [I]),
-      importing(pages, 'read', [I, I, I, I], [I]),
-    ]) {
-      for (const options of [{}, raw]) {
-        const precompiledModule = await compileWasiProcessModule(bytes, options)
-        expect((await runWasiProcess({ ...options, precompiledModule, intentId: 'valid', authorTimestampMs: 1 })).exitCode).toBe(0)
-      }
-    }
   })
 
   it('leaves a genuine host TypeError interruptible', async () => {

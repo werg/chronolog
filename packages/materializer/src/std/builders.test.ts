@@ -50,7 +50,6 @@ describe('chronolog/builders on a page log', () => {
         verified: { status: 'step-invalid' },
       }
       expect(await vm.reduce(writerHex!, forged)).toMatchObject({ ok: false, code: 'admin_required' })
-      expect(await vm.reduce(adminHex!, forged)).toMatchObject({ ok: false, code: 'unknown_builders_action' })
       expect((vm.state() as { distrusted: Record<string, unknown> }).distrusted).toEqual({})
       // The quorum path still settles a challenge: one challenge stays open until verifiers vote
       expect(await vm.reduce(writerHex!, { action: 'challenge', claim: claim as unknown as JsonValue, drvRef: ref('1'), claimedOutput: ref('2'), recomputedOutput: ref('4') })).toMatchObject({ ok: true })

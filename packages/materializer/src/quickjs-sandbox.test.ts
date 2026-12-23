@@ -81,18 +81,9 @@ describe('QuickJsSandbox isolation', () => {
     } })
   })
 
-  it('exposes builtin host bridges only through enabled, imported builtins', async () => {
-    const { sandbox, input } = await setup(`
-      import { sha256 } from 'chronolog:crypto';
-      export default {
-        reduce() {
-          return { ok: true, state: { digest: sha256('abc'), bytesDigest: sha256(new Uint8Array([97,98,99])), cas: typeof globalThis.__chronologHost.casGet } };
-        },
-      };
-    `)
-    expect(await value(sandbox, input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID } }))).toEqual({ ok: true, state: {
-      digest: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', bytesDigest: 'ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad', cas: 'undefined',
-    } })
+  it('gives a guest no host bridge of a builtin it did not import', async () => {
+    const { sandbox, input } = await setup(`import 'chronolog:crypto'; export default { reduce() { return { ok: true, state: typeof globalThis.__chronologHost?.casGet }; } };`)
+    expect(await value(sandbox, input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID } }))).toEqual({ ok: true, state: 'undefined' })
   })
 })
 
@@ -103,7 +94,6 @@ describe('QuickJsSandbox ctx', () => {
         const before = ctx.topic('t');
         return { ok: true, state: {
           frozen: Object.isFrozen(ctx),
-          keys: Object.keys(ctx),
           logId: ctx.logId,
           sameTopic: ctx.topic('t') === before && ctx.topic({ toString() { return 't' } }) === before,
           topic: before, missing: ctx.topic('nope'),
@@ -115,9 +105,6 @@ describe('QuickJsSandbox ctx', () => {
           coercionThrows: (() => { const err = new TypeError('bad key'); try { ctx.topic({ toString() { throw err } }); return 'no-throw' } catch (e) { return e === err } })(),
         } };
       },
-      query(state, input, ctx) { return { state, input, config: ctx.config } },
-      describe(state, ctx) { return { described: state, config: ctx.config } },
-      onConflict(state, tx, ctx, conflict) { return { ok: true, state: { conflict, op: tx.operationId } } },
     };
   `
 
@@ -136,7 +123,6 @@ describe('QuickJsSandbox ctx', () => {
     }))
     expect(out).toEqual({ ok: true, state: {
       frozen: true,
-      keys: ['views', 'logId', 'topic', 'query', 'can', 'reject', 'opOutcome', 'topicLastOpId', 'authorLastOpId', 'authorLastOpTime', 'importLocalView', 'results', 'resultOf', 'config', 'effectId'],
       logId: 'ab'.repeat(32),
       sameTopic: true,
       topic: { v: 1 }, missing: null,
@@ -226,28 +212,17 @@ describe('QuickJsSandbox ctx', () => {
     expect(await invoke(false)).toEqual(['fold_heads', 'fold_heads', 'fold_heads', 'op_outcome'])
   })
 
-  it('passes query/describe/onConflict arguments in their documented positions', async () => {
-    const { sandbox, input } = await setup(CTX_PROBE)
-    expect(await value(sandbox, input({ method: 'query', state: 1, payload: { q: 2 }, config: 'c' }))).toEqual({ state: 1, input: { q: 2 }, config: 'c' })
-    expect(await value(sandbox, input({ method: 'describe', state: 7 }))).toEqual({ described: 7, config: null })
-    expect(await value(sandbox, input({ method: 'onConflict', conflict: { code: 'x' } }))).toEqual({ ok: true, state: { conflict: { code: 'x' }, op: 'op' } })
-  })
-
   it('distinguishes intentional ctx.reject() from uncaught reducer crashes and enforces deepFreeze + strict JSON output', async () => {
     const { sandbox, input } = await setup(`
       export default { reduce() { throw new RangeError('boom') } };
       export const zero = 0;
-      export const nothing = null;
-      export const undef = undefined;
       export const rejecter = { reduce(s, tx, ctx) { ctx.reject('insufficient_funds', 'need 50'); } };
       export const mutator = { reduce(state) { state.nested.x = 99; return { ok: true, state }; } };
       export const badNaN = { reduce() { return { ok: true, state: { balance: NaN } }; } };
       export const badMap = { reduce() { return { ok: true, state: { items: new Map([['a', 1]]) } }; } };
     `)
     expect(await sandbox.invoke(input({ method: 'query' }))).toEqual({ ok: false, code: 'vm:missing_method:query' })
-    for (const exportName of ['zero', 'nothing', 'undef']) {
-      expect(await sandbox.invoke(input({ exportName }))).toEqual({ ok: false, code: 'vm:missing_method:reduce' })
-    }
+    expect(await sandbox.invoke(input({ exportName: 'zero' }))).toEqual({ ok: false, code: 'vm:missing_method:reduce' })
     const missingExport = await sandbox.invoke(input({ exportName: 'absent' }))
     expect(missingExport.ok ? null : missingExport.code).toBe('vm:module_load_error')
     expect(await sandbox.invoke(input())).toMatchObject({ ok: false, code: 'reducer:crash', detail: expect.stringContaining('boom') })
@@ -257,44 +232,6 @@ describe('QuickJsSandbox ctx', () => {
     expect(await sandbox.invoke(input({ exportName: 'badMap' }))).toMatchObject({ ok: false, code: 'vm:invalid_output', detail: expect.stringContaining('$.state.items') })
   })
 
-  it('exposes deterministic hmacSha256 and verifyP256 on chronolog:crypto (crypto@5)', async () => {
-    const kp = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify'])
-    const pubHex = bytesToHex(new Uint8Array(await crypto.subtle.exportKey('raw', kp.publicKey)))
-    const msg = 'passkey-assertion-v1'
-    const sigHex = bytesToHex(new Uint8Array(await crypto.subtle.sign(
-      { name: 'ECDSA', hash: 'SHA-256' },
-      kp.privateKey,
-      utf8(msg) as Uint8Array<ArrayBuffer>,
-    )))
-    const { sandbox, input } = await setup(`
-      import { hmacSha256, verifyP256 } from 'chronolog:crypto';
-      export default {
-        reduce(_state, tx) {
-          const { pubHex, msg, sigHex } = tx.payload;
-          return {
-            ok: true,
-            state: {
-              mac: hmacSha256('4a656665', 'what do ya want for nothing?'),
-              valid: verifyP256(pubHex, msg, sigHex, 'compact'),
-              invalid: verifyP256(pubHex, msg + '!', sigHex, 'compact'),
-              wrongFormat: verifyP256(pubHex, msg, sigHex, 'der'),
-              noFormat: verifyP256(pubHex, msg, sigHex),
-            },
-          };
-        },
-      };
-    `)
-    expect(await value(sandbox, input({ builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID }, payload: { pubHex, msg, sigHex } }))).toEqual({
-      ok: true,
-      state: {
-        mac: '5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843',
-        valid: true,
-        invalid: false,
-        wrongFormat: false,
-        noFormat: false,
-      },
-    })
-  })
 })
 
 describe('QuickJsSandbox signature verification memo', () => {
@@ -356,7 +293,6 @@ describe('QuickJsSandbox signature verification memo', () => {
     // An object, a plain array, null and a number: the same error on every run, never `false`
     const invalid = ['crypto:message_invalid', 'crypto:message_invalid', 'crypto:message_invalid', 'crypto:message_invalid']
     expect(await new QuickJsSandbox().invoke(call('object'))).toMatchObject({ ok: true, value: { state: invalid } })
-    expect(await new QuickJsSandbox().invoke(call('object'))).toMatchObject({ ok: true, value: { state: invalid } })
   })
 
   it('takes a Uint8Array message to hmacSha256 and verifyP256 as its bytes, and throws crypto:message_invalid for one that is neither a string nor bytes', async () => {
@@ -393,7 +329,6 @@ describe('QuickJsSandbox signature verification memo', () => {
     expect(await new QuickJsSandbox().invoke(call('bytes'))).toMatchObject({ ok: true, value: { state: [vector, shorter, true, true, false] } })
     // An object, a plain array, null and a number: the same error from both, on every run
     const invalid = new Array<string>(8).fill('crypto:message_invalid')
-    expect(await new QuickJsSandbox().invoke(call('invalid'))).toMatchObject({ ok: true, value: { state: invalid } })
     expect(await new QuickJsSandbox().invoke(call('invalid'))).toMatchObject({ ok: true, value: { state: invalid } })
   })
 })

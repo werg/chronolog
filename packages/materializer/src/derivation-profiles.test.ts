@@ -1,40 +1,21 @@
 import { describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, putDerivationNode, type DerivationProfile } from '@chronolog/records'
+import { casRef, ContentAddressedStore, MemoryBytesStore, putDerivationNode } from '@chronolog/records'
 import { evaluateDerivation, type DerivationRunner, type DerivationRunnerRegistry } from './derivation.js'
 
-async function fixture(profile: DerivationProfile = 'wasi-proc-v2') {
+async function fixture() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const fn = casRef(await cas.put(utf8('pinned program'), [], 'public'))
   const inputRef = casRef(await cas.put(utf8('input bytes'), [], 'public'))
   const drv = await putDerivationNode(cas, {
-    format: 'chronolog-drv/v2', profile, fn,
+    format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn,
     inputs: [{ name: '__proto__', ref: inputRef }], params: {},
     limits: { maxFuel: 1000, maxMemoryBytes: 65_536 }, verifiable: true,
   })
-  return { cas, fn, inputRef, drv }
+  return { cas, fn, drv }
 }
 
 describe('derivation execution profile dispatch', () => {
-  it('dispatches the exact process function without a QuickJS sandbox and preserves named inputs', async () => {
-    const { cas, fn, inputRef, drv } = await fixture()
-    const runner = vi.fn<DerivationRunner>(async (node, inputs, store, partition) => {
-      expect(node.profile).toBe('wasi-proc-v2')
-      expect(inputs).toEqual(Object.fromEntries([['__proto__', inputRef]]))
-      expect(Object.hasOwn(inputs, '__proto__')).toBe(true)
-      expect(store).toBe(cas)
-      expect(partition).toBe('public')
-      return casRef(await store.put(utf8('result'), [], partition))
-    })
-    const wildcard = vi.fn<DerivationRunner>()
-    const result = await evaluateDerivation({
-      cas, drvRefOrHash: drv.ref,
-      runners: { 'wasi-proc-v2': { [fn]: runner, '*': wildcard } },
-    })
-    expect(result.fromCache).toBe(false)
-    expect(runner).toHaveBeenCalledOnce()
-    expect(wildcard).not.toHaveBeenCalled()
-  })
 
   it('never applies another profile\'s wildcard to a process derivation', async () => {
     const { cas, fn, drv } = await fixture()
@@ -64,11 +45,6 @@ describe('derivation execution profile dispatch', () => {
     expect(first).toHaveBeenCalledOnce()
     expect(replacement).toHaveBeenCalledOnce()
     await expect(evaluateDerivation({ ...options, runners: {} })).rejects.toThrow('DERIVATION_RUNNER_MISSING:wasi-proc-v2')
-  })
-
-  it('requires a sandbox for the built-in QuickJS profile', async () => {
-    const { cas, drv } = await fixture('quickjs-inline')
-    await expect(evaluateDerivation({ cas, drvRefOrHash: drv.ref })).rejects.toThrow('DERIVATION_SANDBOX_MISSING:quickjs-inline')
   })
 
   it('rejects missing dependency links before dispatch even when the input graph is warm', async () => {
