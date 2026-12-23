@@ -671,6 +671,13 @@ function bindContent(params: Omit<BindTopicParams, 'domain' | 'topic'>): readonl
   return contentResourceHashes([params.module, params.imports ?? {}, params.config ?? null, params.initialState ?? null])
 }
 
+interface SubmitAuthorityOptions {
+  readonly lockboxes?: readonly GroupLockbox[]
+  /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
+  readonly authorTimeMs?: number
+  readonly epochKeys?: readonly StartingEpochKey[]
+}
+
 /** What a command of a batch program may do, by its bytes alone (`LogSession.boundOf`). */
 export interface BatchPayloadBound {
   readonly fuel: number
@@ -4591,7 +4598,7 @@ export class LogSession {
     if (problem !== null) return problem
     // The binding declares what it names: the service settles it only once it holds all of it
     if (this.host) await this.publishContent(bindContent(params))
-    return this.submitAuthority([bindAssertion(params)])
+    return this.#submitAuthority([bindAssertion(params)])
   }
 
   /**
@@ -4639,7 +4646,7 @@ export class LogSession {
         bytes += size
       }
       for (const group of groups) {
-        const res = await this.submitAuthority(group.map(item => item.assertion))
+        const res = await this.#submitAuthority(group.map(item => item.assertion))
         for (const item of group) {
           results[item.index] = item.kind === 'rebind' && res.ok
             ? { ok: true, submitted: true, programHash: item.programHash, factId: res.factId }
@@ -4673,7 +4680,7 @@ export class LogSession {
     const problem = await this.#batchProblem(plan.next)
     if (problem !== null) return problem
     if (this.host) await this.publishContent(plan.hashes)
-    const res = await this.submitAuthority([plan.assertion])
+    const res = await this.#submitAuthority([plan.assertion])
     return res.ok ? { ok: true, submitted: true, programHash: plan.programHash, factId: res.factId } : res
   }
 
@@ -4887,13 +4894,20 @@ export class LogSession {
    * key), never when the fact is refused or another device's epoch of that number comes first, and
    * dropped again if the fold later puts another device's epoch there.
    */
-  async submitAuthority(assertions: readonly AuthorityAssertion[], options?: {
-    readonly lockboxes?: readonly GroupLockbox[]
-    /** Author it at this time instead of now (an admission that must hold from a time on); behind a closed window it is refused as late. */
-    readonly authorTimeMs?: number
-    readonly epochKeys?: readonly StartingEpochKey[]
-  }): Promise<AuthorityFactResult> {
+  async submitAuthority(assertions: readonly AuthorityAssertion[], options?: SubmitAuthorityOptions): Promise<AuthorityFactResult | BatchBindRefused> {
     this.#assertOpen()
+    // A batch program is tried before it is bound, whatever else the fact says (`bindTopic`)
+    for (const a of assertions) {
+      if (a.relation !== 'bind' && a.relation !== 'rebind') continue
+      const bound = this.#authorityView?.latest().registers.bindingsOf(a.topics)[0]
+      if (a.relation === 'rebind' && bound === undefined) continue
+      const problem = await this.#batchProblem(this.#nextBinding(a, a.relation === 'bind' ? a.domain : bound!.domain, a.relation === 'bind' ? undefined : bound))
+      if (problem !== null) return problem
+    }
+    return this.#submitAuthority(assertions, options)
+  }
+
+  async #submitAuthority(assertions: readonly AuthorityAssertion[], options?: SubmitAuthorityOptions): Promise<AuthorityFactResult> {
     if (options?.authorTimeMs !== undefined) this.#assertAfterGenesis(options.authorTimeMs)
     const starting = (options?.epochKeys ?? []).map(k => {
       const commitment = epochKeyCommitment(k.key)

@@ -6,7 +6,7 @@ import { judgeMessage } from '../../materializer/src/batch-messages.js'
 import { bad, config, del, fact, genesis as rows, get, give, judged, many, pay, put, set } from '../../materializer/src/batch-program.test-support.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
-  admitAs, batchConfig, buildLogGenesis, createLog, createLogIdentity, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
+  admitAs, batchConfig, buildLogGenesis, createAuthorityFact, createLog, createLogIdentity, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
 } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
@@ -77,10 +77,13 @@ async function nextVersion(converts: string | null, same: string | null = null, 
 }
 const program = (module: string, own: Uint8Array = config({ split: BigInt(TOPICS.length) })) => ({ topic: TOPICS, interpreter: 'batch', module, config: batchConfig(own) })
 /** Binds it although this device sees that it can't follow, or can't begin, as somebody could who doesn't look. */
-async function bindAnyway(s: LogSession, { topic: topics, ...rest }: ReturnType<typeof program> & { readonly initialState?: string }): Promise<void> {
+async function bindAnyway(s: LogSession, nowMs: number, { topic: topics, ...rest }: ReturnType<typeof program> & { readonly initialState?: string }, host?: LogService): Promise<void> {
   const bound = s.bindings().find(b => b.topics.includes('t0')), own = { topics, exportName: 'default', imports: {}, builtins: {}, ...rest }
-  expect(await s.submitAuthority([bound === undefined ? { relation: 'bind', domain: DOMAIN, initialState: null, ...own }
-    : { relation: 'rebind', ...own, from: { programHash: bound.programHash, revision: bound.revision } }])).toMatchObject({ ok: true })
+  const assertion = bound === undefined ? { relation: 'bind' as const, domain: DOMAIN, initialState: null, ...own }
+    : { relation: 'rebind' as const, ...own, from: { programHash: bound.programHash, revision: bound.revision } }
+  const written = createAuthorityFact({ logId: s.logId, author: owner, authorTimeMs: nowMs, assertions: [assertion] })
+  if (host === undefined) await s.ingestPeerFacts(AUTHORITY, [written])
+  else expect(await host.submitAuthorityFact(s.logId, written, {})).toMatchObject({ ok: true })
 }
 /** A device that has just heard of all that `s` holds. */
 async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) => LogSession): Promise<LogSession> {
@@ -183,6 +186,8 @@ describe('a session with a batch program', () => {
     }
     try {
       const publisher = await open('admins', owner)
+      // Nothing is written yet, and what is final is what the program begins with
+      expect(await publisher.session.queryFinal(DOMAIN, 't0', { name: READ, ask: utf8('p0') }).then(f => f.kind === 'final' ? amountOf(f.value as Uint8Array) : f.reason)).toBe(await publisher.session.finalState(DOMAIN).then(() => 1_000, (e: unknown) => (e as Error).message.split(':')[2]))
       const settle = async () => { await publisher.sync(); await host.anchor(); clock.offsetMs += SLACK + 1; await host.anchor(); await publisher.sync(); await publisher.sync() }
       const say = async (input: Uint8Array) => publisher.write((await publisher.session.boundOf(DOMAIN, 't0', input))!.topics[0]!.name, 'entry', input)
       for (let i = 1; i <= 12; i++) await say(i % 2 === 0 ? pay('p0', `p${i}`, i) : give('p0', `p${i}`, i))
@@ -209,7 +214,7 @@ describe('a session with a batch program', () => {
       for (const [next, refused] of [[two, 0], [three, 1]] as const) {
         if (refused === 1) await say(set(utf8('no'), utf8('x')))
         await settle()
-        await binding(async s => { await s.publishContent([next.slice('cas:sha256-'.length)]); await bindAnyway(s, program(next)) })
+        await binding(async s => { await s.publishContent([next.slice('cas:sha256-'.length)]); await bindAnyway(s, now(), program(next), host) })
         await settle()
         expect(await publisher.publishCheckpoint(DOMAIN)).toBeTruthy()
         // Without that row it could, but it was tried already
@@ -312,7 +317,7 @@ describe('a session with a batch program', () => {
     clock.t += 1
     const binding = { topic: TOPICS, module, ...await bindingOf(PEOPLE), ...await wrong() }
     expect(await s.bindTopic({ domain: DOMAIN, ...binding })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
-    await bindAnyway(s, binding as ReturnType<typeof program>)
+    await bindAnyway(s, clock.t, binding as ReturnType<typeof program>)
     expect(await s.boundOf(DOMAIN, 't0', pay('p1', 'p2', 1))).toBeNull()
     const { factId } = await s.authorCommand({ domain: DOMAIN, topic: 't0', command: 'entry', input: pay('p1', 'p2', 1) }).catch((e: unknown) => ({ factId: String(e) }))
     expect(s.interruptedFolds.size).toBe(0)
@@ -356,7 +361,7 @@ describe('a session with a batch program', () => {
     for (const [next, reason] of [[stranger, 'module'], [two, 'row']] as const) {
       expect(await a.rebindTopic(program(next))).toMatchObject({ ok: false, code: 'BATCH_PROGRAM_NOT_FOLLOWED', reason: expect.stringContaining(reason) })
       clock.t += 10
-      await bindAnyway(a, program(next))
+      await bindAnyway(a, clock.t, program(next))
       expect(a.refusedPrograms(DOMAIN)).toMatchObject([{ binding: { module: next }, reason }])
       expect(await balance(a, 'p1')).toBe(1_000)
     }
@@ -392,8 +397,11 @@ describe('a session with a batch program', () => {
     const wrong = { topic: TOPICS, module, ...rest, initialState: `cas:sha256-${await cas.put(utf8('nothing it knows'), [], 'public')}` }
     expect(await a.bindTopic({ domain: DOMAIN, ...wrong })).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
     expect(await a.bindTopics([{ domain: DOMAIN, ...wrong }])).toMatchObject([{ ok: false, code: 'BATCH_GENESIS_REFUSED' }])
+    // An act that says more than that is tried alike
+    const { topic: topics, ...own } = wrong, act = { relation: 'bind' as const, domain: DOMAIN, topics, exportName: 'default', imports: {}, builtins: {}, ...own }
+    expect(await a.submitAuthority([act, { relation: 'seal', action: 'bind', resource: 't9' }])).toMatchObject({ ok: false, code: 'BATCH_GENESIS_REFUSED' })
     expect(a.bindings()).toEqual([])
-    await bindAnyway(a, wrong)
+    await bindAnyway(a, clock.t, wrong)
     clock.t += 10
     expect(await balance(a, 'p1')).toBe(0)
     // The same program, with what it was meant to begin with
@@ -425,7 +433,7 @@ describe('a session with a batch program', () => {
         // Some follow only the last version, some the one before, and some come to a row they can't convert that this device hadn't heard of
         if (random(6) === 0) {
           const [last, older] = [versions.at(-1)!, versions.at(-2) ?? null], next = random(4) === 0 ? await nextVersion(older) : await nextVersion(last, older)
-          await bindAnyway(a, program(next))
+          await bindAnyway(a, clock.t, program(next))
           versions.push(next)
           did.rebound++
         }
