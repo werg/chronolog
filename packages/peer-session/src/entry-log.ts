@@ -10,7 +10,7 @@
 import { bytesToHex, equalBytes, hexToBytes, throwHostFault } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
-  authorId, decodeAnyEntry, encodeSentEntry, entryCopy, entryId, entryRoot, readContents, sealEntries, sealHolds,
+  authorId, copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryCopy, entryId, entryRoot, readContents, sealEntries, sealHolds, sealingDigest,
   type Entry, type EntryHead, type EntryPart, type EntrySealing, type FactLabel, type SentEntry,
 } from '@chronolog/kernel'
 import { domainLabel } from './domain-records.js'
@@ -35,6 +35,20 @@ export interface LogEntry {
   readonly parts: readonly EntryPart[]
 }
 
+/**
+ * An entry opened for somebody who has no key: its encoding in clear, and for one that was sealed the digest of its
+ * sealing, which leads to the copy that its author signed and lists name.
+ */
+export interface OpenedEntry { readonly entry: Uint8Array; readonly sealing: Uint8Array | null }
+
+/** What an opened entry is known by. Throws where it is none of this domain. The signature is not looked at. */
+export function readOpened(logId: string, domain: string, { entry: bytes, sealing }: OpenedEntry): OuterEntry & { readonly entry: Entry } {
+  const entry = decodeEntry(bytes), { head } = entry
+  if (bytesToHex(head.log) !== logId || head.domain !== domain) throw new Error('ENTRY_ELSEWHERE: it names another log or domain')
+  const id = entryId(head, entryRoot(entry.seed, entry.parts))
+  return { entry, id, copy: sealing === null ? id : copyBySealing(id, sealing) }
+}
+
 /** The group `label` as an entry names it: `default` is 32 zero bytes. */
 const groupOf = (label: FactLabel): Uint8Array => label === 'default' ? new Uint8Array(32) : hexToBytes(label)
 
@@ -45,7 +59,8 @@ export function entryRow(logId: string, record: DomainRecord, bytes: Uint8Array)
   const entry = decodeAnyEntry(bytes), sealing = 'sealing' in entry ? entry.sealing : null, label = domainLabel(record), { head } = entry
   if (bytesToHex(head.log) !== logId || head.domain !== record.domain) throw new Error('ENTRY_ELSEWHERE: it names another log or domain')
   if (head.at === null) throw new Error('ENTRY_HIDDEN: this domain shows who writes and when')
-  if (label === 'public' ? sealing !== null : sealing === null || !equalBytes(sealing.group, groupOf(label))) throw new Error(`ENTRY_GROUP: this domain holds entries for ${label}`)
+  // A voter that can't read the domain votes openly: it only knows what everybody may see
+  if (sealing === null ? label !== 'public' && votedOn(record.domain) === null : label === 'public' || !equalBytes(sealing.group, groupOf(label))) throw new Error(`ENTRY_GROUP: this domain holds entries for ${label}`)
   const id = entryId(head, 'sealing' in entry ? entry.root : entryRoot(entry.seed, entry.parts)), copy = entryCopy(id, sealing)
   return { row: { domain: record.domain, label, factId: bytesToHex(copy), authorTime: head.at, entry: bytes }, outer: { entry, id, copy } }
 }
@@ -113,6 +128,19 @@ export class EntryLogs {
 
   /** Everything here that was checked and could be read, in no order. */
   of(domain: string): readonly LogEntry[] { return [...this.#held.get(domain)?.values() ?? []].flatMap(({ entry }) => entry ?? []) }
+
+  /** The same as somebody can check them who lacks the group's key: all, or those of `only` by their ids. */
+  async opened(domain: string, only?: ReadonlySet<string>): Promise<OpenedEntry[]> {
+    const record = this.#host.record(domain), keyOf = this.#keysOf(record, false), out: OpenedEntry[] = []
+    for (const { row, entry } of this.#held.get(domain)?.values() ?? []) {
+      if (entry === null || only?.has(entry.id) === false) continue
+      const { entry: sent, id } = entryRow(this.#host.logId, record, row.entry!).outer
+      if (!('sealing' in sent)) { out.push({ entry: row.entry!, sealing: null }); continue }
+      const key = await keyOf(sent.sealing.epoch), contents = key === null ? null : await openSealing(sent, id, key), inside = contents === null ? null : readContents(sent, contents)
+      if (inside !== null) out.push({ entry: encodeEntry({ head: sent.head, ...inside, seal: sent.seal }), sealing: sealingDigest(sent.sealing) })
+    }
+    return out
+  }
 
   /** Calls `listener` with what is new and readable. An entry whose group's key comes later is given out then. */
   on(listener: (domain: string, entries: readonly LogEntry[]) => void): () => void {
@@ -204,6 +232,11 @@ export class EntryLogs {
       }
       this.#tell(domain, readable)
     }
+  }
+
+  /** The service gave `given` of a domain, and that was all it has: what is held here beside them goes to it again, at best effort. */
+  again(domain: string, given: ReadonlySet<string>): void {
+    for (const [copy, { row }] of this.#held.get(domain) ?? []) if (!given.has(copy)) this.#unsent.set(copy, row)
   }
 
   /** Gives the service what it has not got yet. What it refuses for now stays for the next time; what was sealed for an epoch that is over is sealed again. */

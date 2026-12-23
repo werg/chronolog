@@ -83,7 +83,7 @@ import {
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
-import { computeFactId, decodeKernelCbor, encodeKernelCbor, signFact, verifySignedFact } from '@chronolog/kernel'
+import { computeFactId, decodeKernelCbor, encodeKernelCbor, HISTORY_START, historyAfter, signFact, verifySignedFact } from '@chronolog/kernel'
 import type { FactPart, SignedFact } from '@chronolog/kernel'
 import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
@@ -2680,6 +2680,8 @@ export interface AuthorityRegistersRecord {
   readonly guestLimits: GuestLimits | null
   /** The authority time of the last fact applied. */
   readonly timeMs: number
+  /** Every fact applied, one after the other, as one digest (`historyAfter`, hex). */
+  readonly history: string
   readonly groups: ReadonlyMap<string, GroupEpochRegister>
   readonly imports: ReadonlyMap<string, ImportRegister>
   readonly bindings: ReadonlyMap<string, BindRegister>
@@ -3335,6 +3337,8 @@ const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { p
 /** Seats, cohorts and audiences that a genesis starts with. */
 const FIRST_SEATS = new WeakMap<AuthorityGenesis, Pick<AuthorityRegistersRecord, 'seats' | 'cohorts' | 'audiences'>>()
 
+const NO_HISTORY = bytesToHex(HISTORY_START)
+
 export class AuthorityRegisters {
   /** Every device key the page knows, by subject (`pid:<principal id>`), as hex. */
   readonly devices: Map<string, string>
@@ -3363,6 +3367,11 @@ export class AuthorityRegisters {
   guestLimits: GuestLimits | null = null
   /** The authority time of the last fact applied (expiry is judged against it). */
   timeMs = 0
+  /**
+   * Every fact applied, one after the other, as one digest (`historyAfter`, hex): whoever is given a history knows whether it is all of it. The rows alone
+   * don't show that: somebody let in and removed again leaves none.
+   */
+  history = NO_HISTORY
   /** Key groups: current epoch, the oldest epoch still writable, and each epoch's key commitment. */
   readonly groups: Map<string, GroupEpochRegister>
   /** Active imports by alias. */
@@ -3515,6 +3524,7 @@ export class AuthorityRegisters {
     this.defaultRole = src.defaultRole
     this.guestLimits = src.guestLimits
     this.timeMs = src.timeMs
+    this.history = src.history
     this.groups = new LayeredMap()
     for (const [k, v] of src.groups) {
       this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, startedMs: v.startedMs, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
@@ -3655,6 +3665,7 @@ export class AuthorityRegisters {
       defaultRole: this.defaultRole,
       guestLimits: this.guestLimits,
       timeMs: this.timeMs,
+      history: this.history,
       groups: this.groups,
       imports: this.imports,
       bindings: this.bindings,
@@ -3717,6 +3728,7 @@ export class AuthorityRegisters {
     r.defaultRole = record.defaultRole
     r.guestLimits = record.guestLimits
     r.timeMs = record.timeMs
+    r.history = record.history
     for (const [k, v] of record.groups) r.groups.set(k, v)
     for (const [k, v] of record.imports) r.imports.set(k, v)
     for (const [k, v] of record.bindings) r.bindings.set(k, v)
@@ -4533,6 +4545,7 @@ export function applyAuthorityFact(
   const before = fold !== undefined ? buildAuthorityState(genesis, regs, fold.liveLookup) : authorityStateOf(genesis, regs, current)
   const next = regs.clone()
   next.timeMs = nowMs
+  next.history = bytesToHex(historyAfter(hexToBytes(regs.history), hexToBytes(factId ?? computeFactId(fact))))
   const creator = deviceSubjectOf(genesis.creatorPublicKeyHex)
   const creatorSubjects = new Set([creator, ...(genesis.creatorAccountId !== undefined ? [`acct:${genesis.creatorAccountId}`] : [])])
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
