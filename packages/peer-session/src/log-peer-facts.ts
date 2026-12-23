@@ -1112,7 +1112,7 @@ export class PeerFactLink {
       const { facts: rawFacts, envelopes, keptBack } = await session.peerFacts(domain, ids), earlier = this.#earlier.get(`f:${domain}`)
       for (const id of ids) {
         const held = earlier?.held.get(id)
-        if (held !== undefined) (earlier!.isPublic ? rawFacts : envelopes as unknown[]).push(held as SignedFact)
+        if (held !== undefined) (earlier!.isPublic ? rawFacts : envelopes as unknown[]).push(held)
       }
       // On unsolicited live push, never echo a peer's own signed fact back to it (e.g. learned via
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own facts.

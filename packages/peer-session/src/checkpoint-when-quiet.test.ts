@@ -115,8 +115,8 @@ const NOTES = `export default {
   query(state, input) { if (input.bad) throw new Error('BAD'); return Object.keys(state.notes).filter(key => input.of.includes(key)).map(key => state.notes[key].slice(0, 12)) },
 }`
 
-it.each([['names what a page asks', [{ topic: 'asked', input: { of: ['n7'] } }], true], ['names nothing that helps', [{ topic: 'none', input: null }, { topic: 'asked', input: { bad: true } }], false]] as const)('a list that %s', async (_, firstQueries, helps) => {
-  // Together far more than goes along with a checkpoint, and `asked` is the last of them in the tree
+it.each([['names what a page asks', [{ topic: 'other', input: { of: ['n7'] } }], true], ['names nothing that helps', [{ topic: 'none', input: null }, { topic: 'wanted', input: { bad: true } }], false]] as const)('a list that %s', async (_, firstQueries, helps) => {
+  // Together far more than goes along with a checkpoint. By itself it takes others along than `other`
   const topics = ['wanted', 'small', 'found', 'rare', 'big', 'other', 'asked']
   const { clock, host, owner, genesis, settle } = await page(Object.fromEntries(topics.map(topic => [topic, NOTES])))
   const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now: () => clock.t, syncIntervalMs: 0, prefetch: false, residentTopics: [], topicAffinity: { mode: 'focused', always: [] }, firstQueries })
@@ -128,12 +128,12 @@ it.each([['names what a page asks', [{ topic: 'asked', input: { of: ['n7'] } }],
   await settle(a)
   const bundle = (await a.session.exportCheckpoint('app', { firstQueries }))!
   expect(bundle.header.entryCount).toBe(7)
-  expect(bundle.answers).toEqual(helps ? [{ topic: 'asked', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 asked'] }] : [])
+  expect(bundle.answers).toEqual(helps ? [{ topic: 'other', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 other'] }] : [])
   await a.publishCheckpoint('app')
   const content = vi.spyOn(host, 'getContent'), n = await open()
   await n.caughtUp()
   content.mockClear()
-  expect(await n.query('asked', { of: ['n7'] })).toEqual(['note 7 asked'])
+  expect(await n.query('other', { of: ['n7'] })).toEqual(['note 7 other'])
   // Told the same either way, and with the right list it had to ask nobody
   expect(content.mock.calls.length > 0).toBe(!helps)
   for (const app of [a, n]) await app.close()

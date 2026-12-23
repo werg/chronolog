@@ -257,7 +257,7 @@ export class DomainTree {
       one.catch(() => undefined)
       this.#loading.set(name, one)
     }
-    await Promise.all(digests.map(d => this.#loading.get(bytesToHex(d))))
+    await Promise.all(digests.map(async d => { await this.#loading.get(bytesToHex(d)) }))
   }
 
   async #send(): Promise<void> {
