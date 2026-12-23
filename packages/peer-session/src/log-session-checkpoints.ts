@@ -1,5 +1,5 @@
 import { domainLabel } from './domain-records.js'
-import { bytesToHex, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfTimeAsync, sha256Sync, setOwn } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
@@ -63,6 +63,10 @@ export interface LogSessionCheckpointsAccess {
   settledTail(domain: string, throughMs: number, heads: readonly AnchorChainHead[]): readonly string[] | null | undefined
   /** Whether `domain`'s base does not say `judged` (`LogSession.unjudgedBase`). */
   unjudgedBase(domain: string): boolean
+  /** `LogSession.hasOwnUndecided`, of the writes dated at or before `throughMs`. */
+  hasOwnUndecided(domain: string, throughMs: number): boolean
+  /** Before the facts of `domain` at or before `throughMs` go: keep why this device's own there were refused, and send none of them any more. */
+  keepRefusals(domain: string, throughMs: number): void
   /** Whether `domain`'s base is from before `LogCheckpointHeader.settled` (`LogSession.staleCheckpointBases`). */
   staleCheckpointBase(domain: string): boolean
   /** Start the domain's chains at a checkpoint's heads, before its statements are read. */
@@ -183,7 +187,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
           if (rawValue instanceof TopicPage) {
             const existingHash = checkpointTopicPageHash(rawValue)
             if (existingHash !== undefined && await cas.get(existingHash, 'public') !== null) {
-              pages[topic] = { ref: `cas:sha256-${existingHash}`, digest: rawValue.digest }
+              setOwn(pages, topic, { ref: `cas:sha256-${existingHash}`, digest: rawValue.digest })
               segmentedRoots.push(existingHash)
               packedTopics.push([topic, binding, null])
               continue
@@ -195,7 +199,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
           if (encoded.byteLength >= CHECKPOINT_TOPIC_PAGE_INLINE_BYTES) {
             const links = contentResourceHashes([value])
             const hash = await cas.put(encoded, links, 'public')
-            pages[topic] = { ref: `cas:sha256-${hash}`, digest: bytesToHex(sha256Sync(encoded)) }
+            setOwn(pages, topic, { ref: `cas:sha256-${hash}`, digest: bytesToHex(sha256Sync(encoded)) })
             segmentedRoots.push(hash)
             packedTopics.push([topic, binding, null])
           } else {
@@ -454,6 +458,8 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           const judged = session.unjudgedBase(domain) && header.judged === true
           const from = session.checkpointBases.get(domain)?.throughMs ?? -1
           if (!(session.prunedBehind.has(domain) || (stale && header.settled !== undefined) || judged) || claim.throughMs < from || (claim.throughMs === from && !judged)) throw new Error('CHECKPOINT_NOT_AHEAD')
+          // The facts behind its cut go: never one of this device's whose fate it does not know yet
+          if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
         } else if (session.checkpointBases.has(domain) || [...session.knownFacts.get(domain)?.values() ?? []].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
           // A fact past the cut folds on the base as one pulled after it would (a device writes
           // while it reads the checkpoint); one at or before it is history the base would hide
@@ -462,6 +468,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         await takeContent(session, header, nodes)
         const base = { ...header, stateRoot: claim.stateRoot }
         if (rebase.has(domain)) {
+          // One may have been written while the content came
+          if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
+          session.keepRefusals(domain, claim.throughMs)
           for (const [id, fact] of session.knownFacts.get(domain) ?? []) if ((fact.authorTime ?? 0) <= claim.throughMs) {
             session.knownFacts.get(domain)?.delete(id)
             session.store?.deleteFact(domain,id)

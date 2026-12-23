@@ -1,5 +1,5 @@
 import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
-import { bytesToHex, CanonicalError, principalIdOfKeyHex } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { mapText, recordableText, TextKeysMergedError } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
@@ -559,7 +559,7 @@ function cloneTopicState(value: unknown): unknown {
       if (v !== null && typeof v === 'object') {
         return structuredClone(value)
       }
-      copy[key] = v
+      setOwn(copy, key, v)
     }
     return copy
   }
@@ -866,6 +866,8 @@ export class DomainFoldEngine {
     }
     for (const [topic, binding, value] of state.topics) {
       if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
+      // A topic nothing was bound to has no state yet: its first binding brings the initial one
+      if (binding === null && value === null) continue
       if (binding !== null) this.#bindings.set(topic, binding)
       this.#state.set(topic, value instanceof TopicPage ? value : structuredClone(value))
     }

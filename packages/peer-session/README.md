@@ -36,7 +36,7 @@ and commands. Use its declared readiness and revision APIs there.
 | --- | --- |
 | Paint a local view, including offline | Read a snapshot and release it after use. Show progress separately while syncing. |
 | Push pending writes and pull once | `await app.sync()`. Checkpoint installation may still be running. |
-| Read an existing log after joining or reopening online | `await app.caughtUp()` before querying or deciding a binding is missing. This includes sync, background checkpoint installation and follow-up pulls for readable domains. |
+| Read an existing log after joining or reopening online | `await app.caughtUp()` before querying or deciding a binding is missing. This includes sync, background checkpoint installation, follow-up pulls for readable domains, and folding all the device holds by then, also what a peer link brought. |
 | Show the result of a command | Keep the returned operation. Inspect `await op.materialized()` for acceptance or rejection. Earlier facts arriving later may revise this result. |
 | Act on a settled outcome | Check `await op.finalized()` before an irreversible external action. A rejected outcome can also be final. |
 

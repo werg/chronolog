@@ -4,7 +4,7 @@ import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { LogSessionStore, StoredCertificate } from './log-session-store.js'
+import type { LogSessionStore, StoredCertificate, StoredQuotaRefusal } from './log-session-store.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
@@ -48,7 +48,7 @@ export interface LogSessionPersistenceAccess {
   /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
   readonly disproved: Set<string>
   /** A quota refusal read back from the store (`StoredQuotaRefusal`): re-authored unless it was. */
-  restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void
+  restoreQuotaRefusal(item: StoredQuotaRefusal): void
   /** A fact read back from this device's store: one this device wrote is looked at once its signers decide it. */
   restoreOwnWrite(domain: string, factId: string, fact: SignedFact, origin: number | null): void
   rebuildDomainEngine(domain: string): Promise<void>
@@ -154,7 +154,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       ...(item.envelope !== undefined ? { envelope: item.envelope } : {}),
     })
   }
-  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q.domain, q.factId, q.fact, q.requeued)
+  for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q)
   for (const domain of session.domainSpecs.keys()) await session.rebuildDomainEngine(domain)
 }
 

@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
@@ -395,9 +395,9 @@ export interface LogOperation {
   readonly operationId: string
   readonly stored: true
   inspect(): Promise<LogOperationInspection>
-  /** Its outcome as folded here, once folded (never waits for finality; the final outcome can differ). */
+  /** Its outcome as folded here, once folded, or `rejected` with `withdrawn` (never waits for finality; the final outcome can differ). */
   materialized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
-  /** The outcome once it is final (or `rejected` with `late` or the service's code if refused). */
+  /** The outcome once it is final (or `rejected`: with `late` or the service's code if refused, with `withdrawn` once its withdrawal is final). */
   finalized(options?: { readonly signal?: AbortSignal }): Promise<LogMaterialized>
 }
 
@@ -742,7 +742,7 @@ export interface LogApplicationStatus {
   readonly links: number
   /** Whether the service's signal stream is open (signals, presence and change notices arrive on it). */
   readonly signalStream: boolean
-  /** Writes authored here the service has not settled yet. */
+  /** Writes of this device the log does not have yet: not sent, or refused as late or past a guest limit and about to be written again. */
   readonly pendingOperations: number
   readonly lastSyncAtMs: number | null
   readonly syncError: string | null
@@ -1095,7 +1095,7 @@ export interface LogContent {
   readonly store: ApplicationContent
 }
 
-/** How often a device whose checkpoint base is stale (`LogSession.staleCheckpointBases`) asks for the newest checkpoints. */
+/** How often a device whose checkpoint base is stale (`LogSession.staleCheckpointBases`) or unjudged (`LogSession.unjudgedBase`) asks for the newest checkpoints. */
 const STALE_BASE_REBOOT_MS = 60_000
 
 export class LogApplicationSession {
@@ -2191,7 +2191,9 @@ export class LogApplicationSession {
       const refused = this.session.refusalOf(factId)
       if (refused !== undefined) {
         if (newest && this.session.requeuePending(factId)) return { state: { kind: 'pending' }, attempts }
-        rejected = { kind: 'rejected', factId, code: refused.code, ...(refused.reason !== undefined ? { reason: refused.reason } : {}), final: true }
+        // The service takes no withdrawn write: that is why, not the author's rights
+        rejected = this.session.withdrawal(factId) !== 'none' ? { kind: 'rejected', factId, code: 'withdrawn', reason: 'the log withdrew it', final: true }
+          : { kind: 'rejected', factId, code: refused.code, ...(refused.reason !== undefined ? { reason: refused.reason } : {}), final: true }
         continue
       }
       const outcome = this.#outcomes({ ...base, factId })
@@ -2558,7 +2560,8 @@ export class LogApplicationSession {
   #operation(operationId: string, first: StoredOperation): LogOperation {
     const inspect = (): LogOperationInspection => {
       const { record, revisions } = this.#current(operationId, first)
-      const materialized = this.#outcomes(record)
+      const withdrawal = this.session.withdrawal(record.factId)
+      const materialized = withdrawal === 'none' ? this.#outcomes(record) : this.#withdrawnOutcome(record)
       return {
         applicationId: this.applicationId,
         author: this.publicKeyHex,
@@ -2569,7 +2572,7 @@ export class LogApplicationSession {
         stored: true,
         pending: materialized === null ? 'key' : null,
         materialized,
-        finalized: this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null,
+        finalized: withdrawal === 'none' ? this.session.factStatus(record.domain, record.factId) === 'final' && materialized !== null : withdrawal === 'final',
         status: this.#status(record),
         excluded: false,
         revisions,
@@ -2610,9 +2613,14 @@ export class LogApplicationSession {
     return { record, revisions }
   }
 
-  /** Where a write of this device stands (`refused`: the service refused it for good, or its signers refused it as late). */
+  /** A write the log withdrew counts as never sent, whatever its signers decided and the fold still shows. */
+  #withdrawnOutcome(record: StoredOperation): LogMaterialized {
+    return { opId: record.factId, revision: this.revision, outcome: 'rejected', rejectionCode: 'withdrawn' }
+  }
+
+  /** Where a write of this device stands (`refused`: the service refused it for good, its signers refused it as late, or the log withdrew it). */
   #status(record: StoredOperation): 'provisional' | 'accepted' | 'final' | 'refused' {
-    if (this.session.refusalOf(record.factId) !== undefined) return 'refused'
+    if (this.session.refusalOf(record.factId) !== undefined || this.session.withdrawal(record.factId) === 'final') return 'refused'
     const status = this.session.factStatus(record.domain, record.factId)
     return status === 'unknown' ? 'provisional' : status
   }
@@ -2644,6 +2652,9 @@ export class LogApplicationSession {
     // written again in a later window: past the guest limits, `quota`)
     const read = (): LogMaterialized | null => {
       const { record } = this.#current(operationId, first)
+      // Withdrawn: the local outcome says so at once, the final one when no signer can refuse the withdrawal any more
+      const withdrawal = this.session.withdrawal(record.factId)
+      if (withdrawal !== 'none') return withdrawal === 'final' || waiters === this.#foldWaiters ? this.#withdrawnOutcome(record) : null
       const refused = this.session.refusalOf(record.factId)
       // Written again in a later window (past the guest limits, or late and dated by the clock): its next revision answers
       if (refused !== undefined && this.session.requeuePending(record.factId)) return null
@@ -3168,7 +3179,8 @@ export class LogApplicationSession {
   /**
    * Withdraw facts (needs `admin`): they never happened. Every device folds the log again without
    * them, an administrator's device publishes a checkpoint without them at its next sync, and the
-   * service drops their bodies and never sequences them again.
+   * service never sequences them again. It drops their bodies in public domains; in private ones the
+   * sealed entries stay readable for whoever holds the group's key (docs/FINALITY.md#bans-and-withdrawal).
    */
   async withdraw(factIds: readonly string[]): Promise<void> {
     const ids = [...new Set(factIds)].sort()
@@ -4206,7 +4218,7 @@ export class LogApplicationSession {
       network: this.#paused ? 'paused' : this.session.online ? 'online' : 'offline',
       links: this.#mesh?.list().length ?? 0,
       signalStream: this.#pushed,
-      pendingOperations: this.session.pendingCount,
+      pendingOperations: this.session.pendingCount + this.session.rewritesDue,
       lastSyncAtMs: this.#lastSyncAtMs,
       syncError: this.#syncError,
       ...(this.#contentPublishError !== null && { contentPublishError: this.#contentPublishError }),
@@ -4381,8 +4393,11 @@ export class LogApplicationSession {
 
   /**
    * Sync with the log service now: push the outbox, pull the authority and every domain this device
-   * holds. A domain held for its checkpoint is not waited for: its checkpoint is read and installed
-   * in the background, and its data arrives from it (`caughtUp` waits for that too).
+   * holds. What the device holds by then is folded, what a link brought meanwhile included, and
+   * queries show it. A fold that lacks something stops there and is not waited for further:
+   * `status` says what is missing. A domain held for its checkpoint is not waited for: its
+   * checkpoint is read and installed in the background, and its data arrives from it (`caughtUp`
+   * waits for that too).
    */
   async sync(): Promise<void> {
     await this.session.flushDeferredFolds()
@@ -4390,15 +4405,17 @@ export class LogApplicationSession {
     // await it directly instead of queueing a redundant second full pullAfter cycle.
     if (this.#syncing !== null && this.#bootCycleRunning && this.session.pendingCount === 0) {
       while (this.#syncing !== null) await this.#syncing
-      return
+    } else {
+      await this.#cycle()
+      while (this.#syncing !== null) await this.#syncing
     }
-    await this.#cycle()
-    while (this.#syncing !== null) await this.#syncing
+    await this.session.foldsHeld()
   }
 
   /**
    * Sync, then wait for the checkpoints read in the background and the pulls after them: every
-   * domain this device reads then holds what the log held. A domain it cannot read yet stays held.
+   * domain this device reads then holds what the log held, and shows it (`sync`). A domain it
+   * cannot read yet stays held.
    */
   async caughtUp(): Promise<void> {
     await this.sync()
@@ -4408,6 +4425,7 @@ export class LogApplicationSession {
       // Drain that cycle and any queued work without scheduling another full pull.
       while (this.#syncing !== null) await this.#syncing
     }
+    await this.session.foldsHeld()
   }
 
   #needsBoot = true
@@ -4425,9 +4443,10 @@ export class LogApplicationSession {
       this.#timer = null
     }
     // A stale base asks again for the newest checkpoints (one may name what holds its cut) every
-    // `STALE_BASE_REBOOT_MS`, until one replaces it
+    // `STALE_BASE_REBOOT_MS`, until one replaces it; so does one that may lack writes, which would
+    // otherwise show them only once the app is opened again
     const boot = this.#needsBoot || this.#checkpointDue() ||
-      (this.session.staleCheckpointBases().length > 0 && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)
+      ((this.session.staleCheckpointBases().length > 0 || this.session.domains.some(d => this.session.unjudgedBase(d.domain))) && this.#clock() - this.#bootedAtMs >= STALE_BASE_REBOOT_MS)
     this.#bootCycleRunning = boot && this.#needsBoot
     this.#syncing = this.#runSync(boot).finally(async () => {
       while (this.#foregroundPush !== null) await this.#foregroundPush
@@ -4544,9 +4563,14 @@ export class LogApplicationSession {
     return out
   }
 
-  /** Whether the last sync left work undone: writes not yet settled, an error, a missing key or a fold waiting for content or a fault. */
+  /**
+   * Whether the last sync left work undone: writes not yet settled, an error, a missing key, a domain
+   * behind the service's kept history or a checkpoint waiting for this device's own writes, or a fold
+   * waiting for content or a fault.
+   */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 ||
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
+      (this.#checkpointTrust !== 'none' && this.session.prunedBehind().some(d => this.#readable(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
   }
@@ -4848,11 +4872,17 @@ export class LogApplicationSession {
     const candidates: { checkpoint: BootCheckpoint; bundle: Uint8Array }[] = []
     for (const result of results) {
       if (result === undefined) continue
-      if (result.error !== undefined) this.checkpointNotes.set(result.domain, result.error)
+      if (result.error !== undefined) { this.checkpointNotes.set(result.domain, result.error); continue }
+      // Read, so it can take the base's place: first what this device wrote behind its cut. Until
+      // that is settled the base stays, and the next sync tries the same checkpoint again
+      const { domain, throughMs } = result.checkpoint.claim
+      if (rebase !== undefined && domain !== AUTHORITY_DOMAIN && !await this.session.settleOwnWrites(domain, throughMs)) this.#staleTried.delete(domain)
       else candidates.push(result)
     }
     if (candidates.length === 0) return
-    await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase))
+    const { refused } = await perfTimeAsync('session.checkpoint.install', () => this.#installCheckpointCandidates(candidates, rebase))
+    // Something was written here meanwhile: tried again once that is settled
+    for (const r of refused) if (r.reason === 'CHECKPOINT_OWN_WRITES_UNDECIDED') this.#staleTried.delete(r.domain)
   }
 
   /**
@@ -5601,7 +5631,7 @@ export class LogApplicationSession {
     const unsubChild = child.onChange(() => { if (!closed) history.notify() })
     const snapshotStates = (): Record<string, unknown> => {
       const states: Record<string, unknown> = {}
-      for (const t of child.session.getEngine(domain).topics) states[t] = child.topic(t)
+      for (const t of child.session.getEngine(domain).topics) setOwn(states, t, child.topic(t))
       return states
     }
     const collectSharedEntries = (): readonly LogBranchEntry[] => {

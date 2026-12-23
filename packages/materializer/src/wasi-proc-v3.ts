@@ -1,6 +1,6 @@
 import { pushAll } from './push-all.js'
 import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, joinBytes, perfCount, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, joinBytes, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
@@ -246,7 +246,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
       if (!PKG_NAME_RE.test(name) || typeof ref !== 'string' || !CAS_REF_RE.test(ref)) {
         throw new Error('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
       }
-      packages[name] = ref
+      setOwn(packages, name, ref)
     }
   }
   return {
@@ -320,7 +320,7 @@ function validWasiImage(value: unknown): Readonly<Record<string, string>> {
   const packages: Record<string, string> = {}
   for (const [name, ref] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     if (!PKG_NAME_RE.test(name) || typeof ref !== 'string' || !CAS_REF_RE.test(ref)) throw new WasiImageInvalidError('WASI_IMAGE_INVALID')
-    packages[name] = ref
+    setOwn(packages, name, ref)
   }
   return packages
 }
@@ -2651,7 +2651,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   }
   if (isRecord(inputs.packages)) {
     for (const [k, v] of Object.entries(inputs.packages)) {
-      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) effectivePackages[k] = v
+      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) setOwn(effectivePackages, k, v)
     }
   }
 

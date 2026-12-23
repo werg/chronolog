@@ -14,8 +14,8 @@ import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate,
 import type { BatchVerdict } from './sequence-committee.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { sequenceBindingRef, type SettledBatch } from './sequence-runtime.js'
-import type { StoredCertificate } from './log-session-store.js'
-import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, signAnchorStatement, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement } from './log-anchors.js'
+import type { StoredCertificate, StoredQuotaRefusal } from './log-session-store.js'
+import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, resolveSettlement, quorumOf, segmentWeight, signAnchorStatement, signerWeight, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { CertificatePage, DomainFinality, FactStatus, LogCheckpoint, StoredLogEntry, VerifierBinding } from './log-session-types.js'
 import { SessionFinality } from './log-session-finality.js'
@@ -589,6 +589,8 @@ class TaggedFacts extends Map<string, SignedFact> {
  * far off that every new date is late again ends there, the write refused for good.
  */
 const MAX_LATE_REWRITES = 3
+/** How long a checkpoint that would replace a domain's base waits for this device's own writes behind its cut (`settleOwnWrites`). */
+const OWN_WRITES_WAIT_MS = 60_000
 /** Newer writes of this device a late one is tried against (`#undoesNewer`); after more, it stays refused. */
 const MAX_LATE_CHECKS = 256
 
@@ -763,8 +765,8 @@ export class LogSession {
   readonly #viewEngines = new Map<string, IncrementalDatalogViews>()
   readonly #pinnedSnapshots = new Map<number, { readonly stateRoot: string; readonly importedViewRoots: Readonly<Record<string, string>> }>()
   #nextSnapshotPinId = 1
-  /** Each domain's settled prefix, applied once: a sync applies only the records it added. */
-  readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number }>()
+  /** Each domain's settled prefix, applied once: a sync applies only the records it added. `withdrawn`: the withdrawals it was folded under. */
+  readonly #settledEngines = new Map<string, { readonly engine: DomainFoldEngine; applied: number; readonly withdrawn: ReadonlySet<string> }>()
   readonly #initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }> = []
   readonly #programs = new Map<string, DomainProgram>()
   readonly #groupKeys = new Map<string, Map<number, Uint8Array>>() // group -> epoch -> key
@@ -1700,7 +1702,9 @@ export class LogSession {
    * factId)` places), at most `limit`: who wrote each, when, its command parts (decrypted, for a
    * private domain this session holds the key of) and each part's outcome in the final fold (absent
    * until folded). `last`: the last `limit` of them rather than the first (a tail). Places are found
-   * by bisection, so a page costs its own commands, not the history before it.
+   * by bisection, so a page costs its own commands, not the history before it. One the log withdrew
+   * stays listed on a device that holds it, marked `withdrawn` and with no outcome: leave it out of
+   * what you show or copy, and take it back out of a copy made before.
    */
   finalCommands(
     domain: string,
@@ -1957,7 +1961,8 @@ export class LogSession {
       if (base === undefined) {
         if (!this.#domainSpecs.has(domain) || (this.#settledHistory.get(domain)?.length ?? 0) > 0) return { kind: 'pending', reason: 'not-folded' } as const
         // A domain with no final fact yet: its final prefix is empty (or its checkpoint)
-        base = { engine: await this.#baseEngine(domain), applied: 0 }
+        const withdrawn = this.#withdrawnNow()
+        base = { engine: await this.#baseEngine(domain), applied: 0, withdrawn }
         this.#settledEngines.set(domain, base)
       }
       if (base.applied < (this.#settledHistory.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
@@ -6246,7 +6251,8 @@ export class LogSession {
     const factId = computeFactId(fact)
     // A write of this device the service refused on a retry, though an earlier attempt's answer was
     // lost after it stored it: the log holds it, as every replica will, so it is no refusal here
-    this.#refusedWrites.delete(factId)
+    // (behind this device's base it was settled before that was installed: what was kept of it stands)
+    if (!this.#behindBase(domain, fact)) this.#refusedWrites.delete(factId)
     const isNew = !known.has(factId)
     known.set(factId, fact)
     this.#ingestClaims(fact, fact.authorTime ?? 0)
@@ -6333,7 +6339,7 @@ export class LogSession {
       return
     }
     const topics = cp.state.topics.map(([name, binding, value]) => {
-      const page = pages[name]
+      const page = Object.hasOwn(pages, name) ? pages[name] : undefined
       if (page === undefined) return [name, binding, value] as const
       const hash = parseCasRef(page.ref)
       return [name, binding, this.#checkpointTopicPage(hash, page.digest)] as const
@@ -6444,10 +6450,13 @@ export class LogSession {
     }
   }
 
-  /** Bring `domain`'s fold to what this device holds: joined to the fold going on, when it can be. */
-  async #rebuildDomainEngine(domain: string): Promise<void> {
+  /**
+   * Bring `domain`'s fold to what this device holds: joined to the fold going on, when it can be.
+   * Ends with the fold at rest; with `joining`, once what is held now is folded, though more may join.
+   */
+  async #rebuildDomainEngine(domain: string, joining = false): Promise<void> {
     const got = await this.#inDomain(domain, () => this.#foldHeld(domain))
-    if (got !== null) return got.done
+    if (got !== null) return joining && got.held !== undefined ? got.held() : got.done
     await this.#withDomainLock(domain, () => this.#rebuildDomainEngineNow(domain))
   }
 
@@ -6557,6 +6566,16 @@ export class LogSession {
       if (segment !== undefined && (t < segment.from || t > segment.until)) continue
       facts.push({ id, aliases: this.#aliases(domain, id), t })
     }
+    const book = this.#anchorBook(domain)
+    // A segment after another lane's has a verifier instance of its own, seeded from the one book
+    const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
+    const segmentsOf = (policy: ResolvedSettlement) => view?.signerSegments(policy) ?? staticSignerSegments(policy)
+    // A withdrawn fact this replica lacks never comes: nobody hands it out. It is put to the same
+    // votes, at the time its signers name, as where it is held, so the cut is the same on both
+    for (const { id, t } of this.#withdrawnListed(domain, instance, book, bindings, segmentsOf, authorityFinal)) {
+      if ((base && t <= base.throughMs) || (segment !== undefined && (t < segment.from || t > segment.until))) continue
+      facts.push({ id, aliases: [id], t })
+    }
     // The facts the checkpoint names settled past its heads: held as decided (never proposed), so a
     // listing of one holds nothing, as for a replica holding it. Only the checkpoint's signed set
     // says so; an id a fact held past the cut is known by stays that fact's
@@ -6567,9 +6586,6 @@ export class LogSession {
       for (const id of settled) facts.push({ id, aliases: [id], t: base.throughMs })
       decidedHere = new Set([...(excluded ?? []), ...settled])
     }
-    const book = this.#anchorBook(domain)
-    // A segment after another lane's has a verifier instance of its own, seeded from the one book
-    const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
     if (instance !== domain && this.#segmentSeeds.get(instance) !== book.version) {
       this.#verifiers.forget(instance)
       this.#segmentSeeds.set(instance, book.version)
@@ -6578,7 +6594,7 @@ export class LogSession {
     const result = this.#verifiers.decide(instance, {
       resolve: (name, position) => this.#resolveRegistry(name, position),
       bindings, isAuthority: false, authorityFinal, held: facts, seed: () => book.evidence(),
-      segmentsOf: policy => view?.signerSegments(policy) ?? staticSignerSegments(policy),
+      segmentsOf,
       ...(floors.length > 0 ? { floor: Math.max(...floors) } : {}),
       ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       ...(decidedHere !== null ? { excluded: decidedHere } : {}),
@@ -6596,6 +6612,45 @@ export class LogSession {
     }
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
     return { ...result, decisions, finalThroughMs }
+  }
+
+  /** Per verifier instance, `#withdrawnListed` before the facts held are left out, and what it was read from. */
+  readonly #withdrawnIn = new Map<string, { readonly version: number; readonly book: AnchorBook; readonly authorityVersion: number; readonly withdrawn: ReadonlySet<string>; readonly listed: readonly { readonly id: string; readonly t: number }[] }>()
+
+  /**
+   * The facts `domain`'s signers list that the log withdrew and this replica lacks, each at the time
+   * signers enough to accept it name. A signer may name a wrong one, and a replica that holds the
+   * fact goes by the fact's own: with no such time it stays a listed fact this replica lacks, which
+   * holds the cut until it is refused. Only withdrawals final in the authority count: one that may
+   * still be refused moves no cut.
+   */
+  #withdrawnListed(domain: string, instance: string, book: AnchorBook, bindings: readonly { readonly from: number; readonly verifier: VerifierBinding }[],
+    segmentsOf: (policy: ResolvedSettlement) => readonly SignerSegment[], authorityFinal: number): { readonly id: string; readonly t: number }[] {
+    const view = this.#authorityView
+    if (view === null || view.latest().registers.withdrawn.size === 0) return []
+    const { withdrawn } = view.atTime(authorityFinal).registers
+    if (withdrawn.size === 0) return []
+    let known = this.#withdrawnIn.get(instance)
+    if (known === undefined || known.book !== book || known.version !== book.version || known.authorityVersion !== view.version || known.withdrawn !== withdrawn) {
+      const governs = bindings.map(b => {
+        const policy = resolveSettlement(b.verifier.policy)
+        return { from: b.from, policy, segments: policy === null ? [] : segmentsOf(policy) }
+      })
+      const listed: { id: string; t: number }[] = []
+      for (const id of withdrawn) {
+        let best: { t: number; weight: number } | null = null
+        for (const [t, by] of book.listedAt(id)) {
+          const at = governs.findLast((g, i) => i === 0 || g.from <= t), seg = at?.segments.findLast(g => g.from <= t)
+          if (at === undefined || at.policy === null || seg === undefined) continue
+          const weight = seg.signers.reduce((w, s, i) => w + (by.includes(s) ? signerWeight(seg, i) : 0), 0)
+          if (weight >= quorumOf(at.policy.quorum, segmentWeight(seg)) && (best === null || weight > best.weight || (weight === best.weight && t < best.t))) best = { t, weight }
+        }
+        if (best !== null) listed.push({ id, t: best.t })
+      }
+      this.#withdrawnIn.set(instance, known = { version: book.version, book, authorityVersion: view.version, withdrawn, listed })
+    }
+    const held = this.#knownFacts.get(domain)
+    return known.listed.filter(f => held?.has(f.id) !== true)
   }
 
   /** The highest cut each domain reached in this session (`#ratchet`). */
@@ -6774,9 +6829,148 @@ export class LogSession {
    */
   readonly #ownUndecided = new Map<string, Set<string>>()
 
-  /** Whether a write of this device in `domain` is unsent, or sent and not decided by the signers yet. */
-  hasOwnUndecided(domain: string): boolean {
-    return (this.#ownUndecided.get(domain)?.size ?? 0) > 0 || this.#pendingOutbox.some(item => item.domain === domain)
+  /**
+   * This device's writes in `domain` dated at or before `throughMs` that are not settled: unsent,
+   * sent and not decided by the signers yet, or refused as late or past a guest limit and to be
+   * written again.
+   */
+  #ownUnsettled(domain: string, throughMs: number): Map<string, SignedFact> {
+    const facts = this.#knownFacts.get(domain), decided = this.#decisions.get(domain)?.decisions
+    const out = new Map<string, SignedFact>()
+    const overLimit = new Set(this.#overLimitDue())
+    const note = (id: string) => {
+      const fact = facts?.get(id)
+      // The service refused it for good: its fact is gone already
+      if (fact === undefined || (fact.authorTime ?? 0) > throughMs) return
+      // Settled before the base was installed (an entry with a hidden time is read again all the same)
+      if (this.#behindBase(domain, fact)) return
+      if (decided?.get(id) === 'refused' && !this.#lateRewritable(domain, id) && !overLimit.has(id)) return
+      out.set(id, fact)
+    }
+    for (const id of overLimit) note(id)
+    for (const id of this.#ownUndecided.get(domain) ?? []) note(id)
+    for (const item of this.#pendingOutbox) if (item.domain === domain && item.fact.parts.some(p => p.kind === 'command')) note(item.factId)
+    return out
+  }
+
+  /** This device's writes the fold holds past the guest limits, still to be written again. */
+  #overLimitDue(): string[] {
+    // Others' facts are most of these: only this device's own are looked up further
+    return [...this.#quotaRefused].filter(id => this.#origins.has(id) && this.requeuePending(id))
+  }
+
+  /**
+   * How many writes of this device were refused and are about to be written again (as late, or past
+   * the guest limits): they left the outbox, and no other device has them in the state yet.
+   */
+  get rewritesDue(): number {
+    const due = new Set(this.#quotaBounced.keys())
+    for (const [domain, ids] of this.#ownUndecided) for (const id of ids) if (this.#lateRewritable(domain, id)) due.add(id)
+    for (const id of this.#overLimitDue()) due.add(id)
+    for (const item of this.#pendingOutbox) due.delete(item.factId)
+    return due.size
+  }
+
+  /** Whether a write of this device in `domain` dated at or before `throughMs` is not settled yet (`settleOwnWrites`). */
+  hasOwnUndecided(domain: string, throughMs = Number.POSITIVE_INFINITY): boolean {
+    return this.#ownUnsettled(domain, throughMs).size > 0
+  }
+
+  /** Whether `fact` is dated at or before the cut of the checkpoint `domain` started from. */
+  #behindBase(domain: string, fact: SignedFact): boolean {
+    const base = this.#checkpointBases.get(domain)
+    return base !== undefined && (fact.authorTime ?? 0) <= base.throughMs
+  }
+
+  /** Per domain, since when a checkpoint waits for this device's own writes (`settleOwnWrites`). */
+  readonly #settlingSince = new Map<string, number>()
+
+  /**
+   * Before a checkpoint through `throughMs` replaces `domain`'s base, and with it every fact behind
+   * its cut: find out what became of this device's own writes there, and write again those that came
+   * too late. The signers' statements alone decide that, and the service keeps them when it drops
+   * the bodies before a checkpoint, so this also works for a device behind the kept history. A write
+   * they took is in the checkpoint's state. One refused as late is written again on the state held
+   * now (`#requeueNow`), so it is stored under its new time before the old fact goes. False when
+   * that is not done yet: the base stays, and the next sync goes on.
+   *
+   * It never waits for good, since a device behind the kept history can go on only from the
+   * checkpoint: a write still open after `OWN_WRITES_WAIT_MS` (no key to send it, a signer that
+   * signed two chains, a program that does not load) is kept in the store, outside the fold, and
+   * reads as refused (`refusalOf`), so the person hears of it. It is not written again by itself:
+   * it may be in the checkpoint's state, and would count twice.
+   */
+  settleOwnWrites(domain: string, throughMs: number): Promise<boolean> {
+    return this.#whileOpen(async () => {
+      const done = (): true => { this.#settlingSince.delete(domain); return true }
+      if (!this.hasOwnUndecided(domain, throughMs)) return done()
+      await this.#pullStatements(domain)
+      await this.#rebuildDomainEngine(domain)
+      this.#sweepOwnWrites(domain)
+      await this.requeueQuotaWrites()
+      const open = this.#ownUnsettled(domain, throughMs)
+      if (open.size === 0) return done()
+      const since = this.#settlingSince.get(domain) ?? this.#now()
+      this.#settlingSince.set(domain, since)
+      if (this.#now() - since < OWN_WRITES_WAIT_MS) return false
+      for (const [id, fact] of open) {
+        this.#keepRefusal(domain, id, fact, this.refusalOf(id) ?? { code: 'undetermined', reason: 'the log went on from a later state before its signers decided this write; it may be in it' })
+        this.#ownUndecided.get(domain)?.delete(id)
+        this.#leaveOutbox(id)
+        this.#knownFacts.get(domain)?.delete(id)
+        this.#store?.deleteFact(domain, id)
+        perfCount('session.ownWrite.refused:undetermined')
+      }
+      return done()
+    })
+  }
+
+  /** Whether a checkpoint waits for this device's own writes (`settleOwnWrites`): time alone may end that, and no notice says so. */
+  get settlingOwnWrites(): boolean {
+    return this.#settlingSince.size > 0
+  }
+
+  #leaveOutbox(factId: string): void {
+    const at = this.#pendingOutbox.findIndex(item => item.factId === factId)
+    if (at < 0) return
+    this.#pendingOutbox.splice(at, 1)
+    this.#store?.deleteOutbox(factId)
+  }
+
+  /** The signers' statements of `domain` the service holds past those read, without its entries. */
+  async #pullStatements(domain: string): Promise<void> {
+    if (this.host === null) return
+    const entries = this.#serviceCursors.get(domain) ?? ''
+    for (;;) {
+      const after = this.#anchorCursors.get(domain) ?? '', from = this.#anchorsFrom.get(domain)
+      const page = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, entries, { limit: PULL_PAGE_ENTRIES, anchorsAfter: after,
+        ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
+        ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+      if (page.anchors.length > 0) {
+        await this.#prewarm(this.#anchorChecks(page.anchors), 'ingest')
+        this.#takeAnchors(page.anchors)
+      }
+      if (page.nextAnchors === after) return
+      this.#anchorCursors.set(domain, page.nextAnchors)
+    }
+  }
+
+  /** Remember a refusal past its fact, which a later checkpoint takes the place of; also after a restart. */
+  #keepRefusal(domain: string, factId: string, fact: SignedFact, refusal: { readonly code: string; readonly reason?: string }): void {
+    const { code, reason } = refusal
+    this.#refusedWrites.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: fact.commandId ?? factId })
+    this.#store?.putQuotaRefusal({ domain, factId, fact, requeued: true, code, ...(reason !== undefined ? { reason } : {}) })
+  }
+
+  /** Keep why this device's writes of `domain` at or before `throughMs` were refused (`refusalOf`), before their facts go. */
+  #keepRefusals(domain: string, throughMs: number): void {
+    for (const [id, fact] of this.#knownFacts.get(domain) ?? []) {
+      if ((fact.authorTime ?? 0) > throughMs || !this.#origins.has(id)) continue
+      const refusal = this.refusalOf(id)
+      if (refusal !== undefined) this.#keepRefusal(domain, id, fact, refusal)
+      // One written again under a new time need not go out any more
+      this.#leaveOutbox(id)
+    }
   }
 
   #noteOwnWrite(domain: string, factId: string, origin: number | null): void {
@@ -6799,6 +6993,8 @@ export class LogSession {
   #lateRewritable(domain: string, factId: string): boolean {
     const origin = this.#origins.get(factId)
     if (origin == null || this.#superseded.has(factId) || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
+    // What the log withdrew does not come back under another id
+    if (this.withdrawal(factId) === 'final') return false
     if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused') return false
     const facts = this.#knownFacts.get(domain)
     const fact = facts?.get(factId)
@@ -6813,6 +7009,16 @@ export class LogSession {
     for (const [id, f] of facts) if (id !== factId && (f.commandId ?? id) === command && bytesToHex(f.author) === me) rewrites++
     return rewrites < MAX_LATE_REWRITES
   }
+
+  /** Whether the log withdrew `factId`: `open` while its signers may still refuse the withdrawal. */
+  withdrawal(factId: string): 'none' | 'open' | 'final' {
+    const view = this.#authorityView
+    if (view === null || !view.withdrawn(factId, Number.MAX_SAFE_INTEGER)) return 'none'
+    return view.withdrawn(factId, this.#authorityFinal(this.#decisions.get(AUTHORITY_DOMAIN) ?? null)) ? 'final' : 'open'
+  }
+
+  /** Refused writes of this device whose withdrawal is open: written again only if it is refused (`#requeueNow`). */
+  readonly #withdrawalOpen = new Set<string>()
 
   /** Late writes of this device that stay refused: written again, each would undo a newer write of it. */
   readonly #superseded = new Set<string>()
@@ -6929,8 +7135,8 @@ export class LogSession {
   }
 
   /** A quota refusal read back from the store: its write is written again unless it was. */
-  #restoreQuotaRefusal(domain: string, factId: string, fact: SignedFact, requeued: boolean): void {
-    this.#refusedWrites.set(factId, { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window', commandId: fact.commandId ?? factId })
+  #restoreQuotaRefusal({ domain, factId, fact, requeued, code = GUEST_QUOTA_CODE, reason = code === GUEST_QUOTA_CODE ? 'past the log\'s guest limits in its window' : undefined }: StoredQuotaRefusal): void {
+    this.#refusedWrites.set(factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: fact.commandId ?? factId })
     if (requeued) return
     this.#quotaBounced.set(factId, { domain, fact })
     this.#scheduleRequeue()
@@ -6971,6 +7177,7 @@ export class LogSession {
     // Refused as late, dated by the clock: written again now, in the open window
     const late = new Map([...this.#ownUndecided.keys()].flatMap(d => this.#sweepOwnWrites(d)).map(w => [w.id, w] as const))
     for (const [id, w] of late) todo.set(id, { domain: w.domain, fact: w.fact })
+    this.#withdrawalOpen.clear()
     let written = 0, waiting = false
     const superseded = new Set<string>()
     // A restart enumerates stored facts by hash. Preserve the fold's original
@@ -6980,6 +7187,7 @@ export class LogSession {
     for (const { id, domain, fact } of retries) {
       if (late.has(id)) {
         if (!this.#lateRewritable(domain, id)) continue
+        if (this.withdrawal(id) === 'open') { this.#withdrawalOpen.add(id); continue }
         const newer = this.#newerOwnWrites(domain, id)
         const undoes = await this.#undoesNewer(domain, id, newer)
         // Another write of this device came meanwhile, or what it rests on is still folding: again shortly
@@ -7017,8 +7225,14 @@ export class LogSession {
       if (view === null || spec === undefined) { this.#quotaBounced.set(id, { domain, fact }); continue }
       const t = fact.authorTime ?? 0
       const regs = view.registersAt(t)
-      // No guest writes any more: the refusal stands
-      if (!opensGuestWrites(regs)) { settled(); continue }
+      const withdrawal = this.withdrawal(id)
+      // No guest writes any more, or the log withdrew it: the refusal stands
+      if (!opensGuestWrites(regs) || withdrawal === 'final') { settled(); continue }
+      if (withdrawal === 'open') {
+        this.#withdrawalOpen.add(id)
+        if (recorded.has(id)) this.#quotaBounced.set(id, { domain, fact })
+        continue
+      }
       const authorTime = Math.max(guestQuotaWindow(t, guestLimitsOf(regs.guestLimits)).to, this.#authorNow(domain))
       const { signature: _signature, nonce: _nonce, content: _content, ...rest } = fact
       // The current sign-in, or the one the write was signed under (a restart forgets the sign-in)
@@ -7036,7 +7250,8 @@ export class LogSession {
       settled()
       written++
     }
-    if (this.#quotaBounced.size > 0) setTimeout(() => this.#scheduleRequeue(), 50)
+    // One whose withdrawal is open waits for the authority's signers instead (`#decideAuthority`)
+    if ([...this.#quotaBounced.keys()].some(id => !this.#withdrawalOpen.has(id))) setTimeout(() => this.#scheduleRequeue(), 50)
     else if (waiting) setTimeout(() => this.#scheduleRequeue(), 250)
     // Refused for good now: counted, and its outcome reads as refused
     for (const domain of superseded) this.#sweepOwnWrites(domain)
@@ -7077,8 +7292,8 @@ export class LogSession {
     let fact = this.#quotaBounced.get(factId)?.fact
     if (fact === undefined && this.#quotaRefused.has(factId)) for (const facts of this.#knownFacts.values()) fact ??= facts.get(factId)
     if (fact === undefined || bytesToHex(fact.author) !== this.identity.publicKeyHex) return false
-    const regs = this.#authorityView?.registersAt(fact.authorTime ?? 0)
-    return regs !== undefined && opensGuestWrites(regs)
+    const view = this.#authorityView
+    return view != null && opensGuestWrites(view.registersAt(fact.authorTime ?? 0)) && this.withdrawal(factId) !== 'final'
   }
 
   /** A fact of `domain` this device holds, by id. */
@@ -7123,6 +7338,7 @@ export class LogSession {
       ? base.throughMs : committed.finalThroughMs
     const result = this.#ratchet(AUTHORITY_DOMAIN, { ...committed, finalThroughMs })
     this.#decisions.set(AUTHORITY_DOMAIN, result)
+    if ([...this.#withdrawalOpen].some(id => this.withdrawal(id) !== 'open')) this.#scheduleRequeue()
     return result
   }
 
@@ -8165,6 +8381,14 @@ export class LogSession {
     for (const folds of [this.#settledEngines, this.#liveFolds]) if (domain === undefined) folds.clear(); else folds.delete(domain)
   }
 
+  #withdrawnNow(): ReadonlySet<string> { return new Set(this.#authorityView?.latest().registers.withdrawn ?? []) }
+
+  /** Whether the log withdrew the same facts now as when `held` was folded. */
+  #withdrawnAsIn(held: { readonly withdrawn: ReadonlySet<string> }): boolean {
+    const withdrawn = this.#authorityView?.latest().registers.withdrawn
+    return (withdrawn?.size ?? 0) === held.withdrawn.size && [...withdrawn ?? []].every(id => held.withdrawn.has(id))
+  }
+
   /**
    * How many of the kept live fold's facts still fold as they did under the authority as it is now:
    * those before the first authority fact added since (a fact folds under the authority as of its
@@ -8177,8 +8401,7 @@ export class LogSession {
     if (!sameCheckpointBase(held.base, this.#checkpointBases.get(domain))) return -1
     if ((view?.version ?? -1) === held.authorityVersion) return held.items.length
     if (view === null) return -1
-    const withdrawn = view.latest().registers.withdrawn
-    if (withdrawn.size !== held.withdrawn.size || [...withdrawn].some(id => !held.withdrawn.has(id))) return -1
+    if (!this.#withdrawnAsIn(held)) return -1
     let earliest = Infinity
     for (const [id, fact] of view.facts()) if (!held.authorityIds.has(id)) earliest = Math.min(earliest, fact.authorTime ?? 0)
     let valid = held.items.length
@@ -8321,14 +8544,14 @@ export class LogSession {
    * Start folding `todo` onto `from.engine`, which holds `from.items`. Returns at once: the run goes
    * on, facts may join it (`#join`), and `end` runs when nothing of it is left to fold.
    */
-  #startRun(domain: string, from: { readonly engine: DomainFoldEngine; readonly items: readonly FoldItem[]; readonly visible: boolean; readonly tried?: Set<string>; readonly drops?: number }, todo: readonly LogRow[],
+  #startRun(domain: string, from: { readonly engine: DomainFoldEngine; readonly items: readonly FoldItem[]; readonly visible: boolean; readonly tried?: Set<string>; readonly drops?: number; readonly withdrawn?: ReadonlySet<string> }, todo: readonly LogRow[],
     committed: (run: LiveRun) => void, end: (run: LiveRun, stopped: FoldInterruptedError | null) => Promise<void> | void): LiveRun {
     const view = this.#authorityView
     let over!: () => void
     const run: { -readonly [K in keyof LiveRun]: LiveRun[K] } = {
       engine: from.engine, items: [...from.items, ...todo.map(itemOf)], committed: from.items.length,
       authorityVersion: view?.version ?? -1,
-      authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: new Set(view?.latest().registers.withdrawn ?? []),
+      authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: from.withdrawn ?? this.#withdrawnNow(),
       base: this.#checkpointBases.get(domain), drops: from.drops ?? this.#foldDrops(domain), tried: from.tried ?? new Set(), visible: from.visible, boundAt: null,
       joined: new Set(), waiting: new Map(), over: new Promise<void>(resolve => { over = resolve }), done: Promise.resolve(),
     }
@@ -8369,6 +8592,32 @@ export class LogSession {
     run.done = work()
     run.done.catch(() => undefined)
     return run
+  }
+
+  /**
+   * `done`, the end of `run`, or sooner: once everything it holds now is folded and shown, while it
+   * goes on with facts that joined since. Those may never stop coming.
+   */
+  #foldedThrough(domain: string, run: LiveRun, done: Promise<void>): Promise<void> {
+    const last = run.items.at(-1)?.id
+    if (last === undefined || run.committed === run.items.length) return done
+    let at = run.committed, ended = false
+    const shown = async (): Promise<void> => {
+      // What is folded stays at its place: facts join behind it
+      for (let passed = false; ;) {
+        while (!passed && at < run.committed) passed = run.items[at++]!.id === last
+        if (passed && run.committed < run.items.length) {
+          // One that folds again what readers see is shown when it ends: nothing more joins it now
+          if (!run.visible) await this.#inDomain(domain, () => run.over)
+          return run.visible ? undefined : done
+        }
+        const moved = ended || this.#runs.get(domain) !== run ? undefined : this.#nextFoldMove(domain)
+        if (moved === undefined) return done
+        await moved
+      }
+    }
+    done.then(() => { ended = true }, () => { ended = true })
+    return Promise.race([done, shown()])
   }
 
   /** How often each domain's fold moved on, and who waits for it to. */
@@ -8568,10 +8817,12 @@ export class LogSession {
   }
 
   /**
-   * Bring the domain's fold to what is held: `done` resolves when it is. Under the domain's lock
-   * only until the fold goes on. Null when one goes on that cannot take the change: it ends first.
+   * Bring the domain's fold to what is held: `done` resolves when it is and the fold is at rest,
+   * facts that joined it meanwhile included; `held` as soon as it is (`#foldedThrough`). Under the
+   * domain's lock only until the fold goes on. Null when one goes on that cannot take the change: it
+   * ends first.
    */
-  async #foldHeld(domain: string): Promise<{ readonly done: Promise<void> } | null> {
+  async #foldHeld(domain: string): Promise<{ readonly done: Promise<void>; held?(): Promise<void> } | null> {
     if (this.#authorityView?.history === null && this.#behindAuthorityBase(domain)) await this.#haveAuthorityHistory(domain)
     const view = this.#authorityView
     const { rows, finalCount, base } = this.#heldRows(domain)
@@ -8591,10 +8842,13 @@ export class LogSession {
       if (fresh.length > 0 && !this.#join(domain, going, fresh)) return null
       if (fresh.length === 0 && this.#liveStanding(domain, going) !== going.items.length) return null
       // What turned final meanwhile is kept apart once the fold is at rest
-      return { done: going.done.then(() => { if ((this.#shownFolds.get(domain)?.settled.length ?? 0) < finalCount) return this.#rebuildDomainEngine(domain) }) }
+      const done = going.done.then(() => { if ((this.#shownFolds.get(domain)?.settled.length ?? 0) < finalCount) return this.#rebuildDomainEngine(domain) })
+      return { done, held: () => this.#foldedThrough(domain, going, done) }
     }
-    const cached = this.#settledEngines.get(domain)
-    const tip = this.#liveFolds.get(domain), drops = this.#foldDrops(domain)
+    // One that comes while this folds counts for none of it: the fold after it starts over
+    const tip = this.#liveFolds.get(domain), drops = this.#foldDrops(domain), withdrawn = this.#withdrawnNow()
+    // A withdrawal takes a fact out of the final prefix too, whenever it came
+    const before = this.#settledEngines.get(domain), cached = before !== undefined && this.#withdrawnAsIn(before) ? before : undefined
     if (rows.length === 0 && this.#knownFacts.get(domain)!.size === 0 && cached !== undefined && cached.applied === 0 &&
         tip !== undefined && tip.items.length === 0 && tip.authorityVersion === (view?.version ?? -1) &&
         !this.#interrupted.has(domain) && this.#engines.has(domain)) return { done: Promise.resolve() }
@@ -8673,7 +8927,7 @@ export class LogSession {
       await prefetch(todo)
       // Readers follow it unless it folds again what they already see
       const visible = tip === undefined || (start === resumed && resumed.whole) || count >= tip.items.length
-      const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops }, todo, going => {
+      const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops, withdrawn }, todo, going => {
         if (settled === null && going.committed === finalCount) settled = { engine: going.engine.clone(), applied: finalCount }
         if (copyAt(going.committed, going.items.length)) copies.push({ count: going.committed, engine: going.engine.clone() })
       }, async (going, stopped) => {
@@ -8687,7 +8941,7 @@ export class LogSession {
             interruption = err
           }
         }
-        this.#settledEngines.set(domain, settled)
+        this.#settledEngines.set(domain, { ...settled, withdrawn })
         this.#settledFactIds.set(domain, new Set(final.slice(0, settled.applied).map(r => r.id)))
         const records = final.map(r => ({ factId: r.id, fact: r.fact }))
         this.#settledHistory.set(domain, records)
@@ -8707,7 +8961,7 @@ export class LogSession {
         // A fact turned final or refused, or the cut moved, with the state unchanged: what the state rests on did change
         if (this.#evidenceMoved(domain) || !unchanged || interruption) this.#notifyChange([domain])
       })
-      return { done: run.done }
+      return { done: run.done, held: () => this.#foldedThrough(domain, run, run.done) }
     } catch (err) {
       this.#liveFolds.delete(domain)
       this.#folding.delete(domain)
@@ -8828,7 +9082,7 @@ export class LogSession {
       }
     }
     const settled = this.#settledEngines.get(domain)
-    if (settled !== undefined && !this.#folding.has(domain) && prefix((this.#settledHistory.get(domain) ?? []).map(r => r.factId), settled.applied)) {
+    if (settled !== undefined && this.#withdrawnAsIn(settled) && !this.#folding.has(domain) && prefix((this.#settledHistory.get(domain) ?? []).map(r => r.factId), settled.applied)) {
       consider(settled.applied, () => settled.engine)
     }
     // The latest checkpoint at or before the cut (this domain's base, or a published one kept for
@@ -9342,7 +9596,7 @@ export class LogSession {
    * are not sent back over it. A close called meanwhile waits for it.
    */
   ingestPeerFacts(domain: string, facts: readonly SignedFact[], from?: object, results?: readonly ResultNode[]): Promise<PeerIngestResult> {
-    return this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerFactsNow(domain, facts, from, results)))
+    return this.#whileOpen(() => this.#whileRunning(() => this.#whileTaking(domain, () => this.#ingestPeerFactsNow(domain, facts, from, results))))
   }
 
   /** Run `run`, counted as running (`#startRunning`) from this call until it settles. */
@@ -9353,6 +9607,37 @@ export class LogSession {
     } finally {
       ended()
     }
+  }
+
+  /** By domain, how many operations are taking facts into it and have not folded them yet (the authority domain: into any). */
+  readonly #taking = new Map<string, number>()
+
+  async #whileTaking<T>(domain: string, take: () => Promise<T>): Promise<T> {
+    this.#taking.set(domain, (this.#taking.get(domain) ?? 0) + 1)
+    try {
+      return await take()
+    } finally {
+      const left = this.#taking.get(domain)! - 1
+      if (left === 0) this.#taking.delete(domain)
+      else this.#taking.set(domain, left)
+    }
+  }
+
+  /**
+   * Resolves once every fact this device holds now is folded and shown, whoever brought it; those
+   * that come meanwhile are not waited for. A fold that cannot go on (content nobody gives, a key or
+   * a derivation missing) ends the wait too: `interruptedFolds` says what it stopped at. Free where
+   * nothing is being taken or folded.
+   */
+  async foldsHeld(): Promise<void> {
+    if (this.#closing !== null) return
+    const any = this.#taking.has(AUTHORITY_DOMAIN)
+    const behind = [...this.#domainSpecs.keys()].filter(d => !this.#heldForCheckpoint.has(d) &&
+      (any || this.#taking.has(d) || this.#runs.has(d) || this.#domainLocks.has(d) || this.#deferredFoldDomains.has(d)))
+    await Promise.all(behind.map(d => {
+      this.#deferredFoldDomains.delete(d)
+      return this.#rebuildDomainEngine(d, true)
+    }))
   }
 
   /** Command topics touched by stored fact `factId` in `domain` (`null` for encrypted envelopes or unknown facts). */
@@ -9491,7 +9776,7 @@ export class LogSession {
    * `from` as for `ingestPeerFacts`; a close called meanwhile waits for it too.
    */
   ingestPeerEnvelopes(domain: string, envelopes: readonly EncryptedFactEnvelope[], from?: object): Promise<PeerIngestResult> {
-    return this.#whileOpen(() => this.#whileRunning(() => this.#ingestPeerEnvelopesNow(domain, envelopes, from)))
+    return this.#whileOpen(() => this.#whileRunning(() => this.#whileTaking(domain, () => this.#ingestPeerEnvelopesNow(domain, envelopes, from))))
   }
 
   async #ingestPeerEnvelopesNow(domain: string, envelopes: readonly EncryptedFactEnvelope[], from: object | undefined): Promise<PeerIngestResult> {
@@ -9575,7 +9860,8 @@ export class LogSession {
    * changed, and notifies change listeners about them.
    */
   syncFromStore(): Promise<readonly string[]> {
-    return this.#whileOpen(() => syncFromStore(this.#persistenceAccess))
+    // It may bring facts of every domain, as a change of the authority does
+    return this.#whileOpen(() => this.#whileTaking(AUTHORITY_DOMAIN, () => syncFromStore(this.#persistenceAccess)))
   }
 
   /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
@@ -9956,6 +10242,8 @@ export class LogSession {
       genesisMs: () => this.#genesis?.createdAtMs ?? Number.POSITIVE_INFINITY,
       settledTail: (domain, throughMs, heads) => this.#settledTail(domain, throughMs, heads),
       unjudgedBase: domain => this.unjudgedBase(domain),
+      hasOwnUndecided: (domain, throughMs) => this.hasOwnUndecided(domain, throughMs),
+      keepRefusals: (domain, throughMs) => this.#keepRefusals(domain, throughMs),
       staleCheckpointBase: domain => this.staleCheckpointBases().includes(domain),
       startChains: (domain, heads) => this.#startChains(domain, heads),
       restartChains: (domain, heads) => this.#restartChains(domain, heads),
@@ -10129,7 +10417,7 @@ export class LogSession {
       domainSpecs: this.#domainSpecs,
       knownFacts: this.#knownFacts,
       ingestClaims: (...args) => this.#ingestClaims(...args),
-      restoreQuotaRefusal: (domain, factId, fact, requeued) => this.#restoreQuotaRefusal(domain, factId, fact, requeued),
+      restoreQuotaRefusal: item => this.#restoreQuotaRefusal(item),
       restoreOwnWrite: (domain, factId, fact, origin) => {
         if (fact.parts.some(p => p.kind === 'command') && bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId, origin)
       },

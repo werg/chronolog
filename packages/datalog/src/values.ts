@@ -9,6 +9,7 @@ import {
   hexToBytes,
   sha256Sync,
   utf8,
+  setOwn,
 } from '@chronolog/canonical'
 import type { CborMapKey, CborValue, DecodeLimits } from '@chronolog/canonical'
 
@@ -248,7 +249,7 @@ export function toJs(value: DatalogValue): unknown {
     case 'record': {
       const obj: Record<string, unknown> = {}
       for (const [k, v] of value.fields.entries()) {
-        obj[k] = toJs(v)
+        setOwn(obj, k, toJs(v))
       }
       return obj
     }

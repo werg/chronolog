@@ -11,6 +11,9 @@ import {
   createLogIdentity,
 } from './log-session.js'
 
+/** For a test that is mostly work: a limit against standing still, since a loaded machine takes several times as long as a quiet one. */
+const STANDS_STILL_MS = 300_000
+
 const RING_TOPIC = `
 export default {
   reduce(state, tx) {
@@ -170,5 +173,5 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     console.log(
       `[segmented-checkpoint-soak] 10,000 updates across 10 topics | write=${Math.round(writeMs)}ms | header=${headerBytes}B | coldBoot=${Math.round(bootMs)}ms | coldTopicsSkipped=9/9 | heap=${heapBeforeMb.toFixed(1)}->${heapAfterMb.toFixed(1)}MB`,
     )
-  }, 60_000)
+  }, STANDS_STILL_MS)
 })

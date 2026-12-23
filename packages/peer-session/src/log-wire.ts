@@ -11,7 +11,6 @@ import { bytesToBase64 } from '@chronolog/canonical'
 const TAGS = new Set(['$b', '$m', '$s', '$n', '$u', '$o', '$B', '$r'])
 /** Byte strings at least this long are sent once per message (`$B` / `$r`). */
 const SHARED_BYTES_MIN = 512
-const SKIPPED_KEYS = new Set(['__proto__', 'constructor', 'prototype'])
 
 function base64ToBytes(text: string): Uint8Array {
   const raw = atob(text)
@@ -48,8 +47,8 @@ function toWire(value: unknown, ctx: { readonly shared: Map<string, number> }, d
     let count = 0
     let onlyKey = ''
     for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      // Keys the decoder skips are not sent (so `$B` numbering matches on both sides)
-      if (v !== undefined && !SKIPPED_KEYS.has(k)) {
+      // Every key goes across, `__proto__` and `constructor` too: they are data a signature or a root covers
+      if (v !== undefined) {
         Object.defineProperty(out, k, { value: toWire(v, ctx, depth + 1), enumerable: true, writable: true, configurable: true })
         count += 1
         onlyKey = k
@@ -100,7 +99,6 @@ function fromWire(value: unknown, ctx: { readonly shared: Uint8Array[] }, depth 
       const inner = v as Record<string, unknown>
       const out: Record<string, unknown> = {}
       for (const k of Object.keys(inner)) {
-        if (SKIPPED_KEYS.has(k)) continue
         Object.defineProperty(out, k, { value: fromWire(inner[k], ctx, depth + 1), enumerable: true, writable: true, configurable: true })
       }
       return out
@@ -109,7 +107,6 @@ function fromWire(value: unknown, ctx: { readonly shared: Uint8Array[] }, depth 
   }
   const out: Record<string, unknown> = {}
   for (const k of keys) {
-    if (SKIPPED_KEYS.has(k)) continue
     Object.defineProperty(out, k, { value: fromWire(obj[k], ctx, depth + 1), enumerable: true, writable: true, configurable: true })
   }
   return out
