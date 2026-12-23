@@ -4,10 +4,11 @@
 // records is what version 0.3.5 recorded there, except for the bound on tables, which is new.
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
+import { pushAll } from './push-all.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { encodeU32 } from './wasm-instrumentation.js'
-import { encodeCanonicalCbor } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
+import { encodeCanonicalCbor, joinBytes } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -61,7 +62,7 @@ const POSIX_SPAWN = wat(`(module (import "wasi_ext" "posix_spawn" (func $spawn (
   (memory (export "memory") 1 64) (data (i32.const 64) "/pkg/p") (data (i32.const 96) "p\\00")
   (func (export "_start") (if (call $spawn (i32.const 64) (i32.const 6) (i32.const 96) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1024)) (then (unreachable)))))`)
 
-interface Outcome { readonly rejected?: string; readonly exitCode?: number; readonly stdout?: string; readonly stderr?: string; readonly stdoutRef?: string; readonly stderrRef?: string }
+interface Outcome { readonly rejected?: string; readonly exitCode?: number; readonly stdout?: string; readonly stderr?: string; readonly stdoutRef?: string; readonly stdoutDeltaRef?: string; readonly stderrRef?: string }
 
 async function execute(root: Uint8Array, way: { readonly exceptions?: boolean; readonly resident?: boolean } = {}, child: Uint8Array = root) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -110,6 +111,11 @@ it('records output that is no UTF-8 text as a blob, each stream for itself, and 
   expect(output).toMatchObject({ exitCode: 0, stdout: 'aÿ', stderr: '' })
   expect(output).not.toHaveProperty('stdoutRef')
 })
+
+/** A program that writes `count` letters to its output, one at a time. */
+const small = (count: number): Uint8Array => run(`(local $i i32) (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 1))
+  (loop $next (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (br_if $next (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))`, '(data (i32.const 64) "a")')
 
 /** A program that writes `length` bytes of `bytes` to `fd`, one at a time. */
 const dribble = (bytes: string, length: number, fd: number): Uint8Array => wat(`(module ${WRITE} (memory (export "memory") 1 64) (data (i32.const 64) "${bytes}")
@@ -229,4 +235,23 @@ it('a program of which a part is not here yet has no outcome, and runs once it i
     expect(await ways.root()).toMatchObject(root)
     expect(await ways.posixSpawn()).toMatchObject(child)
   }
+})
+
+it('keeps output written in any number of pieces', async () => {
+  const count = 300_000
+  for (const resident of [false, true]) {
+    const { output, cas } = await execute(small(count), { resident })
+    expect(output).toMatchObject({ exitCode: 0 })
+    // A long output is a blob: all of it, or, of a resident process, what this step added
+    const ref = output.stdoutRef ?? output.stdoutDeltaRef
+    const text = ref === undefined ? output.stdout! : Buffer.from((await readBlobDag(cas, parseCasRef(ref), 'public'))!).toString()
+    expect([text.length, /^a+$/u.test(text)]).toEqual([count, true])
+  }
+})
+
+it('joins and appends lists of any length', () => {
+  const from: number[] = [], many = Array.from({ length: 300_000 }, (_, i) => i)
+  pushAll(from, many)
+  expect(from).toEqual(many)
+  expect(joinBytes(many.map(i => Uint8Array.of(i & 0xff)))).toHaveLength(300_000)
 })

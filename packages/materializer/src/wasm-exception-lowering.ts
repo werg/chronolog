@@ -22,6 +22,7 @@
  * The result has no tag section. Where a process stops, the exception in flight is that global
  * and the handles are i64 locals, so a checkpoint keeps them like any other state.
  */
+import { pushAll } from './push-all.js'
 import { sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   encodeS64, encodeU32, skipImmediates, WasmModuleRejectedError, WasmReader, type InstrumentationPolicy,
@@ -327,7 +328,7 @@ export function lowerWasmExceptions(bytes: Uint8Array, linking: ExceptionLinking
         else if (kind === 3) { r.byte(); r.byte() }
         else { r.byte(); r.u32(); continue }
         count++
-        body.push(...s.bytes.subarray(start, r.pos))
+        pushAll(body, s.bytes.subarray(start, r.pos))
         if (linking === 'side' && kind === 3 && i === lastGlobalImport) body.push(...exnImport)
       }
       if (linking === 'side' && importedGlobals === 0) body.push(...exnImport)
@@ -358,7 +359,8 @@ export function lowerWasmExceptions(bytes: Uint8Array, linking: ExceptionLinking
         count++
         const target = kind === 0 ? wrapperOf(index, new WasmReader(s.bytes.subarray(start, nameEnd)).name())
           : kind === 3 && index >= globalShift.from ? index + globalShift.by : index
-        entries.push(...s.bytes.subarray(start, nameEnd), kind, ...encodeU32(target))
+        pushAll(entries, s.bytes.subarray(start, nameEnd))
+        entries.push(kind, ...encodeU32(target))
       }
       if (linking === 'main') {
         count++
@@ -399,14 +401,14 @@ export function lowerWasmExceptions(bytes: Uint8Array, linking: ExceptionLinking
     if (emitted.has(id)) return
     emitted.add(id)
     const original = sections.find(s => s.id === id)
-    if (id === 3) out.push(...section(3, [functionSection()]))
-    else if (id === 10) out.push(...section(10, codeSection()))
-    else if (rewritten.has(id)) out.push(...section(id, [rewritten.get(id)!]))
-    else if (original !== undefined) out.push(...section(id, [original.bytes]))
+    if (id === 3) pushAll(out, section(3, [functionSection()]))
+    else if (id === 10) pushAll(out, section(10, codeSection()))
+    else if (rewritten.has(id)) pushAll(out, section(id, [rewritten.get(id)!]))
+    else if (original !== undefined) pushAll(out, section(id, [original.bytes]))
   }
   for (const s of sections) {
     if (s.id === 13) continue
-    if (s.id === 0) { out.push(...section(0, [s.bytes])); continue }
+    if (s.id === 0) { pushAll(out, section(0, [s.bytes])); continue }
     // Emit any new earlier standard section (imports, globals, exports) before this one.
     for (const id of order) {
       if (id === s.id) break

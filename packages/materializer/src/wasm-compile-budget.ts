@@ -70,7 +70,7 @@ const skipShort = (r: WasmReader): void => {
   else r.skipSleb(5)
 }
 
-const skipValType = (r: WasmReader): void => {
+export const skipValType = (r: WasmReader): void => {
   const b = r.byte()
   if (b === 0x63 || b === 0x64) skipShort(r)
 }

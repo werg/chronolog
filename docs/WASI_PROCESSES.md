@@ -488,10 +488,15 @@ of its own:
   list of buffers outside the program's memory answers `FAULT` (21), a path or name that is no UTF-8
   `ILSEQ` (25). A `chronolog_proc` call answers -2 for either, and for a request that is no JSON, no
   base64, or that no log can record. The call costs what a call costs, with the bytes it read.
-- **A program no device can run is refused.** One that imports a call nobody has, makes a call of
-  another type, exports no memory for its calls to use or a `_start` that takes arguments ends with
-  `wasi:module_rejected`, as does a run whose image is none; one with a data or element segment
-  outside its memory or table with `wasi:trapped`; a run whose arguments, environment or standard
+- **A program no device can run is refused.** One that imports a call its kind of run does not have,
+  or has with another type, ends with `wasi:module_rejected`, whether or not it makes the call. So
+  does one that exports no memory for its calls to use or a `_start` that takes arguments, and a run
+  whose image is none. One with a data or element segment outside its memory or table ends with
+  `wasi:trapped`, a resident process with `wasi:wasm_continuation_guest_trap`. Calls and segments are
+  read from the module before an engine compiles it. The calls are in
+  [`wasm-call-types.ts`](../packages/materializer/src/wasm-call-types.ts); a dynamic main may import
+  any WASI call, and one nobody has answers `NOSYS`. After that, a program an engine cannot
+  instantiate is the device's failure; a run whose arguments, environment or standard
   input have no bytes (half a surrogate pair, no base64) with `wasi:invalid_input`. An entry of a
   resident process called with arguments it does not take answers `wasi:run_failed`.
 - **A run that asks the log too often is refused.** The first 255 different questions are free.

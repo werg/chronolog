@@ -1,5 +1,6 @@
+import { pushAll } from './push-all.js'
 import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, joinBytes, perfCount, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
@@ -39,7 +40,7 @@ import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type W
 import { GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
-import { callFits, declaredCalls, startFits, type DeclaredCalls } from './wasm-call-types.js'
+import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.js'
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
@@ -424,9 +425,8 @@ interface CompiledV3Module {
   module?: WebAssembly.Module
   compiling?: Promise<WebAssembly.Module> | undefined
   engineHash?: string
-  /** What is checked of the module before it is instantiated. */
-  calls?: DeclaredCalls
-  segmentsFit?: boolean
+  /** Whether its segments lie within its memory and tables. One that has another crashes when it starts. */
+  readonly segmentsFit: boolean
 }
 // What this process lowered and metered itself, by source and memory cap: what any run of that
 // source builds, whoever vouches for what. A build a run took (its own kept one, a claimed or a
@@ -481,21 +481,17 @@ function v3Module(mod: CompiledV3Module): WebAssembly.Module {
   return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3')
 }
 
-/** `imports`, checked against what the module declares: a call nobody has, or a start function no host can call, refuses it, and a call of another type once it is made. */
-function checkedImports(mod: CompiledV3Module, imports: WebAssembly.Imports): WebAssembly.Imports {
-  const declared = mod.calls ??= declaredCalls(mod.bytes, '_start')
-  if (declared.start !== undefined && !startFits(declared.start)) throw new WasmModuleRejectedError('start_type')
-  const out = { ...imports }
-  for (const call of declared.imports) {
-    const module = Object.hasOwn(imports, call.module) ? imports[call.module]! : {}
-    if (!Object.hasOwn(module, call.name) || typeof module[call.name] !== 'function') throw new WasmModuleRejectedError('import_missing')
-    if (call.module === 'env' || callFits(call.module, call.name, call)) continue
-    out[call.module] = { ...out[call.module], [call.name]: () => { throw new WasmModuleRejectedError('import_type') } }
-  }
-  return out
+/**
+ * Refuses a metered program by its bytes, before any engine compiles it: with a call a one-shot run
+ * does not have or has with another type, or with a start function no host can call.
+ */
+function assertCallable(program: Uint8Array, dynamic: boolean): void {
+  const calls = declaredCalls(program, '_start')
+  if (calls.start !== undefined && !startFits(calls.start)) throw new WasmModuleRejectedError('start_type')
+  assertCallsOffered(calls, 'one-shot', dynamic)
 }
 
-/** Instantiate a module that passed `checkedImports` and `segmentsFit`: nothing of the program's is left that could fail here, so what fails is the device. */
+/** Instantiate a module that passed `assertCallable` and whose segments fit: nothing of the program's is left that could fail here, so what fails is the device. */
 function instantiateChecked(module: WebAssembly.Module, imports: WebAssembly.Imports): WebAssembly.Instance {
   try { return instantiateWasm(module, imports) } catch (error) {
     throw new HostFaultError('wasi: the engine could not instantiate a program', { cause: error })
@@ -631,7 +627,6 @@ function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<
   const lowered = lowering === 'main' ? lowerWasmExceptions(bytes, 'main') : lowering === 'static' ? lowerWasmExceptions(bytes) : bytes
   return instrumentWasmModule(lowered, {
     allowWasiImports: true,
-    allowPagesImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
     ...(lowering === 'main' ? { linking: 'main' as const } : {}),
@@ -669,8 +664,9 @@ function compileV3Module(
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
   assertWasmCompilable(program)
+  assertCallable(program, dynamic)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
-  const mod: CompiledV3Module = { bytes: program, dynamic }
+  const mod: CompiledV3Module = { bytes: program, dynamic, segmentsFit: segmentsFit(program) }
   if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)
   else cacheSet(compiledV3Cache, key, mod)
   return mod
@@ -1227,8 +1223,8 @@ export class DemandVfs {
 
   /** Stage the phase's commands, and begin the next phase on the drive they leave. */
   #seal(): void {
-    this.#sealedByReference.push(...this.#phaseCommands(this.#sealedByReferenceBlobs, true))
-    this.#sealed.push(...this.#phaseCommands(this.#sealedBlobs))
+    pushAll(this.#sealedByReference, this.#phaseCommands(this.#sealedByReferenceBlobs, true))
+    pushAll(this.#sealed, this.#phaseCommands(this.#sealedBlobs))
     for (const p of this.#phaseDeleted) {
       this.#sealedGone.add(p)
       this.#sealedPresent.delete(p)
@@ -1248,10 +1244,10 @@ export class DemandVfs {
    */
   stagedVfsCommands(blobs: StagedContent[], byReference = false): readonly DriveCommand[] {
     if (byReference) {
-      blobs.push(...this.#sealedByReferenceBlobs)
+      pushAll(blobs, this.#sealedByReferenceBlobs)
       return [...this.#sealedByReference, ...this.#phaseCommands(blobs, true)]
     }
-    blobs.push(...this.#sealedBlobs)
+    pushAll(blobs, this.#sealedBlobs)
     return [...this.#sealed, ...this.#phaseCommands(blobs)]
   }
 
@@ -2599,9 +2595,8 @@ function runSingleWasmInstance(
   // local engine a copy so it cannot modify the canonical audit's input. A dynamic main, whether
   // the run's own program or a child, always runs here: the linker needs the instance's own table
   // and memory, which an engine's instance does not expose, and the run is the same either way.
-  const completed = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
-  const linked = checkedImports(mod, completed)
-  if (!(mod.segmentsFit ??= segmentsFit(mod.bytes))) throw new WasiGuestTrap()
+  if (!mod.segmentsFit) throw new WasiGuestTrap()
+  const linked = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
   const inst = shared.instantiate === undefined || mod.dynamic
     ? instantiateChecked(v3Module(mod), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
@@ -2674,7 +2669,7 @@ function runSingleWasmInstance(
   for (const entry of fds.values()) flushControl(entry)
   return {
     exitCode, ...(signal === undefined ? {} : { signal }),
-    stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES,
+    stdout: joinBytes(stdoutChunks), stderr: joinBytes(stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES,
   }
 }
 
@@ -2967,7 +2962,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             output = { ...output, commands: vfs.stagedVfsCommands(drive, true) }
           }
           if (res.overflow || !fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }
-          blobs.push(...drive)
+          pushAll(blobs, drive)
           for (const blob of blobs) await putStagedContent(cas, blob, partition)
           const result = { output: output as unknown as JsonValue, reads }
           // A candidate must never enter the shared cache before audit. For private groups, memoize only
