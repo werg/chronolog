@@ -1,7 +1,7 @@
 // A reducer worker remembers pure runs for every session it serves. Another session's store gets the
 // content of a remembered answer through the worker's reply, as it gets a run's
 // (materializer/src/wasi-proc-v3-shared-memo.test.ts has the rest).
-import { expect, it } from 'vitest'
+import { expect, it, type TestContext } from 'vitest'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, parseCasRef, readBlobDag } from '@chronolog/records'
@@ -9,34 +9,60 @@ import { DerivationTable } from '../../materializer/src/derivation-table.js'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
 import { createSourceReducerHost } from '../../peer-session/src/test-reducer-host.js'
 
-it('a second session on a worker has the blob of a run the worker remembers', async context => {
-  const program = wat(`(module (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+const program = wat(`(module (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
     (memory (export "memory") 8) (func (export "_start")
       (memory.fill (i32.const 1024) (i32.const 97) (i32.const 300000))
       (i32.store (i32.const 0) (i32.const 1024)) (i32.store (i32.const 4) (i32.const 300000))
       (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))))`)
+
+/** `count` sessions on one worker, each with its own store; `ask` runs the program for one of them. */
+async function sessions(context: TestContext, count: number) {
   const host = createSourceReducerHost({ maxWorkers: 1 })
-  const sandboxes = [host.sandbox({}), host.sandbox({})]
+  const all = Array.from({ length: count }, () => {
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), sandbox = host.sandbox({})
+    /** The blob of its long stdout, how often the program ran, and how often its answer was remembered. */
+    const ask = async () => {
+      const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
+        program: 'cas:sha256-' + await cas.put(program, [], 'public'), maxFuel: 50_000_000, maxMemoryBytes: 8 << 20 })
+      const table = new DerivationTable({ cas, allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' }, sandbox })
+      const request = { fn, context: {}, inputs: { args: ['long'] } }
+      resetPerfCounters()
+      await table.resolve(request)
+      const counted = perfCounters()
+      const { stdoutRef } = table.known(request)!.output as unknown as { stdoutRef: string }
+      return { blob: parseCasRef(stdoutRef), ran: counted['wasi-proc-v3.run.canonical'] ?? 0, remembered: counted['wasi-proc-v3.memo-hit'] ?? 0 }
+    }
+    // As on disk
+    const read = (blob: string) => readBlobDag(new ContentAddressedStore({ store }), blob, 'public')
+    return { cas, sandbox, ask, read }
+  })
   context.onTestFinished(async () => {
-    for (const sandbox of sandboxes) sandbox.dispose()
+    for (const { sandbox } of all) sandbox.dispose()
     await host.close()
   })
   // A host still starting runs in process, which would prove nothing
   for (let i = 0; i < 3_000 && !host.workersReady && !host.degraded; i++) await new Promise(resolve => { setTimeout(resolve, 10) })
   expect([host.workersReady, host.degraded]).toEqual([true, false])
-  const counts: number[][] = []
-  for (const sandbox of sandboxes) {
-    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
-    const fn = await putWasiProcV3Descriptor(cas, { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE,
-      program: 'cas:sha256-' + await cas.put(program, [], 'public'), maxFuel: 50_000_000, maxMemoryBytes: 8 << 20 })
-    const table = new DerivationTable({ cas, allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' }, sandbox })
-    const request = { fn, context: {}, inputs: { args: ['long'] } }
-    resetPerfCounters()
-    await table.resolve(request)
-    const counted = perfCounters()
-    counts.push([counted['wasi-proc-v3.run.canonical'] ?? 0, counted['wasi-proc-v3.memo-hit'] ?? 0])
-    const { stdoutRef } = table.known(request)!.output as unknown as { stdoutRef: string }
-    expect(await readBlobDag(new ContentAddressedStore({ store }), parseCasRef(stdoutRef), 'public')).toEqual(utf8('a'.repeat(300_000)))
-  }
-  expect(counts).toEqual([[1, 0], [0, 1]])
+  return all
+}
+const long = utf8('a'.repeat(300_000))
+
+it('a second session on a worker has the blob of a run the worker remembers', async context => {
+  const [a, b] = await sessions(context, 2)
+  const first = await a!.ask()
+  expect(first).toMatchObject({ ran: 1, remembered: 0 })
+  expect(await a!.read(first.blob)).toEqual(long)
+  expect(await b!.ask()).toEqual({ ...first, ran: 0, remembered: 1 })
+  expect(await b!.read(first.blob)).toEqual(long)
+}, 60_000)
+
+it('a session whose store dropped the blob has it again with the answer', async context => {
+  const [a] = await sessions(context, 1)
+  const { blob } = await a!.ask()
+  const { links } = (await a!.cas.get(blob, 'public'))!
+  expect(links.length).toBeGreaterThan(0)
+  await a!.cas.deleteNodes([blob, ...links], 'public')
+  expect(await a!.read(blob)).toBeNull()
+  expect((await a!.ask()).blob).toBe(blob)
+  expect(await a!.read(blob)).toEqual(long)
 }, 60_000)
