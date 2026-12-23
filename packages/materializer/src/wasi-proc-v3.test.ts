@@ -23,7 +23,7 @@ import {
 } from './wasi-proc-v3.js'
 import { DerivationTable } from './derivation-table.js'
 import { lowerWasmExceptions } from './wasm-exception-lowering.js'
-import { instrumentWasmModule } from './wasm-instrumentation.js'
+import { instrumentWasmModule, WasmModuleRejectedError } from './wasm-instrumentation.js'
 import { clearWasiProcessProofModules, runWasiProcessForProof } from './wasi-process-proof.js'
 
 // Tiny hand-assembled WASM binary helpers (no external compiler needed for unit tests)
@@ -604,6 +604,47 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect((audited.output as unknown as WasiProcV3Output).stdout).toBe('pure-result')
     expect(divergences).toHaveLength(1)
     expect(registry.isQuarantined('buggy-pure-jet')).toBe(true)
+  })
+
+  it('never records what an engine refuses as the result: the canonical run answers, and the engine is named', async () => {
+    clearPureWasiProcV3Memo()
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const refusing = (divergences: unknown[], programRef: string) => {
+      const registry = new JetRegistry({ auditSampleRate: 0, onDivergence: d => divergences.push(d) })
+      registry.register<WasiProcV3JetInput, undefined, unknown>({
+        jetId: 'refusing', version: '1', profileId: WASI_PROC_V3_PROFILE, programHash: programRef.slice('cas:sha256-'.length),
+        async invoke({ runWithEngine }) {
+          const value = await runWithEngine(() => { throw new WasmModuleRejectedError('an engine of this device') })
+          expect(value.output).toEqual({ rejected: 'wasi:module_rejected' })
+          return { value, usage: ZERO_USAGE, maxCallDepth: 0 }
+        },
+      })
+      return registry
+    }
+    const run = async (program: string, jetRegistry?: JetRegistry) => {
+      clearPureWasiProcV3Memo()
+      const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program, packages: {}, maxMemoryBytes: 2 * 65536, maxFuel: 1_000_000 } as const
+      return executeWasiProcV3({ cas, descriptor, inputs: { args: ['p'], timeMs: 1, intentId: '3'.repeat(64) }, context: {}, partition: 'public', ...(jetRegistry ? { jetRegistry } : {}) })
+    }
+    const valid = casRef(await cas.put(buildHelloWasm('ran'), [], 'public'))
+    const divergences: unknown[] = []
+    const registry = refusing(divergences, valid)
+    const plain = await run(valid)
+    expect((plain.output as unknown as WasiProcV3Output).stdout).toBe('ran')
+    // The same output, reads and fuel as without the engine
+    expect(await run(valid, registry)).toEqual(plain)
+    expect(divergences).toHaveLength(1)
+    expect(registry.isQuarantined('refusing')).toBe(true)
+
+    // A program the canonical run refuses too is refused, and that is no fault of the engine
+    const noStart = Uint8Array.of(0, 97, 115, 109, 1, 0, 0, 0, ...section(5, [1, 1, 1, 1]), ...section(7, [1, ...str('memory'), 2, 0]))
+    const invalid = casRef(await cas.put(noStart, [], 'public')), agreed: unknown[] = []
+    const agreeing = refusing(agreed, invalid)
+    const refusedPlain = await run(invalid)
+    expect(refusedPlain.output).toEqual({ rejected: 'wasi:module_rejected' })
+    expect(await run(invalid, agreeing)).toEqual(refusedPlain)
+    expect(agreed).toEqual([])
+    expect(agreeing.isQuarantined('refusing')).toBe(false)
   })
 })
 

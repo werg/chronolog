@@ -13,6 +13,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A program can load something once and write itself out with it** (`guests/self-image`, a small Rust crate). The result is an ordinary module whose data are the program's memory after loading, so each instance goes on from there. Making it is an ordinary `wasi-cas-v1` derivation. See `docs/WASM_IMAGES.md`.
 - **A `wasi-cas-v1` program that writes a file in many pieces is faster.** Each piece copied the whole file.
 - **A program may have more than one memory** (`wasi-cas-v1`, `wasi-proc-v2`, pinned programs) if each further one has a fixed size. All of them count towards its memory limit. An engine that runs one memory only reports a host fault, never an outcome.
+- **What a closed tab had not sent, another open tab sends.** A write made offline in a tab that was then closed waited until the page was opened again, though other tabs of it were open and showed it. Each session now holds a Web Lock and puts its name on its unsent writes; when the browser frees the lock, one of the others takes them. Without Web Locks it is as before.
+- **What a native engine refuses is never a run's result.** A jet's `wasi:module_rejected` or `wasi:module_too_complex` for a `wasi-proc-v3` program is always checked by the canonical run, whatever `auditSampleRate` is: its answer counts, and an engine that refused a valid program is quarantined and reported (`onDivergence`, `jetDiagnostics`).
 
 ### On-log modules
 

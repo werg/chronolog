@@ -2522,6 +2522,123 @@ describe('two sessions over one device store (a profile in two tabs)', () => {
   }, 120_000)
 })
 
+describe('unsent writes of a closed tab', () => {
+  /** A host that counts the entries it was sent, and tabs over one device store. */
+  async function profile(privacy?: { readonly group: string; readonly key: Uint8Array }) {
+    const { QuickJsSandbox } = await import('@chronolog/materializer')
+    const { utf8 } = await import('@chronolog/canonical')
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const sent: string[] = []
+    let lost = false
+    const host = new Proxy(service, { get(target, key) {
+      const value: unknown = Reflect.get(target, key, target)
+      if (key !== 'submitEntries') return typeof value === 'function' ? value.bind(target) as unknown : value
+      return async (...args: Parameters<LogService['submitEntries']>) => {
+        const results = await target.submitEntries(...args)
+        for (const r of results) if (r.ok) sent.push(r.entry.factId)
+        if (lost) throw new Error('the answer was lost')
+        return results
+      }
+    } })
+    const owner = createLogIdentity()
+    const genesis = await createLog(service, { finality: quickFinality(service), creator: owner,
+      domains: [{ domain: 'notes', ...(privacy ? { privacy: { content: { group: privacy.group } } } : {}), isDefaultDomain: true, topics: ['notes'] }] })
+    const store = new MemoryBytesStore()
+    const cas = new ContentAddressedStore({ store })
+    const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+    await setup.bootFromHost()
+    if (privacy) setup.setGroupKey(privacy.group, 1, privacy.key)
+    const module = `cas:sha256-${await cas.put(utf8(`export default { reduce(s, tx) { return { ok: true, state: [...(s ?? []), tx.payload.text].sort() } } }`), [], 'public')}`
+    expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
+    const open = async (over = store) => {
+      const tab = await LogApplicationSession.open({ genesis, identity: owner, host, store: over, syncIntervalMs: 0 })
+      if (privacy) tab.session.setGroupKey(privacy.group, 1, privacy.key)
+      await tab.sync()
+      return tab
+    }
+    return { open, sent, loseAnswers: (on: boolean) => { lost = on } }
+  }
+  const settled = (tab: LogApplicationSession, unsent = 0) => vi.waitFor(() => { expect(tab.status.pendingOperations).toBe(unsent) }, { timeout: 5_000 })
+
+  it('one of the other tabs sends them, and none while their tab is open', async () => {
+    const { open, sent } = await profile()
+    const a = await open(), b = await open(), c = await open()
+    a.setOnline(false)
+    await a.write('notes', 'add', { text: 'from a' })
+    await b.syncFromStore()
+    await c.syncFromStore()
+    await b.sync()
+    expect(b.topic('notes')).toEqual(['from a'])
+    const before = sent.length
+    expect(b.status.pendingOperations).toBe(0)
+    await a.close()
+    await vi.waitFor(() => { expect(sent).toHaveLength(before + 1) }, { timeout: 5_000 })
+    await settled(b)
+    await settled(c)
+    const elsewhere = await open(new MemoryBytesStore())
+    expect(elsewhere.topic('notes')).toEqual(['from a'])
+    expect(sent).toHaveLength(before + 1)
+    for (const tab of [b, c, elsewhere]) await tab.close()
+  }, 120_000)
+
+  it('an offline tab keeps them queued, and passes them on when it closes too', async () => {
+    const { open, sent } = await profile()
+    const a = await open(), b = await open(), c = await open()
+    for (const tab of [a, b, c]) tab.setOnline(false)
+    await a.write('notes', 'add', { text: 'from a' })
+    await b.syncFromStore()
+    await a.close()
+    await settled(b, 1)
+    await c.syncFromStore()
+    await b.close()
+    await settled(c, 1)
+    const before = sent.length
+    c.setOnline(true)
+    await c.sync()
+    await settled(c)
+    expect(sent).toHaveLength(before + 1)
+    await c.close()
+  }, 120_000)
+
+  it('a write its tab got out at the last moment is on the log once', async () => {
+    const { generateEpochKey } = await import('./log-session.js')
+    for (const privacy of [undefined, { group: 'c'.repeat(64), key: generateEpochKey() }]) {
+      const { open, sent, loseAnswers } = await profile(privacy)
+      const a = await open(), b = await open()
+      a.setOnline(false)
+      await a.write('notes', 'add', { text: 'from a' })
+      await b.syncFromStore()
+      const before = sent.length
+      loseAnswers(true)
+      a.setOnline(true)
+      await a.sync().catch(() => {})
+      a.setOnline(false)
+      loseAnswers(false)
+      expect(sent.length).toBeGreaterThan(before)
+      await a.close()
+      await settled(b)
+      await b.sync()
+      expect(new Set(sent.slice(before)).size).toBe(1)
+      expect(b.topic('notes')).toEqual(['from a'])
+      await b.close()
+    }
+  }, 120_000)
+
+  it('the last tab closed, the page sends them when it opens again', async () => {
+    const { open, sent } = await profile()
+    const a = await open()
+    a.setOnline(false)
+    await a.write('notes', 'add', { text: 'from a' })
+    await a.close()
+    const before = sent.length
+    const again = await open()
+    await settled(again)
+    expect(sent).toHaveLength(before + 1)
+    expect(again.topic('notes')).toEqual(['from a'])
+    await again.close()
+  }, 120_000)
+})
+
 describe('a member who gets the key after writes were made', () => {
   it('reads encrypted writes made before its key arrived', async () => {
     const { QuickJsSandbox } = await import('@chronolog/materializer')
