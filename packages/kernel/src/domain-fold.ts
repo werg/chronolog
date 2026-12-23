@@ -52,13 +52,29 @@ interface FactRun {
   readonly reads: Map<string, FactRun | null>
   /** The keys its commit writes. */
   writes: readonly string[]
-  /** The topic states its commit puts in place. */
-  states: readonly unknown[]
   readonly outcomes: CommandOutcomeRecord[]
   /** A fact given since goes before it, and it may have read what that one writes. */
   torn?: boolean
-  /** Put what it staged into an engine: the ordered one at its turn, or the view ahead before that. */
-  commit?: (into: DomainFoldEngine, run: FactRun) => void
+  /** What its commit changes: in the ordered engine at its turn, in the view ahead before that. None when it is refused. */
+  change?: FactChange
+}
+
+/** What an accepted fact changes in its domain: plain data, so whoever keeps it keeps nothing else of the run. */
+export interface FactChange {
+  readonly factId: string
+  /** The author's principal id. */
+  readonly author: string
+  readonly timeMs: number
+  /** The new state of each topic it changed. */
+  readonly states: ReadonlyMap<string, unknown>
+  /** The topics it wrote: those it changed, and those it kept as they are. */
+  readonly written: readonly string[]
+  /** The topics that are there from now on, and the programs topics run from now on. */
+  readonly topics: ReadonlySet<string>
+  readonly bindings: ReadonlyMap<string, string>
+  readonly results: readonly { readonly topic: string; readonly keep: number; readonly record: WriteResult }[]
+  /** The family fact it takes over. */
+  readonly importedId: string | null
 }
 
 /**
@@ -66,7 +82,10 @@ interface FactRun {
  * judges it the same: it takes this over and runs no program (`FoldRow.folded`). It keeps the topic
  * states the fact wrote alive.
  */
-export type FoldedFact = Pick<FactRun, 'writes' | 'states' | 'outcomes' | 'commit'>
+export interface FoldedFact {
+  readonly outcomes: readonly CommandOutcomeRecord[]
+  readonly change?: FactChange
+}
 
 /** What a fact says of itself before it runs. */
 interface FactPlan {
@@ -122,10 +141,13 @@ const FOLD_AHEAD = 128
 const NOTHING: ReadonlySet<string> = new Set()
 
 /** Never a version: a run that read one key before and after a change of it stands nowhere. */
-const TORN: FactRun = Object.freeze({ reads: new Map(), writes: [], states: [], outcomes: [] })
+const TORN: FactRun = Object.freeze({ reads: new Map(), writes: [], outcomes: [] })
 const HEADS = '\0heads'
 const headKey = (topic: string): string => `${topic}\0head`
 const authorKey = (principal: string): string => `${principal}\0author`
+/** The keys committing `change` writes. */
+const keysOf = (change: FactChange | undefined): readonly string[] => change === undefined ? []
+  : [...change.states.keys(), ...(change.written.length > 0 ? [...change.written.map(headKey), authorKey(change.author), HEADS] : [])]
 
 /** A shared map whose every read is noted: one key, or all of them. */
 class NotedMap<V> implements ReadonlyMap<string, V> {
@@ -919,7 +941,7 @@ export class DomainFoldEngine {
       let at = 0
       for (const row of rows) {
         const kept = left?.get(computeFactId(row.fact))
-        const job: FoldJob = row.folded !== undefined ? { row, call, state: 'done', run: { ...row.folded, reads: new Map() } } : kept !== undefined && kept.basis === row.basis ? { row, call, state: 'done', run: kept.run } : { row, call, state: 'waiting' }
+        const job: FoldJob = row.folded !== undefined ? { row, call, state: 'done', run: { ...row.folded, outcomes: [...row.folded.outcomes], writes: keysOf(row.folded.change), reads: new Map() } } : kept !== undefined && kept.basis === row.basis ? { row, call, state: 'done', run: kept.run } : { row, call, state: 'waiting' }
         while (at < this.#jobs.length && (at >= held || inLogOrder(this.#jobs[at]!.row, row))) at++
         if (at < this.#jobs.length) {
           // The oldest no longer is: its run noted nothing it read
@@ -992,7 +1014,7 @@ export class DomainFoldEngine {
   }
 
   #apply(run: FactRun): void {
-    run.commit?.(this, run)
+    if (run.change !== undefined) this.#commit(run.change, run)
     for (const rec of run.outcomes) {
       // Its result is the topic's to keep, or to let go
       const { result, ...outcome } = rec
@@ -1001,7 +1023,7 @@ export class DomainFoldEngine {
   }
 
   #start(job: FoldJob, base: DomainFoldEngine, noted: boolean): void {
-    const run: FactRun = { reads: new Map(), writes: [], states: [], outcomes: [] }
+    const run: FactRun = { reads: new Map(), writes: [], outcomes: [] }
     job.state = 'running'
     job.run = run
     this.#active++
@@ -1066,7 +1088,7 @@ export class DomainFoldEngine {
       this.#apply(run!)
       call.outcomes.push(...run!.outcomes)
       jobs.shift()
-      row.committed?.({ writes: run!.writes, states: run!.states, outcomes: run!.outcomes, ...(run!.commit !== undefined ? { commit: run!.commit } : {}) })
+      row.committed?.({ outcomes: run!.outcomes, ...(run!.change !== undefined ? { change: run!.change } : {}) })
       if (!head.told) row.shown?.(run!.outcomes)
       if (++call.facts === call.total) call.resolve(call.outcomes)
     }
@@ -1174,37 +1196,24 @@ export class DomainFoldEngine {
     return null
   }
 
-  /** Commit what a fact staged, all at once. Made apart from the run, so that keeping it (`FoldedFact`) keeps nothing else of the run. */
-  static #commitOf({ stagedState, stagedBindings, stagedDynamicTopics, stagedResults, written, factId, author, timeMs, importedId }: {
-    readonly stagedState: ReadonlyMap<string, unknown>
-    readonly stagedBindings: ReadonlyMap<string, string>
-    readonly stagedDynamicTopics: ReadonlySet<string>
-    readonly stagedResults: readonly { readonly topic: string; readonly keep: number; readonly record: WriteResult }[]
-    readonly written: readonly string[]
-    readonly factId: string
-    /** The author's principal id. */
-    readonly author: string
-    readonly timeMs: number
-    readonly importedId: string | null
-  }): NonNullable<FactRun['commit']> {
-    return (into, run) => {
-      for (const t of stagedDynamicTopics) (into.topics as Set<string>).add(t)
-      for (const [t, nextVal] of stagedState) into.#state.set(t, nextVal)
-      for (const { topic, keep, record } of stagedResults) into.#results.set(topic, [...into.getTopicResults(topic), record].slice(-keep))
-      for (const [t, nextHash] of stagedBindings) into.#bindings.set(t, nextHash)
-      for (const t of written) {
-        into.#lastOps.set(t, factId)
-        into.#commitment.topic(t)
-      }
-      for (const k of run.writes) into.#versions.set(k, run)
-      if (written.length > 0) {
-        into.#authorLastOps.set(author, { opId: factId, authorTimestampMs: timeMs })
-        into.#commitment.author(author)
-      }
-      if (importedId !== null) {
-        into.#imported.add(importedId)
-        into.#commitment.imported(importedId)
-      }
+  /** Commit what a fact changes, all at once. */
+  #commit(change: FactChange, run: FactRun): void {
+    for (const t of change.topics) (this.topics as Set<string>).add(t)
+    for (const [t, state] of change.states) this.#state.set(t, state)
+    for (const { topic, keep, record } of change.results) this.#results.set(topic, [...this.getTopicResults(topic), record].slice(-keep))
+    for (const [t, hash] of change.bindings) this.#bindings.set(t, hash)
+    for (const t of change.written) {
+      this.#lastOps.set(t, change.factId)
+      this.#commitment.topic(t)
+    }
+    for (const k of run.writes) this.#versions.set(k, run)
+    if (change.written.length > 0) {
+      this.#authorLastOps.set(change.author, { opId: change.factId, authorTimestampMs: change.timeMs })
+      this.#commitment.author(change.author)
+    }
+    if (change.importedId !== null) {
+      this.#imported.add(change.importedId)
+      this.#commitment.imported(change.importedId)
     }
   }
 
@@ -1671,9 +1680,8 @@ export class DomainFoldEngine {
         if (!factFailed) {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
-          run.writes = [...stagedState.keys(), ...(written.length > 0 ? [...written.map(headKey), authorKey(authorPrincipalIdHex), HEADS] : [])]
-          run.states = [...stagedState.values()]
-          run.commit = DomainFoldEngine.#commitOf({ stagedState, stagedBindings, stagedDynamicTopics, stagedResults, written, factId, author: authorPrincipalIdHex, timeMs: effectiveTimeMs, importedId })
+          run.change = { factId, author: authorPrincipalIdHex, timeMs: effectiveTimeMs, states: stagedState, written, topics: stagedDynamicTopics, bindings: stagedBindings, results: stagedResults, importedId }
+          run.writes = keysOf(run.change)
         }
 
         for (const rec of stagedOutcomes) {

@@ -32,7 +32,7 @@ export class FoldedTail implements Iterable<string> {
   [Symbol.iterator](): Iterator<string> { return this.#facts.keys() }
 
   add(id: string, folded: FoldedFact): this {
-    if (this.#facts.size < KEPT && this.#bytes < KEPT_BYTES && !this.#facts.has(id)) this.#put(id, { folded, bytes: roughBytes(folded.states) })
+    if (this.#facts.size < KEPT && this.#bytes < KEPT_BYTES && !this.#facts.has(id)) this.#put(id, { folded, bytes: roughBytes([...folded.change?.states.values() ?? []]) })
     return this
   }
 

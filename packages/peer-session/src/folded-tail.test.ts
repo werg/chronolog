@@ -2,7 +2,7 @@ import type { FoldedFact } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { FoldedTail } from './folded-tail.js'
 
-const fact = (...states: unknown[]): FoldedFact => ({ writes: [], outcomes: [], states })
+const fact = (state: unknown): FoldedFact => ({ outcomes: [], change: { factId: '', author: '', timeMs: 0, states: new Map([['t', state]]), written: ['t'], topics: new Set(), bindings: new Map(), results: [], importedId: null } })
 const ids = (n: number) => Array.from({ length: n }, (_, i) => `f${i}`)
 
 describe('what the live fold keeps of its facts for the final fold', () => {
