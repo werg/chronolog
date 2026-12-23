@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3'
 import { bytesToHex as hex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, readVote, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
+import { authorId, byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, sameLogStep, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 /**
@@ -85,18 +85,49 @@ describe('vectors/entry-v2.json', () => {
     const votes = file.entries.map(e => e.parts.map(p => partOf(p.json))).filter(parts => parts.some(p => p[0] === 'place/0'))
     expect(votes.length).toBe(2)
     for (const parts of votes) {
-      const places = readVote({ at: 0 }, parts)!.places
+      const places = readVote({ domain: 'votes/ledger', at: 0 }, parts)!.places
       // The rows as text sort as they do: ASCII names, digests of one length, dates of as many figures
       const rows = places.map(p => `${p.topic} ${hex(p.after)} ${p.from}`)
       expect(rows.length).toBe(4)
       expect(rows).toEqual([...new Set(rows)].sort())
       expect(voteParts({ places: [...places].reverse() }).map(p => hex(encodeKernelCbor(p)))).toEqual(parts.slice(2).map(p => hex(encodeKernelCbor(p))))
     }
-    expect(file.votes.sayNothing.length).toBe(34)
+    // Several parties settle the steps of their log, without first words
+    const [one, two] = file.entries.filter(e => e.values.domain === 'votes/authority').map(e => e.parts.map(p => partOf(p.json))) as [EntryPart[], EntryPart[]]
+    const domain = 'votes/authority', first = readVote({ domain, at: 0 }, one)!, second = readVote({ domain, at: 0 }, two)!, zeros = '00'.repeat(32), hash = '9b'.repeat(32)
+    expect(first.under).toBeNull()
+    expect(first.agreements.map(a => [a.topic, hex(a.after), a.from, a.try, a.step, a.answer === null ? null : hex(a.answer)])).toEqual([
+      ['steps', zeros, 0, 0, 'prevote', null], ['steps', zeros, 0, 1, 'propose', hash], ['steps', zeros, 0, 1, 'prevote', hash], ['steps', zeros, 0, 1, 'precommit', hash]])
+    expect(first.agreements[1]).toMatchObject({ backed: null, votes: [], throughMs: null })
+    expect(second.under).toEqual({ number: 1, hash: hexToBytes(hash) })
+    expect(second.agreements).toMatchObject([{ after: hexToBytes(hash), from: 0, answer: new Uint8Array(32).fill(0x9c) }])
+    for (const [said, parts] of [[first, one], [second, two]] as const) expect(voteParts(said).map(p => hex(encodeKernelCbor(p)))).toEqual(parts.slice(2).map(p => hex(encodeKernelCbor(p))))
+    expect(file.votes.sayNothing.length).toBe(50)
     for (const r of file.votes.sayNothing) {
       expect(hex(encodeKernelCbor(read(r.json))), r.name).toBe(r.cbor)
-      expect(readVote({ at: 1_766_500_000_000 }, read(r.json) as EntryPart[]), r.name).toBeNull()
+      expect(readVote({ domain: r.domain, at: 1_766_500_000_000 }, read(r.json) as EntryPart[]), r.name).toBeNull()
     }
+  })
+
+  it('a root shown without the rest of its vote, and only with the step it stands under', () => {
+    expect(file.votes.roots.map(r => r.holds)).toEqual([true, true, false, false])
+    for (const r of file.votes.roots) {
+      const rootOf = (name: string) => {
+        const p = r.parts.find(p => p.name === name)
+        if (p === undefined) return null
+        const leaf = keyed('part', hexToBytes(p.salt), blake3(encodeKernelCbor(read(p.json))))
+        const by = p.way.map(hexToBytes).reduce((digest, beside, up) => Math.floor(p.place / 2 ** up) % 2 === 1 ? keyed('inner', beside, digest) : keyed('inner', digest, beside), leaf)
+        expect(hex(shownPartRoot({ part: partOf(p.json), salt: hexToBytes(p.salt), place: p.place, way: p.way.map(hexToBytes) }, name)!)).toBe(hex(by))
+        return by
+      }
+      const root = rootOf('root')!, under = rootOf('under'), id = keyed('id', blake3(headBytes(headOf(r.values))), root)
+      // The root and its signature always fit. What it stands under has to be in the same vote
+      expect(hex(id)).toBe(r.id)
+      expect(verifyMLDSA65Sync(keyOf(r.author), signed('chronolog/entries/v2', u32(1), id), hexToBytes(r.signature))).toBe(true)
+      expect(under !== null && hex(under) === hex(root), r.name).toBe(r.holds)
+    }
+    const stepOf = (n: number) => partOf(file.votes.roots[n]!.parts.find(p => p.name === 'under')!.json)
+    expect([0, 1].map(stepOf)).toEqual([['under', 2, new Uint8Array(32).fill(0x9a)], ['under', null]])
   })
 
   it('closings, and that one copy is in without the others', () => {
@@ -131,10 +162,23 @@ describe('vectors/entry-v2.json', () => {
     expect(said[1]!.agreements.map(a => [a.topic, a.try, a.step, a.answer === null ? null : hex(a.answer).slice(0, 2)])).toEqual([
       [null, 0, 'propose', file.votes.closings[2]!.digest.slice(0, 2)], ['account/ada', 0, 'precommit', null],
       ['account/ada', 1, 'propose', '82'], ['account/ada', 1, 'prevote', '82'], ['account/ada', 1, 'precommit', '82']])
-    expect(said[5]).toEqual({ list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], places: [], agreements: [] })
+    expect(said[5]).toEqual({ under: null, list: [], also: [], closed: null, root: null, seen: [new Uint8Array(32).fill(0x96)], places: [], agreements: [] })
     // A root at a cut, and two early ones: they close nothing
-    expect([1, 6, 7].map(i => said[i]!.root).map(r => [r!.through, r!.authority, hex(r!.root).slice(0, 2)])).toEqual([[1_766_499_999_995, 1_766_499_999_993, '93'], [null, 1_766_499_999_993, '97'], [null, null, '98']])
-    expect([said[6]!.closed, said[7]!.closed]).toEqual([null, null])
+    expect([1, 6, 11].map(i => said[i]!.root).map(r => [r!.through, r!.authority, hex(r!.root).slice(0, 2)])).toEqual([[1_766_499_999_995, 1_766_499_999_993, '93'], [null, 1_766_499_999_993, '97'], [null, null, '98']])
+    expect([said[6]!.closed, said[11]!.closed]).toEqual([null, null])
+    // The step stands once in the vote and goes for each of its questions: on the same place another word is no lie under another step
+    const step = { number: 2, hash: new Uint8Array(32).fill(0x9a) }, other = { number: 2, hash: new Uint8Array(32).fill(0x9d) }, first = { number: 1, hash: new Uint8Array(32).fill(0x9e) }
+    expect(said.map(v => v?.under ?? null)).toEqual([null, null, null, null, null, null, null, step, step, other, first, null])
+    expect(said[7]!.places).toEqual([{ ...said[1]!.places[0], under: step, entry: new Uint8Array(32).fill(0x81) }])
+    expect(said[1]!.places[0]!.entry).not.toEqual(said[7]!.places[0]!.entry)
+    // Whom the step names, they agree on where everything goes on, and nobody names a first word there
+    expect(said[8]!.agreements).toEqual([{ under: step, topic: null, after: step.hash, from: 0, try: 0, step: 'propose', answer: said[1]!.agreements[0]!.answer, backed: null, votes: [], throughMs: 1_766_499_999_995 }])
+    expect([said[8]!, said[1]!].map(v => byStep(v.agreements[0]!))).toEqual([true, false])
+    // Neither the same number nor a lower one makes it the same step or a wrong one
+    expect([said[9]!, said[10]!].map(v => v.places)).toEqual([[{ ...said[1]!.places[0], under: other }], [{ ...said[7]!.places[0], under: first }]])
+    expect([[step, { ...step }], [step, other], [step, first], [step, null], [null, null]].map(([a, b]) => sameLogStep(a!, b!))).toEqual([true, false, false, false, true])
+    expect(() => voteParts({ places: [...said[1]!.places, ...said[7]!.places] })).toThrow('VOTE_STEP')
+    expect(() => voteParts({ under: { ...step, hash: new Uint8Array(32) }, places: said[7]!.places })).toThrow('VOTE_STEP')
     expect(said[2]!.closed!).toBeLessThan(said[1]!.closed!)
     for (const [i, v] of votes.entries()) if (said[i] !== null) expect(voteParts(said[i]!).map(p => hex(encodeKernelCbor(p)))).toEqual(v.entry.parts.slice(2).map(p => hex(encodeKernelCbor(p))))
   })
@@ -169,7 +213,13 @@ describe('vectors/entry-v2.json', () => {
   })
 
   it('requests that count once', () => {
-    const { marks, dates, parts } = file.requests
+    const { named, marks, dates, parts } = file.requests
+    for (const n of named) {
+      const who = read(n.person) as string | Uint8Array
+      expect(hex(keyed('request', blake3(encodeKernelCbor([hexToBytes(n.log), who, n.name, n.ends])), new Uint8Array(32)))).toBe(n.id)
+      expect(requestId(hexToBytes(n.log), who, n.name, n.ends)).toBe(n.id)
+    }
+    expect(new Set(named.map(n => n.id)).size).toBe(7)
     for (const m of marks) {
       const person = read(m.person) as string | Uint8Array
       expect(hex(keyed('once', blake3(encodeKernelCbor([person, m.id, m.ends])), new Uint8Array(32)))).toBe(m.mark)
@@ -184,11 +234,19 @@ describe('vectors/entry-v2.json', () => {
     expect(dates.map(d => d.refused)).toEqual(['operation:over', null, null, 'operation:too_far', null])
     // Without an end nothing is ever refused, and nothing remembered
     expect(onceRefusal({ id: 'r' }, 5)).toBeNull()
-    expect(parts.map(p => p.reads === null)).toEqual([...Array<boolean>(6).fill(false), ...Array<boolean>(11).fill(true)])
+    expect(parts.map(p => p.reads === null)).toEqual([...Array<boolean>(3).fill(false), ...Array<boolean>(7).fill(true)])
     for (const p of parts) {
       expect(hex(encodeKernelCbor(read(p.json))), p.name).toBe(p.cbor)
-      expect(readRequest(read(p.json) as EntryPart[], p.private), p.name).toEqual(p.reads)
+      expect(readRequest(read(p.json) as EntryPart[]), p.name).toEqual(p.reads)
     }
+  })
+
+  it('ids of effects', () => {
+    for (const e of file.effects) {
+      expect(hex(keyed('effect', hexToBytes(e.entry), blake3(encodeKernelCbor([e.command, e.slot]))))).toBe(e.id)
+      expect(hex(effectId(hexToBytes(e.entry), e.command, e.slot))).toBe(e.id)
+    }
+    expect(new Set(file.effects.map(e => e.id)).size).toBe(4)
   })
 
   it('entries that are none', () => {
@@ -246,11 +304,17 @@ interface Vectors {
   readonly requests: {
     readonly marks: readonly { readonly person: string; readonly id: string; readonly ends: number | null; readonly mark: string }[]
     readonly dates: readonly { readonly at: number; readonly ends: number | null; readonly refused: string | null }[]
-    readonly parts: readonly { readonly name: string; readonly private: boolean; readonly json: string; readonly cbor: string; readonly reads: { readonly id: string; readonly ends?: number | null; readonly key?: number } | null }[]
+    readonly parts: readonly { readonly name: string; readonly json: string; readonly cbor: string; readonly reads: { readonly id: string; readonly ends?: number | null } | null }[]
+    readonly named: readonly { readonly log: string; readonly person: string; readonly name: string; readonly ends: number | null; readonly id: string }[]
   }
+  readonly effects: readonly { readonly entry: string; readonly command: number; readonly slot: string; readonly id: string }[]
   readonly votes: {
     readonly histories: readonly { readonly entries: readonly string[]; readonly digest: string }[]
-    readonly sayNothing: readonly { readonly name: string; readonly json: string; readonly cbor: string }[]
+    readonly sayNothing: readonly { readonly name: string; readonly domain: string; readonly json: string; readonly cbor: string }[]
+    readonly roots: readonly {
+      readonly name: string; readonly holds: boolean; readonly values: HeadValues; readonly author: string; readonly id: string; readonly signature: string
+      readonly parts: readonly { readonly name: string; readonly json: string; readonly salt: string; readonly place: number; readonly way: readonly string[] }[]
+    }[]
     readonly closings: readonly { readonly throughMs: number; readonly copies: readonly string[]; readonly digest: string; readonly paths: readonly (readonly string[])[] }[]
   }
   readonly program: { readonly values: HeadValues; readonly head: string; readonly payload: string; readonly id: string }

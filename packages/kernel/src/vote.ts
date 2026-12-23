@@ -3,14 +3,31 @@ import { blake3Sync, compareBytes, utf8 } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { copiesRoot, copiesRootBy, entryUse, hashPair, isDigest, type EntryHead, type EntryPart } from './entry.js'
 
+/** One change of who decides in a log or orders it. They count from 1, and the hash tells apart two that came after the same one. A voter can go over from one to another with a lower number, so the number never says which vote is newer. */
+export interface LogStep {
+  readonly number: number
+  readonly hash: Uint8Array
+}
+
 /** What voters are asked: what comes after `after` there? */
 export interface VoteQuestion {
+  /** The log's last step, or `null` before the first. After another one the same place is asked about anew: what came there may not be allowed any more. */
+  readonly under: LogStep | null
   /** Whose history; `null` is the domain's own, which goes on by closings. */
   readonly topic: string | null
   readonly after: Uint8Array
-  /** The start of the segment whose voters answer, in ms. */
+  /** The start of the segment whose voters answer, in ms. 0 where the step itself says who they are (`byStep`). */
   readonly from: number
 }
+
+/** Under this topic of the authority several parties settle their log's next step: the answer is its hash. */
+export const STEPS_TOPIC = 'steps'
+
+/**
+ * Whether those vote whom the step `under` names, whatever the time: on the next step, or on the closing
+ * that everything under this one goes on from. `after` is the step's hash then, and nobody gives a first word.
+ */
+export const byStep = (q: VoteQuestion): boolean => q.from === 0
 
 /** The voter's first and only word on it: `entry` stands in the topic's history right after `after`. */
 export interface TopicPlace extends VoteQuestion {
@@ -29,7 +46,7 @@ export type AgreementStep = VoteQuestion & {
   readonly answer: Uint8Array
   /** The earlier try whose prevotes back this answer. */
   readonly backed: number | null
-  /** The first votes it rests on, one of each voter. For a closing they say what is in it. */
+  /** The first votes it rests on, one of each voter. For a closing they say what is in it. None `byStep`. */
   readonly votes: readonly Uint8Array[]
   /** Up to when the closing goes; `null` in a topic's history. */
   readonly throughMs: number | null
@@ -53,6 +70,8 @@ export interface VoteListing {
 export type VoteRoot = { readonly root: Uint8Array } & ({ readonly through: number; readonly authority: number } | { readonly through: null; readonly authority: number | null })
 
 export interface Vote {
+  /** The step all of this vote is given under: its questions and its root. */
+  readonly under: LogStep | null
   readonly list: readonly VoteListing[]
   /** Votes whose own listings this one lists too. */
   readonly also: readonly Uint8Array[]
@@ -88,6 +107,7 @@ const STEPS = ['propose', 'prevote', 'precommit'] as const
 const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 const compareQuestions = (a: VoteQuestion, b: VoteQuestion) => Number(a.topic !== null) - Number(b.topic !== null) || compareBytes(utf8(a.topic ?? ''), utf8(b.topic ?? '')) ||
   compareBytes(a.after, b.after) || a.from - b.from
+export const sameLogStep = (a: LogStep | null, b: LogStep | null): boolean => a === b || (a !== null && b !== null && a.number === b.number && compareBytes(a.hash, b.hash) === 0)
 const compareSteps = (a: AgreementStep, b: AgreementStep) => compareQuestions(a, b) || a.try - b.try || STEPS.indexOf(a.step) - STEPS.indexOf(b.step)
 /** Those without a date first. */
 const compareListings = (a: VoteListing, b: VoteListing) => (a.at ?? -1) - (b.at ?? -1) || compareBytes(a.copy, b.copy)
@@ -97,10 +117,16 @@ function ascending<T>(values: readonly T[], compare: (a: T, b: T) => number): bo
 }
 const isDigests = (value: unknown): value is readonly Uint8Array[] => Array.isArray(value) && value.every(isDigest) && ascending(value, compareBytes)
 
-/** The parts of a vote, besides `request` and `after`. */
+/** The parts only votes have, besides `under`, without which none of them says anything. */
+const SAYS = /^(?:(?:list|place|agree)\/|(?:also|closed|root|seen)$)/
+
+/** The parts of a vote, besides `request` and `after`. Questions under two steps take two votes. */
 export function voteParts(vote: Partial<Vote>): EntryPart[] {
-  const { list = [], also = [], closed = null, root = null, seen = [], places = [], agreements = [] } = vote
+  const { list = [], also = [], closed = null, root = null, seen = [], places = [], agreements = [] } = vote, questions = [...places, ...agreements]
+  const under = vote.under ?? questions[0]?.under ?? null
+  if (questions.some(q => !sameLogStep(q.under, under))) throw new Error('VOTE_STEP: one vote is given under one step of the log')
   return [
+    under === null ? ['under', null] : ['under', under.number, under.hash],
     ...[...list].sort(compareListings).map((l, n): EntryPart => [`list/${n}`, l.copy, l.at]),
     ...also.length === 0 ? [] : [['also', [...also].sort(compareBytes)] as EntryPart],
     ...closed === null ? [] : [['closed', closed] as EntryPart],
@@ -112,16 +138,18 @@ export function voteParts(vote: Partial<Vote>): EntryPart[] {
   ]
 }
 
-function readQuestion([topic, after, from]: readonly unknown[]): VoteQuestion | null {
-  return (topic === null || (typeof topic === 'string' && topic.length > 0)) && isDigest(after) && isCount(from) ? { topic, after, from } : null
+function readQuestion([topic, after, from]: readonly unknown[], under: LogStep | null, ofAuthority: boolean): VoteQuestion | null {
+  if (!(topic === null || (typeof topic === 'string' && topic.length > 0)) || !isDigest(after) || !isCount(from)) return null
+  const question = { under, topic, after, from }, onSteps = ofAuthority && topic === STEPS_TOPIC
+  if (!byStep(question)) return onSteps ? null : question
+  return (onSteps || (topic === null && under !== null)) && compareBytes(after, under?.hash ?? HISTORY_START) === 0 ? question : null
 }
-
-function readStep(values: readonly unknown[]): AgreementStep | null {
-  const question = readQuestion(values), [, , , number, step, answer, backed, votes, throughMs] = values
+function readStep(values: readonly unknown[], under: LogStep | null, ofAuthority: boolean): AgreementStep | null {
+  const question = readQuestion(values, under, ofAuthority), [, , , number, step, answer, backed, votes, throughMs] = values
   if (question === null || !isCount(number)) return null
   const at = { ...question, try: number }
   if (step === 'prevote' || step === 'precommit') return values.length === 6 && (answer === null || isDigest(answer)) ? { ...at, step, answer } : null
-  if (step !== 'propose' || values.length !== 9 || !isDigest(answer) || !isDigests(votes) || votes.length === 0) return null
+  if (step !== 'propose' || values.length !== 9 || !isDigest(answer) || !isDigests(votes) || (votes.length === 0) !== byStep(question)) return null
   if (backed !== null && !(isCount(backed) && backed < number)) return null
   return question.topic === null ? isCount(throughMs) ? { ...at, step, answer, backed, votes, throughMs } : null
     : throughMs === null ? { ...at, step, answer, backed, votes, throughMs } : null
@@ -132,9 +160,18 @@ function readStep(values: readonly unknown[]): AgreementStep | null {
  * all, but it is an entry and keeps its place in its author's chain. One with none of them says
  * nothing either, and is no fault.
  */
-export function readVote(head: Pick<EntryHead, 'at'>, parts: readonly EntryPart[]): Vote | null {
+export function readVote(head: Pick<EntryHead, 'domain' | 'at'>, parts: readonly EntryPart[]): Vote | null {
   const list: VoteListing[] = [], places: TopicPlace[] = [], agreements: AgreementStep[] = [], copies = new Set<string>()
   let also: readonly Uint8Array[] = [], closed: number | null = null, root: Vote['root'] = null, seen: readonly Uint8Array[] = []
+  const step = parts.find(p => p[0] === 'under'), ofAuthority = head.domain === 'votes/authority'
+  let under: LogStep | null = null
+  // A part shown alone can't tell that `under` is missing, so a vote from before the first step says so
+  if (step === undefined) { if (parts.some(([name]) => SAYS.test(name))) return null }
+  else if (step.length !== 2 || step[1] !== null) {
+    const [, number, hash] = step
+    if (step.length !== 3 || !isCount(number) || number === 0 || !isDigest(hash)) return null
+    under = { number, hash }
+  }
   for (const [name, ...values] of parts) {
     const [a, b, c, d] = values, has = (count: number) => values.length === count
     if (name.startsWith('list/')) {
@@ -142,11 +179,11 @@ export function readVote(head: Pick<EntryHead, 'at'>, parts: readonly EntryPart[
       copies.add(a.join())
       list.push({ copy: a, at: b })
     } else if (name.startsWith('place/')) {
-      const question = readQuestion(values)
-      if (!has(4) || question === null || question.topic === null || !isDigest(d)) return null
+      const question = readQuestion(values, under, ofAuthority)
+      if (!has(4) || question === null || question.topic === null || byStep(question) || !isDigest(d)) return null
       places.push({ ...question, topic: question.topic, entry: d })
     } else if (name.startsWith('agree/')) {
-      const step = readStep(values)
+      const step = readStep(values, under, ofAuthority)
       if (step === null) return null
       agreements.push(step)
     } else if (name === 'also') {
@@ -166,5 +203,5 @@ export function readVote(head: Pick<EntryHead, 'at'>, parts: readonly EntryPart[
       seen = a
     }
   }
-  return ascending(list, compareListings) && ascending(places, compareQuestions) && ascending(agreements, compareSteps) ? { list, also, closed, root, seen, places, agreements } : null
+  return ascending(list, compareListings) && ascending(places, compareQuestions) && ascending(agreements, compareSteps) ? { under, list, also, closed, root, seen, places, agreements } : null
 }
