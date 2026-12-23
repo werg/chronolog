@@ -469,9 +469,9 @@ describe('hosted log service', () => {
 
     const before = await first.boot({ logId: genesis.logId })
     await expect(first.service.pullAfter(genesis.logId, 'team', '')).rejects.toThrow('PULL_UNAUTHORIZED')
-    await expect(first.service.getEntriesByFactIds(genesis.logId, 'team', [])).rejects.toThrow('PULL_UNAUTHORIZED')
+    await expect(first.service.entriesNamed(genesis.logId, 'team', [])).rejects.toThrow('PULL_UNAUTHORIZED')
     expect(
-      await first.service.getEntriesByFactIds(genesis.logId, 'team', [], {
+      await first.service.entriesNamed(genesis.logId, 'team', [], {
         reader: signHostRequest({ action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
       }),
     ).toEqual([])
@@ -663,7 +663,7 @@ describe('hosted log service', () => {
       await expect(host.pullAfter(logId, 'authority', '', { reader })).rejects.toThrow('REQUEST_REPLAYED')
       await host.pullAfter(logId, 'authority', '', { reader: signPull() })
       await host.reconcileUnsequenced(logId, 'authority', { v: 1, ranges: [] }, { reader: signPull() })
-      await host.getEntriesByFactIds(logId, 'authority', [], { reader: signPull() })
+      await host.entriesNamed(logId, 'authority', [], { reader: signPull() })
       const box = { group: 'team', epoch: 1, recipientHex: owner.publicKeyHex }
       await host.fetchLockbox(logId, box.group, box.epoch, box.recipientHex, { reader: signHostRequest({ ...signed, action: 'fetch_lockbox', body: box }) })
       await host.lockboxPresence(logId, signHostRequest({ ...signed, action: 'lockbox_presence', body: { epochs: [] } }))

@@ -19,7 +19,7 @@ import { serveWorkerWebRtcConnections, type WorkerWebRtcServer } from './worker-
 export type Identity = ReturnType<typeof createLogIdentity>
 
 /** Service calls that pull facts: a paused device's are refused, so whatever it gets came over links. */
-const PULLS = new Set<string>(['pullAfter', 'getEntriesByFactIds', 'reconcileUnsequenced', 'boot'])
+const PULLS = new Set<string>(['pullAfter', 'entriesNamed', 'reconcileUnsequenced', 'boot'])
 
 export interface Gate {
   paused: boolean
