@@ -35,6 +35,12 @@ export interface LogPrincipalIdentity {
   readonly wrapSecretKey: Uint8Array
 }
 
+/**
+ * What a session signs batches and committee votes with (`LogSession.orderingKey`): the signing half
+ * of a principal made for this alone (`createLogIdentity`).
+ */
+export type OrderingKey = Pick<LogPrincipalIdentity, 'publicKeyHex' | 'signingSeed'>
+
 export function createLogIdentity(options?: {
   readonly signingSeed?: Uint8Array
   readonly wrapSeed?: Uint8Array

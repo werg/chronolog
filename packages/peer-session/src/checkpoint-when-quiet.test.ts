@@ -118,9 +118,13 @@ it.each([['names what a page asks', [{ topic: 'big', input: { of: ['n7'] } }], t
   const { clock, host, owner, genesis, settle } = await page({ big: NOTES })
   const open = (identity = createLogIdentity()) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), now: () => clock.t, syncIntervalMs: 0, prefetch: false, residentTopics: [], topicAffinity: { mode: 'focused', always: [] }, firstQueries })
   const a = await open(owner)
-  for (let i = 0; i < 6; i++) expect(await (await a.write('big', 'add', i)).materialized()).toMatchObject({ outcome: 'accepted' })
+  for (let i = 0; i < 6; i++) {
+    clock.t += 1
+    expect(await (await a.write('big', 'add', i)).materialized()).toMatchObject({ outcome: 'accepted' })
+  }
   await settle(a)
   const bundle = (await a.session.exportCheckpoint('app', { firstQueries }))!
+  expect(bundle.header.entryCount).toBe(6)
   expect(bundle.answers).toEqual(helps ? [{ topic: 'big', input: { of: ['n7'] }, program: expect.stringMatching(/^[0-9a-f]{64}$/u) as string, result: ['note 7 note '] }] : [])
   await a.publishCheckpoint('app')
   const content = vi.spyOn(host, 'getContent'), n = await open()

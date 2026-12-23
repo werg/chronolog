@@ -129,6 +129,9 @@ type ItemSet = 'f' | 'a'
  */
 interface PeerSpan { readonly from: number; readonly need: number; readonly reach: number; readonly again?: true }
 const MAX_HINT_BYTES = 16 * 1024
+/** Most domains a `seats` message names, and the length of a name. */
+const MAX_SEATS = 256
+const MAX_SEAT_CHARS = 128
 export type PeerFactMessage =
   | { readonly t: 'hint'; readonly d: string; readonly intentId: string; readonly commands: OperationHint['commands']; readonly assumes: OperationHint['assumes'] }
   /** Advertised topic affinity filter (`'*'` for all topics, or the peer's active topic set). */
@@ -143,6 +146,8 @@ export type PeerFactMessage =
   | { readonly t: 'sequence'; readonly d: string; readonly height: number; readonly head: string }
   /** Certificates of `d`, by height; `more`: the sender holds others, for the asker to ask again. */
   | { readonly t: 'certificates'; readonly d: string; readonly certificates: readonly PackedCertificate[]; readonly more: boolean }
+  /** The domains whose committee frames the sender takes, all of them each time. Unsigned: a frame proves its member itself, and says nothing a reader of the domain may not know. */
+  | { readonly t: 'seats'; readonly domains: readonly string[] }
   /** A frame of `d`'s committee driver, opaque here. */
   | { readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
   | { readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
@@ -239,6 +244,11 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       const d = domain()
       if (!(value.frame instanceof Uint8Array)) fail('PEER_FACT_SEQUENCE_INVALID')
       return { t: 'committee', d, frame: value.frame }
+    }
+    case 'seats': {
+      const domains = list('domains', MAX_SEATS)
+      if (!domains.every(d => typeof d === 'string' && d.length > 0 && d.length <= MAX_SEAT_CHARS)) fail('PEER_FACT_SEQUENCE_INVALID')
+      return { t: 'seats', domains: domains as string[] }
     }
     case 'hint': {
       const d = domain()
@@ -864,10 +874,16 @@ export class PeerFactLink {
     if (page.length > 0) this.#send({ t: 'certificates', d: domain, certificates: page.map(packCertificate), more: page.length < lacks.length })
   }
 
-  /** Send the peer a frame of `domain`'s committee, if its key is a member's. */
+  /** The domains whose committee frames the peer takes, as it last said. */
+  #peerSeats: ReadonlySet<string> = new Set()
+
+  sendSeats(domains: readonly string[]): void {
+    if (!this.#closed) this.#send({ t: 'seats', domains: domains.slice(0, MAX_SEATS) })
+  }
+
+  /** Send the peer a frame of `domain`'s committee, if it takes them. */
   sendCommitteeFrame(domain: string, frame: Uint8Array): void {
-    if (this.#closed || !this.#accepts(domain)) return
-    if (this.#o.peerKey !== undefined && !this.#o.session.certifies(domain, this.#o.peerKey)) return
+    if (this.#closed || !this.#accepts(domain) || !this.#peerSeats.has(domain)) return
     this.#send({ t: 'committee', d: domain, frame })
   }
 
@@ -1292,6 +1308,9 @@ export class PeerFactLink {
         if (message.more) { this.#owed.add(d); this.#askCertificates(d, true) }
         return
       }
+      case 'seats':
+        this.#peerSeats = new Set(message.domains)
+        return
       case 'committee':
         if (this.#accepts(message.d)) session.receiveCommitteeFrame(message.d, message.frame, this)
         return

@@ -4,6 +4,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { stateRootOf } from './domain-tree.js'
 import { bindingProgramHash } from './datalog-authority.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { sequencerPolicy } from './settled-sequence.js'
 import { DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, STANDARD_USES } from './program-registry.js'
@@ -19,7 +20,7 @@ import {
 
 async function device(host: LogService, genesis: DomainLogGenesis, who: LogPrincipalIdentity, now?: () => number) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const session = await LogSession.open({ logId: genesis.logId, identity: who, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, ...(now !== undefined ? { now } : {}) })
+  const session = await LogSession.open({ logId: genesis.logId, identity: who, orderingKey: orderingKeyOf(who), host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, ...(now !== undefined ? { now } : {}) })
   await session.bootFromHost()
   await session.syncWithHost()
   return { session, cas }
@@ -99,7 +100,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false }), owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
-      domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'], finality: sequencerPolicy(owner.publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }],
+      domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'], finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }],
     })
     const a = await device(host, genesis, owner, now), state = (s: LogSession) => s.getEngine('board').getTopicState('board')
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: await put(a.cas, 1), initialState: [] })).ok).toBe(true)

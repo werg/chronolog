@@ -40,6 +40,7 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { ContentProgress } from './log-content-progress.js'
 import { ContentBrokenError, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
+import type { FirstQuery } from './log-session-checkpoint-format.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { requestIdOf } from './log-session-derivations.js'
@@ -818,7 +819,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'identity', 'orderingKey', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'peers', 'presence', 'bootAuthenticated',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
@@ -847,6 +848,8 @@ function assertOpenLogApplicationOptions(options: OpenLogApplicationOptions): vo
 export interface OpenLogApplicationOptions {
   readonly genesis: DomainLogGenesis
   readonly identity: LogPrincipalIdentity
+  /** The key this session orders with (`LogSessionOptions.orderingKey`). */
+  readonly orderingKey?: LogSessionOptions['orderingKey']
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
   readonly store: BytesStore
@@ -1522,6 +1525,7 @@ export class LogApplicationSession {
       // cannot reach the service knows the log's owners and links its readers (`peers`)
       genesis: options.genesis,
       identity: options.identity,
+      ...(options.orderingKey !== undefined ? { orderingKey: options.orderingKey } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
       domains: options.genesis.domains,
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },

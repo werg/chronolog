@@ -8,11 +8,11 @@
  */
 import { STANDARD_AUTHORITY_RULES_REF } from '@chronolog/authority'
 import { DEFAULT_COST_SCHEDULE, type CostSchedule, type FactLabel } from '@chronolog/kernel'
-import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertKnownOptions, hexToBytes, optionKeys, principalIdHexSync } from '@chronolog/canonical'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT, settlementPolicyProblem, type SettlementPolicy } from './log-anchors.js'
 import type { AnchorBinding, DomainOptions, DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
 import { REGISTRY_NAME, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
-import { isSequencePolicy, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
+import { isSequencePolicy, sequenceMembers, sequencePolicyProblem, type SequencePolicy } from './settled-sequence.js'
 
 /** The position the genesis seeds every authority register at (`from` of a register's first segment). */
 export const GENESIS_POSITION = 0
@@ -168,14 +168,37 @@ export function domainRecordProblem(record: unknown): string | null {
 }
 
 /**
+ * Why a key that orders a domain is not free for it (`ORDERING_KEY_IN_USE`), or null. Batches and
+ * committee votes are signed with a key that signs nothing else, so whoever steals it writes for
+ * nobody, and replacing it touches no device. `policies`: every finality policy the log has or had.
+ * `use`: what else the log knows the key as.
+ */
+export function orderingKeyProblem(policies: Iterable<VerifierBinding['policy']>, use: (keyHex: string) => string | null): string | null {
+  const orders = new Set<string>(), closes = new Set<string>()
+  for (const policy of policies) {
+    if (isSequencePolicy(policy)) for (const m of sequenceMembers(policy)) orders.add(m.key)
+    else if (policy !== 'none') for (const k of policy.signers.keys ?? []) closes.add(typeof k === 'string' ? k : k.key)
+  }
+  for (const key of orders) {
+    const other = closes.has(key) ? 'signs what makes a domain in authored order final' : use(key)
+    if (other !== null) return `ORDERING_KEY_IN_USE: a key that orders a domain signs nothing else, and ${key.slice(0, 16)} ${other}`
+  }
+  return null
+}
+
+/**
  * Why a genesis's records cannot start a log, or null: each domain record valid, names distinct and
  * not the authority domain's, topics in one domain each, at most one domain marked default, the rule
- * set the standard one, and the authority domain's finality a valid binding.
+ * set the standard one, the authority domain's finality a valid binding, and no key that orders a
+ * domain used for anything else.
  */
 export function genesisRecordsProblem(genesis: {
   readonly authorityRules: unknown
   readonly authorityFinality: unknown
   readonly domains: unknown
+  readonly creatorPublicKeyHex: string
+  readonly grants: readonly { readonly subject: string }[]
+  readonly trustedIssuers: readonly string[]
   readonly signals: unknown
 }, authorityDomain: string): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
@@ -207,7 +230,10 @@ export function genesisRecordsProblem(genesis: {
     }
   }
   if (genesis.signals === authorityDomain || !names.has(genesis.signals as string)) return 'GENESIS_SIGNALS_INVALID: signals name one of the genesis\'s domains'
-  return null
+  const policies = [genesis.authorityFinality as VerifierBinding, ...(genesis.domains as DomainRecord[]).map(r => r.finality)].map(b => b.policy)
+  return orderingKeyProblem(policies, key => key === genesis.creatorPublicKeyHex ? 'is the creator’s device'
+    : genesis.trustedIssuers.includes(key) ? 'signs guests in'
+      : genesis.grants.some(g => g.subject === `pid:${principalIdHexSync(hexToBytes(key))}`) ? 'holds a role' : null)
 }
 
 /** Throw the refusal `genesisRecordsProblem` names, if any. */

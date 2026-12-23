@@ -171,6 +171,8 @@ export type DstFacts = readonly {
 export interface DstPeerOptions {
   readonly id: string
   readonly identity: LogPrincipalIdentity
+  /** The key this peer orders with (`LogSession.orderingKey`). */
+  readonly orderingKey?: LogPrincipalIdentity
   /** The page's service, used only while the peer is online (`DstCluster.setOnline`). */
   readonly host: LogServiceApi
   readonly genesis: DomainLogGenesis
@@ -226,6 +228,7 @@ export class DstCluster {
     const session = await LogSession.open({
       logId: config.genesis.logId,
       identity: config.identity,
+      ...(config.orderingKey === undefined ? {} : { orderingKey: config.orderingKey }),
       host: config.host,
       genesis: config.genesis,
       domains: config.genesis.domains,

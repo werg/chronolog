@@ -17,6 +17,7 @@ import { anchorBinding } from './domain-records.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-anchor-quorum.js'
 import { verifierProgramsSettled } from './finality-runtime.js'
 import { decodeRecord, LogStoreKeys } from './log-session-storage.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy } from './settled-sequence.js'
@@ -43,6 +44,7 @@ function options(genesis: DomainLogGenesis, identity: ReturnType<typeof createLo
     logId: genesis.logId,
     genesis,
     identity,
+    orderingKey: orderingKeyOf(identity),
     domains: extra.domains ?? genesis.domains,
     programs: [LIST],
     initialBindings: (extra.domains ?? genesis.domains).map(d => ({ domain: d.domain, topic: d.topics[0]!, programHash: LIST.hash, initialState: [] })),
@@ -1135,8 +1137,8 @@ describe('finality a service signs', () => {
     }, 60_000)
   }
 
-  for (const [name, finality] of [['others sign', (key: string) => notaryPolicy(key, { slackMs: WINDOW, intervalMs: 0 })], ['a sequencer orders', (key: string) => sequencerPolicy(key, { intervalMs: 0 })]] as const) it(`seals the authority domain past writes of a domain ${name}`, async () => {
-    const signer = createLogIdentity(), { clock, service, genesis, session, settled, busy } = await hosted({ authority: WINDOW, notes: WINDOW }, finality(signer.publicKeyHex))
+  for (const [name, finality] of [['others sign', (key: string) => notaryPolicy(key, { slackMs: WINDOW, intervalMs: 0 })], ['a sequencer orders', (_key: string, orders: string) => sequencerPolicy(orders, { intervalMs: 0 })]] as const) it(`seals the authority domain past writes of a domain ${name}`, async () => {
+    const signer = createLogIdentity(), { clock, service, genesis, session, settled, busy } = await hosted({ authority: WINDOW, notes: WINDOW }, finality(signer.publicKeyHex, orderingKeyOf(signer).publicKeyHex))
     const other = open(genesis, signer, clock, { host: service }), signs = async () => { await other.syncWithHost(); await other.publishAnchors(); await other.syncWithHost() }
     await busy(signs)
     expect(finalTexts(session).length).toBeGreaterThanOrEqual(34)

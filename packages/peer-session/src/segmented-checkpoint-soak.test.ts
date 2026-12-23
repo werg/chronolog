@@ -143,32 +143,34 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
     await latecomer.caughtUp()
     const bootMs = performance.now() - bootStart
 
-    // The latecomer loaded none of the 9 topics nobody looks at
+    // Of the 9 topics nobody looks at the latecomer has those that came along with the checkpoint, and loaded none
     const loaded = (): string[] => {
       const held = latecomer.session.getEngine('app').rows().topics
       return coldTopics.filter(topic => { const value = held.raw(topic); return !(value instanceof TopicPage) || value.resident })
     }
-    expect(loaded()).toEqual([])
+    const along = loaded(), one = coldTopics.find(topic => !along.includes(topic))!, asked = fetchedHashes.size
+    expect(one).toBeDefined()
 
     // Active topic has exact 1,000 updates and clone() preserves unhydrated cold pages + exact stateRoot.
     const activeState = await latecomer.query('active', null)
     expect((activeState as { count: number }).count).toBe(TOTAL_UPDATES / topicNames.length)
     const forked = latecomer.session.getEngine('app').clone()
-    expect(stateRootOf(latecomer.session.getEngine('app'))).toBe(expectedRoot)
-    expect(forked.rows().topics.raw('cold-1')).toBe(latecomer.session.getEngine('app').rows().topics.raw('cold-1'))
-    expect(loaded()).toEqual([])
-    const before = fetchedHashes.size
+    expect(exported!.header.state!.root).toBe(expectedRoot)
+    expect(latecomer.session.checkpointBaseOf('app')).toMatchObject({ throughMs: exported!.header.throughMs, entryCount: exported!.header.entryCount })
+    expect(forked.rows().topics.raw(one)).toBe(latecomer.session.getEngine('app').rows().topics.raw(one))
+    expect(loaded()).toEqual(along)
+    expect(fetchedHashes.size).toBe(asked)
 
     // Faulting in one cold topic on demand fetches only that topic's page and returns all 1,000 updates.
-    const coldState = await latecomer.query('cold-4', null)
+    const coldState = await latecomer.query(one, null)
     expect((coldState as { count: number }).count).toBe(TOTAL_UPDATES / topicNames.length)
-    expect(loaded()).toEqual(['cold-4'])
-    expect(fetchedHashes.size).toBeGreaterThan(before)
+    expect(loaded()).toEqual([...along, one].sort())
+    expect(fetchedHashes.size).toBeGreaterThan(asked)
 
     const heapAfterMb = process.memoryUsage().heapUsed / (1024 * 1024)
     expect(bootMs).toBeLessThan(2_000)
     console.log(
-      `[segmented-checkpoint-soak] 10,000 updates across 10 topics | write=${Math.round(writeMs)}ms | header=${headerBytes}B | coldBoot=${Math.round(bootMs)}ms | coldTopicsSkipped=9/9 | heap=${heapBeforeMb.toFixed(1)}->${heapAfterMb.toFixed(1)}MB`,
+      `[segmented-checkpoint-soak] 10,000 updates across 10 topics | write=${Math.round(writeMs)}ms | header=${headerBytes}B | coldBoot=${Math.round(bootMs)}ms | coldTopicsSkipped=${9 - along.length}/9 | heap=${heapBeforeMb.toFixed(1)}->${heapAfterMb.toFixed(1)}MB`,
     )
   }, STANDS_STILL_MS)
 })

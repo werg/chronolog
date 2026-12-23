@@ -19,7 +19,7 @@ const LIST: DomainProgram = {
   reduce(state, _command, input) { return { state: [...(Array.isArray(state) ? state : []), input] } },
 }
 const people = (n: number) => Array.from({ length: n }, () => createLogIdentity())
-const policyOf = (m: readonly Identity[]): SettlementPolicy => m.length === 1 ? notaryPolicy(m[0]!.publicKeyHex, TIMING) : committeePolicy(m.map(k => k.publicKeyHex), 3, TIMING)
+const policyOf = (m: readonly Identity[]): SettlementPolicy => m.length === 1 ? notaryPolicy(m[0]!.publicKeyHex, TIMING) : committeePolicy(m.map(k => k.publicKeyHex), 'majority', TIMING)
 const rotation = (m: readonly Identity[]) => [{ relation: 'domain_finality' as const, domain: 'authority', verifier: { verifier: 'anchor-quorum', policy: policyOf(m) } }]
 const guest = () => admitAs(createLogIdentity().publicKeyHex, 'writer')
 
@@ -422,4 +422,55 @@ it('a device that starts from a checkpoint refuses a late rotation, dated before
   for (let i = 0; i < 2; i++) await round([own, ...olds, joiner])
   expect([through(joiner) >= later, joiner.factStatus('authority', next.factId), joiner.factStatus('authority', after.factId)]).toEqual([true, 'final', 'refused'])
   expect(through(joiner)).toBe(through(own))
+})
+
+it('two of three close the authority: each of two losses is replaced, and those replaced, a sleeping replica and an old checkpoint change nothing', async () => {
+  const { clock, owner, own, olds: [orderer, second, safe], youngs: [third, fourth], open, round } = await log(people(3), people(2)) as { olds: [LogSession, LogSession, LogSession]; youngs: [LogSession, LogSession] } & Awaited<ReturnType<typeof log>>
+  const asleep = open(owner), all = [own, orderer, second, safe, third, fourth, asleep]
+  await round(all)
+  /** The next change of the authority, final under `sessions`. */
+  const settled = async (sessions: readonly LogSession[], facts: Parameters<LogSession['submitAuthority']>[0]) => {
+    clock.t += 10
+    const at = clock.t, written = await own.submitAuthority(facts) as { ok: boolean; factId: string }
+    expect(written.ok).toBe(true)
+    for (let i = 0; i < 3; i++) await round(sessions)
+    for (const s of sessions) expect(through(s)).toBeGreaterThanOrEqual(at)
+    return written.factId
+  }
+  // The key in the safe is not needed in daily running
+  const ids = [await settled([own, orderer, second], guest())]
+  const bundle = (await own.exportCheckpoint('authority'))!, bytes = encodeCheckpointBundle(bundle)
+  const { throughMs } = bundle.header
+
+  // The orderer is lost, and its key goes on signing for a thief; then the second machine is lost, too
+  ids.push(await settled([own, second, safe, third], rotation([third, second, safe].map(s => s.identity))))
+  ids.push(await settled([own, second, third], guest()))
+  ids.push(await settled([own, safe, third, fourth], rotation([third, fourth, safe].map(s => s.identity))))
+  ids.push(await settled([own, third, fourth], guest()))
+  const cut = through(own)
+
+  // Both lost keys sign on: together they were a quorum once
+  clock.t += 10
+  const theirs = await second.submitAuthority(guest()) as { ok: boolean; factId?: string }
+  for (let i = 0; i < 3; i++) await round([orderer, second])
+  await reconcilePeerSessions(own, second)
+  expect(through(own)).toBe(cut)
+  expect(decided(own, ids)).toEqual(ids.map(() => 'final'))
+  if (theirs.factId !== undefined) expect(own.factStatus('authority', theirs.factId)).not.toBe('final')
+
+  // It meets the lost keys first, then the others
+  await reconcilePeerSessions(asleep, second)
+  await reconcilePeerSessions(asleep, own)
+  // One that starts from before both changes follows them
+  const joiner = open(createLogIdentity())
+  const claim = signCheckpointClaim(owner, { logId: own.logId, domain: 'authority', throughMs, stateRoot: bundle.stateRoot })
+  expect(await joiner.installCheckpoints([{ checkpoint: { claim, stateRoot: bundle.stateRoot, throughMs, bundle: { roots: [], bytes: bytes.byteLength } } as never, bundle: bytes }])).toEqual({ installed: ['authority'], refused: [] })
+  await joiner.ingestPeerFacts('authority', own.heldFacts('authority')!.filter(f => f.authorTime! > throughMs))
+  await joiner.ingestAnchors(own.anchorStatements('authority'))
+  for (const s of [asleep, joiner]) {
+    expect(through(s)).toBe(cut)
+    expect(decided(s, ids.slice(1))).toEqual(ids.slice(1).map(() => 'final'))
+  }
+  // And all go on together
+  await settled([own, third, fourth, asleep, joiner], guest())
 })

@@ -1,7 +1,7 @@
 export * from './cbor-helper.js'
 export * from './codec.js'
 export { alongMessage, authorId, copiesRoot, copyPath, decodeEntry, decodeRun, decodeSentEntry, encodeEntry, encodeRun, encodeSentEntry, ENTRY_FORMAT, entriesMessage, entryContents, entryCopy, EntryError, entryId, entryRoot, entrySalt, headBytes, MAX_ENTRIES_TOGETHER, MAX_ENTRY_PARTS, MAX_REQUEST_MS, onceMark, onceRefusal, programEntryId, readContents, readRequest, sealEntries, sealHolds, showPart, shownPartRoot, stoodFor, type Entry, type EntryHead, type EntryPart, type EntryRequest, type EntrySeal, type EntrySealing, type SentEntry, type RunEntry, type ShownPart } from './entry.js'
-export { closingDigest, closingHolds, HISTORY_START, historyAfter, MAX_SEEN, readVote, voteParts, type AgreementStep, type TopicPlace, type Vote, type VoteListing, type VoteQuestion } from './vote.js'
+export { closingDigest, closingHolds, HISTORY_START, historyAfter, MAX_SEEN, readVote, voteParts, type AgreementStep, type TopicPlace, type Vote, type VoteListing, type VoteQuestion, type VoteRoot } from './vote.js'
 export { MAX_FACT_BATCH, decodeFactBatchProof, type FactBatchProof } from './fact-batch.js'
 export * from './contracts.js'
 export * from './fuel.js'

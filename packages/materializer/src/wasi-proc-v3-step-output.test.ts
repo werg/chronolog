@@ -141,6 +141,20 @@ it('a character two steps write is whole in the later one, wherever the cut fall
   }
 })
 
+it('a byte order mark is a character like any other: at the start, before bytes that are no text, and where a long output is cut', async () => {
+  const d = await device()
+  const step = await cat(d)
+  await step()
+  expect(await step('\ufeffa')).toMatchObject({ stdout: '\ufeffa', stdoutDelta: '\ufeffa' })
+  const mixed = await cat(d)
+  await mixed()
+  expect(await mixed(new Uint8Array([0xef, 0xbb, 0xbf, 0x61, 0xff]))).toMatchObject({ stdout: '\ufeffa\ufffd', stdoutDelta: '\ufeffa\ufffd' })
+  const long = await cat(d)
+  await long()
+  const { stdout } = await long('\ufeff'.repeat(50_000))
+  expect(stdout).toMatch(/^\ufeff{1000,}$/u)
+})
+
 it('a step whose output just fits is recorded whole, and one character more is cut', async () => {
   const d = await device()
   const printed = async (length: number) => { const step = await cat(d); await step(); return step('p'.repeat(length)) }

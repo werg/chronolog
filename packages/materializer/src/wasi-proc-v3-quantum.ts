@@ -1471,7 +1471,7 @@ function mountPath(sub: string): string {
 }
 
 /**
- * What `chunks` add from the `from`th on, as text. Text is itself. Bytes that are no UTF-8 are shown
+ * What `chunks` add from the `from`th on, as text. Text is itself, U+FEFF at its start too. Bytes that are no UTF-8 are shown
  * as a terminal shows them, with U+FFFD, as the Encoding Standard defines it for every engine: a
  * process's state and its parent carry its output as text, and its files and pipes have the bytes.
  * Unless the text `ended`, a character still incomplete is left to the step that completes it.
@@ -1483,7 +1483,7 @@ function terminalText(chunks: readonly Uint8Array[], from: number, ended: boolea
     return decodeUtf8(added)
   } catch (error) {
     if (!(error instanceof CanonicalError)) throw error
-    const decoder = new TextDecoder()
+    const decoder = new TextDecoder('utf-8', { ignoreBOM: true })
     decoder.decode(before, { stream: true })
     return decoder.decode(added, { stream: !ended })
   }
@@ -1497,10 +1497,10 @@ function lastBytes(bytes: Uint8Array, max: number): Uint8Array {
   return bytes.subarray(at)
 }
 
-/** The last `max` UTF-16 units of `text`, never from inside a surrogate pair, nor from a byte order mark. */
+/** The last `max` UTF-16 units of `text`, never from inside a surrogate pair. */
 function lastText(text: string, max: number): string {
   const at = text.length - max
-  return text.slice(/^[\udc00-\udfff]/u.test(text.slice(at, at + 1)) ? at + 1 : at).replace(/^\ufeff+/u, '')
+  return text.slice(/^[\udc00-\udfff]/u.test(text.slice(at, at + 1)) ? at + 1 : at)
 }
 
 /** What a process wrote to one stream: before this step, as its checkpoint kept it, and in it. */

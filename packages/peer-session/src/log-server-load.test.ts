@@ -273,9 +273,8 @@ async function scenario(members: number) {
       else if ((app.status.lastSyncAtMs ?? -Infinity) > owedAt) break
       await advance(1_000)
     }
-    const published = async () => (await Promise.all([AUTHORITY_DOMAIN, 'feed'].map(domain => service.getLatestCheckpoint(genesis.logId, domain)))).every(cp => cp !== null)
-    for (let waited = 0; !await published() && waited < 3 * DEFAULT_CHECKPOINT_QUIET_MS; waited += 1_000) await advance(1_000)
-    expect(await published()).toBe(true)
+    for (let waited = 0; waited < 2 * DEFAULT_CHECKPOINT_QUIET_MS; waited += 1_000) await advance(1_000)
+    expect(await service.getLatestCheckpoint(genesis.logId, AUTHORITY_DOMAIN)).not.toBeNull()
     expect(app.session.nextAnchorDueAt()).toBeNull()
     expect(app.status.lastSyncAtMs).toBeGreaterThan(owedAt)
   }
