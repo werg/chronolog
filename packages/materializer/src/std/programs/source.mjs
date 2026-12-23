@@ -259,10 +259,11 @@ function ensureSchema(db) {
       files INTEGER NOT NULL,
       bytes INTEGER NOT NULL,
       committed_at INTEGER NOT NULL,
+      listed_at INTEGER NOT NULL,
       generation INTEGER NOT NULL,
       op_id TEXT NOT NULL
     );
-    CREATE INDEX IF NOT EXISTS commits_time ON commits(committed_at DESC, sha DESC);
+    CREATE INDEX IF NOT EXISTS commits_time ON commits(listed_at DESC, sha DESC);
     CREATE TABLE IF NOT EXISTS parents (
       child TEXT NOT NULL,
       idx INTEGER NOT NULL,
@@ -379,14 +380,16 @@ function push(db, ctx, tx, input) {
     if (!Number.isSafeInteger(item.files) || item.files < 0 || item.files > MAX_TREE_FILES) return { ok: false, code: 'source:tree_too_large', detail: parsed.sha };
     if (!Number.isSafeInteger(item.bytes) || item.bytes < 0 || item.bytes > MAX_TREE_BYTES) return { ok: false, code: 'source:tree_too_large', detail: parsed.sha };
     if (one(db, 'SELECT 1 FROM commits WHERE sha = ?', [parsed.sha])) continue;
-    let generation = 1;
+    // Where it stands in the log: at its time, but always after its parents, whatever their clocks said
+    let generation = 1, listedAt = parsed.committedAt;
     for (const p of parsed.parents) {
-      const g = generationOf(db, p);
-      if (g === null) return { ok: false, code: 'source:missing_parent', detail: p };
-      if (g + 1 > generation) generation = g + 1;
+      const row = one(db, 'SELECT generation, listed_at FROM commits WHERE sha = ?', [p]);
+      if (!row) return { ok: false, code: 'source:missing_parent', detail: p };
+      generation = Math.max(generation, row[0] + 1);
+      listedAt = Math.max(listedAt, row[1] + 1);
     }
-    db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, tree_hash, files, bytes, committed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
-      [parsed.sha, item.raw, parsed.treeSha, JSON.stringify(item.treeRef), tree[1], item.files, item.bytes, parsed.committedAt, generation, tx.opId], { mode: 'admin' });
+    db.exec('INSERT INTO commits(sha, raw, tree_sha, tree_ref, tree_hash, files, bytes, committed_at, listed_at, generation, op_id) VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      [parsed.sha, item.raw, parsed.treeSha, JSON.stringify(item.treeRef), tree[1], item.files, item.bytes, parsed.committedAt, listedAt, generation, tx.opId], { mode: 'admin' });
     parsed.parents.forEach((p, idx) => db.exec('INSERT INTO parents(child, idx, parent) VALUES(?, ?, ?)', [parsed.sha, idx, p], { mode: 'admin' }));
     added.push(parsed.sha);
   }
@@ -703,15 +706,16 @@ export const sourceRepo = {
         const limit = boundedLimit(q.limit, 32);
         if (!head) return { head: null, commits: [], cursor: null };
         const cursor = typeof q.cursor === 'string' && /^\d{1,12}:[0-9a-f]{40}$/.test(q.cursor) ? q.cursor.split(':') : null;
+        // The newest first, and no commit after one of its parents
         const rows = db.query(`WITH RECURSIVE walk(sha) AS (
             SELECT ? UNION SELECT p.parent FROM parents p JOIN walk w ON p.child = w.sha
-          ) SELECT ${COMMIT_COLUMNS} FROM commits c JOIN walk w ON w.sha = c.sha
-          ${cursor ? 'WHERE (c.committed_at < ? OR (c.committed_at = ? AND c.sha < ?))' : ''}
-          ORDER BY c.committed_at DESC, c.sha DESC LIMIT ?`,
+          ) SELECT ${COMMIT_COLUMNS}, c.listed_at FROM commits c JOIN walk w ON w.sha = c.sha
+          ${cursor ? 'WHERE (c.listed_at < ? OR (c.listed_at = ? AND c.sha < ?))' : ''}
+          ORDER BY c.listed_at DESC, c.sha DESC LIMIT ?`,
           cursor ? [head, Number(cursor[0]), Number(cursor[0]), cursor[1], limit + 1] : [head, limit + 1]).rows;
         const page = rows.slice(0, limit).map(row => commitRow(db, row));
-        const last = page[page.length - 1];
-        return { head, commits: page, cursor: rows.length > limit ? last.committedAt + ':' + last.sha : null };
+        const last = rows[page.length - 1];
+        return { head, commits: page, cursor: rows.length > limit ? last[9] + ':' + last[0] : null };
       }
       if (kind === 'ancestry') {
         const ancestor = resolve(db, ctx, q.ancestor, true), descendant = resolve(db, ctx, q.descendant, true);

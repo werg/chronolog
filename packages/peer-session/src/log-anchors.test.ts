@@ -104,14 +104,14 @@ describe('anchor statements', () => {
     expect(read()).toEqual([other, hashes[3]])
     expect([...book.held().keys()].sort()).toEqual(book.statements().map(anchorStatementHash).sort())
     // From a later checkpoint only what is past its head is held, whoever asks
-    expect(book.restartAt({ signer: alice.publicKeyHex, seq: 2, hash: hashes[2]!, carried: [] })).toBe(true)
+    expect(book.restartAt({ signer: alice.publicKeyHex, seq: 2, atMs: s[2]!.atMs, hash: hashes[2]!, carried: [] })).toBe(true)
     expect([...book.held().keys()].sort()).toEqual([other, hashes[2]!, hashes[3]!].sort())
     expect([...book.heldSince(0).hashes].sort()).toEqual([...book.held().keys()].sort())
     // However often a later checkpoint takes the place of one, nothing is kept of statements no longer held
     const more = Array.from({ length: 40 }, () => a.next(100)), before = book.heldSince(0).at
     for (const m of more) {
       book.add(m)
-      expect(book.restartAt({ signer: alice.publicKeyHex, seq: m.seq, hash: anchorStatementHash(m), carried: [] })).toBe(true)
+      expect(book.restartAt({ signer: alice.publicKeyHex, seq: m.seq, atMs: m.atMs, hash: anchorStatementHash(m), carried: [] })).toBe(true)
       expect([...book.heldSince(0).hashes].sort()).toEqual([other, anchorStatementHash(m)].sort())
     }
     // One that went on from before hears of what is held now
@@ -401,9 +401,9 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
     const a = chain(alice)
     const s = [a.next(10, [[id(1), 5]]), a.next(20, [[id(2), 15]]), a.next(30), a.next(40, [[id(3), 35]])]
     const book = new AnchorBook(logId, domain)
-    expect(book.startAt({ signer: alice.publicKeyHex, seq: 2, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })).toBe(true)
+    expect(book.startAt({ signer: alice.publicKeyHex, seq: 2, atMs: s[2]!.atMs, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })).toBe(true)
     // Started once: a chain held goes on as it is
-    expect(book.startAt({ signer: alice.publicKeyHex, seq: 1, hash: anchorStatementHash(s[1]!), carried: [] })).toBe(false)
+    expect(book.startAt({ signer: alice.publicKeyHex, seq: 1, atMs: s[1]!.atMs, hash: anchorStatementHash(s[1]!), carried: [] })).toBe(false)
     // A forged head: another statement the signer signed at the head's position (what a service
     // could hand out to hide what came before), and one whose predecessor is not the named head
     const forged = signAnchorStatement(alice, { logId, domain, seq: 2, prev: anchorStatementHash(s[1]!), atMs: 30, covers: [[id(9), 29]] })
@@ -424,7 +424,7 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
       { kind: 'fork', signer: alice.publicKeyHex, seq: 0 },
     ])
     const clean = new AnchorBook(logId, domain)
-    clean.startAt({ signer: alice.publicKeyHex, seq: 2, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })
+    clean.startAt({ signer: alice.publicKeyHex, seq: 2, atMs: s[2]!.atMs, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })
     for (const x of [s[3]!, s[2]!]) clean.add(x)
     expect(clean.tip(alice.publicKeyHex)?.seq).toBe(3)
     expect(clean.vote(alice.publicKeyHex, [id(2)], 15, 100)).toBe('accept')
@@ -441,7 +441,7 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
     for (const x of [...a.out, ...b.out]) book.add(x)
     const placed = new Map([[id(1), 5], [id(2), 55]])
     const heads = anchorHeadsAt(book, 50, i => placed.get(i))
-    expect(heads).toEqual([{ signer: alice.publicKeyHex, seq: 1, hash: anchorStatementHash(a.out[1]!), carried: [[id(2), 40], [id(7), null]] }])
+    expect(heads).toEqual([{ signer: alice.publicKeyHex, seq: 1, atMs: a.out[1]!.atMs, hash: anchorStatementHash(a.out[1]!), carried: [[id(2), 40], [id(7), null]] }])
     expect(validAnchorHeads(heads)).toBe(true)
     expect(validAnchorHeads([{ ...heads[0]!, carried: [...heads[0]!.carried].reverse() }])).toBe(false)
     expect(validAnchorHeads([heads[0], heads[0]])).toBe(false)

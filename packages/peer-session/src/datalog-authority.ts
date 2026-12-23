@@ -167,6 +167,8 @@ export interface BindRegister {
   readonly revision: number
   /** When the log first bound the topic (the author time of its `bind`): a command dated before finds it unbound. */
   readonly boundMs: number
+  /** When it got this program or initial state (the author time of its `bind`, or of the last change). */
+  readonly sinceMs: number
 }
 
 /** Whether two recorded initial states are the same value (canonical CBOR; absent reads as `null`). */
@@ -4242,6 +4244,21 @@ export function epochReaderExpired(stateOf: () => AuthorityState, regs: Authorit
   return t > first
 }
 
+/**
+ * How many expiries of `regs` lie before authority time `at` (a right holds through its own expiry).
+ * Between two authority facts, rights change only where this number does.
+ */
+export function expiriesBefore(regs: AuthorityRegisters, at: number): number {
+  const expiries = endsOf(regs)
+  let lo = 0
+  for (let hi = expiries.length; lo < hi;) {
+    const mid = (lo + hi) >> 1
+    if (expiries[mid]! < at) lo = mid + 1
+    else hi = mid
+  }
+  return lo
+}
+
 /** Whether some expiry `u` in sorted `expiries` passed between authority times `from` and `to`: `from <= u < to`. */
 function expiryPassed(expiries: readonly number[], from: number, to: number): boolean {
   if (from >= to) return false
@@ -4374,7 +4391,7 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
       imports: Object.hasOwn(bound.imports, spec) ? { ...bound.imports, [spec]: ref } : bound.imports,
     }
     const programHash = bindingProgramHash(updated)
-    if (programHash !== bound.programHash) regs.bindings.set(bound.topic, { ...updated, programHash, revision: bound.revision + 1 })
+    if (programHash !== bound.programHash) regs.bindings.set(bound.topic, { ...updated, programHash, revision: bound.revision + 1, sinceMs: now })
   }
   return true
 }
@@ -5350,6 +5367,7 @@ export function applyAuthorityFact(
             programHash,
             revision: 0,
             boundMs: nowMs,
+            sinceMs: nowMs,
           })
           break
         }
@@ -5384,6 +5402,7 @@ export function applyAuthorityFact(
             ...(bound.migrations ? { migrations: bound.migrations, migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations.length } } : {}),
             revision: bound.revision + 1,
             boundMs: bound.boundMs,
+            sinceMs: nowMs,
           })
           // Local override auto-detaches this topic from any release track with `detachOnLocalOverride: true`.
           for (const [trackId, tr] of next.tracks) {

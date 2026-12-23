@@ -680,7 +680,7 @@ describe('a move is whole, whatever happens to the device', () => {
       const left = await new LogSessionStore(device.inner, logId).load()
       const outbox = ids(left!.outbox), moved = outbox.includes(next[0]!.factId)
       expect(outbox, `killed at write ${at}`).toEqual(ids(moved ? next : old))
-      expect([...left!.facts.get('app')!.keys()].sort()).toEqual(ids(moved ? next : old).sort())
+      expect([...left!.domains.get('app')!.facts.keys()].sort()).toEqual(ids(moved ? next : old).sort())
       if (device.killed()) continue
       expect(moved).toBe(true)
       break

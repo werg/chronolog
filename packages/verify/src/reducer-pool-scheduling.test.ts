@@ -509,11 +509,11 @@ describe('one pool: scheduling', () => {
     const peer = 'e'.repeat(64)
     const programs = new ModulePrograms({ logId: 'f'.repeat(64), cas, sandbox, localAuthor: me })
     const spec = { domain: 'app', topic: 'list', module: `cas:sha256-${'0'.repeat(64)}`, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: 0 })
+    const program = programs.forBinding({ ...spec, programHash: bindingProgramHash(spec), revision: 0, boundMs: 0, sinceMs: 0 })
     // `reduce` may answer synchronously (MaybePromise): an async wrapper calls it at once and catches either way
     const fold = (authorHex: string) => (async () => program.reduce(null, 'add', authorHex, {
       label: 'public', meter: { remaining: 1_000 }, beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({}), topicPrograms: () => new Map(), authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
-      importLocalView: () => undefined, intentId: '2'.repeat(64), factId: '3'.repeat(64), authorHex, commandId: 'c', effectiveTimeMs: 1,
+      intentId: '2'.repeat(64), factId: '3'.repeat(64), authorHex, commandId: 'c', effectiveTimeMs: 1,
       updates: [{ topic: 'list', command: 'add', input: authorHex }], updateIndex: 0, content: [],
     } as unknown as DomainFoldContext))().catch(() => undefined)
     // Long work holds the only worker; the peer's fact queues first, then this device's write

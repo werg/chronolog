@@ -1,7 +1,7 @@
-import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest, registerTopicMirror } from './topic-state.js'
+import { READ_WHEN_ASKED, TopicState, TopicPage, TopicPageMiss, registerTopicMirror, residentValue } from './topic-state.js'
 import { bytesToHex, CanonicalError, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
-import { TextKeysMergedError, wellFormedText } from './recordable-text.js'
+import { storable, TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
 import type { DurableContinuation } from './contracts.js'
 import {
@@ -277,7 +277,6 @@ export interface DomainFoldContext {
    * what it will read at its turn. Then every fact before it is to be finished first.
    */
   beforeWork(doubted?: boolean): void
-  importLocalView(domain: string, viewName: string, key: string): unknown
 }
 
 /** One fact to fold, and where it is judged: the authority as of its place in the log, and its time. */
@@ -364,15 +363,20 @@ export class ProgramRejectedError extends Error {
 
 /**
  * What `program` made, as the fold keeps it: cutting a title in the middle of an emoji is ordinary
- * code, and a value nobody can write down would stop the domain on every device (`wellFormedText`).
+ * code, and a value nobody can write down would stop the domain on every device (`wellFormedText`, `storable`).
  */
 function keptOutput(program: DomainProgram, value: unknown, topic: string): unknown {
-  if (program.wellFormed === true) return value
-  try { return wellFormedText(value) } catch (error) {
+  let kept = value
+  try { if (program.wellFormed !== true) kept = wellFormedText(value) } catch (error) {
     if (error instanceof TextKeysMergedError) throw new ProgramRejectedError('vm:invalid_output', topic)
     throw error
   }
+  if (!storable(kept)) throw new ProgramRejectedError('vm:invalid_output', topic)
+  return kept
 }
+
+/** The state a topic starts from. One that cannot be kept (`storable`) counts as none given. */
+const begun = (initialState: unknown): unknown => storable(initialState) ? structuredClone(initialState) : {}
 
 /** A result's encoded size. */
 function resultBytes(result: unknown, topic: string): number {
@@ -603,7 +607,7 @@ function appliesOf(applies: unknown, source: string): readonly string[] {
  *  - 3-layer sovereign fuel/gas (`SovereignFuelMeter` + `CostSchedule` + `perFactMaxFuel`),
  *  - built-in `outcome(FactId, PartIdx, Status, Usage)` lookup map,
  */
-/** A domain's settled state as data (`DomainFoldEngine.exportState`): what a checkpoint carries. */
+/** A domain's settled state as data (`DomainFoldEngine.exportState`). */
 export interface DomainFoldState {
   /** `[topic, programHash or null, state]`, by topic. */
   readonly topics: readonly (readonly [string, string | null, unknown])[]
@@ -617,17 +621,24 @@ export interface DomainFoldState {
    */
   readonly imported?: readonly string[]
   /** `[topic, results]`: the results each topic keeps, oldest first, by topic (absent when none does). */
-  readonly results?: readonly (readonly [string, readonly WriteResult[]])[]
+  readonly results?: readonly (readonly [string, TopicResults])[]
 }
 
-const resultDigests = new WeakMap<WriteResult, string>()
-/** One digest over a topic's results: each is hashed once, however often the list moves on. */
-function resultsDigest(results: readonly WriteResult[]): string {
-  return topicDigest(results.map(r => {
-    let digest = resultDigests.get(r)
-    if (digest === undefined) resultDigests.set(r, digest = topicDigest(r))
-    return digest
-  }))
+/** The results a topic keeps, oldest first, and which number the first has among all it ever had. */
+export interface TopicResults { readonly first: number; readonly kept: readonly WriteResult[] }
+
+/** All that stands under a domain's root (peer-session/src/domain-tree.ts), as a fold has it. Values may still be in storage. */
+export interface DomainRows {
+  /** By `raw`. */
+  readonly topics: TopicState
+  readonly programs: ReadonlyMap<string, string>
+  /** Each written topic's last accepted write. */
+  readonly writes: ReadonlyMap<string, string>
+  readonly results: ReadonlyMap<string, TopicResults | TopicPage<TopicResults>>
+  /** Each author's last accepted write, by principal id. */
+  readonly authors: ReadonlyMap<string, DomainAuthorHead>
+  /** Ids of the family facts folded as imports: each folds once, however many imports carry it. */
+  readonly imported: ReadonlySet<string>
 }
 
 export class DomainFoldEngine {
@@ -652,8 +663,7 @@ export class DomainFoldEngine {
    */
   readonly #boundSince = new Map<string, number>()
   #state = new TopicState()
-  #commitment = new FoldCommitment()
-  readonly #results = new Map<string, readonly WriteResult[]>() // topic -> its newest results
+  readonly #results = new Map<string, TopicResults | TopicPage<TopicResults>>()
   readonly #outcomes = new Map<string, CommandOutcomeRecord>() // `${factId}:${partIdx}` -> outcome
   #under: DomainFoldEngine | null = null // where the outcomes this one lacks are (`#copy`)
   readonly #lastOps = new Map<string, string>() // topic -> fact id of its last accepted write
@@ -679,6 +689,8 @@ export class DomainFoldEngine {
   }
 
   registerProgram(program: DomainProgram): void {
+    // It stands in the state's root as bytes
+    if (!/^[0-9a-f]{64}$/u.test(program.hash)) throw new Error(`PROGRAM_HASH_INVALID: ${program.hash}`)
     this.#programs.set(program.hash, program)
   }
 
@@ -686,9 +698,8 @@ export class DomainFoldEngine {
     this.#results.delete(topic)
     this.#left.clear()
     if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
-    this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
-    this.#state.set(topic, initialState instanceof TopicPage ? initialState : structuredClone(initialState))
+    this.#state.set(topic, begun(initialState))
   }
 
   /** A root template owns exactly one level. A child cannot become a
@@ -709,9 +720,8 @@ export class DomainFoldEngine {
   rebind(topic: string, programHash: string, initialState: unknown = {}): void {
     if (this.#bindings.get(topic) !== programHash) this.#left.clear()
     if (!this.topics.has(topic)) (this.topics as Set<string>).add(topic)
-    this.#commitment.topic(topic)
     this.#bindings.set(topic, programHash)
-    if (!this.#state.has(topic)) this.#state.set(topic, structuredClone(initialState))
+    if (!this.#state.has(topic)) this.#state.set(topic, begun(initialState))
   }
 
   /** Install a verified on-log migration atomically. */
@@ -754,11 +764,11 @@ export class DomainFoldEngine {
   /** A change token for subscribers. Comparing it never reads the page. */
   topicIdentity(topic: string): unknown { return this.#state.raw(topic) }
 
+  /** Load the states and results of these topics, as far as they are in storage. */
   async hydrateTopics(names: Iterable<string> = this.topics): Promise<void> {
     const pending = new Set<TopicPage>()
     for (const name of names) {
-      const value = this.#state.raw(name)
-      if (value instanceof TopicPage && !value.resident) pending.add(value)
+      for (const value of [this.#state.raw(name), this.#results.get(name)]) if (value instanceof TopicPage && !value.resident) pending.add(value)
     }
     await Promise.all([...pending].map(page => page.hydrate()))
   }
@@ -772,13 +782,6 @@ export class DomainFoldEngine {
     return this.#lastOps.get(topic) ?? null
   }
 
-  /** Cryptographic commitment digest of `topic`'s binding, state, and last op (`null` if unknown). */
-  getTopicStateRoot(topic: string): string | null {
-    if (!this.topics.has(topic)) return null
-    this.computeStateRoot()
-    return this.#commitment.topicHash(topic)
-  }
-
   /**
    * The topic and author heads, live (shared maps: callers must not change them, and copy them to
    * keep a point in time). Facts change them only when a fact commits.
@@ -787,21 +790,25 @@ export class DomainFoldEngine {
     return this.#heads
   }
 
+  /** What came of a part. Its result is only with it while the topic keeps it, and is loaded (`hydrateTopics`). */
   getOutcome(factId: string, partIndex: number): CommandOutcomeRecord | undefined {
     let outcome: CommandOutcomeRecord | undefined
     for (let engine: DomainFoldEngine | null = this; engine !== null && outcome === undefined; engine = engine.#under) outcome = engine.#outcomes.get(`${factId}:${partIndex}`)
-    const kept = outcome === undefined ? undefined : this.#results.get(outcome.topic)?.findLast(r => r.factId === factId)
+    const results = outcome === undefined ? undefined : this.#results.get(outcome.topic)
+    const kept = results === undefined || (results instanceof TopicPage && !results.resident) ? undefined : residentValue(results).kept.findLast(r => r.factId === factId)
     return kept === undefined ? outcome : { ...outcome!, result: kept.result }
   }
 
   /** The newest results of `topic`'s commands, oldest first (shared values: callers must not change them). */
   getTopicResults(topic: string): readonly WriteResult[] {
-    return this.#results.get(topic) ?? []
+    const results = this.#results.get(topic)
+    return results === undefined ? [] : residentValue(results).kept
   }
 
-  /** Every topic's results (`getTopicResults`), by name. */
-  topicResults(): ReadonlyMap<string, readonly WriteResult[]> {
-    return new Map(this.#results)
+  /** `getTopicResults` of every topic, as they are now. */
+  topicResults(): (topic: string) => readonly WriteResult[] {
+    const results = new Map(this.#results)
+    return topic => { const held = results.get(topic); return held === undefined ? [] : residentValue(held).kept }
   }
 
   listOutcomes(): readonly CommandOutcomeRecord[] {
@@ -810,20 +817,36 @@ export class DomainFoldEngine {
 
   /**
    * The domain's settled state as data: each topic's binding, state and results.
-   * A checkpoint carries it (`importState` puts it into a fresh engine); outcomes of
-   * the facts before it are history, not state, and stay out.
+   * `importState` puts it into a fresh engine. Outcomes of the facts before it are history, not state, and stay out.
    */
-  exportState(localPages = false): DomainFoldState {
+  exportState(): DomainFoldState {
     const topics: Array<readonly [string, string | null, unknown]> = []
-    for (const topic of [...this.topics].sort()) topics.push([topic, this.#bindings.get(topic) ?? null, (localPages ? this.#state.raw(topic) : this.#state.get(topic)) ?? null])
+    for (const topic of [...this.topics].sort()) topics.push([topic, this.#bindings.get(topic) ?? null, this.#state.get(topic) ?? null])
     const byKey = ([a]: readonly [string, string], [b]: readonly [string, string]) => (a < b ? -1 : a > b ? 1 : 0)
     return {
       topics,
       lastOps: [...this.#lastOps].sort(byKey),
       authorLastOps: this.#authorHeadEntries(),
       ...(this.#imported.size > 0 ? { imported: [...this.#imported].sort() } : {}),
-      ...(this.#results.size > 0 ? { results: [...this.#results].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)) } : {}),
+      ...(this.#results.size > 0 ? { results: [...this.#results].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([topic, results]) => [topic, residentValue(results)] as const) } : {}),
     }
+  }
+
+  /** The same as rows, for the tree that gives its root: a copy that later facts do not change. */
+  rows(): DomainRows {
+    return { topics: this.#state.snapshot(), programs: new Map(this.#bindings), writes: new Map(this.#lastOps), results: new Map(this.#results), authors: new Map(this.#authorLastOps), imported: new Set(this.#imported) }
+  }
+
+  /** Go on from `rows` (its programs must be registered by the caller). */
+  start(rows: DomainRows): void {
+    this.#clear()
+    this.#state = rows.topics.snapshot()
+    for (const topic of rows.topics.keys()) (this.topics as Set<string>).add(topic)
+    for (const [topic, hash] of rows.programs) this.#bindings.set(topic, hash)
+    for (const [topic, id] of rows.writes) this.#lastOps.set(topic, id)
+    for (const [topic, results] of rows.results) this.#results.set(topic, results)
+    for (const [author, head] of rows.authors) this.#authorLastOps.set(author, head)
+    for (const id of rows.imported) this.#imported.add(id)
   }
 
   /** Whether this fold took family fact `factId` as an import (`DomainFoldState.imported`). */
@@ -846,18 +869,18 @@ export class DomainFoldEngine {
     for (const r of history.outcomes) this.#outcomes.set(`${r.factId}:${r.partIndex}`, r)
   }
 
-  /** Put an exported state into this engine (its programs must be registered by the caller). */
-  importState(state: DomainFoldState): void {
+  #clear(): void {
     this.#left.clear()
     this.#state = new TopicState()
-    this.#commitment = new FoldCommitment()
     this.#outcomes.clear()
     this.#under = null
-    this.#lastOps.clear()
-    this.#authorLastOps.clear()
-    this.#imported.clear()
-    this.#results.clear()
-    for (const [topic, results] of state.results ?? []) if (results.length > 0) this.#results.set(topic, [...results])
+    for (const held of [this.#lastOps, this.#authorLastOps, this.#imported, this.#results]) held.clear()
+  }
+
+  /** Put an exported state into this engine (its programs must be registered by the caller). */
+  importState(state: DomainFoldState): void {
+    this.#clear()
+    for (const [topic, results] of state.results ?? []) this.#results.set(topic, results)
     for (const id of state.imported ?? []) {
       if (!HEX64.test(id)) throw new Error('FOLD_STATE_INVALID: imported lists fact ids')
       this.#imported.add(id)
@@ -872,15 +895,8 @@ export class DomainFoldEngine {
       // A topic nothing was bound to has no state yet: its first binding brings the initial one
       if (binding === null && value === null) continue
       if (binding !== null) this.#bindings.set(topic, binding)
-      this.#state.set(topic, value instanceof TopicPage ? value : structuredClone(value))
+      this.#state.set(topic, structuredClone(value))
     }
-  }
-
-  computeStateRoot(): string {
-    return this.#commitment.root(this.topics, topic => [
-      this.#bindings.get(topic) ?? '', topicDigest(this.#state.raw(topic) ?? null), this.#lastOps.get(topic) ?? null,
-      ...(this.#results.has(topic) ? [resultsDigest(this.#results.get(topic)!)] : []),
-    ], this.#authorLastOps, this.#imported)
   }
 
   /**
@@ -1268,6 +1284,8 @@ export class DomainFoldEngine {
             const result = keptOutput(prog, res.result, topic)
             res = { ...res, result }
             if (resultBytes(result, topic) > RESULT_MAX_BYTES) throw new ProgramRejectedError('RESULT_TOO_LARGE', topic)
+            // Those before it are there when this fact commits
+            if (keep > 0) this.getTopicResults(topic)
             if (keep > 0) stagedResults.push({ topic, keep, record: { factId, operationId: rctx.commandId, authorHex: rctx.authorHex, timeMs: rctx.effectiveTimeMs, result } })
           }
           this.#keeps.set(`${prog.hash}\0${command}`, res.keep === true)
@@ -1434,7 +1452,7 @@ export class DomainFoldEngine {
               const versionOf = (key: string) => this.#versions.get(key) ?? null
               for (const t of stagedDynamicTopics.size ? [...this.topics, ...stagedDynamicTopics] : this.topics) {
                 const raw = stagedState.has(t) ? stagedState.get(t) : this.#state.raw(t)
-                if (!noted) registerTopicMirror(out, t, raw)
+                registerTopicMirror(out, t, noted ? READ_WHEN_ASKED : raw)
                 // Capture the immutable version now. Copy it once, only when
                 // accessed. Enumeration for serialization reads every value.
                 const version = versionOf(t)
@@ -1442,7 +1460,7 @@ export class DomainFoldEngine {
                   note(t)
                   // Another write of it since: this value and what it reads next are of two states
                   if (noted && versionOf(t) !== version) run.reads.set(t, TORN)
-                  const copy = cloneTopicState(raw instanceof TopicPage ? raw.read() : raw)
+                  const copy = cloneTopicState(residentValue(raw))
                   Object.defineProperty(out, t, { value: copy, enumerable: true, configurable: true, writable: true })
                   return copy
                 } })
@@ -1458,11 +1476,6 @@ export class DomainFoldEngine {
               if (this.topics.has(targetTopic) || stagedDynamicTopics.has(targetTopic)) return cloneTopicState(getStagedState(targetTopic))
               // Domain isolation (§3.3, §3.4): a domain reads only its own topics
               throw new FlowRuleViolationError(`Domain ${this.domain} cannot read topic ${targetTopic}`)
-            },
-            // Local views hold what this device registered: a durable fold reading them would give
-            // each replica its own state. Only ephemeral topics and queries may read them.
-            importLocalView: () => {
-              throw new ProgramRejectedError('LOCAL_VIEW_IN_DURABLE_REDUCE', 'ctx.importLocalView is for ephemeral topics only')
             },
           }
 
@@ -1531,8 +1544,9 @@ export class DomainFoldEngine {
                   throw new ProgramRejectedError(`UNAUTHORIZED_WRITE:${target}`)
                 }
                 const targetSince = stagedBindings.has(target) ? undefined : this.#boundSince.get(target)
-                if (targetSince !== undefined && effectiveTimeMs < targetSince) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
                 const targetHash = getStagedBinding(target)
+                // The log binds it later or not at all: a part may name any topic, so that is a refusal
+                if (targetSince !== undefined ? effectiveTimeMs < targetSince : targetHash === undefined) throw new ProgramRejectedError(`TOPIC_UNBOUND_AT_TIME:${target}`)
                 const targetProg = targetHash ? this.#programs.get(targetHash) : undefined
                 if (!targetProg) throw new FoldInterruptedError({ reason: 'host-fault', detail: `TOPIC_PROGRAM_MISSING:${target}@${targetHash ?? 'unbound'}` })
                 // A refusal reads the target too
@@ -1570,10 +1584,12 @@ export class DomainFoldEngine {
                   ...(targetAccount !== undefined ? { account: targetAccount } : {}),
                   readTopic: topic => ctx.readTopic(topic),
                   beforeWork,
-                  importLocalView: (d, v, k) => ctx.importLocalView(d, v, k),
                 }
                 meter.charge('jsTicks', 5)
-                const { res: applied, next: appliedState, commit: commitApplied } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx)
+                const { res: applied, next: appliedState, commit: commitApplied } = await reduceStaged(targetProg, target, before, 'applyFrom', applyInput, applyCtx).catch((error: unknown) => {
+                  // The part's outcome is all its author sees of it: it says which topic refused
+                  throw error instanceof ProgramRejectedError ? new ProgramRejectedError(error.message, `topic ${target}`) : error
+                })
                 // An apply is final: it neither yields nor applies further
                 if (applied.continuation !== undefined || (applied.applies?.length ?? 0) > 0) throw new ProgramRejectedError('APPLY_NOT_FINAL', target)
                 if (targetProg.verify && !(await targetProg.verify(cloneTopicState(before), appliedState, applyCtx))) {
@@ -1631,20 +1647,19 @@ export class DomainFoldEngine {
             // Commit all staged dynamic topics, topic states and bindings atomically
             for (const t of stagedDynamicTopics) (into.topics as Set<string>).add(t)
             for (const [t, nextVal] of stagedState) into.#state.set(t, nextVal)
-            for (const { topic, keep, record } of stagedResults) into.#results.set(topic, [...into.getTopicResults(topic), record].slice(-keep))
-            for (const [t, nextHash] of stagedBindings) into.#bindings.set(t, nextHash)
-            for (const t of written) {
-              into.#lastOps.set(t, factId)
-              into.#commitment.topic(t)
+            for (const { topic, keep, record } of stagedResults) {
+              const before = into.#results.get(topic), { first, kept } = before === undefined ? { first: 0, kept: [] } : residentValue(before)
+              const all = [...kept, record], gone = Math.max(0, all.length - keep)
+              into.#results.set(topic, { first: first + gone, kept: all.slice(gone) })
             }
+            for (const [t, nextHash] of stagedBindings) into.#bindings.set(t, nextHash)
+            for (const t of written) into.#lastOps.set(t, factId)
             for (const k of run.writes) into.#versions.set(k, run)
             if (written.length > 0) {
               into.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
-              into.#commitment.author(authorPrincipalIdHex)
             }
             if (importedId !== null) {
               into.#imported.add(importedId)
-              into.#commitment.imported(importedId)
             }
           }
         }
@@ -1708,7 +1723,6 @@ export class DomainFoldEngine {
     for (const [topic, hash] of this.#bindings) copy.#bindings.set(topic, hash)
     for (const [topic, ms] of this.#boundSince) copy.#boundSince.set(topic, ms)
     copy.#state = this.#state.snapshot()
-    copy.#commitment = this.#commitment.clone()
     copy.#under = this
     copy.#missing = this.#missing
     copy.#keeps = this.#keeps

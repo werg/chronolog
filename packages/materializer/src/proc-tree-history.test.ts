@@ -25,7 +25,7 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
     const opId = time.toString(16).padStart(64, '0')
     const out = await sandbox.invoke({
       imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'chronolog/proc-tree', exportName: 'default',
-      method: 'reduce', state, logId: LOG, publicOnly: false, executionState: null, topics: {}, cas, casPartition: 'public',
+      method: 'reduce', state, logId: LOG, topics: {}, cas, casPartition: 'public',
       config: { derive: { descriptors: [ROOT(500)] }, ...(capabilities === undefined ? {} : { capabilities }) },
       tx: { logId: LOG, author, authorTimestampMs: time, opId, operationId: opId, ...(guest !== undefined ? { guest } : {}) },
       authorityGrants: { ['a'.repeat(64)]: ['administrator', 'writer'], ['b'.repeat(64)]: ['writer'], ['c'.repeat(64)]: ['writer'] },
@@ -36,9 +36,9 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
           request = asked
           const extra = once
           once = {}
-          return { output: { ...extra, status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
+          return { output: { status: 'suspended', checkpointRoot: ROOT(time), memoryRoot: ROOT(time + 100),
             commands, cumulativeFuelUsed: String(fuel?.cumulative ?? time), quantumFuelUsed: fuel?.quantum ?? 1, frame: { n: time },
-            ...(stdoutFn ? { stdout: stdoutFn(time) } : {}), waitReason: 'quantum' } }
+            ...(stdoutFn ? { stdout: stdoutFn(time) } : {}), waitReason: 'quantum', ...extra } }
         },
         resolve: () => Promise.reject(new Error('unexpected pending derivation')),
       },
@@ -59,6 +59,33 @@ async function harness(context: { onTestFinished(fn: () => void): void }, capabi
 }
 
 describe('chronolog/proc-tree checkpoint history and staged writes', () => {
+  it('stages what a step sends with that step, and tells the first step of a fork that it is one', async context => {
+    const { run, state, next, request } = await harness(context, { topicWrites: ['db'] })
+    const writes = { db: [{ command: 'exec', arguments: { statements: [] } }] }
+    const staged = () => (state() as unknown as { staged?: { topics: JsonValue } }).staged?.topics
+    const forked = () => (request()!.inputs.quantum as { forked?: boolean }).forked
+    const forks = () => (request()!.inputs.quantum as { forks?: object }).forks
+    next({ writes })
+    expect(await run('spawn', { pid: 'a' })).toMatchObject({ ok: true })
+    expect(staged()).toEqual(writes)
+    // The nearest refusal: a topic it may not write to
+    next({ writes: { other: writes.db } })
+    expect(await run('step', { pid: 'a' })).toMatchObject({ code: 'proc:topic_denied' })
+    expect(await run('fork', { pid: 'a', childPid: 'b' })).toMatchObject({ ok: true })
+    for (const [pid, expected, its] of [['b', true], ['b', undefined], ['a', undefined, { here: true }], ['a', undefined]] as const) {
+      expect(await run('step', { pid })).toMatchObject({ ok: true })
+      expect(forked()).toBe(expected)
+      expect(forks()).toEqual(its)
+    }
+    // A step given up is still to come
+    expect(await run('fork', { pid: 'a', childPid: 'c' })).toMatchObject({ ok: true })
+    next({ rewound: true, waitReason: 'pipe', checkpointRoot: (state().procs.a as unknown as { checkpointRoot: string }).checkpointRoot })
+    for (const expected of [true, true, undefined]) {
+      expect(await run('deliver', { pid: 'c', kind: 'message', data: 'go', step: true })).toMatchObject({ ok: true })
+      expect(forked()).toBe(expected)
+    }
+  })
+
   it('forks the recorded checkpoint in constant space and spawns from roots without running a quantum', async context => {
     const { run, proc, executions } = await harness(context)
     expect(await run('spawn', { pid: 'parent' })).toMatchObject({ ok: true })

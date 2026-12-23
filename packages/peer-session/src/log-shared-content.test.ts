@@ -4,6 +4,7 @@ import { clearPureWasiProcV3Memo, putWasiImage, putWasiProcV3Descriptor, WASI_PR
 import { casRef, ContentAddressedStore, MemoryBytesStore, putTreeDag, type BytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { CONTENT_PROBE_MIN_NODES, contentToPublish } from './log-content-probe.js'
+import { LOG_SERVICE_HOLDS_CONTENT_HASHES } from './log-session-wire-limits.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import {
   LogService,
@@ -241,6 +242,18 @@ describe('an image every page of a host shares', () => {
     expect(held2).toEqual(new Set([img.nano]))
     expect(sent2.length).toBe(leaves.length + 3)
     expect(new Set(sent2)).toEqual(new Set([wide, mid, deep, ...leaves]))
+  })
+
+  it('asks about everything it lacks, however much that is, in requests the host takes', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // A state that was opened: this device holds the top and one part it changed, and none of the others
+    const elsewhere = Array.from({ length: 2 * LOG_SERVICE_HOLDS_CONTENT_HASHES + 10 }, (_, i) => i.toString(16).padStart(64, '0'))
+    const changed = await cas.put(utf8('changed'), [], 'public'), top = await cas.put(utf8('top'), [...elsewhere, changed], 'public')
+    const asked: string[][] = []
+    const sent = await contentToPublish(cas, [top], new Set(), async hashes => { asked.push([...hashes]); return hashes.filter(hash => elsewhere.includes(hash)) })
+    expect(new Set(sent)).toEqual(new Set([top, changed]))
+    expect(Math.max(...asked.map(hashes => hashes.length))).toBeLessThanOrEqual(LOG_SERVICE_HOLDS_CONTENT_HASHES)
+    expect(new Set(asked.flat()).size).toBe(asked.flat().length)
   })
 })
 
@@ -600,8 +613,7 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   const { composeSharedContentSources, parentLogSharedContentSource } = await import('./log-service.js')
   const shared = await sharedImage()
   const parentStore = new MemoryBytesStore()
-  const parentCas = new MemoryBytesStore()
-  const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore, casStore: parentCas })
+  const parentHost = new LogService({ identity: createLogIdentity(), store: parentStore })
   const owner = createLogIdentity()
   const parentGenesis = await page(parentHost, owner)
   const writer = await device(parentHost, parentGenesis, owner, traffic())
@@ -611,12 +623,11 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
 
   const childSource = composeSharedContentSources([
     shared.source,
-    parentLogSharedContentSource({ logId: parentGenesis.logId, casStore: parentCas }),
+    parentLogSharedContentSource({ logId: parentGenesis.logId, store: parentStore }),
   ])
   const childHost = new LogService({
     identity: createLogIdentity(),
     store: new MemoryBytesStore(),
-    casStore: new MemoryBytesStore(),
     sharedContent: childSource,
   })
   const childGenesis = await page(childHost, owner)
@@ -642,18 +653,14 @@ it('composeSharedContentSources + parentLogSharedContentSource exposes a public 
   })).resolves.toMatchObject({ ok: true })
 })
 
-it('holdsContent checks sharedContent before casStore to avoid per-key R2 miss I/O', async () => {
+it('holdsContent checks sharedContent before the log\'s own store to avoid per-key R2 miss I/O', async () => {
   const shared = await sharedImage()
   const { img } = shared
   const casReads: string[] = []
-  const baseCas = new MemoryBytesStore()
-  const spyCas: BytesStore = {
-    get: async k => { casReads.push(k); return baseCas.get(k) },
-    getMany: async ks => { casReads.push(...ks); return Promise.all(ks.map(k => baseCas.get(k))) },
-    put: (k, v) => baseCas.put(k, v),
-    delete: k => baseCas.delete(k),
-  }
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), casStore: spyCas, sharedContent: shared.source })
+  const store: BytesStore = new MemoryBytesStore(), get = store.get.bind(store)
+  store.get = async k => { casReads.push(k); return get(k) }
+  store.getMany = async ks => { casReads.push(...ks); return Promise.all(ks.map(k => get(k))) }
+  const host = new LogService({ identity: createLogIdentity(), store, sharedContent: shared.source })
   const owner = createLogIdentity()
   const genesis = await page(host, owner)
   casReads.length = 0

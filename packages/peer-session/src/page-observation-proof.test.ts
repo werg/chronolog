@@ -95,7 +95,7 @@ describe('page-fact proofs', () => {
     const wasm = await verifierWasm()
     // Reopen the fixture's page (its test-only keys): same genesis, same log id, a fresh service store
     const service = new LogService({ identity: createLogIdentity({ signingSeed: hexToBytes(source.seeds.service) }), store: new MemoryBytesStore() })
-    await service.openLog({ genesis: source.genesis, facts: [] })
+    await service.openLog({ genesis: source.genesis })
     const ownerIdentity = createLogIdentity({ signingSeed: hexToBytes(source.seeds.owner) })
     const open = async (genesis: DomainLogGenesis, identity = createLogIdentity()) => {
       const app = await LogApplicationSession.open({ genesis, identity, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })

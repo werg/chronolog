@@ -5,6 +5,7 @@ import {
 } from '@chronolog/materializer'
 import { createLog, createLogIdentity, LogService, LogSession, notaryPolicy } from '@chronolog/peer-session'
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
+import { rowsIn } from '../../peer-session/src/checkpoint-state-fixture.js'
 
 /** The settlement window; the test moves the service's clock past it by hand. */
 const SLACK_MS = 1_000
@@ -73,7 +74,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     expect(reader.derivationEvidence).toMatchObject([{ kind: 'overturn' }])
     if (gate === 'checkpoint') {
       const cp = await reader.exportCheckpoint('d')
-      expect(cp?.header.state.topics.find(([name]) => name === 'calc')?.[2]).toEqual([1, 2])
+      expect((await rowsIn(cp!)).topics.get('calc')).toEqual([1, 2])
     }
     expect(await read()).toMatchObject({ kind: 'final', value: [1, 2] })
     expect(attempts).toBe(3)

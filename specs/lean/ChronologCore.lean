@@ -813,15 +813,12 @@ theorem append_only_prefix_preserved {Op : Type} (committed batch : List Op) (i 
     (committed ++ batch)[i]? = committed[i]? := by
   exact List.getElem?_append_left hLt
 
-/-! ## 12. Redesign Phase 1: Flow-Rule Non-Interference, Recovery Fences & Committed Dependency Cuts
+/-! ## 12. Flow-Rule Non-Interference & Committed Dependency Cuts
 
 1. **Zero-key flow-rule non-interference**: a participant holding zero keys evaluates strictly
    `projectPublicOnly`, which equals `projectPartition .pub` and is invariant under arbitrary
    insertions or batches of labelled (encrypted) facts.
-2. **Monotonic recovery fence irreversibility**: once `recoveryFence` advances to at least
-   `revokeHeight`, no finite chain of legal transitions can accept a takeover anchored at
-   `anchor < revokeHeight`.
-3. **Committed dependency cut preservation**: appending newer source dependency activations
+2. **Committed dependency cut preservation**: appending newer source dependency activations
    governs future settlements without ever mutating the committed dependency lookup for any
    earlier settled height.
 -/
@@ -885,48 +882,6 @@ theorem zero_key_fold_noninterference {S : Type} (step : S → PartitionedOp →
     foldOps step init (projectPublicOnly (prefixOps ++ mkLabelledOps labelled ++ suffixOps)) =
       foldOps step init (projectPublicOnly (prefixOps ++ suffixOps)) := by
   rw [zero_key_flow_noninterference_batch]
-
-structure RecoveryFenceState where
-  fence : Nat
-  deriving DecidableEq, Repr
-
-def recoveryTakeoverAllowed (s : RecoveryFenceState) (anchor : Nat) : Prop :=
-  s.fence ≤ anchor
-
-inductive RecoveryFenceStep : RecoveryFenceState → RecoveryFenceState → Prop where
-  | advance (before : RecoveryFenceState) (nextFence : Nat) (hMono : before.fence ≤ nextFence) :
-      RecoveryFenceStep before ⟨nextFence⟩
-  | noop (s : RecoveryFenceState) :
-      RecoveryFenceStep s s
-
-inductive RecoveryFenceChain : RecoveryFenceState → RecoveryFenceState → Prop where
-  | refl (s : RecoveryFenceState) : RecoveryFenceChain s s
-  | step {a b c : RecoveryFenceState} :
-      RecoveryFenceStep a b → RecoveryFenceChain b c → RecoveryFenceChain a c
-
-theorem recovery_fence_step_monotone {before after : RecoveryFenceState}
-    (hStep : RecoveryFenceStep before after) : before.fence ≤ after.fence := by
-  cases hStep with
-  | advance _ hMono => exact hMono
-  | noop => exact Nat.le_refl _
-
-theorem recovery_fence_chain_monotone {before after : RecoveryFenceState}
-    (hChain : RecoveryFenceChain before after) : before.fence ≤ after.fence := by
-  induction hChain with
-  | refl => exact Nat.le_refl _
-  | step hStep _ ih => exact Nat.le_trans (recovery_fence_step_monotone hStep) ih
-
-theorem revoked_standby_takeover_permanently_rejected
-    {before after : RecoveryFenceState} {revokeHeight anchor : Nat}
-    (hFenced : revokeHeight ≤ before.fence)
-    (hChain : RecoveryFenceChain before after)
-    (hBackdated : anchor < revokeHeight) :
-    ¬ recoveryTakeoverAllowed after anchor := by
-  intro hAllowed
-  have hMono : before.fence ≤ after.fence := recovery_fence_chain_monotone hChain
-  have hGe : revokeHeight ≤ after.fence := Nat.le_trans hFenced hMono
-  have hAnchorGe : revokeHeight ≤ anchor := Nat.le_trans hGe hAllowed
-  exact Nat.not_lt.mpr hAnchorGe hBackdated
 
 structure DependencyCutState (Cut : Type) where
   activeCut : Cut

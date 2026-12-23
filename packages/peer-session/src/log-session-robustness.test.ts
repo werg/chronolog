@@ -24,13 +24,13 @@ import { PAGE } from '@chronolog/authority'
 import { deviceSubjectOf, signHostRequest } from './datalog-authority.js'
 
 const notes: DomainProgram = {
-  hash: 'n'.repeat(64),
+  hash: '6e'.repeat(32),
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
 }
 
 /** The same program, but yielding inside every reduce: concurrent rebuilds interleave on it. */
 const slowNotes: DomainProgram = {
-  hash: 's'.repeat(64),
+  hash: '73'.repeat(32),
   reduce: async (state, _command, input) => {
     await new Promise(resolve => setTimeout(resolve, 1))
     return { state: [...(Array.isArray(state) ? state : []), input] }
@@ -192,14 +192,14 @@ describe('log session robustness', () => {
     await tab.bootFromHost()
     await sibling.bootFromHost()
     // Looked up before the write exists: nothing, and nothing kept that hides it later
-    expect(sibling.ownFactOfCommand('op-sibling-1')).toBeNull()
+    expect(await sibling.ownFactOfCommand('op-sibling-1')).toBeNull()
     const { factId } = await tab.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'tab' }, commandId: 'op-sibling-1' })
-    expect(tab.ownFactOfCommand('op-sibling-1')?.factId).toBe(factId)
+    expect((await tab.ownFactOfCommand('op-sibling-1'))?.factId).toBe(factId)
     await tab.flush()
     await sibling.syncFromStore()
-    expect(sibling.ownFactOfCommand('op-sibling-1')).toMatchObject({ domain: 'team', factId })
+    expect(await sibling.ownFactOfCommand('op-sibling-1')).toMatchObject({ domain: 'team', factId })
     // Nearest other: another command id is not this write
-    expect(sibling.ownFactOfCommand('op-sibling-2')).toBeNull()
+    expect(await sibling.ownFactOfCommand('op-sibling-2')).toBeNull()
     await Promise.all([tab.close(), sibling.close()])
   })
 
@@ -296,13 +296,11 @@ describe('log session robustness', () => {
     expect(texts(reader)).toEqual(['n0', 'n1', 'n2'])
     await reader.flush()
     // A stored fact misfiled under another id (one signature byte changed): its record no longer hashes to its key
-    const prefix = `ls/${genesis.logId}/f/team/`
-    let filed: string | undefined
-    for await (const e of store.iteratePrefix(prefix)) { filed = e.key; break }
-    const record = decodeKernelCbor((await store.get(filed!))!) as Uint8Array
+    const filed = (await store.keys()).find(key => key.startsWith(`le/${genesis.logId}/team/`) && key.includes('/f/'))!
+    const record = decodeKernelCbor((await store.get(filed))!) as Uint8Array
     const fact = decodeSignedFact(record)
     const signature = fact.signature.slice(); signature[9]! ^= 1
-    await store.put(`${prefix}${'0'.repeat(64)}`, encodeKernelCbor(encodeSignedFact({ ...fact, signature })))
+    await store.put(`${filed.slice(0, -64)}${'0'.repeat(64)}`, encodeKernelCbor(encodeSignedFact({ ...fact, signature })))
     clearMLDSA65Memo()
     const before = perfCounters()
     const reopened = await LogSession.open({
@@ -360,7 +358,7 @@ describe('log session robustness', () => {
     const owner = createLogIdentity()
     const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: Date.now() - 10_000, finality: 'none', domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'] }] })
     let reduces = 0
-    const counted: DomainProgram = { hash: 'c'.repeat(64), reduce: (state, command, input, read) => { reduces += 1; return slowNotes.reduce(state, command, input, read) } }
+    const counted: DomainProgram = { hash: '63'.repeat(32), reduce: (state, command, input, read) => { reduces += 1; return slowNotes.reduce(state, command, input, read) } }
     const open = (store: MemoryBytesStore) => LogSession.open({
       logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [counted], store,
       initialBindings: [{ domain: 'notes', topic: 'list', programHash: counted.hash, initialState: [] }],
@@ -396,7 +394,7 @@ describe('log session robustness', () => {
     const reached = new Promise<void>(resolve => { entered = resolve })
     const gate = new Promise<void>(resolve => { release = resolve })
     const gated: DomainProgram = {
-      hash: 'g'.repeat(64),
+      hash: '67'.repeat(32),
       reduce: async (state, _command, input) => {
         reduces += 1
         if (armed && input === 3) { entered(); await gate }

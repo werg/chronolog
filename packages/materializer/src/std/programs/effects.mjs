@@ -24,7 +24,7 @@ export const effects = defineReducer({
         /** @type {any} */
         const config = normalizeEffectProgram(ctx.config);
         if (!ctx.can(config.capability)) ctx.reject('effect_capability_required', config.capability);
-        if (tx.logId !== ctx.logId || tx.importedFrom || tx.historyInclusion) ctx.reject('effect_original_required');
+        if (tx.logId !== ctx.logId) ctx.reject('effect_original_required');
         if (!config.destinations.includes(input.destination)) ctx.reject('effect_destination_denied');
         return withDb(state, db => {
           const previous = readRelease(db, input.effectId);

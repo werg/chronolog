@@ -384,8 +384,11 @@ describe.each(['bft-qc', 'crash-quorum'] as const)('the key a private %s domain 
     expect(new Set(keys())).toEqual(new Set([1]))
     // To a quorum
     sessions[quorum - 1]!.setGroupKey(group, 2, key(2))
+    // By itself: a leader who lacks it goes on under the old one, and it may lead
+    mesh.cut(last)
     for (let i = 0; i < 8 && keys().at(-1) !== 2; i++) { clock.t += 600_000; await stir(); await settle() }
     expect(keys().at(-1)).toBe(2)
+    for (const s of sessions.slice(0, -1)) mesh.link(s, last)
     // The last one has no part in it: it can't read what is written now, and says so
     await write(sessions[0]!, 'pay', 'two')
     await settle()

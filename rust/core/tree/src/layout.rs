@@ -64,13 +64,31 @@ pub fn empties(levels: u32) -> Vec<Digest> {
 }
 
 /// The root of a list of digests.
-pub fn list_root(mut row: Vec<Digest>) -> Digest {
-    let mut empty = EMPTY;
+pub fn list_root(row: Vec<Digest>) -> Digest {
+    folded(row, EMPTY)
+}
+/// The root over parts of a list, where one that is not there is `empty`.
+fn folded(mut row: Vec<Digest>, mut empty: Digest) -> Digest {
     while row.len() > 1 {
         row = hash::level(&keys::LIST_INNER, &row, &empty);
         empty = hash::pair(&keys::LIST_INNER, &empty, &empty);
     }
     row.first().copied().unwrap_or(EMPTY)
+}
+/// So many pieces of a long text stand in one row: a part of the list of them, seven levels above its items.
+pub const ROW: usize = 128;
+const ROW_LEVELS: u32 = ROW.trailing_zeros();
+/// The digest of a row, of at least one piece.
+pub fn row(pieces: &[Digest]) -> Digest {
+    let (mut row, empties) = (pieces.to_vec(), empties(ROW_LEVELS));
+    for empty in &empties[..ROW_LEVELS as usize] {
+        row = hash::level(&keys::LIST_INNER, &row, empty);
+    }
+    row[0]
+}
+/// The root of the list that these rows make up.
+pub fn rows_root(rows: Vec<Digest>) -> Digest {
+    folded(rows, empties(ROW_LEVELS)[ROW_LEVELS as usize])
 }
 
 /// One step of a path as bytes: its kind (1 text, 2 bytes, 3 whole number), then UTF-8, the bytes, or eight bytes
@@ -113,7 +131,7 @@ pub fn turn(place: &Digest, depth: usize) -> bool {
 }
 
 /// Where something stands in a map or list, as its keys are made with it: 32 bytes for a member, eight for an item. So the one is never the other.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum At {
     /// The `place` of its key.
     Member(Digest),

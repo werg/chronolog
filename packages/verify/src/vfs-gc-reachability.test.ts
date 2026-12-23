@@ -33,7 +33,7 @@ describe('Layer 3 — chronolog/vfs state is closed under CAS links', () => {
       const batch = cas.beginBatch()
       const result = await sandbox.invoke({
         moduleSpecifier: 'chronolog/vfs', exportName: 'default', method, state, payload, imports, builtins: DEFAULT_RUNTIME_MANIFEST.builtins,
-        config: { allowPublicWrite: true }, logId: LOG, executionState: null, publicOnly: true,
+        config: { allowPublicWrite: true }, logId: LOG,
         tx: { logId: LOG, opId: seq.toString(16).padStart(64, '0'), author: '22'.repeat(32), authorTimestampMs: seq, operationId: seq.toString(16).padStart(64, '0') },
         topics: {}, cas, casPartition: 'public', readOnly: method !== 'reduce', maxFuel: 200_000, maxMemoryBytes: 64 * 1024 * 1024,
       })

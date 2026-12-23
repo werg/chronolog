@@ -2,6 +2,7 @@ import { isDeepStrictEqual } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
 import { ANYONE, PAGE } from '@chronolog/authority'
 import { MemoryBytesStore } from '@chronolog/records'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { LOG_CHANGED_SIGNAL, createLogIdentity, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -54,12 +55,12 @@ describe('the peer mesh of a page log', () => {
     for (const w of writes) expect((await w.finalized()).outcome).toBe('accepted')
     const expected = await query(owner, 'feed')
     expect([...expected].sort()).toEqual(['from two', 'one', 'three', 'two'])
-    const roots = page.apps.map(app => app.session.getEngine('feed').computeStateRoot())
+    const roots = page.apps.map(app => stateRootOf(app.session.getEngine('feed')))
     expect(new Set(roots).size).toBe(1)
     for (let i = 0; i < 5; i++) await page.apps[i]!.close()
     for (let i = 0; i < 5; i++) await page.open(i, false)
     for (const app of page.apps) {
-      expect(app.session.getEngine('feed').computeStateRoot()).toBe(roots[0])
+      expect(stateRootOf(app.session.getEngine('feed'))).toBe(roots[0])
       expect(await query(app, 'feed')).toEqual(expected)
     }
   }, 180_000)

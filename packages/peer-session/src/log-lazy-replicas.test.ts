@@ -12,6 +12,7 @@ import { describe, expect, it, vi, type TestContext } from 'vitest'
 import { notaryPolicy } from './log-anchors.js'
 import { policyFor, sampled, strictest } from './log-session-derivations.js'
 import { FoldInterruptedError } from '@chronolog/kernel'
+import { rowsIn } from './checkpoint-state-fixture.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type VerifySetting } from './log-session.js'
 
 const SLACK_MS = 1_000
@@ -329,7 +330,7 @@ describe('lazy replicas', () => {
 
     // A checkpoint is lazy; a final read (what effects are released from) runs every claimed answer
     const lazy = await device(createLogIdentity(), { policy: TRUST })
-    expect((await lazy.session.exportCheckpoint('d'))?.header.state.topics.find(([t]) => t === 'plain')?.[2]).toEqual(value)
+    expect((await rowsIn((await lazy.session.exportCheckpoint('d'))!)).topics.get('plain')).toEqual(value)
     expect(lazy.runs).toEqual([])
     expect(await lazy.session.queryFinal('d', 'plain', null)).toEqual(expected)
     expect(lazy.runs).toHaveLength(6)

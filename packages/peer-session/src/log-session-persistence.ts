@@ -5,14 +5,14 @@ import type { AnchorChainHead, AnchorStatement } from './log-anchors.js'
 import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { LoadedSessionState, LogSessionStore, StoredCertificate, StoredOutboxItem, StoredQuotaRefusal } from './log-session-store.js'
+import { loadAfter, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
 import { entryFactId } from './log-entries.js'
 import type { LogSession } from './log-session.js'
-import { readableFoldSnapshot, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
+import { readableFoldSnapshot, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 
 export interface LogSessionPersistenceAccess {
   /** Builds this device made, by build key. */
@@ -28,6 +28,13 @@ export interface LogSessionPersistenceAccess {
   readonly foldSnapshots: Map<string, LogFoldSnapshot>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
   /** Take statements from the store into their books without folding (signatures not checked again); returns the domains that took any. */
+  /** Start `domain` from this device's own base (`OwnBase`), which lies on `published`. */
+  startFromOwn(domain: string, base: LogCheckpointBase, record: OwnBase, published: LogCheckpointBase | undefined): void
+  /** The published checkpoint `domain` starts from, whatever own base lies on it. */
+  publishedBase(domain: string): LogCheckpointBase | undefined
+  ownBaseHolds(domain: string): Promise<boolean>
+  /** `LogSession.holdEarlier`. */
+  holdEarlier(domain: string): Promise<void>
   takeStoredAnchors(statements: readonly AnchorStatement[]): Set<string>
   /** Start a domain's chains at its checkpoint's heads, before its statements are read. */
   startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
@@ -118,10 +125,14 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
           }
         }
         session.checkpointBases.set(d, b)
-        session.startChains(d, b.anchorHeads)
-        session.startLane(d, b.sequence)
+        if (!loaded.ownBases.has(d)) { session.startChains(d, b.anchorHeads); session.startLane(d, b.sequence) }
       }
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
+    }
+    for (const [d, own] of loaded.ownBases) {
+      session.startFromOwn(d, own, loaded.foldSnapshots.get(d)!.own!, session.checkpointBases.get(d))
+      session.startChains(d, own.anchorHeads)
+      session.startLane(d, own.sequence)
     }
     // Offered to peers as stored: a peer checks the claim and the bundle itself
     for (const [d, c] of loaded.peerCheckpoints) if (session.domainSpecs.has(d)) session.peerCheckpoints.set(d, c)
@@ -131,10 +142,11 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       if (base !== null && base.format === LOG_CHECKPOINT_FORMAT && base.logId === session.logId && base.domain === domain && base.throughMs === throughMs) session.keepPastCheckpoint(base)
       else session.store?.dropPastCheckpoint(domain, throughMs)
     }
-    session.takeStoredAnchors(loaded.anchors)
-    session.restoreLanes(loaded.certificates, loaded.batches, loaded.voidEntries)
-    for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
-  for (const [domain,facts] of loaded.facts) {
+    const rows = [...loaded.domains.values()]
+    for (const { anchors } of rows) session.takeStoredAnchors(anchors)
+    session.restoreLanes(rows.flatMap(d => d.certificates), new Map([...loaded.domains].map(([d, { batches }]) => [d, batches])), loaded.voidEntries)
+    for (const [domain, { received }] of loaded.domains) await session.ingestEntries(domain, received, 'store')
+  for (const [domain, { facts, origins }] of loaded.domains) {
     const known = session.knownFacts.get(domain)
     if (!known) continue
     for (const [id, fact] of facts) {
@@ -143,7 +155,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
         known.set(id, fact)
         session.ingestClaims(domain, fact)
       }
-      const origin = loaded.origins.get(id)
+      const origin = origins.get(id)
       if (origin !== undefined) session.restoreOwnWrite(domain, id, known.get(id)!, origin)
     }
   }
@@ -166,7 +178,10 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
   }
   session.noteUnsent(loaded.outbox)
   for (const q of loaded.quotaRefusals) if (storedFactIntact(q.factId, q.fact)) session.restoreQuotaRefusal(q)
-  for (const domain of session.domainSpecs.keys()) await session.rebuildDomainEngine(domain)
+  for (const domain of session.domainSpecs.keys()) {
+    if (await session.ownBaseHolds(domain)) await session.rebuildDomainEngine(domain)
+    else await session.holdEarlier(domain)
+  }
 }
 
 /**
@@ -175,7 +190,8 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
  * changed, and notifies change listeners about them.
  */
 export async function syncFromStore(session: LogSessionPersistenceAccess): Promise<readonly string[]> {
-  const loaded = await session.store?.load()
+  // From where this session stands, not from where the sibling would start
+  const loaded = await session.store?.load(domain => { const base = domain === AUTHORITY_DOMAIN ? undefined : session.checkpointBases.get(domain); return base && loadAfter(base) })
   if (loaded === undefined || loaded === null) return []
   for (const k of loaded.groupKeys) {
     const byEpoch = session.groupKeys.get(k.group)
@@ -189,10 +205,10 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   try {
     session.genesis ??= loaded.genesis
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
-    const anchored = session.takeStoredAnchors(loaded.anchors)
+    const rows = [...loaded.domains.values()], anchored = session.takeStoredAnchors(rows.flatMap(d => d.anchors))
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
-    for (const domain of session.restoreLanes(loaded.certificates, new Map(), loaded.voidEntries)) anchored.add(domain)
-    const authority = await session.ingestEntries(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN), 'store')
+    for (const domain of session.restoreLanes(rows.flatMap(d => d.certificates), new Map(), loaded.voidEntries)) anchored.add(domain)
+    const authority = await session.ingestEntries(AUTHORITY_DOMAIN, loaded.domains.get(AUTHORITY_DOMAIN)?.received ?? [], 'store')
     // A sibling's cursors only page the service: take the further one's place (pulling again is
     // harmless). Not past a checkpoint this session does not stand on: that cursor skips the facts
     // the sibling's base holds, so this session would fold the tail alone
@@ -200,7 +216,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       const next = loaded.serviceCursors.get(domain)
       if (!next || session.serviceCursors.has(domain)) return false
       const stored = loaded.checkpointBases.get(domain)
-      if (stored === null || !sameCheckpointBase(stored, session.checkpointBases.get(domain))) return false
+      if (stored === null || !sameCheckpointBase(stored, session.publishedBase(domain))) return false
       session.serviceCursors.set(domain, next.entries)
       session.anchorCursors.set(domain, next.anchors)
       return true
@@ -218,16 +234,16 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     for (const q of loaded.quotaRefusals) if (q.movedTo !== undefined && session.takeMoved(q, loaded)) moved.add(q.domain)
     for (const domain of session.domainSpecs.keys()) {
       const known = session.knownFacts.get(domain)!
-      const received = await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
+      const received = await session.ingestEntries(domain, loaded.domains.get(domain)?.received ?? [], 'store')
       let added = received.added
-      for (const [id,f] of loaded.facts.get(domain) ?? []) {
+      for (const [id,f] of loaded.domains.get(domain)?.facts ?? []) {
         if (known.has(id) || !storedFactIntact(id, f)) continue
         known.set(id,f)
         session.ingestClaims(domain, f)
         added++
       }
       if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain) || disproved.has(domain) || moved.has(domain)) {
-        if (disproved.has(domain)) session.dropFolds(domain)
+        if (disproved.has(domain)) { await session.holdEarlier(domain); session.dropFolds(domain) }
         await session.rebuildDomainEngine(domain)
         changed.push(domain)
       }

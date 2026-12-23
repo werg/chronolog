@@ -17,6 +17,7 @@ import {
   type DomainLogGenesis,
   type LogPrincipalIdentity,
 } from './log-session.js'
+import { stateRootOf } from './domain-tree.js'
 import { LogApplicationSession } from './log-application.js'
 import { createPageSequenceReplayObservation, verifyPageObservation } from './page-observation.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -52,7 +53,6 @@ const copyOf = (parent: DomainLogGenesis) => ({
   parentLogId: parent.logId,
   ...(familyRootOf(parent) !== parent.logId ? { familyRootLogId: familyRootOf(parent) } : {}),
   parentThroughMs: 0,
-  bootstrapDerivationHash: '00'.repeat(32),
   forkMode: 'clean-fork' as const,
 })
 
@@ -654,7 +654,7 @@ describe('the fold applies a family command once, as itself or imported', () => 
     // A replica from a checkpoint of that fold refuses it alike
     const restored = engine()
     restored.importState(e.exportState())
-    expect(restored.computeStateRoot()).toBe(e.computeStateRoot())
+    expect(stateRootOf(restored)).toBe(stateRootOf(e))
     expect(await apply(restored, [importOf(own, 30)])).toEqual([['rejected', `FAMILY_IMPORT_OWN:${ownId}`]])
     expect(posts(restored)).toEqual([[{ text: 'own' }]])
     // A copy's own command, then an import of it into the copy

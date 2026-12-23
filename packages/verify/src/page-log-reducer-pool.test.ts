@@ -275,7 +275,7 @@ describe('reducer pool overhead and workers on demand', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = (await putPackageDag(cas, { name: 'test/counter', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': COUNTER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
     const b = { topic: 'counter', domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0 }
+    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0, sinceMs: 0 }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {
       const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding)
@@ -287,7 +287,7 @@ describe('reducer pool overhead and workers on demand', () => {
         const ctx = {
           label: 'public', domain: 'app', topic: 'counter', settled: true, meter,
           beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
-          authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined, importLocalView: () => undefined,
+          authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
           intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `op${i}`,
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [],
         } as unknown as FoldContext
@@ -345,7 +345,7 @@ describe('reducer pool overhead and workers on demand', () => {
     const sandbox = pool.sandbox({})
     const query = (n: number) => sandbox.invoke({
       imports: { 'app/spin': ref }, builtins: {}, moduleSpecifier: 'app/spin', exportName: 'default', method: 'query', logId: 'aa'.repeat(32),
-      state: null, payload: n, topics: {}, cas, casPartition: 'public', readOnly: true, publicOnly: true, executionState: null,
+      state: null, payload: n, topics: {}, cas, casPartition: 'public', readOnly: true,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 2_000_000_000,
     })
     try {

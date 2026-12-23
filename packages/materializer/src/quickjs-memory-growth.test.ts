@@ -11,7 +11,7 @@ async function setup(source: string): Promise<(over?: Partial<ReducerInvocationI
   return (over = {}) => ({
     imports: { 'app/m': `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'app/m', exportName: 'default', logId: 'ab'.repeat(32),
     method: 'reduce', state: null, payload: null, tx: TX, topics: {}, cas, casPartition: 'private', readOnly: false,
-    executionState: null, publicOnly: false, maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 2_000_000, ...over,
+    maxMemoryBytes: 256 * 1024 * 1024, maxFuel: 2_000_000, ...over,
   })
 }
 

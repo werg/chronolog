@@ -1,6 +1,6 @@
 import { signFact, computeFactId, DomainFoldEngine, FoldInterruptedError, ProgramRejectedError, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type FoldRow, type SignedFact } from '@chronolog/kernel'
 import { principalIdHexSync } from '@chronolog/canonical'
-import { createLogIdentity } from '@chronolog/peer-session'
+import { createLogIdentity, stateRootOf } from '@chronolog/peer-session'
 import { describe, expect, it } from 'vitest'
 
 // docs/PARALLEL_FOLDS.md: however runs overlap, a domain folds as its facts one by one, and what it
@@ -171,7 +171,7 @@ describe('a parallel fold is the fold of its facts one by one', () => {
       for (const row of rowsOf(writes)) serial.push(...await one.fold([row]))
       expect(outcomes).toEqual(serial)
       expect(e.exportState()).toEqual(one.exportState())
-      expect(e.computeStateRoot()).toBe(one.computeStateRoot())
+      expect(stateRootOf(e)).toBe(stateRootOf(one))
       if (most() > 1) overlapped++
       refused += [...expected.outcome.values()].filter(ok => !ok).length
     }

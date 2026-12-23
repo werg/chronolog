@@ -21,8 +21,7 @@ import type { BuiltinRuntime } from '@chronolog/materializer/builtin-runtime'
 import { createBuiltinRuntime, sqliteProvider } from './builtin-providers.js'
 import { PageObservations, PageOutbox } from './log-observations.js'
 import { LogBuiltinHints } from './log-builtin-hints.js'
-import { logSignalDomain } from './log-service-runtime.js'
-import { LogSignals, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
+import { LogSignals, logSignalDomain, type LogPresenceEntry, type LogPresenceMember, type LogSignal, type LogSignalDiagnostics, type LogSignalSendOptions, type LogSignalSiblingsFactory } from './log-signals.js'
 import type { LogSignalBody } from './log-signal-frame.js'
 import { LogPeerMesh, type LogImportCutSource, type LogPeerInfo, type LogPeerLinkConnection, type LogPeersIce, type LogPeersOptions } from './log-peer-mesh.js'
 import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive-options.js'
@@ -42,6 +41,7 @@ import type { ContentProgress } from './log-content-progress.js'
 import { ContentBrokenError, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, type GroupEpochRegister, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister } from './datalog-authority.js'
+import type { FirstQuery } from './log-session-checkpoint-format.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
 import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
 import { openCell, sealCell } from './sealed-cell.js'
@@ -824,13 +824,13 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
-  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'peers', 'presence', 'bootAuthenticated',
+  'genesis', 'identity', 'orderingKey', 'host', 'store', 'signing', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'firstQueries', 'peers', 'presence', 'bootAuthenticated',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
   'policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane',
 ])
-const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'minIntervalMs', 'serviceWaitMs'])
+const CHECKPOINT_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['checkpoints']>>()(['trust', 'publishEvery', 'quietMs', 'minIntervalMs', 'serviceWaitMs'])
 const PEERS_OPTIONS = optionKeys<LogPeersOptions>()([
   'ice', 'createPeerConnection', 'endpoint', 'maxNeighbours', 'maxGroupNeighbours', 'maxLinks', 'dialConcurrency', 'timeoutMs', 'lingerMs', 'retry',
 ])
@@ -858,6 +858,8 @@ export interface OpenLogApplicationOptions {
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
   readonly store: BytesStore
+  /** What `orderingKey` signed (`LogSessionOptions.signing`): give it wherever that key settles a domain's batches alone. */
+  readonly signing?: LogSessionOptions['signing']
   /** Content store (defaults to one over `store`). */
   readonly cas?: ContentAddressedStore
   /**
@@ -909,8 +911,9 @@ export interface OpenLogApplicationOptions {
    * claimed by an owner or admin of the log and fetches only what came after it (`trust:
    * 'admins'`, the default); `'none'` replays every domain from the genesis (Paranoid pages).
    * `publishEvery`: an owner or admin device publishes a checkpoint of a domain once that many
-   * facts settled past the last one (default 256; 0 never), or once many anchor statements did
-   * (`CHECKPOINT_STATEMENTS`). `minIntervalMs` also spaces
+   * facts settled past the last one (default 256; 0 never), once many anchor statements did
+   * (`CHECKPOINT_STATEMENTS`), or once any did and nothing more for `quietMs` (default 15 s), so a small
+   * page has one too. An invitation, and a key sealed to a new device, wait for no quiet. `minIntervalMs` also spaces
    * publications by elapsed time (default 0); a withdrawal does not wait, and neither does a tail
    * of `CHECKPOINT_TAIL_BOUND` times `publishEvery` settled facts, so a busy domain's readers never
    * fold more than that after its last checkpoint, however long the interval. What the interval
@@ -920,7 +923,12 @@ export interface OpenLogApplicationOptions {
    * linked peers for the checkpoints they offer and installs one through the same checks; once the
    * wait is over and its linked peers were asked, it reads the domain from them whatever they offer.
    */
-  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly minIntervalMs?: number; readonly serviceWaitMs?: number }
+  readonly checkpoints?: { readonly trust?: 'admins' | 'none'; readonly publishEvery?: number; readonly quietMs?: number; readonly minIntervalMs?: number; readonly serviceWaitMs?: number }
+  /**
+   * What the page asks right after it opened, in its own words and so the same on every device: a checkpoint this
+   * device publishes brings the parts of the state these queries read before all others. A wrong list costs a new device time and nothing else.
+   */
+  readonly firstQueries?: readonly FirstQuery[]
   /**
    * Run the peer mesh: link online readers directly (WebRTC) and carry facts and signals over the
    * links (`log-peer-mesh.ts`). `ice` is the page's ICE input (an `RTCConfiguration`, or a function
@@ -998,6 +1006,13 @@ export const CHECKPOINT_TAIL_BOUND = 8
 export const CHECKPOINT_STATEMENTS = 64, AUTHORITY_CHECKPOINT_STATEMENTS = 8
 /** Why a checkpoint is owed: `facts` or `statements` past the last; `atOnce`: `minIntervalMs` does not hold it back. */
 interface CheckpointOwed { readonly by: 'facts' | 'statements'; readonly atOnce: boolean }
+/**
+ * How long a domain settles nothing new before what it settled since its last checkpoint is published, however little
+ * (`checkpoints.quietMs`): a new device reads one small checkpoint in place of the entries with their signatures.
+ */
+export const DEFAULT_CHECKPOINT_QUIET_MS = 15_000
+/** Administrators' devices take turns at that, one more quiet time apart, up to this many. */
+const CHECKPOINT_TURNS = 4
 /** How long an empty domain waits for the service's checkpoint before it reads from its linked peers (`checkpoints.serviceWaitMs`). */
 export const DEFAULT_CHECKPOINT_SERVICE_WAIT_MS = 10_000
 /** How long a peer checkpoint attempt waits for the links to carry the authority in first. */
@@ -1170,6 +1185,8 @@ export class LogApplicationSession {
   readonly #checkpointTrust: 'admins' | 'none'
   readonly #checkpointEvery: number
   readonly #checkpointMinIntervalMs: number
+  readonly #checkpointQuietMs: number
+  readonly #firstQueries: readonly FirstQuery[]
   readonly #checkpointServiceWaitMs: number
   readonly #checkpointTime = new Map<string, number>()
   /** Each domain's settled entry count at the last checkpoint this device published or started from. */
@@ -1180,6 +1197,10 @@ export class LogApplicationSession {
   readonly #checkpointThrough = new Map<string, number>()
   /** Each domain's cut when this device last tried to publish one, whatever came of it. */
   readonly #checkpointTried = new Map<string, number>()
+  /** How many entries of the log have settled, and since when it has been that many (`#quietIn`). */
+  #settledSince = { count: -1, atMs: 0 }
+  /** Whether somebody new is about to read the log: what settled is published without waiting for quiet. */
+  #newReader = false
   /** Why the last checkpoint install or publish did not happen, by domain (diagnostics). */
   readonly checkpointNotes = new Map<string, string>()
 
@@ -1381,6 +1402,8 @@ export class LogApplicationSession {
     this.#checkpointTrust = options.checkpoints?.trust ?? 'admins'
     this.#checkpointEvery = Math.max(0, Math.floor(options.checkpoints?.publishEvery ?? DEFAULT_CHECKPOINT_EVERY))
     this.#checkpointMinIntervalMs = options.checkpoints?.minIntervalMs ?? 0
+    this.#firstQueries = options.firstQueries ?? []
+    this.#checkpointQuietMs = Math.max(0, options.checkpoints?.quietMs ?? DEFAULT_CHECKPOINT_QUIET_MS)
     this.#checkpointServiceWaitMs = Math.max(0, options.checkpoints?.serviceWaitMs ?? DEFAULT_CHECKPOINT_SERVICE_WAIT_MS)
     this.#store = options.store
     this.#clock = options.now ?? Date.now
@@ -1476,7 +1499,7 @@ export class LogApplicationSession {
     if (options.cas === undefined) cas.markPartial()
     // Loaded on open: the package's passive entries never pull in the reducer runtime or content store
     const [, , { ApplicationContent: Content }, { casMirrorContentSource }, { machineProvider }] = await Promise.all([
-      import('@chronolog/materializer'),
+      import('@chronolog/materializer/reducer-host-local'),
       Promise.all([preloadMLDSA65(), preloadStateTree()]),
       import('./content.js'),
       import('./content-mirror.js'),
@@ -1485,7 +1508,7 @@ export class LogApplicationSession {
     const builtins = options.builtins ?? (options.sandbox as { readonly builtins?: BuiltinRuntime } | undefined)?.builtins ??
       createBuiltinRuntime({ providers: [sqliteProvider(), machineProvider()] })
     const resolvedJetRegistry = options.jetRegistry === null ? undefined : (options.jetRegistry ?? getDefaultJetRegistry() ?? undefined)
-    // The materializer (loaded above) registers the in-process endpoint a worker host falls back to
+    // `reducer-host-local` (loaded above) registers the in-process endpoint a worker host falls back to
     const reducerHost = options.reducerHost ?? defaultReducerHost()
     // The one worker pool also runs compute tasks (signature checks of a catch-up) where it has workers
     const computePool = isComputeRunner(reducerHost) && reducerHost.cap > 0 ? reducerHost : null
@@ -1516,6 +1539,7 @@ export class LogApplicationSession {
       domains: options.genesis.domains,
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
       store: options.store,
+      ...(options.signing !== undefined ? { signing: options.signing } : {}),
       // Working sets can be enabled independently of speculative builtin downloads.
       ...(options.residentTopics && { residentTopics: options.residentTopics }),
       ...(options.topicAffinity !== undefined ? { topicAffinity: options.topicAffinity } : {}),
@@ -2011,7 +2035,7 @@ export class LogApplicationSession {
       const existing = await this.operations.get(operationId)
       if (existing !== null) return existing
       // Stored, but its record not (the page closed between the two): the same request, not a second one
-      const lost = this.session.ownFactOfCommand(operationId)
+      const lost = await this.session.ownFactOfCommand(operationId)
       if (lost !== null) return this.#recoverOperation(operationId, lost, submission)
     }
     const [first, ...rest] = submission.updates
@@ -2417,7 +2441,7 @@ export class LogApplicationSession {
    * `history({ topics, cursor: next })` for only what is new. Both cost the commands they return
    * and the ones the filter skips on the way, never the history before the cursor.
    */
-  history({ topics, cursor, limit = 50, final: finalOnly = false, tail = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean; readonly tail?: boolean } = {}): LogHistoryPage {
+  async history({ topics, cursor, limit = 50, final: finalOnly = false, tail = false }: { readonly topics?: readonly string[]; readonly cursor?: string; readonly limit?: number; readonly final?: boolean; readonly tail?: boolean } = {}): Promise<LogHistoryPage> {
     const max = Math.max(1, Math.min(256, Math.floor(limit)))
     const wanted = topics === undefined || topics.length === 0 ? null : new Set(topics)
     if (tail) return this.#historyTail(wanted, max, finalOnly)
@@ -2430,6 +2454,7 @@ export class LogApplicationSession {
     for (const { domain } of this.genesis.domains) {
       let after = places[domain]
       let taken = 0
+      if ((after?.authorTimeMs ?? 0) <= this.session.startsAfter(domain)) await this.session.holdEarlier(domain)
       // Scan in pages: commands of other topics are skipped but still move the place on
       const take = (command: SettledCommand, final: boolean): boolean => {
         scanned[domain] = { authorTimeMs: command.authorTimeMs ?? 0, factId: command.factId }
@@ -2465,7 +2490,7 @@ export class LogApplicationSession {
   }
 
   /** The last `max` commands matching `wanted`, and a cursor past everything held now. */
-  #historyTail(wanted: ReadonlySet<string> | null, max: number, finalOnly: boolean): LogHistoryPage {
+  async #historyTail(wanted: ReadonlySet<string> | null, max: number, finalOnly: boolean): Promise<LogHistoryPage> {
     const placeOf = (c: SettledCommand) => ({ authorTimeMs: c.authorTimeMs ?? 0, factId: c.factId })
     const matches = (c: SettledCommand) => wanted === null || c.parts.some(part => wanted.has(part.topic))
     const found: LogHistoryCommand[] = []
@@ -2481,10 +2506,14 @@ export class LogApplicationSession {
       let before: { authorTimeMs: number; factId: string } | undefined
       while (mine.length <= max) {
         const page = this.session.finalCommands(domain, { ...(before !== undefined ? { before } : {}), limit: 256, last: true })
-        if (page.length === 0) break
+        if (page.length === 0) {
+          // The end of what is held here: earlier ones may lie in the store
+          if (!this.session.lacksEarlier(domain)) break
+          await this.session.holdEarlier(domain)
+          continue
+        }
         ends[domain] ??= placeOf(page[page.length - 1]!)
         for (let i = page.length - 1; i >= 0 && mine.length <= max; i--) if (matches(page[i]!)) mine.push({ ...page[i]!, final: true })
-        if (page.length < 256) break
         before = placeOf(page[0]!)
       }
       found.push(...mine)
@@ -2563,7 +2592,12 @@ export class LogApplicationSession {
           this.#operations.set(operationId, record)
         }
       }
-      return record === undefined ? null : this.#operation(operationId, record)
+      if (record === undefined) return null
+      if (record.authorTimeMs <= this.session.startsAfter(record.domain)) await this.session.holdEarlier(record.domain)
+      // What its commands answered lies with their topics
+      const engine = this.session.getEngine(record.domain)
+      for (let i = 0; i < record.parts; i++) { const topic = engine.getOutcome(record.factId, i)?.topic; if (topic !== undefined) await engine.hydrateTopics([topic]) }
+      return this.#operation(operationId, record)
     },
     /** A stored write is retried by every sync until the service settles or refuses it: retrying syncs now. */
     retry: async (operationId: string): Promise<LogOperation | null> => {
@@ -3040,9 +3074,10 @@ export class LogApplicationSession {
     // Keys go out on the authority as this device folds it, provisional admissions included: a new
     // member never waits for finality. Should the log refuse an admission later (late), the
     // device that keyed it rotates the group (`#keysToProvisional`)
+    // A keyring gets its own keys too: whoever comes in as it next has nothing of this session
+    const self = latest.registers.keyringScopes.has(this.publicKeyHex) ? null : this.publicKeyHex
     return this.members().filter(m => {
-      if (m.principalHex === this.publicKeyHex || except.has(m.principalHex) || !m.wrapKey ||
-          !m.capabilities.includes('read')) return false
+      if (m.principalHex === self || except.has(m.principalHex) || !m.wrapKey || !m.capabilities.includes('read')) return false
       if (added.has(m.principalHex)) return true
       if (!this.holdsGroup(group, m.principalHex)) return false
       // An administrator explicitly admitting or enrolling/repairing a keyring chooses that recipient directly.
@@ -3176,8 +3211,8 @@ export class LogApplicationSession {
       // A pseudonym is a right to write without a name: only writers get one (a reader holding one
       // could write unseen), this device included when it may write
       const seeds = new Map(recipients.map(r => [r.principalHex, hidden && r.capabilities.includes('write') ? createPseudonym() : null]))
-      const own = hidden && this.can('write') ? createPseudonym() : null
-      const spec = groupEpoch(group, key, epoch, [...seeds.values(), own].flatMap(p => (p === null ? [] : [p.publicKey])))
+      const mine = seeds.get(this.publicKeyHex), own = mine !== undefined ? mine : hidden && this.can('write') ? createPseudonym() : null
+      const spec = groupEpoch(group, key, epoch, [...new Set([...seeds.values(), own])].flatMap(p => (p === null ? [] : [p.publicKey])))
       assertions.push({ relation: 'group_epoch', ...spec })
       for (const r of recipients) {
         const pseudonym = seeds.get(r.principalHex)
@@ -3342,7 +3377,7 @@ export class LogApplicationSession {
   async withdraw(factIds: readonly string[], options: { readonly domain?: string } = {}): Promise<void> {
     const byDomain = new Map<string, Set<string>>()
     for (const id of factIds) {
-      const { domain, ids } = this.#locateFact(id, options.domain)
+      const { domain, ids } = await this.#locateFact(id, options.domain)
       for (const each of ids) byDomain.set(domain, (byDomain.get(domain) ?? new Set()).add(each))
     }
     for (const [domain, ids] of byDomain) await this.#forget(domain, [...ids])
@@ -3363,7 +3398,7 @@ export class LogApplicationSession {
   async hide(factIds: readonly string[], options: { readonly domain?: string } = {}): Promise<void> {
     const batches = new Map<string, { readonly domain: string; readonly height: number; readonly ids: Set<string> }>()
     for (const id of factIds) {
-      const { domain, ids } = this.#locateFact(id, options.domain)
+      const { domain, ids } = await this.#locateFact(id, options.domain)
       const height = await this.#settledHeight(domain, ids)
       const key = `${domain}\0${height}`
       const batch = batches.get(key) ?? { domain, height, ids: new Set() }
@@ -3371,7 +3406,7 @@ export class LogApplicationSession {
       batches.set(key, batch)
     }
     for (const domain of new Set([...batches.values()].map(b => b.domain))) {
-      if (this.isAdministrator() && this.approvalScope !== 'every') await this.#tryCheckpoint(domain)
+      if (this.#signsStates() && this.approvalScope !== 'every') await this.#tryCheckpoint(domain)
     }
     for (const { domain, height, ids } of batches.values()) await this.#forget(domain, [...ids], height)
   }
@@ -3386,7 +3421,8 @@ export class LogApplicationSession {
   }
 
   /** The domain of a fact with every id the log knows it by there. One this device lacks is in `domain`, or in the log's only one. */
-  #locateFact(factId: string, domain?: string): { readonly domain: string; readonly ids: readonly string[] } {
+  async #locateFact(factId: string, domain?: string): Promise<{ readonly domain: string; readonly ids: readonly string[] }> {
+    await this.session.holdFact(factId)
     const held = this.session.heldAs(factId)
     if (held !== undefined) return held
     const { domains } = this.genesis
@@ -3435,6 +3471,7 @@ export class LogApplicationSession {
       if (account !== null ? c.credentialAccount === account : c.authorHex === subject) (this.session.settlesBatches(c.domain) ? hidden : withdrawn).add(c.factId)
     }
     for (const { domain } of this.genesis.domains) {
+      if (since <= this.session.startsAfter(domain)) await this.session.holdEarlier(domain)
       let after: { authorTimeMs: number; factId: string } | undefined
       for (;;) {
         const page = this.session.finalCommands(domain, { ...(after !== undefined ? { after } : {}), limit: 256 })
@@ -4301,6 +4338,7 @@ export class LogApplicationSession {
       relation: 'invite', publicKeyHex, role: params.role, maxUses, expiresAtMs,
       ...(params.accountId !== undefined ? { accountDigest: inviteAccountDigest(this.logId, params.accountId) } : {}),
     }])
+    this.#expectReader()
     return { inviteId: inviteIdOf(publicKeyHex), token: bytesToHex(seed), role: params.role, maxUses, expiresAtMs }
   }
 
@@ -4499,6 +4537,7 @@ export class LogApplicationSession {
       await this.session.storeLockboxes(lockboxes)
       this.#mesh?.pushLockboxes(lockboxes)
     }
+    if (lockboxes.length > 0) this.#expectReader()
     // Keys sealed to a member whose admission is not final yet are followed until it is
     await this.#watchProvisional(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
     for (const t of todo) this.#delivered.add(t.id)
@@ -4689,8 +4728,8 @@ export class LogApplicationSession {
 
   /**
    * `familyFacts` that also reaches before a domain's checkpoint, fetching those facts from the
-   * service (`LogSession.fetchFamilyFacts`): what following and merging use, since a device that
-   * started from a checkpoint holds only the facts after it.
+   * service, or from this device's store where it has them (`LogSession.fetchFamilyFacts`): what
+   * following and merging use, since a session holds only the facts after the state it started from.
    */
   async fetchFamilyFacts(after: Readonly<Record<string, { readonly authorTimeMs: number; readonly factId: string }>> = {}, limit = 256): Promise<{
     readonly facts: readonly { readonly domain: string; readonly factId: string; readonly fact: SignedFact }[]
@@ -4890,19 +4929,18 @@ export class LogApplicationSession {
   #checkpointTimerAt = Number.POSITIVE_INFINITY
 
   /**
-   * A checkpoint this owner or admin device owes but `minIntervalMs` held back falls due with time
-   * alone, and a device that syncs on the service's notices hears of no such thing: after a burst
-   * of writes it would publish nothing until the next one, and every new device would fold the
-   * burst. One timer syncs when the interval of the earliest such domain ends.
+   * A checkpoint this owner or admin device owes but `minIntervalMs` held back, or that waits for the domain to
+   * be quiet, falls due with time alone, and a device that syncs on the service's notices hears of no such
+   * thing: after a burst of writes it would publish nothing until the next one, and every new device would
+   * fold the burst. One timer syncs when the earliest such domain's falls due.
    */
   #scheduleCheckpointDue(): void {
     let delay = Number.POSITIVE_INFINITY
-    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.#checkpointMinIntervalMs > 0 && this.session.online && this.isAdministrator() && this.approvalScope !== 'every') {
+    if (this.#intervalMs > 0 && this.#checkpointEvery > 0 && this.session.online && this.#signsStates() && this.approvalScope !== 'every') {
       const nowMs = (this.#openOptions.now ?? Date.now)()
       for (const domain of [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)]) {
-        const lastTime = this.#checkpointTime.get(domain)
-        if (lastTime === undefined || this.#checkpointOwed(domain) === null) continue
-        const wait = lastTime + this.#checkpointMinIntervalMs - nowMs
+        const lastTime = this.#checkpointTime.get(domain), spaced = lastTime === undefined ? 0 : lastTime + this.#checkpointMinIntervalMs - nowMs
+        const wait = this.#checkpointOwed(domain) !== null ? spaced : Math.max(spaced, this.#quietIn(domain) ?? Number.POSITIVE_INFINITY)
         if (wait > 0) delay = Math.min(delay, wait + 50)
       }
     }
@@ -5177,7 +5215,7 @@ export class LogApplicationSession {
    * holds are, while the checkpoint's bundle is read and installed in the background. The domains
    * stay held until then, so their data still arrives checkpoint-first: what the answer carried
    * past the checkpoint, and the pull after it, follow the install (`LogSession.catchUpFromBoot`).
-   * A boot that reads no bundle starts and releases its domains at once, as before.
+   * A boot that reads no bundle starts and releases its domains at once.
    */
   async #startFromBootCheckpoints(response: BootResponse): Promise<void | { readonly installing: Promise<void> }> {
     if (this.#checkpointTrust === 'none') return
@@ -5313,25 +5351,11 @@ export class LogApplicationSession {
       if (!isAuthority && spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${d}`)
       const isPublic = isAuthority || domainLabel(spec!) === 'public'
       // The authority's last, and no later than the domains' own allow (`#authorityCut`)
-      const bundle = await this.session.exportCheckpoint(d, isAuthority ? this.#authorityCut().throughMs : undefined)
+      const bundle = await this.session.exportCheckpoint(d, isAuthority ? { throughMs: this.#authorityCut().throughMs } : { firstQueries: this.#firstQueries })
       if (bundle === null) continue
-      // A reducer can create new CAS nodes without a corresponding input
-      // declaration. Readers must be able to fetch every omitted subtree
-      // before a lean public checkpoint becomes a boot candidate.
-      if (isPublic && bundle.externalPublicRoots.length) {
-        for (let i = 0; i < bundle.externalPublicRoots.length; i += 4096) {
-          const batch = bundle.externalPublicRoots.slice(i, i + 4096)
-          try {
-            await this.session.publishContent(batch)
-          } catch (error) {
-            // Recover absent public descendants from an earlier publication.
-            // Never substitute private bytes or swallow a failed transfer.
-            if (!(error instanceof Error && error.message.startsWith('CONTENT_NOT_PUBLIC:'))) throw error
-            await this.session.fetchContent(batch)
-            await this.session.publishContent(batch)
-          }
-        }
-      }
+      // Before anybody can start from it, the state is there with everything it names: a program can make content that no input declared
+      const state = bundle.header.state?.hash ?? null
+      if (state !== null) await this.session.publishState(d, state)
       const bytes = encodeCheckpointBundle(bundle)
       const roots: string[] = []
       const refs: BlobReference[] = []
@@ -5355,7 +5379,7 @@ export class LogApplicationSession {
         stateRoot: bundle.stateRoot,
         signer: this.identity,
         bundle: { roots, refs },
-        content: bundle.content,
+        state,
       })
       // Offered to linked peers too: a device that cannot reach the service starts from it
       this.session.notePeerCheckpoint(published)
@@ -5387,19 +5411,67 @@ export class LogApplicationSession {
    */
   #checkpointOwed(domain: string): CheckpointOwed | null {
     const tip = this.session.finality(domain)
-    if (tip.finalThroughMs === null) return null
+    if (tip.finalThroughMs === null || tip.sequence?.height === 0) return null
     // After a withdrawal at once: readers that started from a checkpoint wait for one without it
     if (this.#withdrawn(domain) > (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0)) {
       return this.session.checkpointStale(domain) ? null : { by: 'facts', atOnce: true }
     }
     // And after content was hidden: a new reader goes on from one past it
     if (this.session.hiddenPast(domain, this.#checkpointedHeight.get(domain) ?? 0, this.#checkpointCut(domain))) return { by: 'facts', atOnce: true }
-    const tail = tip.finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
+    const tail = this.#settledPast(domain)
     if (tail >= this.#checkpointEvery) return { by: 'facts', atOnce: tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery }
+    if (this.#quietIn(domain) === 0) return { by: 'facts', atOnce: this.#newReader }
     const limit = domain === AUTHORITY_DOMAIN ? AUTHORITY_CHECKPOINT_STATEMENTS : CHECKPOINT_STATEMENTS
     const cut = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs
     const from = Math.max(this.#checkpointCut(domain), this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY)
     return this.session.statementsBehindCut(domain, from, cut, limit) >= limit ? { by: 'statements', atOnce: false } : null
+  }
+
+  /** How many entries of `domain` settled past its last checkpoint, as far as this device knows. */
+  #settledPast(domain: string): number {
+    return this.session.finality(domain).finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
+  }
+
+  /** How long until what settled past `domain`'s last checkpoint is published, for nothing more settles in the log (`quietMs`); null when nothing did. */
+  #quietIn(domain: string): number | null {
+    if (this.#settledPast(domain) <= 0) return null
+    const now = this.#clock(), count = [AUTHORITY_DOMAIN, ...this.session.domains.map(d => d.domain)].reduce((sum, d) => sum + this.session.finality(d).finalCount, 0)
+    if (this.#settledSince.count !== count) this.#settledSince = { count, atMs: now }
+    if (this.#newReader) return 0
+    // The others only when those before them did not
+    const turn = this.#stateSigners().indexOf(this.publicKeyHex)
+    return Math.max(0, this.#settledSince.atMs + this.#checkpointQuietMs * (1 + Math.min(Math.max(turn, 0), CHECKPOINT_TURNS - 1)) - now)
+  }
+
+  /** Whether `principalHex` may sign a state that others start from: `anchor` on the page, which owners and administrators have. */
+  #signsStates(principalHex: string = this.publicKeyHex): boolean {
+    const at = this.session.authority?.latest()
+    return at !== undefined && capable(this.#authorityGenesis, at.registers, principalHex, 'anchor', PAGE, this.#keyTime(at))
+  }
+
+  /** The devices that may, in the order of their turns. A keyring is no device: nobody can wait for it. */
+  #stateSigners(): readonly string[] {
+    return this.members().filter(m => m.keyringScope === undefined && this.#signsStates(m.principalHex)).map(m => m.principalHex).sort()
+  }
+
+  /** Somebody new will read the log: they start from what is published by then. */
+  #expectReader(): void {
+    if (this.#checkpointEvery === 0 || !this.#signsStates()) return
+    this.#newReader = true
+    if (this.#intervalMs > 0) this.#kick(0)
+  }
+
+  /** Whether another administrator's device published what settled in `domain` already. */
+  async #publishedElsewhere(domain: string): Promise<boolean> {
+    if (this.#stateSigners().length < 2) return false
+    const latest = await this.session.host!.getLatestCheckpoint(this.logId, domain)
+    const from = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : this.session.finality(domain).finalThroughMs!
+    if (latest?.bundle === undefined || latest.claim.throughMs <= this.#checkpointCut(domain)) return false
+    const first = domain === AUTHORITY_DOMAIN ? null : this.session.firstFactAfter(domain, latest.claim.throughMs)
+    if (domain === AUTHORITY_DOMAIN ? latest.claim.throughMs < from : first !== null && first <= from) return false
+    this.#checkpointThrough.set(domain, latest.claim.throughMs)
+    this.#checkpointedAt.set(domain, this.session.finality(domain).finalCount)
+    return true
   }
 
   #withdrawn(domain: string): number {
@@ -5415,8 +5487,9 @@ export class LogApplicationSession {
   #authorityCut(): { readonly throughMs: number; readonly domain: string | null } {
     let throughMs = this.session.finality(AUTHORITY_DOMAIN).finalThroughMs ?? Number.NEGATIVE_INFINITY, held: string | null = null
     for (const { domain } of this.session.domains) {
-      const first = this.session.firstFactAfter(domain, this.#checkpointCut(domain))
-      const limit = first !== null ? first - 1 : this.session.finality(domain).finalThroughMs ?? Number.POSITIVE_INFINITY
+      const first = this.session.firstFactAfter(domain, this.#checkpointCut(domain)), { finalThroughMs, sequence } = this.session.finality(domain)
+      // An ordered domain without a batch holds nothing back
+      const limit = first !== null ? first - 1 : sequence?.height === 0 || finalThroughMs === null ? Number.POSITIVE_INFINITY : finalThroughMs
       if (limit < throughMs) { throughMs = limit; held = first !== null ? domain : held }
     }
     return { throughMs, domain: held }
@@ -5425,13 +5498,13 @@ export class LogApplicationSession {
   /** Publish the checkpoints owed (`#checkpointOwed`; owner and admin devices). */
   async #checkpointIfDue(): Promise<void> {
     // A Paranoid log's readers replay: nothing to publish for them
-    if (this.#checkpointEvery === 0 || !this.isAdministrator() || this.approvalScope === 'every') return
+    if (this.#checkpointEvery === 0 || !this.#signsStates() || this.approvalScope === 'every') return
     for (const { domain } of this.session.domains) if (this.#checkpointDueNow(domain) !== null) await this.#tryCheckpoint(domain)
     // The authority's too: a cold reader then starts it from its registers (checked against the
     // history in the background, `LogSession.authorityCheckpointChecked`) instead of reading it all.
     // Last, since the domains' own say how far it may reach
     const owed = this.#checkpointDueNow(AUTHORITY_DOMAIN)
-    if (owed === null) return
+    if (owed === null) { this.#newReader = false; return }
     // Enough authority facts to be worth a checkpoint of each domain that holds it back
     for (const _ of owed.by === 'facts' ? this.session.domains : []) {
       const { domain } = this.#authorityCut()
@@ -5439,6 +5512,7 @@ export class LogApplicationSession {
       await this.#tryCheckpoint(domain)
     }
     if (this.#authorityCut().throughMs > this.#checkpointCut(AUTHORITY_DOMAIN)) await this.#tryCheckpoint(AUTHORITY_DOMAIN)
+    this.#newReader = false
   }
 
   #checkpointDueNow(domain: string): CheckpointOwed | null {
@@ -5452,7 +5526,9 @@ export class LogApplicationSession {
     if (tip.finalThroughMs === null) return
     this.#checkpointTried.set(domain, domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs)
     try {
-      await this.publishCheckpoint(domain)
+      if (this.#withdrawn(domain) <= (this.#checkpointedWithdrawn.get(domain) ?? this.session.checkpointBaseOf(domain)?.withdrawn ?? 0) && await this.#publishedElsewhere(domain)) return
+      // Nothing to publish yet: asked again after as long a quiet
+      if ((await this.publishCheckpoint(domain)).length === 0) this.#settledSince = { ...this.#settledSince, atMs: this.#clock() }
       this.#checkpointedWithdrawn.set(domain, withdrawn)
       this.checkpointNotes.delete(domain)
     } catch (err) {
@@ -6042,12 +6118,12 @@ export class LogApplicationSession {
       for (const t of child.session.getEngine(domain).topics) setOwn(states, t, child.topic(t))
       return states
     }
-    const collectSharedEntries = (): readonly LogBranchEntry[] => {
+    const collectSharedEntries = async (): Promise<readonly LogBranchEntry[]> => {
       const out: LogBranchEntry[] = []
       const seen = new Set<string>()
       let cursor: string | undefined
       for (;;) {
-        const page = child.history({ ...(cursor !== undefined ? { cursor } : {}), limit: 256 })
+        const page = await child.history({ ...(cursor !== undefined ? { cursor } : {}), limit: 256 })
         for (const cmd of page.commands) {
           if (cmd.domain !== domain || cmd.hidden === true || promotedFactIds.has(cmd.factId) || seen.has(cmd.factId)) continue
           const acceptedParts = cmd.parts.filter(p => p.kind === 'command' && p.outcome === 'accepted')
@@ -6129,8 +6205,8 @@ export class LogApplicationSession {
         await child.sync()
         const allEntries = pubOpts.indices !== undefined
           ? pending
-          : (() => {
-              const fromHistory = collectSharedEntries()
+          : await (async () => {
+              const fromHistory = await collectSharedEntries()
               const seen = new Set(fromHistory.map(e => e.factId))
               const merged = [...fromHistory]
               for (const local of pending) {

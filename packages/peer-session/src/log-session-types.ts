@@ -7,6 +7,7 @@ import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
 import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
+import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
 import type { BytesStore } from '@chronolog/records'
@@ -115,7 +116,6 @@ export interface ForkOriginMetadata {
   /** The root of the fork family (`familyRootOf` of the parent); absent when the parent is the root. */
   readonly familyRootLogId?: string
   readonly parentThroughMs: number
-  readonly bootstrapDerivationHash: string
   readonly forkMode: 'full-history' | 'clean-fork'
   readonly inheritedGroups?: readonly string[]
   /** What the child forked from, so every participant starts from the same base (`ForkBase`). */
@@ -268,15 +268,17 @@ export interface LogCheckpoint {
 /** A checkpoint as its publisher hands it to the service. */
 export interface PublishedCheckpoint extends LogCheckpoint {
   readonly domain: string
-  /** The content its state names, by root: what the service goes on handing out when the entries that brought it are gone. */
-  readonly content: readonly string[]
+  /** The top part of its state, which leads to all others and to the content they name: the service goes on handing it out when the entries that brought it are gone. Null for the authority. */
+  readonly state: string | null
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
-  /** For complete first pages only, the paired entry and statement positions and row counts. */
-  readonly completePages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number }>>
-  /** For every first page (complete or partial), the paired entry/statement cursors, counts and continuation flag. */
-  readonly bootPages?: Readonly<Record<string, { readonly next: string; readonly nextAnchors: string; readonly entries: number; readonly anchors: number; readonly more: boolean }>>
+  /**
+   * The domains answered from their beginning: how many entries and anchor statements this answer
+   * carries of them (an answer cut short on its way is not taken for the page), and whether more
+   * follow `cursors` and `anchorCursors`.
+   */
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly anchors: number; readonly more: boolean }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
@@ -438,13 +440,25 @@ export interface LogServiceInfo {
 /** A genesis the creator built (`createLog`), with the signed authority facts that settle with it. */
 export interface OpenLogParams {
   readonly genesis: DomainLogGenesis
-  /** The creator's authority facts (say, `group_epoch` for its first key groups), settled in order. */
-  readonly facts?: readonly SignedFact[]
-  /** Lockboxes of the epochs those facts start; kept with the last fact. */
-  readonly lockboxes?: readonly GroupLockbox[]
-  /** Roots a fork keeps so they outlive its parent log (at most `MAX_FORK_RETAINED_ROOTS`). */
-  readonly retain?: readonly string[]
+  /** The log's first entries (say, the `group_epoch` of its first key groups, then what it seals under it), stored with it or not at all. */
+  readonly entries?: readonly JointEntry[]
+  /** Content those entries name. */
+  readonly content?: PutContentRequest
 }
+
+/** One entry of a joint write (`LogService.submitTogether`), of any domain, `authority` too. */
+export interface JointEntry {
+  readonly domain: string
+  readonly publicFact?: SignedFact
+  readonly encryptedEnvelope?: EncryptedFactEnvelope
+  /** Lockboxes of the epochs an authority fact starts or lists. */
+  readonly lockboxes?: readonly GroupLockbox[]
+}
+
+/** All entries of a joint write as stored, in order; or which one was refused and why, and nothing is stored. */
+export type SubmitTogetherResult =
+  | { readonly ok: true; readonly entries: readonly StoredLogEntry[] }
+  | { readonly ok: false; readonly index: number; readonly refusal: Extract<SubmitEntryResult | AuthorityFactResult, { readonly ok: false }> }
 
 /** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
 export interface StartingEpochKey {
@@ -493,7 +507,7 @@ export interface LogSessionSnapshot {
     /** The fold's topic and author heads at the capture, as programs read them. */
     readonly foldHeads: DomainFoldHeads
     /** The results each topic keeps at the capture. */
-    readonly results: ReadonlyMap<string, readonly WriteResult[]>
+    readonly results: (topic: string) => readonly WriteResult[]
     /** The commands this state folded, in fold order (`LogSession.foldedCommands`). */
     readonly folded: FoldedCut
     /** What this state rests on (`LogReadView.evidenceForDomain`), as of the capture. */
@@ -785,6 +799,14 @@ export interface LogSessionOptions {
    */
   readonly store?: BytesStore
   /**
+   * What `orderingKey` signed, opened for this log and that key: a sequencer's batches are written
+   * there before anyone sees them, and none is signed that the journal can't answer for. A key found
+   * in use elsewhere, or a journal that is a copy from before, makes `publishBatches` throw
+   * (`CONSENSUS_SIGNED_ELSEWHERE`, `CONSENSUS_JOURNAL_BEHIND`), and nothing is signed. Without a
+   * journal only `store` remembers what was signed, so a copy of it that is started again can sign twice.
+   */
+  readonly signing?: ProtocolStepJournal
+  /**
    * Idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch): while nothing else runs, fetch at full speed
    * what this replica will likely need (the rest of an image it resumed, the working sets of
    * processes and machines it follows, their programs, the content recent facts name, and what
@@ -943,7 +965,10 @@ export interface AppStateCut extends SequenceCut { readonly stateKey: number }
 export interface DomainSequence extends SequenceCut {
   /** The policy that certifies the next height; null while its segment has not started here. */
   readonly policy: SequencePolicy | null
-  /** The authority cut the settled facts fold under, and the last batch's time (null before the first batch). */
+  /**
+   * The authority cut the settled facts fold under, and the last batch's time. Before the first batch both are
+   * the time the domain's topics got their programs, once that is final and no batch is known here; else null.
+   */
   readonly authorityMs: number | null
   readonly atMs: number | null
   /** Why the next height does not settle now. */
@@ -1021,4 +1046,3 @@ export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>
 
 export type FactStatus = 'provisional' | 'accepted' | 'final' | 'refused' | 'unknown'
 
-export interface ForeignImportCut { readonly cutTimeMs: number; readonly root: string }

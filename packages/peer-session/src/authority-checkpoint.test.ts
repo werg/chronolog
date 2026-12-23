@@ -160,7 +160,7 @@ describe('authority checkpointing & partial boot reuse', () => {
       domain: AUTHORITY_DOMAIN,
       throughMs: adminBundle!.header.throughMs,
       stateRoot: adminBundle!.stateRoot,
-      content: [],
+      state: null,
       signer: admin,
     })
     const bootAfterAdmin = await host.boot({ logId: genesis.logId })
@@ -200,7 +200,7 @@ describe('authority checkpointing & partial boot reuse', () => {
     const fooled = bare()
     const fooledChecks: string[] = []
     fooled.onAuthorityCheckpointChecked(outcome => fooledChecks.push(outcome))
-    expect((await fooled.installCheckpoints([{ checkpoint: forged, bundle: encodeCheckpointBundle({ header: forgedHeader, stateRoot: forgedRoot, nodes: [] }) }])).installed).toEqual([AUTHORITY_DOMAIN])
+    expect((await fooled.installCheckpoints([{ checkpoint: forged, bundle: encodeCheckpointBundle({ header: forgedHeader, first: [], programs: [] }) }])).installed).toEqual([AUTHORITY_DOMAIN])
     await fooled.authorityCheckpointChecked()
     expect(fooled.authorityCheckpointWarnings).toHaveLength(1)
     // Said when it happens (an app pushes its status on it), not at the next sync
@@ -233,9 +233,9 @@ describe('authority checkpointing & partial boot reuse', () => {
     await reopenSecond.caughtUp()
     expect(nameOf(reopenSecond, owner.publicKeyHex)).toBe('post-checkpoint-name')
 
-    // Partial boot metadata (`bootPages` + `anchorCursors`) is emitted on uncheckpointed boot
+    // Partial boot metadata (`firstPages` + `anchorCursors`) is emitted on uncheckpointed boot
     const uncpBoot = await host.boot({ logId: genesis.logId, checkpoints: false })
-    expect(uncpBoot.bootPages?.[AUTHORITY_DOMAIN]).toBeDefined()
+    expect(uncpBoot.firstPages[AUTHORITY_DOMAIN]).toBeDefined()
     expect(typeof uncpBoot.anchorCursors?.[AUTHORITY_DOMAIN]).toBe('string')
 
     await Promise.all([ownerApp.close(), fastReader.close(), fullReader.close(), adminApp.close(), probe.close(), refusedProbe.close(), fooled.close(), reopenSecond.close()])

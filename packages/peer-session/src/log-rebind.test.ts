@@ -2,6 +2,7 @@ import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { bindingProgramHash } from './datalog-authority.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { programRef } from './program-bodies.js'
@@ -90,7 +91,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     // A cold device folds the rebind at its position: the same entries, the same root
     const cold = await device(host, genesis, owner)
     expect(cold.session.getEngine('board').getTopicState('board')).toEqual(a.session.getEngine('board').getTopicState('board'))
-    expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(stateRootOf(cold.session.getEngine('board'))).toBe(stateRootOf(a.session.getEngine('board')))
     expect(boundHash(cold.session)).toBe(boundHash(a.session))
   }, 120_000)
 
@@ -122,7 +123,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     expect(before).not.toBe(after)
     const cold = await device(host, genesis, owner, now)
     expect(state(cold.session)).toEqual(folded)
-    expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(stateRootOf(cold.session.getEngine('board'))).toBe(stateRootOf(a.session.getEngine('board')))
   }, 120_000)
 
   it('converges when two admins race the same rebind, and refuses the loser of a race to different programs', async () => {
@@ -146,7 +147,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     expect(boundHash(a.session)).not.toBe(atV2)
     await post(b.session, 'after')
     for (const s of [b, a]) await s.session.syncWithHost()
-    expect(a.session.getEngine('board').computeStateRoot()).toBe(b.session.getEngine('board').computeStateRoot())
+    expect(stateRootOf(a.session.getEngine('board'))).toBe(stateRootOf(b.session.getEngine('board')))
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }, { v: 1, text: 'two' }, { v: 3, text: 'after' }])
   }, 120_000)
 
@@ -284,7 +285,7 @@ describe('bind on a bound topic', () => {
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'seed' }, { v: 3, text: 'after' }])
     await a.session.syncWithHost()
     const cold = await device(host, genesis, owner)
-    expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(stateRootOf(cold.session.getEngine('board'))).toBe(stateRootOf(a.session.getEngine('board')))
     expect(cold.session.bindings().find(x => x.topic === 'board')?.initialState).toEqual({ reset: true })
   }, 120_000)
 
@@ -302,13 +303,13 @@ describe('bind on a bound topic', () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const reader = await LogSession.open({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await reader.bootFromHost()
-    expect(reader.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(stateRootOf(reader.getEngine('board'))).toBe(stateRootOf(a.session.getEngine('board')))
     expect([pulls.mock.calls.length, content.mock.calls.length]).toEqual([0, 1])
     await post(a.session, 'second')
     await a.session.syncWithHost()
     await reader.syncWithHost()
     expect(await reader.query('board', 'board', null)).toEqual({ v: 1, size: 2 })
-    expect(reader.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
+    expect(stateRootOf(reader.getEngine('board'))).toBe(stateRootOf(a.session.getEngine('board')))
   })
 
   it('bindTopics publishes content together and groups binds and rebinds in one atomic authority fact', async () => {

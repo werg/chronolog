@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { NO_STEP } from '@chronolog/authority'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -35,7 +36,7 @@ const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: 0 } as const
 /** The next batch over what `s` holds of the chain, without a fact, as its sequencer would make it at `atMs`. */
 function emptyBatch(s: LogSession, atMs: number, domain = 'notes'): SequenceBatch {
   const { height, head } = s.finality(domain).sequence!, authorityMs = atMs - SLACK - 10
-  return { height: height + 1, prev: head, recovery: 0, atMs, authorityMs, programs: programsRoot(s.authority!.bindings(authorityMs), domain), ids: [] }
+  return { height: height + 1, prev: head, step: NO_STEP, atMs, authorityMs, programs: programsRoot(s.authority!.bindings(authorityMs), domain), ids: [] }
 }
 const stateNamed = (s: LogSession, batch: SequenceBatch, root: string, key = 0): BatchState => ({ format: FORMAT, root, key, authority: authorityRoot(s.authority!.registersAt(batch.authorityMs)) })
 
@@ -117,6 +118,25 @@ describe('a domain its sequencer orders', () => {
       expect(live(s)).toEqual(['x', 'y'])
     }
   }, 120_000)
+
+  it('is held up by nobody who makes up a batch under a step not known here: it says so, and the sequencer goes on', async () => {
+    const { clock, genesis, sequencer, a, w, q } = await sequencedLog()
+    const step = { number: 1, hash: 'c'.repeat(64) }, texts = ['x', 'y']
+    for (const text of texts) {
+      const next = emptyBatch(q, clock.t)
+      // By a stranger, and by the sequencer itself, whose key a thief may have
+      const forged = [createLogIdentity(), orderingKeyOf(sequencer)].map(key => signSequencerCertificate(key, genesis.logId, 'notes', { ...next, step }))
+      for (const s of [a, w, q]) expect((await s.ingestCertificates(forged)).accepted).toEqual([])
+      await write(w, text)
+      await gossip(a, w, q)
+      for (const s of [a, w, q]) expect(s.finality('notes').sequence!.waiting).toEqual({ kind: 'step', step })
+      await settle(clock, SLACK + 10, a, w, q)
+    }
+    for (const s of [a, w, q]) {
+      expect(finalTexts(s)).toEqual(texts)
+      expect(s.finality('notes').sequence).toMatchObject({ height: 2, conflicts: [] })
+    }
+  })
 
   it('folds in the certified order with the undecided tail on top, the same on every replica', async () => {
     const { clock, a, w, q } = await sequencedLog()
@@ -207,10 +227,9 @@ describe('a domain its sequencer orders', () => {
     for (let i = 0; i < 3; i++) await settle(clock, WINDOW + 10, a, q)
     expect(finalTexts(a)).toEqual(['x'])
     await gossip(a, w, q)
-    for (const s of [a, w, q]) {
-      expect(s.factStatus('notes', held)).toBe('refused')
-      expect(live(s)).toEqual(['x'])
-    }
+    // It lies before what the orderer has as final: they compare only what comes after, so it never hears of it
+    expect([a, w, q].map(s => s.factStatus('notes', held))).toEqual(['refused', 'refused', 'unknown'])
+    for (const s of [a, w, q]) expect(live(s)).toEqual(['x'])
   }, 120_000)
 
   it('decides a fact dated at the very edge of the window the last batch left: no later batch can take it, one refuses it', async () => {

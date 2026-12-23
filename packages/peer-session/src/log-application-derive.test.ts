@@ -305,7 +305,7 @@ describe('application submissions with same-fact derivation claims', () => {
     })
     expect(missing.mock.calls.flatMap(([, hashes]) => hashes).filter(hash => hash === programHash)).toHaveLength(1)
     expect(await app.operations.get(submission.operationId)).toBeNull()
-    expect(app.history({ topics: ['process'], limit: 32 }).commands).toEqual([])
+    expect((await app.history({ topics: ['process'], limit: 32 })).commands).toEqual([])
     expect(await app.query('process', null)).toBeNull()
     expect(await app.query('publication', null)).toBeNull()
     missing.mockRestore()
@@ -314,7 +314,7 @@ describe('application submissions with same-fact derivation claims', () => {
     await app.sync()
     expect((await operation.finalized()).outcome).toBe('accepted')
     expect(await app.query('process', null)).toMatchObject({ count: 1, text: 'echo\0after recovery' })
-    expect(app.history({ topics: ['process'], limit: 32 }).commands).toHaveLength(1)
+    expect((await app.history({ topics: ['process'], limit: 32 })).commands).toHaveLength(1)
   })
 
   it('attests once, finalizes both parts, and retains the original write across concurrent retries and reopen', async context => {

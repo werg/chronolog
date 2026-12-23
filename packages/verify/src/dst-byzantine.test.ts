@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { ProgramRejectedError, type DomainProgram } from '@chronolog/kernel'
-import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService } from '@chronolog/peer-session'
+import { admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogService, stateRootOf } from '@chronolog/peer-session'
 import { DstCluster } from './dst.js'
 import { runTlaTraceValidation } from './tla.js'
 
@@ -136,7 +136,7 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
     await add('b', 4)
     await cluster.healAndConverge(1)
     const old = cluster.peers.get('b')!.session
-    const root = old.getEngine('app').computeStateRoot()
+    const root = stateRootOf(old.getEngine('app'))
     expect(old.getEngine('app').getTopicState('counter')).toBe(7)
 
     cluster.crashPeer('b')
@@ -148,7 +148,7 @@ describe('multi-replica DST over page logs and closed-loop TLA+ trace validation
     await add('a', 5)
     const restarted = await cluster.restartPeer('b')
     expect(restarted.session).not.toBe(old)
-    expect(restarted.session.getEngine('app').computeStateRoot()).toBe(root)
+    expect(stateRootOf(restarted.session.getEngine('app'))).toBe(root)
     await cluster.healAndConverge(1)
     cluster.assertPartitionParity()
     expect(restarted.session.getEngine('app').getTopicState('counter')).toBe(12)

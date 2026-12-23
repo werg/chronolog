@@ -62,6 +62,51 @@
       "@chronolog/materializer/std-modules": [
         "packages/materializer/src/std-modules.ts"
       ],
+      "@chronolog/materializer/reducer-host-local": [
+        "packages/materializer/src/reducer-host-local.ts"
+      ],
+      "@chronolog/materializer/quickjs-sandbox": [
+        "packages/materializer/src/quickjs-sandbox.ts"
+      ],
+      "@chronolog/materializer/attest-quorum": [
+        "packages/materializer/src/attest-quorum.ts"
+      ],
+      "@chronolog/materializer/attest-quorum-artifact": [
+        "packages/materializer/src/attest-quorum-artifact.ts"
+      ],
+      "@chronolog/materializer/observation-projection": [
+        "packages/materializer/src/observation-projection.ts"
+      ],
+      "@chronolog/materializer/page-replay-artifact": [
+        "packages/materializer/src/page-replay-artifact.ts"
+      ],
+      "@chronolog/materializer/page-sequence-replay": [
+        "packages/materializer/src/page-sequence-replay.ts"
+      ],
+      "@chronolog/materializer/page-signature-rows": [
+        "packages/materializer/src/page-signature-rows.ts"
+      ],
+      "@chronolog/materializer/sandbox-errors": [
+        "packages/materializer/src/sandbox-errors.ts"
+      ],
+      "@chronolog/materializer/sequence-proof-artifact": [
+        "packages/materializer/src/sequence-proof-artifact.ts"
+      ],
+      "@chronolog/materializer/machine-bridge": [
+        "packages/materializer/src/machine-bridge.ts"
+      ],
+      "@chronolog/materializer/derivation": [
+        "packages/materializer/src/derivation.ts"
+      ],
+      "@chronolog/materializer/wasi-proc-v3": [
+        "packages/materializer/src/wasi-proc-v3.ts"
+      ],
+      "@chronolog/materializer/reducer-worker": [
+        "packages/materializer/src/reducer-worker.ts"
+      ],
+      "@chronolog/materializer/wasi-run-lane": [
+        "packages/materializer/src/wasi-run-lane.ts"
+      ],
       "@chronolog/materializer/reducer-host": [
         "packages/materializer/src/reducer-host.ts"
       ],
@@ -116,6 +161,15 @@
       "@chronolog/transport-webrtc/native": [
         "packages/transport-webrtc/src/native.ts"
       ],
+      "@chronolog/state-tree": [
+        "packages/state-tree/src/index.ts"
+      ],
+      "@chronolog/state-tree/check": [
+        "packages/state-tree/src/check.ts"
+      ],
+      "@chronolog/state-tree/rights": [
+        "packages/state-tree/src/rights.ts"
+      ],
       "@chronolog/authority": [
         "packages/authority/src/index.ts"
       ],
@@ -139,6 +193,9 @@
       ],
       "@chronolog/peer-session/webrtc": [
         "packages/peer-session/src/webrtc.ts"
+      ],
+      "@chronolog/peer-session/link-stream": [
+        "packages/peer-session/src/link-stream.ts"
       ],
       "@chronolog/peer-session/webrtc-native": [
         "packages/peer-session/src/webrtc-native.ts"

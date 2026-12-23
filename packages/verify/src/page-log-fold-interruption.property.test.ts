@@ -10,6 +10,7 @@ import {
   LogSession,
   notaryPolicy,
   type LogServiceApi,
+  stateRootOf,
 } from '@chronolog/peer-session'
 
 /** The test logs' settlement window: long enough for a write to reach the signer on a loaded machine. */
@@ -128,7 +129,7 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         const clean = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
         await clean.sync()
         const reference = clean.session.getEngine('app')
-        expect(reference.computeStateRoot()).toBe(writer.session.getEngine('app').computeStateRoot())
+        expect(stateRootOf(reference)).toBe(stateRootOf(writer.session.getEngine('app')))
 
         const blocked = new Set(faults.blocked.map(i => hashes[i]!))
         const crashing = new Set(faults.crashes)
@@ -173,7 +174,7 @@ describe('page-log fold: host faults on one replica never decide a fact', () => 
         agrees()
         expect(faulty.status.interruptedFolds).toEqual([])
         const healed = faulty.session.getEngine('app')
-        expect(healed.computeStateRoot()).toBe(reference.computeStateRoot())
+        expect(stateRootOf(healed)).toBe(stateRootOf(reference))
         expect(healed.exportState()).toEqual(reference.exportState())
         for (const id of ids) expect(healed.getOutcome(id, 0)).toEqual(reference.getOutcome(id, 0))
         for (const s of [writer, clean, faulty]) await s.close()

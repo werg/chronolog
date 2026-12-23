@@ -7,8 +7,7 @@
 ## 1. Purpose and Equivalence Contract
 
 Chronolog's authority subsystem expresses membership, capabilities, settlement verification,
-takeover governance, publishing rules, builder trust, sovereign fuel budgets, ingress rate limits,
-notification revocation, and Paranoid trust axes in **one deterministic, terminating, stratifiable
+publishing rules, builder trust, sovereign fuel budgets and ingress rate limits in **one deterministic, terminating, stratifiable
 Datalog language**.
 
 Two evaluators implement this specification:

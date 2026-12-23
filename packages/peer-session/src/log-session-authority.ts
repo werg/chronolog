@@ -36,6 +36,10 @@ export interface LogSessionAuthorityAccess {
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly checkpointBases: Map<string, LogCheckpointBase>
   readonly staleCheckpoints: Set<string>
+  /** `LogSession.holdEarlier`. */
+  holdEarlier(domain: string): Promise<void>
+  /** Whether what the log withdrew since `domain`'s base was made is all held here, so none of it is in the base. */
+  withdrawnSince(domain: string): boolean
   readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
   rebuildDomainEngine(domain: string): Promise<void>
   readonly now: () => number
@@ -81,8 +85,10 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
     const settled = session.settledHistory.get(domain) ?? []
     const known = session.knownFacts.get(domain)
     const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
+    // A base of this device's own that holds one of them makes way for the history
+    if (!session.withdrawnSince(domain)) await session.holdEarlier(domain)
     const base = session.checkpointBases.get(domain)
-    if (base !== undefined && base.withdrawn < withdrawn.size) session.staleCheckpoints.add(domain)
+    if (base !== undefined && !session.withdrawnSince(domain)) session.staleCheckpoints.add(domain)
     if (!touched) continue
     session.settledEngines.delete(domain)
     await session.rebuildDomainEngine(domain)
@@ -110,6 +116,14 @@ async function repairServiceAnchors(session: LogSessionAuthorityAccess, response
   if (repair.length === 0 || !session.host) return
   // Best effort: the statements also reach the service from other devices
   await session.host.putAnchors(session.logId, repair.slice(0, 256)).catch(() => undefined)
+}
+
+/** `domain`'s first page as a boot answer carries it, or undefined when it carries none or was cut short on its way. */
+export function bootFirstPage(response: BootResponse, domain: string): PullAfterResponse | undefined {
+  const page = response.firstPages[domain], next = response.cursors[domain], nextAnchors = response.anchorCursors?.[domain]
+  const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain]
+  if (page === undefined || next === undefined || nextAnchors === undefined || entries?.length !== page.entries || anchors?.length !== page.anchors) return undefined
+  return { entries, anchors, next, nextAnchors, more: page.more }
 }
 
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
@@ -174,26 +188,12 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     }
     // An empty public domain offered a checkpoint gets its programs from the bundle (its working
     // set): bind it once the checkpoint is checked and installed, not from the service before. A
-    // refused or unreadable bundle changes nothing: the bindings then fetch what they lack as before
-    // A verified first page (complete OR partial via `bootPages`) avoids re-downloading page 1 entries
-    // and anchors on `pullAfter`. If a transport truncated the advertised pages, discard the optimization.
-    const completeIntact = Object.entries(response.completePages ?? {}).every(([domain, page]) =>
-      page?.next === response.cursors?.[domain] && page?.entries === response.deltaEntries[domain]?.length &&
-      page?.anchors === response.anchors?.[domain]?.length && typeof page?.nextAnchors === 'string')
-    const bootPagesIntact = Object.entries(response.bootPages ?? {}).every(([domain, page]) =>
-      page?.next === response.cursors?.[domain] && page?.entries === response.deltaEntries[domain]?.length &&
-      page?.anchors === response.anchors?.[domain]?.length && typeof page?.nextAnchors === 'string' && typeof page?.more === 'boolean')
-    const intact = completeIntact && bootPagesIntact
+    // refused or unreadable bundle changes nothing: the bindings then fetch what they lack
     const firstPage = (domain: string): PullAfterResponse | undefined => {
-      if (!intact) return undefined
-      const meta = response.bootPages?.[domain] ?? (response.completePages?.[domain] ? { ...response.completePages[domain], more: false } : undefined)
-      const next = response.cursors?.[domain], nextAnchors = meta?.nextAnchors
-      const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain]
-      if (cursors[domain] !== undefined || session.serviceCursors.has(domain) || response.bestCheckpoints[domain] !== null ||
-        meta === undefined || typeof next !== 'string' || typeof nextAnchors !== 'string' || !entries || !anchors) return undefined
-      // Anchors from `response.anchors[domain]` were already verified and taken above; pass `[]` so
-      // `#pullDomain` advances `anchorCursors` to `nextAnchors` without verifying them twice.
-      return { entries, anchors: [], next, nextAnchors, more: meta.more }
+      if (cursors[domain] !== undefined || session.serviceCursors.has(domain)) return undefined
+      // `response.anchors[domain]` was verified and taken above: `[]`, so `#pullDomain` only moves on past them
+      const page = bootFirstPage(response, domain)
+      return page && { ...page, anchors: [] }
     }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => domain !== AUTHORITY_DOMAIN && cp?.bundle !== undefined &&
@@ -203,7 +203,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     try {
       const authCp = response.bestCheckpoints[AUTHORITY_DOMAIN] ?? null
       const authCursor = response.cursors?.[AUTHORITY_DOMAIN]
-      if (intact && authCp !== null && authCursor !== undefined && cursors[AUTHORITY_DOMAIN] === undefined) {
+      if (authCp !== null && authCursor !== undefined && cursors[AUTHORITY_DOMAIN] === undefined) {
         await session.takeBootDelta(AUTHORITY_DOMAIN, response.deltaEntries[AUTHORITY_DOMAIN] ?? [], authCursor, authCp)
         await session.pullAuthority()
       } else {
@@ -239,7 +239,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       // usable if this device installed that checkpoint (otherwise it replays from the start)
       const from = cursors[domain] !== undefined ? 'cursor' : response.bestCheckpoints[domain] ?? null
       const page = firstPage(domain)
-      if (intact && !page && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
+      const cutShort = response.firstPages[domain] !== undefined && bootFirstPage(response, domain) === undefined
+      if (!page && !cutShort && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
       await session.pullDomain(domain, page)
     }))
     return { response, unwrappedLockboxCount }

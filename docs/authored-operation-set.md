@@ -34,4 +34,4 @@ Late earlier writes can revise topic states, SQL rows and events, so:
 
 ## 5. Checkpoints
 
-An owner or admin device publishes a checkpoint of each domain as facts settle (`checkpoints.publishEvery`). A new device starts from an acceptable checkpoint and folds only the facts after it; replay from the genesis is opt-in (`checkpoints: { trust: 'none' }`). See [page-log checkpoints](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).
+An owner or admin device publishes a checkpoint of each domain as facts settle: after `checkpoints.publishEvery` of them, or after any number once nothing more settles for `checkpoints.quietMs` (15 s). So a small page has one too. A new device starts from an acceptable checkpoint and folds only the facts after it; replay from the genesis is opt-in (`checkpoints: { trust: 'none' }`). See [page-log checkpoints](CRDT_CONTRACT.md#page-log-checkpoints-readers-start-from-them).

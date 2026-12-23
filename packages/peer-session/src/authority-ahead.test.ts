@@ -7,6 +7,7 @@
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -46,7 +47,7 @@ async function page() {
   const publish = async (app: LogApplicationSession, bundle: LogCheckpointBundle) => {
     const ref = await app.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' }) as { hash: string }
     await app.session.publishContent([ref.hash])
-    await publishCheckpointClaim(host, genesis.logId, { domain: bundle.header.domain, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, content: bundle.content, signer: owner, bundle: { roots: [ref.hash], refs: [ref] } })
+    await publishCheckpointClaim(host, genesis.logId, { domain: bundle.header.domain, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, state: bundle.header.state?.hash ?? null, signer: owner, bundle: { roots: [ref.hash], refs: [ref] } })
   }
   const count = async (app: LogApplicationSession, topic = 'counter') => (await app.query<{ n: number } | null>(topic, null))?.n ?? 0
   const cutOf = async (domain: string) => (await host.getLatestCheckpoint(genesis.logId, domain))?.throughMs ?? Number.NEGATIVE_INFINITY
@@ -353,7 +354,7 @@ describe('a change of rights the log refused as late', () => {
     await p.settle(app)
     const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, authority = header.authority!
     const forged = { ...header, authority: { ...authority, registers: { ...authority.registers, displayNames: new Map([...authority.registers.displayNames, [`pid:${p.writer.publicKeyHex}`, 'forged']]) } } }
-    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), nodes: [], externalPublicRoots: [], content: [] })
+    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), first: [], answers: [], programs: [] })
     let silent = false
     const mute = new Proxy(p.host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown
@@ -380,7 +381,7 @@ describe('a change of rights the log refused as late', () => {
     // Without the writer: what it writes from here on folds to nothing under it
     const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, authority = header.authority!
     const forged = { ...header, authority: { ...authority, registers: { ...authority.registers, revoked: new Set([p.writer.publicKeyHex]) } } }
-    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), nodes: [], externalPublicRoots: [], content: [] })
+    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), first: [], answers: [], programs: [] })
     expect(await app.publishCheckpoint('app')).toHaveLength(1)
     await app.write('counter', 'inc', {})
     await app.caughtUp()
@@ -405,7 +406,7 @@ describe('a change of rights the log refused as late', () => {
     await reader.caughtUp()
     const whole = await p.open(undefined, { trust: 'none' })
     expect([await p.count(reader), await p.count(whole)]).toEqual([4, 4])
-    expect(reader.session.getEngine('app').computeStateRoot()).toBe(whole.session.getEngine('app').computeStateRoot())
+    expect(stateRootOf(reader.session.getEngine('app'))).toBe(stateRootOf(whole.session.getEngine('app')))
   }, 60_000)
 
   for (let seed = 1; seed <= 12; seed++) it(`random changes, writes and checkpoints, some late (${seed}): a new device is as one that replays`, async () => {

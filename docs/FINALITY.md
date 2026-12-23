@@ -434,6 +434,9 @@ What goes, for both:
 
 - The service hands out neither the body nor any content that only this fact declared. In a private
   domain that is the sealed entry, so an old copy of the group's key gets nothing from the service.
+- It deletes the bytes in the same commit, with everything only that content linked. What another fact
+  names, or another log in the same store, stays. In a bucket the objects themselves go later: after the
+  grace for readers, and packs at the next sweep ([deleting](PERFORMANCE.md#a-log-in-a-bucket)).
 - The service drops the domain's earlier checkpoints as soon as there is a new one, since their state
   may hold the content.
 - Devices no longer pass the fact on, neither over links nor in exports nor when they give a service
@@ -441,11 +444,21 @@ What goes, for both:
 
 What can't be recalled:
 
-- Copies on devices that already have the fact, and in HTTP caches on the way.
+- Copies on devices that already have the fact or its content, and in their browsers' caches. A device
+  hands content it holds on to the peers linked to it, by its hash.
+- Copies in a host's cache in front of the service, unless the host sees to it. Content is served as
+  unchangeable, for a year. A host keeps a number per log that rises with every `withdraw` and `hide`
+  (`authorityListener` tells it) and puts it into the cache's keys: then no older copy is found.
+- Content somebody sends again. It is there again once a new fact names it.
 - What a program keeps of it in its state. The state must stay the same everywhere, so only a command
   of the program can remove that.
-- The stored bytes, until the operator's next sweep (`sweepUnretainedRoots`). Nobody gets them from the
-  service in the meantime, unless another log on it holds the same content.
+
+**Removing a person** is something else. It takes nothing back, but they get nothing new: the groups they
+were in go on with a new key, and what is written from then on is sealed with that one. The address of a
+page stays the same. Whoever knows it and a piece of content's hash can still fetch it; content of a private
+domain comes sealed, so an old key opens what it opened before and nothing later. The service asks for no
+right on each read of content, since that would cost page loads a request. Whoever could read something
+once may have kept it anyway.
 
 No program can fold a fact without its body. A device that never had a hidden fact therefore starts
 from a checkpoint past it. An owner's or administrator's device publishes one when it hides something,
@@ -680,7 +693,7 @@ of it.
 A device that starts a domain from a checkpoint reads the anchor statements after it, not every
 statement since the page began. The checkpoint's header (`anchorHeads`, signed through the
 claimed root) names each signer's chain head: the signer's last statement dated at or before the
-cut, by seq and hash, with the listings its earlier statements made that the checkpoint does not
+cut, by seq, time and hash, with the listings its earlier statements made that the checkpoint does not
 settle (`carried`: the first listing of each id its publisher cannot place as a fact dated at or
 before the cut, at the time the listing shows). The device starts each such chain there
 (`AnchorBook.startAt`):
@@ -824,8 +837,8 @@ authority starts from the genesis the page was opened with, so the device knows 
 before anything arrives.
 
 Links carry facts, statements, keys, registry program bodies and checkpoints, not other content:
-a topic's reducer module that is not already in the device's store (a public checkpoint carries its
-working set) and blobs are still fetched from the service by hash. A device that reaches no service
+a topic's reducer module that is not already in the device's store (a checkpoint brings its
+programs along) and blobs are still fetched from the service by hash. A device that reaches no service
 at all reads a domain over its links only once those are held.
 
 ### Service connection: one hibernating socket
@@ -846,36 +859,33 @@ signed.
 
 ## Time-sensitive features
 
-Each feature, the clock it read before, and what it needs now. "Fold" means every replica must agree.
-"Local" means one node decides alone.
+What each feature reads. "Fold" means every replica must agree. "Local" means one node decides alone.
 
-| Feature | Where | Clock before | Fold or local | Needs now |
-| --- | --- | --- | --- | --- |
-| Authority order and permission positions | `log-authority-view.ts`, `domain-fold.ts` | Notary receipt | Fold | Author time, with anchors bounding backdating (the revocation window) |
-| Finality (watermark), `queryFinal`, settled history | `log-session.ts` | Service clock − 5 s | Fold boundary | The final cut from anchors |
-| Arrival-order domains | `log-session.ts` | Notary receipt | Fold | Removed |
-| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Receipt time vs issuer clock | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and anchors bound expiry stretching to `slackMs` |
-| Guest attestation (`guestStanding`, 30 s PoP skew) | `datalog-authority.ts` | Author time (data fold), receipt time (service) | Fold | Author time in both. Anchors bound expiry |
-| Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Receipt time | Fold | Author time with anchors. Use counts are order-only |
-| Proposals (expiry, lapse) | `datalog-authority.ts` | Receipt time | Fold | Author time with anchors |
-| Recovery delay (`requestedAtMs + delayMs`) | `datalog-authority.ts` | Receipt time | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
-| Delegation `expiresAtMs`, `maxStalenessMs` | `datalog-authority.ts` | Target receipt time vs source cut | Fold | Author time with anchors. The source cut must be final (signed exported cut at `F`) |
-| Key epochs, `minWriteEpoch` | `datalog-authority.ts` | Receipt position | Fold | Authored position with anchors. `maxOpsPerEpoch` counts facts and needs no clock |
-| Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Author time | Fold | Author time with anchors and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
-| Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Author time | Fold | Unchanged |
-| Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Author time | Fold | Author time with anchors. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |
-| Proc timers (fire when `authorTime >= nextDeadlineMs`) | proc-tree std program | Author time | Fold | Author time and the hold rule. Firing early is bounded by `maxFutureSkewMs` |
-| Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` in the Tendriller repository | Author time (`session.nextAuthorTime`) | Fold | Unchanged. A timer reads the process tree as the device holds it and never waits for finality |
-| Tendriller key delivery | `server/src/log-service.ts` | Watermark | Local | Authority finality: trigger on a new final cut |
-| Checkpoint claims | `log-service-runtime.ts` | Watermark | Fold-relevant | The final cut `F`. When to publish stays local |
-| Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Service clock and watermark | Local | Behind a checkpoint at a final cut. The age floor stays local |
-| Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Notary-signed service time | Fold | Exporter-signed cut at `F` |
-| Request freshness, signal nonces | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
-| Ingress rate limit | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
-| Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Service clock (in-memory windows) | Local | Author-time windows in authored order, decided in the fold; refused as `quota` ([guest limits](#guest-limits)) |
-| Guest limits on content uploads | `log-service-runtime.ts` | Service clock | Local | Unchanged, with the window's guest facts counted |
-| Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Issuer vs receiver clock | Local | Read on the receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`). Devices further apart than 30 s used to drop each other's frames and never linked |
-| Game simulation ticks | none found | | | A reducer tick is a fact. It reads author time like proc timers |
+| Feature | Where | Fold or local | Time it reads |
+| --- | --- | --- | --- |
+| Authority order and permission positions | `log-authority-view.ts`, `domain-fold.ts` | Fold | Author time, with anchors bounding backdating (the revocation window) |
+| Finality, `queryFinal`, settled history | `log-session.ts` | Fold boundary | The final cut from anchors |
+| Join attestation freshness (`IssuedAt − skew <= Now <= Expires`) | `datalog-authority.ts` | Fold | Author time. The issuer's `issuedAtMs` is a lower bound, and anchors bound expiry stretching to `slackMs` |
+| Guest attestation (`guestStanding`, 30 s PoP skew) | `datalog-authority.ts` | Fold | Author time in both. Anchors bound expiry |
+| Invites (`expiresAtMs`, `maxUses`) | `datalog-authority.ts` | Fold | Author time with anchors. Use counts are order-only |
+| Proposals (expiry, lapse) | `datalog-authority.ts` | Fold | Author time with anchors |
+| Recovery delay (`requestedAtMs + delayMs`) | `datalog-authority.ts` | Fold | Author time. A not-before check is bounded by the hold rule. Choose `delayMs >> maxFutureSkewMs` |
+| Delegation `expiresAtMs`, `maxStalenessMs` | `datalog-authority.ts` | Fold | Author time with anchors. The source cut must be final (signed exported cut at `F`) |
+| Key epochs, `minWriteEpoch` | `datalog-authority.ts` | Fold | Authored position with anchors. `maxOpsPerEpoch` counts facts and needs no clock |
+| Token-bucket quotas | `chronolog/quotas` (`std/programs/quotas.mjs`) | Fold | Author time with anchors and the hold rule (future dating refills a bucket by at most `maxFutureSkewMs`) |
+| Reducer clock (`op_time()`, `ctx.authorTimeMs`, proc-tree deadlines) | materializer, `log-programs.ts` | Fold | Author time |
+| Sudo vote deadlines (request author time + 120 s) | chronolog-os `os-services-topic.mjs` | Fold | Author time with anchors. A late vote can be backdated only within the open window, so sensitive domains use `slackMs` below the vote period |
+| Proc timers (fire when `authorTime >= nextDeadlineMs`) | proc-tree std program | Fold | Author time and the hold rule. Firing early is bounded by `maxFutureSkewMs` |
+| Tendriller `TENDRIL_PROC_TIMERS` | `tools/cli/lib/proc-timers.mjs` in the Tendriller repository | Fold | Author time (`session.nextAuthorTime`). A timer reads the process tree as the device holds it and never waits for finality |
+| Tendriller key delivery | `server/src/log-service.ts` | Local | Authority finality: a new final cut triggers it |
+| Checkpoints | `log-service-runtime.ts` | Fold-relevant | The final cut `F`. When to publish stays local |
+| Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Local | Behind a checkpoint at a final cut. The age floor stays local |
+| Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Fold | The exporter's signed cut at `F` |
+| Request freshness, signal nonces | `log-service-runtime.ts` | Local | The service's clock (it guards its own API) |
+| Ingress rate limit | `log-service-runtime.ts` | Local | The service's clock (it guards its storage) |
+| Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Fold | Author-time windows in authored order; refused as `quota` ([guest limits](#guest-limits)) |
+| Guest limits on content uploads | `log-service-runtime.ts` | Local | The service's clock, with the window's guest facts counted |
+| Signal frames (TTL 120 s, skew 30 s), presence TTL | `log-signal-frame.ts`, `log-signals.ts` | Local | The receiver's clock: a frame from a device whose clock is off by more than 30 s, up to the request freshness (5 min), counts as issued on arrival and lives as long as its sender gave it (`signalClockOffset`) |
 
 Nothing on this list needs trusted time. Expiries need anchors to bound backdating, not-before checks
 need the hold rule, and the rest is local.

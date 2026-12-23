@@ -918,16 +918,16 @@ async function inspectSqliteDevice(
       }
       return { kind: 'device', path: devicePath, logs }
     }
-    const state = await new LogSessionStore(store, logId).load()
+    const state = await new LogSessionStore(store, logId).load(() => undefined)
     if (state === null) throw new Error(`INSPECT_LOG_NOT_FOUND:${logId}`)
     const genesis = state.genesis
     if (genesis.logId !== logId || computeGenesisLogId(genesis) !== logId) throw new Error('INSPECT_GENESIS_MISMATCH')
     const domains = genesis.domains.map(({ domain }) => ({
-      domain, facts: state.facts.get(domain)?.size ?? 0, checkpoint: state.checkpointBases.has(domain),
+      domain, facts: state.domains.get(domain)?.facts.size ?? 0, checkpoint: state.checkpointBases.has(domain),
     }))
     const info: Record<string, unknown> = { kind: 'device', path: devicePath, logId, domains, pending: state.outbox.length }
     if (opId !== undefined) {
-      for (const [domain, facts] of state.facts) {
+      for (const [domain, { facts }] of state.domains) {
         const fact = facts.get(opId)
         if (fact === undefined || computeFactId(fact) !== opId) continue
         info.operation = { opId, domain, authorTimeMs: fact.authorTime, pending: state.outbox.some(entry => entry.factId === opId) }

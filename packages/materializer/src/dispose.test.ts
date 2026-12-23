@@ -16,7 +16,7 @@ describe('QuickJsSandbox.dispose', () => {
       imports: { counter: `cas:sha256-${hash}` }, builtins: {}, moduleSpecifier: 'counter', exportName: 'default',
       logId: 'ab'.repeat(32), method: 'reduce', state: 0, payload: { delta: 2 }, topics: {},
       tx: { opId: '1'.repeat(64), author: '2'.repeat(3904), operationId: 'a', authorTimestampMs: 1 },
-      cas, casPartition: 'public', readOnly: false, publicOnly: false, executionState: null,
+      cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 200_000,
     }
     // A local query without an image uses a pooled runtime that dispose must release.

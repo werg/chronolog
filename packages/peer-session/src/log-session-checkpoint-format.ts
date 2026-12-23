@@ -1,43 +1,17 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState, type TopicPage } from '@chronolog/kernel'
+import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import type { StateRef } from './domain-tree.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
-import type { TransferredCasNode } from './log-session-types.js'
 import type { AnchorChainHead } from './log-anchors.js'
 import type { AuthorityRegistersRecord, BindRegister, GuestLimits } from './datalog-authority.js'
 import type { CheckpointSequence } from './log-session-lane.js'
-
-/**
- * Public topic states at or above this CBOR byte length are segmented into independent public CAS
- * nodes (`LogCheckpointHeader.topicPages`) so cold readers fetch only the topics they actually touch
- * and long histories with hundreds of historical topics keep checkpoint headers O(topic count).
- */
-export const CHECKPOINT_TOPIC_PAGE_INLINE_BYTES = 8192
-
-/** Externalized CAS-backed topic page inside a public checkpoint header. */
-export interface CheckpointTopicPage {
-  readonly ref: string
-  readonly digest: string
-}
-
-const checkpointTopicPageHashes = new WeakMap<TopicPage, string>()
-
-/** Remember which public CAS node backs a lazy checkpoint `TopicPage` for O(1) re-export and snapshot staging. */
-export function registerCheckpointTopicPage(page: TopicPage, casHash: string): TopicPage {
-  checkpointTopicPageHashes.set(page, casHash)
-  return page
-}
-
-/** Return the public CAS hash backing `page` if it came from a segmented checkpoint. */
-export function checkpointTopicPageHash(page: TopicPage): string | undefined {
-  return checkpointTopicPageHashes.get(page)
-}
 
 /**
  * The format of a checkpoint bundle's header (`LogSession.exportCheckpoint`) and of the base a
  * device stores from it. A bundle or stored base of any other format is unreadable: a reader
  * refuses the bundle, and a device drops the base and folds the domain again from the start.
  */
-export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint/v4'
+export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint'
 
 /** A domain's final fold through the final cut `throughMs` (author time) and its referenced content. */
 export interface LogCheckpointHeader {
@@ -47,10 +21,8 @@ export interface LogCheckpointHeader {
   readonly throughMs: number
   /** Facts the fold applied (those of an earlier checkpoint included). */
   readonly entryCount: number
-  readonly state: DomainFoldState
-  /** Per-topic externalized public CAS topic pages (keyed by topic name); inline value slot in `state.topics` is `null`. */
-  readonly topicPages?: Readonly<Record<string, CheckpointTopicPage>>
-  readonly nodes: readonly string[]
+  /** The state's root, and where its parts are found (domain-tree.ts). Absent for the authority, whose registers stand below. */
+  readonly state?: StateRef
   /** How many ids of the domain the log had withdrawn when the checkpoint was made: they are left out of it. */
   readonly withdrawn: number
   /**
@@ -106,16 +78,32 @@ export interface GuestQuotaCarried {
   readonly limits: Required<GuestLimits>
 }
 
-/** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */
+/** A question every device of a page asks when it opens it (`OpenLogApplicationOptions.firstQueries`). */
+export interface FirstQuery { readonly topic: string; readonly input: unknown }
+/** What a new device reads until it has asked them, and what it is told (`LogSession.#askFirst`). */
+export interface FirstReads {
+  readonly parts: readonly string[]
+  /** `program`: the one that answered, by its hash. */
+  readonly answers: readonly { readonly topic: string; readonly input: unknown; readonly program: string; readonly result: unknown }[]
+}
+
+/** A checkpoint ready to publish: the header, and its root, which a claim signs. Its state's parts have to be at the service before anybody can start from it. */
 export interface LogCheckpointBundle {
-  /** Publication work only. The signed state already commits to these subtrees. */
-  readonly externalPublicRoots: readonly string[]
-  /** The content the state names, by root, public or sealed (`PublishedCheckpoint.content`). */
-  readonly content: readonly string[]
   readonly header: LogCheckpointHeader
   readonly stateRoot: string
-  readonly nodes: readonly TransferredCasNode[]
+  /** The parts of the state that the page asks for first (`askFirst`), then those on top, as many as go along (`FIRST_PARTS_BYTES`). Another choice of them costs a reader time and nothing else. */
+  readonly first: readonly Uint8Array[]
+  /** What the page's first queries answered to this state. It stays on this device. */
+  readonly answers: FirstReads['answers']
+  /** The content that the domain's programs are made of, for who does not have them yet. Nobody relies on it: another node than the one a binding names is passed over. */
+  readonly programs: readonly Uint8Array[]
 }
+
+/** So many bytes of programs go along at most. */
+export const PROGRAMS_BYTES = 2 * 1024 * 1024
+
+/** So many bytes of a state go along with the checkpoint: a small one whole, and a reader of a larger one asks for what it looks at. */
+export const FIRST_PARTS_BYTES = 96 * 1024
 
 /** Where a domain's final fold starts when it booted from a checkpoint. */
 export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string }
@@ -171,8 +159,8 @@ export function sameCheckpointBase(a: { readonly throughMs: number; readonly sta
 }
 
 /** A checkpoint bundle's bytes (what is stored as content and fetched by readers). */
-export function encodeCheckpointBundle(bundle: Pick<LogCheckpointBundle, 'header' | 'stateRoot' | 'nodes'>): Uint8Array {
-  return encodeKernelCbor({ header: encodeCheckpointHeader(bundle.header), nodes: bundle.nodes })
+export function encodeCheckpointBundle(bundle: Pick<LogCheckpointBundle, 'header' | 'first' | 'programs'>): Uint8Array {
+  return encodeKernelCbor({ header: encodeCheckpointHeader(bundle.header), first: bundle.first, programs: bundle.programs })
 }
 
 const CHECKPOINT_CBOR_LIMITS = Object.freeze({
@@ -181,9 +169,10 @@ const CHECKPOINT_CBOR_LIMITS = Object.freeze({
   maxBlobBytes: 128 * 1024 * 1024,
 })
 
-/** A checkpoint bundle's header (as sent, and decoded) and content nodes. */
-export function decodeCheckpointBundle(bytes: Uint8Array): { readonly headerText: string; readonly header: LogCheckpointHeader; readonly nodes: readonly TransferredCasNode[] } {
-  const decoded = decodeKernelCbor(bytes, CHECKPOINT_CBOR_LIMITS) as { header?: unknown; nodes?: unknown }
-  if (typeof decoded?.header !== 'string' || !Array.isArray(decoded.nodes)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
-  return { headerText: decoded.header, header: decodeLogWire(decoded.header) as LogCheckpointHeader, nodes: decoded.nodes as TransferredCasNode[] }
+/** A checkpoint bundle's header (as sent, and decoded) and what came along. */
+export function decodeCheckpointBundle(bytes: Uint8Array): { readonly headerText: string; readonly header: LogCheckpointHeader; readonly first: readonly Uint8Array[]; readonly programs: readonly Uint8Array[] } {
+  const decoded = decodeKernelCbor(bytes, CHECKPOINT_CBOR_LIMITS) as { header?: unknown; first?: unknown; programs?: unknown }
+  const nodes = (of: unknown): of is Uint8Array[] => Array.isArray(of) && of.every(node => node instanceof Uint8Array)
+  if (typeof decoded?.header !== 'string' || !nodes(decoded.first) || !nodes(decoded.programs)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
+  return { headerText: decoded.header, header: decodeLogWire(decoded.header) as LogCheckpointHeader, first: decoded.first, programs: decoded.programs }
 }

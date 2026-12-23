@@ -85,7 +85,7 @@ async function log(byRoles = false) {
     if (bundle === null) return false
     const ref = await app.content.put(encodeCheckpointBundle(bundle), { visibility: 'public' }) as { hash: string }
     await app.session.publishContent([ref.hash])
-    await publishCheckpointClaim(host, genesis.logId, { domain: AUTHORITY_DOMAIN, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, content: bundle.content, signer, bundle: { roots: [ref.hash], refs: [ref] } })
+    await publishCheckpointClaim(host, genesis.logId, { domain: AUTHORITY_DOMAIN, throughMs: bundle.header.throughMs, stateRoot: bundle.stateRoot, state: bundle.header.state?.hash ?? null, signer, bundle: { roots: [ref.hash], refs: [ref] } })
     return true
   }
   const finality = async (domain: Domain, slackMs: number) =>
@@ -466,15 +466,17 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
     expect([shown(app, 'a').length, shown(app, 'b').length]).toEqual([4, 2])
     await app.session.authorityCheckpointChecked()
     await app.close()
-    const of = `ls/${l.genesis.logId}/`, own = ops.flatMap(([key], i) => key.startsWith(of) ? [i] : [])
+    // What a session reads when it opens, and the log itself (`LogSessionStore`)
+    const of = `ls/${l.genesis.logId}/`, log = `le/${l.genesis.logId}/`, ofLog = (key: string) => key.startsWith(of) || key.startsWith(log)
+    const own = ops.flatMap(([key], i) => ofLog(key) ? [i] : [])
     expect(own.length).toBeGreaterThan(10)
     let shownIn = 0
     for (const end of own) {
       const left = new MemoryBytesStore()
-      for (const [i, [key, bytes]] of ops.entries()) if (i < end || !key.startsWith(of)) await (bytes === null ? left.delete(key) : left.put(key, bytes))
-      const held = new Set(ops.slice(0, end).filter(([, bytes]) => bytes !== null).map(([key]) => key.slice(of.length)))
-      const facts = (d: Domain) => [...held].filter(k => k.startsWith(`f/${d}/`)).length + (held.has(`cb/${d}`) ? 1 : 0)
-      if (!held.has('cb/authority')) { expect(facts('a') + facts('b'), `after ${end}`).toBe(0); continue }
+      for (const [i, [key, bytes]] of ops.entries()) if (i < end || !ofLog(key)) await (bytes === null ? left.delete(key) : left.put(key, bytes))
+      const held = new Set(ops.slice(0, end).filter(([, bytes]) => bytes !== null).map(([key]) => key))
+      const facts = (d: Domain) => [...held].filter(k => k.startsWith(`${log}${d}/`) && k.split('/')[4] === 'f').length + (held.has(`${of}cb/${d}`) ? 1 : 0)
+      if (!held.has(`${of}cb/authority`)) { expect(facts('a') + facts('b'), `after ${end}`).toBe(0); continue }
       const again = await LogApplicationSession.open({ genesis: l.genesis, identity: l.admin, host: through(l.host, async () => { throw new Error('OFFLINE') }), store: left, syncIntervalMs: 0, now: l.now })
       again.setOnline(false)
       for (const d of ['a', 'b'] as const) {

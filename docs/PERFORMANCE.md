@@ -39,7 +39,8 @@ statements carry their signers' signatures, and checkpoint nodes are checked by 
 1. **Reconciliation:** on open, for each domain both sides may read (the authority domain
    included), Negentropy finds the exact difference of two sets in O(difference · log n): the
    facts each holds, keyed `(authorTime, fact id)`, and the anchor statements, keyed
-   `(atMs, statement hash)`. Each side sends what the other lacks (`facts`, `envelopes`,
+   `(atMs, statement hash)`. They leave out the past that both have for certain
+   ([page peers](PAGE_PEERS.md)), so linking costs the same however long the log is. Each side sends what the other lacks (`facts`, `envelopes`,
    `anchors`, ≤ 256 items or 512 KiB a batch) and asks for what it lacks (`want`).
 2. **Live push:** new facts and statements go to every link at most once per link and item.
 3. **Program bodies:** a member asks a peer for a body its registry names (`body-want`); the peer
@@ -63,7 +64,7 @@ signals and rendezvous for members no link reaches (one hibernating socket per p
 
 Per operation the kernel does O(changed state) work: copy-on-write topic record, per-topic content
 hashes (`stateRoot` over topic hashes), append-only idempotency/outcome logs truncated on rewind,
-lazy `ctx.topic()` / `ctx.opOutcome()` host calls instead of serializing all state into the VM,
+lazy `ctx.topic()` host calls instead of serializing all state into the VM,
 positional snapshots (shallow copies), and query/describe caches keyed by the exact state they
 observe. Session rematerialize reuses stable kernel inputs and diffs only the replayed suffix.
 
@@ -127,6 +128,14 @@ stores only its own nodes. Two pieces make that so:
   `getContent` serves its nodes to any log after the log's own, a declared root under a shared root
   counts as held (`#absentContent` does not walk it), and `putContent` accepts a shared root. The
   service never writes or sweeps it.
+- **Content goes with the last that names it.** The service counts for each node of a log what names it:
+  the genesis, entries, the current checkpoints and the nodes that link it. When the last one goes, so do
+  the node and what only it linked, in the same commit, at the cost of what goes, however much the log
+  holds. Old entries whose bodies the history let go still count. An upload without an entry stays if it
+  was put as a root; nodes that no root took in go after a day (`sweepContent`, which a host calls now and
+  then). `deleteLog` deletes the log's content. Another log in the same store keeps what it holds itself.
+- **One service at a time writes a store**, or each call runs in `ObjectLog.transact`, which repeats it if
+  another came first. Content sent again at the moment its last entry is withdrawn is there for the new entry.
 - **A writer asks before it sends** (`log-content-probe.ts`). `publishContent` walks the new part of
   its roots breadth first. When that part reaches `CONTENT_PROBE_MIN_NODES` (64) nodes, or a node
   the device does not hold, it asks once, `holdsContent(logId, hashes)`, about the interior nodes it
@@ -154,6 +163,71 @@ for, closes the link. Without a peer or source, a read fails as before
 (`CAS_NODE_HASH_MISMATCH`, `CONTENT_MISSING` or the host's error). A read that succeeds at the host
 costs nothing more: the hash check is the one the store makes anyway (its memo of verified bytes).
 
+## A log in a bucket
+
+`ObjectLog` (`object-bytes-store.ts`) keeps a log's records and content in one bucket: R2, S3, GCS,
+MinIO or a disk behind the same calls. Whoever runs their own needs four things of it: a put of one
+object that succeeds only if the object is still the one that was read, reads that see every finished
+write, a range read, and plain put, delete and list. No database and no lock service.
+
+- **One object decides.** `manifest` is the only object that ever changes. It holds the root of a tree,
+  the newest changes (the tail, 64 KiB) and the names of what was retired. A small commit writes only
+  the manifest. When the tail is full, a commit moves it into the tree and writes the nodes that
+  changed into one pack. Values over 64 KiB are objects of their own, written before the manifest that
+  names them. A record and the content it names therefore come into force together or not at all.
+- **Bytes are stored as they are.** Records, the tree's nodes and the manifest have one form
+  (`encodeLogValue`): JSON for the structure, and behind it the keys, signatures and content it holds. A
+  leaf of the tree with 64 signed entries takes 394 KB where base64 took 671 KB, and is decoded in about a
+  tenth of the time.
+- **Commits share a put.** R2 takes one put of an object a second and answers 429 above that. What
+  arrives through one `ObjectLog` while a put is under way goes together into the next one. So a busy log
+  commits once a second, with everything that arrived in that second; content uploads need no puts
+  of the manifest of their own. A 429 is waited out, up to `patienceMs` (30 seconds). Several processes
+  that write one log take turns at the same put, so with N of them each gets about one in N seconds: a
+  host sends a log's writes through one process where it can (on Cloudflare, one Durable Object).
+- **A lost answer is no lost commit.** Each manifest has an id. A process that did not hear whether its
+  put took looks whether the manifest in force is its own.
+- **Deleting.** Commits delete what was retired longer ago than the grace for readers
+  (`readerGraceMs`, 10 minutes). `ObjectLog.sweep()` does the rest: it writes packs anew without what
+  the log dropped, and with `all` finds what a process left that ended in the middle of a commit. After
+  the last write of a log, sweep until it answers `done`; there is one grace period between two sweeps.
+- **No transaction inside another** on the same `ObjectLog`: the inner one would wait for the outer.
+
+Small commits stay small as the log grows. One 1 KB piece of content with its record, per commit:
+
+| Pieces in the log | Written per commit | Puts per commit | Reads to find one piece, cold |
+|---:|---:|---:|---:|
+| 1,000 | 32 KB | 1.02 | 3 |
+| 100,000 | 46 KB | 1.05 | 4 |
+| 1,000,000 | 58 KB | 1.05 | 4 |
+
+What a service without anything cached reads until a new device shows the page (measured with a bucket in
+memory, one `ObjectLog` per request; "before" is the store of 0.3):
+
+| Page | Reads before | of them one after another | KB | Reads now | one after another | KB |
+|---|---:|---:|---:|---:|---:|---:|
+| 200 notes of 300 bytes | 23 | 11 | 3,867 | 18 | 7 | 2,177 |
+| 2,000 operations | 76 | 61 | 7,449 | 36 | 18 | 3,094 |
+
+A service that has the page's packs in memory reads the manifest once per request and nothing else that did
+not change.
+
+## What a page loads
+
+A page's tab starts with 39 KB of Chronolog and its worker with 662 KB (gzip). `page-size.check.ts` holds
+both to a limit and fails when something meant for later is in them:
+
+- **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
+  the log's content, by hash. Only a page that binds one itself loads its text
+  (`seedStandardModules(cas, names)`), and the import map it gets names no others, so a new device fetches
+  no program that nothing reaches.
+- **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
+  process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
+- **The server's side of a log** is no part of a page.
+
+Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
+for use offline. When a part arrives never changes a result.
+
 ## Lazy builtins
 
 Small builtins (`chronolog:crypto`, `cas`, `wasm`, `pages`, `prolly`) are part of the sandbox.
@@ -163,9 +237,11 @@ content of 0.4 MB to tens of MB. A device holds them in one `BuiltinRuntime`
 (`@chronolog/materializer/builtin-runtime`); one runtime can serve every session of a page's
 worker.
 
-- **One load, on demand.** `QuickJsSandbox({ builtins })` loads a provided builtin the first time
-  an invocation imports it. The import latches an uncatchable interruption
-  (`UnsupportedReducerRuntimeError`). The sandbox loads the builtin once (`load` is single flight
+- **One load, on demand.** `QuickJsSandbox({ builtins })` loads a provided builtin before the first
+  run of a program whose modules import it (`builtin-need.ts` reads that from the module graph), so
+  no run is started and thrown away for it. A builtin the graph does not show, as in a nested
+  query, is found by the import itself: it latches an uncatchable interruption
+  (`UnsupportedReducerRuntimeError`), and the sandbox loads the builtin once (`load` is single flight
   and is tried again after a failure), takes its driver, and runs the call again from the start.
   Only the final attempt's meter, usage and result are reported, and `vm.<method>` counts the call
   once. A failed or aborted load leaves the interruption in place. A fold treats that as a fault
@@ -191,6 +267,25 @@ worker.
   prefetch. Each entry has a phase (`idle | fetching | compiling | ready | failed`), loaded and
   total bytes, the reason it started and its error. `progress(builtin)` sums code and content
   ("Loading the Linux machine (34 of 52 MB)"), and `subscribe(listener)` reports every change.
+
+### Programs started early
+
+The first call of a program on a thread compiles and evaluates its modules, loads what it imports
+and opens its first SQLite database. The second takes the warm image (`quickjs-images.ts`).
+`startOnly` does the first part without calling anything (`program-start.ts`), so it can happen
+while nobody waits:
+
+- **While the log is still being asked for:** `startPrograms(programs, { cas, sandbox, signal })`
+  takes the programs an app expects its log to bind, for the topics of the first view and no
+  others. Abort `signal` when the log answers with other programs. Images are found by the
+  program's modules, import map, builtins and limits, so a log that binds another version never
+  runs what was started for this one.
+- **On a reducer worker that comes up later:** a page's first calls run on its own thread while the
+  worker loads. A worker that becomes ready with nothing to do starts the last eight programs that
+  ran, newest first.
+
+A start decides nothing: a program that does not start is reported by its first call.
+`vm.start` counts them; `vm.image.capture` counts what was compiled.
 
 ### Hints (page logs, `log-builtin-hints.ts`)
 
@@ -695,15 +790,11 @@ Ported from the uncommitted 2026-12-12 work (`wip/main-checkout-2026-12-12`, `53
 current checkpoint and boot path. Each one spares work on a trusted path and keeps the check that
 makes it safe.
 
-- **A public checkpoint carries its working set.** `exportCheckpoint` puts the modules, imports and
-  configuration the domain's bindings name at the cut (and every node they link) that the
-  publishing device holds first in the bundle, within the 2 MiB payload allowance; a derivation
-  descriptor the configuration names rides alone, without the program, image or packages it links,
-  which a trusting reader never runs (an executing one fetches them when it runs the step); the state's
-  pages fill what is left. Only public content goes in. *Trusted:* nothing new. The nodes are listed in the header, so the claimed state
-  root covers them, and `installCheckpoints` stores each with `putManyVerified` (hash checked) after
-  checking the claim, the claimer's role and the authority's final prefix. A node that does not
-  hash to its name refuses the whole checkpoint (`CAS_NODE_HASH_MISMATCH`), and the domain replays.
+- **A checkpoint brings its programs along.** `exportCheckpoint` puts the modules, imports and
+  configuration the domain's bindings name at the cut (and every node they link) into the bundle, up
+  to 2 MiB; a derivation descriptor goes without the program, image or packages it links, which a
+  trusting reader never runs. *Trusted:* nothing. A reader takes a node only when a binding it checked
+  names its hash; it passes over any other and fetches what it lacks.
 - **Bindings wait for the checked checkpoint.** On a boot that offers an empty public domain a
   checkpoint bundle, `bootFromHost` binds none of that domain's topics during the authority pull,
   and the builtin hints do not read its programs. It binds them once the checkpoint is installed or
@@ -836,32 +927,24 @@ mirror for a read view only when the complete state root matches. A past view
 or a race gets its own values. The last write alone cannot identify a value
 after a replay with different preceding operations.
 
-The domain commitment is the root of an order-keyed Prolly tree with domain
-`chronolog/domain-state/v1`. Its keys are kernel CBOR pairs of kind and name.
-Values are SHA-256 digests of kernel CBOR. A topic commits the tuple of binding
-(or empty string), digest of state (or null) and last accepted write (or null). An author
-commits the last operation ID and effective time. An imported fact ID commits
-true. A transaction marks dirty keys only on commit. Restore constructs the
-same tree from scratch. This changes domain roots and requires a coordinated
-upgrade across readers and writers. The tree reuses unchanged chunks, though
-its in-memory index can still copy arrays of pointers.
+The domain commitment is the root of its state tree ([state tree](STATE_TREE.md)). A new root costs what changed.
 
-Device fold snapshots use `chronolog/fold-snapshot/v5`. A manifest under
-`ls/<log>/fs/<domain>` references content-addressed topic values and groups
-of up to 64 outcomes under `fold-pages/<log>/<domain>/`. The store writes
-pages before replacing the manifest and retires superseded pages afterwards.
-A pre-publication crash can leave unreferenced pages. Startup checks the fold
-inputs before loading a part. Missing or damaged pages found during restore force
-replay. A bad page discovered later fails its demand read before any transition
-can commit. Published checkpoint bundles materialize the full cut.
+A device keeps its own fold of a domain: a record `ls/<log>/fs/<domain>` that names a state and groups
+of up to 64 outcomes. Their parts lie under `state-parts/<log>/<domain>/`, each under its hash and once,
+whoever names it: the settled state, the one shown, and the checkpoint the device started from share what
+is the same. The record also names the state that the device
+starts from next time, with what became of the facts before it ([the fold contract](CRDT_CONTRACT.md#a-device-starts-from-its-own-state)). Parts are written before the record that names them. When as much was written as is needed,
+the parts nobody names any more are removed (`KeptParts.keep`), so storage stays within about twice the
+state. Opening checks what went into the fold, then reads the top parts only. A part that is missing
+or damaged is fetched from the service; if it is not there either, the domain is folded again.
 
 Use `residentTopics: []` when an application uses `query` and `readView().query`.
 The worker sends topic names and heads, and only the topic values explicitly
 listed for synchronous access. Omission requests a complete synchronous
-mirror. Synchronous raw reads outside the list can throw `TOPIC_NOT_RESIDENT`.
+mirror. Synchronous raw reads outside the list can throw `TOPIC_NOT_RESIDENT`; without a list so can those of a topic that is not on the device yet.
 Outcome history is restored in batches even on a query-only device. A cold
-topic retains its content digest so root computation, view creation and a
-later save can all skip reading its body. A reducer worker requests a cold
+topic keeps its place in the tree, so a new root, a view and a
+later save need none of its body. A reducer worker requests a cold
 value on access through the invocation's own host read channel. Concurrent
 accesses to the same page share one checked read. Retiring a page that a
 pinned cut still references first brings that page into memory.

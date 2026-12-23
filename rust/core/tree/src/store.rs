@@ -87,6 +87,9 @@ pub enum What<'a> {
     /// A value in canonical CBOR. A list grows by an edit right after its end.
     Value(&'a [u8]),
     Record(&'a [u8; 64]),
+    /// A state of its own of which only the root is known: what stands there is `Missing`. Nothing checks the root, so it has to come from someone who made it.
+    /// It stands in a map. `private` tells whether it is that of a private state, which has to have its keys from this place (`keys_at`).
+    Known { root: &'a Digest, private: bool },
     /// Nothing is there any more: a map's entry, or items at the end of a list.
     Gone,
 }
@@ -339,7 +342,7 @@ impl Store {
         &self.bodies[id as usize]
     }
     /// Whether a tree is a private state's.
-    pub(crate) fn private(&self, tree: Id) -> bool {
+    pub fn is_private(&self, tree: Id) -> bool {
         matches!(self.body(tree), Body::Blind { .. } | Body::Stub { private: true })
     }
 
@@ -517,6 +520,20 @@ impl Store {
         };
         work[batch].add(id, block, &mut self.digests);
         false
+    }
+
+    /// Puts the part `made` in the place of `stub`, which has the same digest: from now on all trees with it know what is there.
+    pub(crate) fn fill(&mut self, stub: Id, made: Id) {
+        self.bodies[stub as usize] = core::mem::replace(&mut self.bodies[made as usize], Body::Free(NONE));
+        self.refs[made as usize] = 0;
+        self.give(made);
+    }
+    /// What stands at a place, under its blind if it has one.
+    pub(crate) fn content(&self, place: Id) -> Id {
+        match self.body(place) {
+            Body::Blind { content, .. } => *content,
+            _ => place,
+        }
     }
 
     /// `id`, about to be looked into.
@@ -726,9 +743,9 @@ impl Store {
     pub fn holds(&mut self, tree: Id, path: &[Vec<u8>], value: &[u8]) -> Result<bool> {
         let place = self.at(tree, path)?;
         let model = self.build(value, None)?;
-        let holds = if place == NONE { Ok(false) } else if self.private(tree) { self.same(model, place) } else { Ok(self.digest(model) == self.digest(place)) };
+        let holds = if place == NONE { Ok(false) } else if self.is_private(tree) { self.same(model, place) } else { Ok(self.digest(model) == self.digest(place)) };
         self.release(model);
-        if holds == Ok(false) && self.private(tree) {
+        if holds == Ok(false) && self.is_private(tree) {
             self.shows_neighbours();
         }
         holds
@@ -895,14 +912,33 @@ impl Store {
     // ----------------------------------------------------------------------------------------
     // Paths
 
+    /// The place at `path`, for `answer` and `Nodes::differ`.
+    pub fn place(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Option<Id>> {
+        self.at(tree, path).map(|place| Some(place).filter(|place| *place != NONE))
+    }
+
     /// The place at `path`, or NONE.
     pub(crate) fn at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Id> {
+        let place = self.closed_at(tree, path)?;
+        if place != NONE {
+            self.enter(place)?;
+        }
+        Ok(place)
+    }
+
+    /// The digest of what stands at `path`, which itself may be missing.
+    pub fn digest_at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Option<Digest>> {
+        self.closed_at(tree, path).map(|place| (place != NONE).then(|| self.digest(place)))
+    }
+
+    /// The place at `path`, not looked into, or NONE.
+    fn closed_at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Id> {
         steps_ok(path)?;
         // Nothing lies deeper
         if path.len() > MAX_DEPTH {
             return Ok(NONE);
         }
-        let private = self.private(tree);
+        let private = self.is_private(tree);
         let mut node = tree;
         for step in path {
             let content = self.enter(node)?;
@@ -924,8 +960,29 @@ impl Store {
                 return Ok(NONE);
             }
         }
-        self.enter(node)?;
         Ok(node)
+    }
+
+    /// The root of the pieces and the length of the long text or byte string at `path`, for whoever has its bytes from elsewhere.
+    pub fn long_at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<(Digest, u64)> {
+        let place = self.at(tree, path)?;
+        match (place != NONE).then(|| self.body(self.content(place))) {
+            Some(Body::Long(long)) => Ok((long.root, long.count)),
+            _ => Err(NO_PLACE),
+        }
+    }
+
+    /// The root of the state of its own that stands at `path`, a place in a map, without a look inside. None, if nothing is there.
+    pub fn root_at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Option<Digest>> {
+        steps_ok(path)?;
+        let (step, up) = path.split_last().ok_or(NO_PLACE)?;
+        let around = self.at(tree, up)?;
+        let Some(&Body::Map { root, count }) = (around != NONE).then(|| self.body(self.content(around))) else { return Err(NO_PLACE) };
+        let place = self.map_get(root, &layout::place(step))?;
+        if place == NONE && count > 0 && self.is_private(around) {
+            self.shows_neighbours();
+        }
+        Ok((place != NONE).then(|| self.digest(place)))
     }
 
     /// `path` as places and numbers, as keys are made with them. A place that is not there yet has keys too, if a map or list is around it.
@@ -942,6 +999,18 @@ impl Store {
             });
         }
         Ok(way)
+    }
+
+    /// The place at `path` in a map and the way there, whether it is closed or not.
+    pub(crate) fn state_at(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<(Id, Vec<At>)> {
+        self.aside(|s| {
+            let way = s.way(tree, path)?;
+            let around = s.at(tree, &path[..path.len().saturating_sub(1)])?;
+            match (way.last(), s.body(s.content(around))) {
+                (Some(At::Member(place)), &Body::Map { root, .. }) => Ok((s.map_get(root, place)?, way)),
+                _ => Err(NO_PLACE),
+            }
+        })
     }
 
     /// Runs what is no look that a witness would have to show.
@@ -1003,7 +1072,7 @@ impl Store {
         if edits.is_empty() {
             return Ok(());
         }
-        cover.ok = self.private(tree) == keys.is_some();
+        cover.ok = self.is_private(tree) == keys.is_some();
         let within = keys.and_then(|keys| Within::root(keys).ok());
         self.covers(tree, 0, edits, within, cover)
     }
@@ -1059,7 +1128,7 @@ impl Store {
         let sorted = in_order(edits)?;
         let made = self.edit_whole(tree, &sorted, keys);
         // The witness of a refused edit has to be enough for `covered`, which also notes the neighbours that this shows
-        if matches!(made, Err(Error::Edit(_) | Error::Value(_))) && !self.recordings.is_empty() && self.private(tree) {
+        if matches!(made, Err(Error::Edit(_) | Error::Value(_))) && !self.recordings.is_empty() && self.is_private(tree) {
             if let Err(Error::Memory) = self.covers_all(tree, &sorted, keys, &mut Cover { ok: true, made: None }) {
                 return Err(Error::Memory);
             }
@@ -1088,6 +1157,8 @@ impl Store {
             let content = match edits[0].what {
                 What::Value(item) => self.value(item, within.map(|w| &w.inside), MAX_DEPTH - depth)?,
                 What::Record(bytes) => self.add(Body::Record(Box::new(*bytes)))?,
+                What::Known { root, private } if depth > 0 && private == secret.is_some() => return self.add_known(Body::Stub { private }, *root),
+                What::Known { .. } => return Err(Error::Edit("a root of another kind of state, or in place of a whole one")),
                 What::Gone => return Err(Error::Edit("a state cannot go")),
             };
             return self.blinded(content, secret.as_ref());
@@ -1105,6 +1176,9 @@ impl Store {
             // An edit that ends here sets this member, whatever it was
             let ends = group[0].path.len() == depth + 1;
             let gone = ends && matches!(group[0].what, What::Gone);
+            if list && ends && matches!(group[0].what, What::Known { .. }) {
+                return Err(Error::Edit("a state of its own stands in a map"));
+            }
             let (index, place, at) = if list {
                 let index = layout::index(&path[depth], u64::MAX).ok_or(Error::Edit("an item of a list has a number"))?;
                 (index, EMPTY, At::Item(index))

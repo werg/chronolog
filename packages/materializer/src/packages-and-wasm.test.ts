@@ -116,7 +116,7 @@ async function reduce(sandbox: QuickJsSandbox, cas: ContentAddressedStore, ref: 
     imports: { 'app/main': ref }, builtins: { 'chronolog:crypto': CRYPTO_BUILTIN_ID, 'chronolog:wasm': WASM_BUILTIN_ID },
     moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
     tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), operationId: 'run', authorTimestampMs: 1 },
-    state, payload, topics: {}, cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null,
+    state, payload, topics: {}, cas, casPartition: 'public', readOnly: false,
     maxMemoryBytes: 32 * 1024 * 1024, maxFuel,
   })
   if (!result.ok) throw new Error(`${result.code}: ${result.detail ?? ''}`)
@@ -389,7 +389,7 @@ describe('chronolog:wasm: a large module compiles asynchronously, never in the c
         imports: { 'app/main': ref }, builtins: { 'chronolog:wasm': WASM_BUILTIN_ID },
         moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
         tx: { opId: '0'.repeat(64), author: '1'.repeat(64), operationId: 'run', authorTimestampMs: 1 },
-        state: 19, payload: { delta: 23 }, topics: {}, cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null,
+        state: 19, payload: { delta: 23 }, topics: {}, cas, casPartition: 'public', readOnly: false,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000, reportUsage: true,
         // A call that ends in an error is recorded as one, so the comparison reports it
       }).catch((error: unknown) => ({ error: String(error) }))
@@ -439,7 +439,7 @@ describe('chronolog:wasm: a large module compiles asynchronously, never in the c
           imports: { 'app/main': many.ref }, builtins: { 'chronolog:wasm': WASM_BUILTIN_ID },
           moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
           tx: { opId: '0'.repeat(64), author: '1'.repeat(64), operationId: 'run', authorTimestampMs: 1 },
-          state: null, payload: { delta: 1 }, topics: {}, cas, casPartition: 'public', readOnly: false, publicOnly: true, executionState: null,
+          state: null, payload: { delta: 1 }, topics: {}, cas, casPartition: 'public', readOnly: false,
           maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000, reportUsage: true,
         }).catch((error: unknown) => ({ error: String(error) }))
         const counters = perfCounters()

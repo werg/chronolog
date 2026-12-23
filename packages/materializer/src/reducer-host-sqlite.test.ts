@@ -65,7 +65,7 @@ async function callOnWorker(builtins: BuiltinRuntime, log: Message[], asks: bool
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const input = {
     imports: {}, builtins: DEFAULT_RUNTIME_MANIFEST.builtins, moduleSpecifier: 'app', exportName: 'default', method: 'reduce',
-    state: null, logId: 'a'.repeat(64), publicOnly: false, executionState: null, topics: {}, cas, casPartition: 'public',
+    state: null, logId: 'a'.repeat(64), topics: {}, cas, casPartition: 'public',
     tx: { logId: 'a'.repeat(64), author: 'b'.repeat(64), authorTimestampMs: 1, opId: 'c'.repeat(64), operationId: 'c'.repeat(64) },
     payload: null, maxFuel: 1_000, maxMemoryBytes: 1 << 24, readOnly: false,
   } as unknown as ReducerInvocationInput

@@ -25,6 +25,7 @@
  *
  * One chain means one owner, or one group, for all lists of a log. Where others are to decide who signs for a part, that part is a log of its own.
  */
+import type { StepName } from './step.js'
 import { bytesToHex, type CborValue, encodeCanonicalCbor, sha256Sync } from '@chronolog/canonical'
 import { NO_END } from './seats.js'
 
@@ -80,12 +81,6 @@ export interface OwnerKeys {
 export interface Helpers {
   readonly weights: Readonly<Record<string, number>>
   readonly threshold: number
-}
-
-/** A step by its place: how many there were, and the hash over it and the one before. 0 and zeros at the start. */
-export interface StepName {
-  readonly number: number
-  readonly hash: string
 }
 
 export interface Signers {

@@ -399,7 +399,7 @@ export interface AnchorEquivocation {
 /**
  * Where a signer's chain starts on a device that started its domain from a checkpoint
  * (`LogCheckpointHeader.anchorHeads`, docs/FINALITY.md "Statements from a checkpoint"): the
- * signer's last statement at or before the checkpoint's cut, by position and hash, and the
+ * signer's last statement at or before the checkpoint's cut, by position, time and hash, and the
  * listings its earlier statements made that the checkpoint does not settle (`carried`, ascending
  * by id, each the first listing of its id). A chain started there votes on every fact past the cut
  * as the whole chain does (`anchorHeadsAt`).
@@ -407,6 +407,8 @@ export interface AnchorEquivocation {
 export interface AnchorChainHead {
   readonly signer: string
   readonly seq: number
+  /** The time it is dated: where a device's own store has it. */
+  readonly atMs: number
   readonly hash: string
   readonly carried: readonly AnchorCover[]
 }
@@ -614,6 +616,9 @@ export class AnchorBook {
     return out
   }
 
+  /** Whether a statement held waits for one before it. */
+  hasGap(): boolean { return [...this.#chains.values()].some(c => c.waiting.size > 0) }
+
   /**
    * How many statements dated after `afterMs` and at or before `throughMs` a checkpoint at
    * `throughMs` leaves behind (`anchorHeadsAt`; a forked chain is read whole), counted up to `limit`.
@@ -783,7 +788,7 @@ export function anchorHeadsAt(book: AnchorBook, floor: number, placedAt: (id: st
     }
     if (carried.length > MAX_CARRIED_LISTINGS) continue
     carried.sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    out.push({ signer: c.signer, seq: c.base + at, hash: c.hashes[at]!, carried })
+    out.push({ signer: c.signer, seq: c.base + at, atMs: c.statements[at]!.atMs, hash: c.hashes[at]!, carried })
   }
   return out.sort((a, b) => (a.signer < b.signer ? -1 : a.signer > b.signer ? 1 : 0))
 }
@@ -841,8 +846,8 @@ export function validAnchorHeads(heads: unknown): heads is readonly AnchorChainH
   const signers = new Set<string>()
   for (const h of heads as unknown[]) {
     if (h === null || typeof h !== 'object') return false
-    const { signer, seq, hash, carried } = h as Partial<AnchorChainHead>
-    if (typeof signer !== 'string' || !HEX_KEY.test(signer) || signers.has(signer) || !Number.isSafeInteger(seq) || seq! < 0 || typeof hash !== 'string' || !HASH.test(hash)) return false
+    const { signer, seq, atMs, hash, carried } = h as Partial<AnchorChainHead>
+    if (typeof signer !== 'string' || !HEX_KEY.test(signer) || signers.has(signer) || !Number.isSafeInteger(seq) || seq! < 0 || !Number.isSafeInteger(atMs) || atMs! < 0 || typeof hash !== 'string' || !HASH.test(hash)) return false
     if (!Array.isArray(carried) || carried.length > MAX_CARRIED_LISTINGS) return false
     let last = ''
     for (const c of carried as unknown[]) {

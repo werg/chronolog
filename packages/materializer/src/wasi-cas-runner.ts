@@ -35,6 +35,7 @@ import {
   WASM_MAX_CALL_DEPTH,
   WasmStackExhaustedError,
 } from './wasm-sandbox.js'
+import { outOfFrames } from './wasm-instrumentation.js'
 
 /** Paths as the module names them (U+FEFF at the start is part of the name). */
 const pathText = new TextDecoder('utf-8', { ignoreBOM: true })
@@ -88,7 +89,7 @@ export async function compileInstrumentedWasiModule(
   wasmBytes: Uint8Array,
   options: { readonly maxMemoryBytes: number },
 ): Promise<WebAssembly.Module> {
-  const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, memoryMaxBytes: options.maxMemoryBytes })
+  const instrumented = instrumentWasmModule(wasmBytes, { allowWasiImports: true, memoryMaxBytes: options.maxMemoryBytes, fixedMemories: true })
   assertWasmCompilable(instrumented.bytes)
   const mod = await compileWasm(instrumented.bytes, 'wasi-cas')
   for (const imp of WebAssembly.Module.imports(mod)) {
@@ -346,8 +347,15 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
           const current = dataOf(entry)
           const offset = entry.append === true ? current.length : entry.offset
           const end = offset + slice.length
-          const data = end > current.length ? new Uint8Array(end) : current
-          if (data !== current) data.set(current)
+          let data = current
+          if (end > current.length) {
+            // With room to spare, or a file written in many pieces is copied once for each of them
+            if (current.byteOffset === 0 && current.buffer.byteLength >= end) data = new Uint8Array(current.buffer, 0, end)
+            else {
+              data = new Uint8Array(new ArrayBuffer(Math.max(end, 2 * current.length)), 0, end)
+              data.set(current)
+            }
+          }
           data.set(slice, offset)
           if (entry.kind === 'file') outFiles.set(entry.path.slice('out/'.length), data)
           else entry.data = data
@@ -442,6 +450,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
 
     // Check output files
     if (outFiles.size === 0) throw new Error('WASI_NO_OUTPUT_PRODUCED')
+    for (const [name, data] of outFiles) if (data.buffer.byteLength > data.length) outFiles.set(name, data.slice())
     if (outFiles.size === 1 && outFiles.has('output')) {
       const stored = await putBlobDag(cas, outFiles.get('output')!, partition)
       return casRef(stored.hash)
@@ -637,7 +646,7 @@ export async function compileWasiProcessModule(
 ): Promise<WebAssembly.Module> {
   const metering = validateMeteringPolicy(options.metering ?? 'bytecode', options.sovereign ?? true)
   const compileBytes = metering === 'bytecode'
-    ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, memoryMaxBytes: options.maxMemoryBytes ?? DEFAULT_WASI_MAX_MEMORY_BYTES }).bytes
+    ? instrumentWasmModule(wasmBytes, { allowWasiImports: true, allowPagesImports: true, memoryMaxBytes: options.maxMemoryBytes ?? DEFAULT_WASI_MAX_MEMORY_BYTES, fixedMemories: true }).bytes
     : new Uint8Array(wasmBytes)
   if (metering !== 'bytecode' && !WebAssembly.validate(compileBytes)) {
     throw new WasiProcessRejectedError('wasi:module_rejected', 'WASI_INVALID_MODULE')
@@ -1270,7 +1279,7 @@ export async function runWasiProcess(options: WasiProcessOptions): Promise<WasiP
       throw new Error(`WASI_WATCHDOG_TIMEOUT:${String(options.maxWallMs)}ms`, { cause: err })
     } else if (err instanceof FuelExhaustedError || (fuelGlobal !== null && typeof fuelGlobal.value === 'bigint' && fuelGlobal.value < 0n)) {
       throw fuelExhausted(err)
-    } else if (depthGlobal !== null && typeof depthGlobal.value === 'number' && depthGlobal.value > WASM_MAX_CALL_DEPTH) {
+    } else if ((depthGlobal !== null && typeof depthGlobal.value === 'number' && depthGlobal.value > WASM_MAX_CALL_DEPTH) || outOfFrames(exp)) {
       throw new WasmStackExhaustedError()
     } else if (err instanceof WebAssembly.RuntimeError) {
       throw new WasiProcessRejectedError('wasi:trap', err.message, { cause: err })

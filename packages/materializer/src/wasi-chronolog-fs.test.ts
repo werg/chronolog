@@ -63,7 +63,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         return { value: null }
       },
       canWrite: t => t === 'source',
-      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      stageWrites: (topic, writes) => { (staged[topic] ??= []).push(...writes); return 0 },
       charge: () => {},
       isAdmittedCas: () => false,
     })
@@ -154,7 +154,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         return { value: null }
       },
       canWrite: t => t === 'db',
-      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      stageWrites: (topic, writes) => { (staged[topic] ??= []).push(...writes); return 0 },
       charge: () => {},
       isAdmittedCas: () => false,
     })
@@ -226,7 +226,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         return { value: null }
       },
       canWrite: t => t === 'wm',
-      stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      stageWrites: (topic, writes) => { (staged[topic] ??= []).push(...writes); return 0 },
       charge: () => {},
       isAdmittedCas: h => admitted.has(h),
     })
@@ -384,7 +384,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
         return { value: null }
       },
       canWrite: topic => topic === 'source',
-      stageWrite: (topic, command, args) => { staged.push({ topic, command, args }) },
+      stageWrites: (topic, writes) => { for (const { command, arguments: args } of writes) staged.push({ topic, command, args }); return 0 },
       charge: () => {},
       isAdmittedCas: () => false,
     })
@@ -414,7 +414,7 @@ describe('a repository in /src', () => {
     const fs = new ChronologFs({
       cas, partition: 'public', timeMs: 0, queriesLog: true, charge: bytes => { charged += bytes }, canWrite: () => true, isAdmittedCas: () => false,
       askTopic: (topic, query) => ({ value: topic === '$topics' ? ['source'] : (query as { kind: string }).kind === 'summary' ? { defaultBranch: 'main', head: HEAD } : { commits: [{ sha: HEAD, treeRef, files, bytes: 10 }] } }),
-      stageWrite: (_topic, _command, args) => { pushes.push(args as never) },
+      stageWrites: (_topic, [write]) => { pushes.push(write!.arguments as never); return 0 },
     })
     /** The commit of what was written: its totals, and the entries of each of its directories that is a tree. */
     const commit = async () => {
@@ -518,7 +518,7 @@ describe('a repository in /src', () => {
     const pushed: JsonValue[] = []
     const fs = new ChronologFs({
       cas: createMemoryCas(), partition: 'public', timeMs: 0, queriesLog: true, charge: () => {}, canWrite: () => true, isAdmittedCas: () => false,
-      askTopic: topic => topic === '$topics' ? { value: ['source'] } : { error: 'vm:fuel_exhausted' }, stageWrite: (_topic, _command, args) => { pushed.push(args) },
+      askTopic: topic => topic === '$topics' ? { value: ['source'] } : { error: 'vm:fuel_exhausted' }, stageWrites: (_topic, [write]) => { pushed.push(write!.arguments); return 0 },
     })
     expect(fs.stat('/src')?.kind).toBe('dir')
     expect(() => fs.readdir('/src')).toThrow(CasContentInvalidError)
@@ -541,7 +541,7 @@ it('JSON of 100,000 levels is JSON no program passes, wherever it is written', (
   expect(parseJson(JSON.stringify({ a: '['.repeat(100), b: '\\"[[' }))).toEqual({ a: '['.repeat(100), b: '\\"[[' })
   const fs = new ChronologFs({
     cas: createMemoryCas(), partition: 'public', timeMs: 0, queriesLog: true, charge: () => {}, canWrite: () => true, isAdmittedCas: () => false,
-    askTopic: () => ({ value: ['db', 'wm'] }), stageWrite: () => { throw new Error('nothing to write') },
+    askTopic: () => ({ value: ['db', 'wm'] }), stageWrites: () => { throw new Error('nothing to write') },
   })
   expect(fs.writeFile('/sys/topics/wm/ctl', utf8(`{"command":"set","arguments":${deep}}`))).toBe(28)
   expect(fs.writeFile('/db/db/exec', utf8(`{"statements":${deep}}`))).toBe(28)

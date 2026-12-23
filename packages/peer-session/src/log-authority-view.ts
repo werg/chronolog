@@ -22,6 +22,7 @@ import { domainFactKey,
   domainLaneAt,
   domainPrivacyAt,
   evaluationOf,
+  expiriesBefore,
   guestStanding,
   isJoined,
   partToAssertion,
@@ -404,8 +405,11 @@ export class LogAuthorityView {
     return out
   }
 
-  /** By evaluation, with the declared names and the circles it was made with: these may change and leave the evaluation as it was. */
-  readonly #grants = new WeakMap<ReferenceResult, { readonly declared: string; readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>()
+  /**
+   * By evaluation, then by how many rights have ended by the table's time (`expiriesBefore`), and the declared names and the circles it was
+   * made with: these may change and leave the evaluation as it was.
+   */
+  readonly #grants = new WeakMap<ReferenceResult, Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
@@ -414,10 +418,11 @@ export class LogAuthorityView {
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
-    const declared = this.declaredCapabilities(cutTimeMs).join()
-    const known = this.#grants.get(at.evaluation)
-    const { circles } = at.registers
-    if (known?.declared === declared && known.circles === circles) return known.table
+    const key = `${expiriesBefore(at.registers, at.timeMs)} ${this.declaredCapabilities(cutTimeMs).join()}`, { circles } = at.registers
+    let tables = this.#grants.get(at.evaluation)
+    if (tables === undefined) this.#grants.set(at.evaluation, tables = new Map<string, { readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>())
+    const known = tables.get(key)
+    if (known?.circles === circles) return known.table
     const circlesOf = new Map<string, string[]>()
     for (const [id, circle] of circles) for (const member of circle.keys()) circlesOf.set(member, [...(circlesOf.get(member) ?? []), id])
     const table: Record<string, string[]> = {}
@@ -429,7 +434,7 @@ export class LogAuthorityView {
       if (caps.length > 0) table[p] = caps
     }
     Object.freeze(table)
-    this.#grants.set(at.evaluation, { declared, circles, table })
+    tables.set(key, { circles, table })
     return table
   }
 

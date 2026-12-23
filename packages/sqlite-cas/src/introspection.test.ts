@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import type { ExecutionStateView } from '../../materializer/src/execution-view.js'
+import { authorHeadKey, type DomainAuthorHead } from '@chronolog/kernel'
 import { QuickJsSandbox, type ReducerInvocationInput } from '../../materializer/src/quickjs-sandbox.js'
 import { createSqliteCasDriver } from './driver.js'
 
@@ -10,7 +10,7 @@ const SQL = `
 import { openDb } from 'chronolog:sqlite';
 function read() {
   const db = openDb(null);
-  try { return db.query("SELECT chronolog_op('${OP}'), chronolog_topic_last_op('notes'), chronolog_author_last_op('${AUTHOR}'), (SELECT count(*) FROM chronolog_history)").rows[0]; }
+  try { return db.query("SELECT chronolog_topic_last_op('notes'), chronolog_author_last_op('${AUTHOR}'), tx_visibility()").rows[0]; }
   finally { db.close(); }
 }
 export default {
@@ -37,19 +37,13 @@ async function fixture() {
     reduce(state, tx, ctx) { return { ok: true, state: ctx.query('notes', null) }; },
     query(state, input, ctx) { return ctx.query('notes', null); },
   };`), [], 'public')}`
-  // A standalone reducer's caller-supplied execution snapshot: receipts, topic and author heads
-  const execution: ExecutionStateView = { private: {
-    outcomes: new Map([[OP, 'accepted' as const]]),
-    topics: new Map([['notes', OP]]),
-    authors: new Map([[AUTHOR, { opId: OP, authorTimestampMs: 1 }]]),
-  } }
+  const foldHeads = { known: true, topics: new Map([['notes', OP]]), authors: new Map<string, DomainAuthorHead>([[authorHeadKey(AUTHOR)!, { opId: OP, authorTimestampMs: 1 }]]) }
   const driver = await createSqliteCasDriver()
   const input = (over: Partial<ReducerInvocationInput> = {}): ReducerInvocationInput => ({
     imports: { 'app/sql': sql, 'app/outer': outer }, builtins: { 'chronolog:sqlite': driver.builtinId },
     topicBindings: { notes: { module: 'app/sql' } }, moduleSpecifier: 'app/sql', exportName: 'default',
     method: 'query', logId: LOG, state: null, payload: null, topics: { notes: null },
-    executionState: execution, publicOnly: false,
-    historyRows: [{ seq: 1, opId: OP, author: AUTHOR, operationId: 'write', authorTimestampMs: 1, visibility: 'encrypted', outcome: 'accepted', rejectionCode: null }],
+    foldHeads,
     cas, casPartition: 'private', readOnly: true, local: true,
     maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 100_000, ...over,
   })
@@ -57,17 +51,17 @@ async function fixture() {
   return { store, cas, answer, input, sandbox: new QuickJsSandbox({ sqliteDriver: driver }) }
 }
 
-describe('SQLite explicit execution snapshot and read-side history', () => {
-  it('reads receipts and heads from the caller snapshot, with history confined to the local top-level query', async () => {
-    const { store, input, sandbox } = await fixture()
-    const cas = new ContentAddressedStore({ store })
-    expect(await sandbox.invoke(input({ cas }))).toEqual({ ok: true, value: ['accepted', OP, OP, 1] })
-    expect(await sandbox.invoke(input({ cas, local: false }))).toEqual({ ok: true, value: ['accepted', OP, OP, 0] })
-    expect(await sandbox.invoke(input({ cas, method: 'reduce' }))).toEqual({ ok: true, value: { ok: true, state: ['accepted', OP, OP, 0] } })
-    expect(await sandbox.invoke(input({ cas, moduleSpecifier: 'app/outer', method: 'reduce' })))
-      .toEqual({ ok: true, value: { ok: true, state: ['accepted', OP, OP, 0] } })
-    expect(await sandbox.invoke(input({ cas, moduleSpecifier: 'app/outer' })))
-      .toEqual({ ok: true, value: ['accepted', OP, OP, 0] })
+describe('what SQL sees of the write and the writes before it', () => {
+  it('gives the last writes to a query, a command and a nested query, and the visibility to a command', async () => {
+    const { input, sandbox } = await fixture()
+    const tx = (visibility: 'public' | 'encrypted') => ({ opId: OP, author: AUTHOR, authorTimestampMs: 2, operationId: 'write', visibility })
+    expect(await sandbox.invoke(input())).toEqual({ ok: true, value: [OP, OP, null] })
+    for (const visibility of ['public', 'encrypted'] as const) {
+      expect(await sandbox.invoke(input({ method: 'reduce', tx: tx(visibility) }))).toEqual({ ok: true, value: { ok: true, state: [OP, OP, visibility] } })
+    }
+    expect(await sandbox.invoke(input({ moduleSpecifier: 'app/outer', method: 'reduce', tx: tx('public') })))
+      .toEqual({ ok: true, value: { ok: true, state: [OP, OP, null] } })
+    expect(await sandbox.invoke(input({ moduleSpecifier: 'app/outer' }))).toEqual({ ok: true, value: [OP, OP, null] })
   })
 
   it('keeps missing state dependencies uncatchable through SQL scalar callbacks', async () => {
@@ -83,9 +77,8 @@ describe('SQLite explicit execution snapshot and read-side history', () => {
       .rejects.toMatchObject({ name: 'MissingDependencyError', hash: 'e'.repeat(64) })
   })
 
-  it('answers nothing from an empty snapshot and no private receipts to a public-only read', async () => {
+  it('answers null without a fold', async () => {
     const { input, sandbox } = await fixture()
-    expect(await sandbox.invoke(input({ executionState: null, local: false }))).toEqual({ ok: true, value: [null, null, null, 0] })
-    expect(await sandbox.invoke(input({ publicOnly: true, local: false }))).toEqual({ ok: true, value: [null, null, null, 0] })
+    expect(await sandbox.invoke(input({ foldHeads: undefined }))).toEqual({ ok: true, value: [null, null, null] })
   })
 })

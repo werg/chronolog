@@ -59,13 +59,10 @@ describe('PersistentOverlayBytesStore & ContentAddressedStore.createPersistentOv
   })
 })
 
-it('keeps prior saves readable and distinguishes deletion from empty bytes', async () => {
+it('distinguishes deletion from empty bytes after a reopen', async () => {
   const base = new MemoryBytesStore()
-  await base.put('local/v/a', utf8('prior'))
-  await base.put('local/t/b', new Uint8Array())
-  await base.put('b', utf8('base'))
+  await base.putMany([{ key: 'a', value: utf8('base') }, { key: 'b', value: utf8('base') }])
   const overlay = new PersistentOverlayBytesStore(base, 'local/')
-  expect(await overlay.getMany(['a', 'b'])).toEqual([utf8('prior'), null])
   await overlay.delete('a')
   await overlay.put('b', new Uint8Array())
   const reopened = new PersistentOverlayBytesStore(base, 'local/')

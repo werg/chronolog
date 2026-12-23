@@ -10,6 +10,7 @@ import {
   type AuthorityOracle,
   type DomainProgram,
   type SignedFact,
+  stateRootOf,
 } from '@chronolog/peer-session'
 
 /**
@@ -109,7 +110,7 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
             resumed.importState(full.exportState())
           }
         }
-        expect(resumed!.computeStateRoot()).toBe(full.computeStateRoot())
+        expect(stateRootOf(resumed!)).toBe(stateRootOf(full))
         for (const fact of facts.slice(cut)) {
           const id = computeFactId(fact)
           for (let p = 0; p < fact.parts.length; p++) expect(resumed!.getOutcome(id, p)?.status).toBe(full.getOutcome(id, p)?.status)
@@ -130,6 +131,6 @@ describe('page-log assumptions refuse a write exactly when its topic moved', () 
     await apply(two, write(2))
     // The same state, written by different writes
     expect(one.getTopicState('a')).toEqual(two.getTopicState('a'))
-    expect(one.computeStateRoot()).not.toBe(two.computeStateRoot())
+    expect(stateRootOf(one)).not.toBe(stateRootOf(two))
   })
 })

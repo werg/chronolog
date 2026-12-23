@@ -332,18 +332,16 @@ fn restart_after_the_frontier_moves_past_a_journaled_proposal_recovers() {
         assert!(!restarted.authentications.is_empty());
     }
 
-    // A transcript journaled before verdicts were recorded still re-validates on replay.
-    let mut legacy = durable.clone();
-    let event = legacy["events"]
+    // A journaled proposal always carries its verdict.
+    let mut unjudged = durable.clone();
+    let event = unjudged["events"]
         .as_array_mut()
         .unwrap()
         .iter_mut()
         .find(|event| event["body"]["kind"] == "proposal")
         .unwrap();
     event.as_object_mut().unwrap().remove("validity");
-    let mut restarted = Engine::new();
-    assert_eq!(restarted.recover(2, legacy)["kind"], "ready");
-    assert_eq!(restarted.validations.len(), 1);
+    assert_eq!(Engine::new().recover(2, unjudged)["kind"], "invalid");
 }
 
 #[test]
@@ -776,5 +774,196 @@ fn checkpoint_installation_lost_persistence_ack_exposes_no_next_height_effects()
             .authentications
             .iter()
             .all(|call| call["scope"] == "checkpoint")
+    );
+}
+
+fn vote(round: u32, phase: &str, id: Option<&str>, sender: u64) -> Value {
+    json!({"kind":"vote","height":1,"round":round,"voteType":phase,"id":id,"sender":sender})
+}
+fn proposal_of(id: &str, round: u32, backed: Option<u32>, sender: u64) -> Value {
+    let mut value = value();
+    value["id"] = json!(id);
+    json!({"kind":"proposal","height":1,"round":round,"polRound":backed,"value":value,"sender":sender})
+}
+/// Member 3 of four in round 1: it precommitted `id` in round 0.
+fn locked_on(id: &str) -> Engine {
+    let mut engine = Engine::new();
+    assert_eq!(engine.recover(3, empty())["kind"], "ready");
+    engine.request("start", json!({}));
+    engine.receive(proposal_of(id, 0, None, 1));
+    let mut said = Vec::new();
+    for sender in 1..=3 {
+        said.extend(messages(&engine.receive(vote(
+            0,
+            "prevote",
+            Some(id),
+            sender,
+        ))));
+    }
+    assert!(said.contains(&vote(0, "precommit", Some(id), 3)));
+    engine.receive(vote(0, "precommit", Some(id), 3));
+    engine.receive(vote(0, "precommit", Some(id), 4));
+    engine.receive(vote(0, "precommit", None, 2));
+    engine.request("timeout", json!({"height":1,"round":0,"kind":"precommit"}));
+    assert_eq!(engine.request("state", json!({}))["state"]["round"], 1);
+    engine
+}
+
+#[test]
+fn a_proposal_waits_for_the_prevotes_of_its_own_value() {
+    let (first, other) = ("11".repeat(32), "44".repeat(32));
+    let mut engine = locked_on(&first);
+    let answered = engine.receive(proposal_of(&other, 1, Some(0), 2));
+    assert_eq!(answered["kind"], "missing", "{answered}");
+    let timed_out = engine.request("timeout", json!({"height":1,"round":1,"kind":"propose"}));
+    assert_eq!(messages(&timed_out), [vote(1, "prevote", None, 3)]);
+    // The same proposal with the answer those prevotes were for is followed
+    let mut engine = locked_on(&first);
+    let followed = engine.receive(proposal_of(&first, 1, Some(0), 2));
+    assert_eq!(messages(&followed), [vote(1, "prevote", Some(&first), 3)]);
+}
+
+#[test]
+fn an_early_proposal_waits_for_them_as_well() {
+    let (first, other) = ("11".repeat(32), "44".repeat(32));
+    let mut engine = Engine::new();
+    engine.recover(3, empty());
+    engine.request("start", json!({}));
+    let early = engine.receive(proposal_of(&other, 1, Some(0), 2));
+    assert_eq!(early["kind"], "missing", "{early}");
+    for sender in [1, 2, 4] {
+        engine.receive(vote(0, "prevote", Some(&first), sender));
+    }
+    assert_eq!(
+        engine.receive(proposal_of(&other, 1, Some(0), 2))["kind"],
+        "missing"
+    );
+}
+
+#[test]
+fn prevotes_count_for_the_value_they_name() {
+    let (first, other) = ("11".repeat(32), "44".repeat(32));
+    let mut engine = Engine::new();
+    engine.recover(3, empty());
+    engine.request("start", json!({}));
+    engine.request("timeout", json!({"height":1,"round":0,"kind":"propose"}));
+    for sender in [1, 2, 4] {
+        engine.receive(vote(0, "prevote", Some(&first), sender));
+    }
+    let answered = engine.receive(proposal_of(&other, 0, None, 1));
+    assert!(
+        messages(&answered).iter().all(|m| m["id"].is_null()),
+        "{answered}"
+    );
+}
+
+/// Another word of the same member counts for the value it names, and for nothing else.
+#[test]
+fn another_word_completes_what_a_proposal_waits_for() {
+    let (first, other) = ("11".repeat(32), "44".repeat(32));
+    let start = || {
+        let mut engine = Engine::new();
+        engine.recover(3, empty());
+        engine.request("start", json!({}));
+        engine.receive(vote(0, "prevote", Some(&other), 2));
+        engine.receive(vote(0, "prevote", Some(&first), 1));
+        engine.receive(vote(0, "prevote", Some(&first), 4));
+        for sender in [1, 2, 4] {
+            engine.receive(vote(0, "precommit", None, sender));
+        }
+        engine.request("timeout", json!({"height":1,"round":0,"kind":"precommit"}));
+        engine
+    };
+    let mut engine = start();
+    assert_eq!(
+        engine.receive(proposal_of(&first, 1, Some(0), 2))["kind"],
+        "missing"
+    );
+    assert_eq!(
+        engine.receive(vote(0, "prevote", Some(&first), 2))["kind"],
+        "applied"
+    );
+    let followed = engine.receive(proposal_of(&first, 1, Some(0), 2));
+    assert_eq!(messages(&followed), [vote(1, "prevote", Some(&first), 3)]);
+    let durable = engine.durable.clone();
+    let mut again = Engine::new();
+    assert_eq!(again.recover(3, durable)["kind"], "ready");
+    // If it comes first it has to be offered again
+    let mut engine = Engine::new();
+    engine.recover(3, empty());
+    engine.request("start", json!({}));
+    engine.receive(vote(0, "prevote", Some(&other), 2));
+    let word = || vote(0, "prevote", Some(&first), 2);
+    assert_eq!(engine.receive(word())["kind"], "missing");
+    engine.receive(vote(0, "prevote", Some(&first), 1));
+    assert_eq!(engine.receive(word())["kind"], "missing");
+    engine.receive(vote(0, "prevote", Some(&first), 4));
+    assert_eq!(engine.receive(word())["kind"], "applied");
+    assert_eq!(
+        engine.receive(proposal_of(&first, 1, Some(0), 2))["kind"],
+        "applied"
+    );
+}
+
+#[test]
+fn another_word_completes_a_decision() {
+    let (first, other) = ("11".repeat(32), "44".repeat(32));
+    let mut engine = started();
+    engine.receive(proposal_of(&first, 0, None, 1));
+    engine.receive(vote(0, "precommit", Some(&other), 2));
+    engine.receive(vote(0, "precommit", Some(&first), 3));
+    engine.receive(vote(0, "precommit", Some(&first), 4));
+    assert!(engine.request("state", json!({}))["state"]["decision"].is_null());
+    // Saying the same twice, or a third thing, adds nothing
+    engine.receive(vote(0, "precommit", Some(&other), 2));
+    engine.receive(vote(0, "precommit", Some(&"55".repeat(32)), 2));
+    assert!(engine.request("state", json!({}))["state"]["decision"].is_null());
+    engine.receive(vote(0, "precommit", Some(&first), 2));
+    assert_eq!(
+        engine.request("state", json!({}))["state"]["decision"]["value"]["id"],
+        json!(first)
+    );
+    assert_eq!(
+        engine.request("advance", json!({"id":first}))["kind"],
+        "applied"
+    );
+}
+
+#[test]
+fn another_word_counts_once_more_than_a_third_of_the_weight_said_it_first() {
+    let (first, other) = ("11".repeat(32), "44".repeat(32));
+    // Of 10 more than a third is 4, and 7 decide
+    let start = || {
+        let mut engine = Engine::new();
+        let ready = engine.request(
+            "recover",
+            json!({"node":1,"members":[1,2,3,4],"weights":[2,3,3,2],"durable":empty()}),
+        );
+        assert_eq!(ready["kind"], "ready");
+        engine.request("start", json!({}));
+        engine.receive(proposal_of(&first, 0, None, 1));
+        engine.receive(vote(0, "precommit", Some(&other), 2));
+        engine
+    };
+    let word = || vote(0, "precommit", Some(&first), 2);
+    let decided =
+        |engine: &mut Engine| !engine.request("state", json!({}))["state"]["decision"].is_null();
+    let mut engine = start();
+    engine.receive(vote(0, "precommit", Some(&first), 3));
+    assert_eq!(engine.receive(word())["kind"], "missing");
+    let mut engine = start();
+    engine.receive(vote(0, "precommit", Some(&first), 1));
+    engine.receive(vote(0, "precommit", Some(&first), 4));
+    assert!(!decided(&mut engine));
+    assert_eq!(engine.receive(word())["kind"], "applied");
+    assert!(decided(&mut engine));
+    // What others said besides doesn't help another one's: only first words make it count
+    let mut engine = start();
+    engine.receive(vote(0, "precommit", Some(&other), 3));
+    engine.receive(vote(0, "precommit", Some(&first), 1));
+    assert_eq!(engine.receive(word())["kind"], "missing");
+    assert_eq!(
+        engine.receive(vote(0, "precommit", Some(&first), 3))["kind"],
+        "missing"
     );
 }

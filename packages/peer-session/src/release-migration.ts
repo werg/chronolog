@@ -92,7 +92,7 @@ async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step:
   const closure = await source.collectSubgraph(roots, { allowedPartition: 'public', maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })
   await cas.putManyVerified(closure.map(n => ({ ...n, partition })))
   const stateRef = casRef(await cas.put(utf8(canonicalJson(before)), [], partition))
-  const { evaluateDerivation, executeWasiProcV3, readWasiProcV3Descriptor } = await import('@chronolog/materializer')
+  const [{ evaluateDerivation }, { executeWasiProcV3, readWasiProcV3Descriptor }] = await Promise.all([import('@chronolog/materializer/derivation'), import('@chronolog/materializer/wasi-proc-v3')])
   const run = async (spec: MigrationProgramSpec, input: string, value: JsonValue) => {
     const drv = await instantiateLocalMigrationDerivation(cas, { migrationProgram: spec, preMigrationStateRef: input, currentSchemaVersion: from, topicConfig: step.config as JsonValue, partition })
     const descriptorNodes = await cas.collectSubgraph([drv.drvHash], { allowedPartition: partition, maxNodes: 32768, maxBytes: 64 * 1024 * 1024 })

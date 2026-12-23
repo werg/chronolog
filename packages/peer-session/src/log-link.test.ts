@@ -2,7 +2,7 @@ import { perfCounters } from '@chronolog/canonical'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import { openWebRtcConnection } from '@chronolog/transport-webrtc'
 import { describe, expect, it, vi } from 'vitest'
-import { LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, type LinkKeys, type LinkParty } from './log-link.js'
+import { LinkKemOffer, LinkOpener, LinkSealer, answerLinkKem, sealFrameLane, sealLiveLane, type LinkCarrier, type LinkKeys, type LinkParty } from './log-link.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 import { connectLogPeer, logPeerSignaling } from './log-rtc.js'
 import { encodeLinkSignalFrame, isLinkSignalFrame, signLogSignalFrame } from './log-signal-frame.js'
@@ -15,7 +15,7 @@ import type { LogApplicationSession } from './log-application.js'
 closePagesAfterEach()
 
 const party = (tag: string): LinkParty => ({ key: tag.repeat(64), session: tag.repeat(32), nonce: `${tag}f`.repeat(16) })
-const base = { logId: '1'.repeat(64), offerer: party('a'), answerer: party('b'), offerSdp: 'v=0 offer', answerSdp: 'v=0 answer' }
+const base = { logId: '1'.repeat(64), offerer: party('a'), answerer: party('b'), carrier: { kind: 'rtc', offerSdp: 'v=0 offer', answerSdp: 'v=0 answer' } as LinkCarrier }
 
 /** Both ends of one exchange; `answererView` changes what the answerer binds (a spliced transcript). */
 function handshake(answererView: Partial<typeof base> = {}): { readonly offerer: LinkKeys; readonly answerer: LinkKeys } {
@@ -81,7 +81,7 @@ describe('link keys', () => {
   })
 
   it('binds both parties, both sessions, both SDPs and the log: a spliced transcript yields keys that open nothing', async () => {
-    for (const view of [{ offerer: { ...party('a'), session: 'c'.repeat(32) } }, { answerSdp: 'v=0 other answer' }, { logId: '2'.repeat(64) }, { offerer: { ...party('a'), key: 'd'.repeat(64) } }]) {
+    for (const view of [{ offerer: { ...party('a'), session: 'c'.repeat(32) } }, { carrier: { kind: 'rtc', offerSdp: 'v=0 offer', answerSdp: 'v=0 other answer' } as const }, { carrier: { kind: 'stream' } as const }, { logId: '2'.repeat(64) }, { offerer: { ...party('a'), key: 'd'.repeat(64) } }]) {
       const { offerer, answerer } = handshake(view)
       const sealer = new LinkSealer(answerer.lane('facts').send)
       const opener = new LinkOpener(offerer.lane('facts').receive, 'strict')

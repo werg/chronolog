@@ -512,8 +512,8 @@ pub fn execute<E: Exchange>(
 
 /// Recover original evidence in linear passes: fetch/authenticate each immutable envelope
 /// once, then replay the actual driver with command-local answers. Every signature is
-/// authenticated again. Values are validated only for the completed-height anchor and for
-/// proposals journaled without their verdict; this replica's own recorded verdicts replay.
+/// authenticated again. A value is validated only for the completed-height anchor: this
+/// replica's own recorded verdicts replay.
 pub fn recovery_verifications(id: u64, params: Json) -> Result<Vec<Json>, String> {
     let p: Recover = serde_json::from_value(params).map_err(|e| e.to_string())?;
     p.durable.check(p.members.len())?;
@@ -545,10 +545,10 @@ pub fn recovery_verifications(id: u64, params: Json) -> Result<Vec<Json>, String
         if let WireEvent::Receive {
             body,
             authentication,
-            validity,
+            ..
         } = event
         {
-            add_message(body, authentication, "receive", validity.is_none());
+            add_message(body, authentication, "receive", false);
         }
     }
     if let Some(anchor) = &p.durable.anchor

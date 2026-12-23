@@ -541,8 +541,7 @@ pub enum WireEvent {
         body: Message,
         authentication: Authentication,
         /// This replica's own verdict on a received proposal, journaled with it so replay
-        /// need not re-validate against a frontier that has since moved. Absent on input and
-        /// on votes; absent on a journaled proposal only in transcripts written before it.
+        /// need not re-validate against a frontier that has since moved. Absent on input and on votes.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         validity: Option<ProposalValidity>,
     },

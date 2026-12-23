@@ -1,3 +1,4 @@
+import { stateRootOf } from './domain-tree.js'
 import { SessionError } from './operation-error.js'
 import { queryTopics } from './log-programs.js'
 import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
@@ -6,12 +7,10 @@ import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
 import { assertKnownOptions, bytesToHex, optionKeys, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import {
-  computeCleanForkDerivationHash,
   reconstructCleanForkDb,
   type CleanForkReconstructionResult,
 } from '@chronolog/derivations'
 import {
-  computeDerivationHash,
   computeFactId,
   computeIntentId,
   decodeSignedFact,
@@ -21,7 +20,6 @@ import {
   type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
-  type DerivationRecord,
   type DomainFoldEngine,
   type DomainFoldState,
   type DomainProgram,
@@ -99,6 +97,8 @@ export interface LogSessionBranchesAccess {
   readonly initialBindings: Array<{ domain: string; topic: string; programHash: string; initialState: unknown }>
   baseEngine(domain: string): Promise<DomainFoldEngine>
   readonly checkpointBaseOf: LogSession['checkpointBaseOf']
+  readonly startsAfter: LogSession['startsAfter']
+  holdEarlier(domain: string): Promise<void>
   /** The domain's final cut (null: nothing final). */
   finalThroughMs(domain: string): number | null
   readonly settledHistory: Map<string, SettledCommandRecord[]>
@@ -213,7 +213,7 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
       ...(p.config !== undefined ? { config: p.config } : {}),
       // A candidate runs under this client's own runtime
       interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF,
-      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: 0,
+      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: 0, sinceMs: 0,
     }
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)
@@ -485,7 +485,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
       lastSimulation = null
       current = parent
     },
-    exportState: () => active().exportState(false),
+    exportState: () => active().exportState(),
     importState: (state: DomainFoldState): boolean => {
       const engine = active()
       // Only restore directly if every topic's bound program hash is already registered in this engine.
@@ -638,6 +638,7 @@ export async function foldForkBase(session: LogSessionBranchesAccess, base: Fork
   if (base.finalThroughMs !== null) {
     const final = session.finalThroughMs(domain)
     if (final === null || final < base.finalThroughMs) throw new Error('FORK_BASE_NOT_FINAL_HERE')
+    if (base.finalThroughMs < session.startsAfter(domain)) await session.holdEarlier(domain)
     const checkpoint = session.checkpointBaseOf(domain)
     if (checkpoint && base.finalThroughMs < checkpoint.throughMs) throw new Error('FORK_BASE_NOT_HELD')
   }
@@ -661,6 +662,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const domainName = options.domain ?? [...session.domainSpecs.keys()][0]!
   const spec = session.domainSpecs.get(domainName)
   if (!spec) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domainName}`)
+  await session.holdEarlier(domainName)
 
   // From this device's current view (`full-history` O(1) inherited-epoch OR
   // `clean-fork` disclosure-scoped reconstruction). Its base is named (`ForkBase`): the final prefix
@@ -672,10 +674,10 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
   const parentThroughMs = base.finalThroughMs ?? 0
 
   let cleanForkResult: CleanForkReconstructionResult | undefined
-  let bootstrapDerivationHash: string
   // The fork goes on from the state this session folded from the base (never a root the service
   // names: a checkpoint can be stale, of another height, or wrong)
-  let sharedStateRoot = baseEngine.computeStateRoot()
+  await baseEngine.hydrateTopics()
+  let sharedStateRoot = stateRootOf(baseEngine)
 
   if (forkMode === 'clean-fork' && options.cleanForkSql !== undefined) {
     cleanForkResult = reconstructCleanForkDb({
@@ -690,21 +692,6 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         : {}),
     })
     sharedStateRoot = cleanForkResult.cleanDbRoot
-    bootstrapDerivationHash = computeCleanForkDerivationHash(
-      options.cleanForkSql.sourceDbRoot,
-      cleanForkResult.tablesReconstructed,
-    )
-  } else {
-    const drv: DerivationRecord = {
-      v: 1,
-      format: 'chronolog-drv/v1',
-      kind: 'fork-bootstrap',
-      fnHash: bytesToHex(sha256Sync(utf8('chronolog/fork-bootstrap/v3'))),
-      inputs: { parentLogId: session.logId, parentStateRoot: sharedStateRoot },
-      params: { parentThroughMs, forkMode, tail: base.tailDigest, tailCount: base.tailCount },
-      limits: { maxFuel: 5_000_000 },
-    }
-    bootstrapDerivationHash = computeDerivationHash(drv)
   }
 
   // Inherit parent epoch keys for O(1) full-history private forks (never for clean forks!)
@@ -745,14 +732,11 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
         parentLogId: session.logId,
         ...(await session.familyRootIfCopy()),
         parentThroughMs,
-        bootstrapDerivationHash,
         forkMode,
         ...(forkMode === 'full-history' ? { inheritedGroups: [...inheritedGroupKeys.keys()] } : {}),
         base,
       },
       ...(inheritedGroupSpecs.length > 0 ? { initialGroups: inheritedGroupSpecs } : {}),
-      // Retention follows references, not logs (§8.4): the child retains the shared root too
-      retain: [sharedStateRoot, ...(cleanForkResult ? cleanForkResult.permittedClosureRoots : [])],
     })
   }
 

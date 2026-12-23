@@ -19,7 +19,7 @@ import {
 } from './log-session.js'
 
 const notes: DomainProgram = {
-  hash: 'n'.repeat(64),
+  hash: 'd'.repeat(64),
   reduce: state => ({ state: Number(state) + 1 }),
 }
 
@@ -81,7 +81,7 @@ describe('log sync over long logs and wrong clocks', () => {
     // A checkpoint through the last fact's author time, claimed once the service's clock has passed it
     const throughMs = clock.ms + total - 1
     clock.ms += total
-    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, stateRoot: 'a'.repeat(64), content: [], signer: owner })
+    const cp = await publishCheckpointClaim(host, genesis.logId, { domain: 'feed', throughMs, stateRoot: 'a'.repeat(64), state: null, signer: owner })
     expect(cp.throughMs).toBe(throughMs)
   }, 120_000)
 

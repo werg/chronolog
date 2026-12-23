@@ -95,7 +95,7 @@ describe('Post-quantum key policy — ciphertext integrity and mandatory ML-KEM-
     const built = buildLogGenesis({ creator: real, domains })
     const { logId: _logId, ...body } = { ...built.genesis, creatorPublicKeyHex: classical.publicKeyHex }
     const forged = { ...body, logId: computeGenesisLogId(body) }
-    await expect(host.openLog({ genesis: forged, facts: [] })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
+    await expect(host.openLog({ genesis: forged })).rejects.toThrow('GENESIS_CREATOR_KEY_INVALID')
     // The nearest accepted case: a post-quantum creator creates and boots its log
     const genesis = await createLog(host, { creator: real, domains })
     const sandbox = new QuickJsSandbox()

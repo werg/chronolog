@@ -5,7 +5,7 @@ import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, putWasmContinuationProgram,
   seedStandardModules, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
 } from '@chronolog/materializer'
-import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy } from '@chronolog/peer-session'
+import { createLog, createLogIdentity, LogApplicationSession, LogService, notaryPolicy, stateRootOf } from '@chronolog/peer-session'
 import { connectLogApplication, serveLogApplication } from '@chronolog/peer-session/log-service'
 import type { JsonValue } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -117,7 +117,7 @@ it('reuses speculative work across process intents without changing fuel or trus
     const reader = await reopen(mode)
     expect(await tree(reader)).toEqual(result)
     const replay = reader.session.getEngine('os')
-    expect(replay.computeStateRoot()).toBe(engine.computeStateRoot())
+    expect(stateRootOf(replay)).toBe(stateRootOf(engine))
     expect(replay.listOutcomes()).toEqual(engine.listOutcomes())
     if (mode === 'trust') expect(reader.costs().trustedSteps).toBeGreaterThan(0)
   }

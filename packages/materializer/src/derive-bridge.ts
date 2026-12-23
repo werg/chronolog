@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { computeDerivationHash, type ComputePriority, type DerivationRecordV2 } from '@chronolog/kernel'
+import { computeDerivationHash, type ComputePriority, type DerivationRecord } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { computeCasHash } from '@chronolog/records'
 
@@ -100,7 +100,7 @@ export interface DeriveKeys {
 }
 
 export interface DeriveDescriptorLimits {
-  readonly profile: DerivationRecordV2['profile']
+  readonly profile: DerivationRecord['profile']
   readonly maxMemoryBytes: number
   readonly maxFuel: number
 }
@@ -110,11 +110,11 @@ export function deriveInputsRef(inputs: JsonValue): string {
 }
 const refOf = (json: string): string => `cas:sha256-${computeCasHash(utf8(json))}`
 
-export function deriveRecord(request: DeriveRequest, limits: DeriveDescriptorLimits): DerivationRecordV2 {
+export function deriveRecord(request: DeriveRequest, limits: DeriveDescriptorLimits): DerivationRecord {
   return recordOf(request.fn, deriveInputsRef(request.inputs), limits)
 }
 
-function recordOf(fn: string, inputsRef: string, limits: DeriveDescriptorLimits): DerivationRecordV2 {
+function recordOf(fn: string, inputsRef: string, limits: DeriveDescriptorLimits): DerivationRecord {
   return {
     format: 'chronolog-drv/v2',
     profile: limits.profile,

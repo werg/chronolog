@@ -18,7 +18,7 @@ const keyHex = (k: PlaceKey): object => ({ secret: hex(k.secret), inside: hex(k.
 
 const stepOf = (s: Step): object => (typeof s === 'string' ? { text: s } : s instanceof Uint8Array ? { bytes: hex(s) } : { number: String(s) })
 const editOf = (e: Edit): object =>
-  ({ path: e.path.map(stepOf), ...('gone' in e ? { gone: true } : 'record' in e ? { record: hex(e.record) } : { state: hex(encodeValue(e.value)) }) })
+  ({ path: e.path.map(stepOf), ...('gone' in e ? { gone: true } : 'record' in e ? { record: hex(e.record) } : 'known' in e ? { known: hex(e.known), private: e.private } : { state: hex(encodeValue(e.value)) }) })
 /** Two places with `bits` in common, the way someone would look for them. */
 const pair = (bits: number): [Digest, Digest] => {
   const a = digestBytes(placeOf('pair'))
