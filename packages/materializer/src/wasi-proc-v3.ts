@@ -2569,7 +2569,7 @@ function runSingleWasmInstance(
       if (err instanceof WasiExitSignal) {
         exitCode = err.code
       } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError ||
-          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError || err instanceof HostFaultError) {
         throw err
       } else {
         // The host could not grow the memory below the program's maximum: its own fault, never an outcome.
