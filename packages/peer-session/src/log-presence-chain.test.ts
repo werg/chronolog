@@ -1,3 +1,4 @@
+import { KEY_SCHEME } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
