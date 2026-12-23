@@ -23,6 +23,7 @@
  * flight, answers no hello and dials no one until `resume`, which links the neighbourhood again.
  */
 import { backoffMs } from './backoff.js'
+import { votedOn } from './entry-log.js'
 import { hostFaultIn } from '@chronolog/crypto'
 import type { RtcPeerConnection } from '@chronolog/transport-webrtc'
 import type { PeerFrameLane, PeerLiveLane } from '@chronolog/records'
@@ -253,8 +254,9 @@ export class LogPeerMesh {
       const ids = event.source === 'service' ? event.factIds.filter(id => host.session.isOwnFact(event.domain, id))
         : event.source === 'store' ? [] : event.factIds
       if (ids.length === 0) return
+      const on = votedOn(event.domain)
       // Not back over the link they came by: it already holds them
-      for (const link of this.#links.values()) if (link.facts !== event.from) link.facts.push(event.domain, ids)
+      for (const link of this.#links.values()) if (link.facts !== event.from) { if (on === null) link.facts.push(event.domain, ids); else link.facts.pushVotes(on, ids) }
     }))
     this.#unsubscribe.push(host.session.onAnchors((domains, from) => {
       for (const link of this.#links.values()) if (link.facts !== from) for (const d of domains) link.facts.pushAnchors(d)

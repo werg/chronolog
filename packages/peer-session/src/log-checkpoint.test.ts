@@ -1049,7 +1049,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     vi.spyOn(host, 'pullAfter').mockImplementation(async (id, domain, cursor, options) => {
       if (domain !== 'app') return original(id, domain, cursor, options)
       calls.push(options?.anchorsAfter ?? '')
-      if (calls.length === 1) return { entries: [], anchors: [], next: cursor, nextAnchors: 'progress', more: true }
+      if (calls.length === 1) return { entries: [], anchors: [], next: cursor, nextAnchors: 'progress', votes: [], nextVotes: '', more: true }
       return original(id, domain, cursor)
     })
     const history = reader.fetchFamilyFacts({}, 1000)
@@ -1434,7 +1434,7 @@ it('accepts progress on the statement cursor alone and rejects a double stall', 
     if (domain !== 'app') return pull(id, domain, cursor, options)
     cursors.push(options?.anchorsAfter ?? '')
     if (cursors.length > 3) throw Error('repeated a stalled page')
-    return { entries: [], anchors: [], next: cursor, nextAnchors: 'advanced', more: stall || cursors.length === 1 }
+    return { entries: [], anchors: [], next: cursor, nextAnchors: 'advanced', votes: [], nextVotes: '', more: stall || cursors.length === 1 }
   })
   await expect(app.session.syncWithHost()).resolves.toMatchObject({ pulledCount: 0 })
   expect(cursors).toEqual([expect.any(String), 'advanced'])

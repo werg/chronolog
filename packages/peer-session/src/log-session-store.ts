@@ -1,6 +1,7 @@
 import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
 import { KeptParts } from './kept-parts.js'
 import { ownBaseOn, partsNamed, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
+import type { KeptEntry } from './entry-log.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
 import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { HeldSeatSecret } from './seat-secrets.js'
@@ -116,11 +117,13 @@ export type { LogCheckpointBase }
 /** A certificate this device judged valid, and the bindings it is valid under (`sequenceBindingRef`). */
 export interface StoredCertificate { readonly certificate: SequenceCertificate; readonly digest: string; readonly by: readonly string[] }
 /** Where this device's pulls from the service got to in a domain (the service's own opaque cursors). */
-export interface ServiceCursor { readonly entries: string; readonly anchors: string }
+export interface ServiceCursor { readonly entries: string; readonly anchors: string; readonly votes: string }
 /** What the store holds of a domain's log, or of what follows the state a device starts from. */
 export interface LoadedDomain {
   readonly facts: ReadonlyMap<string, SignedFact>
   readonly received: readonly StoredLogEntry[]
+  /** The votes on it. */
+  readonly votes: readonly KeptEntry[]
   /** Original device clock time per locally authored command fact. Null means explicitly dated. */
   readonly origins: ReadonlyMap<string, number | null>
   readonly anchors: readonly AnchorStatement[]
@@ -328,6 +331,10 @@ export class LogSessionStore {
   putReceived(entry: StoredLogEntry, factId = entry.factId, t = entry.authorTime): void {
     this.#putAt(this.#at(entry.domain, t, `r/${factId}/${entry.factId}`), entry)
   }
+
+  /** A vote on `domain`, among the domain's rows: what follows a state brings the votes after it along. */
+  putVote(domain: string, vote: KeptEntry): void { this.#putAt(this.#at(domain, vote.authorTime, `v/${vote.factId}`), vote) }
+  deleteVote(domain: string, { authorTime, factId }: Pick<StoredLogEntry, 'authorTime' | 'factId'>): void { this.#delAt(this.#at(domain, authorTime, `v/${factId}`)) }
 
   putAnchor(statement: AnchorStatement): void {
     this.#putAt(this.#at(statement.domain, statement.atMs, `a/${statement.signer.slice(0, 64)}/${pad(statement.seq)}-${bytesKey(statement.signature)}`), statement)
@@ -562,7 +569,7 @@ export class LogSessionStore {
 
   /** The rows of `domain`'s log, those after a place in it if one is given. */
   async domainRows(domain: string, after?: LoadAfter): Promise<LoadedDomain> {
-    const facts = new Map<string, SignedFact>(), received: StoredLogEntry[] = [], origins = new Map<string, number | null>()
+    const facts = new Map<string, SignedFact>(), received: StoredLogEntry[] = [], votes: KeptEntry[] = [], origins = new Map<string, number | null>()
     const anchors: AnchorStatement[] = [], certificates: StoredCertificate[] = [], batches: SettledBatch[] = []
     const prefix = this.#logPrefix(domain)
     const read = async (kind: 't' | 'h', last: number | undefined) => {
@@ -574,6 +581,7 @@ export class LogSessionStore {
         const value = decodeKernelCbor(e.value)
         if (of === 'f') facts.set(id!, decodeSignedFact(value as Uint8Array))
         else if (of === 'r') received.push(value as StoredLogEntry)
+        else if (of === 'v') votes.push(value as KeptEntry)
         else if (of === 'origin') { if (value === null || Number.isSafeInteger(value)) origins.set(id!, value as number | null) }
         else if (of === 'a') anchors.push(value as AnchorStatement)
         else if (of === 'qc') certificates.push(value as StoredCertificate)
@@ -583,7 +591,7 @@ export class LogSessionStore {
     await Promise.all([read('t', after?.throughMs), read('h', after?.height), ...(after?.heads ?? []).map(async head => {
       for await (const { value } of this.#store.iteratePrefix!(this.#headAt(domain, head))) anchors.push(decodeKernelCbor(value) as AnchorStatement)
     })])
-    return { facts, received, origins, anchors, certificates, batches }
+    return { facts, received, votes, origins, anchors, certificates, batches }
   }
 
   /**
