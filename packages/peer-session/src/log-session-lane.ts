@@ -16,8 +16,8 @@ import type { FinalityVerifierReport } from './finality-runtime.js'
 import type { ResolveRegistry } from './log-session-finality.js'
 import type { OrderingLane, VerifierBinding } from './log-session-types.js'
 import { sequenceProfile } from './program-registry.js'
-import { SequenceRuntime, type SequenceBinding, type SequenceConflict, type SequenceProgram, type SequenceRecord, type SequenceWait, type SettledBatch } from './sequence-runtime.js'
-import { isSequencePolicy, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
+import { SequenceRuntime, sequenceBindingRef, type SequenceBinding, type SequenceConflict, type SequenceProgram, type SequenceRecord, type SequenceWait, type HeldSince, type SettledBatch, type Since } from './sequence-runtime.js'
+import { isSequencePolicy, sequenceGenesis, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
 
 export interface BindingAt { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
 
@@ -113,6 +113,8 @@ export interface LaneInput {
   readonly isVoid: (id: string) => boolean
   /** Whether this device certifies batches under `policy`. */
   readonly certifies?: (policy: SequencePolicy) => boolean
+  /** Whether this device may give up by itself a batch it settled (`SequenceInput.mayGiveUp`). */
+  readonly mayGiveUp?: (batch: HeldSince) => boolean
   readonly base?: { readonly throughMs: number; readonly sequence?: CheckpointSequence }
   /** Decide one authored-order segment over the facts dated in it. */
   readonly authored: (segment: LaneSegment, held: readonly HeldFact[]) => DomainDecisions | null
@@ -124,6 +126,9 @@ export interface SessionLanesOptions {
   readonly onReady: (domain: string) => void
   readonly onReport?: (r: FinalityVerifierReport) => void
   readonly onSettled?: (domain: string, batch: SettledBatch) => void
+  readonly onGivenUp?: (domain: string, batches: readonly SettledBatch[]) => void
+  readonly onStartOver?: (domain: string) => void
+  readonly since?: () => Since
 }
 
 export class SessionLanes {
@@ -138,6 +143,9 @@ export class SessionLanes {
       logId: options.logId, onReady: options.onReady,
       ...(options.onReport !== undefined ? { onReport: options.onReport } : {}),
       ...(options.onSettled !== undefined ? { onSettled: options.onSettled } : {}),
+      ...(options.onGivenUp !== undefined ? { onGivenUp: options.onGivenUp } : {}),
+      ...(options.onStartOver !== undefined ? { onStartOver: options.onStartOver } : {}),
+      ...(options.since !== undefined ? { since: options.since } : {}),
     })
   }
 
@@ -171,9 +179,10 @@ export class SessionLanes {
     })
   }
 
-  /** Start `domain` at a checkpoint: heights go on from its position. */
-  startAt(domain: string, sequence: CheckpointSequence): void {
-    this.runtime.startAt(domain, { chain: checkpointChain(sequence), settled: sequence.settled, bindingRef: sequence.bindingRef })
+  /** Start `domain` at a checkpoint: heights go on from its position. With none, from the domain's first height. */
+  startAt(domain: string, sequence: CheckpointSequence | null, since?: Since): void {
+    this.runtime.startAt(domain, sequence === null ? { chain: sequenceGenesis(this.#options.logId, domain), settled: [], bindingRef: null }
+      : { chain: checkpointChain(sequence), settled: sequence.settled, bindingRef: sequence.bindingRef, ...(since !== undefined ? { since } : {}) })
     this.#records.delete(domain)
   }
 
@@ -184,6 +193,8 @@ export class SessionLanes {
     const base = input.base
     let through: number | null = base?.throughMs ?? null
     let last: SequenceRecord | null = null
+    const certifying = new Map(input.segments.map(s => [s, this.bindings([s], input.resolve)] as const))
+    const standing = new Set([...certifying.values()].flat().map(sequenceBindingRef))
     let waitingOn: readonly string[] = []
     let taken = 0
     const before = input.genesisMs ?? Number.NEGATIVE_INFINITY
@@ -212,7 +223,9 @@ export class SessionLanes {
         if (cut !== null) through = Math.max(through ?? cut, Math.min(cut, segment.until))
         if (cut === null || cut < segment.until) break
       } else {
-        const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: this.#certifying(segment, input.resolve) }, held, ceiling: input.ceiling, isVoid: input.isVoid, ...(input.certifies !== undefined ? { certifies: input.certifies } : {}) })
+        const record = this.runtime.evaluate(domain, { segment: { from: segment.from, until: segment.until, bindings: certifying.get(segment)! }, held, ceiling: input.ceiling, isVoid: input.isVoid, standing, ...(input.certifies !== undefined ? { certifies: input.certifies } : {}), ...(input.mayGiveUp !== undefined ? { mayGiveUp: input.mayGiveUp } : {}) })
+        // It went back, maybe into an earlier segment
+        if (record.wentBack === true) return this.decide(domain, input)
         const end = record.ends.get(segment.until)
         const settled = record.order.slice(taken, end)
         cuts.push(...record.cuts.slice(taken, end))

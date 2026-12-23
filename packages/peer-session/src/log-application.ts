@@ -95,6 +95,7 @@ import { backoffMs } from './backoff.js'
 import { unpackCertificate } from './settled-sequence.js'
 import { forkStateDigest } from './log-session-branches.js'
 import type { AuthorityAt } from './log-authority-view.js'
+import type { GivenUp } from './contact-clock.js'
 import { DEFAULT_REBASE_ON, OwnWrites, type LogRefusal, type OwnWriteRecord, type OwnWriteState } from './log-own-writes.js'
 import { encodeLogWire, decodeLogWire } from './log-wire.js'
 
@@ -819,7 +820,7 @@ export interface LogApplicationStatus {
 }
 
 const OPEN_LOG_APPLICATION_OPTIONS = optionKeys<OpenLogApplicationOptions>()([
-  'genesis', 'identity', 'orderingKey', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
+  'genesis', 'identity', 'orderingKey', 'gatherMs', 'host', 'store', 'cas', 'sandbox', 'reducerHost', 'jetRegistry', 'auditMode', 'builtins', 'prefetch', 'idlePrefetch', 'residentTopics', 'topicAffinity',
   'derive', 'syncIntervalMs', 'now', 'writeTarget', 'checkpoints', 'peers', 'presence', 'bootAuthenticated',
 ])
 const LOG_DERIVE_OPTIONS = optionKeys<NonNullable<OpenLogApplicationOptions['derive']>>()([
@@ -850,6 +851,7 @@ export interface OpenLogApplicationOptions {
   readonly identity: LogPrincipalIdentity
   /** The key this session orders with (`LogSessionOptions.orderingKey`). */
   readonly orderingKey?: LogSessionOptions['orderingKey']
+  readonly gatherMs?: LogSessionOptions['gatherMs']
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
   readonly store: BytesStore
@@ -1441,10 +1443,11 @@ export class LogApplicationSession {
       if (event.source === 'peer' && event.domain === AUTHORITY_DOMAIN) this.#authorityFromLink()
     })
     const stopKeys = session.onPeerKeys(() => this.#emitStatus())
+    const stopGivenUp = session.onGivenUp(entries => { void this.#followGivenUp(entries).catch(() => undefined) })
     // A dropped authority checkpoint shows in the status at once (`authorityCheckpointWarnings`), not at the next sync
     const stopChecked = session.onAuthorityCheckpointChecked(outcome => { if (outcome === 'replayed' && !this.#closed) this.#emitStatus() })
     const stopChanges = this.#unsubscribe
-    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopChecked() }
+    this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopGivenUp(); stopChecked() }
   }
 
   /**
@@ -1507,6 +1510,7 @@ export class LogApplicationSession {
       genesis: options.genesis,
       identity: options.identity,
       ...(options.orderingKey !== undefined ? { orderingKey: options.orderingKey } : {}),
+      ...(options.gatherMs !== undefined ? { gatherMs: options.gatherMs } : {}),
       ...(options.host !== undefined ? { host: options.host } : {}),
       domains: options.genesis.domains,
       modules: { cas, sandbox, ...(derive !== undefined ? { derive } : {}) },
@@ -2147,6 +2151,27 @@ export class LogApplicationSession {
       visibility: domainLabel(this.genesis.domains.find(d => d.domain === domain)) === 'public' ? 'public' : 'encrypted',
     }
     this.#operations.set(operationId, record)
+    await this.#followStored(operationId, record, fact, submission)
+      .catch(error => { throw operationError(error, operationId, 'track') })
+    perfCount('app.operation.recovered')
+    return this.#operation(operationId, record)
+  }
+
+  /**
+   * Writes of this device that were final and are open again, since another orderer goes on from before them
+   * (`LogSession.givenUp`): followed again as `#submit` follows a new write, so one that is refused now is reported.
+   */
+  async #followGivenUp(entries: readonly GivenUp[]): Promise<void> {
+    for (const { domain, factId } of entries) {
+      const fact = this.session.ownFact(domain, factId)
+      if (fact === null || this.#own.follows(factId) || !fact.parts.some(p => p.kind === 'command')) continue
+      await this.#followStored(factId, { domain, factId, parts: fact.parts.filter(p => p.kind !== 'assertion').length, authorTimeMs: fact.authorTime ?? 0, visibility: 'public' }, fact, {})
+    }
+  }
+
+  /** Follow a write read back from this device's store (`OwnWrites`). */
+  async #followStored(operationId: string, record: StoredOperation, fact: SignedFact, submission: Pick<LogSubmission, 'onLateRefusal' | 'rebaseOn' | 'attest' | 'content'>): Promise<void> {
+    const { domain, factId } = record
     const updates = fact.parts.flatMap(p => p.kind === 'command' ? [{ topic: p.topic, command: p.command, input: p.input }] : [])
     const folded = this.#outcomes(record)
     await this.#own.track({
@@ -2164,10 +2189,7 @@ export class LogApplicationSession {
       attempts: [factId],
       authorTimeMs: record.authorTimeMs,
     }, this.#operationIndexes(operationId, record, fact))
-      .catch(error => { throw operationError(error, operationId, 'track') })
     this.#own.schedule()
-    perfCount('app.operation.recovered')
-    return this.#operation(operationId, record)
   }
 
   readonly #own: OwnWrites
@@ -2190,6 +2212,18 @@ export class LogApplicationSession {
   onRefusal(listener: (refusal: LogRefusal) => void): () => void {
     return this.#own.onRefusal(listener)
   }
+
+  /** What was final here in `domain` and is so no more, until `acknowledgeGivenUp` (`LogSession.givenUp`): the app tells its person. */
+  givenUp(domain?: string): ReturnType<LogSession['givenUp']> { return this.session.givenUp(domain ?? this.#defaultDomain()) }
+
+  acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): void { this.session.acknowledgeGivenUp(domain ?? this.#defaultDomain(), factIds) }
+
+  onGivenUp(listener: (entries: readonly GivenUp[]) => void): () => void { return this.session.onGivenUp(listener) }
+
+  /** The question this device's person has to answer before `domain` goes on (`LogSession.ordererToFollow`); null while there is none. */
+  ordererToFollow(domain?: string): ReturnType<LogSession['ordererToFollow']> { return this.session.ordererToFollow(domain ?? this.#defaultDomain()) }
+
+  followOrderer(domain?: string): Promise<void> { return this.session.followOrderer(domain ?? this.#defaultDomain()) }
 
   /** Recheck this device's unsettled writes now and settle what that does (rebases, reports). */
   async recheckOwnWrites(): Promise<void> {

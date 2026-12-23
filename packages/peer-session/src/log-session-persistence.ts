@@ -7,7 +7,8 @@ import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LoadedSessionState, LogSessionStore, StoredCertificate, StoredOutboxItem, StoredQuotaRefusal } from './log-session-store.js'
 import type { CheckpointSequence } from './log-session-lane.js'
-import type { SettledBatch } from './sequence-runtime.js'
+import type { ContactTime, GivenUp } from './contact-clock.js'
+import type { SettledBatch, Since } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
 import { entryFactId } from './log-entries.js'
@@ -32,8 +33,10 @@ export interface LogSessionPersistenceAccess {
   /** Start a domain's chains at its checkpoint's heads, before its statements are read. */
   startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Start a `settled-sequence` domain's heights at its checkpoint's position, before its certificates are read. */
-  startLane(domain: string, sequence: CheckpointSequence | undefined): void
+  startLane(domain: string, sequence: CheckpointSequence | undefined, since?: Since): void
   /** Take certificates, settled batches and void entries this device's store kept, judged before they were written; returns the domains that took any. */
+  /** The time in touch and the entries given up, as this device's store has them. */
+  restoreOrderChanges(time: ContactTime | null, givenUp: readonly GivenUp[]): void
   restoreLanes(certificates: readonly StoredCertificate[], batches: ReadonlyMap<string, readonly SettledBatch[]>, voided: ReadonlyMap<string, readonly string[]>): Set<string>
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
@@ -119,7 +122,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
         }
         session.checkpointBases.set(d, b)
         session.startChains(d, b.anchorHeads)
-        session.startLane(d, b.sequence)
+        session.startLane(d, b.sequence, b.since)
       }
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
@@ -132,6 +135,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       else session.store?.dropPastCheckpoint(domain, throughMs)
     }
     session.takeStoredAnchors(loaded.anchors)
+    session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
     session.restoreLanes(loaded.certificates, loaded.batches, loaded.voidEntries)
     for (const domain of [AUTHORITY_DOMAIN, ...session.domainSpecs.keys()]) await session.ingestEntries(domain, loaded.received.filter(e => e.domain === domain), 'store')
   for (const [domain,facts] of loaded.facts) {
@@ -191,6 +195,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const anchored = session.takeStoredAnchors(loaded.anchors)
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
+    session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
     for (const domain of session.restoreLanes(loaded.certificates, new Map(), loaded.voidEntries)) anchored.add(domain)
     const authority = await session.ingestEntries(AUTHORITY_DOMAIN,loaded.received.filter(e => e.domain === AUTHORITY_DOMAIN), 'store')
     // A sibling's cursors only page the service: take the further one's place (pulling again is

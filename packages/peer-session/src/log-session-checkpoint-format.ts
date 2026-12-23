@@ -1,3 +1,4 @@
+import type { Since } from './sequence-runtime.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState, type TopicPage } from '@chronolog/kernel'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -118,7 +119,8 @@ export interface LogCheckpointBundle {
 }
 
 /** Where a domain's final fold starts when it booted from a checkpoint. */
-export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string }
+/** `since`: when this device got it, or the oldest batch it replaced here (`SequenceBase.since`). */
+export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string; readonly since?: Since }
 
 /** The position of the bindings a checkpoint's fold stands under. */
 export function checkpointPosition(base: Pick<LogCheckpointHeader, 'throughMs' | 'sequence'>): number {
@@ -145,10 +147,11 @@ export function checkpointStateRoot(header: LogCheckpointHeader | string): strin
 export interface CheckpointBaseRecord {
   readonly stateRoot: string
   readonly header: string
+  readonly since?: Since
 }
 
-export function checkpointBaseRecord(stateRoot: string, headerText: string): CheckpointBaseRecord {
-  return { stateRoot, header: headerText }
+export function checkpointBaseRecord(stateRoot: string, headerText: string, since?: Since): CheckpointBaseRecord {
+  return { stateRoot, header: headerText, ...(since !== undefined ? { since } : {}) }
 }
 
 /**
@@ -158,10 +161,10 @@ export function checkpointBaseRecord(stateRoot: string, headerText: string): Che
  */
 export function readCheckpointBaseRecord(record: unknown): LogCheckpointBase | null {
   try {
-    const { stateRoot, header } = record as Partial<CheckpointBaseRecord>
+    const { stateRoot, header, since } = record as Partial<CheckpointBaseRecord>
     if (typeof stateRoot !== 'string' || typeof header !== 'string' || checkpointStateRoot(header) !== stateRoot) return null
     const decoded = decodeLogWire(header) as LogCheckpointHeader | null
-    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot } : null
+    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot, ...(since !== undefined ? { since } : {}) } : null
   } catch { return null }
 }
 

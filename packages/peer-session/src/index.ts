@@ -211,6 +211,7 @@ export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister }
 export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'
 export { applySigners, genesisSigners, signerId, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 export { SeatSecrets, type SeatSecret } from './seat-secrets.js'
+export type { GivenUp } from './contact-clock.js'
 export { checkSequenceHeader, type HeaderCheck, type SequenceConflict, type SequenceWait } from './sequence-runtime.js'
 // How an authority fact names a policy (`domain_finality`'s `verifier`)
 export { finalityBinding } from './domain-records.js'

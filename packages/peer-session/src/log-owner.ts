@@ -152,8 +152,10 @@ const READ_METHODS = new Set([
   'prefetch', 'prefetch.cancel', 'prefetch.wasi', 'compute.warm',
   // The owner device's refused writes (`LogApplicationSession.refusals`)
   'refusals',
+  // What was final there and fell away, and the question that goes with it (`LogApplicationSession.givenUp`)
+  'givenUp', 'orderer.toFollow',
 ])
-const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge'])
+const WRITE_METHODS = new Set([...READ_METHODS, 'submit', 'operation.retry', 'content.put', 'content.pin', 'content.unpin', 'setOnline', 'network.pause', 'network.resume', 'join', 'setDisplayName', 'sqlBranch.merge', 'branch.join', 'branch.publish', 'refusals.acknowledge', 'givenUp.acknowledge', 'orderer.follow'])
 
 function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Record<string, string | null> {
   const out: Record<string, string | null> = {}
@@ -467,6 +469,10 @@ export function serveLogApplication(
     'operation.get': async (operationId: string) => wire(await session.operations.get(operationId)),
     refusals: () => session.refusals(),
     'refusals.acknowledge': (operationId: string) => session.acknowledgeRefusal(operationId),
+    givenUp: (domain?: string) => session.givenUp(domain),
+    'givenUp.acknowledge': (domain?: string, factIds?: readonly string[]) => { session.acknowledgeGivenUp(domain, factIds) },
+    'orderer.toFollow': (domain?: string) => session.ordererToFollow(domain),
+    'orderer.follow': (domain?: string) => session.followOrderer(domain),
     'operation.retry': async (operationId: string) => wire(await session.operations.retry(operationId)),
     'operation.inspect': async (operationId: string): Promise<LogOperationInspection> => (await op(operationId)).inspect(),
     'operation.materialized': (operationId: string, _options?: unknown, token?: number) =>
@@ -723,6 +729,11 @@ export interface RemoteLogApplication {
   /** `LogApplicationSession.refusals`, on the owner's device: read it again on each change (`onChange`). */
   refusals(): Promise<readonly LogRefusal[]>
   acknowledgeRefusal(operationId: string): Promise<void>
+  /** `LogApplicationSession.givenUp`, on the owner's device: read it again on each change. */
+  givenUp(domain?: string): Promise<ReturnType<LogApplicationSession['givenUp']>>
+  acknowledgeGivenUp(domain?: string, factIds?: readonly string[]): Promise<void>
+  ordererToFollow(domain?: string): Promise<ReturnType<LogApplicationSession['ordererToFollow']>>
+  followOrderer(domain?: string): Promise<void>
   write(topic: string, command: string, input: unknown, options?: { readonly operationId?: string }): Promise<RemoteLogOperation>
   readonly operations: {
     get(operationId: string): Promise<RemoteLogOperation | null>
@@ -1280,6 +1291,10 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     submit,
     refusals: () => call<readonly LogRefusal[]>('refusals'),
     acknowledgeRefusal: async operationId => { await call('refusals.acknowledge', operationId) },
+    givenUp: domain => call('givenUp', domain),
+    acknowledgeGivenUp: async (domain, factIds) => { await call('givenUp.acknowledge', domain, factIds) },
+    ordererToFollow: domain => call('orderer.toFollow', domain),
+    followOrderer: async domain => { await call('orderer.follow', domain) },
     write: async (topic, command, input, writeOptions) =>
       submit({ updates: [{ topic, command, input }], ...(writeOptions?.operationId !== undefined ? { operationId: writeOptions.operationId } : {}) }),
     operations: {

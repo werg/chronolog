@@ -156,16 +156,44 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   from. Once a replica holds a step as final, nothing made under an earlier one settles there, but for the
   batches that lead to that first one. Whoever orders from then on goes on from the newest batch it was shown.
   If it names two batches to go on from, that is a conflict too, at whatever heights they are.
-- **A replica that settled more than the first batch goes on from** stops there
-  (`waiting: { kind: 'back', height }`), because settled history does not change.
+- **A replica that settled more than the first batch goes on from goes back to it**, by itself, over nothing it
+  has held for longer than the log's waiting time (`waitMs`, 7 days by default). For that it waits for its person
+  (`waiting: { kind: 'back', height }`). See "Going back" below.
 - **After a step the later chain may be the shorter one.** So a service and a peer say where their chain ends by
   height and digest (`CertificatePage.tip`), under the log's last step once there is a batch of it. Whoever does
   not know that batch asks from further down, twice as deep each time, until the two chains meet. A service keeps two
   batches of each step at one height, so nobody can fill a height up before the next orderer's batch comes.
   When it is given batches, it says which one below them it lacks (`putCertificates`, `lacks`).
+- **An orderer that a step names in place of another gathers first.** For ten minutes (`gatherMs`) it takes what
+  others hold, then reads the service's batches once more, and goes on from the newest one it was shown. What it
+  holds of batches that fell away it enters first and by itself, in its old order. So a removal or a freeze is back
+  before anybody can use the gap. No replica can check any of this. An orderer that the step keeps waits for nothing.
 - **Batch atomicity is per fact.** A batch is an order, not a transaction. Reducers see facts one at
   a time. A multi-resource transaction is *one fact* with several parts, which every lane folds
   all-or-nothing.
+
+#### Going back
+
+What was final can fall away after a step, if the new orderer goes on from before it. That happens when the last
+orderer was lost with its newest batches, or a stolen key split the chain.
+
+- **The waiting time runs only while the device is in touch** with anybody, the service included (`ContactClock`). The
+  time between two contacts counts, but at most a seventh of the waiting time. What a contact brings is judged before
+  its time is added. So a phone that was off for a month follows by itself, and one that is opened once a week does so
+  for seven weeks.
+- **Nothing falls away silently.** `givenUp(domain)` lists each entry that did: since when it was final here, and what has
+  become of it. It stays on the list until `acknowledgeGivenUp`. `onGivenUp` tells at once.
+- **The entries stay and are open again.** Mostly they get the same outcome. The device looks after its own: one that comes
+  too late now is written again under the same request, and `again` names the new one. One that is refused is among the
+  `refusals()`.
+- **`ordererToFollow(domain)` is the question for the person**, with the entries that are missing on the other chain.
+  `followOrderer(domain)` is their yes. Until then everything stays readable, and nothing new turns final here.
+  `settledFor` says for how much longer in touch an entry could still fall away without that question.
+- **From before the checkpoint a device started at**, it reads the domain again from its start. It has held the
+  checkpoint since it installed it, or since the oldest batch it replaced. The question then can't name every entry
+  (`earlier`). It never starts from that checkpoint again. A service keeps the bodies of an ordered domain
+  for the waiting time at least, whatever its retention says. If they are gone all the same, the device starts from
+  the next checkpoint of the chain that counts.
 
 #### The application's state in a batch
 
