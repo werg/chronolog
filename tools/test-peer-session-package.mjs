@@ -68,6 +68,10 @@ const { outputFiles: [alone] } = await build({
 });
 assert.ok(alone.contents.length < 6_000, `createLiveView takes ${alone.contents.length} bytes of a page`);
 
+// So does one that only asks for a passkey
+const passkey = await readFile(join(packageRoot, 'passkey.mjs'), 'utf8');
+assert.ok(passkey.length < 12_000 && !/^\s*import\b/mu.test(passkey), `./passkey takes ${passkey.length} bytes, or more files`);
+
 await copyFile(new URL('./lib/log-package-probe.mjs', import.meta.url), join(consumer, 'log-probe.mjs'));
 
 const runProbe = (file, args = []) => new Promise((resolveResult, reject) => {
