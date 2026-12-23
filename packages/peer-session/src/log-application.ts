@@ -1583,7 +1583,10 @@ export class LogApplicationSession {
     // Restored state is readable at once; the host catches it up in the background
     if (app.#intervalMs > 0) app.#visibilityDocument?.addEventListener('visibilitychange', app.#visibilityChanged)
     app.#kick(0)
-    if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence(domain => { app.#giveCertificate(domain) })
+    if (app.#intervalMs > 0) app.#detachSequence = app.session.onSequence((domain, why) => {
+      app.#giveCertificate(domain)
+      if (why === 'content' && !app.#closed) app.#scheduleVoteDue()
+    })
     // A host that pushes keeps a stream open: notices of new facts replace the sync timer
     if (app.session.canWatchSignals && app.#intervalMs > 0) {
       app.#changeWatch = true

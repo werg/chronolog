@@ -6873,11 +6873,11 @@ export class LogSession {
     return out
   }
 
-  /** Tell who orders `domain` here to look again. */
-  #sequenceMoved(domain: string): void {
+  /** Tell who orders `domain` here, or votes on it, to look again. */
+  #sequenceMoved(domain: string, why: 'decided' | 'content' = 'decided'): void {
     if (this.#sequenceListeners.size > 0) queueMicrotask(() => {
       for (const listener of [...this.#sequenceListeners]) {
-        try { listener(domain) } catch { /* A listener's failure is its own */ }
+        try { listener(domain, why) } catch { /* A listener's failure is its own */ }
       }
     })
   }
@@ -8525,17 +8525,17 @@ export class LogSession {
     return key === last || this.#holdsKey(group, key, commitment) ? 'valid' : 'wait'
   }
 
-  /** The declared content this device holds, and looks for, of the entries it may have to order. */
+  /** The declared content this device holds, and looks for, of the entries it may have to order or vote for. */
   readonly #declaredContent = new DeclaredContent({
     cas: () => this.#modulePrograms?.options.cas,
     fetch: (roots, signal) => this.fetchContent(roots, undefined, { signal }),
-    came: domain => { if (this.#closing === null) this.#sequenceMoved(domain) },
+    came: domain => { if (this.#closing === null) this.#sequenceMoved(domain, 'content') },
   })
 
-  /** Whether the content that an entry of `domain` declares is here whole. No other is ordered, nor voted for. */
+  /** Whether the content that an entry of `domain` declares is here whole. No other is ordered, nor voted for: also no `bind` whose program isn't here. */
   #contentHere(domain: string, entry: LogEntry): boolean {
     return this.#declaredContent.holds(domain, entry.id, () => {
-      const label = domainLabel(this.#domainSpecs.get(domain))!
+      const label = domainLabel(this.#specOf(domain))!
       if (label === 'public') return declaredContent(entry, label)
       const row = this.#rowOf(domain, entry.id)
       return row?.entry === undefined ? [] : contentOf({ label, entry: row.entry })
@@ -8750,10 +8750,10 @@ export class LogSession {
     return { kind: 'app-state', ...(error !== null ? { error } : {}) }
   }
 
-  readonly #sequenceListeners = new Set<(domain: string) => void>()
+  readonly #sequenceListeners = new Set<(domain: string, why: 'decided' | 'content') => void>()
 
-  /** Call `listener` whenever a `settled-sequence` domain was decided again: its chain moved, or entries or an authority cut came (a driver's `poke`). */
-  onSequence(listener: (domain: string) => void): () => void {
+  /** Call `listener` whenever a `settled-sequence` domain was decided again: its chain moved, or entries or an authority cut came (a driver's `poke`). `content`: in any domain, what an entry declares is here now, so this device may order it or vote for it. */
+  onSequence(listener: (domain: string, why: 'decided' | 'content') => void): () => void {
     this.#assertOpen()
     this.#sequenceListeners.add(listener)
     return () => { this.#sequenceListeners.delete(listener) }
@@ -9150,9 +9150,9 @@ export class LogSession {
   }
 
   /** What a voter may still list of `domain`: copies of held entries, with their times. */
-  * #votable(domain: string): Generator<{ readonly copy: string; readonly t: number }> {
+  * #votable(domain: string): Generator<{ readonly copy: string; readonly t: number; readonly entry: LogEntry }> {
     if (domain === AUTHORITY_DOMAIN) {
-      for (const [id, entry] of this.#authorityView?.entries() ?? []) yield { copy: id, t: entry.head.at! }
+      for (const [id, entry] of this.#authorityView?.entries() ?? []) yield { copy: id, t: entry.head.at!, entry }
       return
     }
     const base = this.#checkpointBases.get(domain), heldBack = this.#heldBackWrites(domain)
@@ -9160,7 +9160,7 @@ export class LogSession {
       const t = entry.head.at!
       // A vote naming a write kept back would hand it out. One past the guest limits is no part of the log
       if ((base && t <= base.throughMs) || heldBack.has(id) || this.#quotaRefused.has(id)) continue
-      for (const copy of this.#copiesOf(domain, [id])) yield { copy, t }
+      for (const copy of this.#copiesOf(domain, [id])) yield { copy, t, entry }
     }
   }
 
@@ -9176,11 +9176,12 @@ export class LogSession {
     const through = Math.min(atMs - policy.slackMs, writing === undefined ? Number.POSITIVE_INFINITY : writing - 1)
     const list: { readonly copy: string; readonly t: number }[] = []
     let needsClose = closeThrough > closed || until <= through
-    for (const { copy, t } of this.#votable(domain)) {
+    for (const { copy, t, entry } of this.#votable(domain)) {
       // What it has closed it can't list any more. Until then it accepts, also as a signer who was away
       // One dated ahead of its clock waits: a vote counts for nothing dated later than itself
       if (t <= closed || t > atMs) continue
-      if (!book.listedBy(this.#votes.self, copy)) list.push({ copy, t })
+      // One whose content isn't here is closed over all the same: it must not hold up the others
+      if (!book.listedBy(this.#votes.self, copy) && this.#contentHere(domain, entry)) list.push({ copy, t })
       if (t <= through) needsClose = true
     }
     // The oldest go first, since a later vote would be too late for them
@@ -9211,6 +9212,10 @@ export class LogSession {
         for (const { domain, policy, until } of duties) {
           const tip = this.#votes.held(domain)?.tip(this.#votes.self)
           if (tip !== undefined && this.#now() < tip.atMs + Math.max(policy.intervalMs, 1)) continue
+          // Declared content that lies here already counts at once
+          const closed = this.#closedHere(domain)
+          for (const { t, entry } of this.#votable(domain)) if (t > closed) this.#contentHere(domain, entry)
+          await this.#declaredContent.looked()
           for (let last = Number.NEGATIVE_INFINITY; this.#now() > last;) {
             const vote = await this.#votes.vote(domain, atMs => this.#say(domain, policy, until, closing.get(policy.slackMs)!, atMs))
             if (vote === null) break
@@ -9255,7 +9260,7 @@ export class LogSession {
   nextVoteDueAt(): number | null {
     const domains = [AUTHORITY_DOMAIN, ...this.#domainSpecs.keys()], now = this.#now()
     // Held entries by domain, with that domain's window: every domain this device votes on is closed past them
-    const times: { readonly t: number; readonly slack: number; readonly domain: string; readonly copies: readonly string[] }[] = []
+    const times: { readonly t: number; readonly slack: number; readonly domain: string; readonly entry: LogEntry; readonly copies: readonly string[] }[] = []
     for (const domain of domains) {
       const slack = this.#sequencePolicy(domain) !== null ? 0 : this.#settlement(domain)?.slackMs
       if (slack === undefined) continue
@@ -9265,7 +9270,7 @@ export class LogSession {
         const t = entry.head.at!
         if (base && t <= base.throughMs) continue
         // One past the guest limits is never listed, only closed over
-        times.push({ t, slack, domain, copies: this.#quotaRefused.has(id) ? [] : domain === AUTHORITY_DOMAIN ? [id] : this.#copiesOf(domain, [id]) })
+        times.push({ t, slack, domain, entry, copies: this.#quotaRefused.has(id) ? [] : domain === AUTHORITY_DOMAIN ? [id] : this.#copiesOf(domain, [id]) })
       }
     }
     let next = Number.POSITIVE_INFINITY
@@ -9276,10 +9281,10 @@ export class LogSession {
       const earliest = Math.max(tip === undefined ? now : tip.atMs + Math.max(policy.intervalMs, 1), this.#votes.leftUntil)
       // A signer that is none any more closes its time
       if (Number.isFinite(until)) next = Math.min(next, Math.max(earliest, until + policy.slackMs))
-      for (const { t, slack, domain: of, copies } of times) {
+      for (const { t, slack, domain: of, entry, copies } of times) {
         if (t <= closed) continue
-        // Unlisted here: list it at the next interval, once its date has come. Not closed: close past it once its window passed
-        if (of === domain && copies.some(copy => !book.listedBy(this.#votes.self, copy))) next = Math.min(next, Math.max(earliest, t))
+        // Unlisted here: list it at the next interval, once its date and its content have come. Not closed: close past it once its window passed
+        if (of === domain && copies.some(copy => !book.listedBy(this.#votes.self, copy)) && this.#contentHere(domain, entry)) next = Math.min(next, Math.max(earliest, t))
         next = Math.min(next, Math.max(earliest, t + slack, t + policy.slackMs))
       }
     }

@@ -1,19 +1,21 @@
 // An entry that names content nobody gives must not stop a log for good: no batch takes it in until enough
 // members hold what it names.
 import { readFile } from 'node:fs/promises'
-import { utf8 } from '@chronolog/canonical'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, onTestFinished, vi } from 'vitest'
-import { admitAs } from './datalog-authority.js'
+import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry } from './datalog-authority.js'
 import { DeclaredContent } from './declared-content.js'
 import { give, written } from './entries.fixture.js'
 import { votedOn } from './entry-log.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
-import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession } from './log-session.js'
+import { finalTexts, LIST as PROGRAM } from './ordered-log.fixture.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
+import { said } from './votes.fixture.js'
 import { joinCommittee, type CommitteeMember } from './sequence-member.js'
 import { bftPolicy } from './settled-sequence.js'
 
@@ -105,6 +107,64 @@ describe('content that an entry declares', () => {
     // The three that are left are still a quorum
     await b.submit({ updates: [{ topic: 'pay', input: 'after' }] })
     await vi.waitUntil(async () => (await c.list(away))?.includes('after') === true && away.session.finality('pay').finalCount >= 2, { timeout: 60_000, interval: 50 })
+  })
+})
+
+describe('where votes decide', () => {
+  /** An owner, whose votes decide, and a writer, both with a store of their own for content. */
+  function voted() {
+    const clock = { t: 1_000_000 }, owner = createLogIdentity(), writer = createLogIdentity(), policy = { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 }
+    const { genesis, entries } = buildLogGenesis({
+      creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: policy, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list', 'other'], finality: policy }],
+      initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
+    })
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const a = new LogSession({
+      logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, programs: [PROGRAM], initialBindings: [{ domain: 'notes', topic: 'list', programHash: PROGRAM.hash, initialState: [] }],
+      modules: { cas, sandbox: {} as never }, now: () => clock.t,
+    })
+    const from = (input: string, content: readonly string[]) => written(writer, { logId: genesis.logId, domain: 'notes', at: clock.t, commands: [{ topic: 'list', command: 'add', input }], content })
+    /** Time passes, and `a` votes as often as it owes a vote. */
+    const settle = async () => { for (let i = 0; i < 4; i++) { clock.t += 210; await a.publishVotes() } }
+    return { clock, owner, genesis, entries, cas, a, from, settle }
+  }
+
+  it('a voter lists no entry whose content it lacks, and closes over it: all others go on without it', async () => {
+    const { clock, entries, cas, a, from, settle } = voted(), nowhere = 'ab'.repeat(32)
+    await give(a, AUTHORITY_DOMAIN, entries)
+    clock.t += 10
+    const lost = from('lost', [nowhere]), late = from('late', [await new ContentAddressedStore({ store: new MemoryBytesStore() }).put(utf8('late'), [], 'public')])
+    await give(a, 'notes', [lost, from('plain', []), late, from('here', [await cas.put(utf8('here'), [], 'public')])])
+    clock.t += 10
+    await a.publishVotes()
+    const listed = new Set(a.votesOn('notes').flatMap(v => said(v).list.map(l => bytesToHex(l.copy))))
+    expect([listed.size, listed.has(lost.said.id), listed.has(late.said.id)]).toEqual([2, false, false])
+    // Nothing is due for them until their window passes
+    expect(a.nextVoteDueAt()!).toBeGreaterThan(clock.t + 100)
+    const came = new Promise<string>(resolve => { onTestFinished(a.onSequence((domain, why) => { if (why === 'content') resolve(domain) })) })
+    await cas.put(utf8('late'), [], 'public')
+    expect(await came).toBe('notes')
+    expect(a.nextVoteDueAt()!).toBeLessThanOrEqual(clock.t + 1)
+    await settle()
+    expect(finalTexts(a).sort()).toEqual(['here', 'late', 'plain'])
+    await a.close()
+  })
+
+  it('nor a `bind` whose program it lacks, so nobody can stop a domain with one', async () => {
+    const { clock, owner, genesis, entries, a, from, settle } = voted()
+    await give(a, AUTHORITY_DOMAIN, entries)
+    clock.t += 10
+    const bind = createAuthorityEntry({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{
+      relation: 'bind', domain: 'notes', topics: ['other'], module: `cas:sha256-${'cd'.repeat(32)}`, exportName: 'default', imports: {}, builtins: {}, config: null, initialState: null,
+    }] })
+    await give(a, AUTHORITY_DOMAIN, [bind])
+    clock.t += 10
+    await give(a, 'notes', [from('one', [])])
+    await settle()
+    expect(a.votesOn(AUTHORITY_DOMAIN).some(v => said(v).list.some(l => bytesToHex(l.copy) === bind.said.id))).toBe(false)
+    expect(finalTexts(a)).toEqual(['one'])
+    expect(a.bindings().some(b => b.topics.includes('other'))).toBe(false)
+    await a.close()
   })
 })
 
