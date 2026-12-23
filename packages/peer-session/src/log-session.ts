@@ -20,7 +20,8 @@ import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate,
 import type { BatchVerdict } from './sequence-committee.js'
 import { AuthorityRoots, programsRoot } from './authority-roots.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
-import { sequenceBindingRef, type SequenceWait, type SettledBatch, type ChainEnd, type HeldCertificate } from './sequence-runtime.js'
+import { CONTACT_MS, ContactClock, type ContactTime, type GivenUp } from './contact-clock.js'
+import { sequenceBindingRef, type HeldSince, type SequenceWait, type Since, type SettledBatch, type ChainEnd, type HeldCertificate } from './sequence-runtime.js'
 import type { ServiceCursor, StoredCertificate, StoredQuotaRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
 import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf } from './log-anchors.js'
 import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
@@ -54,6 +55,7 @@ interface BodyPeer {
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
 import { assertKnownOptions, bytesToHex, equalBytes, hexToBytes, optionKeys, templateOf, perfCount, perfTimeAsync, sha256Sync, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
+import { USUAL_WAIT_MS } from '@chronolog/authority'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
@@ -575,7 +577,7 @@ const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { 
 const UNKNOWN_AUTHORITY_FINALITY = anchorBinding()
 type SessionModules = NonNullable<LogSessionOptions['modules']>
 const LOG_SESSION_OPTIONS = optionKeys<LogSessionOptions>()([
-  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
+  'residentTopics', 'topicAffinity', 'logId', 'identity', 'orderingKey', 'gatherMs', 'host', 'genesis', 'domains', 'programs', 'initialBindings', 'now', 'computePool', 'finalityJets', 'modules', 'onBindings', 'store', 'signing', 'idlePrefetch', 'contentSources',
 ])
 const SESSION_MODULES_OPTIONS = optionKeys<SessionModules>()(['cas', 'sandbox', 'maxMemoryBytes', 'derive'])
 const SESSION_DERIVE_OPTIONS = optionKeys<NonNullable<SessionModules['derive']>>()(['policy', 'continuationRunners', 'maxContinuationReplaySteps', 'attest', 'processProofs', 'verify', 'deferUnclaimedMs', 'runLane'])
@@ -1476,6 +1478,7 @@ export class LogSession {
     this.logId = options.logId
     this.identity = options.identity
     this.orderingKey = options.orderingKey ?? null
+    this.#gatherMs = options.gatherMs ?? CONTACT_MS
     if (this.orderingKey?.publicKeyHex === this.identity.publicKeyHex) throw new Error('ORDERING_KEY_IN_USE: the session orders with a key of its own, not with its identity')
     this.interests = new TopicAffinityController(options.topicAffinity)
     this.interests.onChange(() => {
@@ -2488,19 +2491,7 @@ export class LogSession {
     this.#dropFolds()
     this.#foldSnapshots.clear()
     for (const domain of this.#domainSpecs.keys()) this.#store?.dropFoldSnapshot(domain)
-    for (const domain of domains) {
-      if (domain !== AUTHORITY_DOMAIN) this.#rereading.add(domain)
-      this.#checkpointBases.delete(domain)
-      this.#serviceCursors.delete(domain)
-      this.#anchorCursors.delete(domain)
-      this.#voteCursors.delete(domain)
-      this.#anchorsFrom.delete(domain)
-      this.#anchors.delete(domain)
-      this.#verifiers.forget(domain)
-      this.#cutReached.delete(domain)
-      this.#decisions.delete(domain)
-      this.#store?.dropCheckpointBase(domain)
-    }
+    for (const domain of domains) this.#dropBase(domain)
     // The authority facts held past the cut were checked when taken; the rest come with the pull
     const held = [...(this.#authorityView?.facts().values() ?? [])]
     this.#authorityView = null
@@ -2511,6 +2502,25 @@ export class LogSession {
     for (const domain of domains) if (domain !== AUTHORITY_DOMAIN && this.#domainSpecs.has(domain)) await this.#pullDomain(domain)
     for (const domain of this.#domainSpecs.keys()) await this.#rebuildDomainEngine(domain)
     this.#notifyChange([...this.#domainSpecs.keys()])
+  }
+
+  /** Read `domain` from its start again, and no more from the checkpoint it started at. */
+  #dropBase(domain: string): void {
+    if (domain !== AUTHORITY_DOMAIN && this.host !== null) this.#rereading.add(domain)
+    if (this.#checkpointBases.get(domain)?.sequence !== undefined) {
+      this.#lanes.startAt(domain, null)
+      this.#lanePositions.delete(domain)
+    }
+    this.#checkpointBases.delete(domain)
+    this.#serviceCursors.delete(domain)
+    this.#anchorCursors.delete(domain)
+    this.#voteCursors.delete(domain)
+    this.#anchorsFrom.delete(domain)
+    this.#anchors.delete(domain)
+    this.#verifiers.forget(domain)
+    this.#cutReached.delete(domain)
+    this.#decisions.delete(domain)
+    this.#store?.dropCheckpointBase(domain)
   }
 
   /** This device's authority submissions under way, each until the pull that brings it back in ended. */
@@ -2941,7 +2951,7 @@ export class LogSession {
     for (const dropped of list.splice(0, Math.max(0, list.length - PAST_CHECKPOINTS))) this.#store?.dropPastCheckpoint(dropped.domain, dropped.throughMs)
     this.#pastCheckpoints.set(base.domain, list)
     if (!list.includes(base)) return
-    const { stateRoot, log: _, ...header } = base as LogBase
+    const { stateRoot, log: _, since: _since, ...header } = base as LogBase
     const text = encodeCheckpointHeader(header)
     if (checkpointStateRoot(text) === stateRoot) this.#store?.putPastCheckpoint(base.domain, base.throughMs, checkpointBaseRecord(stateRoot, text))
   }
@@ -5295,7 +5305,9 @@ export class LogSession {
    */
   async #withHostClock<T>(call: () => Promise<T>): Promise<T> {
     try {
-      return await call()
+      const answer = await call()
+      this.heardFrom()
+      return answer
     } catch (err) {
       if (!(err instanceof Error) || !/\b(?:REQUEST_STALE|SIGNAL_REQUEST_STALE)\b/u.test(err.message) || !this.host) throw err
       await this.#syncClock()
@@ -5997,9 +6009,9 @@ export class LogSession {
 
   /** Start `domain`'s heights at the position its checkpoint names. */
   #startLane(domain: string, base: LogBase): void {
-    const { sequence, log } = base
+    const { sequence } = base
     if (sequence === undefined) return
-    this.#lanes.startAt(domain, sequence, log)
+    this.#lanes.startAt(domain, { ...base, sequence })
     this.#lanePositions.set(domain, sequence.positionMs)
   }
 
@@ -6106,6 +6118,9 @@ export class LogSession {
       loadBody: ref => this.#loadProgramBody(ref),
       onReady: domain => { if (this.#closing === null) void this.#refold([domain]).catch(() => undefined) },
       onSettled: (domain, batch) => { this.#store?.putSettledBatch(domain, batch) },
+      onGivenUp: (domain, batches) => { this.#batchesGivenUp(domain, batches) },
+      onStartOver: domain => { if (!this.#startingOver.has(domain)) void this.#startOver(domain).catch(() => undefined) },
+      since: () => this.#contactClock.since(this.#now()),
     })
   }
 
@@ -6877,6 +6892,7 @@ export class LogSession {
       segments, held, ceiling, resolve,
       isVoid: id => voided?.has(id) === true || withdrawn(id),
       certifies: policy => this.#seatIn(policy) >= 0,
+      mayGiveUp: batch => this.#settledFor(batch) > 0,
       ...(this.#genesis !== null ? { genesisMs: this.#genesis.createdAtMs } : {}),
       ...(base !== undefined ? { base } : {}),
       authored: segment => this.#decideRaw(domain, authority, null, true, segment),
@@ -8122,7 +8138,7 @@ export class LogSession {
 
   #evidenceMoved(domain: string): boolean {
     const { ordering: { finalThroughMs, final, refused, sequence }, computation, availability } = this.readEvidence(domain)
-    const key = JSON.stringify([finalThroughMs, final, refused, computation, availability, sequence?.head ?? this.#start(domain)?.atMs])
+    const key = JSON.stringify([finalThroughMs, final, refused, computation, availability, sequence?.head ?? this.#start(domain)?.atMs, sequence !== undefined && this.#laneRecord(domain)?.waiting?.kind === 'back'])
     if (this.#evidenceAnnounced.get(domain) === key) return false
     this.#evidenceAnnounced.set(domain, key)
     return true
@@ -8222,6 +8238,183 @@ export class LogSession {
     return { accepted, rejected }
   }
 
+  // --- When another orderer goes on from before what is final here ---
+
+  readonly #gatherMs: number
+  readonly #contactClock = new ContactClock()
+  /** By domain and fact: what was final here and is so no more, until this device's person has seen it. */
+  readonly #givenUp = new Map<string, Map<string, GivenUp>>()
+  readonly #givenUpListeners = new Set<(entries: readonly GivenUp[]) => void>()
+
+  /** Somebody answered this device or sent it something: the service, or a peer over a link. */
+  heardFrom(): void {
+    const time = this.#contactClock.contact(this.#now(), this.#authorityView?.latest().registers.signers.waitMs ?? USUAL_WAIT_MS)
+    if (time !== null) this.#store?.putContactTime(time)
+  }
+
+  /** For how much longer in touch (ms) this device would still give `batch` up by itself, by the waiting time of the log's signers when it was made; 0: its person says. */
+  #settledFor(batch: HeldSince): number {
+    const view = this.#authorityView
+    if (view === null) return 0
+    const { waitMs } = view.registersAt(Math.max(batch.authorityMs, view.startsAtMs)).signers
+    return Math.max(0, waitMs - this.#contactClock.heldMs(batch.since))
+  }
+
+  #batchesGivenUp(domain: string, batches: readonly SettledBatch[]): void {
+    // The cut goes back with them, and the state is folded again from what stays
+    this.#cutReached.delete(domain)
+    this.#decisions.delete(domain)
+    const entries = this.#noteGivenUp(domain, batches)
+    this.#store?.putGivenUp(domain, batches.map(b => b.height), entries)
+    if (entries.length > 0) queueMicrotask(() => { this.#tellGivenUp(entries) })
+  }
+
+  #tellGivenUp(entries: readonly GivenUp[]): void {
+    for (const listener of [...this.#givenUpListeners]) {
+      try { listener(entries) } catch { /* A listener's failure is its own */ }
+    }
+  }
+
+  readonly #startingOver = new Set<string>()
+  /** By domain and head: the checkpoints this device left, since the chain goes on from before them. */
+  readonly #leftBases = new Set<string>()
+
+  /** Since when this device has had what it holds of `domain`: a checkpoint it installs now stands for all of that. */
+  #baseSince(domain: string): Since {
+    return this.#checkpointBases.get(domain)?.since ?? this.#laneRuntime?.runtime.settledAbove(domain, 0)[0]?.since ?? this.#contactClock.since(this.#now())
+  }
+
+  /**
+   * The next orderer goes on from before the checkpoint `domain` started at here, and this device follows: the domain is read again from
+   * its start. If the service keeps no history that old, it starts from a checkpoint of the chain that counts now (`prunedBehind`).
+   */
+  async #startOver(domain: string): Promise<void> {
+    const base = this.#checkpointBases.get(domain)
+    if (base?.sequence === undefined || this.#closing !== null) return
+    this.#startingOver.add(domain)
+    try {
+      // Past a state of its own fold, all of it is in this device's store: from the published one on, the batches there go back one by one
+      if (this.#startedOwn.has(domain)) {
+        const { runtime } = this.#lanes, follows = runtime.follows(domain)
+        await this.#withDomainLock(domain, async () => {
+          await this.#foldAnew(domain)
+          if (!follows) return
+          runtime.follow(domain)
+          await this.#rebuildDomainEngineNow(domain)
+        })
+        this.#notifyChange([domain])
+        return
+      }
+      await this.#withDomainLock(domain, async () => {
+        const { height, head } = base.sequence!, settled = [...base.log.settled].sort(([a, t], [b, u]) => t - u || (a < b ? -1 : 1)).map(([id]) => id)
+        this.#leftBases.add(`${domain}\0${head}`)
+        const entries = this.#noteGivenUp(domain, [{ height, order: settled, since: base.since ?? this.#contactClock.since(this.#now()) }, ...this.#lanes.runtime.settledAbove(domain, 0)])
+        this.#store?.putGivenUp(domain, [], entries)
+        this.#dropFolds(domain)
+        this.#foldSnapshots.delete(domain)
+        this.#store?.dropFoldSnapshot(domain)
+        this.#dropBase(domain)
+      })
+      // Out of the service's reach, peers may have it all: the next pull reads it from the start
+      if (this.host !== null) await this.#pullDomain(domain).catch(() => { this.#rereading.delete(domain) })
+      await this.#rebuildDomainEngine(domain)
+      this.#notifyChange([domain])
+      const gone = this.givenUp(domain)
+      if (gone.length > 0) this.#tellGivenUp(gone)
+    } finally { this.#startingOver.delete(domain) }
+  }
+
+  #noteGivenUp(domain: string, batches: readonly Pick<SettledBatch, 'height' | 'order' | 'since'>[]): readonly GivenUp[] {
+    const step = this.#authorityView!.latest().registers.signers.step, givenUpMs = this.#now()
+    let kept = this.#givenUp.get(domain)
+    if (kept === undefined) this.#givenUp.set(domain, kept = new Map<string, GivenUp>())
+    const entries: GivenUp[] = []
+    for (const { height, order, since } of batches) for (const [place, factId] of order.entries()) {
+      // One that is given up twice was final since the first time
+      const entry: GivenUp = { domain, factId, height, place, finalMs: kept.get(factId)?.finalMs ?? since.atMs, givenUpMs, step: { number: step.number, hash: step.hash } }
+      kept.set(factId, entry)
+      entries.push(entry)
+      // Its own are looked after again until they are decided: one that comes too late now is written again
+      const origin = this.#origins.get(factId)
+      if (origin !== undefined) this.#noteOwnWrite(domain, factId, origin)
+    }
+    return entries
+  }
+
+  #restoreOrderChanges(time: ContactTime | null, givenUp: readonly GivenUp[]): void {
+    if (time !== null) this.#contactClock.take(time)
+    for (const e of givenUp) {
+      let kept = this.#givenUp.get(e.domain)
+      if (kept === undefined) this.#givenUp.set(e.domain, kept = new Map<string, GivenUp>())
+      if (!kept.has(e.factId)) kept.set(e.factId, e)
+    }
+  }
+
+  /**
+   * The entries of `domain` that were final here and fell away when another orderer went on from before them, in their old
+   * order, each with what has become of it (of the one written in its place, `again`, where this device had to). They stay on this list until `acknowledgeGivenUp`: whoever saw them as
+   * final has to be told.
+   */
+  givenUp(domain: string): readonly (GivenUp & { readonly status: FactStatus; readonly again?: string })[] {
+    const kept = this.#givenUp.get(domain), last = this.#authorityView?.latest().registers.signers.step
+    if (kept === undefined || last === undefined) return []
+    const { runtime } = this.#lanes, known = this.#knownFacts.get(domain), segments = this.#laneSegments(domain) ?? []
+    const under = new Set(this.#lanes.bindings(segments, (name, position) => this.#resolveRegistry(name, position)).filter(b => sameStep(b.step, last)).map(sequenceBindingRef))
+    // What a checkpoint stood for and is still final below the last step never fell away
+    const stayed = (id: string) => { const ref = runtime.settledUnder(domain, id); return ref !== undefined && !under.has(ref) }
+    return [...kept.values()].filter(e => known?.has(e.factId) === true && !stayed(e.factId)).sort((a, b) => a.height - b.height || a.place - b.place).map(e => {
+      let now = e.factId
+      for (let next = this.revisedWrite(now); next !== undefined && next !== now; next = this.revisedWrite(now)) now = next
+      return { ...e, status: this.factStatus(domain, now), ...(now !== e.factId ? { again: now } : {}) }
+    })
+  }
+
+  /** The fact `factId` of `domain`, if this device wrote it and holds it. */
+  ownFact(domain: string, factId: string): SignedFact | null {
+    const fact = this.#knownFacts.get(domain)?.get(factId)
+    return fact !== undefined && bytesToHex(fact.author) === this.identity.publicKeyHex ? fact : null
+  }
+
+  /** This device's person has seen these (all of `domain`, unless named). */
+  acknowledgeGivenUp(domain: string, factIds?: readonly string[]): void {
+    const kept = this.#givenUp.get(domain)
+    for (const id of factIds ?? [...kept?.keys() ?? []]) if (kept?.delete(id) === true) this.#store?.dropGivenUp(domain, id)
+  }
+
+  /** Call `listener` with the entries that fall away, whenever some do. */
+  onGivenUp(listener: (entries: readonly GivenUp[]) => void): () => void {
+    this.#assertOpen()
+    this.#givenUpListeners.add(listener)
+    return () => { this.#givenUpListeners.delete(listener) }
+  }
+
+  /**
+   * What this device would give up if it followed `domain`'s next orderer, who goes on from before what has been final here for
+   * longer than the log's waiting time. Only its person can say so (`followOrderer`): somebody with the owner's keys may be taking back
+   * what was paid long ago. Null while there is nothing to decide. `earlier`: more than these are missing, from before the checkpoint this device
+   * started at, so it can't name them.
+   */
+  ordererToFollow(domain: string): { readonly height: number; readonly step: StepName; readonly earlier: boolean; readonly entries: readonly { readonly factId: string; readonly finalMs: number }[] } | null {
+    const lane = this.#laneRecord(domain)
+    if (lane?.waiting?.kind !== 'back') return null
+    const { height } = lane.waiting, { number, hash } = this.#authorityView!.latest().registers.signers.step
+    return { height, step: { number, hash }, earlier: height < this.#lanes.runtime.base(domain).chain.height, entries: this.#lanes.runtime.settledAbove(domain, height).flatMap(b => b.order.map(factId => ({ factId, finalMs: b.since.atMs }))) }
+  }
+
+  /** This device's person says to go on with the next orderer (`ordererToFollow`). What falls away is entered again where it still counts. */
+  async followOrderer(domain: string): Promise<void> {
+    this.#assertOpen()
+    if (this.ordererToFollow(domain) === null) throw new Error(`NO_ORDERER_TO_FOLLOW: ${domain}`)
+    this.#lanes.runtime.follow(domain)
+    await this.#refold([domain])
+  }
+
+  /** For how much longer in touch (ms) a final entry could still be given up here with nobody asked; null for one that no batch settled past this device's start. */
+  settledFor(domain: string, factId: string): number | null {
+    const batch = this.#laneRuntime?.runtime.settledAbove(domain, 0).findLast(b => b.order.includes(factId))
+    return batch === undefined ? null : this.#settledFor(batch)
+  }
+
   // --- Making batches ---
 
   /**
@@ -8242,6 +8435,7 @@ export class LogSession {
     const { chain, policy } = lane
     // The first batch under this step is out: the ones it goes on from are still to come here
     if (!lane.begun && this.#signedUnder(domain, lane.step)) return null
+    if (this.#gathersUntil(domain) > this.#now()) return null
     const ceiling = this.#authorityFinal(this.#decisions.get(AUTHORITY_DOMAIN) ?? null)
     if (!Number.isFinite(ceiling)) return null
     const segment = segments.find(s => s.lane === 'settled-sequence' && s.until > chain.authorityMs && (s.until === Number.POSITIVE_INFINITY || !this.#lanes.runtime.ended(domain, s.until)))
@@ -8273,7 +8467,9 @@ export class LogSession {
     const authorityMs = Math.max(chain.authorityMs, bound, Math.min(ceiling, atMs))
     // Before the authority's checkpoint: its history is on the way (`#checkAuthorityBase`)
     if (authorityMs < Math.max(0, this.#authorityView!.startsAtMs)) return null
-    const ids = open.filter(f => f.t <= authorityMs).slice(0, MAX_BATCH_FACTS).map(f => f.id)
+    const due = open.filter(f => f.t <= authorityMs), returns = due.length === 0 ? due : this.#givenBack(domain, due)
+    // What fell away comes first and by itself, in its old order: a removal or a freeze is back before anybody can use the gap
+    const ids = (returns.length > 0 ? returns : due).slice(0, MAX_BATCH_FACTS).map(f => f.id)
     if (ids.length === 0) {
       const passes = (position: number) => Number.isFinite(position) && chain.authorityMs < position && authorityMs >= position
       // The segment's first binding is in force already, and a step's with its first batch: nothing turns there
@@ -8283,6 +8479,33 @@ export class LogSession {
       if (!turns && !closes && !expires && !shows) return null
     }
     return { height: chain.height + 1, prev: chain.head, atMs, authorityMs, ids }
+  }
+
+  /** When this device first saw that it orders `domain` under a step, by both. */
+  readonly #namedAt = new Map<string, number>()
+
+  /** Until when this device gathers what others hold of `domain`, before its first batch in place of another orderer; 0 if it has nothing to wait for. */
+  #gathersUntil(domain: string): number {
+    const lane = this.#laneRecord(domain)
+    if (lane === undefined || lane.begun || lane.policy === null || this.#gatherMs === 0) return 0
+    // A step that keeps it an orderer: it has what it made itself
+    const before = this.#lanes.bindings(this.#laneSegments(domain) ?? [], (name, position) => this.#resolveRegistry(name, position)).findLast(b => !sameStep(b.step, lane.step))
+    if (before === undefined || this.#seatIn(before.policy) >= 0) return 0
+    const place = stepPlace(domain, lane.step)
+    let named = this.#namedAt.get(place)
+    if (named === undefined) this.#namedAt.set(place, named = this.#now())
+    return named + this.#gatherMs
+  }
+
+  /** Those of `open` that a batch had which fell away with an earlier orderer, in the order they were in. */
+  #givenBack<T extends { readonly id: string }>(domain: string, open: readonly T[]): readonly T[] {
+    const places = new Map(this.#lanes.runtime.leftOut(domain).map((id, i) => [id, i] as const))
+    if (places.size === 0) return []
+    const placed = open.flatMap(f => {
+      const at = this.#aliases(domain, f.id).flatMap(a => places.get(a) ?? [])
+      return at.length === 0 ? [] : [{ f, at: Math.min(...at) }]
+    })
+    return placed.sort((a, b) => a.at - b.at).map(p => p.f)
   }
 
   /**
@@ -8691,6 +8914,10 @@ export class LogSession {
           if (before !== 'missing' && (await this.ingestCertificates([before])).accepted.length > 0) signed.push(before)
           continue
         }
+        // Before its first batch under a step it reads once more what the service holds: this device may come back from a backup
+        if (!this.#laneRecord(domain)!.begun && this.host !== null && this.#nextBatch(domain) !== null) {
+          try { await this.#pullCertificates(domain) } catch { continue }
+        }
         const batch = this.#ownBatch(domain)
         if (batch === null || batch === 'app-state') continue
         // Never a second batch at a height this device signed under this step, whatever its chain says
@@ -8777,7 +9004,8 @@ export class LogSession {
     const lane = this.#laneRecord(domain)
     if (lane === undefined || lane.policy === null) return null
     const { chain, order, policy } = lane
-    const earliest = Math.max(this.#now(), chain.atMs + Math.max(1, policy.intervalMs))
+    const earliest = Math.max(this.#now(), chain.atMs + Math.max(1, policy.intervalMs)), gathers = this.#gathersUntil(domain)
+    if (gathers > this.#now()) return Math.max(earliest, gathers)
     if (this.#nextBatch(domain) !== null) return earliest
     // The batch that closes the window behind the last settled fact
     const known = this.#knownFacts.get(domain)
@@ -11757,6 +11985,8 @@ export class LogSession {
       startChains: (domain, heads) => this.#startChains(domain, heads),
       restartChains: (domain, heads) => this.#restartChains(domain, heads),
       startLane: (domain, base) => this.#startLane(domain, base),
+      baseSince: domain => this.#baseSince(domain),
+      leftBehind: (domain, head) => this.#leftBases.has(`${domain}\0${head}`),
       checkpointSequence: (domain, throughMs) => this.#checkpointSequence(domain, throughMs),
       onSequenceLane: domain => this.onSequenceLane(domain),
       publishedBase: domain => this.#publishedBase(domain),
@@ -11909,6 +12139,7 @@ export class LogSession {
       ownBaseHolds: domain => this.#ownBaseHolds(domain),
       holdEarlier: domain => this.holdEarlier(domain),
       takeStoredAnchors: statements => this.#keepAnchors(statements, true),
+      restoreOrderChanges: (...args) => { this.#restoreOrderChanges(...args) },
       restoreLanes: (...args) => this.#restoreLanes(...args),
       startLane: (domain, base) => this.#startLane(domain, base),
       startChains: (domain, heads) => this.#startChains(domain, heads),

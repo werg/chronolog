@@ -9,6 +9,7 @@ import { computeFactId, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import { loadAfter, type LoadedSessionState, type LogSessionStore, type StoredCertificate, type StoredOutboxItem, type StoredQuotaRefusal } from './log-session-store.js'
+import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
 import type { DomainRecord, LogChangeSource, DomainLogGenesis, LogCheckpoint, PendingOutboxItem } from './log-session-types.js'
 import { assertGenesisV2, computeGenesisLogId } from './log-session-genesis.js'
@@ -47,6 +48,8 @@ export interface LogSessionPersistenceAccess {
   /** Start a `settled-sequence` domain's heights at its checkpoint's position, before its certificates are read. */
   startLane(domain: string, base: LogBase): void
   /** Take certificates, settled batches and void entries this device's store kept, judged before they were written; returns the domains that took any. */
+  /** The time in touch and the entries given up, as this device's store has them. */
+  restoreOrderChanges(time: ContactTime | null, givenUp: readonly GivenUp[]): void
   restoreLanes(certificates: readonly StoredCertificate[], batches: ReadonlyMap<string, readonly SettledBatch[]>, voided: ReadonlyMap<string, readonly string[]>): Set<string>
   readonly store: LogSessionStore | null
   readonly logId: LogSession['logId']
@@ -150,6 +153,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     }
     const rows = [...loaded.domains.values()]
     for (const { anchors } of rows) session.takeStoredAnchors(anchors)
+    session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
     session.restoreLanes(rows.flatMap(d => d.certificates), new Map([...loaded.domains].map(([d, { batches }]) => [d, batches])), loaded.voidEntries)
     for (const [domain, { received }] of loaded.domains) await session.ingestEntries(domain, received, 'store')
     for (const [domain, { votes }] of loaded.domains) await session.takeStoredVotes(domain, votes)
@@ -214,6 +218,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const rows = [...loaded.domains.values()], anchored = session.takeStoredAnchors(rows.flatMap(d => d.anchors))
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
+    session.restoreOrderChanges(loaded.contactTime, loaded.givenUp)
     for (const domain of session.restoreLanes(rows.flatMap(d => d.certificates), new Map(), loaded.voidEntries)) anchored.add(domain)
     const authority = await session.ingestEntries(AUTHORITY_DOMAIN, loaded.domains.get(AUTHORITY_DOMAIN)?.received ?? [], 'store')
     // A sibling's cursors only page the service: take the further one's place (pulling again is

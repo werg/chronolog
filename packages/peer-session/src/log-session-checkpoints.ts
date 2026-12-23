@@ -26,6 +26,7 @@ import {
   checkpointStateRoot,
   decodeCheckpointBundle,
 } from './log-session-checkpoint-format.js'
+import type { Since } from './sequence-runtime.js'
 import type { LogSession } from './log-session.js'
 import { validCheckpointSequence, type CheckpointSequence } from './log-session-lane.js'
 
@@ -68,6 +69,10 @@ export interface LogSessionCheckpointsAccess {
   restartChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
   /** Start the domain's heights at a checkpoint's position on the `settled-sequence` lane. */
   startLane(domain: string, base: LogBase): void
+  /** Since when this device has had what a checkpoint of `domain` installed now stands for. */
+  baseSince(domain: string): Since
+  /** Whether this device left a checkpoint that ends with this batch, since the chain goes on from before it. */
+  leftBehind(domain: string, head: string): boolean
   /** `LogCheckpointHeader.sequence` at `throughMs`: undefined for a domain never on the lane. */
   checkpointSequence(domain: string, throughMs: number): CheckpointSequence | undefined
   /** Whether the authority states a domain was ever on the lane. */
@@ -383,7 +388,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           // while it reads the checkpoint); one at or before it is history the base would hide
           throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
         }
-        const base: LogBase = { ...header, stateRoot: claim.stateRoot, log: await takeState(session, domain, header.state!, first, checkpointPosition(header), programs) }
+        if (header.sequence !== undefined && session.leftBehind(domain, header.sequence.head)) throw new Error('CHECKPOINT_LEFT_BEHIND')
+        const log = await takeState(session, domain, header.state!, first, checkpointPosition(header), programs), since = session.baseSince(domain)
+        const base: LogBase = { ...header, stateRoot: claim.stateRoot, since, log }
         if (rebase.has(domain)) {
           // One may have been written while the content came
           if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
@@ -404,7 +411,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         // again is refused above, and a reopen restores its base and kept fold without installing
         session.forgetFolds(domain)
         session.checkpointBases.set(domain, base)
-        session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
+        session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText, since))
         if (rebase.has(domain)) session.store?.forgetThrough(domain, loadAfter(base))
         // Its statements from the heads it names on (a chain held already goes on as it is, but on a
         // rebase, which drops the facts the new base settles, starts again at the new head)

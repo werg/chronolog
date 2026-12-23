@@ -8,6 +8,7 @@ import type { HeldSeatSecret } from './seat-secrets.js'
 import type { AnchorStatement, AnchorChainHead } from './log-anchors.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { SequenceCertificate } from './settled-sequence.js'
+import type { ContactTime, GivenUp } from './contact-clock.js'
 import type { SettledBatch } from './sequence-runtime.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
 import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
@@ -143,6 +144,8 @@ export interface LoadedSessionState {
   readonly domains: ReadonlyMap<string, LoadedDomain>
   /** Per `settled-sequence` domain, the entries no replica can read as a fact. */
   readonly voidEntries: ReadonlyMap<string, readonly string[]>
+  readonly givenUp: readonly GivenUp[]
+  readonly contactTime: ContactTime | null
   /** `null`: a stored base whose header no longer hashes to its root, or of another record format. */
   readonly checkpointBases: ReadonlyMap<string, LogCheckpointBase | null>
   /** The state of its own fold that this device starts a domain from (`OwnBase`), where one stands on the base above. */
@@ -347,6 +350,17 @@ export class LogSessionStore {
   putSettledBatch(domain: string, batch: SettledBatch): void {
     this.#putAt(this.#high(domain, batch.height, 'sb'), batch)
   }
+
+  /** The batches of `domain` from `height` on settled here no more, and `entries` with them. */
+  putGivenUp(domain: string, heights: readonly number[], entries: readonly GivenUp[]): void {
+    this.#write(() => writeBytesMany(this.#store, entries.map(e => ({ key: `${this.#prefix}gu/${seg(domain)}/${e.factId}`, value: encodeKernelCbor(e) }))))
+    for (const height of heights) this.#del(`sb/${seg(domain)}/${pad(height)}`)
+  }
+
+  /** The device's person has seen them. */
+  dropGivenUp(domain: string, factId: string): void { this.#del(`gu/${seg(domain)}/${factId}`) }
+
+  putContactTime(time: ContactTime): void { this.#put('ct', time) }
 
   putVoidEntry(domain: string, entryId: string): void {
     this.#put(`ve/${seg(domain)}/${entryId}`, true)
@@ -626,6 +640,8 @@ export class LogSessionStore {
     // Before anything else is read: the rest of another build's store may not even decode here
     const { genesis } = ofThisBuild(decodeKernelCbor(genesisBytes) as StoredGenesis)!
     const voidEntries = new Map<string, string[]>()
+    const givenUp: GivenUp[] = []
+    let contactTime: ContactTime | null = null
     const checkpointBases = new Map<string, LogCheckpointBase | null>()
     const pastCheckpoints: { domain: string; throughMs: number; base: LogCheckpointBase | null }[] = []
     const foldSnapshots = new Map<string, LogFoldSnapshot>()
@@ -644,6 +660,8 @@ export class LogSessionStore {
       if (parts[0] === 'mp') { if (parts[1]! < partsUntil) oldParts.push(e.key); continue }
       const value = decodeKernelCbor(e.value)
       switch (parts[0]) {
+        case 'gu': givenUp.push(value as GivenUp); break
+        case 'ct': contactTime = value as ContactTime; break
         case 've': {
           const domain = decodeURIComponent(parts[1]!)
           const list = voidEntries.get(domain)
@@ -693,7 +711,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, voidEntries, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

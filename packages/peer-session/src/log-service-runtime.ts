@@ -1423,7 +1423,9 @@ export class LogService {
     const retention = historyRetentionOf(log.authority)
     if (retention.keep === 'all' || domain === AUTHORITY_DOMAIN) return
     const logId = log.genesis.logId
-    const cutoff = Math.min(previous.throughMs, this.#now() - retention.minAgeMs)
+    // As long as a device goes back by itself when the log changes who orders a domain, it finds here what it needs for that
+    const ordered = laneSegments(log.authority.domainFinality.get(domain) ?? []).some(l => l.lane === 'settled-sequence')
+    const cutoff = Math.min(previous.throughMs, this.#now() - Math.max(retention.minAgeMs, ordered ? log.authority.signers.waitMs : 0))
     if (cutoff < 0) return
     const scan = this.store.iteratePrefix.bind(this.store)
     let count = 0

@@ -1,3 +1,4 @@
+import type { Since } from './sequence-runtime.js'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
@@ -91,8 +92,8 @@ export const PROGRAMS_BYTES = 2 * 1024 * 1024
 /** So many bytes of a state go along with the checkpoint: a small one whole, and a reader of a larger one asks for what it looks at. */
 export const FIRST_PARTS_BYTES = 96 * 1024
 
-/** A checkpoint a fold may start from. */
-export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string }
+/** A checkpoint a fold may start from. `since`: when this device got it, or the oldest batch it replaced here (`SequenceBase.since`). */
+export interface LogCheckpointBase extends LogCheckpointHeader { readonly stateRoot: string; readonly since?: Since }
 /** The one a domain's final fold starts from here, with what the log goes by there, out of its state. The authority's has none. */
 export interface LogBase extends LogCheckpointBase { readonly log: LogRows }
 
@@ -121,10 +122,11 @@ export function checkpointStateRoot(header: LogCheckpointHeader | string): strin
 export interface CheckpointBaseRecord {
   readonly stateRoot: string
   readonly header: string
+  readonly since?: Since
 }
 
-export function checkpointBaseRecord(stateRoot: string, headerText: string): CheckpointBaseRecord {
-  return { stateRoot, header: headerText }
+export function checkpointBaseRecord(stateRoot: string, headerText: string, since?: Since): CheckpointBaseRecord {
+  return { stateRoot, header: headerText, ...(since !== undefined ? { since } : {}) }
 }
 
 /**
@@ -134,10 +136,10 @@ export function checkpointBaseRecord(stateRoot: string, headerText: string): Che
  */
 export function readCheckpointBaseRecord(record: unknown): LogCheckpointBase | null {
   try {
-    const { stateRoot, header } = record as Partial<CheckpointBaseRecord>
+    const { stateRoot, header, since } = record as Partial<CheckpointBaseRecord>
     if (typeof stateRoot !== 'string' || typeof header !== 'string' || checkpointStateRoot(header) !== stateRoot) return null
     const decoded = decodeLogWire(header) as LogCheckpointHeader | null
-    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot } : null
+    return decoded !== null && typeof decoded === 'object' ? { ...decoded, stateRoot, ...(since !== undefined ? { since } : {}) } : null
   } catch { return null }
 }
 

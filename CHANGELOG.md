@@ -138,6 +138,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 161 bytes (261 with a state) instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, `headerNamesIds` checks the ids against it, and `proveBatchId`/`batchIdAt` show one id without the others. The header also names the programs the domain's topics run, and the log's last step (`step`, its number and hash), by which who signs or orders was changed. Batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
 
+- **A device goes back when the log's next orderer goes on from before what was final.** Until now it stopped there.
+  - *By itself* over what it has held for less than the log's waiting time. That counts only while it is in touch. After that `ordererToFollow` has the question for its person, and `followOrderer` is the answer. Both are on `LogSession` and `LogApplicationSession`.
+  - *What fell away is listed* by `givenUp`, with what has become of it, until `acknowledgeGivenUp`. An app has to show that: people relied on those entries.
+  - *A new orderer gathers for ten minutes* before its first batch (`gatherMs`), and first enters what fell away.
+  - *A service keeps the bodies of an ordered domain* for the log's waiting time at least, also if `minAgeMs` of its retention is shorter.
+
 - **Only a step of the log's signers changes who orders a domain.** Breaking.
   - *A step names the new orderer* (`{ orders: { <domain>: <its whole new finality> } }` in `signers_ask`). `domain_finality` changes the rest: times, formats, the verifier, and who closes a domain in authored order. If it names other keys that order, it is refused (`SIGNERS_BY_STEP`).
   - *Every step needs a first batch*, also one that keeps the orderer. That batch says by its `prev` where it goes on, and after the step nothing made under an earlier one settles but what leads to it. `start` of a sequence policy is gone. A device that settled more stops with `waiting: { kind: 'back', height }`.
