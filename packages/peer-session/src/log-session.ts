@@ -7,7 +7,7 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import { TopicAffinityController } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { exactNames, needsTrackedBindingSync, runsBatch, syncTrackedBinding } from './release-migration.js'
-import { PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
+import { LOG_SERVICE_HOLDS_CONTENT_HASHES, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES, REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import type { FoldScratch } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
@@ -19,7 +19,7 @@ import { takePictures, type PictureQuestion } from './picture.js'
 import type { FirstReads, LogBase } from './log-session-checkpoint-format.js'
 import { type FoldedEntry, type LogRows, logRowsAfter, NO_LOG_ROWS } from './log-rows.js'
 import { certificateProblem, isSequencePolicy, MAX_BATCH_FACTS, packCertificate, sequenceBatchDigest, sequenceMembers, sequencerMessage, signSequencerCertificate, unpackCertificate, type SequenceBatch, type SequenceCertificate, type SequenceChain, type SequencePolicy } from './settled-sequence.js'
-import { DeclaredContent } from './declared-content.js'
+import { CONTENT_COPIES, type ContentPlace, DeclaredContent } from './declared-content.js'
 import type { BatchVerdict } from './sequence-committee.js'
 import { claimsIn } from '@chronolog/derivations'
 import { AuthorityRoots, programsRoot } from './authority-roots.js'
@@ -6462,6 +6462,10 @@ export class LogSession {
     this.#askForMissingKeys()
     // It checks all of this itself before it keeps an entry
     if (source === 'service' && taken.rejected > taken.broken) throw new Error('LOG_ENTRY_INVALID')
+    // It takes none whose content it lacks: so it says that it holds that content (`#contentHere`)
+    if (source === 'service' && (this.#votingPolicy(domain) !== null || this.#sequencePolicy(domain) !== null)) {
+      this.#declaredContent.lieAt(this.#servicePlace, domain, taken.accepted.flatMap(copy => this.#entries.entry(domain, copy)?.id ?? []))
+    }
     return { ...taken, stopped }
   }
 
@@ -8535,16 +8539,56 @@ export class LogSession {
     return key === last || this.#holdsKey(group, key, commitment) ? 'valid' : 'wait'
   }
 
+  /** The log's service as a place for its content. */
+  readonly #servicePlace: ContentPlace = {
+    held: async hashes => {
+      const { host } = this
+      if (host === null || !this.#online) return null
+      const parts = Array.from({ length: Math.ceil(hashes.length / LOG_SERVICE_HOLDS_CONTENT_HASHES) }, (_, i) => hashes.slice(i * LOG_SERVICE_HOLDS_CONTENT_HASHES, (i + 1) * LOG_SERVICE_HOLDS_CONTENT_HASHES))
+      return new Set((await Promise.all(parts.map(part => host.holdsContent(this.logId, part)))).flatMap(answer => answer.held))
+    },
+    put: roots => this.publishContent(roots),
+  }
+  /** Where this log's content lies: whatever answers `held` can stand here. */
+  readonly #contentPlaces: readonly ContentPlace[] = [this.#servicePlace]
+
   /** The declared content this device holds, and looks for, of the entries it may have to order or vote for. */
   readonly #declaredContent = new DeclaredContent({
     cas: () => this.#modulePrograms?.options.cas,
-    fetch: (roots, signal) => this.fetchContent(roots, undefined, { signal }),
+    fetch: async (roots, signal) => {
+      // On a page once it is open, and then behind everything else it loads
+      if (this.host !== null && this.#idle !== null) await new Promise<void>(resolve => { const idle = this.prefetch(roots, { priority: 'idle' }); if (idle.onRelease === undefined) resolve(); else idle.onRelease(resolve) })
+      await this.fetchContent(roots, undefined, { signal })
+    },
+    places: () => this.#contentPlaces,
+    turn: (domain, id) => {
+      const [me, signers] = this.#signersNow(domain), at = signers.indexOf(me)
+      return at < 0 ? signers.length : (at + signers.length - Number.parseInt(id.slice(0, 8), 16) % signers.length) % signers.length
+    },
     came: domain => { if (this.#closing === null) this.#sequenceMoved(domain, 'content') },
   })
 
-  /** Whether the content that an entry of `domain` declares is here whole. No other is ordered, nor voted for: also no `bind` whose program isn't here. */
+  /** This device's name among those who vote on `domain` or order it now, and all of them in one order. */
+  #signersNow(domain: string): readonly [string, readonly string[]] {
+    const order = this.#sequencePolicy(domain), policy = this.#settlement(domain)
+    if (order !== null) return [this.orderingKey?.publicKeyHex ?? '', sequenceMembers(order).map(m => m.key).sort()]
+    if (policy === null) return ['', []]
+    const segments = this.#authorityView?.signerSegments(policy, Number.POSITIVE_INFINITY) ?? staticSignerSegments(policy)
+    return [this.identity.id, [...segments.at(-1)?.signers ?? []].sort()]
+  }
+
+  /** In how many places content of `domain` has to lie, or null where its policy reckons with voters or orderers who lie: then each holds the content itself. */
+  #copiesNeeded(domain: string): number | null {
+    const order = this.#sequencePolicy(domain)
+    return (order !== null ? order.kind === 'bft-qc' : (this.#settlement(domain)?.equivocators ?? 0) > 0) ? null : CONTENT_COPIES
+  }
+
+  /**
+   * Whether the content that an entry of `domain` declares is here whole, or, where nobody is reckoned to lie, in enough
+   * of the log's places. No other is ordered, nor voted for: also no `bind` whose program is missing.
+   */
   #contentHere(domain: string, entry: LogEntry): boolean {
-    return this.#declaredContent.holds(domain, entry.id, () => {
+    return this.#declaredContent.holds(domain, entry.id, this.#copiesNeeded(domain), () => {
       const label = domainLabel(this.#specOf(domain))!
       if (label === 'public') return declaredContent(entry, label)
       const row = this.#rowOf(domain, entry.id)

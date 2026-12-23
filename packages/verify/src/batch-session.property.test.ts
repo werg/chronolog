@@ -8,6 +8,7 @@ import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   admitAs, batchConfig, buildLogGenesis, createAuthorityEntry, createLog, createLogIdentity, generateEpochKey, groupEpoch, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type BatchChanges, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
 } from '@chronolog/peer-session'
+import { decodeAnyEntry } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
@@ -102,7 +103,7 @@ async function bindAnyway(s: LogSession, nowMs: number, { topic: topics, ...rest
 /** Gives these facts to `to` as its peers do: in a private domain sealed, by their writers and under the last key. */
 async function hand(entries: readonly AuthoredEntry[], to: LogSession, epoch = 1): Promise<void> {
   if (to.peerDomain(DOMAIN)!.privacy.content === 'public') { await giveTo(to, DOMAIN, entries); return }
-  await giveTo(to, DOMAIN, await Promise.all(entries.map(e => sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
+  await giveTo(to, DOMAIN, await Promise.all(entries.map(e => 'sealing' in decodeAnyEntry(e.entry) ? e : sealedBy(e, [owner, writer].find(w => w.id === e.said.by)!, { group: GROUP, epoch, key: KEYS[epoch - 1]! }))))
 }
 /** A device that has just heard of all that `s` holds. */
 async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) => LogSession, epochs = 1): Promise<LogSession> {
