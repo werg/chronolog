@@ -62,11 +62,13 @@ import {
   activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
+  buildLogGenesis,
   createLog,
   publishExportedView,
   rotateGroupEpoch,
 } from './log-session.js'
 import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
+import { LogAuthorityView } from './log-authority-view.js'
 import { createGuardians, openRecoveryShare, rebuildRecoveryKeyring, sealRecoveryShare } from './log-recovery.js'
 import type { DomainProgram } from '@chronolog/kernel'
 
@@ -1720,6 +1722,28 @@ describe('delegation: grants a source log (a Home) lists', () => {
     expect(s.submit(s.owner, [importOf(s, h, fresh, grants, false)], fresh.cutTimeMs + 1_000).ok).toBe(true)
     expect(roleCan(s, b, fresh.cutTimeMs + 1_000)).toEqual(['write', 'read'])
     expectReplayAgrees(s)
+  })
+
+  it('the table programs read ends imported grants too: by their own end, and by the age of the cut', async () => {
+    const h = await home()
+    const owner = createLogIdentity(), [a, b] = [createLogIdentity(), createLogIdentity()]
+    const { genesis } = buildLogGenesis({ creator: owner, createdAtMs: 1_000, domains: [{ domain: 'feed', isDefaultDomain: true, topics: ['feed'] }] })
+    const grants: DelegationGrant[] = [{ deviceHex: a.publicKeyHex, role: 'admin', expiresAtMs: 5_000 }, { deviceHex: b.publicKeyHex, role: 'writer' }]
+    const cut = await h.publish(grants)
+    const stale = cut.cutTimeMs + 60_000
+    const facts = [
+      { relation: 'import' as const, alias: 'home', sourceLogId: h.genesis.logId, viewName: cut.viewName, sourceGenesis: h.genesis as unknown as SourceGenesis, cut: cut.cut, grants: changesOf(null, grants) },
+      delegate({ map: SAME, max: 'admin', maxStalenessMs: 60_000 }),
+    ].map((assertion, i) => createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: 2_000 + i, assertions: [assertion] }))
+    const times: readonly (readonly [number, boolean, boolean])[] = [[3_000, true, true], [5_000, true, true], [5_001, false, true], [stale, false, true], [stale + 1, false, false]]
+    for (const asked of [times, [...times].reverse()]) {
+      const view = new LogAuthorityView(genesis)
+      view.ingest(facts)
+      for (const [at, first, second] of [...asked, ...asked]) {
+        const table = view.grants(at)
+        expect([at, table[a.publicKeyHex]?.includes('administrator') ?? false, table[b.publicKeyHex]?.includes('writer') ?? false]).toEqual([at, first, second])
+      }
+    }
   })
 
   it('is governance under a quorum, and a source dropping an approver is never refused as a lockout', async () => {

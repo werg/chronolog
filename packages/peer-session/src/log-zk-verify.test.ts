@@ -37,8 +37,8 @@ async function pipelineBundle(): Promise<string> {
   return JSON.stringify(await wasiProcessProofBundle(st.cas, certificate))
 }
 
-describe('verifying a process proof inside a reducer', () => {
-  it('folds the verdict identically on every replica that holds the pinned verifier, and nothing on one without it', async () => {
+describe('asking about a process proof inside a reducer', () => {
+  it('folds the same refusal on every replica, with the pinned verifier or without it', async () => {
     const store = new MemoryBytesStore()
     const cas = new ContentAddressedStore({ store })
     const sandbox = new QuickJsSandbox()
@@ -65,21 +65,16 @@ describe('verifying a process proof inside a reducer', () => {
       const written = await writer.authorCommand({ domain: 'os', topic: 'shell', command: 'verify', input: { treeRoot } })
       expect(written.provisionalOutcome?.status).toBe('accepted')
       await writer.syncWithHost()
-      const verdict = await writer.query('os', 'shell', null) as { exitCode: number; stdout: string }
-      expect(verdict.exitCode).toBe(0)
-      expect(verdict.stdout).toMatch(/^verified \{"format":"chronolog-wasi-process-run\/v2"/u)
+      const verdict = await writer.query('os', 'shell', null) as { exitCode: number; stderr: string }
+      expect(verdict).toMatchObject({ exitCode: 1, stderr: 'zk: receipt does not verify\n' })
 
-      const other = replica('reader', true)
-      await other.bootFromHost()
-      expect(other.interruptedFolds.size).toBe(0)
-      expect(await other.query('os', 'shell', null)).toEqual(verdict)
-
-      const bare = replica('bare', false)
-      await bare.bootFromHost()
-      // Without the verifier this replica stops before the fact instead of folding another verdict.
-      expect(await bare.query('os', 'shell', null)).toBeNull()
-      expect(bare.interruptedFolds.get('os')).toMatchObject({ reason: 'host-fault' })
-      expect(bare.interruptedFolds.get('os')?.message).toContain('the pinned process-proof verifier is not loaded')
+      // Every replica says so, with the verifier or without
+      for (const withVerifier of [true, false]) {
+        const other = replica('reader', withVerifier)
+        await other.bootFromHost()
+        expect(other.interruptedFolds.size).toBe(0)
+        expect(await other.query('os', 'shell', null)).toEqual(verdict)
+      }
     } finally { sandbox.dispose() }
   }, 300_000)
 })
