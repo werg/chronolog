@@ -34,6 +34,8 @@ export interface BytesStoreChange {
 }
 
 export interface BytesStore {
+  /** Its content cannot be deleted in one step with the log that names it, so a service deletes none here. */
+  readonly keepsContent?: boolean
   get(key: string): Promise<Uint8Array | null>
   put(key: string, bytes: Uint8Array, options?: BytesStoreWriteOptions): Promise<void>
   /**

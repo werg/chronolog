@@ -727,6 +727,25 @@ describe('hosted log service', () => {
     await app.close()
   }, 30_000)
 
+  it('a write is accepted once it is stored, also if telling others of it fails', async () => {
+    const owner = createLogIdentity()
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
+    const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['app'] }] })
+    let heard = 0
+    host.service.signalListener = () => { heard++ }
+    const [first, second] = [1, 2].map(n => ({ domain: 'app', publicFact: signFact({ v: 1, author: owner.publicKey, authorTime: Date.now() + n, target: { kind: 'log', logId }, label: 'public',
+      parts: [{ kind: 'command', topic: 'app', command: 'add', input: { n } }] }, owner.signingSeed) }))
+    const random = vi.spyOn(globalThis.crypto, 'getRandomValues').mockImplementation(() => { throw new Error('no random numbers') })
+    try {
+      expect(await host.submitEntry(logId, first!)).toMatchObject({ ok: true })
+      expect(random).toHaveBeenCalled()
+    } finally { random.mockRestore() }
+    expect(heard).toBe(0)
+    expect(await host.submitEntry(logId, second!)).toMatchObject({ ok: true })
+    expect(heard).toBe(1)
+    expect((await host.pullAfter(logId, 'app', '')).entries).toHaveLength(2)
+  })
+
   it('tells who listens for authority changes only of those it stored', async () => {
     const store = new MemoryBytesStore(), owner = createLogIdentity(), member = createLogIdentity()
     const host = openLogServiceHost({ identity: createLogIdentity(), store })

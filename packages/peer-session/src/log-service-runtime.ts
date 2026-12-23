@@ -248,6 +248,7 @@ export interface LogServiceOptions {
   /**
    * Let `sweepUnretainedRoots` delete content no log retains (default false: it deletes nothing).
    * Only for a store this service alone writes: content another writer adds meanwhile could go too.
+   * An object store keeps all content.
    */
   readonly sweepContent?: boolean
   /**
@@ -500,10 +501,6 @@ export class LogService {
 
   // --- Store and calls ---
 
-  /**
-   * Run one call alone and commit its writes together. A call that throws writes nothing, and the
-   * logs it touched are loaded again from the store.
-   */
   /** The authority changes of the call in progress: `authorityListener` hears of them once they are stored. */
   readonly #authorityChanges: [logId: string, change: AuthorityChange][] = []
   /** Logs the current run read or changed. */
@@ -511,6 +508,10 @@ export class LogService {
   /** Guests' content uploads in the current window, by log (`#countGuestUpload`). */
   readonly #guestWindows = new Map<string, { bucket: number; windowMs: number; counts: Map<string, number> }>()
 
+  /**
+   * Run one call alone and commit its writes together. A call that throws writes nothing, and the
+   * logs it touched are loaded again from the store.
+   */
   #run<T>(fn: () => Promise<T> | T): Promise<T> {
     const queued = performance.now()
     const next = this.#queue.then(async () => {
@@ -528,7 +529,8 @@ export class LogService {
           // The operator's listener never undoes a stored fact
           try { this.authorityListener?.(...change) } catch { /* its own fault */ }
         }
-        this.#noticeAppended()
+        // Nor does a notice that fails: whoever misses one syncs later
+        try { this.#noticeAppended() } catch { this.#announced.clear() }
         return out
       } catch (err) {
         // What this run changed in memory is not stored: drop the logs it read, so they load
@@ -3679,14 +3681,14 @@ export class LogService {
 
   /** Delete every CAS node no log retains (`retainRoot`), and what says a log holds it; the call's own writes count. */
   async #sweepUnretainedRoots(): Promise<{ readonly sweptNodes: number; readonly retainedNodes: number }> {
+    // Names only: reading the nodes' bytes to learn their keys would fetch every large one
+    if (!this.#casStore.keys || this.#casStore.keepsContent) return { sweptNodes: 0, retainedNodes: 0 }
     const liveRoots = new Set<string>()
     for (const e of await this.#scan('retain/root/', this.#retainStore())) liveRoots.add(e.key.slice('retain/root/'.length).split('/')[0]!)
     const reachable = await this.cas.reachable(liveRoots)
     const toDelete: string[] = []
     const held = new Set<string>()
     let retainedNodes = 0
-    // Names only: reading the nodes' bytes to learn their keys would fetch every large one
-    if (!this.#casStore.keys) return { sweptNodes: 0, retainedNodes: reachable.size }
     for (const key of await this.#casStore.keys('cas/')) {
       const hash = key.slice(key.lastIndexOf('/') + 1)
       if (!reachable.has(hash)) { toDelete.push(key); continue }
@@ -3746,7 +3748,7 @@ export class LogService {
         if (e.key.split('/')[2] === logId) this.#del(e.key)
       }
       const { releasedRoots, stillReferencedRoots } = await this.#releaseLogRetention(logId)
-      const sweeps = this.#casStore.keys !== undefined && (this.#sweepContent || !await this.#holdsOtherLogs(logId))
+      const sweeps = this.#casStore.keys !== undefined && !this.#casStore.keepsContent && (this.#sweepContent || !await this.#holdsOtherLogs(logId))
       const sweptNodes = sweeps ? (await this.#sweepUnretainedRoots()).sweptNodes : 0
       return { deletedLogId: logId, releasedRoots, preservedSharedRoots: stillReferencedRoots, sweptNodes, contentLeft: !sweeps }
     })
