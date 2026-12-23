@@ -163,7 +163,8 @@ import {
 } from './log-session-authoring.js'
 import { type LogSessionNoticesAccess, subscribeNotices, unsubscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
 import { type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
-import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
+import { type LogSessionPersistenceAccess, restore, syncFromStore, takeOutbox } from './log-session-persistence.js'
+import { OutboxWriters, platformLocks } from './outbox-writers.js'
 import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, type FoldWrite, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
 import {
   type LogPrincipalIdentity,
@@ -1369,6 +1370,8 @@ export class LogSession {
    */
   readonly #shownFolds = new Map<string, Omit<FoldedCut, 'engine'>>()
   readonly #pendingOutbox: PendingOutboxItem[] = []
+  /** The sessions over this store (a profile's tabs), so one takes over what another leaves unsent. */
+  readonly #writers: OutboxWriters | null
   /** Claims this device disproved by running them, kept in the store: never taken again. */
   readonly #disproved = new Set<string>()
   readonly #notificationViews = new Map<string, NotificationViewSpec>()
@@ -1436,6 +1439,8 @@ export class LogSession {
     this.#finalityJets = options.finalityJets
     if (options.residentTopics) this.#residentTopics = new Set(options.residentTopics)
     this.#store = options.store === undefined ? null : new LogSessionStore(options.store, options.logId)
+    const locks = this.#store === null ? null : platformLocks()
+    this.#writers = locks === null ? null : new OutboxWriters(locks, writer => this.#takeOutbox(writer))
     if (this.#genesis !== null) {
       this.#store?.putGenesis(this.#genesis)
       this.#ensureAuthorityView(this.#genesis)
@@ -2021,6 +2026,7 @@ export class LogSession {
    */
   close(): Promise<void> {
     if (this.#closing !== null) return this.#closing
+    this.#writers?.stopWatching()
     this.#idle?.close()
     if (this.#deferredFoldTimer !== null) {
       clearTimeout(this.#deferredFoldTimer)
@@ -2066,7 +2072,7 @@ export class LogSession {
       this.#viewEngines.clear()
       this.#shownFolds.clear()
       this.#pinnedSnapshots.clear()
-      await this.#store?.close()
+      try { await this.#store?.close() } finally { this.#writers?.release() }
     })()
     return this.#closing
   }
@@ -9903,12 +9909,19 @@ export class LogSession {
 
   /**
    * Take what other sessions over the same store wrote (a browser profile's sibling tabs): their
-   * facts, group keys and settlements. Their outbox stays theirs to send. Returns the domains that
-   * changed, and notifies change listeners about them.
+   * facts, group keys and settlements. Their outbox stays theirs to send while they are open; one
+   * of the others sends what a closed one leaves. Returns the domains that changed, and notifies
+   * change listeners about them.
    */
   syncFromStore(): Promise<readonly string[]> {
     // It may bring facts of every domain, as a change of the authority does
     return this.#whileOpen(() => this.#whileTaking(AUTHORITY_DOMAIN, () => syncFromStore(this.#persistenceAccess)))
+  }
+
+  async #takeOutbox(writer: string): Promise<void> {
+    const took = await this.#whileOpen(() => this.#whileTaking(AUTHORITY_DOMAIN, () => takeOutbox(this.#persistenceAccess, writer)))
+    // Offline, or refused for now: the writes stay queued for the next sync
+    if (took && this.#online && this.host !== null) await this.publishPending().catch(() => {})
   }
 
   /** Reconcile unsequenced set with `LogService.reconcileUnsequenced` using content-intrinsic keys. */
@@ -10365,6 +10378,7 @@ export class LogSession {
       get activeNotificationView() { return session.#activeNotificationView },
       store: this.#store,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
+      outboxWriter: this.#writers?.id,
       pendingOutbox: this.#pendingOutbox,
       notifyChange: (...args) => this.#notifyChange(...args),
       hintOperation: (domain, fact) => {
@@ -10475,6 +10489,7 @@ export class LogSession {
         if (fact.parts.some(p => p.kind === 'command') && bytesToHex(fact.author) === this.identity.publicKeyHex) this.#noteOwnWrite(domain, factId, origin)
       },
       pendingOutbox: this.#pendingOutbox,
+      watchWriter: writer => this.#writers?.watch(writer),
       disproved: this.#disproved,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       // As an overturn here does: the kept folds took the claim now disproved

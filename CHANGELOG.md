@@ -8,6 +8,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **What a closed tab had not sent, another open tab sends.** A write made offline in a tab that was then closed waited until the page was opened again, though other tabs of it were open and showed it. Each session now holds a Web Lock and puts its name on its unsent writes; when the browser frees the lock, one of the others takes them. Without Web Locks it is as before.
 - **A command that writes many files keeps them.** A shell command that wrote a hundred small files, or made a hundred folders, ran out of the fuel of its entry and lost all of them. More than 64 files now go as one `writeTree`, and the drive writes its tree once for all the changes of a command. The events of single writes no longer name a tree root.
 - **A program run again starts from memory.** What a run read of its packages goes to the read cache when it ends (`maxCacheBytes`, 64 MiB as before), where only the browser's run lane kept it, and the listing of a package is decoded once while its node is held. A `python3 -c pass` run again takes a third of the time.
 - **A page branch takes the builds its packages pin.** A private workspace or a preview looked only in its own table, and lowered and metered each program itself: 1.4 s for Python in a browser. It now fetches the pinned build when it takes it, as the session does, and keeps what it builds to itself.
