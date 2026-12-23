@@ -123,6 +123,9 @@ export class WorkerJetRegistry extends JetRegistry {
   #divergence = false
   readonly #blocked = new Set<string>()
 
+  /** What diverges here, the session's registry reports. */
+  constructor() { super({ onDivergence: () => {} }) }
+
   /** Set up for one run: exactly the jets sent (built on first use), none quarantined, the session's rate. */
   async prepare(wire: WireJets | undefined): Promise<void> {
     for (const jet of this.list()) {

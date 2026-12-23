@@ -4240,6 +4240,19 @@ type WasiProcV3RunResult = {
   readonly libraries?: readonly string[]
 }
 
+/**
+ * The longest run a sampled audit repeats: some 10 ms of computing. The caller waits for the
+ * comparison, so that a wrong answer never leaves, and a longer run would visibly take twice as
+ * long. With a rate of 1 every run is compared, however long.
+ */
+const AUDIT_SAMPLE_MAX_FUEL = 50_000_000
+
+/** What a run used. One that was ended says nothing of it and may have used all it had. */
+function runFuel(output: JsonValue, maxFuel: number): number {
+  const usage = isRecord(output) ? output.usage : undefined
+  return isRecord(usage) && typeof usage.wasmOps === 'number' ? usage.wasmOps : maxFuel
+}
+
 async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined, writes: RunWrites | undefined): Promise<WasiProcV3RunResult> {
   const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode } = options
   const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
@@ -4655,7 +4668,9 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // What an engine refuses is a fact of the device. Only the canonical run says that a program is
     // no program, so that answer is always checked, whatever the sample rate.
     const refused = isRecord(candidate.output) && isModuleRejection(candidate.output.rejected)
-    if (refused || jetRegistry!.shouldAudit(drvHash ?? intentId)) {
+    const { auditSampleRate } = jetRegistry!
+    const compared = auditSampleRate >= 1 || runFuel(candidate.output, descriptor.maxFuel) <= AUDIT_SAMPLE_MAX_FUEL
+    if (refused || compared && jetRegistry!.shouldAudit(drvHash ?? intentId)) {
       jetRegistry!.recordAudit()
       const oracle = await runCanonical()
       if (canonicalJson(candidate as unknown as JsonValue) !== canonicalJson(oracle as unknown as JsonValue)) {

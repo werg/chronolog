@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, perfCounters, resetPerfCounters, resetWasmCompileCounters, setSyncWasmCompiles, sha256Sync, utf8, WASM_SYNC_COMPILE_LIMIT, wasmCompileCounters } from '@chronolog/canonical'
-import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
+import { auditSampled, JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import type { JsonValue } from '@chronolog/protocol'
 import { createEmptyProllyTreeSync, mutateProllyTreeSync } from '@chronolog/prolly'
 import { CAS_BLOB_CHUNK_BYTES, CAS_BLOB_FANOUT, casRef, ContentAddressedStore, MemoryBytesStore, MerklePageFile, parseCasRef, putPackageDag, putTreeDag, sha1Hex } from '@chronolog/records'
@@ -637,6 +637,30 @@ describe('wasi-proc-v3: demand-paged VFS, direct host imports, /pkg store, spawn
     expect((audited.output as unknown as WasiProcV3Output).stdout).toBe('pure-result')
     expect(divergences).toHaveLength(1)
     expect(registry.isQuarantined('buggy-pure-jet')).toBe(true)
+  })
+
+  it('a sampled audit compares short runs before they are answered, and leaves out those the caller would wait for', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const programRef = casRef(await cas.put(buildHelloWasm('right'), [], 'public'))
+    const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: programRef, packages: {}, maxMemoryBytes: 2 * 65536, maxFuel: 100_000_000 } as const
+    // Of the keys, the first is one this rate samples
+    const auditSampleRate = 0.5
+    const intentId = Array.from({ length: 64 }, (_, i) => i.toString(16).padStart(64, '0')).find(key => auditSampled(auditSampleRate, key))!
+    const run = async (output: Record<string, JsonValue>, rate = auditSampleRate) => {
+      const registry = new JetRegistry({ auditSampleRate: rate, onDivergence: () => {} })
+      registry.register<WasiProcV3JetInput, undefined, unknown>({
+        jetId: 'wrong', version: '1', profileId: WASI_PROC_V3_PROFILE, programHash: programRef.slice('cas:sha256-'.length),
+        invoke: () => ({ value: { output, reads: { entries: {}, dirs: {}, log: [], pure: true } }, usage: ZERO_USAGE, maxCallDepth: 0 }),
+      })
+      const { output: answer } = await executeWasiProcV3({ cas, descriptor, inputs: { args: ['p'], timeMs: 1, intentId }, context: {}, partition: 'public', jetRegistry: registry })
+      return { stdout: (answer as { stdout?: string }).stdout, audits: registry.diagnostics().audits, quarantined: registry.isQuarantined('wrong') }
+    }
+    const wrong = (wasmOps: number) => ({ exitCode: 0, stdout: 'wrong', stderr: '', commands: [], writes: {}, usage: { ...ZERO_USAGE, wasmOps } })
+    const caught = { stdout: 'right', audits: 1, quarantined: true }
+    expect(await run(wrong(50_000_000))).toEqual(caught)
+    expect(await run(wrong(50_000_001))).toEqual({ stdout: 'wrong', audits: 0, quarantined: false })
+    expect(await run({ rejected: 'wasi:fuel_exhausted' })).toEqual({ stdout: undefined, audits: 0, quarantined: false })
+    expect(await run(wrong(50_000_001), 1)).toEqual(caught)
   })
 
   it('never records what an engine refuses as the result: the canonical run answers, and the engine is named', async () => {

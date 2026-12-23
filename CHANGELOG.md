@@ -10,6 +10,8 @@ Programs are compiled and charged differently, so this goes out as 0.5.0 and not
 
 ### Outer shell
 
+- **Sampling a native engine no longer makes long commands take twice as long.** With an `auditSampleRate` below 1, a `wasi-proc-v3` run is compared with the canonical one only if it used at most 50 million instructions, some 10 ms. The comparison still comes before the answer. A rate of 1 compares every run, as before.
+- **A native engine that computes something else is reported on the console** when no `onDivergence` is given. It was turned off for the session, but nobody was told.
 - **Paths that end in `/`, `..` out of what is not there and the empty path are refused as Linux refuses them**: `open('new/', 'w')` made a file, `stat('file/')` found it and `missing/..` existed. Wasm processes and their proofs; new guests are needed.
 - **A file without its owner's write bit is not written**: opening it for writing or truncating is `EACCES` (`chmod 444 f; echo y > f` succeeded), except where the run started with `UID=0`. Wasm processes and their proofs.
 - **File locks between the processes of a job**: `wasi_ext.fd_lock` takes, gives up and asks about whole-file locks, for a libc's `flock` and `fcntl` locks. Wasm processes and their proofs.

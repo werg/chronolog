@@ -205,9 +205,13 @@ export interface QuarantinedJetInfo {
 }
 
 export interface JetRegistryOptions {
-  /** Fraction `[0, 1]` of invocations to differentially audit against the canonical oracle (default `0`). */
+  /**
+   * Fraction `[0, 1]` of invocations to differentially audit against the canonical oracle (default
+   * `0`). The answer waits for the comparison, so below 1 a `wasi-proc-v3` run is only sampled when
+   * it is short.
+   */
   readonly auditSampleRate?: number
-  /** Hook called whenever a jet diverges and is quarantined (e.g. to publish evidence to a registry log). */
+  /** Called whenever a jet diverges and is quarantined, e.g. to publish evidence to a registry log (default: an error on the console). */
   readonly onDivergence?: (record: JetDivergenceRecord) => void
 }
 
@@ -249,12 +253,17 @@ export function detectHostJetAbi(): JetAbi | null {
 /** Divergence records a `JetRegistry` keeps (`divergences()`), the latest. */
 export const MAX_DIVERGENCE_RECORDS = 256
 
+/** Nobody else says so: a native engine computed something else than the program it stands for. */
+function reportDivergence({ jetId, programHash, reason }: JetDivergenceRecord): void {
+  console.error(`JET_DIVERGENCE: the native engine ${jetId} gave another answer than the program ${programHash} and is not used again in this session (${reason}). Please report it with the program and its input.`)
+}
+
 export class JetRegistry {
   readonly #byKey = new Map<string, ChronologJet>()
   readonly #quarantined = new Map<string, QuarantinedJetInfo>()
   readonly #divergences: JetDivergenceRecord[] = []
   readonly #auditSampleRate: number
-  readonly #onDivergence: ((record: JetDivergenceRecord) => void) | undefined
+  readonly #onDivergence: (record: JetDivergenceRecord) => void
   #hits = 0
   #audits = 0
 
@@ -262,7 +271,7 @@ export class JetRegistry {
     const rate = options.auditSampleRate ?? 0
     if (!Number.isFinite(rate) || rate < 0 || rate > 1) throw new Error('JET_AUDIT_SAMPLE_RATE_INVALID')
     this.#auditSampleRate = rate
-    this.#onDivergence = options.onDivergence
+    this.#onDivergence = options.onDivergence ?? reportDivergence
   }
 
   static #key(programHash: string, profileId?: ExecutionProfileId): string {
@@ -311,7 +320,7 @@ export class JetRegistry {
     this.#divergences.push(record)
     // The latest ones only: a long-lived registry (a pool worker's) never grows without bound
     if (this.#divergences.length > MAX_DIVERGENCE_RECORDS) this.#divergences.shift()
-    this.#onDivergence?.(record)
+    this.#onDivergence(record)
     return record
   }
 
@@ -321,7 +330,7 @@ export class JetRegistry {
    * is quarantined: the jet is not registered here.
    */
   notifyDivergence(record: JetDivergenceRecord): void {
-    this.#onDivergence?.(record)
+    this.#onDivergence(record)
   }
 
   divergences(): readonly JetDivergenceRecord[] {

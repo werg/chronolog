@@ -3,7 +3,7 @@
  * same `WorkerJetRegistry` runs inside each reducer worker. It must resolve, sample and audit as the session's
  * registry does, report what its runs did, and never use a jet the session would not.
  */
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { JetRegistry, type ChronologJet, type ExecutionProfileId } from './contracts.js'
 import { applyWorkerJetReport, jetsForWorker, WorkerJetRegistry } from './worker-jets.js'
 
@@ -38,6 +38,24 @@ describe('a pool worker\'s jet registry', () => {
     // The next run starts from nothing: no hits carried over, and an unsent jet is gone
     await worker.prepare(undefined)
     expect([worker.take(), worker.resolve(PROGRAM, { profileId: PROFILE }), worker.shouldAudit('fact-1')]).toEqual([undefined, null, false])
+  })
+
+  it('a divergence nobody listens for is an error on the console, once, from the session', async () => {
+    const said = vi.spyOn(console, 'error').mockImplementation(() => {})
+    try {
+      const session = new JetRegistry()
+      session.register(sessionJet('exact', PROFILE, 'from-exact'))
+      const worker = new WorkerJetRegistry()
+      await worker.prepare(jetsForWorker(session))
+      worker.recordDivergence(worker.resolve(PROGRAM, { profileId: PROFILE })!, 'audit-mismatch')
+      expect(said).not.toHaveBeenCalled()
+      applyWorkerJetReport(session, worker.take()!)
+      expect(said).toHaveBeenCalledTimes(1)
+      expect(String(said.mock.calls[0])).toMatch(/^JET_DIVERGENCE: the native engine exact /u)
+      // Turning a jet off for another reason is no divergence
+      session.quarantine('exact', 'operator')
+      expect(said).toHaveBeenCalledTimes(1)
+    } finally { said.mockRestore() }
   })
 
   it('reports a divergence its audit found; the session quarantines the jet and records the divergence', async () => {
