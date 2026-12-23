@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { DerivationTable, putWasiProcessDescriptor, runWasiProcess, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putBlobDag } from '@chronolog/records'

@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { expect, it, vi } from 'vitest'
 import {
   CAS_BLOB_CHUNK_BYTES as chunk,
@@ -22,7 +22,7 @@ it('matches byte slices across leaf, fanout, short final chunk and EOF boundarie
     expect(file.byteLength).toBe(size)
     const offset = fc.oneof(fc.integer({ min: 0, max: size + 64 }),
       fc.constantFrom(0, chunk - 1, fanout * chunk - 1, size, size + 1))
-    fc.assert(fc.property(offset, fc.integer({ min: 0, max: 2048 }), (start, length) => {
+    await fc.assert(fc.asyncProperty(offset, fc.integer({ min: 0, max: 2048 }), async (start, length) => {
       const result = new Uint8Array(length + 2).fill(123)
       const expected = bytes.subarray(start, start + length)
       expect(file.readInto(start, result.subarray(1, length + 1))).toBe(expected.length)

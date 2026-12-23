@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { runWasiProcess } from '@chronolog/materializer'
 import { JetRegistry } from '../../kernel/src/contracts.js'

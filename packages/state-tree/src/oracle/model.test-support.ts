@@ -3,7 +3,7 @@
  * and no code of this package. The tests and the vectors compare the two.
  */
 import { blake3 } from '@noble/hashes/blake3.js'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { encodeValue } from '../value.js'
 
 const text = new TextEncoder()

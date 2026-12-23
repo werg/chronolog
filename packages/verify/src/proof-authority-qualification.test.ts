@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
 import { readFile } from 'node:fs/promises'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { bytesToHex } from '@chronolog/canonical'
 import { ContentAddressedStore, MemoryBytesStore, casRef } from '@chronolog/records'
 import { normalizePageSequenceProgram, readPageSequenceJournal, SEQUENCE_VERIFIER_CAS_REF, verifyPageSequenceProof, type PageSequenceProgram } from '@chronolog/materializer'
@@ -15,8 +15,8 @@ import { normalizeExportProjection } from '../../peer-session/src/page-observati
  */
 const authorityQuery = (source: string) => ({ kind: 'authorized', generation: source, publicKey: 'a'.repeat(3904), wrapKey: 'b'.repeat(2368), target: source, capability: 'member' })
 
-it('rejects historical native authority proof statements in every projection form before they can influence target policy', () => {
-  fc.assert(fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), bytes => {
+it('rejects historical native authority proof statements in every projection form before they can influence target policy', async () => {
+  await fc.assert(fc.asyncProperty(fc.uint8Array({ minLength: 32, maxLength: 32 }), async bytes => {
     const query = authorityQuery(bytesToHex(bytes))
     const program = { profile: { kind: 'authority', query }, filter: { op: 'literal', value: true }, output: { kind: 'last', value: { op: 'field', path: ['value'] } } }
     expect(() => normalizePageSequenceProgram(program)).toThrow('PAGE_SEQUENCE_PROGRAM_INVALID')

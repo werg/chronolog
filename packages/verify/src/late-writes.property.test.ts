@@ -5,7 +5,7 @@
  * told. Compared with a replica that replays the log from its start and never took part.
  */
 import { expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -140,5 +140,5 @@ async function run(steps: readonly Step[], intervalMs: number): Promise<void> {
 }
 
 it('no write counts twice, and none is lost unseen, whatever the way back', async () => {
-  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 8, maxLength: 24 }), fc.constantFrom(0, 300), run), { numRuns: 25, interruptAfterTimeLimit: 400_000, markInterruptAsFailure: false })
+  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 8, maxLength: 24 }), fc.constantFrom(0, 300), run), { numRuns: 25, plugins: [fc.interruptAfterTimeLimit(400_000)] })
 }, 600_000)

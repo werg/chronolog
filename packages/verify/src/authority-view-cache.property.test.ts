@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   LogAuthorityView,
@@ -59,16 +59,16 @@ function answer(view: LogAuthorityView, timeMs: number) {
 }
 
 describe('LogAuthorityView: kept folded states never change an answer', () => {
-  it('every answer equals a fresh fold, under any arrival order and any sequence of requested times', () => {
-    fc.assert(
-      fc.property(
+  it('every answer equals a fresh fold, under any arrival order and any sequence of requested times', async () => {
+    await fc.assert(
+      fc.asyncProperty(
         fc.array(arbChange, { minLength: 1, maxLength: 40 }),
         fc.array(fc.integer({ min: 0, max: 3 }), { minLength: 1, maxLength: 8 }),
         fc.array(fc.oneof(
           fc.record({ kind: fc.constant('ingest' as const), take: fc.integer({ min: 1, max: 12 }), shuffle: fc.boolean(), later: fc.boolean() }),
           fc.record({ kind: fc.constant('ask' as const), at: fc.oneof(fc.integer({ min: 0, max: 200 }), fc.constant(Number.MAX_SAFE_INTEGER)) }),
         ), { minLength: 1, maxLength: 60 }),
-        (changes, gaps, steps) => {
+        async (changes, gaps, steps) => {
           const entries = authoredFacts(changes, gaps)
           const view = new LogAuthorityView(genesis)
           // Entries arrive in batches, sometimes reversed (a later page before an earlier one)

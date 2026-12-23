@@ -5,7 +5,7 @@
  */
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { expect, it, onTestFinished } from 'vitest'
 import { LogApplicationSession, LogService, LogSession, createLog, createLogIdentity, notaryPolicy, type LogPrincipalIdentity } from '@chronolog/peer-session'
 

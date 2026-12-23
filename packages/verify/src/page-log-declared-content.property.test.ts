@@ -1,6 +1,6 @@
 import { packResults, packResultsFromNodes, takeResults } from '../../peer-session/src/log-result-nodes.js'
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { FoldInterruptedError, signFact } from '@chronolog/kernel'
 import {
   DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, putMachineDescriptor, QuickJsSandbox,

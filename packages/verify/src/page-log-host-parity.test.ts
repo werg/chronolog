@@ -19,7 +19,7 @@
  */
 import { readFileSync } from 'node:fs'
 import { afterAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   branchAdmissionFromMembers, evaluateBranchRead, resolveBranchForPrincipal,

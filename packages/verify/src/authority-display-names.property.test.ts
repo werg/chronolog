@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { signFact } from '@chronolog/kernel'
 import {
   STANDARD_AUTHORITY_RULES_REF,
@@ -69,10 +69,10 @@ const action: fc.Arbitrary<Action> = fc.oneof(
  * replaying the accepted facts reproduces every name.
  */
 describe('join-carried display names (Layer 3)', () => {
-  it('never change admission, name only the joining member, and follow a request to its approval', () => {
+  it('never change admission, name only the joining member, and follow a request to its approval', async () => {
     // An open page (`@anyone` writes) lets every key read at once; a signed-in one keeps keys that
     // join without an account, or while approval is required, as requests
-    fc.assert(fc.property(fc.boolean(), fc.array(action, { minLength: 1, maxLength: 10 }), (open, actions) => {
+    await fc.assert(fc.asyncProperty(fc.boolean(), fc.array(action, { minLength: 1, maxLength: 10 }), async (open, actions) => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
@@ -166,7 +166,7 @@ describe('join-carried display names (Layer 3)', () => {
  * only when, a valid sign-in credential makes it a signed-in guest; anyone's write is never named.
  */
 describe('guest names (Layer 3)', () => {
-  it('add only a name, and only to a signed-in guest', () => {
+  it('add only a name, and only to a signed-in guest', async () => {
     const genesisFor = (who: 'signed-in' | 'anyone'): AuthorityGenesis => ({
       logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
       authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
@@ -174,12 +174,12 @@ describe('guest names (Layer 3)', () => {
       trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000,
     })
     const guestKey = devices[0]!
-    fc.assert(fc.property(
+    await fc.assert(fc.asyncProperty(
       fc.constantFrom<'signed-in' | 'anyone'>('signed-in', 'anyone'),
       fc.constantFrom('valid', 'forged', 'other-key', 'none'),
       fc.option(fc.constantFrom(...NAMES, ' ', 'x'.repeat(65)), { nil: null }),
       fc.boolean(),
-      (who, credential, name, banned) => {
+      async (who, credential, name, banned) => {
         const t = 5_000
         const signer = credential === 'forged' ? devices[1]! : issuer
         const deviceHex = credential === 'other-key' ? devices[2]!.publicKeyHex : guestKey.publicKeyHex

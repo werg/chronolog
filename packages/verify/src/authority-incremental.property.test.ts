@@ -6,7 +6,7 @@
  * charges must not depend on how many members the log already has.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateProgram, tupleKeyHex } from '@chronolog/datalog'
 import {
@@ -100,10 +100,10 @@ const arbStep: fc.Arbitrary<Step> = fc.oneof(
 const DEVICES = Array.from({ length: 12 }, (_, i) => deviceHex(`authority-incremental:device:${i}`))
 
 describe('page-log authority: incremental evaluation', () => {
-  it('equals a from-scratch evaluation of the same base facts after every random authority fact', () => {
+  it('equals a from-scratch evaluation of the same base facts after every random authority fact', async () => {
     let run = 0
-    fc.assert(
-      fc.property(fc.array(arbStep, { minLength: 1, maxLength: 14 }), steps => {
+    await fc.assert(
+      fc.asyncProperty(fc.array(arbStep, { minLength: 1, maxLength: 14 }), async steps => {
         const log = authorityLog(`differential:${run++}`)
         for (const step of steps) {
           if (step.kind === 'join') {
