@@ -489,8 +489,8 @@ export class ContentAddressedStore {
   #sweepEpoch = 0n
   #observedSweep = 0n
   #readCacheIdentity: object = {}
-  /** A worker can read staged nodes through getRaw. Retire that cache when a
-   * batch discards bytes, independently of the durable store's sweep epoch. */
+  /** A new object whenever this store dropped content, deleted or in a batch given up: what a
+   * worker or a memo holds to be here may not be. */
   get readCacheIdentity(): object { return this.#readCacheIdentity }
   #writeTail: Promise<void> = Promise.resolve()
   /**
@@ -2241,6 +2241,7 @@ export class ContentAddressedStore {
           this.#reading.clear()
           this.#observedSweep = next.sweep
           this.#sweepEpoch++
+          this.#readCacheIdentity = {}
           this.#forgetCollected(chunk)
           if (physical !== this) { physical.#reading.clear(); physical.#observedSweep = next.sweep; physical.#sweepEpoch++; physical.#forgetCollected(chunk) }
           deleted += chunk.length

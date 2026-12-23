@@ -11,8 +11,11 @@ import { clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPT
 import { wat } from './wasi-proc-v3-test-fixture.js'
 
 type Output = { status?: string; stdout: string; stdoutRef?: string; checkpointRoot?: string }
-/** A log's own store, as a session opens it; `maxCacheBytes` is what a session keeps of it in memory. */
-function log(maxCacheBytes?: number) {
+/**
+ * A log's own store, as a session opens it; `maxCacheBytes` is what a session keeps of it in memory.
+ * `sameSession`: one session asks throughout, not a new one each time.
+ */
+function log(maxCacheBytes?: number, sameSession = false) {
   const store = new MemoryBytesStore()
   const open = () => new ContentAddressedStore({ store, ...(maxCacheBytes === undefined ? {} : { maxCacheBytes }) })
   const cas = open()
@@ -21,7 +24,7 @@ function log(maxCacheBytes?: number) {
   /** The answer, and what the run counted: a table each time, over the store as it is on disk. */
   const ask = async (fn: string, inputs: JsonValue) => {
     resetPerfCounters()
-    const table = new DerivationTable({ cas: open(), allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' },
+    const table = new DerivationTable({ cas: sameSession ? cas : open(), allowed: new Set([fn]), partition: 'public', policy: { mode: 'execute' },
       sandbox: { invoke: () => Promise.reject(new Error('no reducer runs here')) } })
     const request = { fn, context: {}, inputs }
     await table.resolve(request)
@@ -80,6 +83,20 @@ it('a remembered answer whose content is gone is run again', async () => {
   expect(await a.has(first.output.checkpointRoot!)).toBe(false)
   expect(await step()).toMatchObject({ output: first.output, remembered: 0 })
   expect(await a.has(first.output.checkpointRoot!)).toBe(true)
+})
+
+it('a session that deleted a page of an answer it remembers has the page again with the answer', async () => {
+  const a = log(0, true)
+  const step = await counter(a)
+  const { output: { checkpointRoot } } = await step()
+  expect(await step()).toMatchObject({ remembered: 1, copied: 0 })
+  const { memoryRoot } = JSON.parse(decodeUtf8((await a.cas.get(parseCasRef(checkpointRoot!), 'public'))!.bytes)) as { memoryRoot: string }
+  const tree = (await a.cas.get(parseCasRef(memoryRoot), 'public'))!.links[0]!
+  await a.cas.deleteNodes([tree], 'public')
+  expect([await a.has(checkpointRoot!), await a.has('cas:sha256-' + tree)]).toEqual([true, false])
+  await step()
+  expect(await a.has('cas:sha256-' + tree)).toBe(true)
+  expect(await step(checkpointRoot, 'x\n')).toMatchObject({ output: { stdout: '01' } })
 })
 
 it('a store that holds the checkpoint and lacks a page below it gets the page', async () => {
