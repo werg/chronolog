@@ -7,7 +7,7 @@
  *
  * The page: 4 members (owner and 3 writers), a public `notes` domain (the `chronolog/sql` module, a
  * table of notes), a public `chat` domain and a private `team` domain (QuickJS modules), `--facts`
- * writes spread over members and domains, final (the host's notary anchors, slack 1 s), with the
+ * writes spread over members and domains, final (the host's notary votes, slack 1 s), with the
  * checkpoints the owner's device publishes. The service runs in its own process
  * (`page-load-host.ts`) over HTTP on loopback; each measured open runs in a fresh process
  * (`page-load-device.ts`) on a device store file, as a new tab does. The measured device is a new
@@ -147,7 +147,7 @@ async function main() {
     }
     const settle = async () => {
       await new Promise(r => setTimeout(r, SLACK_MS + 500))
-      await control('anchor')
+      await control('vote')
       for (const a of apps) await a.sync()
       await ownerApp.publishCheckpoint()
       for (const a of apps) await a.sync()

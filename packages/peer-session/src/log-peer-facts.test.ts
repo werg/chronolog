@@ -1,20 +1,22 @@
+import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PeerFactLink } from './log-peer-facts.js'
 import { programRef } from './program-bodies.js'
 import { computeFactId } from '@chronolog/kernel'
-import { notaryPolicy, signAnchorStatement } from './log-anchors.js'
+import { notaryPolicy } from './log-anchors.js'
 import { buildLogGenesis } from './log-session-authority-commands.js'
 import { admitAs } from './datalog-authority.js'
 import { LogSession } from './log-session.js'
 import { createLogIdentity } from './log-session-identity.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
+import { signedVote, votesBy } from './votes.fixture.js'
 
 /** The fact protocol of a peer link (`log-peer-facts.ts`), spoken by hand by a peer. */
 closePagesAfterEach()
 
 describe('the fact protocol on a link', () => {
-  it('rejects a forged fact and a forged anchor statement from a peer, and reports the violation', async () => {
+  it('rejects a forged fact and a forged vote from a peer, and reports the violation', async () => {
     const page = await meshPage(2, { mesh: false })
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     await a.write('feed', 'add', 'real')
@@ -42,16 +44,16 @@ describe('the fact protocol on a link', () => {
     expect(b.session.peerItems('feed').map(i => i.id)).not.toContain(computeFactId(tampered))
     one.stop.abort()
 
-    // An anchor statement signed by someone else than the key it names
+    // A vote signed by someone else than the voter it names
     const two = linkTo(b.session)
     const stranger = createLogIdentity()
-    const statement = signAnchorStatement(stranger, { logId: a.logId, domain: 'feed', seq: 0, prev: null, atMs: Date.now(), covers: [[ids[0]!, fact!.authorTime ?? 0]] })
-    await two.theirs.send(encodePeerFactMessage({ t: 'anchors', d: 'feed', statements: [{ ...statement, signer: a.publicKeyHex }] }))
+    const { entry } = await signedVote({ publicKey: a.session.identity.publicKey, signingSeed: stranger.signingSeed }, { logId: a.logId, domain: 'feed', at: Date.now(), list: [[ids[0]!, fact!.authorTime ?? 0]] })
+    await two.theirs.send(encodePeerFactMessage({ t: 'votes', d: 'feed', votes: [entry] }))
     await expect.poll(() => two.link.stats.receivedMessages, { timeout: 5_000 }).toBe(1)
     await two.link.settled()
     await new Promise(resolve => setTimeout(resolve, 50))
     expect(violations).toEqual(['PEER_FACT_INVALID', 'PEER_FACT_INVALID'])
-    expect(b.session.anchorStatements('feed').some(s => s.signer === a.publicKeyHex)).toBe(false)
+    expect(votesBy(b.session, 'feed', a.publicKeyHex)).toHaveLength(0)
     two.stop.abort()
 
     // The genuine fact is taken
@@ -62,36 +64,34 @@ describe('the fact protocol on a link', () => {
     three.stop.abort()
   }, 120_000)
 
-  it('looks at each anchor statement once a link, however many came before', async () => {
+  it('sends each vote once a link, however many came before', async () => {
     const clock = { t: 1_000_000 }, owner = createLogIdentity()
     const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }] })
     const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, now: () => clock.t })
     await session.ingestPeerFacts('authority', facts)
-    const read: number[] = [], since = session.peerAnchorsSince.bind(session)
-    session.peerAnchorsSince = (domain, after) => { const r = since(domain, after); read.push(r?.ids.length ?? 0); return r }
     const stop = new AbortController()
     const linkTo = () => {
       const [mine] = memoryFrameLanePair(), sent: string[] = []
-      const lane = { send: (frame: Uint8Array) => { const m = decodePeerFactMessage(frame); if (m.t === 'anchors') sent.push(...m.statements.map(s => `${s.signer}:${s.seq}`)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
+      const lane = { send: (frame: Uint8Array) => { const m = decodePeerFactMessage(frame); if (m.t === 'votes') sent.push(...m.votes.map(v => bytesToHex(sha256Sync(v)))); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
       const link = new PeerFactLink({ session, lane, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peer: createLogIdentity().id })
       link.start()
       return { link, sent }
     }
+    const copies = () => session.votesOn('authority').map(v => v.copy)
     const first = linkTo()
     for (let i = 0; i < 12; i++) {
       clock.t += 20
       await session.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))
       clock.t += 20
-      await session.publishAnchors()
-      first.link.pushAnchors('authority')
-      first.link.pushAnchors('authority')
+      await session.publishVotes()
+      first.link.pushVotes('authority', copies())
+      first.link.pushVotes('authority', copies())
     }
-    const held = session.anchorStatements('authority').length
+    const held = session.votesOn('authority').length
     expect(held).toBeGreaterThanOrEqual(12)
-    expect(read.reduce((a, b) => a + b, 0)).toBe(held)
     // A link that opens later gets them all
     const second = linkTo()
-    second.link.pushAnchors('authority')
+    second.link.pushVotes('authority', copies())
     await first.link.settled()
     await second.link.settled()
     for (const { sent } of [first, second]) expect([sent.length, new Set(sent).size]).toEqual([held, held])

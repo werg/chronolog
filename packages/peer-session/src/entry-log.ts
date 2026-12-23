@@ -10,8 +10,8 @@
 import { authorId, bytesToHex, equalBytes, hexToBytes, throwHostFault } from '@chronolog/canonical'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import {
-  copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryCopy, entryId, entryRoot, readContents, sealEntries, sealHolds, sealingDigest,
-  type Entry, type EntryHead, type EntryPart, type EntrySealing, type FactLabel, type SentEntry,
+  copyBySealing, decodeAnyEntry, decodeEntry, encodeEntry, encodeSentEntry, entryCopy, entryId, entryRoot, entrySignatureCheck, PREWARM_MIN_CHECKS, readContents, sealEntries, sealHolds, sealingDigest,
+  type Entry, type EntryHead, type EntryPart, type EntrySealing, type FactLabel, type SentEntry, type SignatureCheck,
 } from '@chronolog/kernel'
 import { domainLabel } from './domain-records.js'
 import type { DomainRecord, GivenEntry, StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
@@ -94,6 +94,8 @@ export interface EntryLogHost {
   newestKey(label: FactLabel): { readonly epoch: number; readonly key: Uint8Array } | null
   /** Dated further ahead than this device takes entries: it waits. */
   isFuture(domain: string, atMs: number): boolean
+  /** Have these signatures checked elsewhere first where that is quicker: the checks here then find the answer. */
+  precheck(checks: readonly SignatureCheck[]): Promise<void>
   keep(row: KeptEntry): void
   drop(row: StoredLogEntry): void
   /** Resolves once everything kept so far is durable. */
@@ -165,18 +167,26 @@ export class EntryLogs {
     const record = this.#host.record(domain), held = this.#of(domain), accepted: string[] = [], added: string[] = [], readable: LogEntry[] = []
     const keyOf = this.#keysOf(record, source !== 'store')
     let rejected = 0
-    const came = given.flatMap(one => { try { return { one, ...entryRow(this.#host.logId, record, one.entry!) } } catch (err) { throwHostFault(err); rejected++; return [] } })
+    const rows: (ReturnType<typeof entryRow> & { readonly one: KeptEntry; readonly stored: boolean })[] = []
+    for (const one of given) {
+      try { rows.push({ ...entryRow(this.#host.logId, record, one.entry!), one, stored: source === 'store' && one.unchecked !== true }) } catch (err) { throwHostFault(err); rejected++ }
+    }
     if (source !== 'store') {
-      const missing = came.flatMap(({ row, outer: { entry: { head: { by } } } }) => (held.has(row.factId) || this.#host.keyOf(domain, by) !== null ? [] : [by]))
+      const missing = rows.flatMap(({ row, outer: { entry: { head: { by } } } }) => (held.has(row.factId) || this.#host.keyOf(domain, by) !== null ? [] : [by]))
       if (missing.length > 0) {
         const answered = this.#host.askKeys(domain, missing)
         // A link has more to bring meanwhile, and what is missing is looked at again once it came
         if (source === 'service') await answered
       }
     }
+    const checks: SignatureCheck[] = rows.flatMap(({ row, outer: { entry, copy }, stored }) => {
+      const key = stored || held.has(row.factId) ? null : this.#host.keyOf(domain, entry.head.by), check = key === null ? null : entrySignatureCheck(entry.seal, copy, key)
+      return check === null ? [] : [{ mldsa: check }]
+    })
+    if (checks.length >= PREWARM_MIN_CHECKS) await this.#host.precheck(checks)
     try {
-      for (const { one, row, outer } of came) {
-        const { factId: copy } = row, stored = source === 'store' && one.unchecked !== true, leave = () => { if (source === 'store' || one.unchecked === true) this.#leave(row) }, unsent = one.unsent === true ? { unsent: true as const } : {}
+      for (const { row, outer, one, stored } of rows) {
+        const { factId: copy } = row, leave = () => { if (source === 'store' || one.unchecked === true) this.#leave(row) }, unsent = one.unsent === true ? { unsent: true as const } : {}
         if (held.has(copy)) { accepted.push(copy); continue }
         if (!stored) {
           const key = this.#host.keyOf(domain, outer.entry.head.by)

@@ -141,7 +141,7 @@ async function rightsOf(p: Page, but: readonly string[] = []): Promise<Record<st
   const keys = [...regs.devices.values()].map(hex => [`key ${hex.slice(0, 8)}`, hex.slice(0, 64)] as const)
   return Object.fromEntries([...keys,
     ['ada', 'ada-lovelace'], ['ben', 'ben-franklin'], ['name', 'Ada Lovelace'], ['helper', 'Grace Hopper'], ['helper key', p.helper.id],
-    ...[...regs.groups.keys()].map(group => [`group ${group.slice(0, 16)}`, group] as const), ['topic', 'salaries'], ['nonce', p.genesis.nonce],
+    ...[...regs.groups.keys()].map(group => [`group ${group.slice(0, 16)}`, group] as const), ['topic', 'salaries'], ['seed', p.genesis.seed],
   ].filter(([, text]) => !but.some(own => own.startsWith(text) || text === own)))
 }
 

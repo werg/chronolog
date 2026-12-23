@@ -60,8 +60,8 @@ export interface LogSessionAuthoringAccess {
   withDomainLock<T>(domain: string, fn: () => Promise<T>): Promise<T>
   /**
    * Mark a write of `domain` dated `authorTime` as being written (signed, folded, stored): until the
-   * returned function runs, this device's statements never close that write's window
-   * (`LogSession.publishAnchors`). Called before the first await after the time was taken.
+   * returned function runs, this device's votes never close that write's window
+   * (`LogSession.publishVotes`). Called before the first await after the time was taken.
    */
   writing(domain: string, authorTime: number): () => void
   /**

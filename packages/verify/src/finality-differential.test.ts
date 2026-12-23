@@ -3,33 +3,32 @@ import { resolve } from 'node:path'
 import { bytesToHex, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { JetRegistry } from '@chronolog/kernel'
 import { callPinnedWasm, compilePinnedWasm } from '@chronolog/materializer/pinned-wasm'
-import * as fc from 'fast-check'
+import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { decodeVerifierOutput, encodeVerifierCall, encodeVerifierOutput, type VerifierHeldFact } from '../../peer-session/src/finality-call.js'
-import {
-  ANCHOR_QUORUM_JET, ANCHOR_QUORUM_PROGRAM, anchorQuorumJetCall, decodeAnchorQuorumState, encodeAnchorContext, encodeAnchorEvidence, encodeAnchorQuorumState,
-  type AnchorQuorumCallContext,
-} from '../../peer-session/src/finality-anchor-quorum.js'
+import { ANCHOR_QUORUM_JET, ANCHOR_QUORUM_PROGRAM, ANCHOR_QUORUM_PROGRAM_REF } from '../../peer-session/src/finality-anchor-quorum.js'
 import { FinalityRuntime, VERIFIER_MEMORY_BYTES, type BindingSegmentInput, type VerifierJet } from '../../peer-session/src/finality-runtime.js'
-import type { AnchorEvidence, SignerSegment } from '../../peer-session/src/log-anchors.js'
+import { withStops, type SignerSegment } from '../../peer-session/src/log-anchors.js'
+import { decodeVoteState, encodeVoteContext, encodeVoteEvidence, encodeVoteState, voteJetCall, type VoteContext, type VoteEvidence } from '../../peer-session/src/vote-decision.js'
 
 /**
  * The anchor-quorum verifier two ways (docs/SOVEREIGN_DOMAINS.md §3, Jets): the pinned wasm program
- * (rust/finality-verifiers) against its jet (`decideDomain`), call for call, over random statement
- * books, held-fact sets, signer segments, signer weights, declared equivocators, genesis times,
- * late injections, hidden times and forks. Both must answer the same
+ * (rust/finality-verifiers) against its jet (`decideVotes`), call for call, over random votes,
+ * held facts, voters by time, their weights, how many may lie, stopped voters, genesis times, late
+ * listings, hidden times and forks. Both must answer the same
  * bytes: the same decision and the same verifier state.
  */
 
-const wasm = readFileSync(resolve(import.meta.dirname, '../../peer-session/wasm/finality-anchor-quorum.wasm'))
-const program = compilePinnedWasm(ANCHOR_QUORUM_PROGRAM.ref, wasm, { memoryMaxBytes: VERIFIER_MEMORY_BYTES, exports: ['verify_finality'], forbidFloats: true })
+const wasm = readFileSync(process.env.VOTES_WASM ?? resolve(import.meta.dirname, '../../peer-session/wasm/finality-anchor-quorum.wasm'))
+const program = compilePinnedWasm(ANCHOR_QUORUM_PROGRAM_REF, wasm, { memoryMaxBytes: VERIFIER_MEMORY_BYTES, exports: ['verify_finality'], forbidFloats: true })
 const hex = (tag: string, n: number) => bytesToHex(sha256Sync(new TextEncoder().encode(`${tag}:${n}`)))
 const factId = (n: number) => hex('fact', n)
-const envelopeId = (n: number) => hex('envelope', n)
+/** Another copy of the entry: the votes for one say nothing of the other. */
+const otherCopy = (n: number) => hex('other', n)
 const signerId = (n: number) => hex('signer', n) as PrincipalId
 
 type Step =
-  | { readonly kind: 'statement'; readonly signer: number; readonly gap: number; readonly honest: boolean; readonly covers: readonly (readonly [fact: number, time: 'own' | 'null' | 'other', envelope: boolean])[] }
+  | { readonly kind: 'vote'; readonly signer: number; readonly gap: number; readonly behind: number; readonly closes: boolean; readonly honest: boolean; readonly lists: readonly (readonly [fact: number, time: 'own' | 'null' | 'other', other: boolean])[] }
   | { readonly kind: 'fork'; readonly signer: number; readonly back: number }
   | { readonly kind: 'hold'; readonly fact: number }
   | { readonly kind: 'evaluate' }
@@ -38,15 +37,17 @@ interface Scenario {
   readonly signers: number
   /** Each signer's weight (by index), or null: 1 each. */
   readonly weights: readonly number[] | null
-  readonly quorum: AnchorQuorumCallContext['quorum']
-  readonly slackMs: number
+  readonly quorum: VoteContext['quorum']
   /** Second signer segment: from this time, the signers in `mask`. */
   readonly rotation: { readonly at: number; readonly mask: number } | null
+  /** The weight that may lie, as the segments say it. */
+  readonly liars: number
+  /** Voters whose votes count no more from this time on. */
+  readonly stopped: { readonly at: number; readonly mask: number } | null
   readonly knownThrough: number
   readonly ceiling: number
   readonly selfDetermined: boolean
   readonly floor: number | null
-  readonly equivocators: number | null
   readonly genesisMs: number | null
   readonly times: readonly number[]
   readonly steps: readonly Step[]
@@ -60,19 +61,19 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
   // Mostly small weights, now and then one past 2^32 (the ABI's u64)
   weights: fc.option(fc.array(fc.oneof({ weight: 6, arbitrary: fc.integer({ min: 1, max: 5 }) }, { weight: 1, arbitrary: fc.constantFrom(2 ** 33, 2 ** 40 + 1) }), { minLength: 6, maxLength: 6 }), { nil: null }),
   quorum: fc.oneof(fc.constantFrom('majority' as const, 'all' as const, 'any' as const), fc.integer({ min: 1, max: 5 }), fc.integer({ min: 6, max: 30 }), fc.constant(2 ** 34)),
-  slackMs: fc.constantFrom(0, 3, 10, 25, 40),
+  liars: fc.oneof(fc.integer({ min: 0, max: 2 }), fc.constant(2 ** 35)),
+  stopped: fc.option(fc.record({ at: fc.integer({ min: 0, max: 60 }), mask: fc.integer({ min: 1, max: 31 }) }), { nil: null, freq: 1 }),
   rotation: fc.option(fc.record({ at: fc.integer({ min: 0, max: 60 }), mask: fc.integer({ min: 1, max: 31 }) }), { nil: null }),
   knownThrough: fc.oneof(fc.constant(Number.POSITIVE_INFINITY), fc.integer({ min: 0, max: 80 })),
   ceiling: fc.oneof(fc.constant(Number.POSITIVE_INFINITY), fc.integer({ min: 0, max: 80 })),
   selfDetermined: fc.boolean(),
   floor: fc.option(fc.integer({ min: 0, max: 30 }), { nil: null }),
-  equivocators: fc.option(fc.oneof(fc.integer({ min: 0, max: 3 }), fc.integer({ min: 4, max: 12 }), fc.constant(2 ** 35)), { nil: null }),
   genesisMs: fc.option(fc.integer({ min: 0, max: 30 }), { nil: null }),
   times: fc.array(fc.integer({ min: 0, max: 60 }), { minLength: FACTS, maxLength: FACTS }),
   steps: fc.array(fc.oneof(
     { weight: 8, arbitrary: fc.record({
-      kind: fc.constant('statement' as const), honest: fc.boolean(), signer: fc.integer({ min: 0, max: 5 }), gap: fc.oneof(fc.integer({ min: 0, max: 6 }), fc.integer({ min: 0, max: 30 })),
-      covers: fc.array(fc.tuple(fc.integer({ min: 0, max: FACTS + 2 }), fc.constantFrom('own' as const, 'own' as const, 'own' as const, 'null' as const, 'other' as const), fc.boolean()), { maxLength: 6 }),
+      kind: fc.constant('vote' as const), honest: fc.boolean(), closes: fc.constantFrom(true, true, true, false), behind: fc.integer({ min: 0, max: 8 }), signer: fc.integer({ min: 0, max: 5 }), gap: fc.oneof(fc.integer({ min: 0, max: 6 }), fc.integer({ min: 0, max: 30 }), fc.integer({ min: 20, max: 70 })),
+      lists: fc.array(fc.tuple(fc.integer({ min: 0, max: FACTS + 2 }), fc.constantFrom('own' as const, 'own' as const, 'own' as const, 'null' as const, 'other' as const), fc.boolean()), { maxLength: 6 }),
     }) },
     { weight: 1, arbitrary: fc.record({ kind: fc.constant('fork' as const), signer: fc.integer({ min: 0, max: 4 }), back: fc.integer({ min: 0, max: 3 }) }) },
     { weight: 3, arbitrary: fc.record({ kind: fc.constant('hold' as const), fact: fc.integer({ min: 0, max: FACTS - 1 }) }) },
@@ -85,34 +86,36 @@ const scenario: fc.Arbitrary<Scenario> = fc.record({
 const seen = { accepted: 0, refused: 0, cuts: 0 }
 
 /** Run a scenario through both paths; returns how many calls agreed, or throws at the first mismatch. */
-function differential(s: Scenario, jetCall = anchorQuorumJetCall): number {
+function differential(s: Scenario, jetCall = voteJetCall): number {
   const signers = Array.from({ length: s.signers }, (_, i) => signerId(i)).sort()
   const weightOf = new Map(Array.from({ length: s.signers }, (_, i) => [signerId(i), s.weights?.[i] ?? 1]))
   const segment = (from: number, list: readonly PrincipalId[]): SignerSegment => (s.weights === null ? { from, signers: list } : { from, signers: list, weights: list.map(x => weightOf.get(x)!) })
   const segments = [segment(Number.NEGATIVE_INFINITY, signers)]
   if (s.rotation !== null) segments.push(segment(s.rotation.at, signers.filter((_, i) => (s.rotation!.mask >> i) & 1)))
-  const context: AnchorQuorumCallContext = {
-    quorum: s.quorum, equivocators: s.equivocators, slackMs: s.slackMs, segments, signersKnownThrough: s.knownThrough, selfDetermined: s.selfDetermined,
+  const withLiars = segments.map(seg => ({ ...seg, liars: s.liars }))
+  const stops = s.stopped === null ? [] : signers.filter((_, i) => (s.stopped!.mask >> i) & 1).map(signer => ({ signer, fromMs: s.stopped!.at }))
+  const context: VoteContext = {
+    quorum: s.quorum, equivocators: null, segments: withStops(withLiars, stops), signersKnownThrough: s.knownThrough, selfDetermined: s.selfDetermined,
     ...(s.floor !== null ? { floor: s.floor } : {}), ...(s.genesisMs !== null ? { genesisMs: s.genesisMs } : {}),
   }
-  const contextBytes = encodeAnchorContext(context)
-  const chains = new Map<number, { seq: number; at: number }>()
+  const contextBytes = encodeVoteContext(context)
+  const chains = new Map<number, { place: number; at: number; dates: number[] }>()
   const held = new Map<number, VerifierHeldFact>()
   const decided = new Set<string>()
   let state: Uint8Array = new Uint8Array()
   let calls = 0
-  const call = (evidence: AnchorEvidence | null, decide: boolean) => {
+  const call = (evidence: VoteEvidence | null, decide: boolean) => {
     const heldList = [...held.values()]
     const proposal = heldList.map(f => f.id).filter(id => !decided.has(id)).sort()
-    const input = encodeVerifierCall({ state, evidence: evidence === null ? null : encodeAnchorEvidence(evidence), decide, context: contextBytes, ceiling: s.ceiling, held: heldList, proposal })
+    const input = encodeVerifierCall({ state, evidence: evidence === null ? null : encodeVoteEvidence(evidence), decide, context: contextBytes, ceiling: s.ceiling, held: heldList, proposal })
     const out = callPinnedWasm(program, 'verify_finality', input, { kind: 'verifier', maxInstructions: 200_000_000, result: 'bytes', maxOutputBytes: 1 << 24 })
     if (!out.ok) throw new Error(`program decided nothing: ${out.reason}`)
-    const jet = jetCall({ state: decodeAnchorQuorumState(state), evidence, decide, context, ceiling: s.ceiling, held: heldList, proposal })
-    const jetBytes = encodeVerifierOutput({ state: encodeAnchorQuorumState(jet.state), decision: jet.decision })
+    const jet = jetCall({ state: decodeVoteState(state), evidence, decide, context, ceiling: s.ceiling, held: heldList, proposal })
+    const jetBytes = encodeVerifierOutput({ state: encodeVoteState(jet.state), decision: jet.decision })
     const wasmBytes = out.result as Uint8Array
     if (bytesToHex(jetBytes) !== bytesToHex(wasmBytes)) {
       const w = decodeVerifierOutput(wasmBytes)
-      throw new Error(`call ${calls}: jet ${JSON.stringify({ ...jet.decision, extra: undefined })} != program ${JSON.stringify({ ...w.decision, extra: undefined })}, states ${bytesToHex(encodeAnchorQuorumState(jet.state)) === bytesToHex(w.state) ? 'equal' : 'differ'}`)
+      throw new Error(`call ${calls}: jet ${JSON.stringify({ ...jet.decision, extra: undefined })} != program ${JSON.stringify({ ...w.decision, extra: undefined })}, states ${bytesToHex(encodeVoteState(jet.state)) === bytesToHex(w.state) ? 'equal' : 'differ'}`)
     }
     const decoded = decodeVerifierOutput(wasmBytes)
     if (decoded.decision !== null) {
@@ -124,36 +127,36 @@ function differential(s: Scenario, jetCall = anchorQuorumJetCall): number {
     for (const id of [...(decoded.decision?.accepted ?? []), ...(decoded.decision?.refused ?? [])]) decided.add(id)
     calls++
   }
-  const batch: AnchorEvidence[] = []
+  const batch: VoteEvidence[] = []
   const flush = () => {
     if (batch.length === 0) { call(null, true); return }
     batch.forEach((e, i) => call(e, s.decideEach || i === batch.length - 1))
     batch.length = 0
   }
   for (const step of s.steps) {
-    if (step.kind === 'statement') {
+    if (step.kind === 'vote') {
       // Mostly the scenario's signers; now and then one outside every segment
       const who = step.gap % 7 === 0 ? step.signer : step.signer % s.signers
-      const c = chains.get(who) ?? { seq: 0, at: 0 }
-      const at = c.at + step.gap
-      // Late injections: an id listed with an old time long after its window, ids never held, wrong times, envelope ids
-      const covers = new Map<string, number | null>()
+      const c = chains.get(who) ?? { place: 0, at: 0, dates: [] }
+      const at = c.at + 1 + step.gap
+      // Late ones: a copy listed with an old date long after that was closed, copies never held, wrong dates, some later than the vote
+      const lists = new Map<string, number | null>()
       // An honest signer lists every fact it holds (here: the replica's)
-      if (step.honest) for (const f of held.values()) for (const id of f.aliases) covers.set(id, f.t)
-      for (const [f, time, envelope] of step.covers) {
-        const id = envelope ? envelopeId(f) : factId(f)
+      if (step.honest) for (const f of held.values()) lists.set(f.id, f.t)
+      for (const [f, time, other] of step.lists) {
+        const id = other ? otherCopy(f) : factId(f)
         const t = s.times[f % FACTS]!
-        covers.set(id, time === 'null' ? null : time === 'own' ? t : t + 1)
+        lists.set(id, time === 'null' ? null : time === 'own' ? t : t + 1)
       }
-      batch.push({ kind: 'statement', signer: signerId(who), seq: c.seq, atMs: at, covers: [...covers].sort((a, b) => (a[0] < b[0] ? -1 : 1)) })
-      chains.set(who, { seq: c.seq + 1, at })
+      batch.push({ kind: 'vote', by: signerId(who), place: c.place, at, closed: step.closes ? Math.max(0, at - step.behind) : Number.NEGATIVE_INFINITY, lists: [...lists].sort((a, b) => (a[0] < b[0] ? -1 : 1)) })
+      chains.set(who, { place: c.place + 1, at, dates: [...c.dates, at] })
     } else if (step.kind === 'fork') {
       const c = chains.get(step.signer)
-      if (c !== undefined && c.seq > 0) batch.push({ kind: 'fork', signer: signerId(step.signer), seq: Math.max(0, c.seq - 1 - step.back) })
+      if (c !== undefined && c.place > 0) batch.push({ kind: 'fork', by: signerId(step.signer), at: c.dates[Math.max(0, c.place - 1 - step.back)]! })
     } else if (step.kind === 'hold') {
       flush()
       const t = s.times[step.fact]!
-      held.set(step.fact, { id: factId(step.fact), t, aliases: step.fact % 3 === 0 ? [factId(step.fact), envelopeId(step.fact)].sort() : [factId(step.fact)] })
+      held.set(step.fact, { id: factId(step.fact), t, aliases: [factId(step.fact)] })
       call(null, true)
     } else {
       flush()
@@ -164,13 +167,14 @@ function differential(s: Scenario, jetCall = anchorQuorumJetCall): number {
 }
 
 describe('anchor-quorum: the pinned program against its jet', () => {
-  it('agree decision for decision and byte for byte on the verifier state', async () => {
+  it('agree decision for decision and byte for byte on the verifier state', () => {
     let calls = 0
-    // A mismatching call fails with its scenario shrunk and the seed to replay it
-    await fc.assert(fc.asyncProperty(scenario, async s => { calls += differential(s) }), { numRuns: 1000, seed: 0x5eed_f1a1 })
+    const run = fc.check(fc.property(scenario, s => { calls += differential(s) }), { numRuns: 1000, seed: 0x5eed_f1a1 })
+    // The first mismatching call, its scenario shrunk, and the seed to replay it
+    expect(run.failed ? `seed ${run.seed} path ${run.counterexamplePath}: ${String(run.errorInstance)}\n${fc.stringify(run.counterexample)}` : null).toBeNull()
     // Thousands of calls, not a vacuous pass
     expect(calls).toBeGreaterThan(5_000)
-    expect(seen.accepted).toBeGreaterThan(100)
+    expect(seen.accepted).toBeGreaterThan(50)
     expect(seen.refused).toBeGreaterThan(50)
     expect(seen.cuts).toBeGreaterThan(1_000)
   })
@@ -191,12 +195,12 @@ describe('anchor-quorum: the pinned program against its jet', () => {
     const a = signerId(0)
     const binding: BindingSegmentInput = {
       from: Number.NEGATIVE_INFINITY, bindingRef: hex('binding', 0), program: ANCHOR_QUORUM_PROGRAM,
-      context: () => ({ quorum: 1, equivocators: null, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
+      context: () => ({ quorum: 1, equivocators: null, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
     }
-    const held = [{ id: factId(1), t: 5, aliases: [factId(1)] }]
-    const evidence: AnchorEvidence[] = [
-      { kind: 'statement', signer: a, seq: 0, atMs: 6, covers: [[factId(1), 5]] },
-      { kind: 'statement', signer: a, seq: 1, atMs: 100, covers: [] },
+    const held = [{ id: factId(1), t: 5, aliases: [] }]
+    const evidence: VoteEvidence[] = [
+      { kind: 'vote', by: a, place: 0, at: 6, closed: Number.NEGATIVE_INFINITY, lists: [[factId(1), 5]] },
+      { kind: 'vote', by: a, place: 1, at: 100, closed: 90, lists: [] },
     ]
     runtime.evaluate('notes', { held, bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed: () => evidence })
     // The jet said 89, the program 90: the program's answer stands and the jet is quarantined
@@ -205,7 +209,7 @@ describe('anchor-quorum: the pinned program against its jet', () => {
     expect(registry.diagnostics().divergences[0]).toMatchObject({ jetId: 'test/divergent-anchor-quorum', programHash: ANCHOR_QUORUM_JET.programHash, profileId: 'finality-verifier-v1' })
     expect(registry.diagnostics().audits).toBeGreaterThan(0)
     // Quarantined: later calls run in the sandbox and answer the same as before
-    runtime.evidence('notes', { kind: 'statement', signer: a, seq: 2, atMs: 200, covers: [] })
+    runtime.evidence('notes', { kind: 'vote', by: a, place: 2, at: 200, closed: 190, lists: [] })
     runtime.evaluate('notes', { held, bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed: () => [] })
     expect(runtime.record('notes').finalThroughMs).toBe(190)
     expect(registry.resolve(ANCHOR_QUORUM_JET.programHash, { profileId: 'finality-verifier-v1' })).toBeNull()

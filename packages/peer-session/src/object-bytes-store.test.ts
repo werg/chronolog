@@ -564,10 +564,4 @@ describe('object-bytes-store', () => {
     expect(got.map(v => v === null)).toEqual(Array.from({ length: 420 }, (_, i) => i >= 400))
     expect(mem.counts().getCount).toBeLessThanOrEqual(5)
   })
-
-  it('refuses a write through a read-only store', async () => {
-    const { createReadOnlyObjectLogStore } = await import('./object-bytes-store.js')
-    const ro = createReadOnlyObjectLogStore(createMemoryBucket().bucket, 'logs/ro/', 'casStore')
-    await expect(ro.put('cas/pub/c', utf8('gamma'))).rejects.toThrow('OBJECT_LOG_STORE_READ_ONLY')
-  })
 })

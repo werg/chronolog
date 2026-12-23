@@ -5149,7 +5149,7 @@ export class LogSession {
     byEpoch.set(epoch, Uint8Array.from(key))
     this.#store?.putGroupKey(group, epoch, key, this.#pseudonymSeeds.get(`${group}@${epoch}`))
     for (const domain of this.#appStates.keys()) void this.#askAppState(domain)
-    void this.#entries.lookAgain().catch(() => undefined)
+    void this.#lookAtVotesAgain().catch(() => undefined)
   }
 
   readonly #locked = new Map<string, { readonly group: string; readonly epoch: number }>()
@@ -6872,6 +6872,8 @@ export class LogSession {
   /** The entries and votes a boot answer carried for `domain` and where they end: the pull goes on from there. */
   async #takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void> {
     if (this.#heldForCheckpoint.has(domain)) return
+    // The service has the log from a restore and doesn't know this device's cursor: the pull reads it from the start
+    if (from === 'cursor' && response.votes[domain] !== undefined) return
     // Past a checkpoint only from that checkpoint's installed state: one refused, or another state at the same cut, never moves the cursor
     if (from !== 'cursor' && from !== null) {
       const base = this.#publishedBase(domain)
@@ -9419,12 +9421,11 @@ export class LogSession {
     await this.#entries.lookAgain(ask)
     await this.#refoldVoted()
   }
-  async #refoldVoted(from?: object): Promise<void> {
+  async #refoldVoted(...also: readonly string[]): Promise<void> {
     const moved = [...this.#votesMoved]
     this.#votesMoved.clear()
-    if (moved.length === 0) return
-    this.#emitEvidence(moved, from)
-    await this.#refold(moved)
+    if (moved.length > 0) this.#emitEvidence(moved)
+    await this.#refold([...also, ...moved])
   }
 
   /** Fold again the domains whose decisions may have moved (all application domains when the authority's did). */
@@ -11496,6 +11497,7 @@ export class LogSession {
         ? await this.#obtainGroupKey(label, epoch).catch((err: unknown) => { throwHostFault(err); return null }) : null),
       newestKey: label => this.getGroupKey(label),
       isFuture: (domain, atMs) => this.#isFuture(on(domain), atMs),
+      precheck: checks => this.#prewarm(checks, 'ingest'),
       keep: row => { this.#store?.putVote(on(row.domain), row) },
       drop: row => { this.#store?.deleteVote(on(row.domain), row) },
       stored: async () => { await this.#store?.flush() },
@@ -11559,7 +11561,13 @@ export class LogSession {
     return this.#whileOpen(() => this.#whileRunning(async () => {
       const spec = this.#specOf(domain)
       if (spec === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
-      return this.#entries.take(votesDomain(domain), votes.map(entry => ({ domain: votesDomain(domain), label: domainLabel(spec), factId: '', authorTime: 0, entry })), 'peer', from)
+      const result = await this.#entries.take(votesDomain(domain), votes.map(entry => ({ domain: votesDomain(domain), label: domainLabel(spec), factId: '', authorTime: 0, entry })), 'peer', from)
+      if (this.#votesMoved.delete(domain)) {
+        this.#emitEvidence([domain], from)
+        await this.#refold([domain])
+        this.#linkNewsAt = Date.now()
+      }
+      return result
     }))
   }
 
@@ -11837,7 +11845,9 @@ export class LogSession {
     if (domain === AUTHORITY_DOMAIN && entries.length > 0) {
       // Their signatures were checked above
       await this.#ingestEntriesNow(domain, entries, [], 'checked')
-      await this.#refold([AUTHORITY_DOMAIN])
+      // Votes may have waited for the one who signed them to be known
+      await this.#entries.lookAgain()
+      await this.#refoldVoted(AUTHORITY_DOMAIN)
       this.#emitPeerFacts({ domain, factIds: added, source: 'peer', ...(from !== undefined ? { from } : {}) })
       // A lockbox a link brought before the epoch it keys was on this device's authority
       await this.#openHeldPeerLockboxes()

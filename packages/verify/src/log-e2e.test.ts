@@ -19,12 +19,13 @@ import {
   createLog,
   removeDeviceAndRotateGroup,
   rotateGroupEpoch,
-  publishCheckpointClaim,
   publishExportedView,
   notaryPolicy,
   ProgramRejectedError,
   stateRootOf,
 } from '@chronolog/peer-session'
+import { rootNamed } from '../../peer-session/src/signed-root.js'
+import { rootSaidBy } from '../../peer-session/src/votes.fixture.js'
 import type { DomainProgram, HostRequestAction, LogPrincipalIdentity } from '@chronolog/peer-session'
 
 const signed = <B>(host: { readonly address: string }, signer: LogPrincipalIdentity, action: HostRequestAction, logId: string, body: B) =>
@@ -135,7 +136,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_001_000)
     await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
-    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, stateRoot: pubCpRoot, state: null, signer: owner })
+    const publicCheckpoint = (await host.publishCheckpoint(genesis.logId, await rootSaidBy(owner, host.address, { logId: genesis.logId, domain: 'public', throughMs: clock.ms, root: pubCpRoot })))!
 
     await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
     await ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
@@ -159,7 +160,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     expect(boot1.response.authenticated).toBe(false)
     expect(boot1.response.principalHex).toBeNull()
     expect(boot1.response.genesis.logId).toBe(genesis.logId)
-    expect(boot1.response.bestCheckpoints['public']?.stateRoot).toBe(pubCpRoot)
+    expect(rootNamed(boot1.response.bestCheckpoints['public']!.votes)?.stateRoot).toBe(pubCpRoot)
     // Only public domain exposed before admission; zero private domain entries or lockboxes leaked!
     expect(boot1.response.deltaEntries['public']).toBeDefined()
     expect(boot1.response.deltaEntries['private']).toBeUndefined()
@@ -231,7 +232,6 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_004_000)
     const bootReturn = await bobReturning.bootFromHost({
       authenticated: true,
-      trustedClaimers: new Set([owner.id]),
     })
     expect(bootReturn.response.authenticated).toBe(true)
     expect(bootReturn.response.principalHex).toBe(newDevice.id)
@@ -592,7 +592,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const sharedLeaf = await host.cas.put(utf8('shared-repo-tree-blob'), [], 'public')
     const sharedCpRoot = await host.cas.put(utf8('shared-checkpoint-manifest'), [sharedLeaf], 'public')
-    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, stateRoot: sharedCpRoot, state: null, signer: alice })
+    await host.publishCheckpoint(parentGenesis.logId, await rootSaidBy(alice, host.address, { logId: parentGenesis.logId, domain: 'repo', throughMs: clock.ms, root: sharedCpRoot }))
 
     // Content of the parent alone
     const bytes = utf8('parent-only-ephemeral-artifact'), parentOnlyBlob = computeCasHash(bytes)

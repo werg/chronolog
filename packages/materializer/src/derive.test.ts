@@ -188,7 +188,7 @@ describe('chronolog:derive', () => {
     expect(quorum.counts).toEqual({ runs: 0, checks: 1 })
 
     // A claim tagged with no profile counts for nothing
-    const untagged = table(env, sandbox, trust(1), [{ ...honest, runtime: null }])
+    const untagged = table(env, sandbox, trust(1), [{ ...honest, runtime: '' }])
     await sandbox.invoke(call(env, untagged.t, { req }))
     expect(untagged.counts).toEqual({ runs: 1, checks: 0 })
 

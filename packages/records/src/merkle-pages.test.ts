@@ -179,7 +179,7 @@ describe('MerklePageFile (Phase 1 storage foundation)', () => {
   it('refuses negative or fractional offsets and sizes', () => {
     const file = new MerklePageFile({ dbRoot: null, cas: makeCas(), partition: 'public', onMissingCas: throwMissing })
     expect(() => file.readRange(-1, 10)).toThrow('MERKLE_PAGE_INVALID_OFFSET')
-    expect(() => file.writeRange(1.5, new Uint8Array(2))).toThrow('MERKLE_PAGE_INVALID_OFFSET')
+    expect(() => file.writeFrom(1.5, new Uint8Array(2))).toThrow('MERKLE_PAGE_INVALID_OFFSET')
     expect(() => file.truncate(-5)).toThrow('MERKLE_PAGE_INVALID_SIZE')
   })
 

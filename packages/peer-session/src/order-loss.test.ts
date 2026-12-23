@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { finalTexts, orderedLog, TIMES } from './ordered-log.fixture.js'
+import { giveVotes } from './votes.fixture.js'
 
 /** What is left of a log when the one machine that orders it is gone or stolen, by who makes its authority final. */
 
@@ -81,8 +82,8 @@ describe('the one machine that orders a log is gone', () => {
       const stolen = await write(w, 'stolen')
       await write(a, 'after')
       clock.t += TIMES.slackMs + 10
-      await a.publishAnchors()
-      for (const s of [w, q]) await s.ingestAnchors(a.anchorStatements(AUTHORITY_DOMAIN))
+      await a.publishVotes()
+      for (const s of [w, q]) await giveVotes(a, s)
       await gossip(w, q)
       await q.publishBatches()
       await gossip(w, q)

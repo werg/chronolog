@@ -3,32 +3,8 @@ import { voteParts, type EntryPart, type Vote as VoteParts } from '@chronolog/ke
 import { describe, expect, it } from 'vitest'
 import { withStops } from './log-anchors.js'
 import { decideVotes, VoteChains, type HeldCopy, type Listing, type VoteEvidence, type VoteQuestion } from './vote-decision.js'
+import { alice, bob, carol, decide, fact, filled, history, id, one, SLACK, vote } from './vote-history.fixture.js'
 import { MAX_LISTED, validVote, VoteBook, voteOf, type Vote } from './vote-book.js'
-
-const id = (n: number) => n.toString(16).padStart(64, '0')
-const [alice, bob, carol] = [id(0xa), id(0xb), id(0xc)]
-/** Voters here close `SLACK` before their own time, as one that signs by the clock does. */
-const SLACK = 10
-const idOf = (v: Omit<Vote, 'id'>) => bytesToHex(sha256Sync(utf8(JSON.stringify([v.by, v.after, v.atMs, v.under, v.lists, v.also, v.closed, v.root]))))
-const vote = (by: string, after: Vote | null, atMs: number, lists: readonly Listing[] = [], closed: number | null = atMs < SLACK ? null : atMs - SLACK, also: readonly Vote[] = [], more: Partial<Pick<Vote, 'under' | 'root'>> = {}): Vote => {
-  const v = { by, after: after?.id ?? null, atMs, lists: [...lists].sort((a, b) => (a[0] < b[0] ? -1 : 1)), also: also.map(a => a.id).sort(), closed, under: NO_STEP, root: null, ...more }
-  return { id: idOf(v), ...v }
-}
-/** A voter's history, vote by vote. */
-function history(by: string) {
-  const out: Vote[] = []
-  return { out, next: (atMs: number, lists?: readonly Listing[], closed?: number | null, also?: readonly Vote[]) => { const v = vote(by, out.at(-1) ?? null, atMs, lists, closed, also); out.push(v); return v } }
-}
-const filled = (votes: Iterable<Vote>, book = new VoteBook()) => { for (const v of votes) book.add(v); return book }
-
-const fact = (n: number, t: number): HeldCopy => ({ id: id(n), t })
-const one = (signers: readonly string[]) => [{ from: Number.NEGATIVE_INFINITY, signers }]
-/** Decided over a book, and over the deciding program's state fed what the book says: both alike. */
-function decide(q: Omit<VoteQuestion, 'votes'> & { readonly votes: VoteBook }): ReturnType<typeof decideVotes> {
-  const r = decideVotes(q)
-  expect(decideVotes({ ...q, votes: VoteChains.of(q.votes.evidence()) })).toEqual(r)
-  return r
-}
 
 function random(seed: number) {
   const rand = () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }

@@ -27,9 +27,9 @@ const MINUTES = Number(process.env.CHRONOLOG_LOAD_MINUTES ?? 10)
 const HELD_AFTER_MS = 1_000
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 /** Calls that may store facts. */
-const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'putAnchors', 'storeLockboxes'])
-/** Requests that serve nothing the member did itself: pulls of others' facts and anchors, plain relay reads. */
-const BACKGROUND_METHODS = new Set(['pullAfter', 'anchorsAfter', 'reconcileUnsequenced', 'entriesNamed', 'info'])
+const COMMIT_METHODS = new Set(['submitEntry', 'submitEntries', 'submitAuthorityFact', 'selfAdmit', 'publishCheckpoint', 'storeLockboxes'])
+/** Requests that serve nothing the member did itself: pulls of others' facts and votes, plain relay reads. */
+const BACKGROUND_METHODS = new Set(['pullAfter', 'reconcileUnsequenced', 'entriesNamed', 'info'])
 
 /** What one member's connection to the service did. */
 interface Meter {
@@ -189,13 +189,13 @@ async function scenario(members: number) {
     const app = apps[0]!
     let owedAt = now()
     for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
-      if (app.session.nextAnchorDueAt() !== null) owedAt = now()
+      if (app.session.nextVoteDueAt() !== null) owedAt = now()
       else if ((app.status.lastSyncAtMs ?? -Infinity) > owedAt) break
       await advance(1_000)
     }
     for (let waited = 0; waited < 2 * DEFAULT_CHECKPOINT_QUIET_MS; waited += 1_000) await advance(1_000)
     expect(await service.getLatestCheckpoint(genesis.logId, AUTHORITY_DOMAIN)).not.toBeNull()
-    expect(app.session.nextAnchorDueAt()).toBeNull()
+    expect(app.session.nextVoteDueAt()).toBeNull()
     expect(app.status.lastSyncAtMs).toBeGreaterThan(owedAt)
   }
   // Steady state: count from here

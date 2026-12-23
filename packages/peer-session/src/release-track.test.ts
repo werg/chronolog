@@ -32,6 +32,7 @@ import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import { putWasiProcV3Descriptor } from '@chronolog/materializer'
 import { casRef, ContentAddressedStore, parseCasRef, putBlobDag } from '@chronolog/records'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
+import { votesFor } from './votes.fixture.js'
 
 const jsonBytes = (v: unknown) => utf8(JSON.stringify(v))
 
@@ -372,17 +373,17 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     if (!earlyAct.ok) expect(earlyAct.code).toBe('TRACK_SOAK_NOT_ELAPSED')
 
     await app.sync()
-    await app.session.publishAnchors()
+    await app.session.publishVotes()
     clock = 15_200
     const noProof = await host.submitAuthorityFact(pageGenesis.logId, createAuthorityFact({
       logId: pageGenesis.logId, author: reader, authorTimeMs: clock,
       assertions: [{ relation: 'track_activate', trackId: 'main', key: 'std/notes', seq: 1 }],
     }))
     expect(noProof.ok).toBe(false)
-    await app.session.publishAnchors()
+    await app.session.publishVotes()
     const anchor = await certifyDomain(modules, {
       genesis: pageGenesis, domain: 'authority', authorityFacts: app.session.heldFacts('authority')!,
-      facts: [], authorityStatements: app.session.anchorStatements('authority'), statements: [],
+      facts: [], ...await votesFor(app.session, 'authority'),
     })
     const finality = await collectReleaseEvidence(modules, anchor.ref)
     const okAct = await host.submitAuthorityFact(pageGenesis.logId, createAuthorityFact({
@@ -520,13 +521,13 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       const initialState = { streams: { [viewName]: { 'std/example': { seq: 1 } } } }
       expect((await app.session.bindTopic({ topic: 'releases', domain, module, initialState })).ok).toBe(true)
       await app.sync()
-      await app.session.publishAnchors()
+      await app.session.publishVotes()
       clock += 500
-      await app.session.publishAnchors()
+      await app.session.publishVotes()
       const authority = app.session.heldFacts('authority')!
       const facts = app.session.heldFacts(domain) ?? []
       const final = await certifyDomain(cas, { genesis, domain, authorityFacts: authority, facts,
-        authorityStatements: app.session.anchorStatements('authority'), statements: app.session.anchorStatements(domain) })
+        ...await votesFor(app.session, domain) })
       const projection = { kind: 'query', topic: 'releases', input: { kind: 'stream', stream: viewName } } as const
       const packet = await createPageObservation({ genesis, domain, authority, facts, projection, programCas: cas, sandbox: new QuickJsSandbox() })
       await cas.putManyVerified(packet.nodes.map(n => ({ ...n, partition: 'public' as const })))

@@ -448,7 +448,7 @@ describe('final outcomes', () => {
     app.setOnline(false)
     expect((await (await put(app, 'offline', 'offline-op')).materialized()).outcome).toBe('accepted')
     await new Promise(resolve => setTimeout(resolve, 1_300))
-    await setup.publishAnchors()
+    await setup.publishVotes()
     await app.close()
     app = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0 })
     app.setOnline(false)
@@ -722,10 +722,10 @@ describe('background sync scheduling', () => {
     const SLACK = 1_000
     const host = new LogService(), owner = createLogIdentity()
     const genesis = await createLog(host, { finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 }, creator: owner })
-    let now = Date.now()
+    let ahead = 0
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      now: () => now, checkpoints: { publishEvery: 2, minIntervalMs: 3_600_000 } })
-    const settle = async () => { await app.sync(); now += SLACK + 10; await app.sync(); await app.sync() }
+      now: () => Date.now() + ahead, checkpoints: { publishEvery: 2, minIntervalMs: 3_600_000 } })
+    const settle = async () => { await app.sync(); ahead += SLACK + 10; await app.sync(); await app.sync() }
     try {
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s + 1 } } }'), [], 'public')}`
@@ -804,9 +804,9 @@ describe('an idle owner device publishes the checkpoint it owes once its facts t
     const { owner, service, genesis, host, listeners, slackMs } = await pushedNotesLog()
     const minIntervalMs = 6_000, publishedAt: number[] = []
     const publish = service.publishCheckpoint.bind(service)
-    vi.spyOn(service, 'publishCheckpoint').mockImplementation(async (logId, claim, ...rest) => {
-      const answer = await publish(logId, claim, ...rest)
-      if (claim.domain === 'notes') publishedAt.push(Date.now())
+    vi.spyOn(service, 'publishCheckpoint').mockImplementation(async (logId, request) => {
+      const answer = await publish(logId, request)
+      if (request.body.domain === 'notes') publishedAt.push(Date.now())
       return answer
     })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 60_000, checkpoints: { publishEvery: 2, minIntervalMs } })
@@ -1623,23 +1623,22 @@ describe('members and keys over a log service', () => {
     const clock = { t: 1_000_000 }
     const now = () => clock.t
     const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
-    // The owner's link can hide statements for a while (they reach it later): it sees an
+    // The owner's link can hide votes for a while (they reach it later): it sees an
     // admission before the signer's verdict on it
-    let hideStatements = false
+    let hideVotes = false
     const link: Record<string, unknown> = { address: service.address }
     for (const method of LOG_SERVICE_METHODS) {
       const fn = (service as unknown as Record<string, (...args: unknown[]) => unknown>)[method]
       if (typeof fn !== 'function') continue
       link[method] = async (...args: unknown[]) => {
         const answer = await fn.apply(service, args) as Record<string, unknown>
-        if (!hideStatements) return answer
-        const after = (args[3] as { anchorsAfter?: string } | undefined)?.anchorsAfter ?? ''
-        if (method === 'pullAfter') return { ...answer, anchors: [], nextAnchors: after }
+        if (!hideVotes) return answer
+        const after = (args[3] as { votesAfter?: string } | undefined)?.votesAfter ?? ''
+        if (method === 'pullAfter') return { ...answer, votes: [], nextVotes: after }
         if (method === 'submitAuthorityFact' && answer.authorityPage) {
-          const cursor = (args[2] as { catchUp?: { anchors: string } } | undefined)?.catchUp?.anchors ?? ''
-          return { ...answer, authorityPage: { ...answer.authorityPage, anchors: [], nextAnchors: cursor } }
+          const cursor = (args[2] as { catchUp?: { votes: string } } | undefined)?.catchUp?.votes ?? ''
+          return { ...answer, authorityPage: { ...answer.authorityPage, votes: [], nextVotes: cursor } }
         }
-        if (method === 'anchorsAfter') return { anchors: [], next: args[2], more: false }
         return answer
       }
     }
@@ -1685,7 +1684,7 @@ describe('members and keys over a log service', () => {
     await service.vote(genesis.logId)
     clock.t += 1_500
     await service.vote(genesis.logId)
-    hideStatements = true
+    hideVotes = true
     expect((await a.session.submitAuthority([
       ...admitAs(carol.publicKeyHex, 'reader'),
       { relation: 'member_wrap_key', principalHex: carol.id, wrapKeyHex: bytesToHex(carol.wrapPublicKey) },
@@ -1696,7 +1695,7 @@ describe('members and keys over a log service', () => {
     expect(await lockboxes(1)).toEqual(['bob', 'carol'])
 
     // The verdict arrives: the owner's device rotates the group past the epoch Carol holds
-    hideStatements = false
+    hideVotes = false
     await a.sync()
     expect(a.members().some(m => m.principalHex === carol.id)).toBe(false)
     expect(a.session.authority!.latest().registers.groups.get(group)!.currentEpoch).toBe(2)

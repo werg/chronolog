@@ -12,6 +12,7 @@ import {
 import { ContentAddressedStore, MemoryBytesStore, putBlobDag, readBlobDag } from '@chronolog/records'
 import { check } from '../../state-tree/src/index.js'
 import { afterAll, describe, expect, it } from 'vitest'
+import { giveVotes } from '../../peer-session/src/votes.fixture.js'
 
 const DOMAIN = 'bank', AUTHORITY = 'authority', SLACK = 200, TOPICS = ['t0', 't1', 't2'], READ = 'fixture/read/1'
 const WASM = new Uint8Array(readFileSync(new URL('../../materializer/src/fixtures/batch-program/program.wasm', import.meta.url)))
@@ -108,9 +109,8 @@ async function hand(facts: readonly SignedFact[], to: LogSession, epoch = 1): Pr
 async function coldCopy(s: LogSession, open: (identity: LogPrincipalIdentity) => LogSession, epochs = 1): Promise<LogSession> {
   const cold = giveKeys(open(createLogIdentity()), epochs)
   await cold.ingestPeerFacts(AUTHORITY, s.heldFacts(AUTHORITY)!)
-  await cold.ingestAnchors(s.anchorStatements(AUTHORITY))
+  await giveVotes(s, cold, [AUTHORITY, DOMAIN])
   await hand(s.heldFacts(DOMAIN)!, cold, epochs)
-  await cold.ingestAnchors(s.anchorStatements(DOMAIN))
   return cold
 }
 
@@ -138,7 +138,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('goes on where it stopped, and reads only the parts that it needs', async () => {
     const shelf = new Shelf(), crowd = Array.from({ length: 3_000 }, (_, i) => `p${i}`), { a, clock, reopen } = await setUp(sealed, crowd, shelf)
     for (let i = 0; i < 40; i++) { clock.t += 10; await send(a, give(`p${i}`, `p${i + 1}`, 7)) }
-    await a.publishAnchors()
+    await a.publishVotes()
     await a.flush()
     const was = stateRootOf(a.getEngine(DOMAIN))
     await a.close()
@@ -184,7 +184,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
 
   it('is started by others from a checkpoint, and by a service that has the module from the log', async () => {
     const identity = createLogIdentity(), clock = { offsetMs: 0 }, now = () => Date.now() + clock.offsetMs
-    const shop = new MemoryBytesStore(), host = new LogService({ identity, store: shop, now, autoAnchor: false })
+    const shop = new MemoryBytesStore(), host = new LogService({ identity, store: shop, now, autoVote: false })
     const log = await createLog(host, {
       creator: owner, finality: notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }), domains: [domainOf(sealed)], ...groupsOf(sealed),
       initialAuthority: admitAs(writer.publicKeyHex, 'writer'),
@@ -215,7 +215,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
       const publisher = await open('admins', owner)
       // Nothing is written yet, and what is final is what the program begins with
       expect(await publisher.session.queryFinal(DOMAIN, 't0', { name: READ, ask: utf8('p0') }).then(f => f.kind === 'final' ? amountOf(f.value as Uint8Array) : f.reason)).toBe(await publisher.session.finalState(DOMAIN).then(() => 1_000, (e: unknown) => (e as Error).message.split(':')[2]))
-      const settle = async () => { await publisher.sync(); await host.anchor(); clock.offsetMs += SLACK + 1; await host.anchor(); await publisher.sync(); await publisher.sync() }
+      const settle = async () => { await publisher.sync(); await host.vote(); clock.offsetMs += SLACK + 1; await host.vote(); await publisher.sync(); await publisher.sync() }
       const say = async (input: Uint8Array) => publisher.write((await publisher.session.boundOf(DOMAIN, 't0', input))!.topics[0]!.name, 'entry', input)
       for (let i = 1; i <= 12; i++) await say(i % 2 === 0 ? pay('p0', `p${i}`, i) : give('p0', `p${i}`, i))
       // A row that names a file, whose writer declares it
@@ -277,7 +277,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
   it('proves what a final state has and has not, and tells what changed between two that were written down', async () => {
     const shelf = new MemoryBytesStore(), { a, clock, reopen } = await setUp(sealed, Array.from({ length: 800 }, (_, i) => `p${i}`), shelf)
     await expect(a.finalState(DOMAIN)).rejects.toThrow('SESSION_NOT_FINAL')
-    const settle = async () => { clock.t += SLACK + 1; await a.publishAnchors() }
+    const settle = async () => { clock.t += SLACK + 1; await a.publishVotes() }
     clock.t += 10
     await send(a, pay('p1', 'p2', 30))
     await settle()
@@ -563,7 +563,7 @@ describe.each([['public', false], ['private', true]])('a session with a batch pr
         if (await send(pick([a, w]), input, late ? at : undefined).then(() => true, () => false)) { if (late) did.late++ } else did.refused++
         const near = all.filter(() => random(10) < 7)
         await gossip(...near)
-        if (random(2) === 0) { await a.publishAnchors(); await gossip(...near) }
+        if (random(2) === 0) { await a.publishVotes(); await gossip(...near) }
         const follower = random(3)
         await follow(all[follower]!, kept[follower]!)
         if (step % 8 !== 7) continue
@@ -624,6 +624,6 @@ async function seen(s: LogSession) {
     live: stateRootOf(s.getEngine(DOMAIN)), final,
     outcomes: s.provisionalCommands(DOMAIN).map(c => [c.factId, c.parts]),
     balances: await Promise.all(PEOPLE.map(p => balance(s, p))),
-    checkpoint: checkpoint === null ? null : [checkpoint.header.throughMs, checkpoint.stateRoot],
+    checkpoint: checkpoint === null ? null : [checkpoint.base.throughMs, checkpoint.base.stateRoot],
   }
 }

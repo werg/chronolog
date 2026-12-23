@@ -33,10 +33,11 @@ import {
   decodeLogWire,
   encodeLogWire,
   openLogServiceHost,
-  publishCheckpointClaim,
   signHostRequest,
   type LogServiceHost,
 } from './log-service.js'
+import { votesDomain } from './entry-log.js'
+import { rootSaidBy } from './votes.fixture.js'
 
 const notes: DomainProgram = {
   hash: 'd'.repeat(64),
@@ -566,7 +567,7 @@ describe('hosted log service', () => {
         parts: [{ kind: 'command', topic: 'app', command: 'add', input: { ref: `cas:sha256-${hash}` } }], content: [hash] }, owner.signingSeed)
       expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
       expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
-      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, state: null, signer: owner, bundle: { refs: [hash], roots: [hash] } })
+      await host.publishCheckpoint(logId, await rootSaidBy(owner, host.address, { logId, domain: 'public', throughMs: signed.issuedAtMs, root: hash, bundle: { refs: [hash], roots: [hash] } }))
       const readStart = keys.length
       writes = 0
       await host.boot({ logId, reader: bootAs(owner, logId, signed.issuedAtMs) })

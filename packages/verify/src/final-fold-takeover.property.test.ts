@@ -2,6 +2,7 @@ import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
+import { giveVotes } from '../../peer-session/src/votes.fixture.js'
 import {
   admitAs, buildLogGenesis, createLogIdentity, deviceSubjectOf, LogSession, PAGE, reconcilePeerSessions, sequencerPolicy, stateRootOf,
   type DomainLogGenesis, type LogPrincipalIdentity,
@@ -42,7 +43,7 @@ const seen = async (s: LogSession) => {
   return {
     live: stateRootOf(engine), state: engine.getTopicState(TOPIC),
     final,
-    checkpoint: checkpoint === null ? null : [checkpoint.header.throughMs, checkpoint.stateRoot],
+    checkpoint: checkpoint === null ? null : [checkpoint.base.throughMs, checkpoint.base.stateRoot],
   }
 }
 
@@ -101,7 +102,7 @@ describe('the final fold takes over from the live one', () => {
         const near = all.filter(() => random() < 0.7)
         await gossip(...near)
         if (random() < 0.5) {
-          await a.publishAnchors()
+          await a.publishVotes()
           await gossip(...near)
           await q.publishBatches()
           await gossip(...near)
@@ -110,9 +111,8 @@ describe('the final fold takes over from the live one', () => {
         for (const s of all) {
           const cold = open(createLogIdentity())
           await cold.ingestPeerFacts(AUTHORITY, s.heldFacts(AUTHORITY)!)
-          await cold.ingestAnchors(s.anchorStatements(AUTHORITY))
+          await giveVotes(s, cold, [AUTHORITY, DOMAIN])
           await cold.ingestPeerFacts(DOMAIN, s.heldFacts(DOMAIN)!)
-          await cold.ingestAnchors(s.anchorStatements(DOMAIN))
           if (lane === 'settled-sequence') await cold.ingestCertificates(s.sequenceCertificates(DOMAIN))
           const now = await seen(s)
           expect(now, `seed ${seed}, step ${step}, device ${all.indexOf(s)}`).toEqual(await seen(cold))

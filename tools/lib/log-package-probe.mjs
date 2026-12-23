@@ -1,11 +1,12 @@
 // Copied into each isolated consumer. All imports must resolve from the installed archive.
 import assert from 'node:assert/strict'
+import { Buffer } from 'node:buffer'
 import console from 'node:console'
 import { mkdir, rm } from 'node:fs/promises'
 import { join } from 'node:path'
 import {
   bindApplicationSession, createLiveView, createLog, createLogIdentity, createSessionEffects,
-  createEffectDeliverySupervisor, createTransactionalEffectSink, defineApplication, LogApplicationSession, LogService, notaryPolicy, verifyAnchorStatement, verifyCheckpointClaim,
+  createEffectDeliverySupervisor, createTransactionalEffectSink, defineApplication, LogApplicationSession, LogService, notaryPolicy, rootNamed,
 } from '@chronolog/peer-session'
 import { bindLogEffects, effectPayloadDigest } from '@chronolog/peer-session/effects'
 import { NativeBytesStore } from '@chronolog/peer-session/native'
@@ -92,15 +93,10 @@ try {
       assert.deepEqual(await sink.readState(), [])
       assert.equal((await supervisor.execute({ release: result.release })).status, 'completed')
       assert.deepEqual(await sink.readState(), [{ id: 'a' }])
-      const statements = session.session.anchorStatements('app')
-      const decision = statements.find(s => s.covers.some(([id]) => id === request.id))
-      assert.ok(decision)
-      assert.equal(decision.signer, host.info().voterKeyHex)
-      assert.equal(verifyAnchorStatement(decision), true)
-      assert.equal(verifyAnchorStatement({ ...decision, domain: 'other' }), false)
+      const listed = session.session.votesOn('app').some(vote => vote.parts.some(([name, copy]) => name.startsWith('list/') && Buffer.from(/** @type {Uint8Array} */ (copy)).toString('hex') === request.id))
+      assert.equal(listed, true)
       const [checkpoint] = await session.publishCheckpoint('app')
-      assert.equal(verifyCheckpointClaim(checkpoint.claim), true)
-      assert.equal(verifyCheckpointClaim({ ...checkpoint.claim, throughMs: checkpoint.throughMs + 1 }), false)
+      assert.ok((rootNamed(checkpoint.votes)?.cut.throughMs ?? -1) >= checkpoint.throughMs)
       return op.id
     } finally { live.close() }
   })

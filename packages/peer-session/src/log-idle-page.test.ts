@@ -2,7 +2,7 @@
  * An idle page costs the log service nothing. Members of a page with the peer mesh on, the default
  * settlement policy and default sync settings, each holding its one pushed stream (`watchSignals`, a
  * hibernating WebSocket in Tendriller, kept only for wake and rendezvous). Once the setup window has
- * closed (the owner's closing statement `slackMs` after the setup facts, and each member's one sync
+ * closed (the owner's closing vote `slackMs` after the setup facts, and each member's one sync
  * after it), minutes with nothing written or sent bring no request (relay frames and stream
  * upgrades included) and no read or write of the service's store. One write afterwards does reach
  * the service, so the meters count. Simulated time (fake timers).
@@ -119,20 +119,20 @@ describe('an idle page', () => {
     for (let waited = 0; network.links().length < MEMBERS * (MEMBERS - 1) / 2 && waited < 60_000; waited += 250) await advance(250)
     expect(network.links().length).toBe(MEMBERS * (MEMBERS - 1) / 2)
 
-    // The setup window: the owner signs the setup facts' closing statement once their window passed,
+    // The setup window: the owner signs the setup facts' closing vote once their window passed,
     // the service pushes a change notice, each member syncs once. Closed once no signer owes a
-    // statement and every member synced after the last moment one was owed.
+    // vote and every member synced after the last moment one was owed.
     hostCalls.clear()
     let owedAt = Date.now()
     let settled = false
     for (let waited = 0; waited < 20 * 60_000; waited += 1_000) {
-      if (apps.some(app => app.session.signsAnchors && app.session.nextAnchorDueAt() !== null)) owedAt = Date.now()
+      if (apps.some(app => app.session.nextVoteDueAt() !== null)) owedAt = Date.now()
       else if (apps.every(app => (app.status.lastSyncAtMs ?? Number.NEGATIVE_INFINITY) > owedAt)) { settled = true; break }
       await advance(1_000)
     }
     expect(settled).toBe(true)
-    // The setup window did cost the closing statement (the meter sees it)
-    expect(hostCalls.get('putAnchors') ?? 0).toBeGreaterThanOrEqual(1)
+    // The setup window did cost the closing vote (the meter sees it)
+    expect(hostCalls.get('submitEntries') ?? 0).toBeGreaterThanOrEqual(1)
 
     // Idle: nothing written or sent. No request, no store access; each member keeps its one socket
     hostCalls.clear()
@@ -186,7 +186,7 @@ describe('an idle page', () => {
       // The notices of its own write: what they name, it holds (the submit's acknowledgement brought it)
       const own = notices.filter(n => Array.isArray((n.payload as { entries?: unknown } | null)?.entries) && (n.payload as { entries: unknown[] }).entries.length > 0)
       expect(own.length).toBeGreaterThan(0)
-      expect(own.every(n => (n.payload as { statements?: boolean }).statements !== true)).toBe(true)
+      expect(own.every(n => (n.payload as { votes?: boolean }).votes !== true)).toBe(true)
       const before = pulls()
       watcher!.push(own)
       await sleep(300)

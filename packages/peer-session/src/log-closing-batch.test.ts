@@ -14,6 +14,7 @@ import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { orderingKeyOf } from './ordering-key.fixture.js'
 import { joinCommittee } from './sequence-member.js'
 import { bftPolicy } from './settled-sequence.js'
+import { votedOn } from './entry-log.js'
 
 const LIST = `export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state } }`
 
@@ -55,8 +56,8 @@ it.for([
       [b.session, new PeerFactLink({ session: b.session, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.id })],
     ] as const) {
       link.start()
-      // As the mesh does: statements go on over the other links
-      context.onTestFinished(session.onAnchors((domains, from) => { if (from !== link) for (const d of domains) link.pushAnchors(d) }))
+      // As the mesh does: votes go on over the other links
+      context.onTestFinished(session.onPeerFacts(({ domain, factIds, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, factIds) }))
     }
   }
   for (const app of apps.slice(0, 3)) {

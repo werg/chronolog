@@ -111,7 +111,7 @@ async function pageLog() {
   const owner = createLogIdentity()
   const genesis = await createLog(host, {
     creator: owner,
-    // The host notary anchors alone (Tendriller's default): checkpoints are published from the final
+    // The host notary votes alone (Tendriller's default): checkpoints are published from the final
     // prefix, so the cold reader's checkpoint needs the writes final. The window outlasts a 256-write
     // batch under load: a fact uploaded after an anchor past its time is refused as late
     finality: notaryPolicy((await host.info()).voterKeyHex, { slackMs: 120_000, intervalMs: 0 }),

@@ -104,7 +104,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     })
     const a = await device(host, genesis, owner, now), state = (s: LogSession) => s.getEngine('board').getTopicState('board')
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: await put(a.cas, 1), initialState: [] })).ok).toBe(true)
-    const settle = async () => { clock.t += 210; await a.session.publishAnchors(); await a.session.publishBatches(); await a.session.syncWithHost() }
+    const settle = async () => { clock.t += 210; await a.session.publishVotes(); await a.session.publishBatches(); await a.session.syncWithHost() }
     const say = async (text: string) => { clock.t += 1; await post(a.session, text) }
     await say('one')
     await settle()

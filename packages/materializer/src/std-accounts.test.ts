@@ -16,7 +16,7 @@ async function book() {
     const res = await sandbox.invoke({
       imports, builtins: {}, moduleSpecifier: 'chronolog/accounts', exportName: 'doubleEntryAccounts', method: 'reduce', logId: '12'.repeat(32), state, payload, topics: {},
       tx: { logId: '12'.repeat(32), author, authorTimestampMs: atMs, operationId: opId, opId, updates: [{ topic: 't', input: payload }], updateIndex: 0, visibility: 'public' },
-      authorityGrants: { [ADMIN]: [...WRITER, 'admin', 'administrator'], [ANN]: WRITER, [BEN]: WRITER }, cas, casPartition: 'public', readOnly: false, publicOnly: false, executionState: null,
+      authorityGrants: { [ADMIN]: [...WRITER, 'admin', 'administrator'], [ANN]: WRITER, [BEN]: WRITER }, cas, casPartition: 'public', readOnly: false,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
     if (!res.ok) return res.code

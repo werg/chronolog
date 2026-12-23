@@ -96,5 +96,7 @@ export interface StoredAuthority {
 }
 
 export interface StoredLogMeta extends StoredGenesis {
+  /** Names this store of the log, drawn as it was opened or restored. Its cursors say it: one given out by an earlier store means nothing here. */
+  readonly store: string
   readonly deleted: boolean
 }

@@ -104,24 +104,24 @@ describe('the peer mesh of a page log', () => {
     expect(sent(reader) - before.reader).toBe(0)
   }, 120_000)
 
-  it('a member sends no anchor statement back over the link it came by', async () => {
-    // The service signs the statements: neither member is their signer
+  it('a member sends no vote back over the link it came by', async () => {
+    // The service votes: neither member does
     const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
     const [owner, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
     // The transport can report a link before both peer sessions register it.
     await expect.poll(() => [owner.peers.list().length, reader.peers.list().length], { timeout: 30_000 }).toEqual([1, 1])
     await Promise.all([owner.peers.settled(), reader.peers.settled()])
-    // Only the link brings the reader statements
+    // Only the link brings the reader votes
     page.gates[1]!.paused = true
-    const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.statementsSent
+    const sent = (app: LogApplicationSession) => app.peers.list()[0]!.facts.votesSent
     const before = { owner: sent(owner), reader: sent(reader) }
-    const statements = (app: LogApplicationSession) => app.session.anchorStatements('feed').length
-    const held = statements(owner)
+    const votes = (app: LogApplicationSession) => app.session.votesOn('feed').length
+    const held = votes(owner)
     await owner.write('feed', 'add', 'anchored')
     await owner.sync()
-    await expect.poll(async () => { await owner.sync(); return statements(owner) }, { timeout: 10_000 }).toBeGreaterThan(held)
-    await expect.poll(() => statements(reader), { timeout: 10_000 }).toBe(statements(owner))
+    await expect.poll(async () => { await owner.sync(); return votes(owner) }, { timeout: 10_000 }).toBeGreaterThan(held)
+    await expect.poll(() => votes(reader), { timeout: 10_000 }).toBe(votes(owner))
     await Promise.all([owner.peers.settled(), reader.peers.settled()])
     expect(sent(owner) - before.owner).toBeGreaterThan(0)
     expect(sent(reader) - before.reader).toBe(0)
@@ -157,9 +157,9 @@ describe('the peer mesh of a page log', () => {
 
   it('a member a link makes a writer hears it at once and takes its key group\'s key over the link, with no service request on any side', async () => {
     // 0 owner (holds the secret group), 1 reader, 2 an admin the owner admits: the three link
-    // The service anchors the log, so no member owes it a sync for its statements
+    // The service votes on the log, so no member owes it a sync for a vote
     const page = await meshPage(3, { writers: 0, finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
-    expect(page.apps.some(app => app.session.signsAnchors)).toBe(false)
+    expect(page.apps.map(app => app.session.nextVoteDueAt())).toEqual([null, null, null])
     const [owner, member, admin] = page.apps as [LogApplicationSession, LogApplicationSession, LogApplicationSession]
     await owner.admitMember({ principalHex: admin.id, role: 'admin' })
     // The admin admits to the secret group too (its keys are granted, not inherited)

@@ -7,7 +7,7 @@ import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, STANDARD_FINALITY_JETS } fr
 import { programRef } from './program-bodies.js'
 import type { VerifierDecision } from './finality-call.js'
 import { FinalityRuntime, MAX_EVIDENCE_BYTES, verifierJet, verifierProgramsSettled, type BindingSegmentInput, type VerifierJetCall, type VerifierProgram } from './finality-runtime.js'
-import type { AnchorEvidence } from './log-anchors.js'
+import type { VoteEvidence } from './vote-decision.js'
 
 /**
  * The finality verifier runtime's guard (docs/SOVEREIGN_DOMAINS.md §3, Principle 5): an adversarial
@@ -216,18 +216,18 @@ describe('the finality guard drops a violating decision, reports it and keeps th
   })
 })
 
-/** The anchor-quorum program: one signer, quorum 1, slack 10; fact 1 at 5 listed in time, then closed at 100. */
+/** The anchor-quorum program: one signer, quorum 1; fact 1 at 5 listed in time, then closed through 90. */
 const wasm = readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm'))
 const a = bytesToHex(sha256Sync(utf8('signer a'))) as PrincipalId
 const binding: BindingSegmentInput = {
   from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: ANCHOR_QUORUM_PROGRAM,
-  context: () => ({ quorum: 1, equivocators: null, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
+  context: () => ({ quorum: 1, equivocators: null, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),
 }
-const evidence: AnchorEvidence[] = [
-  { kind: 'statement', signer: a, seq: 0, atMs: 6, covers: [[id(1), 5]] },
-  { kind: 'statement', signer: a, seq: 1, atMs: 100, covers: [] },
+const evidence: VoteEvidence[] = [
+  { kind: 'vote', by: a, place: 0, at: 6, closed: Number.NEGATIVE_INFINITY, lists: [[id(1), 5]] },
+  { kind: 'vote', by: a, place: 1, at: 100, closed: 90, lists: [] },
 ]
-const input = (seed: () => readonly AnchorEvidence[] = () => evidence) => ({ held: [fact(1, 5)], bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed })
+const input = (seed: () => readonly VoteEvidence[] = () => evidence) => ({ held: [fact(1, 5)], bindings: [binding], ceiling: Number.POSITIVE_INFINITY, seed })
 
 describe('the standard jets: a registry of the runtime\'s own, never the shared one', () => {
   it('answers from them and reports divergences to the configured hook; the process default stays as it was', () => {

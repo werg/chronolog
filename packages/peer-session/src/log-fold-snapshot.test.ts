@@ -364,7 +364,7 @@ describe('a device starts a domain from a state of its own fold (`OwnBase`)', ()
     // The other device's own word on its seat goes over once
     await linked(fresh)
     const again = await linked(fresh)
-    expect(again.map(stats => stats.factsSent + stats.statementsSent)).toEqual([0, 0])
+    expect(again.map(stats => stats.factsSent + stats.votesSent)).toEqual([0, 0])
     await app.session.holdEarlier('app')
     expect(foldOf(fresh)).toEqual(foldOf(app))
     await fresh.close()

@@ -19,15 +19,15 @@ const DOMAIN = { domain: 'd', topics: ['d'], isDefaultDomain: true } as const
 
 afterEach(() => resetPerfCounters())
 
-/** Statements hashed and policies checked while `run` goes. */
-async function counted(run: () => Promise<unknown>): Promise<readonly [hashed: number, checked: number]> {
+/** Signatures checked, votes read and policies checked while `run` goes. */
+async function counted(run: () => Promise<unknown>): Promise<readonly [signatures: number, votes: number, policies: number]> {
   resetPerfCounters()
   await run()
   const n = perfCounters()
-  return [n['anchor.statement.hashed'] ?? 0, n['anchor.policy.checked'] ?? 0]
+  return [n['mldsa65.verify'] ?? 0, n['vote.read'] ?? 0, n['anchor.policy.checked'] ?? 0]
 }
 
-it('on a device: an entry has as many statements hashed and policies checked after 1,000 closings as after 10', async () => {
+it('on a device: an entry has as many signatures checked, votes read and policies checked after 1,000 closings as after 10', async () => {
   const clock = { t: START }, owner = createLogIdentity(), reader = createLogIdentity()
   const { genesis, facts } = buildLogGenesis({
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [DOMAIN],
@@ -39,37 +39,37 @@ it('on a device: an entry has as many statements hashed and policies checked aft
   })
   const signer = open(owner), other = open(reader)
   for (const s of [signer, other]) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-  const cursors = new Map<string, Parameters<LogSession['peerAnchorsSince']>[1]>()
+  const had = new Set<string>()
   /** As a link does: what is new since the last push goes over. */
   const push = async () => {
     for (const domain of [AUTHORITY_DOMAIN, 'd']) {
-      const since = signer.peerAnchorsSince(domain, cursors.get(domain))
-      if (since === null) continue
-      cursors.set(domain, since.after)
-      await other.ingestPeerAnchors(domain, signer.peerAnchors(domain, since.ids))
+      const copies = signer.votesOn(domain).map(v => v.copy).filter(copy => !had.has(copy))
+      for (const copy of copies) had.add(copy)
+      if (copies.length > 0) await other.ingestPeerVotes(domain, signer.peerVotes(domain, copies))
     }
   }
-  const close = async () => { clock.t += 20; await signer.publishAnchors(); await push() }
+  const close = async () => { clock.t += 20; await signer.publishVotes(); await push() }
   const entry = async () => {
     clock.t += 20
     const { factId } = await signer.authorCommand({ domain: 'd', topic: 'd', command: 'add', input: 1 })
     await other.ingestPeerFacts('d', (await signer.peerFacts('d', [factId])).facts)
     for (let i = 0; i < 3; i++) await close()
   }
-  const held = () => signer.anchorStatements(AUTHORITY_DOMAIN).length + signer.anchorStatements('d').length
+  const held = () => signer.votesOn(AUTHORITY_DOMAIN).length + signer.votesOn('d').length
   const until = async (n: number) => { while (held() < n) await entry() }
   await until(10)
   const few = await counted(entry)
   await until(1_000)
   const many = await counted(entry)
   expect(many).toEqual(few)
-  // Each statement on the device that signs it and on the one that takes it, no policy again
+  // Each vote on the device that gives it and on the one that takes it, no policy again
   expect(few[0]).toBeGreaterThan(0)
-  expect(few[1]).toBe(0)
+  expect(few[1]).toBeGreaterThan(0)
+  expect(few[2]).toBe(0)
   expect(other.finality('d').finalThroughMs).toBe(signer.finality('d').finalThroughMs)
 }, 240_000)
 
-it('on a service that signs: an entry has the same rows read and statements hashed after 1,000 closings as after 100, also the first one after it woke', async () => {
+it('on a service that signs: an entry has the same rows read, signatures checked and votes read after 1,000 closings as after 100, also the first one after it woke', async () => {
   const clock = { t: START }, identity = createLogIdentity(), owner = createLogIdentity(), store = new MemoryBytesStore()
   let reads = 0
   const counting = new Proxy(store, { get(target, key) {
@@ -92,14 +92,14 @@ it('on a service that signs: an entry has the same rows read and statements hash
     expect(await host.submitEntry(genesis.logId, { domain: 'd', publicFact })).toMatchObject({ ok: true })
     for (let i = 0; i < 3; i++) { closings += (await host.vote(genesis.logId)).length; clock.t += 20 }
   }
-  const cost = async () => { reads = 0; const [hashed, checked] = await counted(entry); return { reads, hashed, checked } }
+  const cost = async () => { reads = 0; const [signatures, votes, policies] = await counted(entry); return { reads, signatures, votes, policies } }
   const measure = async () => { const awake = await cost(); host = wake(); return { awake, woken: await cost() } }
   while (closings < 100) await entry()
   const few = await measure()
   while (closings < 1_000) await entry()
   const many = await measure()
   for (const when of ['awake', 'woken'] as const) {
-    expect([many[when].hashed, many[when].checked]).toEqual([few[when].hashed, few[when].checked])
+    for (const of of ['signatures', 'votes', 'policies'] as const) expect([when, of, many[when][of]]).toEqual([when, of, few[when][of]])
     // A row more where a page of rows ends, and not one for each closing
     expect(Math.abs(many[when].reads - few[when].reads)).toBeLessThanOrEqual(3)
   }
@@ -115,7 +115,7 @@ it('new signers count from their rotation on, and the old ones no more, though t
   })
   const a = open(first), b = open(second)
   for (const s of [a, b]) await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
-  const round = async (...signing: LogSession[]) => { for (let i = 0; i < 3; i++) { clock.t += 20; for (const s of signing) await s.publishAnchors(); await reconcilePeerSessions(a, b) } }
+  const round = async (...signing: LogSession[]) => { for (let i = 0; i < 3; i++) { clock.t += 20; for (const s of signing) await s.publishVotes(); await reconcilePeerSessions(a, b) } }
   const write = async () => { clock.t += 20; return (await a.authorCommand({ domain: 'd', topic: 'd', command: 'add', input: 1 })).factId }
   const before = await write()
   await round(a, b)
