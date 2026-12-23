@@ -40,13 +40,13 @@ import type { AuthorityChange, DomainRecord, DomainLogGenesis, StoredLogEntry, L
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
-  verifyBootAuthProof,
   type GroupLockbox,
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
-import { LogStoreKeys, type StoredRestore, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
+import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredRegisterRecord, type StoredRegisters, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
@@ -219,6 +219,12 @@ function anchorsFromOf(given: unknown): ReadonlyMap<string, number> | undefined 
 }
 /** A device's own id for one log (`LogSessionStore.deviceId`): 128 random bits, hex. */
 const DEVICE_ID = /^[0-9a-f]{32}$/u
+
+/** Why `req` is not this `action` on this log, signed by who it names; null when it is. Whether it is fresh and its signer may, the log says. */
+function requestProblem(req: SignedHostRequest, action: HostRequestAction, logId: string): 'REQUEST_MISMATCH' | 'REQUEST_SIGNATURE_INVALID' | null {
+  if (req.action !== action || req.logId !== logId) return 'REQUEST_MISMATCH'
+  return verifyHostRequestSignature(req) ? null : 'REQUEST_SIGNATURE_INVALID'
+}
 
 /** The author time an entry shows, or null when its envelope hides it. */
 function shownAuthorTime(entry: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnvelope'>): number | null {
@@ -673,34 +679,26 @@ export class LogService {
     return [...out.entries()].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([key, value]) => ({ key, value }))
   }
 
-  /** The next storage position, for a record of log `logId`. */
-  async #nextSeq(logId: string): Promise<number> {
-    if (this.#seq === null) this.#seq = (await this.#get<number>(LogStoreKeys.seq)) ?? (await this.#firstPosition(logId))
+  /** The next storage position. */
+  async #nextSeq(): Promise<number> {
+    if (this.#seq === null) this.#seq = (await this.#get<number>(LogStoreKeys.seq)) ?? 0
     this.#seq += 1
     this.#put(LogStoreKeys.seq, this.#seq)
     return this.#seq
   }
 
-  /**
-   * Where a store without the sequence record starts: 0, unless it already holds entries of the
-   * log. A store whose positions were counted per domain (each domain's entries from 1, no
-   * `service/seq`) is a layout this service does not read; counting from 0 would write new facts
-   * over its entries, so it is refused with nothing written (one bounded probe per domain).
-   */
-  async #firstPosition(logId: string): Promise<number> {
-    const stored = await this.store.get(LogStoreKeys.meta(logId))
-    if (stored === null || !this.store.iteratePrefix) return 0
-    const { genesis } = decodeRecord<StoredLogMeta>(stored)
-    for (const domain of [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)]) {
-      for await (const _ of this.store.iteratePrefix(EntryKeys.entries(logId, domain), { limit: 1 })) {
-        throw new Error(`LOG_STORE_LAYOUT_UNSUPPORTED: the store holds entries of log ${logId} but no ${LogStoreKeys.seq}; a store kept before positions were counted in one sequence is not read`)
-      }
-    }
-    return 0
+  /** What stands first of the log, or null when this service holds none; another build's is refused (`ofThisBuild`). */
+  async #meta(logId: string): Promise<StoredLogMeta | null> {
+    return ofThisBuild(await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId)))
+  }
+
+  /** The log being restored under this id, if one is. */
+  async #restoring(logId: string): Promise<StoredGenesis | null> {
+    return ofThisBuild(await this.#get<StoredGenesis>(LogStoreKeys.restoring(logId)))
   }
 
   #saveMeta(log: HostLogState): void {
-    const meta: StoredLogMeta = { genesis: log.genesis, deleted: log.deleted }
+    const meta: StoredLogMeta = { protocol: CHRONOLOG_PROTOCOL, genesis: log.genesis, deleted: log.deleted }
     this.#put(LogStoreKeys.meta(log.genesis.logId), meta)
   }
 
@@ -840,7 +838,7 @@ export class LogService {
     let cachedFold: AuthorityFold | null = null
     if (this.#authorityCache !== null) {
       const [loadedMeta, loadedAuth, loadedIngress, loadedSubs] = await readTogether(
-        this.#get<StoredLogMeta>(LogStoreKeys.meta(logId)),
+        this.#meta(logId),
         this.#get<StoredAuthority>(LogStoreKeys.auth(logId)),
         this.#get<HostLogState['ingressEvents']>(LogStoreKeys.ingress(logId)),
         this.#scan(LogStoreKeys.subscriptions(logId)),
@@ -867,7 +865,7 @@ export class LogService {
         this.#cacheAuthority(logId, auth.root, stored, authorityEval)
       }
     } else {
-      meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
+      meta = await this.#meta(logId)
       // A deleted log keeps only its meta record: it is not found until restored (`beginRestore`)
       if (meta === null || meta.deleted) return null
       const [loadedAuth, loadedIngress, loadedStored, loadedSubs] = await readTogether(
@@ -1065,8 +1063,12 @@ export class LogService {
     need: string | null,
     readOnly = action === 'pull' || action === 'fetch_lockbox' || action === 'list_lockboxes' || action === 'lockbox_presence',
   ): Promise<{ readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string }> {
-    if (req.action !== action || req.logId !== log.genesis.logId) return { ok: false, reason: 'REQUEST_MISMATCH' }
-    if (!verifyHostRequestSignature(req)) return { ok: false, reason: 'REQUEST_SIGNATURE_INVALID' }
+    const problem = requestProblem(req, action, log.genesis.logId)
+    return problem === null ? this.#takeRequest(log, req, need, readOnly) : { ok: false, reason: problem }
+  }
+
+  /** The part of `#checkRequest` that needs the log: who asks, once, and whether they may. */
+  async #takeRequest(log: HostLogState, req: SignedHostRequest, need: string | null, readOnly: boolean): Promise<{ readonly ok: true; readonly signerHex: string } | { readonly ok: false; readonly reason: string }> {
     const signerHex = bytesToHex(req.signer)
     if (this.#isSuspended(log, signerHex)) return { ok: false, reason: 'PRINCIPAL_SUSPENDED' }
     const nonceKey = `request:${log.genesis.logId}:${signerHex}:${req.nonce}`
@@ -1310,7 +1312,7 @@ export class LogService {
 
   /** Store an entry at the next storage position, indexed by fact id and by author time. */
   async #storeEntry(logId: string, entry: StoredLogEntry, maxFutureSkewMs: number): Promise<StoredLogEntry> {
-    const seq = await this.#nextSeq(logId)
+    const seq = await this.#nextSeq()
     const key = EntryKeys.entries(logId, entry.domain) + logTimeKey(seq)
     this.#put(key, entry)
     this.#put(LogStoreKeys.fact(logId, entry.domain, entry.factId), key)
@@ -1872,18 +1874,17 @@ export class LogService {
    * members, their epoch lockboxes.
    */
   boot(request: BootRequest): Promise<BootResponse> {
-    const authProof = request.authProof
-    // Verify ML-DSA-65 boot proof signature outside the write queue (pure CPU, no mutable state).
-    if (authProof !== undefined && !verifyBootAuthProof(request.logId, authProof)) {
-      return Promise.reject(new Error('BOOT_AUTH_PROOF_INVALID'))
-    }
+    const { reader } = request
+    // The signature is checked outside the write queue: it takes time and changes nothing
+    const problem = reader === undefined ? null : requestProblem(reader, 'boot', request.logId)
+    if (problem !== null) return Promise.reject(new Error(problem))
     return (async () => {
       let log: HostLogState
       let authenticated = false
       let principalHex: string | null = null
       let seqNow: number
 
-      if (authProof === undefined) {
+      if (reader === undefined) {
         // Unauthenticated public boot is strictly read-only: await committed writes and read concurrently.
         await this.#awaitCommitted()
         const cached = this.#logs.get(request.logId)
@@ -1893,13 +1894,9 @@ export class LogService {
         // Authenticated boot only needs the write queue for the atomic single-use nonce check/record.
         const auth = await this.#run(async () => {
           const loaded = await this.#getLog(request.logId)
-          // A boot proof is single-use and fresh: a captured one cannot be replayed
-          const nonceKey = `boot:${request.logId}:${bytesToHex(authProof.principal)}:${authProof.nonce}`
-          const fresh = await this.#checkFresh(nonceKey, authProof.issuedAtMs, true)
-          if (fresh !== null) throw new Error(`BOOT_AUTH_PROOF_${fresh}`)
-          this.#useNonce(nonceKey, authProof.issuedAtMs, true)
-          const candidateHex = bytesToHex(authProof.principal)
-          if (this.#isSuspended(loaded, candidateHex)) throw new Error('PRINCIPAL_SUSPENDED')
+          const taken = await this.#takeRequest(loaded, reader, null, true)
+          if (!taken.ok) throw new Error(taken.reason)
+          const candidateHex = taken.signerHex
           const canRead = this.#allows(loaded, candidateHex, 'read', request.logId)
           const seq = this.#seq ?? (await this.#get<number>(LogStoreKeys.seq)) ?? 0
           return { log: loaded, authenticated: canRead, principalHex: canRead ? candidateHex : null, seqNow: seq }
@@ -2746,7 +2743,7 @@ export class LogService {
     const held = (await this.#get<number>(slotKey)) ?? 0
     if (held >= 2) return 'ANCHOR_SLOT_FULL'
     const v: AnchorStatement = { v: 1, logId: s.logId, domain: s.domain, signer: s.signer, seq: s.seq, prev: s.prev, atMs: s.atMs, covers: s.covers, signature: s.signature }
-    this.#put(EntryKeys.anchors(logId, s.domain) + logTimeKey(await this.#nextSeq(logId)), v)
+    this.#put(EntryKeys.anchors(logId, s.domain) + logTimeKey(await this.#nextSeq()), v)
     this.#put(hashKey, 1)
     this.#put(slotKey, held + 1)
     this.#appended.add(logId)
@@ -3280,7 +3277,7 @@ export class LogService {
   }
 
   async #enqueueNotice(subscriberHex: string, notice: DeliveredNotice): Promise<void> {
-    this.#put(LogStoreKeys.notice(subscriberHex, notice.logId, await this.#nextSeq(notice.logId)), notice)
+    this.#put(LogStoreKeys.notice(subscriberHex, notice.logId, await this.#nextSeq()), notice)
   }
 
   async #dispatchNoticesForEntry(
@@ -3650,11 +3647,11 @@ export class LogService {
       assertGenesisRecords(genesis, AUTHORITY_DOMAIN)
       assertForkBaseBeforeGenesis(genesis)
       await this.#checkRestoreRequest(logId, params.request, 'begin')
-      const existing = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
+      const existing = await this.#restoring(logId)
       if (existing !== null) {
         return this.#restoreProgress(existing.genesis)
       }
-      const meta = await this.#get<StoredLogMeta>(LogStoreKeys.meta(logId))
+      const meta = await this.#meta(logId)
       const cached = this.#logs.get(logId)
       if ((meta !== null && !meta.deleted) || (cached !== undefined && !cached.deleted)) {
         throw new Error('LOG_EXISTS: this service holds the log')
@@ -3663,7 +3660,7 @@ export class LogService {
       for await (const e of this.store.iteratePrefix(LogStoreKeys.log(logId))) {
         if (e.key !== LogStoreKeys.meta(logId)) throw new Error('RESTORE_STORE_NOT_EMPTY: records of the log remain here')
       }
-      this.#put(LogStoreKeys.restoring(logId), {genesis} satisfies StoredRestore)
+      this.#put(LogStoreKeys.restoring(logId), { protocol: CHRONOLOG_PROTOCOL, genesis } satisfies StoredGenesis)
       return this.#restoreProgress(genesis)
     })
   }
@@ -3675,7 +3672,7 @@ export class LogService {
   restoreRecords(logId: string, page: RestorePage, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<RestoreProgress> {
     return this.#run(async () => {
       await this.#checkRestoreRequest(logId,request,'records')
-      const staged = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
+      const staged = await this.#restoring(logId)
       if (!staged) throw new Error('RESTORE_NOT_BEGUN')
       const spec = logRecordsOf(staged.genesis).find(d=>d.domain===page.domain)
       if (!spec || page.entries.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
@@ -3698,7 +3695,7 @@ export class LogService {
   completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>, anchors: readonly AnchorStatement[] = []): Promise<DomainLogGenesis> {
     if (!Array.isArray(anchors) || anchors.length > PUT_ANCHORS_BATCH) return Promise.reject(new Error(`ANCHORS_BATCH_INVALID: at most ${PUT_ANCHORS_BATCH} statements`))
     return this.#run(async () => {
-      const staged = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
+      const staged = await this.#restoring(logId)
       if (staged === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
       const signerHex = await this.#checkRestoreRequest(logId, request, 'complete')
       const { genesis } = staged
@@ -3714,7 +3711,7 @@ export class LogService {
           else if (!entry.publicFact && !entry.encryptedEnvelope && entry.pruned !== true && !state.registers.hidden.has(at)) throw new Error('RESTORE_ENTRY_INVALID')
         }
       }
-      this.#put(LogStoreKeys.meta(logId),{genesis,deleted:false} satisfies StoredLogMeta)
+      this.#put(LogStoreKeys.meta(logId),{ protocol: CHRONOLOG_PROTOCOL, genesis, deleted: false } satisfies StoredLogMeta)
       this.#put(LogStoreKeys.auth(logId),{root: bytesToHex(sha256Sync(utf8(encodeLogWire(state.registers.toRecord()))))} satisfies StoredAuthority)
       this.#putRegisterRows(logId,null,state.registers)
       this.#logs.delete(logId)
@@ -3753,7 +3750,7 @@ export class LogService {
    */
   abortRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<{ readonly done: boolean }> {
     return this.#run(async () => {
-      const staged = await this.#get<StoredRestore>(LogStoreKeys.restoring(logId))
+      const staged = await this.#restoring(logId)
       if (staged === null) throw new Error('RESTORE_NOT_BEGUN: no restore of this log is staged')
       const signerHex = await this.#checkRestoreRequest(logId, request, 'abort')
       if (signerHex !== this.identity.publicKeyHex) {
@@ -4563,9 +4560,10 @@ export class LogService {
 
 }
 
-/** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
-export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undefined {
-  return genesis.domains.find(d => d.isDefaultDomain) ?? genesis.domains[0]
+/** The record of the domain the genesis names for signals: who may listen, and which group they are sealed for. */
+export function logSignalDomain(genesis: Pick<DomainLogGenesis, 'domains' | 'signals'>): DomainRecord {
+  // `genesisRecordsProblem` refuses a genesis that names none of its domains
+  return genesis.domains.find(d => d.domain === genesis.signals)!
 }
 
 /** What a log's next change notice names (`LogService.#announced`). */

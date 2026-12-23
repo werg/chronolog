@@ -125,6 +125,8 @@ export function assertGenesisV2(genesis: unknown): void {
   if (genesis === null || typeof genesis !== 'object' || (genesis as { readonly v?: unknown }).v !== 2) {
     throw Object.assign(new Error('GENESIS_INVALID: only a v2 genesis opens a session'), { code: 'GENESIS_INVALID' })
   }
+  const { domains, signals } = genesis as DomainLogGenesis
+  if (!domains.some(d => d.domain === signals)) throw Object.assign(new Error('GENESIS_INVALID: signals name none of its domains'), { code: 'GENESIS_INVALID' })
   assertForkBaseBeforeGenesis(genesis as DomainLogGenesis)
 }
 

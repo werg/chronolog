@@ -1,7 +1,8 @@
 import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
 import { FoldPages } from './log-fold-pages.js'
 import type { FoldSnapshotPart, FoldWrite, LogFoldSnapshot } from './log-session-fold-snapshot.js'
-import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
+import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
+import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { SequenceCertificate } from './settled-sequence.js'
 import type { SettledBatch } from './sequence-runtime.js'
@@ -10,6 +11,7 @@ import type { EncryptedFactEnvelope, SignedFact, TopicPage } from '@chronolog/ke
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
 import { writeBytesMany, type BytesStore } from '@chronolog/records'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
@@ -84,7 +86,7 @@ export interface LoadedSessionState {
   /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
   readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
-  readonly genesis: unknown
+  readonly genesis: DomainLogGenesis
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
@@ -181,8 +183,12 @@ export class LogSessionStore {
     })()
   }
 
-  putGenesis(genesis: unknown): void {
-    this.#put('g', genesis)
+  /** Kept once: a store that has one keeps it, with the number of the build that wrote it, for `load` to judge. */
+  putGenesis(genesis: DomainLogGenesis): void {
+    const key = this.#prefix + 'g'
+    this.#write(async () => {
+      if (await this.#store.get(key) === null) await this.#store.put(key, encodeKernelCbor({ protocol: CHRONOLOG_PROTOCOL, genesis } satisfies StoredGenesis))
+    })
   }
 
   putFact(domain: string, factId: string, fact: SignedFact): void {
@@ -320,6 +326,8 @@ export class LogSessionStore {
     await this.flush()
     const genesisBytes = await this.#store.get(this.#prefix + 'g')
     if (genesisBytes === null) return null
+    // Before anything else is read: the rest of another build's store may not even decode here
+    const { genesis } = ofThisBuild(decodeKernelCbor(genesisBytes) as StoredGenesis)!
     const facts = new Map<string, Map<string, SignedFact>>()
     const received: StoredLogEntry[] = []
     const anchors: AnchorStatement[] = []
@@ -401,7 +409,7 @@ export class LogSessionStore {
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
       received, anchors, certificates, batches, voidEntries, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
-      genesis: decodeKernelCbor(genesisBytes),
+      genesis,
       facts,
       outbox,
       quotaRefusals,

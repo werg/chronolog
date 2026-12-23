@@ -9,6 +9,7 @@
 import type { WriteResult } from '@chronolog/kernel'
 import { branchWrite } from './branch-history.js'
 import { errorDetails, operationError, SessionError } from './operation-error.js'
+import { otherBuild, portProtocol } from './port-protocol.js'
 import { assertKnownOptions, optionKeys, setOwn } from '@chronolog/canonical'
 import { grantsHeld } from './grants-held.js'
 import type { InviteRegister, ReleaseFile, ReleaseRegister } from './datalog-authority.js'
@@ -71,7 +72,7 @@ export interface LogOwnerPort {
   start?(): void
 }
 
-export const LOG_OWNER_PROTOCOL = 'chronolog/log-owner/v1'
+export const LOG_OWNER_PROTOCOL = portProtocol('chronolog/log-owner')
 
 interface Request {
   readonly protocol: typeof LOG_OWNER_PROTOCOL
@@ -601,7 +602,13 @@ export function serveLogApplication(
   }
   const onMessage = (event: MessageEvent) => {
     const req = event.data as Request | null
-    if (req === null || typeof req !== 'object' || req.protocol !== LOG_OWNER_PROTOCOL || typeof req.id !== 'number' || typeof req.method !== 'string') return
+    if (req === null || typeof req !== 'object') return
+    const mismatch = otherBuild(req.protocol, LOG_OWNER_PROTOCOL)
+    if (mismatch !== null) {
+      post({ protocol: LOG_OWNER_PROTOCOL, id: req.id, ok: false, code: mismatch.code, message: mismatch.message })
+      return
+    }
+    if (req.protocol !== LOG_OWNER_PROTOCOL || typeof req.id !== 'number' || typeof req.method !== 'string') return
     const extension = req.method.startsWith('ext:') && extensions !== undefined && Object.hasOwn(extensions.methods, req.method.slice(4))
       ? extensions.methods[req.method.slice(4)]
       : undefined
@@ -907,7 +914,15 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
 
   const onMessage = (event: MessageEvent) => {
     const m = event.data as OwnerMessage | null
-    if (m === null || typeof m !== 'object' || m.protocol !== LOG_OWNER_PROTOCOL) return
+    if (m === null || typeof m !== 'object') return
+    const mismatch = otherBuild(m.protocol, LOG_OWNER_PROTOCOL)
+    if (mismatch !== null) {
+      // Nothing of what the other build says can be read, its answers to these calls included
+      for (const call of pending.values()) call.reject(mismatch)
+      pending.clear()
+      return
+    }
+    if (m.protocol !== LOG_OWNER_PROTOCOL) return
     if ('event' in m) {
       if (m.event === 'change') {
         topics = { ...topics, ...m.topics }

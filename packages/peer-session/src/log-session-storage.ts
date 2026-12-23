@@ -1,3 +1,4 @@
+import { protocolMismatch } from '@chronolog/protocol'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { RegisterRowOrder } from './authority-index.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
@@ -50,7 +51,19 @@ export const LogStoreKeys = {
   seq: 'service/seq',
 } as const
 
-export interface StoredRestore { readonly genesis: DomainLogGenesis }
+/** What stands first of a log in a store: the number of the build that wrote it (`CHRONOLOG_PROTOCOL`), beside its genesis. */
+export interface StoredGenesis {
+  readonly protocol: number
+  readonly genesis: DomainLogGenesis
+}
+
+/** The record as read, or null when there is none. One of another build throws `PROTOCOL_MISMATCH`: such a log is neither read nor taken for a missing one. */
+export function ofThisBuild<T extends { readonly protocol: number }>(record: T | null): T | null {
+  const protocol: unknown = record?.protocol
+  const mismatch = record === null ? null : protocolMismatch(typeof protocol === 'number' ? String(protocol) : null)
+  if (mismatch !== null) throw mismatch
+  return record
+}
 
 const textEncoder = new TextEncoder()
 
@@ -77,7 +90,6 @@ export interface StoredRegisters {
   readonly order: RegisterRowOrder
 }
 
-export interface StoredLogMeta {
-  readonly genesis: DomainLogGenesis
+export interface StoredLogMeta extends StoredGenesis {
   readonly deleted: boolean
 }

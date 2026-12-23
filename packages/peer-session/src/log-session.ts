@@ -406,9 +406,6 @@ export {
   type LogPrincipalIdentity,
   createLogIdentity,
   deriveLogPrincipal,
-  type BootAuthProof,
-  createBootAuthProof,
-  verifyBootAuthProof,
   generateEpochKey,
   type GroupLockbox,
   sealGroupLockbox,
@@ -5109,7 +5106,7 @@ export class LogSession {
     try {
       return await call()
     } catch (err) {
-      if (!(err instanceof Error) || !/\b(?:REQUEST_STALE|SIGNAL_REQUEST_STALE|BOOT_AUTH_PROOF_STALE)\b/u.test(err.message) || !this.host) throw err
+      if (!(err instanceof Error) || !/\b(?:REQUEST_STALE|SIGNAL_REQUEST_STALE)\b/u.test(err.message) || !this.host) throw err
       await this.#syncClock()
       return call()
     }

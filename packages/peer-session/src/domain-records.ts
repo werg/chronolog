@@ -176,6 +176,7 @@ export function genesisRecordsProblem(genesis: {
   readonly authorityRules: unknown
   readonly authorityFinality: unknown
   readonly domains: unknown
+  readonly signals: unknown
 }, authorityDomain: string): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
   const finality = verifierBindingProblem(genesis.authorityFinality)
@@ -205,6 +206,7 @@ export function genesisRecordsProblem(genesis: {
       topics.add(t)
     }
   }
+  if (genesis.signals === authorityDomain || !names.has(genesis.signals as string)) return 'GENESIS_SIGNALS_INVALID: signals name one of the genesis\'s domains'
   return null
 }
 

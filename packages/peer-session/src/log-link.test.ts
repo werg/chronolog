@@ -312,7 +312,7 @@ describe('links between members', () => {
     const now = Date.now()
     const fields = (frameSession: string, seq: number, state: unknown) => ({
       logId, author: author.publicKeyHex, session: frameSession, seq, issuedAtMs: now, expiresAtMs: now + 20_000, topic: LOG_PRESENCE_TOPIC, to: null,
-      body: { kind: 'clear' as const, text: encodeLogWire({ v: 1, online: true, state, topics: [], links: [] }) },
+      body: { kind: 'clear' as const, text: encodeLogWire({ online: true, state, topics: [], links: [] }) },
     })
     const invalid = () => signals.diagnostics().dropped.invalid
     // Another session's frame over the author's link
@@ -371,7 +371,7 @@ describe('link frames and sibling tabs', () => {
       const now = Date.now()
       const presence = signLogSignalFrame(peer.signingSeed, {
         logId, author: peer.publicKeyHex, session, seq: 1, issuedAtMs: now, expiresAtMs: now + 20_000, topic: LOG_PRESENCE_TOPIC, to: null,
-        body: { kind: 'clear', text: encodeLogWire({ v: 1, online: true, state: null, topics: ['room'], links: [] }) },
+        body: { kind: 'clear', text: encodeLogWire({ online: true, state: null, topics: ['room'], links: [] }) },
       })
       expect(await signals.receiveFromLink(presence.bytes, peer.publicKeyHex, session)).toBe(true)
       signals.presence.start()

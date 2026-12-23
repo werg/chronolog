@@ -73,7 +73,7 @@ function storedFactIntact(id: string, fact: SignedFact): boolean {
 export async function restore(session: LogSessionPersistenceAccess): Promise<void> {
   const loaded = await session.store?.load()
   if (loaded === undefined || loaded === null) return
-  const genesis = loaded.genesis as DomainLogGenesis
+  const { genesis } = loaded
   assertGenesisV2(genesis)
   if (genesis.logId !== session.logId || computeGenesisLogId(genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
   session.genesis = genesis
@@ -173,7 +173,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
   const changed: string[] = []
   session.changeSource = 'store'
   try {
-    session.genesis ??= loaded.genesis as DomainLogGenesis
+    session.genesis ??= loaded.genesis
     if (session.genesis.logId !== session.logId || computeGenesisLogId(session.genesis) !== session.logId) throw new Error('SESSION_STORE_GENESIS_MISMATCH')
     const anchored = session.takeStoredAnchors(loaded.anchors)
     // A sibling's settled batches are its own fold's record: this session settles its certificates itself
