@@ -81,7 +81,7 @@ describe('programs started early', () => {
     const sandbox = host.sandbox({})
     const call = (by: number) => sandbox.invoke({
       imports: program.imports, builtins: {}, moduleSpecifier: program.module, exportName: 'default', method: 'reduce', state: null, payload: { by },
-      logId: 'a'.repeat(64), topics: {}, executionState: null, publicOnly: false, cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1_000_000, readOnly: false,
+      logId: 'a'.repeat(64), topics: {}, cas, casPartition: 'public', maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 1_000_000, readOnly: false,
       tx: { logId: 'a'.repeat(64), author: 'b'.repeat(3904), authorTimestampMs: 1, opId: 'c'.repeat(64), operationId: 'one' },
     })
     expect(await call(1)).toMatchObject({ ok: true, value: { state: { n: 1 } } })

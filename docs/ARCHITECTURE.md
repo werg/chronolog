@@ -128,7 +128,7 @@ Kernel : (State, Operation) -> State
 ```
 
 - **Offline authoring:** devices sign and persist operations before any network I/O and materialize them locally at once.
-- **State roots:** each domain commits its own state root over its topics' hashes and last writes, each author's last write and the imported facts (`DomainFoldEngine.computeStateRoot`), and a topic's hash is recomputed only when the topic changes. A device without a private domain's key computes no root for it and folds the others the same.
+- **State roots:** each domain's state is one tree with one root (docs/STATE_TREE.md): its topics, programs and last writes, each author's last write and the imported facts. A new root costs what changed. A device without a private domain's key computes no root for it and folds the others the same.
 - **Late facts:** a fact that arrives with an earlier author time rewinds and replays the affected suffix. A local success is provisional until the domain's verifier makes it final ([measured replay costs](PERFORMANCE.md#ordered-sqlite-insertion)).
 - **One CAS object model:** every artifact is a canonical explicit-link `CasNode`, `hash = hashDomain('cas', cbor([bytes, sortedUniqueLinks]))`:
 

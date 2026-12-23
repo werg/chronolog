@@ -2,8 +2,9 @@
 // program first reads one of its topics: the write waits, the rest of the page works, and the
 // device ends in the state every other one has.
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
+import { ContentAddressedStore, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
+import { stateRootOf } from './domain-tree.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, createLog, createLogIdentity } from './log-session.js'
@@ -24,7 +25,7 @@ export default {
   query(state) { return state; },
 };
 `
-const SLACK = 1_000
+const SLACK = 1_000, LARGE = 10
 
 async function page(onTestFinished: (done: () => unknown) => void) {
   const service = createLogIdentity(), owner = createLogIdentity()
@@ -68,20 +69,29 @@ describe('a topic that is loaded when a program first reads it', () => {
     const { host, open, settle } = await page(done => { context.onTestFinished(async () => { await done() }) })
     const add = async (app: LogApplicationSession, topic: string, input: Record<string, unknown>) => app.submit({ updates: [{ topic, command: 'add', input }] })
     const texts = async (app: LogApplicationSession, topic: string) => (await app.query<Notes>(topic, null)).items.map(i => i.text.slice(0, 20))
-    const root = (app: LogApplicationSession) => app.session.getEngine('app').computeStateRoot()
+    const root = (app: LogApplicationSession) => stateRootOf(app.session.getEngine('app'))
 
     const desk = await open()
-    await (await add(desk, 'large', { text: 'x'.repeat(20 * 1024) })).materialized()
+    // More than comes along with a checkpoint
+    for (let i = 0; i < LARGE; i++) await (await add(desk, 'large', { text: `${i} ${String.fromCharCode(97 + i).repeat(20 * 1024)}` })).materialized()
     await (await add(desk, 'notes', { text: 'first' })).materialized()
     await settle(desk)
-    const lost = (await desk.session.exportCheckpoint('app'))!.header.topicPages!['large']!.ref.slice('cas:sha256-'.length)
+    const { header, first } = (await desk.session.exportCheckpoint('app'))!
+    const lost = new Set<string>(), way = [header.state!.hash]
+    while (way.length > 0) {
+      const hashes = way.splice(0)
+      for (const hash of hashes) lost.add(hash)
+      for (const node of await desk.session.states.nodes('app', hashes)) way.push(...node.links)
+    }
+    for (const node of first) lost.delete(hashCasNode(node))
+    expect(lost.size).toBeGreaterThan(0)
     await desk.publishCheckpoint('app')
 
     // From here the large topic cannot be fetched
     const fetch = host.getContent.bind(host)
     let down = true, asked = 0
     const spy = vi.spyOn(host, 'getContent').mockImplementation(async (logId, hashes, options) => {
-      if (down && hashes.includes(lost)) { asked++; throw new Error('CONNECTION_LOST') }
+      if (down && hashes.some(hash => lost.has(hash))) { asked++; throw new Error('CONNECTION_LOST') }
       return fetch(logId, hashes, options)
     })
     context.onTestFinished(() => spy.mockRestore())
@@ -108,7 +118,7 @@ describe('a topic that is loaded when a program first reads it', () => {
     down = false
     await written
     expect(outcome).toBe('accepted')
-    expect((await phone.query<Notes>('notes', null)).items).toEqual([{ text: 'first', counted: null }, { text: 'second', counted: 1 }])
+    expect((await phone.query<Notes>('notes', null)).items).toEqual([{ text: 'first', counted: null }, { text: 'second', counted: LARGE }])
     await settle(desk, phone)
     expect(root(phone)).toBe(root(desk))
 

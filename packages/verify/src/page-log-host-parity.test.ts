@@ -39,7 +39,6 @@ import {
 import { putWasiProcessDescriptor, WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE } from '../../materializer/src/wasi-process-derivation.js'
 import { createSqliteCasDriver } from '../../sqlite-cas/src/driver.js'
 import { wat } from '../../materializer/src/wasi-proc-v3-test-fixture.js'
-import { topicDigest } from '../../kernel/src/topic-state.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { wasiLogQueryWasm, wasiSpinWasm } from './wasi-spin-fixture.js'
 import { registerIdleMachineJet, registerSpinJet } from './worker-jets-fixture.js'
@@ -200,7 +199,7 @@ function readable(c: Pick<FoldCase, 'topics' | 'paged'>): Record<string, JsonVal
 }
 
 /** A topic state that is loaded when it is first read. */
-const paged = (value: JsonValue, load: () => Promise<JsonValue> = () => Promise.resolve(value)): TopicPage => new TopicPage(topicDigest(value), load)
+const paged = (value: JsonValue, load: () => Promise<JsonValue> = () => Promise.resolve(value)): TopicPage => new TopicPage('files', load)
 
 /** Fold one fact's command through a program on `sandbox`, as `log-programs.ts` does: outcome, meter and usage. */
 async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
@@ -254,9 +253,6 @@ const CASES: Readonly<Record<string, FoldCase>> = {
   ])),
   'WASM: a topic not loaded yet': { binding: s => s.pureWasm, payload: {}, paged: () => ({ files: paged(FILES) }) },
   'WASM: a topic that cannot be loaded': { binding: s => s.pureWasm, payload: {}, paged: () => ({ files: unreadable() }) },
-  'refused: a topic whose stored state is damaged': {
-    binding: s => s.reader, payload: { path: '/etc/motd' }, paged: () => ({ files: paged(FILES, () => Promise.resolve({})) }),
-  },
   'refused: a derivation this device cannot run': {
     binding: s => s.deriver, payload: { a: 1 }, topics: { kv: { b: 1 } },
     derive: () => ({
@@ -374,7 +370,6 @@ describe('page-log programs fold alike in process, on a reducer worker and on a 
     for (const name of Object.keys(CASES).filter(n => n.includes('cannot be loaded'))) {
       expect(results[name], name).toMatchObject({ outcome: { error: 'thrown', message: 'NOT_NOW' } })
     }
-    expect(results['refused: a topic whose stored state is damaged']).toMatchObject({ outcome: { message: expect.stringContaining('FOLD_PAGE_CORRUPT') } })
     expect(results['refused: a derivation this device cannot run']).toMatchObject({ outcome: { error: 'interrupted', name: 'FoldInterruptedError' } })
     expect(results['wasi-proc-v3 derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0, stdout: 'hello from wasi' } } } })
     expect(results['wasi-process derivation']).toMatchObject({ outcome: { state: { out: { exitCode: 0 } } } })

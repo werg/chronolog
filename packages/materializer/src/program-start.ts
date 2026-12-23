@@ -34,7 +34,7 @@ export function programStart(program: ProgramStart): ReducerInvocationInput {
   const { derives, ...start } = program
   return {
     ...start, ...(derives === true ? { derive: NO_DERIVATIONS } : {}),
-    startOnly: true, method: 'describe', logId: null, state: null, payload: null, topics: {}, executionState: null, publicOnly: false,
+    startOnly: true, method: 'describe', logId: null, state: null, payload: null, topics: {},
     readOnly: true, maxFuel: PROGRAM_START_FUEL,
   }
 }
