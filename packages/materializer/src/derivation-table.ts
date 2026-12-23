@@ -13,7 +13,7 @@ import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
-  describeWasiProcV3Reads, fitsWasiProcV3Output, isWasiProcV3Refusal, namesNoReads, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
+  describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
@@ -31,7 +31,7 @@ export { readWasiProcV3Descriptor, wasiProcV3Packages } from './wasi-proc-v3.js'
 export { clearWarmContinuationInstances, warmMerkleMemoryFromStream, warmWasiContinuationProgram, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 export { buildContinuationProgram } from './wasi-proc-v3-quantum.js'
 export type { WasmContinuationCompileOptions } from './wasm-continuation-compiler.js'
-import { WASM_LINKED_HOST_CHECKPOINT_FORMAT, WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
+import { WASM_MERKLE_CHECKPOINT_FORMAT, warmMerkleMemoryFromStream, warmWasiContinuationProgramFromStream } from './wasi-proc-v3-quantum.js'
 import { adoptWasiProcessProof, type WasiProcessProof, type WasiProcessProofOptions } from './wasi-process-proof.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -84,14 +84,11 @@ export type DerivePolicy =
 type ClaimPolicy = Extract<DerivePolicy, { mode: 'trust' | 'claims-only' }>
 
 export interface DerivationClaim {
-  /**
-   * Profile named by the signed claim (`runtime`). A claim that names none (`null`, as Chronolog wrote
-   * before b8781dde) counts for nothing: page logs carried over keep only re-tagged claims.
-   */
-  readonly runtime: string | null
+  /** What ran: the profile the signed claim names, or a build's format. */
+  readonly runtime: string
   readonly signerHex: string
   readonly outputRoot: string
-  /** The claimed run's read set (`cas:sha256-`); a claim without one cannot be checked and counts for nothing. */
+  /** The claimed run's read set (`cas:sha256-`). `null` on a build's claim; a run's claim without one cannot be checked and counts for nothing. */
   readonly readsRoot: string | null
   readonly factId: string
   /** Domain label of the fact carrying this claim (`'public'` or a private key-group id). */
@@ -400,11 +397,6 @@ function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
 }
 
-/** A `wasi-proc-v3` run from start to end, as opposed to a step of a resident process. */
-function isOneShot(d: DerivationDescriptor, request: DeriveRequest): boolean {
-  return d.profile === WASI_PROC_V3_PROFILE && !isWasiQuantum(request.inputs)
-}
-
 function descriptorLimits(d: DerivationDescriptor) {
   return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
 }
@@ -644,13 +636,8 @@ export class DerivationTable implements DeriveHost {
     const d = await this.#descriptor(request.fn)
     const a = this.#answers.get(this.#keys(request, d).execKey)
     if (a === undefined || this.#readSets.has(a)) return
-    // A reducer can keep this in its state, so of a refusal it is told what Chronolog 0.3.5 told it:
-    // nothing it read, except of a run whose output was too large
-    const unread = isOneShot(d, request) && isWasiProcV3Refusal(a.output) && (a.output as { rejected: string }).rejected !== 'wasi:output_too_large'
-    const reads = d.profile !== WASI_PROC_V3_PROFILE ? null
-      : unread ? { entries: {}, pure: false }
-        : await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
-    this.#readSets.set(a, reads)
+    this.#readSets.set(a, d.profile !== WASI_PROC_V3_PROFILE ? null
+      : await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads))
   }
 
   /** A claimed answer disproved after it was taken, as by a sibling over the same store (`isDisproved`). */
@@ -772,7 +759,7 @@ export class DerivationTable implements DeriveHost {
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
       const programs = queryPrograms(view)
       if (this.#validIn.get(keys.execKey)?.get(view.topics) === programs) return
-      const valid = await this.#holds(d, request, known, view, run)
+      const valid = await this.#valid(d, request, known.reads, view, run)
       // A concurrent fold may have installed another answer while the query was running.
       if (this.#answers.get(keys.execKey) !== known) continue
       if (valid) {
@@ -796,7 +783,7 @@ export class DerivationTable implements DeriveHost {
     }
     const recorded = this.#options.recorded?.(keys.execKey)
     if (recorded !== undefined && recorded.basis !== 'claimed' && recorded.keys.drvHash === keys.drvHash &&
-        (!doesQueryLog(d) || await this.#holds(d, request, recorded, view))) {
+        (!doesQueryLog(d) || await this.#valid(d, request, recorded.reads, view))) {
       this.#learn(doesQueryLog(d) ? { ...recorded, view } : recorded)
       return
     }
@@ -1174,7 +1161,7 @@ export class DerivationTable implements DeriveHost {
       } catch {
         return
       }
-      if (parsed.format !== WASM_MERKLE_CHECKPOINT_FORMAT && parsed.format !== WASM_LINKED_HOST_CHECKPOINT_FORMAT) return
+      if (parsed.format !== WASM_MERKLE_CHECKPOINT_FORMAT) return
       const metaRefs = [parsed.stackRoot, parsed.wasiStateRoot, parsed.tmpRoot, parsed.linkRoot]
         .filter((ref): ref is string => typeof ref === 'string' && CAS_REF.test(ref))
         .map(parseCasRef)
@@ -1463,15 +1450,9 @@ export class DerivationTable implements DeriveHost {
       if (enough.length === 0) continue
       const reads = await this.#readJson(readsRoot, strict, true)
       if (reads === undefined || !(await this.#valid(d, request, reads, view, run))) continue
-      const unnamed = isOneShot(d, request) && namesNoReads(reads)
       for (const [outputRoot, signers] of enough) {
         const key = claimKey(keys, readsRoot, outputRoot)
         if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue
-        // Claims of Chronolog 0.3.5 and before: the refusal may be of another drive's files
-        if (unnamed) {
-          const output = await this.#readJson(outputRoot, strict)
-          if (output === undefined || isWasiProcV3Refusal(output)) continue
-        }
         qualifying.push({ outputRoot, readsRoot, reads, signers: [...signers].sort() })
       }
     }
@@ -1515,7 +1496,7 @@ export class DerivationTable implements DeriveHost {
     for (let i = earlier.length - 1; i >= 0; i--) {
       const a = earlier[i]!
       if (a.keys.execKey === keys.execKey || this.#disprovedSince(a)) continue
-      if (!(await this.#holds(d, request, a, view, run))) continue
+      if (!(await this.#valid(d, request, a.reads, view, run))) continue
       return { ...a, request, keys, view: doesQueryLog(d) ? view : undefined }
     }
     return null
@@ -1713,7 +1694,7 @@ export class DerivationTable implements DeriveHost {
     if (node === null || node.bytes.byteLength > HOT_PAGES_NODE_BYTES * 16) return []
     try {
       const parsed = JSON.parse(new TextDecoder().decode(node.bytes)) as { readonly format?: unknown; readonly memoryRoot?: unknown; readonly memoryBytes?: unknown }
-      const root = (parsed.format === WASM_MERKLE_CHECKPOINT_FORMAT || parsed.format === WASM_LINKED_HOST_CHECKPOINT_FORMAT) && typeof parsed.memoryRoot === 'string' ? CAS_REF.exec(parsed.memoryRoot)?.[1] : undefined
+      const root = parsed.format === WASM_MERKLE_CHECKPOINT_FORMAT && typeof parsed.memoryRoot === 'string' ? CAS_REF.exec(parsed.memoryRoot)?.[1] : undefined
       const bytes = typeof parsed.memoryBytes === 'number' && Number.isSafeInteger(parsed.memoryBytes) && parsed.memoryBytes >= 0 ? parsed.memoryBytes : 0
       return root === undefined ? [] : [{ root, bytes }]
     } catch {
@@ -1797,15 +1778,6 @@ export class DerivationTable implements DeriveHost {
       })
       return res.ok ? { value: res.value } : { error: `${res.code}${res.detail ? `:${res.detail}` : ''}` }
     }
-  }
-
-  /**
-   * Whether `answer`, of this request's derivation in some context, is its answer in this one
-   * (`#valid`). A one-shot refusal that does not name what it read (`namesNoReads`) never is.
-   */
-  async #holds(d: DerivationDescriptor, request: DeriveRequest, answer: Pick<DerivationAnswer, 'output' | 'reads'>, view?: DeriveView, run?: DeriveScheduling): Promise<boolean> {
-    if (isOneShot(d, request) && isWasiProcV3Refusal(answer.output) && namesNoReads(answer.reads)) return false
-    return this.#valid(d, request, answer.reads, view, run)
   }
 
   /**
@@ -1952,14 +1924,14 @@ export class DerivationClaimIndex {
     // Most facts carry no claim: checking the signature again for them is work for nothing
     if (!fact.parts.some(p => p.kind === 'assertion' && p.relation === 'claim')) return
     for (const c of extractClaimAssertions(fact)) {
-      if (c.kind !== 'execution') continue
+      if (c.kind !== 'execution' || c.runtime === null) continue
       const drvHash = CAS_REF.exec(c.derivationHash)?.[1] ?? c.derivationHash
       const ctx = c.context as { readonly reads?: unknown; readonly hotPages?: unknown; readonly outputContentRef?: JsonValue; readonly readsContentRef?: JsonValue } | null
       const readsRoot = ctx !== null && typeof ctx === 'object' && typeof ctx.reads === 'string' && CAS_REF.test(ctx.reads) ? ctx.reads : null
       const hotPages = ctx !== null && typeof ctx === 'object' && typeof ctx.hotPages === 'string' && CAS_REF.test(ctx.hotPages) ? ctx.hotPages : undefined
       const outputContentRef = ctx !== null && typeof ctx === 'object' && ctx.outputContentRef !== undefined ? ctx.outputContentRef : undefined
       const readsContentRef = ctx !== null && typeof ctx === 'object' && ctx.readsContentRef !== undefined ? ctx.readsContentRef : undefined
-      const key = `${fact.label}:${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime ?? ''}`
+      const key = `${fact.label}:${c.factId}:${drvHash}:${c.outputRoot}:${readsRoot}:${c.runtime}`
       if (this.#seen.has(key)) continue
       this.#seen.add(key)
       let list = this.#byDrv.get(drvHash)

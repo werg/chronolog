@@ -1,7 +1,6 @@
 // A program that fails has an outcome on every device: a crash, output that is no text, a module no
 // engine takes. A run that throws instead records nothing, and the fold of its log stops at the
-// write that asked for it. Each case runs in every way a program can run; what a resident process
-// records is what version 0.3.5 recorded there, except for the bound on tables, which is new.
+// write that asked for it. Each case runs in every way a program can run.
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
 import { MissingDependencyError } from './sandbox-errors.js'
@@ -199,7 +198,6 @@ it.each<[string, (cas: ContentAddressedStore) => Promise<string>]>([
   expect(await ways.root()).toEqual({ rejected: 'wasi:module_rejected' })
   expect(await ways.spawn()).toMatchObject({ exitCode: 0, stdout: '{"ok":false,"code":"proc:not_executable"}' })
   expect(await ways.posixSpawn()).toMatchObject({ exitCode: 45 })
-  // What 0.3.5 recorded
   expect(await ways.resident()).toEqual({ rejected: 'wasi:run_failed' })
 })
 

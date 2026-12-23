@@ -93,20 +93,16 @@ export const WASM_CONTINUATION_CAS_FORMAT = 'chronolog-wasm-continuation-program
 const CONTINUATION_ENTRIES_LIMITS = { maxBytes: 16 * 1024 * 1024, maxNodes: 2_097_152, maxDepth: 4 } as const
 export const MAX_CONTINUATION_ENTRIES = 262_144
 const CONTINUATION_NUMERIC_TYPES: ReadonlySet<unknown> = new Set(['i32', 'i64', 'f32', 'f64'])
-export const WASM_LINKED_HOST_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v2' as const
 export const WASM_MERKLE_CHECKPOINT_FORMAT = 'chronolog-wasm-merkle-checkpoint/v1' as const
 const CHECKPOINT_PAGE_SIZE = 4096 as const
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 /** The most of one step's output to a stream that the step holds: of more, the last part. */
 const MAX_STDIO_BYTES = 4 * 1024 * 1024
 /**
- * What a checkpoint keeps of a stream. Always more than an output holds (`WASI_PROC_V3_OUTPUT_LIMITS`),
- * also after a cut at a character: Chronolog 0.3.5, which records no output that is cut, then has
- * none for the next step either, so it never goes on from such a checkpoint to another outcome.
- * The 8 bytes over the limit are for that: a cut at a character takes up to 3 of them, and the text
- * of what is kept is up to 3 bytes shorter than it, where it begins with a byte order mark.
+ * What a checkpoint keeps of a stream: as much as an output holds in all (`WASI_PROC_V3_OUTPUT_LIMITS`),
+ * so a stream that was cut here never passes for a whole one in the next step's output.
  */
-const KEPT_STDIO_BYTES = 65_536 + 8
+const KEPT_STDIO_BYTES = 65_536
 /** The longest part of a text that an output too large for its limits keeps (`fitStepOutput`), in UTF-16 units. */
 const STEP_TEXT_TAIL = 32_768
 /** Signals whose default action does not end a process: SIGCHLD, SIGCONT, the stops, SIGURG, SIGWINCH. */
@@ -220,12 +216,11 @@ interface StoredTerminal {
   readonly breaks: readonly number[]
 }
 
-// The host snapshot includes open file contents. Keep the 64 KiB checkpoint
-// envelope and every existing small checkpoint, and page large snapshots as blobs.
+// The host snapshot includes open file contents: past the checkpoint's 64 KiB it is a blob.
 const HOST_STATE_LIMITS = { maxBytes: 64 * 1024 * 1024, maxNodes: 8192, maxDepth: 31 }
 
 interface StoredMerkleCheckpoint {
-  readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT | typeof WASM_LINKED_HOST_CHECKPOINT_FORMAT
+  readonly format: typeof WASM_MERKLE_CHECKPOINT_FORMAT
   readonly commitment: string
   readonly entry: string
   readonly argsBase64: string
@@ -245,6 +240,7 @@ interface StoredMerkleCheckpoint {
   readonly linkRoot?: string
   /** The process's `/tmp` (`chronolog-proc-tmp/v1`), when it holds anything. */
   readonly tmpRoot?: string
+  /** A WASI process's host state: here, or as a blob where the checkpoint would grow too large. */
   readonly wasiState?: StoredWasiHostState
   readonly wasiStateRoot?: string
 }
@@ -3785,8 +3781,7 @@ async function runQuantum(
     const ckptNode = await cas.get(ckptHash, readPart)
     if (ckptNode === null) throw new MissingDependencyError(ckptHash, 'cas')
     const ckpt = JSON.parse(decodeUtf8(ckptNode.bytes)) as Partial<StoredMerkleCheckpoint>
-    const expectedFormat = ckpt.wasiStateRoot === undefined ? WASM_MERKLE_CHECKPOINT_FORMAT : WASM_LINKED_HOST_CHECKPOINT_FORMAT
-    if (ckpt.format !== expectedFormat || typeof ckpt.memoryRoot !== 'string' || !CAS_REF_RE.test(ckpt.memoryRoot) || typeof ckpt.stackRoot !== 'string' || !CAS_REF_RE.test(ckpt.stackRoot) || !Number.isSafeInteger(ckpt.memoryBytes)) {
+    if (ckpt.format !== WASM_MERKLE_CHECKPOINT_FORMAT || typeof ckpt.memoryRoot !== 'string' || !CAS_REF_RE.test(ckpt.memoryRoot) || typeof ckpt.stackRoot !== 'string' || !CAS_REF_RE.test(ckpt.stackRoot) || !Number.isSafeInteger(ckpt.memoryBytes)) {
       return { output: { rejected: 'wasi:invalid_checkpoint' }, reads }
     }
     prevMemoryRoot = ckpt.memoryRoot
@@ -4172,7 +4167,7 @@ async function runQuantum(
       const bytes = utf8(canonicalJson(wasiState as unknown as JsonValue, HOST_STATE_LIMITS))
       const { hash } = await putBlobDag(cas, bytes, partition)
       links.push(hash)
-      encoded = utf8(canonicalJson({ ...header, format: WASM_LINKED_HOST_CHECKPOINT_FORMAT, wasiStateRoot: casRef(hash) }))
+      encoded = utf8(canonicalJson({ ...header, wasiStateRoot: casRef(hash) }))
     }
     const ckptHash = await cas.put(encoded, links, partition)
     const staged = wasiHost?.stagedCommands()

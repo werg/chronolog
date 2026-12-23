@@ -1,6 +1,5 @@
 // A run that reads more drive paths than a read set holds names the drive instead, and is recorded
-// like any other: `grep -r` over a project of a thousand files is everyday use, and up to 0.3.5 it had
-// no outcome, which stopped the domain. Listings, output and writes past a limit have an outcome too.
+// like any other: `grep -r` over a project of a thousand files is everyday use. Listings, output and writes past a limit have an outcome too.
 import { expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
@@ -85,7 +84,7 @@ it('a read set keeps its form while it fits; queries alone past the limit hold f
   const stored = storedWasiProcV3Reads({ ...small, log }, context)
   expect(stored).toEqual({ pure: false })
   expect(await validateWasiProcV3Reads(d.cas, 'public', context, stored)).toBe(false)
-  // Never both forms: 0.3.5 would check the entries alone
+  // Never both forms at once
   const { treeRoot } = (context as { drive: { treeRoot: string } }).drive
   const drive = treeRoot.slice('cas:sha256-'.length)
   expect(await validateWasiProcV3Reads(d.cas, 'public', context, { drive, log: [], pure: false })).toBe(true)

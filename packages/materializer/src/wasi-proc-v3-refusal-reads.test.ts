@@ -23,8 +23,6 @@ const CRASH_IF_MISSING = program('(if (call $missing) (then (unreachable)))')
 const EXIT = program('')
 const REFUSED = Uint8Array.of(0, 0x61, 0x73, 0x6d, 1, 0, 0, 0, 0xff)
 
-const OLD_READS = { entries: {}, dirs: {}, log: [], pure: false }
-
 describe('what a refused one-shot run read', () => {
   it.each([
     ['a crash', 'wasi:trapped', CRASH_IF_MISSING, EXIT, 0],
@@ -97,22 +95,9 @@ describe('what a refused one-shot run read', () => {
     expect(await d.table(fn, [await d.claim(refused.known.output, refused.known.reads)])(other)).toMatchObject({ outcome: code, ran: false })
   })
 
-  it('a refusal claimed by Chronolog 0.3.5, which names nothing it read, is run again', async () => {
+  it('a reducer is told what a refused run read, as of any other', async () => {
     const d = await device()
     const fn = await d.describeProgram(CRASH_IF_MISSING)
-    const [without, withFile] = [await d.drive({}), await d.drive({ '/ok': utf8('x') })]
-    const claims = [await d.claim({ rejected: 'wasi:trapped' }, OLD_READS)]
-    expect(await d.table(fn, claims)(withFile)).toMatchObject({ outcome: 0, ran: true })
-    expect(await d.table(fn, claims)(without)).toMatchObject({ outcome: 'wasi:trapped', ran: true })
-    // Beside a new claim it makes no dispute: the new one is taken
-    const honest = await d.table(fn)(without)
-    const both = [...claims, { ...await d.claim(honest.known.output, honest.known.reads), signerHex: '2'.repeat(64) }]
-    expect(await d.table(fn, both)(without)).toMatchObject({ outcome: 'wasi:trapped', ran: false })
-  })
-
-  it('a reducer is told what 0.3.5 told it of a refusal, so the state it makes keeps its digest', async () => {
-    const d = await device()
-    const fn = await d.describeProgram(CRASH_IF_MISSING)
-    expect((await d.table(fn)(await d.drive({}))).described).toEqual({ entries: {}, pure: false })
+    expect((await d.table(fn)(await d.drive({}))).described).toEqual({ entries: { '/ok': null }, pure: false })
   })
 })

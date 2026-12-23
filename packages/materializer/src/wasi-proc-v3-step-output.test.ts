@@ -1,6 +1,5 @@
-// A resident process goes on past the output limit. Its output holds all it ever printed, so up to
-// 0.3.5 any process stopped its domain once that was too much (a notebook cell with a plot at once,
-// a server after a while): now the text in the output is the last part, the step's bytes are a blob.
+// A resident process goes on past the output limit (a notebook cell with a plot at once, a server
+// after a while): the text in its output is then the last part, and the step's bytes are a blob.
 import { expect, it } from 'vitest'
 import { sha256Sync, bytesToHex, utf8, decodeUtf8, base64ToBytes } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -87,7 +86,7 @@ it('a process that prints more in all than an output holds goes on, and each ste
   expect(all.length).toBeGreaterThan(65_544)
 })
 
-it('what 0.3.5 is given to resume such a process from is still too much for its output', async () => {
+it('a checkpoint keeps as much of a stream as an output holds, from a whole character on', async () => {
   const d = await device()
   const step = await cat(d)
   await step()
@@ -97,7 +96,8 @@ it('what 0.3.5 is given to resume such a process from is still too much for its 
   const checkpoint = JSON.parse(decodeUtf8((await d.cas.get(parseCasRef(out!.checkpointRoot!), 'public'))!.bytes)) as { wasiStateRoot: string }
   const state = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(checkpoint.wasiStateRoot), 'public', { canonical: true, maxBytes: 1 << 20 }))!)) as { stdoutBase64: string; stdoutDropped: number }
   const kept = base64ToBytes(state.stdoutBase64)
-  expect(kept.byteLength).toBeGreaterThan(65_536)
+  expect(kept.byteLength).toBeGreaterThan(65_533)
+  expect(kept.byteLength).toBeLessThanOrEqual(65_536)
   expect(kept.byteLength + state.stdoutDropped).toBe(5 * 21_003 + 10)
   expect(decodeUtf8(kept).startsWith('\u20ac')).toBe(true)
 })

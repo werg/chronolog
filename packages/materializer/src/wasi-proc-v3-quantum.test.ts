@@ -107,7 +107,7 @@ it('restores a large open file from a linked checkpoint after the drive changes'
   const { checkpointRoot } = first.output as { checkpointRoot: string }
   const node = (await cas.get(checkpointRoot.slice('cas:sha256-'.length), 'public'))!
   const checkpoint = JSON.parse(decodeUtf8(node.bytes))
-  expect(checkpoint.format).toBe('chronolog-wasm-merkle-checkpoint/v2')
+  expect(checkpoint.format).toBe('chronolog-wasm-merkle-checkpoint/v1')
   expect(node.bytes.length).toBeLessThan(65_536)
   expect(node.links).toContain(checkpoint.wasiStateRoot.slice('cas:sha256-'.length))
   expect(await run(initial)).toEqual(first)

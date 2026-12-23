@@ -1426,25 +1426,13 @@ export interface WasiProcV3Observer {
 
 /**
  * What the attempt has read so far, its children included: found or missing drive entries,
- * directories, log queries and accounts. `pure` when that is nothing at all, so a set that is empty
- * and not `pure` never says what a run read (`namesNoReads`).
+ * directories, log queries and accounts. `pure` when that is nothing at all.
  */
 function readsSoFar(vfs: DemandVfs, shared: SharedProcState): WasiProcV3Reads {
   const snap = vfs.snapshotReads()
   const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && !shared.contentReads && shared.userReads.size === 0
   return { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
     ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }) }
-}
-
-/**
- * A read set that is empty and yet not `pure`: the run read something it does not name, or nobody
- * knows. Chronolog 0.3.5 and before recorded every one-shot refusal with it, whatever the run had
- * read, so a refusal with it holds for no other context.
- */
-export function namesNoReads(reads: JsonValue): boolean {
-  if (!isRecord(reads) || reads.pure === true || reads.drive !== undefined) return false
-  const empty = (v: unknown): boolean => v === undefined || (typeof v === 'object' && v !== null && Object.keys(v).length === 0)
-  return empty(reads.entries) && empty(reads.dirs) && empty(reads.log) && empty(reads.users)
 }
 
 /** The most a stored read set holds: what any device reads of one, in bytes and values. */
@@ -1460,7 +1448,7 @@ export type WasiProcV3DriveReads = Omit<WasiProcV3Reads, 'entries' | 'dirs'> & {
 /**
  * `reads` as they are stored: whole, else naming the drive (`WasiProcV3DriveReads`), else, where the
  * queries and accounts alone are too many, `{ pure: false }`, which holds nowhere else: the run has
- * its outcome, and runs again in another context. Chronolog 0.3.5 takes neither of the last two.
+ * its outcome, and runs again in another context.
  */
 export function storedWasiProcV3Reads(reads: JsonValue, context: JsonValue): JsonValue {
   const fits = (value: JsonValue): boolean => {
@@ -1471,11 +1459,6 @@ export function storedWasiProcV3Reads(reads: JsonValue, context: JsonValue): Jso
   const { entries: _entries, dirs: _dirs, ...rest } = reads
   const drive = { ...rest, drive: wasiDriveRoot(context), pure: false } as JsonValue
   return fits(drive) ? drive : { pure: false }
-}
-
-/** Whether a one-shot output is a refusal: the run has no result, only the code it ended with. */
-export function isWasiProcV3Refusal(output: JsonValue): boolean {
-  return isRecord(output) && typeof output.rejected === 'string'
 }
 
 export interface ExecuteWasiProcV3Options {
