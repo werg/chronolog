@@ -14,7 +14,7 @@ const withoutSigners = ({ down, answer }: { readonly down: number; readonly answ
 
 async function page() {
   const clock = { t: Date.now() }, now = () => clock.t
-  const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), now }), serve = createLogServiceHandler(host)
+  const host = openLogServiceHost({ origins: ['https://service.test'], identity: createLogIdentity(), store: new MemoryBytesStore(), now }), serve = createLogServiceHandler(host)
   const owner = createLogIdentity(), genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, initialGroups: [groupEpoch(GROUP, KEY)],
     domains: [{ domain: 'open', isDefaultDomain: true, topics: ['a'] }, { domain: 'team', topics: ['b'], privacy: { content: { group: GROUP } } }],

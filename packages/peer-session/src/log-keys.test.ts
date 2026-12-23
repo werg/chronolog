@@ -126,15 +126,15 @@ describe('a device that lacks a key', () => {
     expect(c.session.keys.get(member.id)).toEqual(member.publicKey)
     const [, ids] = asked.mock.calls.at(-1)!
     expect(ids).toEqual([member.id])
-    // Nobody makes it ask for, or keep, the key of somebody who isn't on the log
-    const calls = asked.mock.calls.length, nobody = createLogIdentity()
+    // The key of somebody who isn't on the log, such as a guest whose signal it heard, isn't stored
+    const nobody = createLogIdentity()
     await c.session.wantKeys([nobody.id])
     c.session.takeKeys([whole(nobody.publicKey)])
-    expect([asked.mock.calls.length, c.session.keys.get(nobody.id)]).toEqual([calls, null])
+    expect([c.session.keys.get(nobody.id), c.session.keys.stays(nobody.id), c.session.keys.stays(member.id)]).toEqual([nobody.publicKey, false, true])
     // It is there after a restart, with no service
     await c.close()
     const offline = await LogApplicationSession.open({ genesis, identity: late, store, syncIntervalMs: 0 })
     context.onTestFinished(() => offline.close())
-    expect(offline.session.keys.get(member.id)).toEqual(member.publicKey)
+    expect([member.id, nobody.id].map(id => offline.session.keys.get(id))).toEqual([member.publicKey, null])
   }, 60_000)
 })

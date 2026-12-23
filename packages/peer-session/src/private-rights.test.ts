@@ -410,8 +410,8 @@ describe('a way in asks for nothing the service has just said', () => {
     const p = await page({ grants: [] }), { host, calls } = counted(p), device = createLogIdentity()
     const entered = await new LogEntrance({ host, logId: p.logId, identity: device }).join(p.attest(device, 'acct:new'), seatSecretsIn(new MemoryBytesStore(), p.logId, device))
     expect(entered).toMatchObject({ genesis: null, standing: { reads: false, waits: true, removed: false } })
-    const { nowMs: _, removal: __, ...asked } = await p.host.standing(p.logId, signHostRequest({ action: 'standing', to: p.host.address, logId: p.logId, body: {}, issuedAtMs: Date.now(), signer: device }))
-    expect(entered.standing).toEqual(asked)
+    const { nowMs: _, removal: __, keys, ...asked } = await p.host.standing(p.logId, signHostRequest({ action: 'standing', to: p.host.address, logId: p.logId, body: {}, issuedAtMs: Date.now(), signer: device }))
+    expect([entered.standing, keys]).toEqual([asked, []])
     expect(calls).toEqual(['selfAdmit'])
   })
 

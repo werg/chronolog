@@ -2,7 +2,7 @@ import { KEY_SCHEME } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
-import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, verifyLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
 
 /**
@@ -92,11 +92,11 @@ describe('signal frames by key id', () => {
     r.stop()
   })
 
-  it('never trusts a resolver: a key that does not hash to the id is unknown, and a listed id signed by another key is forged', async () => {
+  it('a frame holds only with the key of the id it names', async () => {
     const author = createLogIdentity(), mallory = createLogIdentity()
     const id = author.id
     const frame = signLogSignalFrame(author.signingSeed, fields(author, 1, 'x'))
-    expect(() => decodeLogSignalFrame(frame.bytes, LOG_ID, () => mallory.publicKey)).toThrow(LogSignalAuthorUnknownError)
+    expect(() => verifyLogSignalFrame(frame.bytes, LOG_ID, () => mallory.publicKey)).toThrow('SIGNATURE')
     expect(() => decodeLogSignalFrame(frame.bytes, LOG_ID, () => null)).toThrow(LogSignalAuthorUnknownError)
     // Mallory signs a frame naming the author's id
     const forged = signLogSignalFrame(mallory.signingSeed, fields(author, 2, 'forged'))

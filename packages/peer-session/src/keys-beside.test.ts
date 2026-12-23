@@ -17,7 +17,7 @@ type Host = ReturnType<typeof openLogServiceHost>
 /** A log with a member, and devices that ask its service over the wire. `sealed`: its domain is private. */
 async function page(privately = false) {
   const clock = { t: Date.now() }, now = () => clock.t, store = new MemoryBytesStore(), identity = createLogIdentity()
-  const start = () => openLogServiceHost({ identity, store, now })
+  const start = () => openLogServiceHost({ origins: ['https://service.test'], identity, store, now })
   const at: { host: Host } = { host: start() }, owner = createLogIdentity(), member = createLogIdentity()
   const genesis = await createLog(at.host, {
     creator: owner, createdAtMs: clock.t, initialAuthority: admitAs(member.id, 'writer'), ...(privately ? { initialGroups: [groupEpoch(GROUP, KEY)] } : {}),
