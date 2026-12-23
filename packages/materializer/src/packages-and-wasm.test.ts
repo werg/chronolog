@@ -298,8 +298,8 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       const result = await sandbox.invoke({
         imports: { 'app/main': echo.ref }, builtins: {}, moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
         tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), operationId: 'run', authorTimestampMs: 1 },
-        state: null, payload: {}, topics, ...(named === undefined ? {} : { named }), cas, casPartition: 'public', readOnly: false, publicOnly: false,
-        executionState: null, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
+        state: null, payload: {}, topics, ...(named === undefined ? {} : { named }), cas, casPartition: 'public', readOnly: false,
+        maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
       })
       return result.ok ? (result.value as { state: { topics: unknown } }).state.topics : result
     }

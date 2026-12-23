@@ -22,7 +22,8 @@
  * ## New state keys
  * A member without a new group key signs no batch that names it, and the others signed it already: with
  * too few of either, the height would settle nothing. So every Raft message says which new keys its
- * sender holds, and a leader names one only once a majority does.
+ * sender holds, and a leader names one only once a majority does. A leader that lacks such a key can
+ * never name it, so it doesn't ask for the next height, and stands back in the election.
  *
  * ## Loss
  * Raft repeats its own messages. Signed commits are asked for again (`want`). Raft messages are not
@@ -244,7 +245,9 @@ export class CrashCommittee {
   async #look(): Promise<void> {
     const chain = this.#host.chain(), height = chain.height + 1
     if (this.#deciding !== null && this.#deciding.height !== height) {
-      this.#leads = this.#deciding.leader
+      // The others said which keys were new before that one
+      if (chain.stateKey !== this.#deciding.chain.stateKey) this.#keysOf.clear()
+      this.#leads = this.#deciding.leader && !this.#lacksKey()
       this.#leave()
     }
     this.#behind = height < this.#floor
@@ -354,8 +357,16 @@ export class CrashCommittee {
   }
 
   #proposal(d: Deciding) {
+    return this.#host.propose(d.chain, key => this.#hold(key) >= this.#quorum)
+  }
+  /** How many members hold a new state key, as far as they said. */
+  #hold(key: number): number {
+    return [this.#host.stateKeys?.() ?? [], ...this.#keysOf.values()].filter(keys => keys.includes(key)).length
+  }
+  /** Whether a majority holds a new state key that this member lacks. */
+  #lacksKey(): boolean {
     const own = this.#host.stateKeys?.() ?? []
-    return this.#host.propose(d.chain, key => (own.includes(key) ? 1 : 0) + [...this.#keysOf.values()].filter(keys => keys.includes(key)).length >= this.#quorum)
+    return [...this.#keysOf.values()].some(keys => keys.some(key => !own.includes(key) && this.#hold(key) >= this.#quorum))
   }
 
   #verdict(d: Deciding, batch: SequenceBatch) { return batchVerdict(this.#options, this.#clock.now(), d.chain, batch, { mismatch: m => { this.#mismatch = m } }) }
@@ -381,8 +392,9 @@ export class CrashCommittee {
     if (d.led > d.patience + YIELD_TICKS) { d.led = 0; d.patience *= 2 }
     return false
   }
-  /** Another for each member and term, so that a split vote is not repeated. */
+  /** Another for each member and term, so that a split vote is not repeated. The longest for one that lacks a key: one that holds it leads then, if there is one. */
   #electionTicks(d: Deciding): number {
+    if (this.#lacksKey()) return 2 * ELECTION_TICKS - 1
     return ELECTION_TICKS + sha256Sync(new ByteWriter().id(this.#committee).u64(d.height).u32(this.#self).u64(d.term).done())[0]! % ELECTION_TICKS
   }
 

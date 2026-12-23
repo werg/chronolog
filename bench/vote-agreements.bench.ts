@@ -6,7 +6,7 @@
  * signed and checked for real, and timed by itself.
  */
 import { readFile } from 'node:fs/promises'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { authorId, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
@@ -22,7 +22,7 @@ const idOf = (...at: (string | number)[]) => new Uint8Array(Buffer.from(at.join(
 
 const engine = await createWasiProtocolEngine({ bytes: await readFile(new URL('../packages/materializer/wasm/engine.wasm', import.meta.url)), manifest: PROTOCOL_ENGINE_MANIFESTS.bft })
 const ids = Array.from({ length: n }, (_, i) => { const id = new Uint8Array(32); new DataView(id.buffer).setUint32(0, i + 1); return id })
-const questions = Array.from({ length: count }, (_, i): VoteQuestion => ({ under: null, topic: `account/${i}`, after: HISTORY_START, from: FROM }))
+const questions = Array.from({ length: count }, (_, i): VoteQuestion => ({ under: NO_STEP, topic: `account/${i}`, after: HISTORY_START, from: FROM }))
 const voters = { from: FROM, signers: ids.map(bytesToHex) }
 const first = new Map(questions.map(q => [q, firstToPropose(DOMAIN, q, voters, 0)]))
 const answer = new Uint8Array(32).fill(0xab), named = Array.from({ length: Math.min(1_024, Math.ceil(n * 2 / 3)) }, (_, i) => idOf('first', String(i).padStart(4, '0')))
@@ -32,7 +32,7 @@ const journal = await ProtocolStepJournal.open({ store, logId: 'aa'.repeat(32), 
 // A try without an answer ends by its timers: they fire when nothing else is to do
 const timers = new Set<() => void>()
 const driver = new VoteAgreements({
-  domain: DOMAIN, self: ids[SELF]!, voters, under: null, journal, engine: () => Promise.resolve(engine),
+  domain: DOMAIN, self: ids[SELF]!, voters, under: NO_STEP, journal, engine: () => Promise.resolve(engine),
   clock: { now: () => 0, after: (_, run) => { timers.add(run); return () => { timers.delete(run) } } },
   host: {
     votes: () => log.filter(v => v.by === ids[SELF]),

@@ -120,7 +120,7 @@ describe('checkpoints from peers', () => {
     // content, one entry of the state changed
     const parts: Uint8Array[] = []
     for (const ref of real.checkpoint.bundle!.refs) parts.push((await owner.content.get(ref as BlobReference))!)
-    const signed = decodeCheckpointBundle(concatBytes(...parts)), entries = (await rowsIn(signed)).topics.get('feed')
+    const signed = decodeCheckpointBundle(concatBytes(...parts)), entries = (await rowsIn(signed)).states.get('feed')
     expect(JSON.stringify(entries)).toContain('"one 3"')
     const forged = encodeCheckpointBundle(await lyingAbout(signed, 'feed', JSON.parse(JSON.stringify(entries).replace('"one 3"', '"one X"'))))
     const ref = await owner.content.put(forged, { visibility: 'public', mediaType: 'application/vnd.chronolog.checkpoint+cbor' })

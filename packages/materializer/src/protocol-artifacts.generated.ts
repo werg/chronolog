@@ -7,7 +7,7 @@ export const PROTOCOL_ENGINE_MANIFESTS = {
     "core": "raft-rs@0.7.0",
     "wire": "chronolog-consensus-step/v1",
     "artifacts": {
-      "wasm32-wasip1-step": "35fff9eebb56e4ba34c7b3c159c21dcc856436e5dbc8975dfd6b991848995da3"
+      "wasm32-wasip1-step": "29d9ea0c348a55af0057469225009dae66d423e213a1c816f8536e64a12aa2ac"
     }
   },
   "bft": {
@@ -16,7 +16,7 @@ export const PROTOCOL_ENGINE_MANIFESTS = {
     "core": "malachite-driver@0.9.0",
     "wire": "chronolog-consensus-step/v1",
     "artifacts": {
-      "wasm32-wasip1-step": "35fff9eebb56e4ba34c7b3c159c21dcc856436e5dbc8975dfd6b991848995da3"
+      "wasm32-wasip1-step": "29d9ea0c348a55af0057469225009dae66d423e213a1c816f8536e64a12aa2ac"
     }
   }
 } as const satisfies Readonly<Record<'raft' | 'bft', ProtocolEngineManifest>>

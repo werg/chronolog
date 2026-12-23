@@ -26,7 +26,7 @@ const SLACK = 1_000
 
 /** Those of `topics` whose state is in memory. */
 const loadedOf = (app: LogApplicationSession, topics: readonly string[]): string[] => {
-  const held = app.session.getEngine('app').rows().topics
+  const held = app.session.getEngine('app').rows().states
   return topics.filter(topic => { const value = held.raw(topic); return !(value instanceof TopicPage) || value.resident })
 }
 

@@ -42,7 +42,7 @@ class Log {
   time = T0
 
   constructor() {
-    this.act(owner, [{ relation: 'bind', topic: 'ledger', domain: LEDGER, ...program(PROGRAM) }])
+    this.act(owner, [{ relation: 'bind', topics: ['ledger'], domain: LEDGER, ...program(PROGRAM) }])
     this.act(owner, [...admitAs(second.publicKeyHex, null, 'ben'), { relation: 'grant', subject: 'acct:ben', role: 'owner', target: PAGE }])
     this.act(owner, admitAs(writer.publicKeyHex, 'writer'))
   }
@@ -119,8 +119,8 @@ const share: Act = async log => {
 
 /** For every relation what waits and what holds at once. One without a case does not compile. */
 const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; readonly atOnce?: Case } } = {
-  bind: { waits: by(owner, { relation: 'bind', topic: 'points', domain: LEDGER, ...program(PROGRAM) }) },
-  rebind: { waits: log => by(owner, { relation: 'rebind', topic: 'ledger', ...program(PROGRAM), config: { fee: 1 }, from: { programHash: log.regs.bindings.get('ledger')!.programHash, revision: 0 } })(log) },
+  bind: { waits: by(owner, { relation: 'bind', topics: ['points'], domain: LEDGER, ...program(PROGRAM) }) },
+  rebind: { waits: log => by(owner, { relation: 'rebind', topics: ['ledger'], ...program(PROGRAM), config: { fee: 1 }, from: { programHash: log.regs.bindings.get('ledger')!.programHash, revision: 0 } })(log) },
   registry_entry: {
     waits: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'quickjs', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),
     atOnce: by(owner, { relation: 'registry_entry', registry: 'interpreter', name: 'other-js', ref: OTHER, profile: REDUCER_SANDBOX_PROFILE }),

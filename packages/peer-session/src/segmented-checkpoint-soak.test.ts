@@ -145,7 +145,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
 
     // Of the 9 topics nobody looks at the latecomer has those that came along with the checkpoint, and loaded none
     const loaded = (): string[] => {
-      const held = latecomer.session.getEngine('app').rows().topics
+      const held = latecomer.session.getEngine('app').rows().states
       return coldTopics.filter(topic => { const value = held.raw(topic); return !(value instanceof TopicPage) || value.resident })
     }
     const along = loaded(), one = coldTopics.find(topic => !along.includes(topic))!, asked = fetchedHashes.size

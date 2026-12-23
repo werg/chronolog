@@ -5,6 +5,7 @@
  * then nothing final lies behind it, or it cannot reach the outcome of an entry at all. `domainRules` is everything of the authority that
  * can: an act that changes it waits, and `CHANGES` says for every relation which of the two it is, and why.
  */
+import { templateOf } from '@chronolog/canonical'
 import { keyringSubject, PAGE, SIGNED_IN, type SignerList } from '@chronolog/authority'
 import { AUTHORITY_DOMAIN, delegatedGrants, type AuthorityAssertion, type AuthorityRegisters, type BindRegister } from './datalog-authority.js'
 import type { RegistrySegment } from './program-registry.js'
@@ -143,6 +144,9 @@ function sayOf(regs: AuthorityRegisters, role: string): readonly string[] {
   return SAY.filter(cap => caps.includes(cap))
 }
 
+/** Whether one of a domain's bindings stands for `topic`: by its name, or by one like `account/*`. */
+const names = (bound: ReadonlySet<string>, topic: string): boolean => bound.has(topic) || bound.has(templateOf(topic) ?? topic)
+
 /** Who has a say on `domain`: groups taken apart, each with the time after which it ends. */
 function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlySet<string>): Governor[] {
   const out = new Map<string, Governor>()
@@ -155,7 +159,7 @@ function governorsOf(regs: AuthorityRegisters, domain: string, topics: ReadonlyS
     for (const m of regs.groupMembers.values()) if (m.group === subject) take(m.member, role, target, least(untilMs, m.untilMs), new Set([...seen, subject]))
   }
   for (const g of regs.grants.values()) {
-    const reaches = g.target === 'page' || g.target === `domain:${domain}` || (g.target.startsWith('topic:') && topics.has(g.target.slice(6)))
+    const reaches = g.target === 'page' || g.target === `domain:${domain}` || (g.target.startsWith('topic:') && names(topics, g.target.slice(6)))
     if (reaches && sayOf(regs, g.role).length > 0) take(g.subject, g.role, g.target, g.untilMs, new Set())
   }
   // Whoever approves a proposal has a say through that alone
@@ -174,11 +178,11 @@ const hasSay = (governors: readonly Governor[], account: string): boolean =>
   governors.some(g => g.subject === `acct:${account}` || (g.subject === SIGNED_IN && g.except?.includes(`acct:${account}`) !== true))
 
 export function domainRules(regs: AuthorityRegisters, domain: string): DomainRules {
-  const programs = [...regs.bindings.values()].filter(b => b.domain === domain).sort((a, b) => (a.topic < b.topic ? -1 : 1))
-  const topics = new Set(programs.map(b => b.topic))
+  const programs = [...regs.bindings.values()].filter(b => b.domain === domain).sort((a, b) => (a.topics[0]! < b.topics[0]! ? -1 : 1))
+  const topics = new Set(programs.flatMap(b => b.topics))
   const uses = regs.domainUses.get(domain)?.at(-1)?.uses ?? []
   const governors = governorsOf(regs, domain, topics)
-  const cutHere = (target: string) => target === `domain:${domain}` || (target.startsWith('topic:') && topics.has(target.slice(6)))
+  const cutHere = (target: string) => target === `domain:${domain}` || (target.startsWith('topic:') && names(topics, target.slice(6)))
   const roles = new Set(governors.map(g => g.role))
   const isBanned = (subject: string): boolean =>
     subject.startsWith('acct:') ? regs.banned.has(`account:${subject.slice(5)}`) : regs.banned.has(regs.devices.get(subject) ?? '')

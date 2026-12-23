@@ -31,7 +31,7 @@ import {
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
-import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, registerTopicMirror, SovereignFuelMeter, TopicPage, type ComputePriority } from '@chronolog/kernel'
+import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, residentValue, SharedMap, SovereignFuelMeter, TopicPage, topicView, type ComputePriority } from '@chronolog/kernel'
 import { computeCasHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -188,13 +188,9 @@ interface FoldCase {
 }
 
 /** The topics a case may read, as a fold hands them over: a page is asked for its state only when read. */
-function readable(c: Pick<FoldCase, 'topics' | 'paged'>): Record<string, JsonValue> {
-  const topics: Record<string, JsonValue> = { ...c.topics as Record<string, JsonValue> }
-  for (const [name, page] of Object.entries(c.paged?.() ?? {})) {
-    Object.defineProperty(topics, name, { enumerable: true, get: () => page.read() as JsonValue })
-    registerTopicMirror(topics, name, page)
-  }
-  return topics
+function readable({ topics, paged }: Pick<FoldCase, 'topics' | 'paged'>): Record<string, JsonValue> {
+  const held = new SharedMap<unknown>(Object.entries({ ...topics as Record<string, JsonValue>, ...paged?.() }))
+  return topicView({ has: name => held.has(name), get size() { return held.size }, names: () => [...held.keys()], raw: name => held.get(name) }, residentValue) as Record<string, JsonValue>
 }
 
 /** A topic state that is loaded when it is first read. */

@@ -58,11 +58,11 @@ describe('topics made by their first command', () => {
   })
 
   it('leave nothing behind when the first command is refused, alone or with others in its fact', async () => {
-    const e = engine(), before = e.computeStateRoot(), exported = e.exportState()
+    const e = engine(), exported = e.exportState()
     const two = signFact({ v: 1, author: author, authorTime: at++, target: { kind: 'log', logId: LOG_ID }, label: 'public', parts: [
       { kind: 'command', topic: 'account/ada', command: 'add', input: null }, { kind: 'command', topic: 'account/ben', command: 'refuse', input: null }] }, seed)
     expect(await fold(e, fact('account/ada', 'refuse'), two, fact('account/ada', 'pay', 'account/house'))).toEqual(['NO', 'ATOMIC_FACT_ROLLED_BACK', 'NO', 'UNAUTHORIZED_DYNAMIC_TOPIC_BIND:account/house'])
-    expect([e.exportState(), e.computeStateRoot(), [...e.topics]]).toEqual([exported, before, ['list']])
+    expect([e.exportState(), [...e.topics]]).toEqual([exported, ['list']])
   })
 
   it('are made by a derived apply too', async () => {

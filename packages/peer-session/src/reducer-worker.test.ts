@@ -48,7 +48,7 @@ it('sends a worker the topics a call reads, however many there are', async () =>
       const reply = await sandbox.invoke({
         imports: { 'app/reads': ref }, builtins: {}, moduleSpecifier: 'app/reads', exportName: 'default',
         method: 'query', logId: 'aa'.repeat(32), state: { n: -1 }, payload: names, topics: topics as never,
-        cas, casPartition: 'public', readOnly: true, publicOnly: false, executionState: null,
+        cas, casPartition: 'public', readOnly: true,
         maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
       })
       return { value: reply.ok ? reply.value : reply, taken: [...taken].sort(), noted: [...noted].sort() }

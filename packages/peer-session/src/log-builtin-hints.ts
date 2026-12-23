@@ -232,7 +232,7 @@ export class LogBuiltinHints {
       if (this.#scanned.has(b.programHash)) continue
       // In focused topic-affinity mode, skip declaring/prefetching heavy builtins (e.g. SQLite-CAS
       // or machine emulators) for unfocused topics until the user expresses interest in them.
-      if (this.#o.session.interests?.mode === 'focused' && !b.topics.some(t => this.#o.session.interests!.isInterested(t))) continue
+      if (this.#o.session.interests?.mode === 'focused' && !b.topics.some(t => this.#o.session.interests.isInterested(t))) continue
       // The checkpoint being installed carries this program: read it from there once it binds
       if (this.#o.session.bindingsAwaitCheckpoint(b.domain)) continue
       const descriptors = bindingDerivations(b)

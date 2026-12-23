@@ -51,7 +51,7 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { assertKnownOptions, bytesToHex, equalBytes, hexToBytes, isTemplate, optionKeys, templateOf, perfCount, perfTimeAsync, sha256Sync, sameStep, type StepName } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, equalBytes, hexToBytes, optionKeys, templateOf, perfCount, perfTimeAsync, sha256Sync, sameStep, type StepName } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment, hostFaultIn, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'

@@ -4,9 +4,9 @@
  */
 import {
   areSignerChanges, askSigners, firstSigners, isSignerKey, MAX_SIGNERS, NO_END, saySigners, signerList, signersProblem, USUAL_LIST, USUAL_WAIT_MS,
-  type Helpers, type KeyKind, type ProofKind, type SignerChange, type SignerList, type Signers, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord, type StepName,
+  type Helpers, type KeyKind, type ProofKind, type SignerChange, type SignerList, type Signers, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord,
 } from '@chronolog/authority'
-import { bytesToHex, principalIdOfKeyHex } from '@chronolog/canonical'
+import { bytesToHex, principalIdOfKeyHex, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { VerifierBinding } from './log-session-types.js'

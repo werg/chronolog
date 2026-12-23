@@ -61,6 +61,8 @@ export interface Member<D extends Driver> {
   number: string | null
   /** The application's state at a height, where the policy asks for it; null while this member does not know it. */
   appState: (height: number) => string | null
+  /** New keys for the state that this member holds. */
+  stateKeys: readonly number[]
   /** How far this member's clock is from the network's. */
   skew: number
   /** How far ahead of its clock this member dates its batches: a lie, which its own driver lets pass. */
@@ -90,7 +92,7 @@ export class Network<D extends Driver> {
     const policyKeys: SettlementKey[] = weights.map((weight, i) => weight === 1 ? keys[i]!.key : { key: keys[i]!.key, weight })
     this.policy = kind.policy(policyKeys, { intervalMs: 0, ...options })
     this.members = weights.map((_, index) => ({
-      index, store: new MemoryBytesStore(), chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, number: null, appState: stateAt, skew: 0, ahead: 0,
+      index, store: new MemoryBytesStore(), chain: sequenceGenesis(LOG, DOMAIN), settled: [], certificates: [], facts: new Set(), equivocations: [], driver: null, number: null, appState: stateAt, stateKeys: [], skew: 0, ahead: 0,
     }))
   }
   get committee() { return sequenceCommitteeId(LOG, DOMAIN, this.policy, NO_STEP, 0) }
@@ -101,15 +103,16 @@ export class Network<D extends Driver> {
       ...(options.create === true ? { create: true as const } : {}),
       host: {
         chain: () => m.chain,
-        propose: chain => {
+        stateKeys: () => m.stateKeys.filter(key => key > m.chain.stateKey),
+        propose: (chain, agreed = () => true) => {
           const root = this.policy.stateBefore === undefined ? undefined : m.appState(chain.height)
           const open = [...m.facts].filter(id => !m.settled.some(b => b.ids.includes(id))).sort()
           const atMs = Math.max(chain.atMs + 1, this.clock.now() + m.skew + m.ahead)
           if (open.length === 0) return null
-          return root === null ? 'app-state' : batchOver(chain, { atMs, ids: open, ...(root === undefined ? {} : { stateBefore: stateNamed(root, this.policy.stateBefore) }) })
+          return root === null ? 'app-state' : batchOver(chain, { atMs, ids: open, ...(root === undefined ? {} : { stateBefore: { ...stateNamed(root, this.policy.stateBefore), key: Math.max(chain.stateKey, ...m.stateKeys.filter(agreed)) } }) })
         },
         appState: chain => m.appState(chain.height),
-        validate: (batch): BatchVerdict => batch.ids.every(id => m.facts.has(id)) ? 'valid' : 'wait',
+        validate: (batch, chain): BatchVerdict => batch.ids.every(id => m.facts.has(id)) && ((batch.stateBefore?.key ?? 0) <= chain.stateKey || m.stateKeys.includes(batch.stateBefore!.key)) ? 'valid' : 'wait',
         decided: c => { this.settle(m, c); for (const other of this.members) if (other !== m && !this.cut(index, other.index)) this.settle(other, c) },
         send: (frame, to) => {
           this.sent.push({ from: index, frame })

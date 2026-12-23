@@ -74,7 +74,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
     expect(reader.derivationEvidence).toMatchObject([{ kind: 'overturn' }])
     if (gate === 'checkpoint') {
       const cp = await reader.exportCheckpoint('d')
-      expect((await rowsIn(cp!)).topics.get('calc')).toEqual([1, 2])
+      expect((await rowsIn(cp!)).states.get('calc')).toEqual([1, 2])
     }
     expect(await read()).toMatchObject({ kind: 'final', value: [1, 2] })
     expect(attempts).toBe(3)
