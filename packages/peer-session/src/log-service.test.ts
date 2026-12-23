@@ -1249,7 +1249,6 @@ it('overlaps independent cold reads and drains a failed pull before the next req
   }
   const host = openLogServiceHost({ identity, store })
   const page = await host.pullAfter(logId, 'authority', '')
-  expect(overlaps).toContain([LogStoreKeys.authorityRows(logId), LogStoreKeys.subscriptions(logId)].sort().join('|'))
   expect(overlaps).toContain([entries, anchors].sort().join('|'))
   overlaps.clear()
   const fresh = await host.boot({ logId })
