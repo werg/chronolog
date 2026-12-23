@@ -158,8 +158,12 @@ export function computeGenesisLogId(genesis: Omit<DomainLogGenesis, 'logId'> | D
   return genesisLogId(genesis as unknown as { readonly [field: string]: unknown })
 }
 
+const AUTHORITY_GENESES = new WeakMap<DomainLogGenesis, AuthorityGenesis>()
+
+/** What the authority reads of a genesis: one object for each, since what the rules make of it is kept with that. */
 export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis {
-  return {
+  let own = AUTHORITY_GENESES.get(genesis)
+  if (own === undefined) AUTHORITY_GENESES.set(genesis, own = {
     logId: genesis.logId,
     creatorPublicKeyHex: genesis.creatorPublicKeyHex,
     ...(genesis.creatorAccountId !== undefined ? { creatorAccountId: genesis.creatorAccountId } : {}),
@@ -170,7 +174,8 @@ export function authorityGenesisOf(genesis: DomainLogGenesis): AuthorityGenesis 
     trustedIssuers: genesis.trustedIssuers,
     maxAttestationSkewMs: genesis.maxAttestationSkewMs,
     domains: [authorityRecordOf(genesis), ...genesis.domains],
-  }
+  })
+  return own
 }
 
 /** The authority domain's record: public, in authored order, final under the genesis's `authorityFinality`. */

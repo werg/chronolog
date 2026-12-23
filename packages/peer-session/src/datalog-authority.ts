@@ -3309,8 +3309,8 @@ export function inviteAccountDigest(logId: string, accountId: string): string {
   return bytesToHex(sha256Sync(utf8(`chronolog/invite-account/v1\u0000${logId}\u0000${accountId}`)))
 }
 
-/** Seats, cohorts and audiences that a genesis starts with. */
 const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { passkey: false, code: false, half: false } }, former: [], devices: {}, proofs: {}, helpers: null, by: null, waitMs: 0 }
+/** Seats, cohorts and audiences that a genesis starts with. */
 const FIRST_SEATS = new WeakMap<AuthorityGenesis, Pick<AuthorityRegistersRecord, 'seats' | 'cohorts' | 'audiences'>>()
 
 export class AuthorityRegisters {
