@@ -198,9 +198,15 @@ export class LogAuthorityView {
     return this.#base === null || authorityRegistersDigest(foldLogAuthority(this.#genesis, facts).registers) === authorityRegistersDigest(this.#base.registers)
   }
 
-  /** The digest of every fact folded through `throughMs`, those the base stands for included (`LogCheckpointHeader.authority.history`). */
+  /**
+   * The digest of every fact that counts through `throughMs`: without the ones refused as late, those
+   * the base stands for included (`LogCheckpointHeader.authority.history`). Before the base's cut it
+   * needs the history; without it, it is the base's own.
+   */
   historyThrough(throughMs: number): string {
-    return historyDigest(this.#base?.history ?? NO_HISTORY, [...this.#facts].filter(([id, f]) => (f.authorTime ?? 0) <= throughMs && !this.#excluded.has(id)))
+    const base = this.#base, through = (facts: ReadonlyMap<string, SignedFact>) => [...facts].filter(([, f]) => (f.authorTime ?? 0) <= throughMs)
+    if (base !== null && this.#pastSnapshots !== null && throughMs < base.throughMs) return historyDigest(NO_HISTORY, through(this.#past))
+    return historyDigest(base?.history ?? NO_HISTORY, through(this.#facts).filter(([id, f]) => !this.#excluded.has(id) && (base === null || (f.authorTime ?? 0) > base.throughMs)))
   }
 
   /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */

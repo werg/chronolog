@@ -6,7 +6,7 @@
  */
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
-import { describe, expect, it, onTestFinished } from 'vitest'
+import { describe, expect, it, onTestFinished, vi } from 'vitest'
 import { AUTHORITY_DOMAIN, createAuthorityFact, type AuthorityAssertion } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -29,8 +29,8 @@ async function page() {
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(COUNTER), [], 'public')}`
   for (const [domain, topic] of [['app', 'counter'], ['quiet', 'quiet']] as const) expect((await setup.bindTopic({ domain, topic, module, initialState: { n: 0 } })).ok).toBe(true)
   await setup.close()
-  const open = async (identity: LogPrincipalIdentity = createLogIdentity(), checkpoints: Checkpoints = { publishEvery: 0 }, store = new MemoryBytesStore(), on: LogService = host) => {
-    const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs: 0, now, checkpoints })
+  const open = async (identity: LogPrincipalIdentity = createLogIdentity(), checkpoints: Checkpoints = { publishEvery: 0 }, store = new MemoryBytesStore(), on: LogService = host, sandbox?: QuickJsSandbox) => {
+    const app = await LogApplicationSession.open({ genesis, identity, host: on, store, syncIntervalMs: 0, now, checkpoints, ...(sandbox && { sandbox }) })
     onTestFinished(() => app.close())
     await app.caughtUp()
     return app
@@ -60,6 +60,26 @@ async function page() {
     }
   }
   return { host, owner, writer, admin, genesis, clock, now, open, settle, publish, count, cutOf, consistent }
+}
+
+/** `target` with some of its methods replaced. */
+const bound = <T extends object>(target: T, methods: Partial<T>): T => new Proxy(target, { get(_, key) {
+  const value = Reflect.get(key in methods ? methods : target, key) as unknown
+  return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+} })
+
+/** A sandbox whose calls wait while `hold` has them wait. */
+function slowSandbox() {
+  let gate: Promise<void> | null = null, waiting = 0, go = () => {}
+  const quick = new QuickJsSandbox()
+  const sandbox = bound(quick, { invoke: async (...args: Parameters<QuickJsSandbox['invoke']>) => {
+    if (gate !== null) { waiting++; await gate }
+    return quick.invoke(...args)
+  } })
+  return {
+    sandbox, hold: () => { gate = new Promise(resolve => { go = () => { gate = null; resolve() } }) }, go: () => { go() },
+    held: () => vi.waitFor(() => { expect(waiting).toBeGreaterThan(0) }, 10_000),
+  }
 }
 
 /** One write under a checkpoint of the app (or none), three more, a change of the authority (or none), then the authority's checkpoint past all of it. */
@@ -323,6 +343,43 @@ describe('a change of rights the log refused as late', () => {
       expect(reader.session.authorityCheckpointWarnings, `silent ${silent}`).toHaveLength(1)
       expect(reader.session.authority!.latest().registers.displayNames.size).toBe(0)
     }
+  }, 60_000)
+
+  it('keeps nothing of a fold going on under a forged authority checkpoint when that is dropped', async () => {
+    const p = await page(), app = await p.open(p.owner)
+    await app.admitMember({ principalHex: p.writer.publicKeyHex, role: 'writer' })
+    const member = await p.open(p.writer)
+    await member.write('counter', 'inc', {})
+    await p.settle(app, member)
+    // Without the writer: what it writes from here on folds to nothing under it
+    const { header } = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, authority = header.authority!
+    const forged = { ...header, authority: { ...authority, registers: { ...authority.registers, revoked: new Set([p.writer.publicKeyHex]) } } }
+    await p.publish(app, { header: forged, stateRoot: checkpointStateRoot(forged), nodes: [], externalPublicRoots: [] })
+    expect(await app.publishCheckpoint('app')).toHaveLength(1)
+    await app.write('counter', 'inc', {})
+    await app.caughtUp()
+    let refuse = true
+    const slow = slowSandbox(), partial = bound(p.host, { pullAfter: async (...args: Parameters<LogService['pullAfter']>) => {
+      if (refuse && args[1] === AUTHORITY_DOMAIN && args[2] === '') throw new Error('UNAVAILABLE')
+      return p.host.pullAfter(...args)
+    } })
+    const reader = await p.open(undefined, { publishEvery: 0 }, undefined, partial, slow.sandbox)
+    expect(await p.count(reader)).toBe(2)
+    await member.write('counter', 'inc', {})
+    await app.write('counter', 'inc', {})
+    await member.caughtUp(); await app.caughtUp()
+    slow.hold()
+    const taken = reader.sync()
+    await slow.held()
+    refuse = false
+    const checked = reader.session.authorityCheckpointChecked()
+    await vi.waitFor(() => { expect(reader.session.authorityCheckpointWarnings).toHaveLength(1) }, 10_000)
+    slow.go()
+    await Promise.all([taken, checked])
+    await reader.caughtUp()
+    const whole = await p.open(undefined, { trust: 'none' })
+    expect([await p.count(reader), await p.count(whole)]).toEqual([4, 4])
+    expect(reader.session.getEngine('app').computeStateRoot()).toBe(whole.session.getEngine('app').computeStateRoot())
   }, 60_000)
 
   for (let seed = 1; seed <= 12; seed++) it(`random changes, writes and checkpoints, some late (${seed}): a new device is as one that replays`, async () => {

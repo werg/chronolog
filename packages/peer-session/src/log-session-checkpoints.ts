@@ -66,7 +66,7 @@ export interface LogSessionCheckpointsAccess {
   onSequenceLane(domain: string): boolean
   /** Keep a checked checkpoint as a starting point for reads of the past. */
   keepPastCheckpoint(base: LogCheckpointBase): void
-  /** Drop the live fold of `domain` and the copies reads of the past kept of it. */
+  /** Drop the folds of `domain`, one going on included (a device writes while it installs), and the copies reads of the past kept of it. */
   forgetFolds(domain: string): void
   /** Check an installed authority base against the authority history, in the background (`LogSession`). */
   checkAuthorityBase(): void

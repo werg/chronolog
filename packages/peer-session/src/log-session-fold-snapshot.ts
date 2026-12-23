@@ -1,5 +1,5 @@
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor, type CommandOutcomeRecord, type DomainFoldState, type SignedFact } from '@chronolog/kernel'
+import { encodeKernelCbor, type CommandOutcomeRecord, type DomainFoldState } from '@chronolog/kernel'
 import { compareAuthored } from './log-entries.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 
@@ -69,10 +69,8 @@ export interface KeptFactSteps {
 
 /** What the fold of a list of facts depends on besides the facts: the authority up to the last one. */
 export interface FoldAuthority {
-  /** Authority facts by id (the session's authority view). */
-  readonly facts: ReadonlyMap<string, SignedFact>
-  /** The state root of the checkpoint the authority started from, which stands for the history before those facts; null: they are all of it. */
-  readonly base: string | null
+  /** The digest of the authority facts that count through a time, those a checkpoint stands for included. */
+  historyThrough(ms: number): string
   /** The latest withdrawals: a withdrawn fact never happened, wherever it stands. */
   readonly withdrawn: ReadonlySet<string>
 }
@@ -109,19 +107,16 @@ export function positioned<R extends FoldItem>(rows: readonly R[], from = Number
 }
 
 /**
- * The digest of what a fold of `items` (in order) used: their ids, the authority facts dated up to
- * the last of them and the authority checkpoint before those, the latest withdrawals and the base it started from. `split` is how many of
- * the items were folded as settled.
+ * The digest of what a fold of `items` (in order) used: their ids, the authority facts that count
+ * dated up to the last of them, the latest withdrawals and the base it started from. `split` is how
+ * many of the items were folded as settled.
  */
 export function foldDigest(logId: string, domain: string, base: LogCheckpointBase | undefined, items: readonly FoldItem[], split: number, authority: FoldAuthority): string {
   const cut = items.length === 0 ? -1 : positionOf(items[items.length - 1]!)
-  const authorityIds: string[] = []
-  for (const [id, fact] of authority.facts) if ((fact.authorTime ?? 0) <= cut) authorityIds.push(id)
-  authorityIds.sort()
   return bytesToHex(sha256Sync(encodeKernelCbor([
     LOG_FOLD_SNAPSHOT_FORMAT, logId, domain,
     base === undefined ? null : [base.throughMs, base.stateRoot],
-    split, items.map(i => i.id), authority.base, authorityIds, [...authority.withdrawn].sort(),
+    split, items.map(i => i.id), authority.historyThrough(cut), [...authority.withdrawn].sort(),
   ])))
 }
 
