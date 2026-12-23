@@ -20,6 +20,8 @@ A frame saves only locals that are read again. All depths are counted in the pro
 
 **Metering comes last.** What moves frames is code of the module and is paid for like the rest. So the fuel a program uses depends on this compiler's version, which is part of the build.
 
+**What others send goes only into a metered build.** Without the engine's stack as a limit, an input decides how long a program runs and how much memory it fills. `instrumentWasmModule` with a limit on fuel and `memoryMaxBytes` bounds both, and the status alone is the verdict: a run may still end after it has printed something.
+
 ## What it promises
 
 A run of the new module does one of two things:
@@ -50,6 +52,17 @@ Measured with the AnTT proof checker:
 | A term nested 1,000 deep (the same) | 1.6 s | 9.8 s |
 
 One run each. Verdict and text were the same in every case, also for two damaged archives. Building the large module took 161 s and 870 MB.
+
+**With metering on top** (the same checker as an image with its library loaded, 24.9 MB, Node 22, the shortest of five and two runs on a busy machine):
+
+| | Not metered | Metered | Fuel |
+|---|---|---|---|
+| A constant nested 3,000 deep | 24 ms | 27 ms | 91,730,025 |
+| The same, 10,000 deep | 82 ms | 76 ms | 243,144,269 |
+| 40,000 ordinary names | 0.6 s | 0.9 s | 2,141,391,451 |
+| 40,000 names made to collide in the checker's table | 1.6 s | 2.0 s | 13,076,659,218 |
+
+Each used the same fuel in every run, passed with exactly that much and was stopped with one unit less. So an input made to be slow costs more, and a limit of three thousand million stops the last one after 0.7 s. The archives with 40,000 names filled 145 MiB, too much for a host that allows 128 MB.
 
 ## In which engines it was run
 
