@@ -555,7 +555,8 @@ has the page for a while and not for good. What stands against each other are th
 - **As long as one stands there no wait gets shorter,** whoever asks. A thief's first step names proofs of their own, and with these they would have "both" for the second. Otherwise a shorter wait takes both proofs, or an ask that waited.
 - After going back an ask from before is not taken up again.
 
-A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. `packages/authority/src/signers.ts` is the whole rule and knows neither clock nor
+A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. Each is the SHA-256 of canonical CBOR. A chain of four with all their bytes
+is in `packages/authority/vectors/signers-v1.json`, for readers in other languages. `packages/authority/src/signers.ts` is the whole rule and knows neither clock nor
 log. A ledger keeps the lists of its people by the same one.
 
 ## 3. Mapping every authority relation
