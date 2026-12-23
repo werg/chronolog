@@ -7,8 +7,6 @@ import {
   encodeSignedFact,
   KernelCodecError,
   signFact,
-  signOuterNoticeHeader,
-  verifyOuterNoticeHeader,
   verifySignedFact,
   type UnsignedFact,
 } from './codec.js'
@@ -26,7 +24,6 @@ function makeIdentity(tag: string): { seed: Uint8Array; pub: Uint8Array } {
 
 const LOG_A = bytesToHex(sha256Sync(utf8('log:A')))
 const PROG_V2 = bytesToHex(sha256Sync(utf8('prog:v2')))
-const VIEW_H = bytesToHex(sha256Sync(utf8('view:notify:v1')))
 
 describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and crypto suite registry', () => {
   it('signs topic assumptions into the fact and refuses malformed ones', () => {
@@ -73,22 +70,6 @@ describe('@chronolog/kernel Phase 1 codecs, sovereign fuel, and crypto suite reg
     const roundTrip = decodeSignedFact(encodeSignedFact(signed))
     expect(computeFactId(roundTrip)).toBe(computeFactId(signed))
     expect(verifySignedFact(roundTrip)).toBe(true)
-
-    // Outer notice header binds factHash, epoch and pinned viewHash
-    const header = signOuterNoticeHeader(
-      {
-        v: 1,
-        factHash: computeFactId(signed),
-        group: 'default',
-        epoch: 3,
-        viewHash: VIEW_H,
-        tags: ['tag-abc'],
-        signer: alice.pub,
-      },
-      alice.seed,
-    )
-    expect(verifyOuterNoticeHeader(header)).toBe(true)
-    expect(verifySignedFact({ ...signed, outerNoticeHeader: header })).toBe(true)
 
     // Authority assertion targeting fork family MUST be rejected (§3.2)
     const badFamilyAssertion: UnsignedFact = {

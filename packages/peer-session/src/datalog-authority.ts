@@ -904,10 +904,6 @@ export type AuthorityAssertion =
    * keys at once. A wrap key the member published itself is never replaced.
    */
   | { readonly relation: 'member_wrap_key'; readonly principalHex: string; readonly wrapKeyHex: string }
-  /** Report a notice whose tags do not match its pinned notification view (needs `read`). */
-  | { readonly relation: 'bad_notice'; readonly group: string; readonly senderHex: string; readonly factHash: string; readonly viewHash: string }
-  /** Confirm a reported bad notice after recomputing it (needs `read`). */
-  | { readonly relation: 'bad_notice_confirm'; readonly group: string; readonly senderHex: string; readonly factHash: string }
   /**
    * Publish a release on a branch (needs `bind`: it deploys code): the `chronolog-tree/v1` root of
    * its files, its HTML entry, and each file's content hash, size and media type. It replaces the
@@ -1165,7 +1161,7 @@ const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
-  'join', 'open_join', 'redeem', 'wrap_key', 'bad_notice', 'bad_notice_confirm', 'group_epoch', 'group_pseudonyms',
+  'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms',
   'propose', 'endorse', 'withdraw_proposal',
   'recovery_request', 'recovery_share', 'recover', 'display_name',
 ])
@@ -1573,10 +1569,6 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'wrap_key', tuple: [a.wrapKeyHex] }
     case 'member_wrap_key':
       return { kind: 'assertion', relation: 'member_wrap_key', tuple: [a.principalHex, a.wrapKeyHex] }
-    case 'bad_notice':
-      return { kind: 'assertion', relation: 'bad_notice', tuple: [a.group, a.senderHex, a.factHash, a.viewHash] }
-    case 'bad_notice_confirm':
-      return { kind: 'assertion', relation: 'bad_notice_confirm', tuple: [a.group, a.senderHex, a.factHash] }
     case 'release':
       return { kind: 'assertion', relation: 'release', tuple: [a.branch, a.treeRoot, a.entry, bytesToHex(encodeKernelCbor(sortedFiles(a.files)))] }
     case 'unrelease':
@@ -1953,18 +1945,6 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
       if (t.length !== 2 || typeof t[0] !== 'string' || !ROUTE_KEY.test(t[0])) return null
       if (!(t[1] === null || (typeof t[1] === 'string' && BRANCH.test(t[1])))) return null
       return { relation: 'route', key: t[0], branch: t[1] }
-    case 'bad_notice':
-      if (t.length !== 4 || !t.every(isStr)) return null
-      return {
-        relation: 'bad_notice',
-        group: t[0] as string,
-        senderHex: t[1] as string,
-        factHash: t[2] as string,
-        viewHash: t[3] as string,
-      }
-    case 'bad_notice_confirm':
-      if (t.length !== 3 || !t.every(isStr)) return null
-      return { relation: 'bad_notice_confirm', group: t[0] as string, senderHex: t[1] as string, factHash: t[2] as string }
     case 'admission_mode':
       if (t.length !== 1 || (t[0] !== 'attested' && t[0] !== 'approval')) return null
       return { relation: 'admission_mode', mode: t[0] }
@@ -2485,14 +2465,6 @@ export function keyFingerprint(publicKeyHex: string): string {
   return bytesToHex(sha256Sync(hexToBytes(publicKeyHex)))
 }
 
-export interface BadNoticeRecord {
-  readonly group: string
-  readonly sender: string
-  readonly factHash: string
-  /** Reporter or confirmer. */
-  readonly by: string
-}
-
 /** `AuthorityRegisters` as plain maps and sets. */
 /** A grant (`grant`): `subject` holds `role` on `target` until `untilMs` (none: no expiry). */
 export interface GrantRegister {
@@ -2610,8 +2582,6 @@ export interface AuthorityRegistersRecord {
   readonly timeMs: number
   readonly groups: ReadonlyMap<string, GroupEpochRegister>
   readonly imports: ReadonlyMap<string, ImportRegister>
-  readonly badNotices: ReadonlyMap<string, BadNoticeRecord>
-  readonly badNoticeConfirms: ReadonlyMap<string, BadNoticeRecord>
   readonly bindings: ReadonlyMap<string, BindRegister>
   readonly seals: ReadonlySet<string>
   readonly wrapKeys: ReadonlyMap<string, string>
@@ -3246,9 +3216,6 @@ export class AuthorityRegisters {
   readonly groups: Map<string, GroupEpochRegister>
   /** Active imports by alias. */
   readonly imports: Map<string, ImportRegister>
-  /** Bad-notice evidence, keyed `${group}|${sender}|${factHash}|${reporter}`. */
-  readonly badNotices: Map<string, BadNoticeRecord>
-  readonly badNoticeConfirms: Map<string, BadNoticeRecord>
   /** On-log program bindings by topic. */
   readonly bindings: Map<string, BindRegister>
   /** Seals, as `${action}:${resource}`; never removed. */
@@ -3330,8 +3297,6 @@ export class AuthorityRegisters {
       this.cuts = new Set()
       this.groups = new Map()
       this.imports = new Map()
-      this.badNotices = new Map()
-      this.badNoticeConfirms = new Map()
       this.bindings = new Map()
       this.seals = new Set()
       this.wrapKeys = new Map()
@@ -3380,8 +3345,6 @@ export class AuthorityRegisters {
       this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, startedMs: v.startedMs, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
     }
     this.imports = cloneMap(src.imports)
-    this.badNotices = cloneMap(src.badNotices)
-    this.badNoticeConfirms = cloneMap(src.badNoticeConfirms)
     this.bindings = cloneMap(src.bindings)
     this.seals = cloneSet(src.seals)
     this.wrapKeys = cloneMap(src.wrapKeys)
@@ -3484,8 +3447,6 @@ export class AuthorityRegisters {
       timeMs: this.timeMs,
       groups: this.groups,
       imports: this.imports,
-      badNotices: this.badNotices,
-      badNoticeConfirms: this.badNoticeConfirms,
       bindings: this.bindings,
       seals: this.seals,
       wrapKeys: this.wrapKeys,
@@ -3539,8 +3500,6 @@ export class AuthorityRegisters {
     r.timeMs = record.timeMs
     for (const [k, v] of record.groups) r.groups.set(k, v)
     for (const [k, v] of record.imports) r.imports.set(k, v)
-    for (const [k, v] of record.badNotices) r.badNotices.set(k, v)
-    for (const [k, v] of record.badNoticeConfirms) r.badNoticeConfirms.set(k, v)
     for (const [k, v] of record.bindings) r.bindings.set(k, v)
     for (const v of record.seals) r.seals.add(v)
     for (const [k, v] of record.wrapKeys) r.wrapKeys.set(k, v)
@@ -5118,17 +5077,6 @@ export function applyAuthorityFact(
           else next.routes.set(a.key, a.branch)
           break
         }
-        case 'bad_notice':
-        case 'bad_notice_confirm': {
-          const refused = a.relation === 'bad_notice' ? need('read', PAGE, 'reporting a notice') : need('moderate', PAGE, 'confirming a bad notice')
-          if (refused !== null) return refused
-          if (a.senderHex === author) return reject('AUTHORITY_MALFORMED', 'a sender cannot report its own notice')
-          const record: BadNoticeRecord = { group: a.group, sender: a.senderHex, factHash: a.factHash, by: author }
-          const key = `${a.group}|${a.senderHex}|${a.factHash}|${author}`
-          if (a.relation === 'bad_notice') next.badNotices.set(key, record)
-          else next.badNoticeConfirms.set(key, record)
-          break
-        }
         case 'invite': {
           // An invite is a grant to whoever redeems it: the inviter dominates it now
           const refused = grantable({ subject: INVITEE, role: a.role, target: PAGE }, `inviting as ${a.role}`)
@@ -5857,10 +5805,6 @@ export function replayAuthority(
 export type HostRequestAction =
   | 'store_lockboxes'
   | 'pull'
-  | 'subscribe'
-  | 'update_subscription'
-  | 'unsubscribe'
-  | 'deliver_notices'
   | 'publish_export'
   | 'delete_log'
   | 'restore_log'

@@ -97,7 +97,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 
 | Capability | On | Allows | Replaces |
 |---|---|---|---|
-| `read` | domain, key group, branch | key delivery (lockboxes), notices, lockbox fetch, branch reads, `display_name`/`handle` for oneself, `wrap_key`, bad-notice reports | action `read` |
+| `read` | domain, key group, branch | key delivery (lockboxes), lockbox fetch, branch reads, `display_name`/`handle` for oneself, `wrap_key` | action `read` |
 | `write` | domain, topic | authoring facts there | action `write` |
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
@@ -106,7 +106,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
 | `anchor` | domain | signing anchor, settlement and finality statements. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
-| `moderate` | page, domain | `ban`, `withdraw`, `hide`, `bad_notice_confirm` | `has('admin')` on these |
+| `moderate` | page, domain | `ban`, `withdraw`, `hide` | `has('admin')` on these |
 
 **`decide` judges a claim under the latest authority, on purpose.** A replica takes an execution
 claim only while its signer holds `decide` on the domain under the latest authority it holds. The
@@ -372,9 +372,9 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | admission tightening | `admit` (page) |
 | `seal` | `seal` (T) + D |
 | `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
-| `import` (relay; its cut dated at most five minutes after the entry), `wrap_key`, `display_name`, `handle` (own), `bad_notice` | `read` (page) |
+| `import` (relay; its cut dated at most five minutes after the entry), `wrap_key`, `display_name`, `handle` (own) | `read` (page) |
 | `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule) |
-| `withdraw`, `hide`, `bad_notice_confirm` | `moderate` (page) |
+| `withdraw`, `hide` | `moderate` (page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 

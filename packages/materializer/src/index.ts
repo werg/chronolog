@@ -51,7 +51,6 @@ export * from './reducer-worker.js'
 export * from './wasi-run-lane.js'
 
 
-export * from './key-exposure.js'
 
 export * from './observation-projection.js'
 export * from './sequence-proof-artifact.js'

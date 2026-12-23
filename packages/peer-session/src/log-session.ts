@@ -4,7 +4,7 @@ import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from 
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } from './log-session-wire-limits.js'
-import type { FoldScratch, ForeignImportCut, PeerAnchorCursor } from './log-session-types.js'
+import type { FoldScratch, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION } from './domain-records.js'
 import { checkPullProgress, compareAuthored, entryFactId, logEntrySignatureHolds, validLogEntry, wellFormedLogEntry } from './log-entries.js'
@@ -141,13 +141,9 @@ import { type LogSessionAuthorityAccess, foldWithoutWithdrawn, pullAuthorityNow,
 import { type LogSessionRecoveryAccess, exportHistory, restoreHost } from './log-session-recovery.js'
 import {
   type LogSessionForeignAccess,
-  subscribeToForeignExport,
-  unsubscribeForeignExport,
-  processForeignExportPush,
   publishDelegationView,
   updateViewSigners,
   importExportedView,
-  isForeignKeyIncludedAtCut,
   familyListing,
   fetchFamilyFacts,
   importFamilyFacts,
@@ -163,7 +159,6 @@ import {
   unpublishedDeclaredRoots,
   declarations,
 } from './log-session-authoring.js'
-import { type LogSessionNoticesAccess, subscribeNotices, unsubscribeNotices, pollAndVerifyNotices } from './log-session-notices.js'
 import { type LogSessionReconcileAccess, reconcileWithHost } from './log-session-reconcile.js'
 import { type LogSessionPersistenceAccess, restore, syncFromStore } from './log-session-persistence.js'
 import { compareFolded, FOLD_SNAPSHOT_MIN_FACTS, LOG_FOLD_SNAPSHOT_FORMAT, foldDigest, positioned, positionOf, type FoldWrite, type FoldAuthority, type FoldItem, type FoldSnapshotPart, type KeptFactSteps, type LogFoldSnapshot } from './log-session-fold-snapshot.js'
@@ -173,7 +168,6 @@ import {
   sealGroupLockbox,
   openGroupLockbox,
   createPseudonym,
-  type NotificationViewSpec,
   decryptFactFromGroup,
 } from './log-session-identity.js'
 import { admitsFact, familyRootOf, familyTarget, targetMatchesLog, computeGenesisLogId, assertGenesisV2 } from './log-session-genesis.js'
@@ -185,7 +179,6 @@ import type {
   BootCheckpoint,
   BootResponse,
   PullAfterResponse,
-  NoticeSubscription,
   PublishedExportView,
   TransferredCasNode,
   PutContentRequest,
@@ -205,9 +198,6 @@ import type {
   LogSessionOptions,
   ContentFallback,
   SessionSyncResult,
-  ProcessedNoticeReport,
-  ForeignExportSubscription,
-  ForeignImportActivationResult,
   SessionForkOptions,
   SessionForkResult,
   ForkBase,
@@ -360,8 +350,6 @@ export {
   type BootRequest,
   type BootCheckpoint,
   type BootResponse,
-  type NoticeSubscription,
-  type DeliveredNotice,
   type PublishedExportView,
   type ExportedViewPage,
   type ExportedViewLookupBundle,
@@ -391,9 +379,6 @@ export {
   type VerificationPolicy,
   type VerifySetting,
   type SessionSyncResult,
-  type ProcessedNoticeReport,
-  type ForeignExportSubscription,
-  type ForeignImportActivationResult,
   type SessionForkOptions,
   type SessionForkResult,
   type ForkBase,
@@ -412,11 +397,6 @@ export {
   openGroupLockbox,
   createPseudonym,
   pseudonymHash,
-  deriveNotifyKey,
-  computeOpaqueNoticeTag,
-  type NotificationViewSpec,
-  createNotificationView,
-  buildSignedOuterNoticeHeader,
   encryptFactForGroup,
   decryptFactFromGroup,
 } from './log-session-identity.js'
@@ -501,8 +481,6 @@ export {
   admitPrincipal,
   rotateGroupEpoch,
   removeMemberAndRotateGroup,
-  reportBadNotice,
-  confirmBadNotice,
   addGroupPseudonyms,
   activateForeignImport,
 } from './log-session-authority-commands.js'
@@ -528,8 +506,6 @@ export type { ContentFetchLimits } from './content-fetch.js'
 const MAX_INVALID_ENTRY_DIAGNOSTICS = 64
 /** The log's answer to a content request (`LogServiceApi.getContent`). */
 type ContentAnswer = Awaited<ReturnType<LogServiceApi['getContent']>>
-/** How long `LogSession.close` waits for source services to end its foreign export subscriptions. */
-const CLOSE_UNSUBSCRIBE_MS = 2_000
 /** What every entry point of a closed `LogSession` throws (`LogSession.close`). */
 const sessionClosed = (): Error => Object.assign(new Error('SESSION_CLOSED'), { code: 'SESSION_CLOSED' })
 /** The authority domain's finality before the genesis is held (only its fixed fields are read then). */
@@ -1370,12 +1346,7 @@ export class LogSession {
   readonly #pendingOutbox: PendingOutboxItem[] = []
   /** Claims this device disproved by running them, kept in the store: never taken again. */
   readonly #disproved = new Set<string>()
-  readonly #notificationViews = new Map<string, NotificationViewSpec>()
-  #activeNotificationView: NotificationViewSpec | null = null
-  readonly #subscriptionsByGroup = new Map<string, { subscriptionId: string; selectors: readonly string[]; layer1Wakeups: boolean }>()
-  readonly #foreignSubscriptions = new Map<string, ForeignExportSubscription>()
   /** Verified foreign lookup results indexed by `${alias}@${cutTimeMs}:${keyHex}` -> boolean. */
-  readonly #verifiedForeignLookups = new Map<string, boolean>()
   #rewrappedTotal = 0
   #online = true
   #lastBootResponse: BootResponse | null = null
@@ -2047,21 +2018,12 @@ export class LogSession {
       }
       // This device's own folds are kept with its writes (`#saveFolds`), so a reopen folds only what is new
       this.#saveFolds()
-      if (this.#online && this.#foreignSubscriptions.size > 0) {
-        const access = this.#foreignAccess
-        const ending = Promise.allSettled([...this.#foreignSubscriptions.keys()].map(alias => unsubscribeForeignExport(access, alias)))
-        let timer: ReturnType<typeof setTimeout> | undefined
-        await Promise.race([ending, new Promise<void>(resolve => { timer = setTimeout(resolve, CLOSE_UNSUBSCRIBE_MS) })])
-        clearTimeout(timer)
-      }
       for (const branch of [...this.#openBranches]) branch.close()
       this.#openBranches.clear()
       this.#changeListeners.clear()
       this.#anchorListeners.clear()
       this.#peerFactListeners.clear()
       this.#hintListeners.clear()
-      this.#foreignSubscriptions.clear()
-      this.#subscriptionsByGroup.clear()
       this.#derivationTables.clear()
       this.#derivationAnswers.clear()
       this.#latestAnswers.clear()
@@ -4604,7 +4566,7 @@ export class LogSession {
     await this.#ingestEntriesNow(AUTHORITY_DOMAIN, [entry], [], true)
     await this.#refold([AUTHORITY_DOMAIN])
     this.#emitPeerFacts({ domain: AUTHORITY_DOMAIN, factIds: [factId], source: 'author' })
-    return { ok: true, entry, epochWakeups: 0, authorityRoot: '', factId }
+    return { ok: true, entry, authorityRoot: '', factId }
   }
 
   /** Read the group commitment from replayed authority, bound to the pinned genesis. */
@@ -4946,13 +4908,6 @@ export class LogSession {
     return { epoch: maxEpoch, key: byEpoch.get(maxEpoch)! }
   }
 
-  registerNotificationView(view: NotificationViewSpec, options?: { readonly active?: boolean }): void {
-    this.#notificationViews.set(view.viewHash, view)
-    if (options?.active === true || this.#activeNotificationView === null) {
-      this.#activeNotificationView = view
-    }
-  }
-
   /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
   bootFromHost(options?: {
     readonly authenticated?: boolean
@@ -5278,8 +5233,6 @@ export class LogSession {
     readonly gasLimit?: number
     readonly target?: FactTarget
     readonly authoredEpoch?: number
-    readonly authoredView?: NotificationViewSpec
-    readonly overrideNoticeTags?: readonly string[]
     /** More commands of the same domain in the same fact (one atomic write). */
     readonly more?: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
     /** The request's command id (`COMMAND_ID_RE`), signed into the fact: a retry of it keeps it. */
@@ -5336,8 +5289,6 @@ export class LogSession {
     readonly nowMs: number
     readonly attest: boolean | 'deferred'
     readonly currentEpoch?: number
-    readonly authoredView?: NotificationViewSpec
-    readonly overrideNoticeTags?: readonly string[]
     /** Content ids declared beyond what the parts carry (`#declarations`). */
     readonly content?: readonly string[]
   }): Promise<{
@@ -10177,8 +10128,6 @@ export class LogSession {
       const checks: SignatureCheck[] = []
       for (const env of envelopes) {
         if (env === null || typeof env !== 'object' || env.label !== domainLabel(spec)) continue
-        const named = env.outerNoticeHeader?.factHash
-        if (named !== undefined && known.has(named)) continue
         if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) continue
         checks.push({ envelope: env })
       }
@@ -10188,10 +10137,8 @@ export class LogSession {
       let fact: SignedFact
       try {
         if (domainLabel(spec) === 'public' || env.label !== domainLabel(spec) || !targetMatchesLog(env.target, genesis)) { rejected += 1; continue }
-        const named = env.outerNoticeHeader?.factHash
-        if (named !== undefined && known.has(named) && (this.#peerEnvelopes.get(domain)?.has(named) === true || this.#receivedEnvelopes.get(domain)?.has(named) === true)) { accepted.push(named); continue }
         // Behind the checkpoint this domain started from: not opened (its time is on the outside)
-        if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) { if (named !== undefined) accepted.push(named); continue }
+        if (floor !== undefined && env.authorTime !== null && env.authorTime <= floor) continue
         if (!verifyEnvelopeOuter(env, () => true).ok) { rejected += 1; continue }
         const key = await this.#obtainGroupKey(env.label, env.epoch)
         if (key === null) continue
@@ -10260,65 +10207,6 @@ export class LogSession {
     })
   }
 
-  // --- Notifications: Subscribe, Epoch-Rotation Re-Register, View-Pinned Verification (§9) ---
-
-  /**
-   * Subscribe this device to `group`'s notices. The service keys the subscription by this device
-   * (`LogSessionStore.deviceId`), so a reopen of the same store replaces it, and closing keeps it:
-   * notices queue while the device is away. `unsubscribeNotices` ends it.
-   */
-  subscribeNotices(params: {
-    readonly group: string
-    readonly selectors: readonly string[]
-    readonly layer1Wakeups?: boolean
-  }): Promise<NoticeSubscription> {
-    return this.#whileOpen(() => subscribeNotices(this.#noticesAccess, params))
-  }
-
-  /** End this device's notice subscription for `group` at the service; none held is no change (`false`). */
-  unsubscribeNotices(group: string): Promise<boolean> {
-    return this.#whileOpen(() => unsubscribeNotices(this.#noticesAccess, group))
-  }
-
-  pollAndVerifyNotices(options?: { readonly domain?: string; readonly confirmExisting?: boolean }): Promise<ProcessedNoticeReport> {
-    return this.#whileOpen(() => pollAndVerifyNotices(this.#noticesAccess, options))
-  }
-
-  // --- Cross-Log Export/Import Push Delivery with Exact Committed Dependency Cuts (§8.2) ---
-
-  subscribeToForeignExport(params: {
-    readonly sourceHost: LogServiceApi
-    readonly sourceLogId: string
-    readonly sourceDomain: string
-    readonly viewName: string
-    readonly localAlias: string
-    readonly trustedClaimers?: ReadonlySet<string>
-  }): Promise<ForeignExportSubscription> {
-    return this.#whileOpen(() => subscribeToForeignExport(this.#foreignAccess, params))
-  }
-
-  /**
-   * End the foreign export subscription under `localAlias`, at the source's service too (`close`
-   * ends every one). An alias with no subscription is no change (`false`).
-   */
-  unsubscribeForeignExport(localAlias: string): Promise<boolean> {
-    return this.#whileOpen(() => unsubscribeForeignExport(this.#foreignAccess, localAlias))
-  }
-
-  /**
-   * Process a push wakeup from a subscribed source log export:
-   *  - Consumes push wakeup from `sourceHost` (or reads latest settled cut),
-   *  - Fetches selective-disclosure `ProllyProof` for `lookupKey`,
-   *  - Verifies claim signature + pure-JS `verifyProllyProof`,
-   *  - Commits ordered activation into target log's `links.foreignImports[localAlias]`.
-   */
-  processForeignExportPush(
-    localAlias: string,
-    lookupKey: Uint8Array,
-    options?: { readonly expectedValue?: Uint8Array },
-  ): Promise<ForeignImportActivationResult> {
-    return this.#whileOpen(() => processForeignExportPush(this.#foreignAccess, localAlias, lookupKey, options))
-  }
 
   /**
    * Publish this log's delegation view (`chronolog-delegation-view/v1`, needs `bind`): the accounts
@@ -10353,15 +10241,6 @@ export class LogSession {
     readonly cutTimeMs?: number
   }): Promise<{ readonly cutTimeMs: number; readonly viewRoot: string; readonly grants: number | null }> {
     return this.#whileOpen(() => importExportedView(this.#foreignAccess, params))
-  }
-
-  /** Query whether `lookupKey` was verified included at a specific committed foreign cut! */
-  isForeignKeyIncludedAtCut(
-    localAlias: string,
-    foreignImports: Readonly<Record<string, ForeignImportCut>> | undefined,
-    lookupKey: Uint8Array,
-  ): boolean {
-    return isForeignKeyIncludedAtCut(this.#foreignAccess, localAlias, foreignImports, lookupKey)
   }
 
 
@@ -10596,9 +10475,7 @@ export class LogSession {
     const session = this
     return this.#foreignAccessView = {
       request: (...args) => this.#request(...args),
-      foreignSubscriptions: this.#foreignSubscriptions,
       get host() { return session.host },
-      verifiedForeignLookups: this.#verifiedForeignLookups,
       get authority() { return session.authority },
       logId: this.logId,
       identity: this.identity,
@@ -10698,7 +10575,6 @@ export class LogSession {
       makeAuthorityOracle: (...args) => this.#makeAuthorityOracle(...args),
       setInterruption: (...args) => this.#setInterruption(...args),
       liveFold: this.#shownFolds,
-      get activeNotificationView() { return session.#activeNotificationView },
       store: this.#store,
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
       pendingOutbox: this.#pendingOutbox,
@@ -10731,35 +10607,6 @@ export class LogSession {
       hostHolds: this.#hostHolds,
       publishContent: (...args) => this.publishContent(...args),
     }
-  }
-
-  #noticesAccessView?: LogSessionNoticesAccess
-
-  get #noticesAccess(): LogSessionNoticesAccess {
-    if (this.#noticesAccessView !== undefined) return this.#noticesAccessView
-    const session = this
-    return this.#noticesAccessView = {
-      get host() { return session.host },
-      getGroupKey: (...args) => this.getGroupKey(...args),
-      privacyAt: (domain, position) => this.privacyAt(domain, position),
-      subscriptionsByGroup: this.#subscriptionsByGroup,
-      withHostClock: (...args) => this.#withHostClock(...args),
-      request: (...args) => this.#request(...args),
-      logId: this.logId,
-      identity: this.identity,
-      obtainGroupKey: (...args) => this.#obtainGroupKey(...args),
-      notificationViews: this.#notificationViews,
-      domainSpecs: this.#domainSpecs,
-      deviceId: () => this.#deviceId(),
-    }
-  }
-
-  #sessionDeviceId: Promise<string> | null = null
-
-  /** This device's own id for the log: kept in its store, or made once per session with none. */
-  #deviceId(): Promise<string> {
-    if (this.#store !== null) return this.#store.deviceId()
-    return this.#sessionDeviceId ??= Promise.resolve(bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))))
   }
 
   #reconcileAccessView?: LogSessionReconcileAccess

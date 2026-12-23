@@ -1,28 +1,22 @@
 import { domainLabel } from './domain-records.js'
-import { checkPullProgress, compareAuthored, isWellFormedObservationCut, verifyExportedViewCutQuorum, validLogEntry } from './log-entries.js'
+import { checkPullProgress, compareAuthored, validLogEntry } from './log-entries.js'
 import { briefCut, signExportedViewCutQuorum, signQuorumRotationCert, type QuorumState } from './log-signatures.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
-import type { StoredLogEntry, SubmitEntryResult } from './log-session-types.js'
-import type { ForeignImportCut } from './log-session-types.js'
-import { bytesToHex, equalBytes } from '@chronolog/canonical'
+import type { SubmitEntryResult, DomainRecord, DomainLogGenesis, PublishedExportView } from './log-session-types.js'
+import { bytesToHex } from '@chronolog/canonical'
 import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSignedFact, importedFactOf, signFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
-import { verifyProllyProof } from '@chronolog/prolly'
-import { AUTHORITY_DOMAIN, admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
+import { admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
 import { authorityGenesisOf, familyHomeOf, familyRootOf, computeGenesisLogId } from './log-session-genesis.js'
-import type { DomainRecord, DomainLogGenesis, PublishedExportView, ForeignExportSubscription, ForeignImportActivationResult } from './log-session-types.js'
 import { DEFAULT_DELEGATION_VIEW, LOG_BATCH_BYTES, SUBMIT_BATCH_ENTRIES, isGrantList } from './log-session-wire-limits.js'
 import { encodeLogWire } from './log-wire.js'
 import type { LogCheckpointBase } from './log-session-checkpoint-format.js'
 import type { ExportedViewBody, LogServiceApi } from './log-service-runtime.js'
-import { activateForeignImport } from './log-session-authority-commands.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionForeignAccess {
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
-  readonly foreignSubscriptions: Map<string, ForeignExportSubscription>
   readonly host: LogSession['host']
-  readonly verifiedForeignLookups: Map<string, boolean>
   readonly authority: LogSession['authority']
   readonly logId: LogSession['logId']
   readonly identity: LogSession['identity']
@@ -41,141 +35,6 @@ export interface LogSessionForeignAccess {
   /** Part `part` of fact `factId`'s outcome in the domain's current fold. */
   outcomeOf(domain: string, factId: string, part: number): CommandOutcomeRecord | undefined
   readonly refusalOf: LogSession['refusalOf']
-}
-
-// --- Cross-Log Export/Import Push Delivery with Exact Committed Dependency Cuts (§8.2) ---
-export async function subscribeToForeignExport(session: LogSessionForeignAccess, params: {
-  readonly sourceHost: LogServiceApi
-  readonly sourceLogId: string
-  readonly sourceDomain: string
-  readonly viewName: string
-  readonly localAlias: string
-  readonly trustedClaimers?: ReadonlySet<string>
-}): Promise<ForeignExportSubscription> {
-  const sourceGenesis = await params.sourceHost.genesisOf(params.sourceLogId)
-  if (sourceGenesis.logId !== params.sourceLogId || computeGenesisLogId(sourceGenesis) !== params.sourceLogId) {
-    throw new Error('FOREIGN_SOURCE_GENESIS_MISMATCH')
-  }
-  const sub = await params.sourceHost.registerSubscription(
-    session.request('subscribe', params.sourceLogId, {
-      group: `export:${params.viewName}`,
-      opaqueTags: [],
-      layer1Wakeups: true,
-    }),
-  )
-  const record: ForeignExportSubscription = {
-    sourceHost: params.sourceHost,
-    sourceLogId: params.sourceLogId,
-    sourceDomain: params.sourceDomain,
-    viewName: params.viewName,
-    localAlias: params.localAlias,
-    ...(params.trustedClaimers !== undefined ? { trustedClaimers: params.trustedClaimers } : {}),
-    subscriptionId: sub.subscriptionId,
-    sourceGenesis,
-  }
-  session.foreignSubscriptions.set(params.localAlias, record)
-  return record
-}
-
-/**
- * End the subscription `subscribeToForeignExport` made under `localAlias`, at the source's service
- * (`unregisterSubscription`) and here. An alias with no subscription is no change (`false`).
- */
-export async function unsubscribeForeignExport(session: LogSessionForeignAccess, localAlias: string): Promise<boolean> {
-  const sub = session.foreignSubscriptions.get(localAlias)
-  if (sub === undefined) return false
-  const { removed } = await sub.sourceHost.unregisterSubscription(session.request('unsubscribe', sub.sourceLogId, { subscriptionId: sub.subscriptionId }))
-  if (session.foreignSubscriptions.get(localAlias) === sub) session.foreignSubscriptions.delete(localAlias)
-  return removed
-}
-
-/**
- * Process a push wakeup from a subscribed source log export:
- *  - Consumes push wakeup from `sourceHost` (or reads latest settled cut),
- *  - Fetches selective-disclosure `ProllyProof` for `lookupKey`,
- *  - Verifies claim signature + pure-JS `verifyProllyProof`,
- *  - Commits ordered activation into target log's `links.foreignImports[localAlias]`.
- */
-export async function processForeignExportPush(session: LogSessionForeignAccess,
-  localAlias: string,
-  lookupKey: Uint8Array,
-  options?: { readonly expectedValue?: Uint8Array },
-): Promise<ForeignImportActivationResult> {
-  if (!session.host) throw new Error('SESSION_NO_HOST')
-  const sub = session.foreignSubscriptions.get(localAlias)
-  if (!sub) throw new Error(`FOREIGN_SUBSCRIPTION_NOT_FOUND:${localAlias}`)
-
-  // Only this export's wakeups, read without draining: notices of the source log for other
-  // aliases or groups stay queued for whoever processes them, and these are acknowledged only
-  // once the import is activated (a failure leaves them to come again)
-  const group = `export:${sub.viewName}`
-  const wakeups = (await sub.sourceHost.deliverNotices(session.request('deliver_notices', sub.sourceLogId, { consume: false })))
-    .filter(n => n.layer === 1 && n.group === group && n.logId === sub.sourceLogId)
-  const latestPos = wakeups.length > 0 ? Math.max(...wakeups.map(n => n.atMs)) : undefined
-
-  const bundle = await sub.sourceHost.proveExportedViewLookup(
-    sub.sourceLogId,
-    sub.viewName,
-    lookupKey,
-    latestPos,
-  )
-
-  // Verify unified ExportedViewCut (quorum or observation)
-  const exporterHex = sub.sourceGenesis.creatorPublicKeyHex
-  if (sub.trustedClaimers && !sub.trustedClaimers.has(exporterHex)) throw new Error('FOREIGN_IMPORT_UNTRUSTED_CLAIMER')
-  const { cut } = bundle
-  const cutMatches = cut.logId === sub.sourceLogId && cut.domain === sub.sourceDomain && cut.viewName === sub.viewName && cut.cutTimeMs === bundle.cutTimeMs && cut.viewRoot === bundle.viewRoot
-  const cutValid = cutMatches && (
-    cut.auth.kind === 'quorum'
-      ? verifyExportedViewCutQuorum(cut, session.authority?.latest().registers.imports.get(localAlias)?.quorum ?? deriveInitialQuorumFromGenesis(sub.sourceGenesis, sub.viewName)).ok
-      : isWellFormedObservationCut(cut)
-  )
-  if (!cutValid) throw new Error('FOREIGN_IMPORT_CUT_INVALID')
-  const verified = verifyProllyProof(bundle.viewRoot, bundle.proof, {
-    expectedKey: lookupKey,
-    expectedDomain: `export:${sub.viewName}`,
-  })
-  if (!verified.valid) {
-    throw new Error(`FOREIGN_IMPORT_PROOF_INVALID:${verified.reason ?? 'unknown'}`)
-  }
-
-  const keyIncluded =
-    bundle.proof.kind === 'inclusion' &&
-    (options?.expectedValue === undefined || equalBytes(bundle.proof.value, options.expectedValue))
-
-  const keyHex = bytesToHex(lookupKey)
-  session.verifiedForeignLookups.set(`${localAlias}@${bundle.cutTimeMs}:${keyHex}`, keyIncluded)
-
-  // An import a delegation gives roles through moves only with what changed in its grants
-  const held = session.authority?.latest().registers.imports.get(localAlias)
-  const facts = held?.grants !== undefined
-    ? (await readDelegationImport(sub.sourceHost, { sourceLogId: sub.sourceLogId, viewName: sub.viewName, cutTimeMs: bundle.cutTimeMs, held })).facts
-    : [undefined]
-  let activated: StoredLogEntry | undefined
-  for (const grants of facts) {
-    activated = await activateForeignImport(session.host, session.logId, {
-      activator: session.identity,
-      alias: localAlias,
-      sourceLogId: sub.sourceLogId,
-      viewName: sub.viewName,
-      sourceGenesis: sub.sourceGenesis,
-      held: held ?? null,
-      cut: bundle.cut,
-      ...(grants !== undefined ? { grants } : {}),
-      // This device's author clock: after every authority fact it holds (the declaration included)
-      authorTimeMs: session.authorNow(AUTHORITY_DOMAIN),
-    })
-  }
-  const acked = wakeups.flatMap(n => (n.id !== undefined && n.atMs <= bundle.cutTimeMs ? [n.id] : []))
-  if (acked.length > 0) await sub.sourceHost.ackNotices(session.request('deliver_notices', sub.sourceLogId, { ids: acked }))
-
-  return {
-    localAlias,
-    sourceCutTimeMs: bundle.cutTimeMs,
-    sourceViewRoot: bundle.viewRoot,
-    keyIncluded,
-    targetAuthorityTimeMs: activated!.authorTime,
-  }
 }
 
 function defaultDomainOf(session: LogSessionForeignAccess): string {
@@ -340,17 +199,6 @@ export async function importExportedView(session: LogSessionForeignAccess, param
   }
   const grants = delegation === null ? null : session.authority?.latest().registers.imports.get(params.alias)?.grants?.size ?? null
   return { cutTimeMs: cut.cutTimeMs, viewRoot: cut.viewRoot, grants }
-}
-
-/** Query whether `lookupKey` was verified included at a specific committed foreign cut! */
-export function isForeignKeyIncludedAtCut(session: LogSessionForeignAccess,
-  localAlias: string,
-  foreignImports: Readonly<Record<string, ForeignImportCut>> | undefined,
-  lookupKey: Uint8Array,
-): boolean {
-  const cut = foreignImports?.[localAlias]
-  if (!cut) return false
-  return session.verifiedForeignLookups.get(`${localAlias}@${cut.cutTimeMs}:${bytesToHex(lookupKey)}`) === true
 }
 
 /**

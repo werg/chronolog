@@ -83,7 +83,6 @@ export {
   activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
-  confirmBadNotice,
   createLog,
   createLogIdentity,
   deriveLogPrincipal,
@@ -101,7 +100,6 @@ export {
   type LogCheckpointBundle,
   type LogCheckpointBase,
   removeMemberAndRotateGroup,
-  reportBadNotice,
   rotateGroupEpoch,
   // What a page needs beside the service: sessions, keys, groups and thin-client checks
   LogSession,
@@ -276,7 +274,7 @@ export function edgeCheckLogCall(method: string, args: readonly unknown[], optio
   } else if (method === 'submitAuthorityFact') {
     if (args[1] !== null && typeof args[1] === 'object') facts.push(args[1] as SignedFact)
   } else return []
-  const count = facts.reduce((n, f) => n + (f.outerNoticeHeader !== undefined ? 2 : 1), 0) + envelopes.length
+  const count = facts.length + envelopes.length
   if (count === 0 || count > max) return []
   return collectMLDSA65Receipts(() => {
     for (const f of facts) verifySignedFact(f)
