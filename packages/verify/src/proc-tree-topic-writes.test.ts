@@ -12,10 +12,11 @@ import { compileWasmContinuation } from '../../materializer/src/wasm-continuatio
 const EXEC = '/db/db/exec', OTHER = '/sys/topics/other/ctl'
 const SYNC = '(call $ok (call $sync (i32.load (i32.const 0))))'
 const WAIT = '(loop $w (br_if $w (i32.eqz (call $wait (i32.const 0)))))'
+const CREATE = 1
 const say = (text: string) => ({ text })
 
 /** Opens `path`, and writes, syncs and waits as `steps` say; its end closes the file. */
-function program(path: string, steps: readonly (string | { readonly text: string })[]): Uint8Array {
+function program(path: string, steps: readonly (string | { readonly text: string })[], flags = 0): Uint8Array {
   const data: string[] = []
   const body = steps.map((step, i) => {
     if (typeof step === 'string') return step
@@ -33,7 +34,7 @@ function program(path: string, steps: readonly (string | { readonly text: string
     (data (i32.const 1024) "${path}") ${data.join(' ')}
     (func $ok (param $rc i32) (if (local.get $rc) (then (call $exit (local.get $rc)))))
     (func (export "_start")
-      (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const ${path.length}) (i32.const 0) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))
+      (call $ok (call $open (i32.const 3) (i32.const 0) (i32.const 1024) (i32.const ${path.length}) (i32.const ${flags}) (i64.const -1) (i64.const -1) (i32.const 0) (i32.const 0)))
       ${body.join('\n')}))`)
   try { return module.emitBinary() } finally { module.dispose() }
 }
@@ -44,13 +45,15 @@ const PROGRAMS = {
   whole: program(EXEC, [insert(1), WAIT, insert(2)]),
   refused: program(EXEC, [insert(1), SYNC, WAIT, insert(2), say('INSERT INTO nope VALUES (3);'), SYNC, WAIT]),
   begin: program(EXEC, [say('BEGIN;'), insert(1), SYNC, WAIT, say('COMMIT;')]),
+  file: program('/mnt/f', [WAIT, say('f')], CREATE),
+  file2: program('/mnt/g', [WAIT, say('g')], CREATE),
   other: program(OTHER, [say('{"command":"note"}\n'), SYNC, WAIT]),
 }
 
 async function fixture(context: TestContext) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() }), identity = createLogIdentity()
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: 2_500, intervalMs: 0 }),
-    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'db'] }] })
+    creator: identity, creatorAccountId: 'owner', domains: [{ domain: 'os', isDefaultDomain: true, topics: ['procs', 'db', 'vfs'] }] })
   const open = async (derive: 'execute' | 'trust', attest: boolean) => {
     const session = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
       derive: { policy: derive === 'execute' ? { mode: derive } : { mode: derive, trustedSigners: '*', threshold: 1 }, attest } })
@@ -66,7 +69,9 @@ async function fixture(context: TestContext) {
       program: await putWasmContinuationProgram(app.cas, await compileWasmContinuation(bytes, { maxMemoryBytes: 1 << 20, stackMemoryBytes: 65_536, allowWasi: true })) })
   }
   expect((await app.session.bindTopic({ domain: 'os', topic: 'procs', module: imports['chronolog/proc-tree']!, imports, config: { derive: { descriptors: Object.values(descriptors) } } })).ok).toBe(true)
-  expect((await app.session.bindTopic({ domain: 'os', topic: 'db', module: imports['chronolog/sql']!, imports })).ok).toBe(true)
+  for (const [topic, name] of [['db', 'sql'], ['vfs', 'vfs']] as const) {
+    expect((await app.session.bindTopic({ domain: 'os', topic, module: imports[`chronolog/${name}`]!, imports })).ok).toBe(true)
+  }
   await app.sync()
   const write = async (topic: string, command: string, args: Record<string, JsonValue>, ...more: { topic: string; input: JsonValue }[]) => {
     const op = await app.submit({ updates: [{ topic, input: { command, arguments: args } }, ...more] })
@@ -78,7 +83,12 @@ async function fixture(context: TestContext) {
   const get = (pid: string, session = app) => session.query<Record<string, JsonValue>>('procs', { query: 'get', arguments: { pid } })
   const spawn = (pid: string, name: keyof typeof PROGRAMS, topics = ['db']) => write('procs', 'spawn', { pid, descriptorRef: descriptors[name]!, wasi: true, entry: '_start', capabilities: { topicWrites: topics } })
   const go = (pid: string, ...more: { topic: string; input: JsonValue }[]) => write('procs', 'deliver', { pid, kind: 'message', data: 'go', step: true }, ...more)
-  return { open, write, rows, get, spawn, go }
+  /** A file of the drive: its text, and how often it was written. */
+  const file = async (path: string, session = app) => {
+    const read = await session.query<{ text?: string; version?: number } | null>('vfs', { query: 'readRange', arguments: { path, encoding: 'utf8' } })
+    return read && [read.text, read.version]
+  }
+  return { open, write, rows, get, spawn, go, file }
 }
 
 it('sends what a step synced in the fact of that step, once, and a fork sends only its own', async context => {
@@ -89,8 +99,7 @@ it('sends what a step synced in the fact of that step, once, and a fork sends on
   expect(await write('procs', 'fork', { pid: 'a', childPid: 'b' })).toMatchObject({ outcome: 'accepted' })
   expect(await go('a')).toMatchObject({ outcome: 'accepted' })
   expect(await rows()).toEqual([1, 2])
-  // A write that names the topic itself applies it once too
-  expect(await go('b', { topic: 'db', input: { command: 'applyFrom', arguments: { topic: 'procs' } } })).toMatchObject({ outcome: 'accepted' })
+  expect(await go('b')).toMatchObject({ outcome: 'accepted' })
   expect(await rows()).toEqual([1, 2, 2])
   for (const pid of ['a', 'b']) expect(await get(pid)).toMatchObject({ status: 'exited', exitCode: 0 })
   for (const mode of ['execute', 'trust'] as const) {
@@ -107,9 +116,8 @@ it('sends what was written over several steps and synced once whole, or not at a
   expect(await write('procs', 'signal', { pid: 'killed', signal: 'SIGKILL' })).toMatchObject({ outcome: 'accepted' })
   expect(await get('killed')).toMatchObject({ status: 'killed' })
   expect(await rows()).toEqual([])
-  // Two commands of the tree in one write, and one `applyFrom` after both
-  expect(await go('ends', { topic: 'procs', input: { command: 'deliver', arguments: { pid: 'ends-too', kind: 'message', data: 'go', step: true } } },
-    { topic: 'db', input: { command: 'applyFrom', arguments: { topic: 'procs' } } })).toMatchObject({ outcome: 'accepted' })
+  // Two commands of the tree in one write: each one's commands go out with it
+  expect(await go('ends', { topic: 'procs', input: { command: 'deliver', arguments: { pid: 'ends-too', kind: 'message', data: 'go', step: true } } })).toMatchObject({ outcome: 'accepted' })
   expect(await get('ends')).toMatchObject({ status: 'exited', exitCode: 0 })
   expect(await rows()).toEqual([1, 1, 2, 2])
 })
@@ -126,4 +134,23 @@ it('refuses a step whose write its topic refuses or that has no such topic, and 
   expect(await rows()).toEqual([1])
   expect(await spawn('b', 'other', ['other'])).toMatchObject({ outcome: 'rejected', rejectionCode: 'UNKNOWN_TOPIC_IN_DOMAIN:other' })
   expect(await get('b')).toBeNull()
+})
+
+it('puts the files each of several commands in one write makes on the drive once, and refuses a step that has no place for its file', async context => {
+  const { open, get, spawn, go, file } = await fixture(context)
+  for (const [pid, name] of [['a', 'file'], ['b', 'file2'], ['c', 'file']] as const) expect(await spawn(pid, name, ['vfs'])).toMatchObject({ outcome: 'accepted' })
+  expect([await file('/f'), await file('/g')]).toEqual([null, null])
+  expect(await go('a', { topic: 'procs', input: { command: 'deliver', arguments: { pid: 'b', kind: 'message', data: 'go', step: true } } })).toMatchObject({ outcome: 'accepted' })
+  for (const session of [undefined, await open('execute', false), await open('trust', false)]) {
+    expect([await file('/f', session), await file('/g', session)]).toEqual([['f', 1], ['g', 1]])
+  }
+  // What the fold applies, no write applies again
+  const waiting = await get('c')
+  expect(await go('c', { topic: 'vfs', input: { command: 'applyFrom', arguments: { topic: 'procs' } } })).toMatchObject({ outcome: 'rejected', rejectionCode: 'proc:applies_itself' })
+  expect(await get('c')).toEqual(waiting)
+  // One that may not write to the drive
+  expect(await spawn('d', 'file', ['db'])).toMatchObject({ outcome: 'accepted' })
+  expect(await go('d')).toMatchObject({ outcome: 'rejected', rejectionCode: 'vfs:topic_denied: topic vfs' })
+  expect(await get('d')).toMatchObject({ status: 'waiting' })
+  expect(await file('/f')).toEqual(['f', 1])
 })

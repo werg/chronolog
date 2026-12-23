@@ -571,8 +571,8 @@ declare module 'chronolog/proc-tree' {
   export function httpRequestOrigin(url: unknown): string | null
   export const procTreeComponent: BuiltReducer
   /**
-   * The topics this operation's processes wrote to: the `applies` of a program that runs processes
-   * with `procTreeComponent`.
+   * The topics that take what processes wrote in this part, the drive among them: the `applies` of a
+   * program that runs processes with `procTreeComponent`.
    */
   export function appliesOf(state: unknown, tx: unknown): string[]
   export default procTreeComponent

@@ -560,13 +560,14 @@ it: what is written afterwards is sent next. The commands of one sync are sent a
 that are not text or that no log can record get `INVAL` and are not sent. A resident process that
 waits in between keeps what it has not sent yet, and sends it once: a fork of it does not.
 
-**A resident process sends what it writes to topics with the step that wrote it**, as it does its
-drive files. The step's fact need not name such a topic: `chronolog/proc-tree` names those its
-processes wrote to, and the fold runs each one's `applyFrom` right after the step, as its author
-([derived applies](PARALLEL_FOLDS.md#derived-applies)). Only the drive's `applyFrom` is the host's to
-add, when a simulation of the step shows `driveOutput.commands`. A topic that refuses a write, one the
-log does not have (`UNKNOWN_TOPIC_IN_DOMAIN:<topic>`) and one the author may not write to
-(`UNAUTHORIZED_WRITE:<topic>`) refuse the whole step: the process stands where it was before it, so it
+**A resident process sends what it writes with the step that wrote it**, its drive files and its
+commands to topics alike. The step's fact names none of them: `chronolog/proc-tree` names its drive when
+a process wrote files, and each topic one wrote to, and the fold runs their `applyFrom` right after the
+step, as its author ([derived applies](PARALLEL_FOLDS.md#derived-applies)). A fact with an `applyFrom` of
+its own from the tree after it is refused (`proc:applies_itself`): it would apply the writes twice. A
+topic that refuses a write (its reason, then the topic's name), one the log does not have
+(`UNKNOWN_TOPIC_IN_DOMAIN:<topic>`) or has bound to nothing yet (`TOPIC_UNBOUND_AT_TIME:<topic>`), and one the author may not write to (`UNAUTHORIZED_WRITE:<topic>`)
+refuse the whole step: the process stands where it was before it, so it
 never goes on as if it had written, and the refusal is the caller's to see, not the program's. The
 commands of one sync are one transaction, also when they were written over several steps: a process
 killed before it syncs sends none of them. A SQL topic takes no `BEGIN` or `COMMIT`, which would leave

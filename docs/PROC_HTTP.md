@@ -67,7 +67,7 @@ Set a ceiling on the topic binding with `config.capabilities`. A spawn or fork m
 ```
 
 - `vfsAllow` matches whole path segments after resolving dot segments. It covers the checkpointable host's file opens and deletes. A narrowed child loses access to excluded open files and pending changes on resume. Forking still inherits guest memory, so start a fresh process when RAM must remain confidential.
-- `topicWrites` limits which VFS may consume staged writes. Explicit database or source topics also enable the `sql_exec` and `source_push` imports for those exact destinations. The destination must still authorize and execute its own `applyFrom` in the same fact, which the fold runs for every topic a step wrote to ([writes to topics](WASI_PROCESSES.md#drive-files-in-wasi-proc-v3)). Without explicit grants these imports return -3.
+- `topicWrites` limits which VFS may consume staged writes. Explicit database or source topics also enable the `sql_exec` and `source_push` imports for those exact destinations. The destination must still authorize its `applyFrom`, which the fold runs in the same fact for the drive and every topic a step wrote to ([writes to topics](WASI_PROCESSES.md#drive-files-in-wasi-proc-v3)): files of a process whose `topicWrites` lack the drive refuse the step (`vfs:topic_denied`). Without explicit grants these imports return -3.
 - `fuelBudget` enforces a lifetime ceiling regardless of the requested renewal policy. Forks retain consumed fuel. A fresh spawn gets its own per-PID allocation. Per-process limits complement the log's aggregate fuel policy.
 
 Use a binding ceiling when writers are untrusted. Per-spawn restrictions alone cannot prevent an authorized writer from requesting an independent root process.

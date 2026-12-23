@@ -26,7 +26,7 @@ import { componentProgram } from 'chronolog/reducer';
  * - Catchable interrupts & hard kills via `signal` (`SIGINT`, `SIGTERM`, `SIGUSR1`, `SIGHUP`, `SIGKILL`); the
  *   interrupt keys' signals (`SIGINT`, `SIGQUIT`) follow the `deliver` rule as well, like typed input.
  * - Permissioned continuation stepping (`step`) with continuation fencing and 4 KiB Merkle-paged
- *   `ramRoot` + `checkpointRoot` + optional atomic `vfs.applyFrom` (`driveOutput`).
+ *   `ramRoot` + `checkpointRoot`; what a step writes is applied to its topics with it (`appliesOf`).
  * - O(1) CoW `fork` cloning a child PID sharing `checkpointRoot` & `ramRoot` with zero bytes copied.
  * - Optional `spawn` `packages` (name -> content ref): mounted read-only at `/pkg/<name>` over the
  *   descriptor's own, as for a one-shot run. They are part of the process (`stateRoot`) and of
@@ -116,7 +116,7 @@ function withMode(tty, mode) {
     ...(tty.blockingStdin === false ? { blockingStdin: false } : {}) });
 }
 
-function normalizeState(state) {
+function normalizeState(state, tx) {
   if (!state || typeof state !== 'object' || state.format !== PROC_TREE_FORMAT) {
     return {
       format: PROC_TREE_FORMAT,
@@ -131,7 +131,8 @@ function normalizeState(state) {
     drive: typeof state.drive === 'string' ? state.drive : 'vfs',
     procs: { ...(state.procs || {}) },
     order: Array.isArray(state.order) ? state.order.slice() : [],
-    driveOutput: null,
+    driveOutput: tx && ofPart(state.driveOutput, tx) ? state.driveOutput : null,
+    ...(tx && ofPart(state.staged, tx) ? { staged: state.staged } : {}),
     // Only a tree with pipes between processes keeps them.
     ...(state.pipes && typeof state.pipes === 'object' && Object.keys(state.pipes).length > 0 ? { pipes: { ...state.pipes } } : {}),
   };
@@ -284,36 +285,39 @@ function canStageDriveCommand(c, allowed) {
         (allowed === undefined || allowed.some(prefix => '/mnt' + path === prefix || ('/mnt' + path).startsWith(prefix + '/')))));
 }
 
+// What processes wrote in this part of the operation, the files for the drive and the commands for
+// other topics: the runs of one part add up, in order, and the next part starts with none.
+const partOf = tx => ({ opId: tx.opId, part: tx.updateIndex ?? 0 });
+const ofPart = (output, tx) => !!output && output.opId === tx.opId && output.part === (tx.updateIndex ?? 0);
+
 function stageWrites(cur, ran, tx) {
   const topics = ran.proc.capabilities?.topicWrites;
-  // Several processes may run in one fact (a job and its children): their writes apply in order.
   if (ran.driveCommands.length > 0) {
-    const before = cur.driveOutput?.opId === tx.opId ? cur.driveOutput.commands : [];
-    cur.driveOutput = { opId: tx.opId, commands: [...before, ...ran.driveCommands], ...(topics ? { topics } : {}) };
+    cur.driveOutput = { ...partOf(tx), commands: [...(cur.driveOutput?.commands ?? []), ...ran.driveCommands], ...(topics ? { topics } : {}) };
   }
   if (ran.writes) {
-    const before = cur.staged?.opId === tx.opId ? cur.staged.topics : {};
     // A topic may have any name, `__proto__` too.
-    const merged = new Map(Object.entries(before));
+    const merged = new Map(Object.entries(cur.staged?.topics ?? {}));
     for (const [topic, list] of Object.entries(ran.writes)) merged.set(topic, [...(merged.get(topic) ?? []), ...list]);
-    cur.staged = { opId: tx.opId, topics: Object.fromEntries(merged) };
+    cur.staged = { ...partOf(tx), topics: Object.fromEntries(merged) };
   }
 }
 
-// The topics this operation's processes wrote to, whose `applyFrom` the fold runs right after it
-// (docs/PARALLEL_FOLDS.md): one that refuses, or that the writer may not write to, refuses the
-// step. A topic with an `applyFrom` of its own in the write is left to that when it comes before the
-// tree's next command, which begins with nothing staged. A program that runs processes with
-// `procTreeComponent` returns them too.
+// The topics that take what processes wrote in this part: the drive, and each they sent commands.
+// The fold runs their `applyFrom` right after the part (docs/PARALLEL_FOLDS.md), and one that
+// refuses, or that the writer may not write to, refuses it. A program that runs processes with
+// `procTreeComponent` returns them as its `applies`.
 export function appliesOf(state, tx) {
-  if (!state?.staged || state.staged.opId !== tx.opId) return [];
-  const self = tx.updates?.[tx.updateIndex]?.topic;
-  const later = (tx.updates ?? []).slice((tx.updateIndex ?? 0) + 1);
-  const next = later.findIndex(u => u?.topic === self);
-  const signed = (next < 0 ? later : later.slice(0, next))
-    .filter(u => u?.input?.command === 'applyFrom' && u.input.arguments?.topic === self).map(u => u.topic);
-  return Object.entries(state.staged.topics).filter(([t, list]) => list.length > 0 && !signed.includes(t)).map(([t]) => t).sort();
+  const topics = ofPart(state?.staged, tx) ? Object.keys(state.staged.topics).filter(t => state.staged.topics[t].length > 0) : [];
+  return (ofPart(state?.driveOutput, tx) ? [state.drive, ...topics] : topics).sort();
 }
+
+// Whether a later part applies from this tree itself, which would apply what the fold applies again.
+const appliesItself = tx => {
+  const self = tx.updates?.[tx.updateIndex]?.topic;
+  return self !== undefined && tx.updates.slice(tx.updateIndex + 1).some(u =>
+    (u?.input?.command ?? u?.input?.action) === 'applyFrom' && (u.input.arguments ?? u.input).topic === self);
+};
 
 function computeProcRoot(p) {
   return sha256(JSON.stringify({
@@ -1192,7 +1196,8 @@ export const procTreeComponent = {
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const action = typeof input.action === 'string' ? input.action : 'step';
-    const cur = normalizeState(state);
+    if (appliesItself(tx)) return { ok: false, code: 'proc:applies_itself' };
+    const cur = normalizeState(state, tx);
     const nowMs = Number(tx.authorTimestampMs || 0);
 
     if (action === 'spawn') {

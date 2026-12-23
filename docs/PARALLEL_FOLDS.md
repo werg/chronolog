@@ -17,7 +17,7 @@ A run about to do costly work calls `ctx.beforeWork()`. The engine stops it ther
 
 ## Derived applies
 
-A reducer part may return `applies: [topic, ...]`. Right after the part, the fold runs `applyFrom { topic: <part topic> }` on each listed topic, as the same author, in the same fact, with the part's meter, seals and postconditions. The author needs `write` on each topic, and each topic must be a bound topic of the domain. The part's outcome covers its applies. If an apply refuses, the part is refused with the apply's reason, and the fact rolls back as usual. There are no extra outcome indexes or receipts.
+A reducer part may return `applies: [topic, ...]`. Right after the part, the fold runs `applyFrom { topic: <part topic> }` on each listed topic, as the same author, in the same fact, with the part's meter, seals and postconditions. The author needs `write` on each topic, and each topic must be a bound topic of the domain. The part's outcome covers its applies. If an apply refuses, the part is refused with the apply's reason and the topic's name (`vfs:path_is_dir: topic vfs`), and the fact rolls back as usual. There are no extra outcome indexes or receipts.
 
 The write set of a fact is therefore exact once it has run: its signed parts and their applies. The signed write set is exact before it runs: the parts. Nothing is guessed from command text.
 
