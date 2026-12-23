@@ -1,4 +1,4 @@
-import type { LogCheckpoint, PullAfterResponse, StoredLogEntry } from './log-session-types.js'
+import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
@@ -47,6 +47,7 @@ export interface LogSessionAuthorityAccess {
   hostNow(): number
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   lastBootResponse: BootResponse | null
+  takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void>
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
   /** New secrets for the seat of whoever joins; their digests (`SeatSecrets.make`). */
@@ -170,7 +171,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     })
   }
   const response = await session.withHostClock(bootOnce)
-  session.lastBootResponse = response
+  // What came along is kept in the store and not here
+  session.lastBootResponse = { ...response, content: [] }
   // Anonymous boot answers can spend minutes in an edge cache. Keep the
   // current clock estimate until a fresh signed boot or clock sync updates it.
   if (wantAuth && Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
@@ -181,6 +183,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     if (allBootAnchors.length > 0) await session.prewarmAnchors(allBootAnchors)
     for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
     await repairServiceAnchors(session, response)
+    // What is missing or wrong is fetched when it is read
+    await session.takeCheckpointContent(response.content).catch(() => undefined)
     // Install an offered authority checkpoint before pulling authority so cold readers skip historical
     // release/rebind entries and anchors in O(1). If absent or refused, full authority pull runs below.
     if (options?.checkpoints !== false && response.bestCheckpoints[AUTHORITY_DOMAIN] != null) {
@@ -200,12 +204,16 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
         domainLabel(session.domainSpecs.get(domain)) === 'public' && !session.checkpointBases.has(domain) && !(session.knownFacts.get(domain)?.size)).map(([domain]) => domain)
       : []
     for (const domain of deferred) session.bindingsAfterCheckpoint.add(domain)
+    let statements: Promise<number> | undefined
     try {
       const authCp = response.bestCheckpoints[AUTHORITY_DOMAIN] ?? null
       const authCursor = response.cursors?.[AUTHORITY_DOMAIN]
       if (authCp !== null && authCursor !== undefined && cursors[AUTHORITY_DOMAIN] === undefined) {
         await session.takeBootDelta(AUTHORITY_DOMAIN, response.deltaEntries[AUTHORITY_DOMAIN] ?? [], authCursor, authCp)
-        await session.pullAuthority()
+        // Its entries came with the answer, and only the signers' statements about them are missing. Whatever stands on this checkpoint can show already;
+        // a checkpoint that needs more waits for them (`installCheckpoints`)
+        if (session.checkpointBases.has(AUTHORITY_DOMAIN)) statements = session.pullAuthority()
+        else await session.pullAuthority()
       } else {
         const page = firstPage(AUTHORITY_DOMAIN)
         await session.pullAuthority(page ? { from: { entries: '', anchors: '' }, page } : undefined)
@@ -214,6 +222,8 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)
       throw err
     }
+    // Whoever waits for it hears of its failure
+    statements?.catch(() => undefined)
     let unwrappedLockboxCount = 0
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
@@ -243,6 +253,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       if (!page && !cutShort && cursor !== undefined) await session.takeBootDelta(domain, response.deltaEntries[domain] ?? [], cursor, from)
       await session.pullDomain(domain, page)
     }))
+    await statements
     return { response, unwrappedLockboxCount }
 }
 export async function selfAdmit(session: LogSessionAuthorityAccess, params: (

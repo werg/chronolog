@@ -1444,7 +1444,7 @@ export class PeerFactLink {
       request.partial = null
     }
     // Checked against their hashes before anything reads them; a wrong node is a violation
-    try { await this.#o.session.takePeerCheckpointNodes(complete) } catch { refuse('PEER_FACT_CHECKPOINT_MISMATCH') }
+    try { await this.#o.session.takeCheckpointContent(complete) } catch { refuse('PEER_FACT_CHECKPOINT_MISMATCH') }
     request.taken += complete.length
     this.#checkpointBytesReceived += complete.reduce((n, node) => n + node.encoded.byteLength, 0)
     if (request.taken < request.count) return

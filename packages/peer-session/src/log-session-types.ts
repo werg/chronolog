@@ -291,6 +291,8 @@ export interface BootResponse {
    */
   readonly anchors: Readonly<Record<string, readonly AnchorStatement[]>>
   readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
+  /** The content those checkpoints consist of, as `getContent` answers for it, for the domains a device has no cursor in: it starts from them without asking again. What is missing here is fetched as any content. */
+  readonly content: readonly TransferredCasNode[]
   readonly authenticated: boolean
   readonly principalHex: string | null
   readonly genesis: DomainLogGenesis

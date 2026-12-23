@@ -1889,6 +1889,9 @@ export class LogService {
         })),
         principalHex ? this.#lockboxesForCommitted(log, principalHex) : Promise.resolve([]),
       )
+      const roots = domainResults.flatMap(({ best, known }) => known === undefined ? best?.bundle?.roots ?? [] : [])
+      // Without it the device asks for the same, one round later
+      const content = roots.length === 0 ? [] : (await this.getContent(logId, roots, { encodings: ['deflate-raw'], closure: true }).catch(() => ({ nodes: [] }))).nodes
       for (const { domain, best, known, skipAnchors, page, statements } of domainResults) {
         bestCheckpoints[domain] = best
         deltaEntries[domain] = page.entries
@@ -1904,7 +1907,7 @@ export class LogService {
       }
       return {
         authenticated, principalHex, genesis: log.genesis,
-        firstPages, bestCheckpoints, deltaEntries, cursors, anchorCursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
+        firstPages, bestCheckpoints, content, deltaEntries, cursors, anchorCursors, anchors, nowMs: this.#now(), groupEpochs, ...(prefetch ? { prefetch } : {}),
         lockboxes,
       }
     })()

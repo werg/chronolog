@@ -6148,12 +6148,13 @@ export class LogSession {
     return { checkpoint, nodes }
   }
 
-  /** Content nodes of a checkpoint bundle a peer sent: each is stored only if it hashes to its name. */
-  async takePeerCheckpointNodes(nodes: readonly TransferredCasNode[]): Promise<void> {
+  /** Content that came along with checkpoints, from the service or a peer: each node is stored only if it hashes to its name. */
+  async takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void> {
     this.#assertOpen()
     const cas = this.#modulePrograms?.options.cas
     if (cas === undefined || nodes.length === 0) return
-    await cas.putManyVerified(nodes.map(n => ({ hash: n.hash, bytes: n.encoded, partition: 'public' as const })))
+    const plain = await plainCasTransferBodies(nodes.map(n => ({ hash: n.hash, body: n.encoded })), cas.maxChunkBytes + 65_536)
+    await cas.putManyVerified(nodes.map((n, i) => ({ hash: n.hash, bytes: plain[i]!, partition: 'public' as const })))
   }
 
   /** This device's copy of a program body: inline in its registry entry, or in its own CAS (never fetched). */
@@ -11414,6 +11415,7 @@ export class LogSession {
       withHostClock: (...args) => this.#withHostClock(...args),
       get lastBootResponse() { return session.#lastBootResponse },
       set lastBootResponse(value) { session.#lastBootResponse = value },
+      takeCheckpointContent: nodes => this.takeCheckpointContent(nodes),
       get skewMs() { return session.#skewMs },
       set skewMs(value) { session.#skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
@@ -11518,6 +11520,7 @@ export class LogSession {
       states: this.#states,
       checkAuthorityBase: () => this.#checkAuthorityBase(),
       coverAuthority: fromMs => this.#coverAuthority([], fromMs),
+      authorityPulled: () => this.#authorityPull,
       settledHistory: this.#settledHistory,
       domainSpecs: this.#domainSpecs,
       get authorityView() { return session.#authorityView },
