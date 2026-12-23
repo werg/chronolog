@@ -141,6 +141,8 @@ export interface BindRegister {
    * an earlier program (A→B→A) is still told apart from the one its author saw.
    */
   readonly revision: number
+  /** When the log first bound the topic (the author time of its `bind`): a command dated before finds it unbound. */
+  readonly boundMs: number
 }
 
 /** Whether two recorded initial states are the same value (canonical CBOR; absent reads as `null`). */
@@ -2482,6 +2484,8 @@ export interface AuthorityRegistersRecord {
   readonly recoveryRequests: ReadonlyMap<string, RecoveryRequestRegister>
   /** How much history the service keeps (`history_retention`); absent: the default. */
   readonly historyRetention: HistoryRetention | null
+  /** Whether a grant ever opened a topic to non-members, one revoked since included. */
+  readonly tookGuests: boolean
   /** Banned keys and accounts (`ban`). */
   readonly banned: ReadonlySet<string>
   /** Withdrawn facts (`withdraw`). */
@@ -3025,6 +3029,8 @@ export class AuthorityRegisters {
   readonly recoveryRequests: Map<string, RecoveryRequestRegister>
   /** How much history the service keeps (`history_retention`); null: the default (`historyRetentionOf`). */
   historyRetention: HistoryRetention | null = null
+  /** Whether a grant ever opened a topic to non-members (`opensGuestWrites`), one revoked since included. */
+  tookGuests = false
   /** Banned guest keys and accounts (`ban`: a key's hex, or `account:<id>`). */
   readonly banned: Set<string>
   /** Withdrawn facts (`withdraw`), by fact id. */
@@ -3135,6 +3141,7 @@ export class AuthorityRegisters {
     this.guardians = src.guardians
     this.recoveryRequests = cloneMap(src.recoveryRequests)
     this.historyRetention = src.historyRetention
+    this.tookGuests = src.tookGuests
     this.banned = cloneSet(src.banned)
     this.withdrawn = cloneSet(src.withdrawn)
     this.displayNames = cloneMap(src.displayNames)
@@ -3174,6 +3181,7 @@ export class AuthorityRegisters {
       if (entry !== undefined) r.registry.set(d.finality.verifier, [{ from: GENESIS_POSITION, ...entry }])
     }
     r.authorityRules = [{ from: GENESIS_POSITION, rules: genesis.authorityRules }]
+    r.tookGuests = opensGuestWrites(r)
     return r
   }
 
@@ -3223,6 +3231,7 @@ export class AuthorityRegisters {
       guardians: this.guardians,
       recoveryRequests: this.recoveryRequests,
       historyRetention: this.historyRetention,
+      tookGuests: this.tookGuests,
       banned: this.banned,
       withdrawn: this.withdrawn,
       displayNames: this.displayNames,
@@ -3284,6 +3293,7 @@ export class AuthorityRegisters {
     r.guardians = record.guardians
     for (const [k, v] of record.recoveryRequests) r.recoveryRequests.set(k, v)
     r.historyRetention = record.historyRetention
+    r.tookGuests = record.tookGuests
     for (const v of record.banned) r.banned.add(v)
     for (const v of record.withdrawn) r.withdrawn.add(v)
     for (const [k, v] of record.displayNames) r.displayNames.set(k, v)
@@ -4613,6 +4623,7 @@ export function applyAuthorityFact(
             interpreterRef,
             programHash,
             revision: 0,
+            boundMs: nowMs,
           })
           break
         }
@@ -4646,6 +4657,7 @@ export function applyAuthorityFact(
             programHash,
             ...(bound.migrations ? { migrations: bound.migrations, migrationDepths: { ...bound.migrationDepths, [bound.programHash]: bound.migrations.length } } : {}),
             revision: bound.revision + 1,
+            boundMs: bound.boundMs,
           })
           // Local override auto-detaches this topic from any release track with `detachOnLocalOverride: true`.
           for (const [trackId, tr] of next.tracks) {
@@ -5176,6 +5188,8 @@ export function applyAuthorityFact(
       if (readers.length > 0) priorGroupReaders.set(group, readers)
     }
   }
+
+  if (!next.tookGuests && (touchedGrants.size > 0 || rolesChanged || fullSync)) next.tookGuests = opensGuestWrites(next)
 
   let evaluation: ReferenceResult
   let after: AuthorityState

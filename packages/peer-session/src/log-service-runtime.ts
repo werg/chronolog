@@ -50,6 +50,9 @@ import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
   type LogSignalFrame, type PresenceTick,
 } from './log-signal-frame.js'
+/** A guest fact the service counts (`EntryKeys.guests`); its limits are those of the authority as it stands when it is counted. */
+type HeldGuestFact = Omit<GuestQuotaCarried, 'limits'>
+
 interface HostLogState {
   readonly genesis: DomainLogGenesis
   /** The authority registers folded in authored order from every authority fact held (provisional: replicas decide finality). */
@@ -2093,7 +2096,7 @@ export class LogService {
     // The window, and before it the look back that says whether a key is new (counted as they stand)
     const since = Math.max(0, Math.min(from, t - guestQuotaLookBackMs(item.limits)))
     for (const row of await this.#scanRange(prefix, logTimeKey(since), logTimeKey(to))) {
-      const c = decodeRecord<GuestQuotaCarried>(row.value)
+      const c = decodeRecord<HeldGuestFact>(row.value)
       if (c.id === factId || withdrawn.has(c.id)) continue
       const regs = await this.#registersBefore(log, c.t)
       if (opensGuestWrites(regs)) held.push({ ...c, limits: guestLimitsOf(regs.guestLimits), ...(c.t < from ? { decided: true as const } : {}) })
@@ -2105,7 +2108,7 @@ export class LogService {
     if (crowded || guestQuotaExcluded([...held, item]).has(factId)) {
       return { ok: false, code: 'quota', reason: `past the log's guest limits in the window ${from}..${to} of its author time` }
     }
-    this.#put(prefix + logTimeKey(t) + '-' + factId, { id: factId, t, key: item.key, account: item.account, bytes: item.bytes } satisfies GuestQuotaCarried)
+    this.#put(prefix + logTimeKey(t) + '-' + factId, { id: factId, t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
     return null
   }
 
@@ -2156,7 +2159,7 @@ export class LogService {
     const own: number[] = []
     const since = Math.max(0, Math.min(from, nowMs - guestQuotaLookBackMs(limits)))
     for (const row of await this.#scanRange(EntryKeys.guests(log.genesis.logId), logTimeKey(since), logTimeKey(from + limits.windowMs))) {
-      const c = decodeRecord<GuestQuotaCarried>(row.value)
+      const c = decodeRecord<HeldGuestFact>(row.value)
       if (c.key === keyHex) own.push(c.t)
       if (c.t < from) continue
       for (const who of ['log', `key:${c.key}`, ...(c.account !== null ? [`account:${c.account}`] : [])]) facts.set(who, (facts.get(who) ?? 0) + 1)
@@ -3587,7 +3590,7 @@ export class LogService {
           if (fact === undefined) continue
           const id = computeFactId(fact)
           const item = await this.#guestQuotaItemAt(log, id, fact)
-          if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies GuestQuotaCarried)
+          if (item !== null) this.#put(EntryKeys.guests(logId) + logTimeKey(item.t) + '-' + id, { id, t: item.t, key: item.key, account: item.account, bytes: item.bytes } satisfies HeldGuestFact)
           // And the sign-ins the restored guest facts carried (signals)
           const signedIn = item?.account != null ? signedInGuestOf(fact) : null
           if (signedIn !== null) {

@@ -56,14 +56,14 @@ export interface LogSessionAuthorityAccess {
   applyNewBindings(): Promise<void>
 }
 
-export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initialPage?: PullAfterResponse): Promise<number> {
-  if (!session.host) return 0
+/** Pull the authority's new facts: how many were new, and whether the log withdrew more facts with them (`foldWithoutWithdrawn`). */
+export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initialPage?: PullAfterResponse): Promise<{ readonly added: number; readonly withdrew: boolean }> {
+  if (!session.host) return { added: 0, withdrew: false }
   const genesis = await session.logGenesis()
   const view = session.ensureAuthorityView(genesis)
     const withdrawnBefore = view.latest().registers.withdrawn.size
     const added = await session.pullDomain(AUTHORITY_DOMAIN, initialPage)
-  if (view.latest().registers.withdrawn.size > withdrawnBefore) await foldWithoutWithdrawn(session)
-  return added
+  return { added, withdrew: view.latest().registers.withdrawn.size > withdrawnBefore }
 }
 
 /**
@@ -72,7 +72,7 @@ export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initi
  * one whose checkpoint base predates the withdrawal (`withdrawn` in its header) waits for an
  * administrator's checkpoint that leaves them out (`checkpointStale`).
  */
-async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise<void> {
+export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise<void> {
   const withdrawn = session.authorityView!.latest().registers.withdrawn
   for (const domain of session.domainSpecs.keys()) {
     const settled = session.settledHistory.get(domain) ?? []

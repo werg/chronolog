@@ -70,6 +70,8 @@ export interface LogSessionCheckpointsAccess {
   forgetFolds(domain: string): void
   /** Check an installed authority base against the authority history, in the background (`LogSession`). */
   checkAuthorityBase(): void
+  /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
+  coverAuthority(fromMs: number): Promise<void>
 }
 
 /** Export the final fold and referenced content at the domain's final cut. */
@@ -94,12 +96,14 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     for (const domain of session.domainSpecs.keys()) {
       if (!session.settledEngines.has(domain)) await session.rebuildDomainEngine(domain)
       const engine = session.settledEngines.get(domain)?.engine
-      if (engine === undefined) continue
-      for (const hash of engine.topicPrograms().values()) {
+      const keep = (hash: string, binding = view.bindingOfProgram(domain, hash)) => {
         const key = `${domain}\0${hash}`
-        if (atCut.has(key) || kept.has(key)) continue
-        const binding = view.bindingOfProgram(domain, hash)
-        if (binding !== undefined) kept.set(key, binding)
+        if (!atCut.has(key) && !kept.has(key) && binding !== undefined) kept.set(key, binding)
+      }
+      for (const hash of engine?.topicPrograms().values() ?? []) keep(hash)
+      // Not final here through the cut: a topic made before it may turn up yet, on any earlier program
+      if (engine === undefined || (session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY) < throughMs) {
+        for (const binding of view.replacedBindings(domain)) keep(binding.programHash, binding)
       }
     }
     const programBindings = [...kept].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, b]) => b)
@@ -115,6 +119,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       ...(anchorHeads.length > 0 ? { anchorHeads } : {}),
       authority: {
         registers: at.registers.toRecord(),
+        history: view.historyThrough(throughMs),
         ...(Object.keys(inlineBodies).length > 0 ? { inlineBodies } : {}),
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
@@ -381,6 +386,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
           const registers = AuthorityRegisters.fromRecord(header.authority.registers)
           if (registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
+          if (typeof header.authority.history !== 'string' || !/^[0-9a-f]{64}$/u.test(header.authority.history)) throw new Error('CHECKPOINT_HISTORY_INVALID')
           const existingAuth = session.authorityView
           // A trust shortcut, checked: its signer anchors the page (owner or admin) in the registers it
           // signs, and in any later authority this device already folded. The registers themselves
@@ -401,6 +407,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           view.installBase({
             throughMs: header.throughMs,
             entryCount: header.entryCount,
+            history: header.authority.history,
             registers,
             ...(header.authority.inlineBodies !== undefined ? { inlineBodies: header.authority.inlineBodies } : {}),
             ...(Array.isArray(header.authority.programBindings) ? { programBindings: header.authority.programBindings } : {}),
@@ -414,6 +421,9 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           installed.push(AUTHORITY_DOMAIN)
           continue
         }
+        domain = candidate.checkpoint?.claim?.domain ?? '?'
+        // Judged by the authority at its cut, which may lie before the authority's own checkpoint
+        await session.coverAuthority(candidate.checkpoint.claim.throughMs)
         const { header, nodes, headerText, claim } = checkPublished(session, trustedCap, candidate, d => { domain = d })
         if (rebase.has(domain)) {
           if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
@@ -466,6 +476,8 @@ export async function addPastCheckpoints(session: LogSessionCheckpointsAccess, c
   for (const candidate of candidates) {
     let domain = '?'
     try {
+      domain = candidate.checkpoint?.claim?.domain ?? '?'
+      await session.coverAuthority(candidate.checkpoint.claim.throughMs)
       const { header, nodes, claim } = checkPublished(session, 'anchor', candidate, d => { domain = d })
       await takeContent(session, header, nodes)
       session.keepPastCheckpoint({ ...header, stateRoot: claim.stateRoot })

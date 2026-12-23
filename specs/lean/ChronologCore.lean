@@ -441,6 +441,32 @@ theorem checkpoint_fold_equivalence {State Command : Type} (step : State → Com
   | nil => rfl
   | cons command rest induction => exact induction (step initial command)
 
+-- A fact is judged by the authority as it stood at the fact's time, so the transition function is
+-- the same only where the reader's authority answers as the whole history does (`covers`). An
+-- authority checkpoint newer than the domain's does not, by itself.
+theorem checkpoint_fold_under_authority {State Command Authority : Type}
+    (step : Authority → State → Command → State) (whole held : Command → Authority)
+    (initial : State) (initialPrefix suffix : List Command)
+    (covers : ∀ command ∈ suffix, held command = whole command) :
+    foldOps (fun state command => step (held command) state command)
+      (foldOps (fun state command => step (whole command) state command) initial initialPrefix) suffix =
+    foldOps (fun state command => step (whole command) state command) initial (initialPrefix ++ suffix) := by
+  rw [← checkpoint_fold_equivalence]
+  generalize foldOps (fun state command => step (whole command) state command) initial initialPrefix = start
+  induction suffix generalizing start with
+  | nil => rfl
+  | cons command rest induction =>
+    show foldOps _ (step (held command) start command) rest = foldOps _ (step (whole command) start command) rest
+    rw [covers command (List.mem_cons_self ..)]
+    exact induction (fun c inRest => covers c (List.mem_cons_of_mem _ inRest)) _
+
+-- Without `covers` it fails: one write by a member (true) who is none any more at the authority's cut.
+theorem later_authority_is_no_answer :
+    ∃ (step : Bool → Nat → Unit → Nat) (whole held : Unit → Bool),
+      foldOps (fun state command => step (held command) state command) 0 [()] ≠
+      foldOps (fun state command => step (whole command) state command) 0 [()] :=
+  ⟨fun member count _ => if member then count + 1 else count, fun _ => true, fun _ => false, by decide⟩
+
 inductive ApplicationDecision (State Effect : Type) where
   | accepted (state : State) (effects : List Effect)
   | rejected (code : Nat)

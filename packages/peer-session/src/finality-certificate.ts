@@ -418,7 +418,7 @@ function decide(input: DecisionInput): Decision | null {
         const segment = segmentOf(bindings[i]!)
         const until = i + 1 < bindings.length ? bindings[i + 1]!.from - 1 : Number.POSITIVE_INFINITY
         const result = decideDomain({
-          book, policy, facts: facts.filter(f => f.t >= from && f.t <= until), segments: view.signerSegments(policy), decidedElsewhere, genesisMs: input.genesis.createdAtMs,
+          book, policy, facts: facts.filter(f => f.t >= from && f.t <= until), segments: view.signerSegments(policy, from), decidedElsewhere, genesisMs: input.genesis.createdAtMs,
           signersKnownThrough: authority || policy.roles.length === 0 ? Number.POSITIVE_INFINITY : ceiling,
           ceiling: authority ? until : Math.min(ceiling, until),
           ...(authority ? { selfDetermined: policy.roles.length > 0 } : {}),

@@ -16,8 +16,8 @@ const descriptorCas = new ContentAddressedStore({ store: new MemoryBytesStore() 
 const DESCRIPTOR = descriptorCas.putSync(MACHINE_DESCRIPTOR, [], 'public')
 const IMAGE = hex(2), RAM_S1 = hex(3), RAM_S2 = hex(4), HOT = hex(5)
 
-function binding(b: Omit<BindRegister, 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
-  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b }
+function binding(b: Omit<BindRegister, 'programHash' | 'exportName' | 'initialState' | 'builtins' | 'revision' | 'boundMs' | 'interpreter' | 'interpreterRef'> & Partial<BindRegister>): BindRegister {
+  const full = { exportName: 'default', builtins: {}, initialState: null, revision: 0, boundMs: 0, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...b }
   return { ...full, programHash: bindingProgramHash(full) }
 }
 

@@ -277,6 +277,8 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
     ['a checkpoint with a failed content check', '/\\ fault # "content"', '/\\ TRUE', 'ValidBaseOnly'],
     ['ignoring an independent replay request', '/\\ trust = "owners"', '/\\ TRUE', 'ParanoidReplays'],
     ['using present-day authority for a historical claim', '/\\ eligibleAtClaim\n', '/\\ eligibleNow\n', 'ValidBaseOnly'],
+    ['folding by an authority checkpoint newer than the fact', '  /\\ Covered\n', '', 'JudgedByItsTime'],
+    ['taking an authority history that is not the checkpoint\'s', 'MayTakeHistory == history = "whole"', 'MayTakeHistory == history # "none"', 'JudgedByItsTime'],
     ['discarding a valid checkpoint after authority changes', '/\\ eligibleAtClaim\n', '/\\ eligibleAtClaim /\\ eligibleNow\n', 'PreferValidBase'],
     ['restarting from genesis over a stored checkpoint', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == IF kept = "valid" THEN cursor ELSE 0', 'TailOnly'],
     ['refolding the tail over a valid kept fold', 'Resume == IF kept = "valid" THEN cursor ELSE base', 'Resume == base', 'KeptFoldResumes'],

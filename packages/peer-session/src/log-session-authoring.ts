@@ -97,6 +97,8 @@ export interface LogSessionAuthoringAccess {
   /** `fn` alone in `domain`, while its fold may go on: for short steps that start or join it. */
   inDomain<T>(domain: string, fn: () => Promise<T>): Promise<T>
   /** Fold an authored fact held by now, at its place; `outcomes` follows (null: the fold stopped before it). Within `inDomain`. */
+  /** Resolves once the authority answers for every time the domains here ask about; undefined where it does already. */
+  coverAuthority(): Promise<void> | undefined
   appendLive(domain: string, fact: SignedFact, factId: string, prepared?: PreparedFold): Promise<{ readonly outcomes: Promise<readonly CommandOutcomeRecord[] | null> }>
   readonly pendingOutbox: PendingOutboxItem[]
   notifyChange(domains: readonly string[]): void
@@ -433,6 +435,8 @@ async function stageAuthored(session: LogSessionAuthoringAccess, domain: string,
   // carry inline claims (inside the domain's encrypted fact envelope — never unsealed to the host).
   const attesting = options.attest === true && session.canIAttest(claimSource, options.nowMs)
   // One after another on a topic: each claims what it computes on the state the one before it left
+  const covering = session.coverAuthority()
+  if (covering !== undefined) await covering
   const release = attesting ? await turnOn(session, domain, topics) : undefined
   let movedAt = session.foldMoves(domain)
   let placed: { readonly folded: Awaited<ReturnType<LogSessionAuthoringAccess['appendLive']>> | null; readonly factId: string }

@@ -23,7 +23,6 @@ import {
   evaluationOf,
   guestStanding,
   isJoined,
-  opensGuestWrites,
   partToAssertion,
   signsAs,
   type AuthorityFoldSession,
@@ -69,21 +68,48 @@ function wordsOf(caps: readonly string[], account: string | undefined, declared:
   return [...words, ...caps.filter(c => declared.has(c))]
 }
 
-const EMPTY_TIMES: ReadonlyMap<string, number> = new Map()
-
 export interface AuthorityCheckpointBase {
   readonly throughMs: number
   readonly entryCount: number
+  /** `LogCheckpointHeader.authority.history`. */
+  readonly history: string
   readonly registers: AuthorityRegisters
   readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
   /** Bindings before the cut whose programs topics still run (`LogCheckpointHeader.authority.programBindings`). */
   readonly programBindings?: readonly BindRegister[]
 }
 
+const NO_HISTORY = '0'.repeat(64)
+
+/**
+ * `from` carried on over `facts`, one hash per fact in authored order: however many checkpoints lie
+ * between, the same facts give the same digest.
+ */
+function historyDigest(from: string, facts: readonly (readonly [string, SignedFact])[]): string {
+  return facts.map(([id, fact]) => ({ id, t: fact.authorTime ?? 0 })).sort(compareAuthored)
+    .reduce((digest, { id }) => bytesToHex(sha256Sync(utf8(`chronolog/authority-history/v1\n${digest}\n${id}`))), from)
+}
+
+/**
+ * A question about the authority before the checkpoint it started from, whose history is not held
+ * here (`LogAuthorityView.startsAtMs`). The registers at the checkpoint are no answer: a member it no
+ * longer names may have written before it. The caller loads the history first (`completeHistory`).
+ */
+export class AuthorityBeforeBaseError extends Error {
+  readonly code = 'AUTHORITY_BEFORE_BASE' as const
+  constructor(askedMs: number, startsAtMs: number) {
+    super(`AUTHORITY_BEFORE_BASE: asked for the authority as of ${askedMs}, and it starts here from a checkpoint at ${startsAtMs}`)
+  }
+}
+
 export class LogAuthorityView {
   readonly #genesis: DomainLogGenesis
   readonly #initial: AuthorityRegisters
   #base: AuthorityCheckpointBase | null = null
+  /** Facts at or before the base, by id: they answer nothing until they are found to be all of them (`completeHistory`). */
+  readonly #past = new Map<string, SignedFact>()
+  /** The registers after each fact of the history through the base, once it is complete. */
+  #pastSnapshots: ReadonlyMap<number, AuthorityRegisters> | null = null
   /** Every authority fact this replica holds, by fact id. */
   readonly #facts = new Map<string, SignedFact>()
   /** Facts refused as late (`decideDomain`): never folded. */
@@ -106,6 +132,11 @@ export class LogAuthorityView {
   get size(): number { return (this.#base?.entryCount ?? 0) + this.#facts.size }
   /** Installed authority checkpoint base, if this replica started from one instead of genesis. */
   get base(): AuthorityCheckpointBase | null { return this.#base }
+  /**
+   * The first time this view answers for: every question about the authority as of an earlier one
+   * throws (`AuthorityBeforeBaseError`). `-Infinity` where it holds the whole history.
+   */
+  get startsAtMs(): number { return this.#base === null || this.#pastSnapshots !== null ? Number.NEGATIVE_INFINITY : this.#base.throughMs }
   /** Changes whenever the fold changes. */
   get version(): number { return this.#version }
   has(factId: string): boolean { return this.#facts.has(factId) }
@@ -116,6 +147,8 @@ export class LogAuthorityView {
   /** Start this authority view from a verified checkpoint base; facts after `base.throughMs` fold on top. */
   installBase(base: AuthorityCheckpointBase): void {
     this.#base = base
+    this.#past.clear()
+    this.#pastSnapshots = null
     if (base.inlineBodies !== undefined) {
       for (const [ref, bytes] of Object.entries(base.inlineBodies)) {
         try {
@@ -130,6 +163,39 @@ export class LogAuthorityView {
       if ((fact.authorTime ?? 0) <= base.throughMs) this.#facts.delete(id)
     }
     this.#refold()
+  }
+
+  /** Keep facts at or before the base (their signatures checked by the caller) towards its history. */
+  keepPast(facts: readonly SignedFact[]): void {
+    if (this.#pastSnapshots !== null) return
+    for (const fact of facts) this.#past.set(computeFactId(fact), fact)
+  }
+
+  /** The facts kept towards the base's history. */
+  pastFacts(): readonly SignedFact[] { return [...this.#past.values()] }
+
+  /**
+   * Whether the facts kept (`keepPast`) are the history the base stands for: the facts it names,
+   * and they fold to its very registers. From then on this view answers for every time. Any other
+   * facts answer nothing: the base was forged, or one is missing (the admission of a member removed
+   * since leaves no trace in the registers, so those alone do not show it).
+   */
+  completeHistory(): boolean {
+    const base = this.#base
+    if (base === null || this.#pastSnapshots !== null) return true
+    const past = [...this.#past].filter(([, f]) => (f.authorTime ?? 0) <= base.throughMs)
+    if (historyDigest(NO_HISTORY, past) !== base.history) return false
+    const history = foldLogAuthority(this.#genesis, past.map(([, f]) => f), undefined, true)
+    if (authorityRegistersDigest(history.registers) !== authorityRegistersDigest(base.registers)) return false
+    for (const fact of this.#past.values()) this.#keepInlineBodies(fact)
+    this.#pastSnapshots = history.snapshots
+    this.#times.clear()
+    return true
+  }
+
+  /** The digest of every fact folded through `throughMs`, those the base stands for included (`LogCheckpointHeader.authority.history`). */
+  historyThrough(throughMs: number): string {
+    return historyDigest(this.#base?.history ?? NO_HISTORY, [...this.#facts].filter(([id, f]) => (f.authorTime ?? 0) <= throughMs && !this.#excluded.has(id)))
   }
 
   /** Take authority facts whose signatures the caller verified (they are not checked again on any refold); returns how many were new. */
@@ -206,13 +272,20 @@ export class LogAuthorityView {
     }
   }
 
+  /** The registers the timeline starts from: the genesis's, or those of a base whose history is not held. */
   #startRegisters(): AuthorityRegisters {
-    return this.#base?.registers ?? this.#initial
+    return this.#base !== null && this.#pastSnapshots === null ? this.#base.registers : this.#initial
+  }
+
+  /** The registers after each author time this view holds, oldest first: from the genesis, or from the base. */
+  *#snapshots(): Iterable<readonly [number, AuthorityRegisters]> {
+    if (this.#pastSnapshots !== null) yield* this.#pastSnapshots
+    if (this.#timeline !== undefined) yield* this.#timeline.snapshots
   }
 
   /** The registers after every fact this replica folded: each register's whole segment history. */
   #latestRegisters(): AuthorityRegisters {
-    return this.#timeline?.registers ?? this.#startRegisters()
+    return this.#timeline?.registers ?? this.#base?.registers ?? this.#initial
   }
 
   /** The privacy in force for `domain` at author time `position` (`domain_privacy`; the genesis seeds it). */
@@ -247,11 +320,14 @@ export class LogAuthorityView {
   /**
    * The signers of a settlement policy per author time: its keys and every principal holding one of
    * its roles in the state before that time, each with its weight (a named key's, else 1). Segments
-   * start where the set changes.
+   * start where the set changes. `from`: the earliest author time the caller decides; the first
+   * segment holds for every earlier one, which says nothing about a time before this view starts.
    */
-  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights'>): SignerSegment[] {
+  signerSegments(policy: Pick<ResolvedSettlement, 'roles' | 'keys' | 'weights'>, from: number): SignerSegment[] {
     const { roles, keys } = policy
     if (roles.length === 0) return staticSignerSegments(policy)
+    // Who signs for a time is decided by the state before it
+    if (from <= this.startsAtMs) throw new AuthorityBeforeBaseError(from, this.startsAtMs)
     const genesis = authorityGenesisOf(this.#genesis)
     // A role names the anchor holders whose capabilities on the page include all of it (`signsAs`)
     const setOf = (regs: AuthorityRegisters, at: number): SignerSegment => {
@@ -259,8 +335,8 @@ export class LogAuthorityView {
       for (const p of authorityPrincipals(regs)) if (signsAs(genesis, regs, p, roles, at)) out.add(p)
       return withWeights(Number.NEGATIVE_INFINITY, [...out].sort(), policy.weights)
     }
-    const segments: SignerSegment[] = [setOf(this.#startRegisters(), this.#base?.throughMs ?? 0)]
-    for (const [ms, regs] of this.#timeline?.snapshots ?? []) {
+    const segments: SignerSegment[] = [setOf(this.#startRegisters(), Number.isFinite(this.startsAtMs) ? this.startsAtMs : 0)]
+    for (const [ms, regs] of this.#snapshots()) {
       const { signers, weights } = setOf(regs, ms)
       const last = segments.at(-1)!
       if (signers.length === last.signers.length && signers.every((s, i) => s === last.signers[i])) continue
@@ -276,8 +352,9 @@ export class LogAuthorityView {
 
   /** The registers through `timeMs` (`atTime` without evaluating them). */
   registersAt(timeMs: number): AuthorityRegisters {
+    if (timeMs < this.startsAtMs) throw new AuthorityBeforeBaseError(timeMs, this.startsAtMs)
     let registers = this.#startRegisters()
-    for (const [ms, snapshot] of this.#timeline?.snapshots ?? []) {
+    for (const [ms, snapshot] of this.#snapshots()) {
       if (ms > timeMs) break
       registers = snapshot
     }
@@ -286,20 +363,14 @@ export class LogAuthorityView {
 
   /** Whether the log took guest writes at any time (a grant opening a topic to non-members, `opensGuestWrites`). */
   everTookGuests(): boolean {
-    if (opensGuestWrites(this.#startRegisters())) return true
-    for (const [, snapshot] of this.#timeline?.snapshots ?? []) if (opensGuestWrites(snapshot)) return true
-    return false
+    return this.#latestRegisters().tookGuests
   }
 
   atTime(timeMs: number): AuthorityAt {
     if (timeMs === Number.MAX_SAFE_INTEGER) timeMs = this.latestTimeMs
     const cached = this.#times.get(timeMs)
     if (cached) return cached
-    let registers = this.#startRegisters()
-    for (const [ms, snapshot] of this.#timeline?.snapshots ?? []) {
-      if (ms > timeMs) break
-      registers = snapshot
-    }
+    const registers = this.registersAt(timeMs)
     const genesis = authorityGenesisOf(this.#genesis)
     const evaluation = perfTime('fold.authority.at', () => evaluationOf(genesis, registers))
     const at = { timeMs, registers, evaluation, state: authorityStateOf(genesis, registers, evaluation) }
@@ -412,7 +483,7 @@ export class LogAuthorityView {
     const latest = find(this.#latestRegisters())
     if (latest !== undefined) return latest
     const snapshots: AuthorityRegisters[] = []
-    for (const [, registers] of this.#timeline?.snapshots ?? []) snapshots.push(registers)
+    for (const [, registers] of this.#snapshots()) snapshots.push(registers)
     for (let i = snapshots.length - 1; i >= 0; i--) {
       const b = find(snapshots[i]!)
       if (b !== undefined) return b
@@ -426,28 +497,23 @@ export class LogAuthorityView {
     return undefined
   }
 
-  #boundSince: { readonly version: number; readonly byDomain: ReadonlyMap<string, ReadonlyMap<string, number>> } | null = null
+  /** Every binding of `domain` this view knows, one per program: those replaced since and those its base carries too. */
+  replacedBindings(domain: string): readonly BindRegister[] {
+    const out = new Map<string, BindRegister>()
+    const take = (b: BindRegister) => { if (b.domain === domain) out.set(b.programHash, b) }
+    for (const b of this.#base?.programBindings ?? []) if (bindingProgramHash(b) === b.programHash) take(b)
+    for (const [, registers] of this.#snapshots()) for (const b of registers.bindings.values()) take(b)
+    return [...out.values()]
+  }
 
   /**
-   * When each topic of `domain` is first bound on-log (author time), across the whole timeline;
-   * topics the genesis binds are absent. A command dated before it finds the topic unbound
-   * (`DomainFoldEngine.setBoundSince`). One pass over the timeline per authority change.
+   * When each topic of `domain` is first bound on-log (`BindRegister.boundMs`), a checkpoint's
+   * topics included. A command dated before it finds the topic unbound (`DomainFoldEngine.setBoundSince`).
    */
   boundSince(domain: string): ReadonlyMap<string, number> {
-    if (this.#boundSince?.version !== this.#version) {
-      const initial = new Set([...this.#initial.bindings.values()].map(b => `${b.domain}\0${b.topic}`))
-      const byDomain = new Map<string, Map<string, number>>()
-      for (const [ms, snapshot] of this.#timeline?.snapshots ?? []) {
-        for (const b of snapshot.bindings.values()) {
-          if (initial.has(`${b.domain}\0${b.topic}`)) continue
-          let times = byDomain.get(b.domain)
-          if (times === undefined) byDomain.set(b.domain, times = new Map<string, number>())
-          if (!times.has(b.topic)) times.set(b.topic, ms)
-        }
-      }
-      this.#boundSince = { version: this.#version, byDomain }
-    }
-    return this.#boundSince.byDomain.get(domain) ?? EMPTY_TIMES
+    const out = new Map<string, number>()
+    for (const b of this.#latestRegisters().bindings.values()) if (b.domain === domain) out.set(b.topic, b.boundMs)
+    return out
   }
 }
 

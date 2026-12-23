@@ -3,7 +3,7 @@ import { decodeKernelCbor, encodeKernelCbor, type DomainFoldState, type TopicPag
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { TransferredCasNode } from './log-session-types.js'
 import type { AnchorChainHead } from './log-anchors.js'
-import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority.js'
+import type { AuthorityRegistersRecord, BindRegister, GuestLimits } from './datalog-authority.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 
 /**
@@ -82,6 +82,8 @@ export interface LogCheckpointHeader {
   /** For `domain === 'authority'`: lossless `AuthorityRegisters.toRecord()` snapshot and active inline program bodies at `throughMs`. */
   readonly authority?: {
     readonly registers: AuthorityRegistersRecord
+    /** Digest of the ids of the facts the registers were folded from, in order (`LogAuthorityView.historyThrough`): a reader given the history knows whether it is all of it. */
+    readonly history: string
     readonly inlineBodies?: Readonly<Record<string, Uint8Array>>
     /**
      * Bindings of programs the bindings at the cut no longer name but a topic still runs: a
@@ -100,6 +102,8 @@ export interface GuestQuotaCarried {
   readonly key: string
   readonly account: string | null
   readonly bytes: number
+  /** The guest limits at its time: the reader's authority may start after it. */
+  readonly limits: Required<GuestLimits>
 }
 
 /** A checkpoint ready to publish: the header, its root (what a claim signs) and the content it names. */

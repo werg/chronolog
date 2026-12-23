@@ -98,6 +98,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
             session.ensureAuthorityView(genesis).installBase({
               throughMs: b.throughMs,
               entryCount: b.entryCount,
+              history: b.authority.history,
               registers,
               ...(b.authority.inlineBodies !== undefined ? { inlineBodies: b.authority.inlineBodies } : {}),
               ...(Array.isArray(b.authority.programBindings) ? { programBindings: b.authority.programBindings } : {}),
