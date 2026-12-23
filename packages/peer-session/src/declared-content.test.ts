@@ -54,7 +54,7 @@ async function committee() {
     onTestFinished(() => member.close())
     members.push(member)
   }
-  const list = (app: LogApplicationSession) => app.query('pay', null) as Promise<string[] | null>
+  const list = (app: LogApplicationSession) => app.query<string[] | null>('pay', null)
   const settled = (app: LogApplicationSession, id: string) => app.session.sequenceCertificates('pay').some(c => c.batch.ids.includes(id))
   /** An entry by `by` that names `content`, given over links alone: a service would refuse it. */
   const naming = async (by: number, input: string, content: readonly string[], to = apps) => {
