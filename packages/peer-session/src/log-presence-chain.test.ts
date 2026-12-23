@@ -9,7 +9,7 @@ import { LOG_PRESENCE_TOPIC, LogSignals, type LogSignalsHost } from './log-signa
 import { encodeLogWire } from './log-wire.js'
 
 /**
- * Presence hash chains (docs/PQC_AT_SCALE.md, item 4): a signed presence frame anchors a chain,
+ * Presence hash chains (docs/PQC_AT_SCALE.md): a signed presence frame anchors a chain,
  * and each unchanged refresh through the relay reveals its next step instead of signing again.
  */
 

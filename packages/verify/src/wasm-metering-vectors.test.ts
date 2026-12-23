@@ -21,14 +21,9 @@ interface Vector {
   readonly memoryHash: string | null
 }
 
-// Captured from published a4df88b88aca3a041b73d5a39f0507927460dde8 before
-// extracting the shared meter. Raw input bytes keep this gate independent of
-// Binaryen emission. Updating these values requires a reviewed semantic change;
-// the native-only experimental admission must not change existing profiles.
-// Reviewed change (2669c473): every module gains the `__chronolog_grow_refused`
-// global and export, one scratch local per function, and a check after each
-// `memory.grow` that traps when the host refused growth within the declared
-// maximum. The metered hashes moved; fuel, depth, results and memory did not.
+// What the meter makes of fixed input bytes: the metered module, its fuel, depth and result. Devices
+// must agree on all of it, so a change here is a change of the protocol. The inputs are raw bytes,
+// so they don't depend on what Binaryen emits.
 const vectors: readonly Vector[] = [
   {
     "name": "loop, branch and indirect nested call",
@@ -196,7 +191,7 @@ function wasm(wat: string): Uint8Array {
   } finally { module.dispose() }
 }
 
-describe('published Wasm metering compatibility', () => {
+describe('Wasm metering vectors', () => {
   it('assembles code spanning multiple pages with a large function and an untouched data tail', () => {
     const source = wasm('(module (memory (export "memory") 1 1) ' +
       '(func (nop)) '.repeat(1500) +
@@ -212,7 +207,7 @@ describe('published Wasm metering compatibility', () => {
     expect((exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global).value).toBe(0)
   })
 
-  it.each(vectors)('preserves canonical bytes, fuel and behavior: $name', vector => {
+  it.each(vectors)('gives the same bytes, fuel and behavior on every device: $name', vector => {
     const instance = instantiate(vector, 100_000)
     const result = instance.run()
     expect(String(result)).toBe(vector.result)

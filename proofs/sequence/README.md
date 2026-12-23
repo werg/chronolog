@@ -24,9 +24,6 @@ representative, signature); the recipient checks every signature outside the zkV
 (`packages/materializer/src/page-signature-rows.ts`). Disclosed rows allow linkability
 and candidate-message tests.
 
-The v2 operation-sequence guests (`core`, `guest`, `host`, `methods`, `external`), their
-records template and fixtures are deleted; page logs do not use the v2 operation codec.
-
 ## Build and verification
 
 Use the [shared pinned toolchain](../common/README.md), then run from the repository root:

@@ -1,8 +1,7 @@
 # Verified observations on page logs
 
 Status: implemented for page logs (`LogSession`, `LogApplicationSession`, `LogService`). It brings
-the observation protocol ([verified sharing](VERIFIED_SHARING.md),
-[sequence proofs](SEQUENCE_PROOFS.md)) to the log every Tendriller page runs on: replay evidence,
+the observation protocol ([verified sharing](VERIFIED_SHARING.md)) to the log every Tendriller page runs on: replay evidence,
 page-fact proofs (the pinned page guests in `proofs/sequence/page`), on-log consent, the outbox,
 following and the outsider verifier.
 
@@ -138,20 +137,19 @@ publishes a verified tally without publishing the ballots.
 
 ## Proof evidence
 
-**The guests.** `proofs/sequence/page` holds a pair of RISC Zero guests over v3 page facts, built
-and pinned with the v2 sequence guests (`tools/build-sequence-proof.mjs`) in their own workspace, so
-the v2 images and receipts stay as they are. The pinned verifier WASM accepts both; it picks the
-image by the journal's format.
+**The guests.** `proofs/sequence/page` holds a pair of RISC Zero guests over page facts, built and
+pinned by `tools/build-sequence-proof.mjs`. The pinned verifier WASM picks the image by the
+journal's format.
 
-| | v2 guests | Page-fact guests |
-| --- | --- | --- |
-| Input | `SignedOperation` core (8-key CBOR) | each fact's signed payload (`encodeUnsignedFactPayload`, canonical kernel CBOR) and signature |
-| Signature | ML-DSA-65 over `chronolog/op/v1\0` + core | ML-DSA-65 over `chronolog/fact/v1` + payload, context `chronolog/ML-DSA-65/v1` |
-| Source | `hash("chronolog/genesis/v1", genesis)` | the log id every fact targets (`target: { kind: 'log', logId }`, or its family with this log as the command's home) |
-| Domain | none | the label every fact carries (`public`, `default` or a key group) |
-| Coverage id | `hash("chronolog/op/v1", core)` | `computeFactId(fact)`: SHA-256 of payload and signature |
-| Order | `(time, author, id)` | `(authorTime, factId)`, the authored order |
-| Journals | `chronolog-sequence-auth/v1`, `-projection/v1` | `chronolog-page-auth/v2`, `chronolog-page-projection/v2` (with `label` and the batches' signature statements) |
+| | |
+| --- | --- |
+| Input | each fact's signed payload (`encodeUnsignedFactPayload`, canonical kernel CBOR) and signature |
+| Signature | ML-DSA-65 over `chronolog/fact/v1` + payload, context `chronolog/ML-DSA-65/v1` |
+| Source | the log id every fact targets (`target: { kind: 'log', logId }`, or its family with this log as the command's home) |
+| Domain | the label every fact carries (`public`, `default` or a key group) |
+| Coverage id | `computeFactId(fact)`: SHA-256 of payload and signature |
+| Order | `(authorTime, factId)`, the authored order |
+| Journals | `chronolog-page-auth/v2`, `chronolog-page-projection/v2` (with `label` and the batches' signature statements) |
 
 The **authentication** guest checks every signature of one batch (up to 256 facts) and commits to
 the batch: `{ source, label, commitment, coverage, signatures }`, the commitment hashing the
@@ -172,7 +170,7 @@ statement:
   profile: { kind: 'signed-updates' } | { kind: 'records', topic },
   authors?: string[],      // SHA-256 of author keys (64 hex, ascending): only their facts make rows
   importers?: string[],    // as authors: only imports by these keys make rows (absent: authors)
-  filter: Expression,       // the v2 expression grammar (field, literal, eq, lt, le, add, sub, mul, and, or, not, contains, exists)
+  filter: Expression,       // the expression grammar (field, literal, eq, lt, le, add, sub, mul, and, or, not, contains, exists)
   distinct?: Expression,    // keep the last selected row, in authored order, per value
   output: { kind: 'count' | 'any' | 'all' | 'snapshot' } | { kind: 'sum' | 'min' | 'max' | 'last', value } | { kind: 'tally', key },
   result?: Expression,      // a final predicate over { value, count, total }: only its value is disclosed
@@ -198,7 +196,7 @@ of a command the source holds as itself is its own command (`import_own`). The s
 node, which the witness carries (`genesis`, the node's kernel CBOR) and the core checks against
 `source` by the genesis hash rule. A family target naming a home, or an import, needs it
 (`genesis_required`); without one the source is judged as a family root. `records` folds one topic's
-`put { key, value }` and `remove { key }` commands with the v2 records rules (a retried request,
+`put { key, value }` and `remove { key }` commands (a retried request,
 same author and `commandId`, applies once); rows are `{ key, value }` and `snapshot` commits to the
 whole state. `tally` counts selected rows per string value of `key` (at most 64 values). Inputs must
 be JSON with integers (a non-integer number or bytes in a covered fact rejects the witness).

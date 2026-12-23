@@ -4,13 +4,12 @@
  * folded topic state), not written by hand, and each run is checked against its specification with
  * `runTlaTraceValidation`. Each trace has a negative control the validator must refuse.
  *
- * - KeyGroupsAndRewrap (lockboxes): admit, removal with
- *   rotation, and an offline write rewrapped and applied once.
+ * - KeyGroupsAndRewrap (lockboxes): admit, removal with rotation, and an offline write rewrapped
+ *   and applied once.
  * - SnapshotTrust: a signed checkpoint adopted only from an owner, a tampered one refused and
  *   replaced by replay, and a checkpoint signed only from a replayed fold.
- * - DerivedCommands (the page-log counterpart of the deleted v2 builders governance): a
- *   trusting replica folds a dishonest derivation claim, an executing replica does not, and the
- *   claim is overturned by re-execution before anything is released.
+ * - DerivedCommands: a trusting replica folds a dishonest derivation claim, an executing replica
+ *   does not, and the claim is overturned by re-execution before anything is released.
  */
 import { readFile } from 'node:fs/promises'
 import { join, resolve } from 'node:path'

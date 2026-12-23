@@ -29,7 +29,7 @@
 - [Packages and the content store](PACKAGES_AND_DERIVATIONS.md): the content-addressed storage formats, reducer packages and their dependencies, cross-log mounts, content mirrors and the package registry.
 - [Lazy replicas](LAZY_REPLICAS.md): a replica pays only for what its user observes or acts on: demand leases, verification policy, cost counters and the audit of eager work.
 - [Post-quantum cryptography](POST_QUANTUM_CRYPTOGRAPHY.md): the signature and encryption schemes, the threat assessment and the remaining deployment work.
-- [Post-quantum signing at scale](PQC_AT_SCALE.md): measured ML-DSA-65 costs, the signature census of a page, and the design for pages of tens of members.
+- [Post-quantum signing at scale](PQC_AT_SCALE.md): measured ML-DSA-65 costs, what a page signs, and what keeps signing cheap for pages of tens of members.
 - [Performance](PERFORMANCE.md): the sync protocol, the cost of replay, and the benchmark harness. Its measurements predate the post-quantum cutover.
 - [Verification architecture](VERIFICATION.md): how Chronolog and its applications are checked, from model checking and property tests to machine-checked proofs.
 
@@ -40,7 +40,6 @@ These describe intended changes. Parts may not be implemented yet; each document
 - [Sovereign updates](SOVEREIGN_UPDATES.md) (design): Chronolog-as-Git `dev → staging → production` release channel logs, quorum & observation `ExportedViewCut`, selective Prolly inclusion & range proofs, default-`auto` cross-log `track` auto-updating, shared durable public/private `ChannelFollowerPool`, P2P cut gossip/CAS serving, and on-log `wasi-proc-v3` upgrade derivations.
 - [WASI process proofs](WASI_PROCESS_PROOFS.md) (in progress): RISC Zero receipts that one `wasi-proc-v3` command run produced its output, with a reference interpreter guest and an ahead-of-time translated jet.
 - [Lazy process memory](LAZY_MEMORY.md) (design): how a resumed process can fetch only the memory pages it touches; residency checks, Asyncify, JSPI and recorded working sets compared, with a recommendation.
-- [Sequence-based private proofs](SEQUENCE_PROOFS.md) (in progress): proofs that a result was computed correctly from an exact set of signed operations, checked without replaying them.
 - [Consensus engines](CONSENSUS_ENGINES.md) (in progress): the Raft and Malachite cores, their drivers, durable step journal and lazily loaded WASI reactor, which certify batches for `settled-sequence` domains.
 
 ## Package guides

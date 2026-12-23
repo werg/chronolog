@@ -549,8 +549,8 @@ it('runs admitted guests on native VFS, SQL, and proc-tree commands without gran
 
 /**
  * An open page never gains a join step (docs/AUTHORITY_MODEL.md §2.8). A grant on the page itself
- * (the old open role) makes a visitor's first write a member's: it lands at once, joins the page and
- * carries the role's limits. A grant on topics only (the old guest writes) keeps the visitor a guest
+ * makes a visitor's first write a member's: it lands at once, joins the page and
+ * carries the role's limits. A grant on topics only keeps the visitor a guest
  * under the guest limits. The grants decide, never whether the key joined before.
  */
 describe('a visitor\'s first write', () => {

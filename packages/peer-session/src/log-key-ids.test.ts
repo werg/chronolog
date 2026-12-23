@@ -8,7 +8,7 @@ import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogS
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
 
 /**
- * Key ids (docs/PQC_AT_SCALE.md, item 4): a frame names a device the log's authority lists by the
+ * Key ids (docs/PQC_AT_SCALE.md): a frame names a device the log's authority lists by the
  * key's 32-byte id instead of its 1952-byte key. A receiver resolves the id against the authority
  * it folded and checks the key hashes to it; an id it cannot resolve is held, never trusted.
  */

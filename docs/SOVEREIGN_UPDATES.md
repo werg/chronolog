@@ -307,7 +307,7 @@ To host Chronolog’s own monorepo (and Tendriller / templates / WASI tools) com
      `chronolog+peer://<logId>` (direct P2P Git fetch/push over the WebRTC mesh).
    * `git-remote-tendril` becomes a thin URL/workspace resolver over `git-remote-chronolog`.
 2. **Branch-scoped authority in `chronolog/source` (`AUTHORITY_MODEL.md`):**
-   * Replace the stale v2 `ctx.topic('$publications')` lookup in `packages/materializer/src/std/programs/source.mjs`
+   * Replace the `ctx.topic('$publications')` lookup in `packages/materializer/src/std/programs/source.mjs`
      with native `ctx.can('write', author, 'branch:' + branch)` and program capabilities
      (`source.push`, `source.force`, `source.promote`, `release.stage`, `release.publish`).
    * Enforce protected branch policies directly in the reducer: e.g., `refs/heads/main` requires

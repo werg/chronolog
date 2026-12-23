@@ -25,7 +25,7 @@ import { createSqliteCasDriver } from 'chronolog-db'
 const WORDS = ['administrator', 'publisher', 'writer', 'reader', 'member', 'agent'] as const
 /** The reference meaning of the grammar on the page log, by role. */
 type Role = 'owner' | 'admin' | 'courier' | 'writer' | 'reader'
-/** A courier carries keys and reads: it no longer writes (docs/AUTHORITY_MODEL.md §2.4). */
+/** A courier carries keys and reads: it does not write (docs/AUTHORITY_MODEL.md §2.4). */
 const HOLDS: Readonly<Record<Role | 'stranger', readonly string[]>> = {
   owner: ['administrator', 'publisher', 'writer', 'reader', 'member'],
   admin: ['administrator', 'publisher', 'writer', 'reader', 'member'],
