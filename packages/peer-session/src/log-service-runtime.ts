@@ -2437,7 +2437,8 @@ export class LogService {
 
     if (!await this.#tells(log, on, given)) return STRANGER
     if (!read.holds()) return refuse('INVALID_SIGNATURE', SIGNATURE_WRONG)
-    if (said !== null) {
+    // What a vote says is for those who count: also one that says nothing has its place in its voter's chain
+    if (on === null && said !== null) {
       const other = familyAdmission(said, genesis)
       if (other !== null) return refuse(other.code, other.reason)
       if (said.wrong !== null) return refuse('ENTRY_INVALID', `ENTRY_VALUE_WRONG:${said.wrong}`)
