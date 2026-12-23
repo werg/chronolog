@@ -39,7 +39,7 @@ import {
   CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_HTTP_MAX_BYTES, CHRONOLOG_DEVICE_UNAUTHORIZED, chronologDeviceHttpAnswer, chronologDeviceRead,
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
-import { ChronologFs } from './wasi-chronolog-fs.js'
+import { ChronologFs, type SourceWork } from './wasi-chronolog-fs.js'
 import { answering, parseJson, readable } from './guest-memory.js'
 import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
@@ -197,6 +197,8 @@ interface StoredWasiHostState {
   readonly inbox: readonly ProcInboxDelivery[]
   /** The files on the drive by path, which the checkpoint links. */
   readonly overlayFiles: Readonly<Record<string, StoredContent>>
+  /** What the process changed in `/src`, which lands as one commit when it ends. */
+  readonly src?: SourceWork
   readonly deletedPaths: readonly string[]
   readonly overlayDirs?: readonly string[]
   readonly flushedPaths?: readonly string[]
@@ -220,7 +222,7 @@ interface StoredWasiHostState {
 
 /** Whether every file `state` keeps has its content among the checkpoint's `links`, or is opened again where it is. */
 function keepsItsFiles(state: StoredWasiHostState, links: ReadonlySet<string>): boolean {
-  return Object.values(state.overlayFiles).every(content => isStoredContent(content, links)) &&
+  return [...Object.values(state.overlayFiles), ...(state.src?.files ?? []).flatMap(file => file.content ?? [])].every(content => isStoredContent(content, links)) &&
     (state.openFds ?? []).every(fd => fd.builtin !== undefined || fd.directory === true || (fd.content !== undefined ? isStoredContent(fd.content, links)
       : !fd.dirty && (fd.path.startsWith('/pkg/') || ChronologFs.split(fd.path) !== null)))
 }
@@ -1991,6 +1993,8 @@ function buildQuantumWasiHost(init: {
     partition: partition === 'public' ? 'public' : 'any',
     content,
     charge: bytes => { if (fuel !== restoring) chargeCall(bytes) },
+    // Like its pending writes: a fork without the right to the topic does not take them over
+    ...(init.state.src !== undefined && init.topicWrites.includes(init.state.src.base.topic) ? { work: init.state.src } : {}),
     timeMs: init.timeMs,
     queriesLog: true,
     askTopic,
@@ -3428,6 +3432,7 @@ function buildQuantumWasiHost(init: {
         if (treeRoot !== null && !dirtyPaths.has(k)) continue
         overlayFiles[k] = saveContent(v)
       }
+      const src = chronologFs?.work(saveContent)
       const openFds: StoredOpenFd[] = [], aliases: [number, number][] = []
       const saved = new Map<QuantumFd, number>()
       // A shared mapping holds an open description even after its last fd closes. Give
@@ -3470,6 +3475,7 @@ function buildQuantumWasiHost(init: {
         rngCounter,
         inbox: [...inbox],
         overlayFiles,
+        ...(src === undefined ? {} : { src }),
         deletedPaths: treeRoot === null ? [...deleted].sort() : [],
         ...(treeRoot === null && flushedPaths.size > 0 ? { flushedPaths: [...flushedPaths].sort() } : {}),
         ...(treeRoot === null && overlayDirs.size > 0 ? { overlayDirs: [...overlayDirs].sort() } : {}),
@@ -4145,14 +4151,6 @@ async function runQuantum(
     }
     const tmpRoot = wasiHost !== null ? await writeProcTmp(cas, wasiHost.tmp(), partition) : undefined
     if (tmpRoot === null) return { output: { rejected: 'wasi:run_failed' }, reads }
-    // `/src` edits are flushed before `wasiState` is snapshotted, so the staged pushes are in it and
-    // the checkpoint links their blobs.
-    const chronologBlobs: Uint8Array[] = []
-    await wasiHost?.flushChronologWrites(chronologBlobs)
-    const chronologBlobHashes: string[] = []
-    for (const blob of chronologBlobs) {
-      chronologBlobHashes.push((await putBlobDag(cas, blob, partition)).hash)
-    }
     const stored: StoredMerkleCheckpoint = {
       format: WASM_MERKLE_CHECKPOINT_FORMAT,
       commitment: decoded[1] as string,
@@ -4171,7 +4169,7 @@ async function runQuantum(
       ...(tmpRoot !== undefined ? { tmpRoot } : {}),
       ...(wasiHost !== null ? { wasiState: wasiHost.snapshotState() } : {}),
     }
-    const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : []), ...chronologBlobHashes]
+    const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : [])]
     const kept = wasiHost?.stateContent()
     for (const blob of kept?.blobs ?? []) await putStagedContent(cas, blob, partition)
     links.push(...kept?.links ?? [])

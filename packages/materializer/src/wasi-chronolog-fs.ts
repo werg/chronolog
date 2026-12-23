@@ -29,8 +29,8 @@ import {
 } from '@chronolog/records'
 import { sealedContentId, SOURCE_TREE_FORMAT, type RunContent } from './content-names.js'
 import { parseJson } from './guest-memory.js'
-import { PagedFile, type PagedFileStore, type StagedContent, type StoredFile } from './paged-file.js'
-import { digestStr, missingInTree } from './wasi-proc-v3-vfs.js'
+import { PagedFile, type PagedFileStore, type StagedContent, type StoredContent, type StoredFile } from './paged-file.js'
+import { digestStr, keptFile, missingInTree } from './wasi-proc-v3-vfs.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 
 const ERRNO_SUCCESS = 0
@@ -238,6 +238,8 @@ export interface ChronologFsHost {
   readonly canWrite: (topic: string) => boolean
   readonly stageWrite: (topic: string, command: string, args: JsonValue) => void
   readonly isAdmittedCas: (hash: string) => boolean
+  /** What the process changed in `/src` in its earlier steps. */
+  readonly work?: SourceWork
   readonly sourceTopic?: string | undefined
   readonly dbTopic?: string | undefined
   readonly wwwRoot?: string | undefined
@@ -327,6 +329,19 @@ interface SrcBase {
   readonly bytes: number
 }
 
+/**
+ * The changes of a resident process in `/src` between two steps, as its checkpoint keeps them: the
+ * commit they are made on, which stays the one of the first change, and each path that is new,
+ * another one or gone. They land as one commit when the process ends.
+ */
+export interface SourceWork {
+  readonly base: SrcBase
+  /** Files with their content, or the entry of the commit a rename took it from. */
+  readonly files: readonly { readonly path: string; readonly mode: number; readonly updatedAtMs: number; readonly content?: StoredContent; readonly entry?: SourceTreeEntry }[]
+  readonly dirs: readonly string[]
+  readonly deleted: readonly string[]
+}
+
 export class ChronologFs {
   readonly #host: ChronologFsHost
   readonly #store: PagedFileStore
@@ -348,6 +363,25 @@ export class ChronologFs {
   constructor(host: ChronologFsHost) {
     this.#host = host
     this.#store = { cas: host.cas, partition: host.partition, onMissingCas: hash => { throw new MissingDependencyError(hash, 'cas') } }
+    if (host.work === undefined) return
+    const { base, files, dirs, deleted } = host.work
+    this.#srcBaseCommit = base
+    for (const { path, mode, updatedAtMs, content, entry } of files) {
+      this.#srcOverlay.set(path, { content: entry ?? keptFile(content!, this.#store), mode, updatedAtMs })
+    }
+    for (const dir of dirs) this.#srcDirs.add(dir)
+    for (const path of deleted) this.#srcDeleted.add(path)
+  }
+
+  /** What is changed in `/src` and not committed, for a checkpoint, which keeps each file with `save`. */
+  work(save: (file: PagedFile) => StoredContent): SourceWork | undefined {
+    const base = this.#srcBaseCommit
+    if (base === null || this.#srcOverlay.size + this.#srcDirs.size + this.#srcDeleted.size === 0) return undefined
+    return {
+      base, dirs: [...this.#srcDirs].sort(), deleted: [...this.#srcDeleted].sort(),
+      files: [...this.#srcOverlay].sort(([a], [b]) => (a < b ? -1 : 1)).map(([path, { content, mode, updatedAtMs }]) =>
+        ({ path, mode, updatedAtMs, ...(content instanceof PagedFile ? { content: save(content) } : { entry: content }) })),
+    }
   }
 
   /** Split a normalized absolute path into a Chronolog virtual namespace, or null if not one. */

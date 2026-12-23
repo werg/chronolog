@@ -564,6 +564,11 @@ the drive in pages is changed in place whatever its size; one stored as a blob c
 bytes as soon as it is changed. Files of `/src` and the control files are written whole, so there
 the size itself is held to `maxMemoryBytes`.
 
+**What a run changes in `/src` lands as one commit when it ends.** A resident process keeps its changes
+in its checkpoint until then: each step sees what the earlier ones wrote, on any device, and the
+branch has none of it before the process has ended. The commit's parent is the head the first change was made
+on. When the branch has moved since, the commit is kept under `refs/conflicts/<branch>/`, as for any push.
+
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
 the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and
 the page size (64 KiB; a file already in pages keeps its own). The drive must be bound to a
