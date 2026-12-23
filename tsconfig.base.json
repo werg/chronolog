@@ -161,6 +161,15 @@
       "@chronolog/transport-webrtc/native": [
         "packages/transport-webrtc/src/native.ts"
       ],
+      "@chronolog/state-tree": [
+        "packages/state-tree/src/index.ts"
+      ],
+      "@chronolog/state-tree/check": [
+        "packages/state-tree/src/check.ts"
+      ],
+      "@chronolog/state-tree/rights": [
+        "packages/state-tree/src/rights.ts"
+      ],
       "@chronolog/authority": [
         "packages/authority/src/index.ts"
       ],
