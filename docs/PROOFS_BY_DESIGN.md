@@ -1,6 +1,6 @@
 # Proofs by design: state that is cheap to show
 
-Status: **first version, 2026-12-23, for the formats of 0.4.0.** Nothing here is built. The prototypes (§7) and the build plan (§8) follow. *Open* marks what is not settled.
+Status: **first version, 2026-12-23, for the formats of 0.4.0.** Nothing here is built. The prototypes (§8) and the build plan (§9) follow. *Open* marks what is not settled.
 It builds on [PROVEN_LOGS.md](PROVEN_LOGS.md), [STATE_TREE.md](STATE_TREE.md) and [LOGS_AND_POSTGRES.md](LOGS_AND_POSTGRES.md), and changes parts of them (§3).
 
 There is no general prover here. A proof is fast if it consists of a few BLAKE3 steps and comparisons. So whatever people need to show each other has to lie in the state in
@@ -15,9 +15,10 @@ that shape **before** anybody asks. This page says which shape, for which exchan
 3. **Rights: one row a member (`seats`), one row a question (`audience`).** A member's row says which *circles* they are in. The question's row says which circles are enough. So granting a right to a group of 100,000, or taking it away, writes one row and not 100,000.
 4. **Who somebody is, is shown by a secret and never by a signature.** Each member's row has the hash of a secret. A signature inside a proof takes 76 s (m); the secret takes one hash step.
 5. **Messages and totals are records too**, with amount, time and running total at fixed places.
-6. **Certificates stay outside every proof** and are checked once for each point, not for each question.
-7. **Namlu uses the same rows.** A right shown once becomes a *pass*, an ordinary row in Postgres. A value is checked in the proxy, inside the same request.
-8. **Ids stay SHA-256.** No exchange in §2 has to open one.
+6. **No everyday case needs a committee.** An ordinary page answers with the host's word about rights and an owner's word about content (§4).
+7. **Certificates stay outside every proof** and are checked once for each point, not for each question.
+8. **Namlu uses the same rows.** A right shown once becomes a *pass*, an ordinary row in Postgres. A value is checked in the proxy, inside the same request.
+9. **Ids stay SHA-256.** No exchange in §2 has to open one.
 
 ## 2. Who asks what of whom
 
@@ -56,9 +57,19 @@ that shape **before** anybody asks. This page says which shape, for which exchan
 | Proxy or follower | 0.005 to 0.011 ms a path (m), one HMAC | Unnamed 4 to 5 ms once (m), then an index lookup | A path a changed row; then writing the rows |
 | Tab | Nothing noticeable | 0.18 s once, in a worker | Nothing. The device that makes a change sends the piece with it |
 | Namlu sees | Log, value, time, sizes on the path | Named: key and seat. Unnamed: a mark that means nothing elsewhere. **It still sees the signed-in account that hands it in, unless a guest or the app's worker does** | The published rows, nothing else of the log |
-| Ends | With the transaction | §5.3 | When the publication ends |
+| Ends | With the transaction | §6.3 | When the publication ends |
 
-Not looked at yet: what the second inventory (Tendriller, the ledger's kit) still finds. *Open.*
+### 2.4 Also found in the code
+
+| Exchange | Today | Afterwards |
+|---|---|---|
+| Join attestation, from the host to a page | Signed text with account and **all** organization groups, up to 64, open to every reader of the authority | Names only the groups that this page has an audience for |
+| Hidden author in a private group | The admin makes each member's seed and can tell who is who | A hidden proof once an epoch in place of the seed, where a page asks for it: then not even the admin can. 0.4 MB a member and epoch, so not by default |
+| Poll with secret ballots (`verified-poll`) | Members see who chose what | Hidden proof with a mark; one vote a person as before |
+| Vote in the OS (sudo), quorum, recovery helpers, treasury | Signed by name | The same. Names are the purpose |
+| Invites, links, codes | Key or hash of a secret, used up | The same: one hash already |
+| Allowances (`SpendCap`) | Row with what is left | The same row by a path. Hidden "at least N left" needs a 64-byte record; no use known |
+| Dispute evidence | A whole step, 8.4 KB for a payment | The same |
 
 ## 3. What must change in which format
 
@@ -91,7 +102,7 @@ Replaces `held`, `target`, `role/…`, `word/…` and `unnamed/<role>` of LOGS_A
 ```
 
 - The kernel works out `circles` with its own `can`: climbing, cuts, nested groups and the ends of grants are all in here. The asker drops circles whose end has passed. No reader climbs.
-- `lost` is the last minute at which anybody lost this right. Passes rest on it (§5.3).
+- `lost` is the last minute at which anybody lost this right. Passes rest on it (§6.3).
 - **The statement:** the member's circles and the audience's have one in common; if it is one with an end, that end is not before the time asked for.
 - Something nobody declared cannot be asked (`AUDIENCE_UNKNOWN`). That is the moment when people choose what outsiders may learn.
 
@@ -170,20 +181,82 @@ number, asset, amount, key number, last minute, 32 bytes of memo or claim. Two B
 |---|---|
 | Rights worked out for each member and target | A group's change writes every member; the reason for circles |
 | Running totals on every account | §3.4 |
-| A tree over Postgres tables | Every write would wait for one tree. §5.5 instead |
+| A tree over Postgres tables | Every write would wait for one tree. §6.5 instead |
 | BLAKE3 in Postgres itself | An extension, or milliseconds a path in SQL (a). The proxy takes 0.01 ms |
 | A hidden proof with each request, or kept with each vote in the log | 415 KB each. The log keeps a hash of the proof; the proof goes once the batch is final, as signatures do |
 
-## 4. A role from Home, without copying Home
+## 4. Points, for each kind of log
+
+**No case in §2 needs a committee.** A path is checked against a root, and it is the same path whoever signed that root. What differs is whose word the root is, and how soon it comes. An app shows that word.
+
+| Kind of log | Who closes entries | Who signs the root | What the app shows | How soon | Signatures a point |
+|---|---|---|---|---|---|
+| **Ordinary page: rights** | The host | **The host.** It has to read the authority anyway, to check writes | "The host's word" | 5 minutes (today's window for pages); a removal at once | 1, about 5.5 KB |
+| **Ordinary page: content**, private | The host, without reading | A device of an owner or admin | "Ada's word, she is an owner. Closed by the host at 14:05" | 5 minutes and until such a device is open; early at once | 2, about 11 KB |
+| The same with `k: 2` | The host | Devices of two people | "The word of Ada and Ben" | when both were open | 3, about 16 KB |
+| Page without the host in it (`owners`) | Owners' devices | The same devices | "Ada's word" | when one is open | 1 |
+| **Home, roster, release log** | Its keyring; on a paranoid Home the owner's devices; for releases their quorum | The same key, as it can read | "Your Home's word" | **5 seconds**, see below | 1; releases their quorum |
+| **One orderer**, such as Namlu | The orderer | The orderer | "Namlu's word" | about a second | 1 |
+| **Committee** | More than 2/3 | The same | "The word of 5 of 7" | when agreed | up to 2/3 |
+
+Sizes are a key and a signature (5,261 bytes each) and about 0.3 KB (c).
+
+**What each word is worth**
+
+| If this one lies | It can | It cannot |
+|---|---|---|
+| The host, about rights | say yes or no wrongly, and leave entries out. **It can do so today**, since it issues the attestations people join with. On a page that keeps its host out, an owner signs instead | name content it cannot read |
+| The owner's device, about content | name any value. Only somebody who reads the log can notice. Two roots for one place are proof against them | pass as a second person, or go on after their removal is known |
+| Host and owner together | the same, and show two histories | |
+| The orderer, a committee | as in PROVEN_LOGS §7 | |
+
+A value that lets money out for good should ask for more than one owner's word: `k` people, or a claim that stood. That is the reader's choice for each source, not a property of the log.
+
+### 4.1 Entries that come late
+
+- **A root counts up to a cut and says nothing about later.** Up to there the host has closed: whatever is dated earlier and was not listed is refused as late. So the accepted entries, their order and the state are fixed, and the root for a cut never changes.
+- **It waits for the window**: 5 minutes on Tendriller's pages, 10 by default, 5 seconds in release logs (in the code).
+- **Two things come sooner.** *Early*: an owner signs the state as it is now, and the app shows "not closed yet". *Taken in*: once the host has listed an entry it will never be refused as late; that takes about 5 seconds. It shows that the entry counts, not what the program made of it, since an earlier one may still arrive.
+- **Home and rosters need no such window for people who write offline.** With 5 seconds, a change made offline is dated anew by the device and enters then, as Chronolog does today. So a role is final in seconds, given or taken away.
+
+| Everyday case on an ordinary page | Waits |
+|---|---|
+| Is this key an editor; some editor, unnamed; one vote each | No: the right is long final. A new one: 5 minutes, or early if the asker allows it |
+| Right taken away | Seconds (early, the host's word) |
+| Number from a friend's page | No: early, marked |
+| "They paid", booking in Namlu | Early at once, or 5 minutes for closed. The app chooses |
+| Message to another log | 5 minutes: messages are numbered when the cut passes them |
+
+### 4.2 What has to be in the format — `a11b`
+
+He found seven obstacles; with them the requirements are:
+
+1. **One form of point for all logs:** `{ log, recovery, atMs, authority: { place, root }, domains: { name: { place, root } }, decided }`. `place` is a height where there are batches, else the cut in ms. `decided` names each anchor signer's last statement by number and **hash**, so a signer who shows two histories is caught. A batch header is this form with the batch's own fields.
+2. **The root is the tree's root and nothing else.** Entry counts, anchor heads and guest counts stand beside it.
+3. **The state at a cut follows from the cut of the domain and that of the authority**, always both. One function makes it, also for `stateBefore`.
+4. **An anchor statement signs the root of its list, not the list.** Today a reader outside needs all of up to 4,096 entry ids to check one signature, some 170 KB at 42 bytes each (c), and sees every id. With the list as a list of the tree it is 0.3 KB, and one entry in it is a path of 12 steps.
+5. **A domain with `out` knows no `withdraw`**, only `hide`, which names a cut or a height. Elsewhere a withdrawal is an act of the authority; since the point names the authority's cut, the root before it and the root after it do not contradict each other.
+6. **The state key in a private domain without batches:** each entry is written under the *highest* epoch of any accepted entry up to and including it. That follows from the order alone, so all devices agree wherever they cut, and nobody writes under an old key again. Entries in a row under one key are one edit, so the cost is one more edit for each change of key.
+7. **The host signs no root of a private domain.** That one entry may lie in two envelopes does no harm then.
+8. **Who may sign roots is an audience** (`roots`; by default owners and admins). **The reader looks the signer up in the point it already holds, never in the one being signed**, or anybody could name themselves. The first point comes from whoever makes the connection, or from genesis.
+
+### 4.3 What it costs, and what stays
+
+- For the signing device: finding what changed and making the root, about 40 ms for 100,000 objects (m), and one signature. Only when a cut has moved **and** somebody outside follows the log, or with a checkpoint.
+- For the host: a root of the authority after each change there. Its table of seats changes in one row.
+- **What stays: a private page whose owners never open it gives no new answers about its content.** Rights go on, by the host's word. Whoever needs content answered at any hour lets a helper read it: a device of their own that stays on, or a service they admit. That service then reads the domain, and the page says so.
+- To lessen it, `roots` can include all writers. Then the device that just wrote also signs, and the app shows "the word of Cem, a writer".
+
+## 5. A role from Home, without copying Home
 
 A page holds a point of Home and rows only for people who have come to it. With their first write a person brings one path to their seat in Home; the page gives them a seat with the circle "from Home". When Home removes somebody, Home's early header and the path to the emptied seat go to the
 pages, removals first, and the page empties its own. Home's `lost` tells a page that missed the push that something is gone; it then asks for its own people's seats.
 
 A page of a Home with 100,000 people then holds as many rows as it has visitors. **Open:** a *private* page has to seal its key to everybody who may read, also before they come. Either somebody seals it at the first visit, or such a page follows the whole list. The ecosystem session has to say which.
 
-## 5. Namlu
+## 6. Namlu
 
-### 5.1 What a developer writes
+### 6.1 What a developer writes
 
 One line in the app's description, and one function:
 
@@ -198,14 +271,14 @@ insert into bookings (id, paid) values ('b1', namlu.log_value('paid', 'b1') ->> 
 select * from logs.prices;
 ```
 
-### 5.2 A value within the transaction
+### 6.2 A value within the transaction
 
 The draft holds, with three additions. The page sends the evidence with its query; the proxy finds the point, checks the path, and signs for this connection.
 1. The signature covers **connection, signed-in account, question, log, point, value and an end**, not the connection alone: a pooled connection has the same number for the next person.
 2. `once` stays a unique row (`log_uses`), written by `log_value` in the same transaction.
 3. A point the proxy lacks comes along (5 to 16 KB, a few signatures to check) and is checked before the query, not in the transaction.
 
-### 5.3 When a pass ends
+### 6.3 When a pass ends
 
 A pass is `(question, holder, until, point)`. For each newer point the follower reads the audience's row, one path:
 
@@ -218,16 +291,16 @@ A pass is `(question, holder, until, point)`. For each newer point the follower 
 
 So a right taken away by name ends in seconds. Unnamed, it is a choice: at once, and everybody proves again, or within the hour. **A group that removes people every few minutes should not use unnamed passes.**
 
-### 5.4 Whole tables
+### 6.4 Whole tables
 
 The follower holds a point and the root of the export. It gets the changed rows with one shared path that leads from the old root to the new one, so nothing can be left out. The service of a private log cannot read, so the device that made the change sends the piece; if it drops out, the next
 device to open the page does. Until then the table is behind and says since when.
 
-### 5.5 From a Space to a log
+### 6.5 From a Space to a log
 
 What a Space publishes is an export of a **log ordered by Namlu** (design N, N3). The write puts a row into that log's queue in the same transaction; the root follows about a second later (a). So a log holds points of a Space as of any other log, and Postgres keeps no tree.
 
-### 5.6 What goes, and what does each ability then
+### 6.6 What goes, and what does each ability then
 
 | Today | Afterwards |
 |---|---|
@@ -239,7 +312,7 @@ What a Space publishes is an export of a **log ordered by Namlu** (design N, N3)
 | `log_uses` | Stays |
 | `max_age`, "is there a newer one" | Stays, against the held points |
 
-## 6. What cannot be made cheap this way
+## 7. What cannot be made cheap this way
 
 - **That a JavaScript program computed the right state.** A path rests on whoever signed the root, or on k members.
 - **Totals and orders nobody declared beforehand.** They need k members, or the whole map.
@@ -252,10 +325,10 @@ What a Space publishes is an export of a **log ordered by Namlu** (design N, N3)
 
 **What rests on nobody's review yet:** the circuits, and the hiding of the prover. Open paths need neither.
 
-## 7. Prototypes
+## 8. Prototypes
 
 To come: a permission without a name, a role from another log with freshness, a message in a stretch, a total of at least N; native, WebAssembly, tamper tests.
 
-## 8. Build plan
+## 9. Build plan
 
 To come.
