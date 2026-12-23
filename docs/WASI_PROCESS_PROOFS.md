@@ -199,6 +199,14 @@ form `{ certificate, blobs }` that `zk verify` reads. `chronolog-wasi-prover pro
 `receipt.bin`, `journal.json`, `output.json`, `reads.json` and `proof.json`;
 `tools/wasi-process-proof.ts certify` turns them into a certificate and a bundle.
 
+The proving itself can run on another computer, on any architecture risc0's `r0vm` 3.1.0 is built for:
+
+1. `chronolog-wasi-prover witness request.json dir [--jet jet]` writes `dir/guest.bin` and `dir/guest.input`.
+2. There, `r0vm --elf guest.bin --initial-input guest.input --receipt receipt --receipt-kind succinct --po2 19`.
+3. `chronolog-wasi-prover prove request.json out [--jet jet] --receipt receipt` checks the receipt against the
+   image and the native reference, and writes the same files as a run that proves (`stats.json` then has
+   no cycle counts).
+
 The receipt profile is the one every Chronolog receipt uses (`proofs/common`): one succinct
 STARK under the pinned recursion root, Poseidon2 only, no fake, composite or Groth16 receipts.
 `verifyWasiProcessProof()` checks, in this order:

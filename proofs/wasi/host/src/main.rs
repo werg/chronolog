@@ -11,6 +11,8 @@
 //! chronolog-wasi-prover execute <request.json> [--jet <dir>]              zkVM execution, no proof   [zkvm]
 //! chronolog-wasi-prover prove <request.json> <out-dir> [--jet <dir>] [--po2 N]                      [zkvm]
 //!     writes receipt.bin, journal.json, output.json, reads.json, proof.json and stats.json
+//! chronolog-wasi-prover witness <request.json> <out-dir> [--jet <dir>]    guest.bin and guest.input for a prover elsewhere [zkvm]
+//! chronolog-wasi-prover prove <request.json> <out-dir> [--jet <dir>] --receipt <file>  writes the same from that prover's receipt [zkvm]
 //! chronolog-wasi-prover verify <receipt> <journal> [--jet <dir>]          check a receipt natively   [zkvm]
 //! ```
 //!
