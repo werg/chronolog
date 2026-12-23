@@ -113,7 +113,6 @@ export interface ForkOriginMetadata {
   /** The root of the fork family (`familyRootOf` of the parent); absent when the parent is the root. */
   readonly familyRootLogId?: string
   readonly parentThroughMs: number
-  readonly bootstrapDerivationHash: string
   readonly forkMode: 'full-history' | 'clean-fork'
   readonly inheritedGroups?: readonly string[]
   /** What the child forked from, so every participant starts from the same base (`ForkBase`). */

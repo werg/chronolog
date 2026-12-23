@@ -147,8 +147,8 @@ function namedValues(parts: readonly FactPart[]): unknown[] {
     if (part.kind === 'command') named.push(part.input)
     // An import names what the command it carries names
     else if (part.kind === 'import') named.push(...namedValues(part.fact.parts))
-    // [kind, derivationHash, outputRoot, height, runtime, targetIntentId, context]
-    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[6])
+    // [kind, derivationHash, outputRoot, runtime, targetIntentId, context]
+    else if (part.kind === 'assertion' && part.relation === 'claim') named.push(part.tuple[2], part.tuple[5])
     else if (part.kind === 'assertion' && part.relation === 'bind') {
       const a = partToAssertion(part)
       if (a?.relation === 'bind') named.push(a.module, a.imports, a.config ?? null, a.initialState ?? null)

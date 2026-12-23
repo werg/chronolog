@@ -40,7 +40,7 @@ export const STANDARD_PROGRAMS = [
   { name: 'chronolog/proc', release: 2, file: 'proc.mjs', builtins: ['chronolog:crypto'] },
   { name: 'chronolog/proc-tree', release: 3, file: 'proc-tree.mjs', builtins: ['chronolog:crypto', 'chronolog:derive'] },
   { name: 'chronolog/source', release: 2, file: 'source.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
-  { name: 'chronolog/builders', release: 3, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
+  { name: 'chronolog/builders', release: 4, file: 'builders.mjs', builtins: ['chronolog:crypto', 'chronolog:cas'] },
   { name: 'chronolog/registry', release: 1, file: 'registry.mjs', builtins: ['chronolog:sqlite', 'chronolog:crypto'] },
   { name: 'chronolog/release-channel', release: 1, file: 'release-channel.mjs', builtins: ['chronolog:crypto'] },
   { name: 'chronolog/private-track', release: 1, file: 'private-track.mjs', builtins: [] },

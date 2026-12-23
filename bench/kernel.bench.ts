@@ -39,7 +39,6 @@ import type {
   WorkloadGrant,
   WorkloadRevoke,
 } from '@chronolog/datalog'
-import { CheckpointLadder, extractClaimAssertions, signClaimFact } from '@chronolog/derivations'
 import {
   DEFAULT_COST_SCHEDULE,
   DomainFoldEngine,
@@ -49,7 +48,6 @@ import {
 } from '@chronolog/kernel'
 import type {
   AuthorityOracle,
-  DerivationRecord,
   DomainProgram,
   NegentropyItem,
   SignedFact,
@@ -727,32 +725,6 @@ async function benchBootCatchupAndNegentropy() {
     }
   }
 
-  // Checkpoint claim at height 9,000 in CheckpointLadder
-  const ladder = new CheckpointLadder()
-  const cpDrv: DerivationRecord = {
-    v: 1,
-    format: 'chronolog-drv/v1',
-    kind: 'checkpoint',
-    fnHash: bytesToHex(sha256Sync(utf8('chronolog/checkpoint/v3'))),
-    inputs: { logId: genesis.logId, domain: 'app', height: String(CHECKPOINT_AT) },
-    params: { height: CHECKPOINT_AT },
-    limits: { maxFuel: 5_000_000 },
-  }
-  const ladderCpRoot = bytesToHex(sha256Sync(utf8('state@9000')))
-  const cpClaim = signClaimFact({
-    target: { kind: 'log', logId: genesis.logId },
-    label: 'public',
-    authorPublicKey: host.identity.publicKey,
-    signingSeed: host.identity.signingSeed,
-    claim: {
-      kind: 'checkpoint',
-      derivationHash: computeDerivationHash(cpDrv),
-      outputRoot: ladderCpRoot,
-      height: CHECKPOINT_AT,
-    },
-  })
-  ladder.add({ height: CHECKPOINT_AT, stateRoot: ladderCpRoot, claim: cpClaim })
-
   const oracle: AuthorityOracle = {
     can: () => true,
     isSealed: () => false,
@@ -761,8 +733,6 @@ async function benchBootCatchupAndNegentropy() {
 
   // Catch-up from checkpoint @ 9,000 (1,000 facts behind checkpoint)
   const tCpCatchup0 = performance.now()
-  const bestCp = ladder.list().at(-1)!
-  assert(extractClaimAssertions(bestCp.claim).length === 1, 'checkpoint claim verify failed')
   const cpEngine = new DomainFoldEngine({
     logId: genesis.logId,
     domain: 'app',

@@ -5,7 +5,7 @@ import {
   computeDerivationHash,
   computeIntentId,
   signFact,
-  type DerivationRecordV2,
+  type DerivationRecord,
   type FactPart,
 } from '@chronolog/kernel'
 import {
@@ -26,12 +26,12 @@ function makeSigner(fill: number) {
   return { seed, pub, hex: bytesToHex(pub) }
 }
 
-describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/challenges', () => {
+describe('claims and challenges as signed facts', () => {
   it('supports independent executor-signed claims and same-author command+claim batching with invariant intentId', () => {
     const author = makeSigner(1)
     const executor = makeSigner(2)
 
-    const drv: DerivationRecordV2 = {
+    const drv: DerivationRecord = {
       format: 'chronolog-drv/v2',
       profile: 'wasi-proc-v2',
       fn: `cas:sha256-${'1'.repeat(64)}`,
@@ -61,7 +61,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
       signingSeed: author.seed,
       authorTime: 1000,
       extraParts: [cmdPart],
-      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, height: 1, runtime: 'wasi-proc-v2', intentId },
+      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, runtime: 'wasi-proc-v2', intentId },
     })
     expect(computeIntentId(batchedFact)).toBe(intentId)
 
@@ -72,7 +72,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
       authorPublicKey: executor.pub,
       signingSeed: executor.seed,
       authorTime: 1001,
-      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, height: 1, runtime: 'wasi-proc-v2', intentId },
+      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, runtime: 'wasi-proc-v2', intentId },
     })
 
     const parsed = extractClaimAssertions(execClaimFact)
@@ -94,7 +94,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
     const s3 = makeSigner(12)
     const s4 = makeSigner(13)
 
-    const drvOld: DerivationRecordV2 = {
+    const drvOld: DerivationRecord = {
       format: 'chronolog-drv/v2',
       profile: 'riscv-linux-v1',
       fn: `cas:sha256-${'a'.repeat(64)}`,
@@ -102,7 +102,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
       params: { step: 1 },
       limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000 },
     }
-    const drvCurrent: DerivationRecordV2 = {
+    const drvCurrent: DerivationRecord = {
       ...drvOld,
       inputs: [{ name: 'ram', ref: `cas:sha256-${'1'.repeat(64)}` }],
     }
@@ -117,7 +117,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
       label: 'public',
       authorPublicKey: s1.pub,
       signingSeed: s1.seed,
-      claim: { kind: 'execution', derivationHash: oldHash, outputRoot: '6'.repeat(64), height: 10 },
+      claim: { kind: 'execution', derivationHash: oldHash, outputRoot: '6'.repeat(64) },
     })
     // s2 & s3 claim goodOut on curHash; s4 claims badOut on curHash (fraud!)
     const goodFact2 = signClaimFact({
@@ -125,21 +125,21 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
       label: 'public',
       authorPublicKey: s2.pub,
       signingSeed: s2.seed,
-      claim: { kind: 'execution', derivationHash: curHash, outputRoot: goodOut, height: 10 },
+      claim: { kind: 'execution', derivationHash: curHash, outputRoot: goodOut },
     })
     const goodFact3 = signClaimFact({
       target: TARGET,
       label: 'public',
       authorPublicKey: s3.pub,
       signingSeed: s3.seed,
-      claim: { kind: 'execution', derivationHash: curHash, outputRoot: goodOut, height: 10 },
+      claim: { kind: 'execution', derivationHash: curHash, outputRoot: goodOut },
     })
     const fraudFact4 = signClaimFact({
       target: TARGET,
       label: 'public',
       authorPublicKey: s4.pub,
       signingSeed: s4.seed,
-      claim: { kind: 'execution', derivationHash: curHash, outputRoot: badOut, height: 10 },
+      claim: { kind: 'execution', derivationHash: curHash, outputRoot: badOut },
     })
 
     // 1. Replay mode sanctions ONLY s4 (fraud on curHash); s1 is stale, NEVER sanctioned!
@@ -179,7 +179,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
     expect(tieRes.ambiguous).toBe(true)
     expect(tieRes.basis).toBe('none')
 
-    // 4. First-class SignedFact challenge with stepIndex bisection
+    // 4. First-class SignedFact challenge
     const challengeFact = signChallengeFact({
       target: TARGET,
       label: 'public',
@@ -202,7 +202,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
     const good = 'ab12'.repeat(16)
     const sign = (derivationHash: string, outputRoot: string) => signClaimFact({
       target: TARGET, label: 'public', authorPublicKey: signer.pub, signingSeed: signer.seed,
-      claim: { kind: 'state', derivationHash, outputRoot },
+      claim: { kind: 'execution', derivationHash, outputRoot },
     })
     // Bare digests and `cas:sha256-` refs are the two canonical shapes.
     expect(extractClaimAssertions(sign(good, good))).toHaveLength(1)
@@ -217,7 +217,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
     const honest1 = makeSigner(11)
     const honest2 = makeSigner(12)
     const liar = makeSigner(13)
-    const drv: DerivationRecordV2 = {
+    const drv: DerivationRecord = {
       format: 'chronolog-drv/v2',
       profile: 'wasi-proc-v2',
       fn: `cas:sha256-${'a'.repeat(64)}`,
@@ -230,7 +230,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
     const badOut = '8'.repeat(64)
     const claim = (who: ReturnType<typeof makeSigner>, outputRoot: string) => signClaimFact({
       target: TARGET, label: 'public', authorPublicKey: who.pub, signingSeed: who.seed,
-      claim: { kind: 'execution', derivationHash: drvHash, outputRoot, height: 1 },
+      claim: { kind: 'execution', derivationHash: drvHash, outputRoot },
     })
     const facts = [claim(honest1, goodOut), claim(liar, goodOut), claim(liar, badOut)]
     const trusted = new Set([honest1.hex, honest2.hex, liar.hex])
@@ -259,7 +259,7 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
   })
 
   it('rejects a quorum threshold that is not an integer >= 1', () => {
-    const drv: DerivationRecordV2 = {
+    const drv: DerivationRecord = {
       format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: `cas:sha256-${'a'.repeat(64)}`,
       inputs: [], params: {}, limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000 },
     }

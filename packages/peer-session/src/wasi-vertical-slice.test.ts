@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, sha256Sync, utf8 } from '@chronolog/canonical'
 import { evaluateClaimFacts, signClaimFact } from '@chronolog/derivations'
-import { computeDerivationHash, type DerivationRecordV2 } from '@chronolog/kernel'
+import { computeDerivationHash, type DerivationRecord } from '@chronolog/kernel'
 import { QuickJsSandbox, runWasiProcess, seedStandardModules } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { LogApplicationSession } from './log-application.js'
@@ -275,7 +275,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
     expect(staleRes.rejectionCode).toContain('vfs:stale_read')
 
     // 7. Unified `SignedFact` claim assertion for `chronolog-drv/v2` + stale claim != fraud!
-    const drvOld: DerivationRecordV2 = {
+    const drvOld: DerivationRecord = {
       format: 'chronolog-drv/v2',
       profile: 'wasi-proc-v2',
       fn: wasmRef,
@@ -283,7 +283,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       params: { intentId },
       limits: { maxMemoryBytes: 128 * 1024 * 1024, maxFuel: 10_000_000 },
     }
-    const drvCurrent: DerivationRecordV2 = {
+    const drvCurrent: DerivationRecord = {
       ...drvOld,
       inputs: [{ name: '/work/input.txt', ref: app.session.computeStateRoot() }],
     }
@@ -294,7 +294,7 @@ describe('Phase 6: End-to-End WASI Vertical Slice (vfs + proc + SnapshotHandle +
       authorPublicKey: peer.publicKey,
       signingSeed: peer.signingSeed,
       authorTime: 1_700_000_006_000,
-      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, height: 1, runtime: 'wasi-proc-v2', intentId },
+      claim: { kind: 'execution', derivationHash: oldDrvHash, outputRoot, runtime: 'wasi-proc-v2', intentId },
     })
     const staleEval = evaluateClaimFacts(drvCurrent, [staleClaimFact], { mode: 'replay' }, () => outputRoot)
     expect(staleEval.basis).toBe('replay')
