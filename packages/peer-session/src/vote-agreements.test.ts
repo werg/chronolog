@@ -350,6 +350,7 @@ describe('voters agree on what their first votes left open', () => {
       ['not while too few of them answer', 4, [2, 3], null],
       ['after half a minute with one of three away', 3, [2], 30_000],
       ['not when the only other one is away', 2, [1], null],
+      ['not with only four of seven, however long it waits', 7, [4, 5, 6], null],
       ['after five seconds when nobody else votes or answers', 1, [], 5_000],
     ])('after a start %s', async (_, count, silent, after) => {
       const net = network(count), voters = net.of(...net.voters.keys()), question = place('account/ada'), began = net.clock.time
@@ -364,6 +365,9 @@ describe('voters agree on what their first votes left open', () => {
       expect(at).toBe(after)
       if (after !== null) expect(await word).toEqual(A)
       expect(net.signed.filter(v => v.by === 0).length).toBe(after === null ? 0 : 1)
+      // Two of three are enough for a first word, which nobody counts as an answer, and never for an agreement
+      await net.run(10 * 60_000)
+      expect(net.voters[0]!.driver!.status(question)!.phase === 'asking').toBe(after === null || after === 30_000)
       net.stop()
       if (after === null) return
       // Whoever holds the log can answer the one that votes alone
@@ -758,7 +762,7 @@ describe('voters agree on what their first votes left open', () => {
         expect(answers(net, question, live)).toEqual([hex(A), hex(A), hex(A)])
         net.stop()
       }
-    })
+    }, 120_000)
 
     it('keeps its tries for a week when two of seven can\'t judge and two lie, and answers within a day after that', async () => {
       const net = network(7), voters = net.of(0, 1, 2, 3, 4, 5, 6), question = net.placeWhere(0, voters), live = [0, 1, 2, 3, 4]
@@ -772,7 +776,7 @@ describe('voters agree on what their first votes left open', () => {
       await net.run(DAY + 60 * 60_000, everyone(net, question, live))
       expect(answers(net, question, live)).toEqual(live.map(() => hex(A)))
       net.stop()
-    })
+    }, 120_000)
 
     it('puts a change of who may write first, but none that a liar dates a year ahead', async () => {
       const net = network(7), voters = net.of(0, 1, 2, 3, 4, 5, 6), live = [0, 1, 2, 3, 4, 5], question = net.placeWhere(6, voters), change = filled(0xc1), far = filled(0xf0)

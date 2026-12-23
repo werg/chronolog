@@ -55,7 +55,7 @@ Today's authority registers fit the tree, with two changes.
 |---|---|
 | `devices`, `accounts`, `roleDefs`, `capabilities`, `bindings`, `wrapKeys`, `invites`, `groups`, `imports` and most others: maps by a text key | Maps, as they are. An import's grants are a map inside |
 | `revoked`, `banned`, `withdrawn`, `seals`, `cuts`: sets | Maps to `true` |
-| `domainLane`, `domainFinality`, `domainPrivacy`, `registry`, `authorityRules`: segments, oldest first | Lists |
+| `domainFinality`, `domainPrivacy`, `registry`, `authorityRules`: segments, oldest first | Lists |
 | `grants` (`subject, role, target` in one key), `groupMembers` | **Change:** maps in maps, so "all grants of this subject" is one whole map |
 | `proposals`, `joinRequests`, `recoveryRequests`: maps in order of arrival, where the oldest gives way | **Change:** each entry gets a number, because a map has no order |
 

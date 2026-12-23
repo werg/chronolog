@@ -19,7 +19,6 @@ import { domainFactKey,
   canDecideDerivation,
   deviceSubjectOf,
   domainFinalityAt,
-  domainLaneAt,
   domainPrivacyAt,
   evaluationOf,
   expiriesBefore,
@@ -31,7 +30,7 @@ import { domainFactKey,
   type BindRegister,
 } from './datalog-authority.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES, ProgramBodies } from './program-bodies.js'
-import { RULE_SOURCE_MAX_BYTES } from './domain-records.js'
+import { laneOfPolicy, RULE_SOURCE_MAX_BYTES } from './domain-records.js'
 import { utf8 } from '@chronolog/canonical'
 import type { DomainPrivacy, OrderingLane, VerifierBinding } from './log-session-types.js'
 
@@ -327,9 +326,10 @@ export class LogAuthorityView {
     return domainFinalityAt(this.#latestRegisters(), domain, position)
   }
 
-  /** The ordering lane in force for `domain` at author time `position` (`domain_lane`). */
+  /** The ordering lane in force for `domain` at author time `position`: its finality says which. */
   laneAt(domain: string, position: number): OrderingLane | undefined {
-    return domainLaneAt(this.#latestRegisters(), domain, position)
+    const finality = this.finalityAt(domain, position)
+    return finality === undefined ? undefined : laneOfPolicy(finality.policy)
   }
 
   #refold(): void {

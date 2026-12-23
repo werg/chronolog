@@ -79,12 +79,6 @@
       "@chronolog/materializer/page-replay-artifact": [
         "./packages/materializer/src/page-replay-artifact.ts"
       ],
-      "@chronolog/materializer/page-sequence-replay": [
-        "./packages/materializer/src/page-sequence-replay.ts"
-      ],
-      "@chronolog/materializer/page-signature-rows": [
-        "./packages/materializer/src/page-signature-rows.ts"
-      ],
       "@chronolog/materializer/sandbox-errors": [
         "./packages/materializer/src/sandbox-errors.ts"
       ],
@@ -136,9 +130,6 @@
       "@chronolog/materializer/state-node": [
         "./packages/materializer/src/state-node.ts"
       ],
-      "@chronolog/materializer/page-sequence-proof": [
-        "./packages/materializer/src/page-sequence-proof.ts"
-      ],
       "@chronolog/materializer/fuel": [
         "./packages/materializer/src/fuel.ts"
       ],
@@ -175,6 +166,9 @@
       "@chronolog/state-tree/rights": [
         "./packages/state-tree/src/rights.ts"
       ],
+      "@chronolog/state-tree/path-check": [
+        "./packages/state-tree/src/path-check.ts"
+      ],
       "@chronolog/authority": [
         "./packages/authority/src/index.ts"
       ],
@@ -183,6 +177,12 @@
       ],
       "@chronolog/authority/definition": [
         "./packages/authority/src/definition.ts"
+      ],
+      "@chronolog/authority/seats": [
+        "./packages/authority/src/seats.ts"
+      ],
+      "@chronolog/authority/signers": [
+        "./packages/authority/src/signers.ts"
       ],
       "@chronolog/peer-session": [
         "./packages/peer-session/src/index.ts"

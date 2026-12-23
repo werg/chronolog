@@ -88,7 +88,7 @@ export interface ExportedViewCutObservationAuth {
   readonly kind: 'observation'
   /** CAS ref of the `chronolog-release-observation/v1` certificate. */
   readonly certificateRef: string
-  readonly profile: 'release-replay/v1' | 'release-proof/v1'
+  readonly profile: 'release-replay/v1'
   /** CAS ref of the `chronolog-finality-certificate/v2` proving complete finalized coverage. */
   readonly finalityCertRef: string
   /** CAS ref of the pinned pure projection program (`chronolog/release-channel`). */
@@ -438,7 +438,7 @@ export function isWellFormedObservationCut(cut: ExportedViewCut): boolean {
     && CAS_REF.test(a.certificateRef)
     && CAS_REF.test(a.finalityCertRef)
     && CAS_REF.test(a.projectionProgramRef)
-    && (a.profile === 'release-replay/v1' || a.profile === 'release-proof/v1')
+    && a.profile === 'release-replay/v1'
     && Number.isSafeInteger(a.authorityCutThroughMs) && a.authorityCutThroughMs >= 0
     && Number.isSafeInteger(a.domainCutThroughMs) && a.domainCutThroughMs >= 0
     && Number.isSafeInteger(a.coverageCount) && a.coverageCount >= 0

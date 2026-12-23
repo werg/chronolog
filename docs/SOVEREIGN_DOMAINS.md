@@ -33,8 +33,7 @@ A domain is a record in the authority domain. The genesis states its first value
 interface DomainRecord {
   readonly domain: string
   readonly topics: readonly string[]
-  readonly lane: OrderingLane                // §2
-  readonly finality: VerifierBinding         // §3
+  readonly finality: VerifierBinding         // §3: also says how the domain is ordered (§2)
   readonly privacy: DomainPrivacy            // §6
   readonly uses: readonly string[]           // §4: the registry names the domain uses (default: every standard name)
 }
@@ -45,12 +44,17 @@ These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL
 
 | Relation | Sets | Seal action |
 | --- | --- | --- |
-| `domain_lane` | `{ domain, lane }` | `lane` |
 | `domain_finality` | `{ domain, verifier: VerifierBinding }` | `finality` |
 | `domain_privacy` | `{ domain, privacy: DomainPrivacy }` | `privacy` |
 | `domain_uses` | `{ domain, uses: registry names }` (§4) | `uses` |
 | `registry_entry` | `{ registry: 'interpreter' \| 'proof' \| 'finality' \| 'rules' \| 'hook', name, ref, profile, body? }` | `registry:<name>` |
 | `authority_rules` | `{ rules: cas ref, source?, hooks? }` (§5) | `authority_rules` |
+
+**Who orders a domain is changed by none of these**, only by a step of the log's signers
+([authority model](AUTHORITY_MODEL.md) §2.11): `{ orders: { <domain>: <its whole new finality> } }`. `domain_finality`
+changes everything else about it: times, the state's format, the verifier's version, and who closes a domain in
+authored order. If it names other keys that order, or gives a domain an order or takes it away, it is refused (`SIGNERS_BY_STEP`).
+Where `finality` is sealed, no step changes the domain's either.
 
 The genesis keeps only what must exist before the first authority fact:
 - the creator;
@@ -60,7 +64,8 @@ The genesis keeps only what must exist before the first authority fact:
 
 ## 2. Ordering lanes
 
-A domain declares one lane.
+A domain has one of two lanes, and its finality says which: a policy whose keys certify batches makes it
+`settled-sequence`, any other `authored-order`.
 
 ### `authored-order`
 
@@ -129,12 +134,21 @@ interface SequenceCertificate { v: 1; logId; domain; batch; proof }  // proof: t
   number is no sign of an earlier step.
 - **Facts first.** A replica that lacks a fact a batch names waits for it and does not decide without
   it. `finality(domain).sequence.waiting` says what the chain waits for: a certificate, the authority
-  domain, named facts, a verifier program, a conflict, a start height, a step it was not told of, the
-  group's key, or the application's state (below).
+  domain, named facts, a verifier program, a conflict, a step that goes on from further back, a step it was not
+  told of, the group's key, or the application's state (below).
 - **Two batches for one height** that both verify are a conflict. The replica keeps what it settled
-  and stops there. Governance goes on with a binding whose policy names a `start` (`{ height, head }`):
-  a replica that was not past that height follows the batches leading to that head. One that settled
-  the other batch stays stopped (`waiting: { kind: 'start' }`), because settled history does not change.
+  and stops there. The next step ends it, with another key.
+- **Every step needs a first batch**, also one that keeps the orderer. Its `prev` says which batch it goes on
+  from. Once a replica holds a step as final, nothing made under an earlier one settles there, but for the
+  batches that lead to that first one. Whoever orders from then on goes on from the newest batch it was shown.
+  If it names two batches to go on from, that is a conflict too, at whatever heights they are.
+- **A replica that settled more than the first batch goes on from** stops there
+  (`waiting: { kind: 'back', height }`), because settled history does not change.
+- **After a step the later chain may be the shorter one.** So a service and a peer say where their chain ends by
+  height and digest (`CertificatePage.tip`), under the log's last step once there is a batch of it. Whoever does
+  not know that batch asks from further down, twice as deep each time, until the two chains meet. A service keeps two
+  batches of each step at one height, so nobody can fill a height up before the next orderer's batch comes.
+  When it is given batches, it says which one below them it lacks (`putCertificates`, `lacks`).
 - **Batch atomicity is per fact.** A batch is an order, not a transaction. Reducers see facts one at
   a time. A multi-resource transaction is *one fact* with several parts, which every lane folds
   all-or-nothing.
@@ -422,7 +436,7 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   `vm:module_rejected`, on every replica of this build.
 - **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned sequence verifier
   (`SEQUENCE_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
-  Observations, page-proof certificates, finality verifiers (zk validity, fraud proofs) and the
+  Observations, finality verifiers (zk validity, fraud proofs) and the
   evidence framework call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,
@@ -533,7 +547,7 @@ Exports and consent live in the page outbox program.
   `finality(domain).sequence.waiting` is `{ kind: 'key' }`. A genesis cannot refuse this, because it
   does not say who will hold the key. A member that holds the sequencer's key works, also beside public
   domains with other verifiers in the same log. A blind orderer is not supported.
-- **What the lane shows of a private domain.** The domain record is public: name, topics, lane, the
+- **What the lane shows of a private domain.** The domain record is public: name, topics, the
   certifying keys, timing and the group's label. A certificate shows the domain, height, `prev`,
   `atMs`, `authorityMs`, the roots of the programs and of the authority, how many facts it orders, their ids, the root of the
   application's state and its key's number if the policy asks for them, and who signed. A header without its ids shows the same, less the ids. Peers send it only to
@@ -566,12 +580,14 @@ come from the authority domain's final cut:
   `from = r + 1` (for `authored-order`), or from the next height after the batch that settles the
   rotation's authority cut (for `settled-sequence`).
 - On `settled-sequence` that means: a rotation takes effect after the batch whose `authorityMs`
-  includes it, or at the height the new policy's `start` names. The old binding certifies that last
-  batch, without facts if there are none. A committee's id covers its members and the position of its
+  includes it. The old binding certifies that last batch, without facts if there are none. After a step it is the
+  new orderer's first batch that counts (§2), and nobody waits for the old one. A committee's id covers its members and the position of its
   binding, so votes of one committee mean nothing in the next.
-- A change of lane is `domain_lane` and `domain_finality` in one authority fact
-  (`DOMAIN_LANE_FINALITY_MISMATCH` otherwise). A log that did not bind the verifier at its genesis also
-  adds its `registry_entry` and `domain_uses`, which may be in the same fact.
+- A change of lane is a step that names the domain's new finality. A log that did not bind the verifier at its
+  genesis adds its `registry_entry` and `domain_uses` first. When a domain leaves its order, the last batch is still its
+  orderer's: if that one is lost, a step names another first.
+- **Every segment of a finality names the log's last step** (`step`, by number and hash). Each step begins a new segment
+  in every domain that has an order, also where the domain's finality stays the same.
 - The authority domain itself always folds in authored order under an anchor quorum. That is what lets
   a rotation reach every other domain, whatever their lanes, at one position.
 - A segment is known only once the authority domain is final through it (`signersKnownThrough`). A domain's cut never passes the authority domain's final cut (`ceiling`). So no

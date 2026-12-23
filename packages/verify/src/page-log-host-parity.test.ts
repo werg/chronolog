@@ -184,6 +184,8 @@ interface FoldCase {
   readonly topics?: Record<string, unknown>
   /** Topics whose state is loaded when it is first read. */
   readonly paged?: () => Readonly<Record<string, TopicPage>>
+  /** Topics the entry names beside its own: a pure WASM program is handed no others. */
+  readonly expects?: readonly string[]
   readonly derive?: (s: Setup, sandbox: ReducerSandbox) => DeriveHost
 }
 
@@ -206,7 +208,7 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
   const topics = readable(c)
   const ctx = {
     label: 'public', domain: 'app', topic: c.binding(s).topics[0]!, settled: true, meter,
-    expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
+    expects: c.expects ?? [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
     topicPrograms: () => new Map<string, string>(),
     authorityGrants: () => undefined, declaredCapabilities: () => undefined,
     foldHeads: () => undefined,
@@ -246,8 +248,8 @@ const CASES: Readonly<Record<string, FoldCase>> = {
     ...[false, true].map(careful => [`${way}: a topic that cannot be loaded${careful ? ', caught' : ''}`,
       { binding: (s: Setup) => s.asker, payload: { way, careful }, paged: () => ({ files: unreadable() }) }] as const),
   ])),
-  'WASM: a topic not loaded yet': { binding: s => s.pureWasm, payload: {}, paged: () => ({ files: paged(FILES) }) },
-  'WASM: a topic that cannot be loaded': { binding: s => s.pureWasm, payload: {}, paged: () => ({ files: unreadable() }) },
+  'WASM: a topic not loaded yet': { binding: s => s.pureWasm, payload: {}, expects: ['files'], paged: () => ({ files: paged(FILES) }) },
+  'WASM: a topic that cannot be loaded': { binding: s => s.pureWasm, payload: {}, expects: ['files'], paged: () => ({ files: unreadable() }) },
   'refused: a derivation this device cannot run': {
     binding: s => s.deriver, payload: { a: 1 }, topics: { kv: { b: 1 } },
     derive: () => ({

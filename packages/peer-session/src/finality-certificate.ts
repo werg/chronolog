@@ -45,7 +45,7 @@ import { computeFactId, decodeKernelCbor, decodeSignedFact, encodeKernelCbor, en
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, factsNamedIn, prepareAuthorityHooks, genesisLogId, opensGuestWrites } from './datalog-authority.js'
-import { domainLabel, GENESIS_POSITION } from './domain-records.js'
+import { domainLabel, GENESIS_POSITION, hasOrder } from './domain-records.js'
 import { registryAt } from './datalog-authority.js'
 import { laneSegments, SessionLanes } from './log-session-lane.js'
 import { isSequencePolicy, type SequenceCertificate, type SequenceChain } from './settled-sequence.js'
@@ -352,9 +352,8 @@ interface AnchorSegment { readonly from: number; readonly policy: ResolvedSettle
  * `ceiling` alone: a later rotation is not final yet. null: a domain with no verifier.
  */
 function anchorSegments(genesis: DomainLogGenesis, view: LogAuthorityView, domain: string, ceiling: number | null): readonly AnchorSegment[] | null {
-  if (genesisRecordOf(genesis, domain)?.lane === 'settled-sequence') throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:lane')
   const { registers } = view.latest()
-  if ((registers.domainLane.get(domain) ?? []).some(l => l.lane !== 'authored-order')) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:lane')
+  if (startsSequenced(genesis, domain) || hasOrder(registers.domainFinality.get(domain))) throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:lane')
   const bindings = (registers.domainFinality.get(domain) ?? []).filter((b, i) => i === 0 || ceiling === null || b.from - 1 <= ceiling)
   const policies = bindings.map(b => resolveSettlement(b.verifier.policy))
   if (policies.every(p => p === null)) return null
@@ -486,7 +485,7 @@ function quotaApplies(input: Pick<DecisionInput, 'genesis' | 'domain' | 'authori
 /** The other public domains of the genesis, sorted: the ones a certificate's guest count carries. */
 function quotaPeerDomains(genesis: DomainLogGenesis, domain: string): string[] {
   // The limits do not count in a domain whose batches a verifier certifies (log-session.ts `#decidePublic`)
-  return genesis.domains.filter(d => d.domain !== domain && domainLabel(d) === 'public' && genesisRecordOf(genesis, d.domain)?.lane !== 'settled-sequence').map(d => d.domain).sort()
+  return genesis.domains.filter(d => d.domain !== domain && domainLabel(d) === 'public' && !startsSequenced(genesis, d.domain)).map(d => d.domain).sort()
 }
 
 /** A public domain as the guest count decides it: its held facts, evidence and the facts themselves. */
@@ -582,7 +581,7 @@ function sequenceBindings(genesis: DomainLogGenesis, domain: string, authorityFa
   const view = new LogAuthorityView(genesis)
   view.ingest(authorityFacts)
   const { registers } = view.latest()
-  const segments = laneSegments(registers.domainLane.get(domain) ?? [], registers.domainFinality.get(domain) ?? [])
+  const segments = laneSegments(registers.domainFinality.get(domain) ?? [])
   if (segments.length !== 1 || segments[0]!.lane !== 'settled-sequence') throw new Error('FINALITY_CERTIFICATE_UNSUPPORTED:lane')
   // A rotation past the authority's cut is not final yet
   const bindings: LaneBindings = segments[0]!.bindings.filter((b, i) => i === 0 || b.from - 1 <= ceiling)

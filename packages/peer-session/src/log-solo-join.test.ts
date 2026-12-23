@@ -272,17 +272,17 @@ describe('a device joins and writes with no other device online', () => {
     await host.anchor()
     await app.caughtUp()
     await app.caughtUp()
-    expect((await host.getLatestCheckpoint(genesis.logId, 'notes'))?.bundle).toBeDefined()
+    const bundle = (await host.getLatestCheckpoint(genesis.logId, 'notes'))!.bundle!.refs[0]
     await app.close()
 
     const { proxy, calls } = countedHost(host)
     const device = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: proxy, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => device.close())
-    // The checkpoint's bundle comes through the device's content store: every read of it waits
+    // The bundle of the notes comes through the device's content store: every read of it waits
     let release!: () => void
     const held = new Promise<void>(resolve => { release = resolve })
     const get = device.content.get.bind(device.content)
-    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => { await held; return get(...args) })
+    vi.spyOn(device.content, 'get').mockImplementation(async (...args) => { if (JSON.stringify(args[0]) === JSON.stringify(bundle)) await held; return get(...args) })
     let timer: ReturnType<typeof setTimeout> | undefined
     await Promise.race([device.join({ open: true }), new Promise((_, reject) => { timer = setTimeout(() => reject(new Error('the join waited for the checkpoint')), 10_000) })])
     clearTimeout(timer)

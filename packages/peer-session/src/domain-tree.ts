@@ -136,11 +136,15 @@ function readResults(topic: string, value: unknown): TopicResults {
 
 interface Point { readonly rows: DomainRows; readonly tree: PartsTree }
 
-/** How many topics the two have as different objects: a look at none of the values. From `a` nothing leads to `b` where `b` has one that isn't loaded and `a` has another. */
-function apart(a: DomainRows, b: DomainRows): number {
+/**
+ * How many topics the two have as different objects, counted no further than `most`: a look at none of the values. From `a` nothing leads to `b` where `b` has one
+ * that isn't loaded and `a` has another.
+ */
+function apart(a: DomainRows, b: DomainRows, most: number): number {
   const lacks = (was: unknown, now: unknown): boolean => was !== now && now instanceof TopicPage && !now.resident
   let n = 0
   for (const topic of b.states.changedSince(a.states)) {
+    if (n === most) return Infinity
     if (lacks(a.states.raw(topic), b.states.raw(topic))) return Infinity
     n++
   }
@@ -420,7 +424,12 @@ export class DomainTree {
 
   /** The point for `rows`, made from the nearest one there is. */
   #point(rows: DomainRows): Point {
-    const point = this.#points.reduce((a, b) => apart(b.rows, rows) <= apart(a.rows, rows) ? b : a), list = edits(point.rows, rows)
+    let point = this.#points.at(-1)!, near = apart(point.rows, rows, Infinity)
+    for (const other of this.#points.slice(0, -1).reverse()) {
+      const n = apart(other.rows, rows, near)
+      if (n < near) [point, near] = [other, n]
+    }
+    const list = edits(point.rows, rows)
     if (list.length === 0) {
       this.#points = this.#points.filter(p => p !== point)
       return this.#keep({ rows, tree: point.tree })

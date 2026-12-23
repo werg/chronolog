@@ -26,7 +26,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, decodeUtf8, hexToBytes, isBindName, principalIdHexSync, templateOf, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, isBindName, principalIdHexSync, templateOf, sha256Sync, utf8, setOwn, NO_STEP, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -89,40 +89,41 @@ import { ProllyMemoryTree, prollyTreeRoot } from '@chronolog/prolly'
 import {
   domainPrivacyProblem,
   GENESIS_POSITION,
-  laneBindingProblem,
+  hasOrder,
   RULE_SOURCE_MAX_BYTES,
   segmentAt,
   usesProblem,
   orderingKeyProblem,
   verifierBindingProblem,
+  whoOrders,
 } from './domain-records.js'
 import { REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 import { BATCH_INTERPRETER_REF, DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { isListed, listedKeys, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
-import { applySigners, ordersAfter, seedSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
+import { applySigners, ordersAfter, seedSigners, withSegment, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
 import { isCircle } from '@chronolog/protocol'
 import { changeCircle, circleOfTuple, circleTuple, settleCircles, type CircleAssertion, type Circles } from './circles.js'
 import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, type AudienceQuestion, type AudienceRegister, type CohortRegister, type SeatDigests, type SeatRegister } from './authority-seats.js'
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
-import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
+import type { DomainPrivacy, DomainRecord, VerifierBinding } from './log-session-types.js'
 
 export const AUTHORITY_DOMAIN = 'authority' as const
 
 /**
  * What a seal can freeze (docs/AUTHORITY_MODEL.md §2.7). `bind` and `release` seal a topic or branch;
- * `lane`, `finality` and `privacy` a domain's declaration; `registry:<name>` a registry entry and
+ * `finality` and `privacy` a domain's declaration; `registry:<name>` a registry entry and
  * `authority_rules` the rule set, both on the resource `authority` (the authority domain they live
  * in); `role` a role definition (the resource is its name); `grants` every grant on a target (the
  * resource is the target); `govern` the whole authority (the resource is `page`); `uses` the
  * registry names a domain lists. Seals only accumulate: nothing lifts one.
  */
 export type SealableAction =
-  | 'bind' | 'release' | 'lane' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | 'track' | `registry:${string}`
-const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'lane', 'finality', 'privacy', 'uses'])
+  | 'bind' | 'release' | 'finality' | 'privacy' | 'uses' | 'authority_rules' | 'role' | 'grants' | 'govern' | 'track' | `registry:${string}`
+const SEALABLE: ReadonlySet<string> = new Set(['bind', 'release', 'finality', 'privacy', 'uses'])
 /** Whether `action` on `resource` is a seal a log may state. */
 function validSeal(action: string, resource: string): boolean {
   if (action.startsWith('registry:')) return REGISTRY_NAME.test(action.slice('registry:'.length)) && resource === AUTHORITY_DOMAIN
@@ -138,7 +139,7 @@ const ROLE_NAME_RE = /^[a-z][a-z0-9-]{0,31}$/u
 function sealTarget(action: string, resource: string): string {
   if (action === 'bind') return `topic:${resource}`
   if (action === 'release') return `branch:${resource}`
-  if (action === 'lane' || action === 'finality' || action === 'privacy') return `domain:${resource}`
+  if (action === 'finality' || action === 'privacy') return `domain:${resource}`
   if (action === 'grants') return resource
   return PAGE
 }
@@ -1104,11 +1105,9 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'display_name'; readonly displayName: string | null }
   /**
-   * Rotate a domain's ordering lane (needs `govern`; refused once `lane` on the domain is sealed).
-   * The same fact names a finality verifier for the new lane (`DOMAIN_LANE_FINALITY_MISMATCH`).
+   * Rotate how a domain becomes final (needs `govern`; refused once `finality` on the domain is sealed). Who orders it changes only
+   * by a step of the log's signers (`orders` of a `SignerChange`), and so does whether anybody does (`SIGNERS_BY_STEP`).
    */
-  | { readonly relation: 'domain_lane'; readonly domain: string; readonly lane: OrderingLane }
-  /** Rotate what makes a domain final (needs `govern`; refused once `finality` on the domain is sealed). */
   | { readonly relation: 'domain_finality'; readonly domain: string; readonly verifier: VerifierBinding }
   /**
    * Rotate what an application domain exposes, for facts authored after it (needs `govern`; refused
@@ -1150,10 +1149,8 @@ const REGISTRY_KINDS: ReadonlySet<string> = new Set(['interpreter', 'proof', 'fi
 /** A hook's program, inline in its `authority_rules` fact. */
 export interface AuthorityHookBody { readonly ref: string; readonly wasm: Uint8Array }
 
-/** A domain's lane from `from` on (`domain_lane`; the genesis seeds the first). */
-export interface LaneSegment { readonly from: number; readonly lane: OrderingLane }
-/** A domain's finality binding from `from` on (`domain_finality`). */
-export interface FinalitySegment { readonly from: number; readonly verifier: VerifierBinding }
+/** A domain's finality binding from `from` on (`domain_finality`, or a step), and the log's last step at that position. */
+export interface FinalitySegment { readonly from: number; readonly verifier: VerifierBinding; readonly step: StepName }
 /** A domain's privacy from `from` on (`domain_privacy`). */
 export interface PrivacySegment { readonly from: number; readonly privacy: DomainPrivacy }
 /** The registry names a domain uses from `from` on (`domain_uses`; a genesis record may seed the first). */
@@ -1186,10 +1183,6 @@ export function domainUsesAt(regs: Pick<AuthorityRegistersRecord, 'domainUses'>,
 /** The registry entry `name` has at `position` (the genesis seeds the standard entries). */
 export function registryAt(regs: Pick<AuthorityRegistersRecord, 'registry'>, name: string, position: number): Omit<RegistrySegment, 'from'> | undefined {
   return registryEntryAt(regs.registry, name, position)
-}
-/** The lane in force for `domain` at `position`. */
-export function domainLaneAt(regs: Pick<AuthorityRegistersRecord, 'domainLane'>, domain: string, position: number): OrderingLane | undefined {
-  return segmentAt(regs.domainLane?.get(domain), position)?.lane
 }
 
 const MAX_PROFILE = 256
@@ -1740,8 +1733,6 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'new_seat', tuple: [a.person] }
     case 'display_name':
       return { kind: 'assertion', relation: 'display_name', tuple: [a.displayName ?? ''] }
-    case 'domain_lane':
-      return { kind: 'assertion', relation: 'domain_lane', tuple: [a.domain, a.lane] }
     case 'domain_finality':
       return { kind: 'assertion', relation: 'domain_finality', tuple: [a.domain, bytesToHex(encodeKernelCbor(a.verifier))] }
     case 'domain_privacy':
@@ -2184,10 +2175,6 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'display_name':
       if (t.length !== 1 || typeof t[0] !== 'string' || (t[0] !== '' && !validDisplayName(t[0]))) return null
       return { relation: 'display_name', displayName: t[0] === '' ? null : t[0] }
-    case 'domain_lane':
-      // A lane the protocol does not name is malformed
-      if (t.length !== 2 || !isStr(t[0]) || (t[1] !== 'authored-order' && t[1] !== 'settled-sequence')) return null
-      return { relation: 'domain_lane', domain: t[0], lane: t[1] }
     case 'domain_finality': {
       if (t.length !== 2 || !isStr(t[0]) || !isStr(t[1])) return null
       const verifier = decodedHex(t[1])
@@ -2760,9 +2747,7 @@ export interface AuthorityRegistersRecord {
   readonly hidden: ReadonlyMap<string, number>
   /** Members' display names, by `displayNameKey`. */
   readonly displayNames: ReadonlyMap<string, string>
-  /** Each domain's lane segments (`domain_lane`), seeded from the genesis. */
-  readonly domainLane: ReadonlyMap<string, readonly LaneSegment[]>
-  /** Each domain's finality segments (`domain_finality`), seeded from the genesis. */
+  /** Each domain's finality segments, seeded from the genesis: a new one with each `domain_finality`, and in every domain with an order with each step. */
   readonly domainFinality: ReadonlyMap<string, readonly FinalitySegment[]>
   /** Each domain's privacy segments (`domain_privacy`), seeded from the genesis. */
   readonly domainPrivacy: ReadonlyMap<string, readonly PrivacySegment[]>
@@ -3358,8 +3343,8 @@ export function inviteAccountDigest(logId: string, accountId: string): string {
   return bytesToHex(sha256Sync(utf8(`chronolog/invite-account/v1\u0000${logId}\u0000${accountId}`)))
 }
 
-/** Seats, cohorts and audiences that a genesis starts with. */
 const NO_SIGNERS: Signers = { step: { number: 0, hash: '0'.repeat(64), keys: { passkey: false, code: false, half: false } }, former: [], devices: {}, proofs: {}, helpers: null, by: null, waitMs: 0 }
+/** Seats, cohorts and audiences that a genesis starts with. */
 const FIRST_SEATS = new WeakMap<AuthorityGenesis, Pick<AuthorityRegistersRecord, 'seats' | 'cohorts' | 'audiences'>>()
 
 export class AuthorityRegisters {
@@ -3456,9 +3441,7 @@ export class AuthorityRegisters {
   readonly hidden: Map<string, number>
   /** Members' display names (`display_name`), by `displayNameKey`. */
   readonly displayNames: Map<string, string>
-  /** Each domain's lane segments, oldest first (`domain_lane`; the genesis seeds the first). */
-  readonly domainLane: Map<string, readonly LaneSegment[]>
-  /** Each domain's finality segments, oldest first (`domain_finality`). */
+  /** Each domain's finality segments, oldest first. */
   readonly domainFinality: Map<string, readonly FinalitySegment[]>
   /** Each domain's privacy segments, oldest first (`domain_privacy`). */
   readonly domainPrivacy: Map<string, readonly PrivacySegment[]>
@@ -3516,7 +3499,6 @@ export class AuthorityRegisters {
       this.withdrawn = new LayeredSet()
       this.hidden = new LayeredMap()
       this.displayNames = new LayeredMap()
-      this.domainLane = new LayeredMap()
       this.domainFinality = new LayeredMap()
       this.domainPrivacy = new LayeredMap()
       this.domainUses = new LayeredMap()
@@ -3594,7 +3576,6 @@ export class AuthorityRegisters {
     this.withdrawn = cloneSet(src.withdrawn)
     this.hidden = cloneMap(src.hidden)
     this.displayNames = cloneMap(src.displayNames)
-    this.domainLane = cloneMap(src.domainLane)
     this.domainFinality = cloneMap(src.domainFinality)
     this.domainPrivacy = cloneMap(src.domainPrivacy)
     this.domainUses = cloneMap(src.domainUses)
@@ -3633,8 +3614,7 @@ export class AuthorityRegisters {
     r.grants.set(grantKey(owner, 'owner', PAGE), { subject: owner, role: 'owner', target: PAGE })
     for (const g of genesis.grants) r.grants.set(grantKey(g.subject, g.role, g.target), { subject: g.subject, role: g.role, target: g.target })
     for (const d of genesis.domains ?? []) {
-      r.domainLane.set(d.domain, [{ from: GENESIS_POSITION, lane: d.lane }])
-      r.domainFinality.set(d.domain, [{ from: GENESIS_POSITION, verifier: d.finality }])
+      r.domainFinality.set(d.domain, [{ from: GENESIS_POSITION, verifier: d.finality, step: NO_STEP }])
       r.domainPrivacy.set(d.domain, [{ from: GENESIS_POSITION, privacy: d.privacy }])
       r.domainUses.set(d.domain, [{ from: GENESIS_POSITION, uses: d.uses }])
     }
@@ -3723,7 +3703,6 @@ export class AuthorityRegisters {
       withdrawn: this.withdrawn,
       hidden: this.hidden,
       displayNames: this.displayNames,
-      domainLane: this.domainLane,
       domainFinality: this.domainFinality,
       domainPrivacy: this.domainPrivacy,
       domainUses: this.domainUses,
@@ -3797,7 +3776,6 @@ export class AuthorityRegisters {
     for (const v of record.withdrawn) r.withdrawn.add(v)
     for (const [k, v] of record.hidden) r.hidden.set(k, v)
     for (const [k, v] of record.displayNames) r.displayNames.set(k, v)
-    for (const [k, v] of record.domainLane) r.domainLane.set(k, v)
     for (const [k, v] of record.domainFinality) r.domainFinality.set(k, v)
     for (const [k, v] of record.domainPrivacy) r.domainPrivacy.set(k, v)
     for (const [k, v] of record.domainUses) r.domainUses.set(k, v)
@@ -4158,9 +4136,16 @@ function usesRefusal(uses: readonly string[] | undefined, name: string, domain: 
   return uses?.includes(name) === true ? null : reject('REGISTRY_NAME_UNLISTED', `${domain} does not list ${name}`)
 }
 
-/** Segments with `segment` appended; a later change from the same position replaces the earlier one. */
-function withSegment<S extends { readonly from: number }>(segments: readonly S[], segment: S): readonly S[] {
-  return segments.at(-1)?.from === segment.from ? [...segments.slice(0, -1), segment] : [...segments, segment]
+/** Why `domain` cannot become final under `binding` from `position` on, or null. */
+function finalityRefusal(regs: AuthorityRegisters, domain: string, { verifier, policy }: VerifierBinding, position: number): AuthorityRejected | null {
+  if (domain === AUTHORITY_DOMAIN && isSequencePolicy(policy)) return reject('AUTHORITY_MALFORMED', 'the authority domain stays in authored order')
+  // The verifier is a 'finality' registry name, listed by the domain, where the binding starts
+  const named = registryNameRefusal(regs, verifier, 'finality', position) ?? usesRefusal(domainUsesAt(regs, domain, position), verifier, domain)
+  if (named !== null) return named
+  // The program that name runs judges certificates of the policy's kind, or anchor statements
+  const { profile } = registryAt(regs, verifier, position)!
+  return (isSequencePolicy(policy) ? profile !== sequenceProfile(policy.kind) : SEQUENCE_KINDS.some(kind => profile === sequenceProfile(kind)))
+    ? reject('DOMAIN_LANE_FINALITY_MISMATCH', `${verifier} runs ${profile}`) : null
 }
 
 /** Why an inline program body cannot stand for `ref` (`checkInlineProgram`), or null. */
@@ -4716,7 +4701,6 @@ export function applyAuthorityFact(
     const me = deviceSubjectOf(author)
     const { state, holds } = judge
     /** Domains whose lane or finality this run changed. */
-    const laned = new Set<string>()
     const need = (cap: string, target: string, what: string): AuthorityRejected | null =>
       holds(cap, target) ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
     const mayBind = (topics: readonly string[]): AuthorityRejected | null => {
@@ -5668,7 +5652,7 @@ export function applyAuthorityFact(
           const refused = need('moderate', PAGE, a.relation === 'withdraw' ? 'withdrawing facts' : 'hiding content')
           if (refused !== null) return refused
           if (!next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
-          const ordered = (next.domainLane.get(a.domain) ?? []).some(s => s.lane === 'settled-sequence')
+          const ordered = hasOrder(next.domainFinality.get(a.domain))
           if (ordered && a.relation === 'withdraw') return reject('AUTHORITY_WITHDRAW_ORDERED', `${a.domain} has an order, and nobody takes a final fact out of it: hide its content, and undo its effect with a new fact`)
           if (!ordered && a.relation === 'hide') return reject('AUTHORITY_HIDE_UNORDERED', `${a.domain} has no order of its own: withdraw the fact`)
           for (const id of a.factIds) {
@@ -5861,7 +5845,12 @@ export function applyAuthorityFact(
           if ('code' in out) return reject(out.code, out.reason)
           const finality = ordersAfter(next, out.orders, out.step, nowMs)
           if ('code' in finality) return reject(finality.code, finality.reason)
-          for (const [domain, segments] of finality) next.domainFinality.set(domain, segments)
+          for (const [domain, segments] of finality) {
+            const refused = Object.hasOwn(out.orders, domain) ? finalityRefusal(next, domain, segments.at(-1)!.verifier, nowMs + 1) : null
+            if (refused !== null) return refused
+            next.domainFinality.set(domain, segments)
+          }
+          if (Object.keys(out.orders).length > 0) refinalized = true
           break
         }
         case 'refresh': {
@@ -5897,35 +5886,16 @@ export function applyAuthorityFact(
           else next.displayNames.set(key, a.displayName)
           break
         }
-        case 'domain_lane': {
-          const refused = governs("changing a domain's lane")
-          if (refused !== null) return refused
-          if (next.isSealed('lane', a.domain)) return reject('AUTHORITY_SEALED', `the lane of ${a.domain} is sealed`)
-          const segments = next.domainLane.get(a.domain)
-          if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
-          if (a.domain === AUTHORITY_DOMAIN) return reject('AUTHORITY_MALFORMED', 'the authority domain stays in authored order')
-          laned.add(a.domain)
-          next.domainLane.set(a.domain, withSegment(segments, { from: nowMs + 1, lane: a.lane }))
-          break
-        }
         case 'domain_finality': {
           const refused = governs("changing a domain's finality")
           if (refused !== null) return refused
           if (next.isSealed('finality', a.domain)) return reject('AUTHORITY_SEALED', `the finality of ${a.domain} is sealed`)
           const segments = next.domainFinality.get(a.domain)
           if (segments === undefined) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
-          // The verifier is a 'finality' registry name, listed by the domain, where the binding starts
-          const named = registryNameRefusal(next, a.verifier.verifier, 'finality', nowMs + 1)
-            ?? usesRefusal(domainUsesAt(next, a.domain, nowMs + 1), a.verifier.verifier, a.domain)
+          const named = finalityRefusal(next, a.domain, a.verifier, nowMs + 1)
           if (named !== null) return named
-          // The program that name runs judges certificates of the policy's kind, or anchor statements
-          const { policy } = a.verifier
-          const profile = registryAt(next, a.verifier.verifier, nowMs + 1)!.profile
-          if (isSequencePolicy(policy) ? profile !== sequenceProfile(policy.kind) : SEQUENCE_KINDS.some(kind => profile === sequenceProfile(kind))) {
-            return reject('DOMAIN_LANE_FINALITY_MISMATCH', `${a.verifier.verifier} runs ${profile}`)
-          }
-          laned.add(a.domain)
-          next.domainFinality.set(a.domain, withSegment(segments, { from: nowMs + 1, verifier: a.verifier }))
+          if (whoOrders(a.verifier) !== whoOrders(segments.at(-1)!.verifier)) return reject('SIGNERS_BY_STEP', `who orders ${a.domain} changes by a step of the log's signers`)
+          next.domainFinality.set(a.domain, withSegment(segments, { from: nowMs + 1, verifier: a.verifier, step: { number: next.signers.step.number, hash: next.signers.step.hash } }))
           refinalized = true
           break
         }
@@ -6021,12 +5991,6 @@ export function applyAuthorityFact(
           break
         }
       }
-    }
-    // A lane and its verifier change together: one fact names both, in either order
-    for (const domain of laned) {
-      const lane = segmentAt(next.domainLane.get(domain), nowMs + 1)!.lane, { verifier } = segmentAt(next.domainFinality.get(domain), nowMs + 1)!
-      const mismatch = laneBindingProblem(lane, verifier)
-      if (mismatch !== null) return reject('DOMAIN_LANE_FINALITY_MISMATCH', mismatch)
     }
     return null
   }
