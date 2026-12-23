@@ -21,8 +21,7 @@ before that is not opened by the new version, and nothing converts it.
 - A **source** is the reader's own record of another log: which rules it expects, which evidence it
   accepts from whom, how old an answer may be, and the last point it believed.
 
-The answer travels inside an ordinary fact. The reader's kernel checks it before any program runs. The program
-gets a plain value and never sees a certificate.
+The answer travels inside an ordinary fact. The reader's kernel checks it before any program runs. The program gets a plain value and never sees a certificate.
 
 ## 2. What exists today
 
@@ -63,8 +62,7 @@ The missing piece is the same everywhere: **no root has a path to one value of a
 | An agent acts on a result | By the harm it can do | Varies | Final, and valid for large acts | Seconds | One |
 | Public components and releases | An hour; warnings sooner | No | A quorum of release keys | Seconds | Many |
 
-So roles need a signed word *before* finality. And a number on a page and a payout from a vault differ only in what
-the reader accepts.
+So roles need a signed word *before* finality. And a number on a page and a payout from a vault differ only in what the reader accepts.
 
 ## 4. The mechanism
 
@@ -94,6 +92,7 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 - Entries of private domains are salted, so that a path does not let anyone guess its neighbours.
 - **Maps have no order.** Reducers and queries notice nothing. But "all payments in June" can be shown to be
   complete only if the page exports them by month, or in order. Asking without that gives a clear error.
+- **A topic that keeps a database is one hash here.** Its rows can be shown only through an export ([State tree §5](STATE_TREE.md#5-what-a-page-author-or-an-agent-notices)).
 
 ### 4.2 Agreed: one chain of headers for each log
 
@@ -254,8 +253,7 @@ commit;
 **Permissions, hiding who, and Postgres to a log**: see [Between a log and Namlu's Postgres](LOGS_AND_POSTGRES.md). A
 permission is a few paths. Hiding *who* needs a hiding proof. From Postgres a log can only take Namlu's signed word.
 
-Developers no longer meet certificates, coverage, consent packets, view cuts or chunks. To publish something, a page
-writes it to a topic, or names an export.
+Developers no longer meet certificates, coverage, consent packets, view cuts or chunks. To publish something, a page writes it to a topic, or names an export.
 
 ## 6. What goes, what becomes small, what stays
 
@@ -328,7 +326,7 @@ They are a table of their own, with what remains after each answer: [Attacks, an
 | Stage | What | Gain | Meets |
 |---|---|---|---|
 | 0 | Delete the ledger's `CertifiedExport` stack, then continuation chains | About 2,100 lines | `disputes` and `consensus` edit the same files and specs |
-| 1 | The state tree, one Rust crate for pages, ledger and proofs: first by itself with measurements, then in checkpoints; `stateBefore` is its root. Checkpoint formats v3 and v4 go | Lazy opening, small checkpoints, paths, cheaper payments | `sequence-format` (0.4.0) comes first. The feasibility study: the node layout |
+| 1 | The state tree, one Rust crate for pages, ledger and proofs. Built as a library and [measured](STATE_TREE.md#7-measured); next in checkpoints, where `stateBefore` is its root. Checkpoint formats v3 and v4 go | Lazy opening, small checkpoints, paths, cheaper payments | `sequence-format` (0.4.0) comes first. The feasibility study: the node layout |
 | 2 | One chain of headers a log, links, recovery, `early`. The finality certificate goes. Paths as evidence in Namlu | Evidence in KB, not MB; permissions for Namlu | `sequence-format`, `answers`: the four needs in its document end here |
 | 3 | `source` and `answer` in the kernel, on pages and in Namlu, with `signed`, `rerun`, `own` | Roles, releases, friends' numbers and receipts work one way. The old parts go in the same step: observations with `verified-poll` and the RISC Zero guest, tracks with releases, Home roles | `answers`: ship as it is, but do not extend its evidence format |
 | 4 | The ledger's imports become answers, vault terms name a source, posts become `stood` | One certificate format | `disputes`: finish spec 07 first. Its `Claim`, steps and findings are kept |
@@ -343,8 +341,7 @@ final point exists for them. They will name their keyring as the one signer, whi
 ## 10. Decided on 2026-12-22
 
 - Sources are pinned in the authority and also in a contract's own data. Public vaults need the second.
-- Pages accept a root signed by one owner or admin by default, shown as "their word". For anything that moves money there is no
-  default: the author must choose.
+- Pages accept a root signed by one owner or admin by default, shown as "their word". For anything that moves money there is no default: the author must choose.
 - The tree uses BLAKE3, everything else SHA-256, unless the study ends without a usable proof system.
-- Every JSON member is an entry of its own, if measuring allows it.
+- Every JSON member is an entry of its own. Measured, and no reason found against it.
 - The ledger's full claim includes admission later. The vault does not need it, and the rules hash leaves room.
