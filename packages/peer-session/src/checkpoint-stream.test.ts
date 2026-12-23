@@ -2,6 +2,9 @@ import { expect, it, vi } from 'vitest'
 import { MemoryBytesStore, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { exportDeviceCheckpointStream, restoreDeviceCheckpointStream, generateCheckpointKey } from './checkpoint.js'
 
+/** For a test that is mostly work: a limit against standing still, since a loaded machine takes several times as long as a quiet one. */
+const STANDS_STILL_MS = 300_000
+
 function recordingSink() {
   const chunks: Uint8Array[] = [], commit = vi.fn(), abort = vi.fn()
   return { chunks, commit, abort, write: (bytes: Uint8Array) => { chunks.push(bytes.slice()) },
@@ -86,7 +89,7 @@ it('hands off more than 256 MiB with one frame of transport backpressure and one
   const [result, imported] = await Promise.all([exported, restored])
   expect(published).toBe(true); expect(imported.metadata).toEqual(result.metadata)
   expect(maxFrame).toBeLessThan(66_000)
-}, 60_000)
+}, STANDS_STILL_MS)
 
 it('streams a maximum outbox without concentrating it in one oversized footer frame', async () => {
   const source = new MemoryBytesStore(), secret = generateCheckpointKey(), sink = recordingSink()

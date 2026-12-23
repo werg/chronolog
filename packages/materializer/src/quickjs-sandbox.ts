@@ -600,6 +600,9 @@ export function openDb(dbRoot = null) {
  * (the JSON view bridge of `vm-json-bridge.ts`).
  */
 const DETERMINISM_PRELUDE = `
+// A key called __proto__ is data like any other: without this accessor, \`copy[key] = value\` and Object.assign
+// set it as the copy's own property, not its prototype. Object.getPrototypeOf and { __proto__: … } work as ever.
+delete Object.prototype.__proto__;
 Object.defineProperty(globalThis, 'Date', { value: undefined, writable: false, configurable: false });
 // No dynamic code: reducers are hash-pinned modules, and the parser behind eval / Function spends the
 // most native stack per deterministic stack byte of any path (see QUICKJS_STACK_BYTES). The

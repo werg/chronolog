@@ -804,7 +804,7 @@ describe('hosted log service', () => {
     expect(await handler(new Request('http://service.test/elsewhere'))).toBeNull()
   })
 
-  it('escapes single-key wire tag collisions, strips __proto__, and enforces streaming byte cap', async () => {
+  it('escapes single-key wire tag collisions, keeps __proto__ as data, and enforces streaming byte cap', async () => {
     expect(decodeLogWire(encodeLogWire({ $n: 'not-a-bigint', nested: { $b: 'plain' } }))).toEqual({
       $n: 'not-a-bigint',
       nested: { $b: 'plain' },
@@ -812,7 +812,8 @@ describe('hosted log service', () => {
     const decoded = decodeLogWire('{"__proto__":{"polluted":true},"ok":1}') as Record<string, unknown>
     expect(decoded.ok).toBe(1)
     expect(({} as Record<string, unknown>).polluted).toBeUndefined()
-    expect(Object.hasOwn(decoded, '__proto__')).toBe(false)
+    expect(decoded.polluted).toBeUndefined()
+    expect(Object.keys(decoded)).toEqual(['__proto__', 'ok'])
 
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { handler } = overHttp(host, { maxBodyBytes: 64 })

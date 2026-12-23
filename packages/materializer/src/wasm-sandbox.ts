@@ -13,7 +13,7 @@ export {
 export type { WasmInstrumentationOptions, InstrumentWasmOptions, InstrumentedWasm } from './wasm-instrumentation.js'
 export { lowerWasmExceptions } from './wasm-exception-lowering.js'
 
-import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm, setOwn } from '@chronolog/canonical'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'
 import {
   isJetOutcome,
@@ -167,7 +167,7 @@ function jetComparable(value: unknown): JsonValue {
   if (Array.isArray(value)) return value.map(jetComparable)
   if (value !== null && typeof value === 'object') {
     const out: Record<string, JsonValue> = {}
-    for (const [k, v] of Object.entries(value)) if (v !== undefined) out[k] = jetComparable(v)
+    for (const [k, v] of Object.entries(value)) if (v !== undefined) setOwn(out, k, jetComparable(v))
     return out
   }
   return value as JsonValue

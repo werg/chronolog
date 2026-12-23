@@ -26,7 +26,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   ANYONE,
@@ -1623,7 +1623,7 @@ function sortedFiles(files: Readonly<Record<string, ReleaseFile>>): Record<strin
   const out: Record<string, ReleaseFile> = {}
   for (const path of Object.keys(files).sort()) {
     const f = files[path]!
-    out[path] = { hash: f.hash, size: f.size, type: f.type }
+    setOwn(out, path, { hash: f.hash, size: f.size, type: f.type })
   }
   return out
 }

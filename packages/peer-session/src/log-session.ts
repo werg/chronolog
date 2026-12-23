@@ -5605,7 +5605,7 @@ export class LogSession {
   refusalOf(factId: string): { readonly domain: string; readonly code: string; readonly reason?: string } | undefined {
     const refused = this.#refusedWrites.get(factId)
     if (refused !== undefined) return refused
-    for (const [domain, facts] of this.#knownFacts) if (facts.has(factId) && this.#withdrawal(domain, factId) === 'final') return { domain, code: 'withdrawn', reason: 'the log withdrew it' }
+    for (const [domain, facts] of this.#knownFacts) if (facts.has(factId) && this.withdrawal(domain, factId) === 'final') return { domain, code: 'withdrawn', reason: 'the log withdrew it' }
     // Past the guest limits: for good at or before the cut, provisionally past it (log-guest-quota.ts)
     if (this.#quotaRefused.has(factId)) {
       for (const [domain, facts] of this.#knownFacts) if (facts.has(factId)) return { domain, code: GUEST_QUOTA_CODE, reason: 'past the log\'s guest limits in its window' }
@@ -6367,7 +6367,7 @@ export class LogSession {
       return
     }
     const topics = cp.state.topics.map(([name, binding, value]) => {
-      const page = pages[name]
+      const page = Object.hasOwn(pages, name) ? pages[name] : undefined
       if (page === undefined) return [name, binding, value] as const
       const hash = parseCasRef(page.ref)
       return [name, binding, this.#checkpointTopicPage(hash, page.digest)] as const
@@ -7004,7 +7004,7 @@ export class LogSession {
     const origin = this.#origins.get(factId)
     if (origin == null || this.#superseded.has(factId) || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
     // What the log withdrew does not come back under another id
-    if (this.#withdrawal(domain, factId) === 'final') return false
+    if (this.withdrawal(domain, factId) === 'final') return false
     if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused') return false
     const facts = this.#knownFacts.get(domain)
     const fact = facts?.get(factId)
@@ -7021,7 +7021,7 @@ export class LogSession {
   }
 
   /** Whether the log withdrew `factId` of `domain`: `open` while its signers may still refuse the withdrawal. */
-  #withdrawal(domain: string, factId: string): 'none' | 'open' | 'final' {
+  withdrawal(domain: string, factId: string): 'none' | 'open' | 'final' {
     const view = this.#authorityView
     if (view === null || !view.withdrawn(domain, factId)) return 'none'
     return view.withdrawn(domain, factId, this.#authorityFinal(this.#decisions.get(AUTHORITY_DOMAIN) ?? null)) ? 'final' : 'open'
@@ -7197,7 +7197,7 @@ export class LogSession {
     for (const { id, domain, fact } of retries) {
       if (late.has(id)) {
         if (!this.#lateRewritable(domain, id)) continue
-        if (this.#withdrawal(domain, id) === 'open') { this.#withdrawalOpen.set(id, domain); continue }
+        if (this.withdrawal(domain, id) === 'open') { this.#withdrawalOpen.set(id, domain); continue }
         const newer = this.#newerOwnWrites(domain, id)
         const undoes = await this.#undoesNewer(domain, id, newer)
         // Another write of this device came meanwhile, or what it rests on is still folding: again shortly
@@ -7235,7 +7235,7 @@ export class LogSession {
       if (view === null || spec === undefined) { this.#quotaBounced.set(id, { domain, fact }); continue }
       const t = fact.authorTime ?? 0
       const regs = view.registersAt(t)
-      const withdrawal = this.#withdrawal(domain, id)
+      const withdrawal = this.withdrawal(domain, id)
       // No guest writes any more, or the log withdrew it: the refusal stands
       if (!opensGuestWrites(regs) || withdrawal === 'final') { settled(); continue }
       if (withdrawal === 'open') {
@@ -7306,7 +7306,7 @@ export class LogSession {
     }
     if (held === undefined || bytesToHex(held.fact.author) !== this.identity.publicKeyHex) return false
     const view = this.#authorityView
-    return view != null && opensGuestWrites(view.registersAt(held.fact.authorTime ?? 0)) && this.#withdrawal(held.domain, factId) !== 'final'
+    return view != null && opensGuestWrites(view.registersAt(held.fact.authorTime ?? 0)) && this.withdrawal(held.domain, factId) !== 'final'
   }
 
   /** A fact of `domain` this device holds, by id. */
@@ -7351,13 +7351,13 @@ export class LogSession {
       ? base.throughMs : committed.finalThroughMs
     const result = this.#ratchet(AUTHORITY_DOMAIN, { ...committed, finalThroughMs })
     this.#decisions.set(AUTHORITY_DOMAIN, result)
-    if ([...this.#withdrawalOpen].some(([id, domain]) => this.#withdrawal(domain, id) !== 'open')) this.#scheduleRequeue()
+    if ([...this.#withdrawalOpen].some(([id, domain]) => this.withdrawal(domain, id) !== 'open')) this.#scheduleRequeue()
     return result
   }
 
   /** A fact's standing here: final, accepted (inclusion certain), provisional, refused (`refusalOf` says why) or unknown. */
   factStatus(domain: string, factId: string): FactStatus {
-    if (this.#withdrawal(domain, factId) === 'final') return 'refused'
+    if (this.withdrawal(domain, factId) === 'final') return 'refused'
     if (this.#settledFactIds.get(domain)?.has(factId) === true) return 'final'
     const known = domain === AUTHORITY_DOMAIN ? this.#authorityView?.has(factId) === true : this.#knownFacts.get(domain)?.has(factId) === true
     const decision = this.#decisions.get(domain)?.decisions.get(factId)

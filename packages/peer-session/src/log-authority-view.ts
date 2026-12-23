@@ -1,4 +1,4 @@
-import { perfTime } from '@chronolog/canonical'
+import { perfTime, setOwn } from '@chronolog/canonical'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { compareAuthored, foldLogAuthority } from './log-entries.js'
 import type { DomainLogGenesis } from './log-session-types.js'
@@ -547,7 +547,7 @@ function canonicalForm(value: unknown): unknown {
     const out: Record<string, unknown> = {}
     for (const key of Object.keys(value).sort()) {
       const v = (value as Record<string, unknown>)[key]
-      if (v !== undefined) out[key] = canonicalForm(v)
+      if (v !== undefined) setOwn(out, key, canonicalForm(v))
     }
     return out
   }

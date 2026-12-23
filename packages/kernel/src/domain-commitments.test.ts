@@ -78,6 +78,16 @@ describe('the author register is keyed by principal id', () => {
     }
   })
 
+  it('hands a program its state with every key the state has', async () => {
+    const kept: unknown[] = [], state = JSON.parse('{"__proto__":"owner","constructor":1}') as Record<string, unknown>
+    const fold = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: 'a'.repeat(64) })
+    fold.registerProgram({ hash: '8'.repeat(64), reduce(state) { kept.push(state); return { state } } })
+    fold.bindInitial('a', '8'.repeat(64), state)
+    await fold.fold([{ fact: first, authority, authorityPosition: 0, timeMs: 0 }])
+    expect(kept.map(v => JSON.stringify(v))).toEqual([JSON.stringify(state)])
+    expect(JSON.stringify(fold.getTopicState('a'))).toBe(JSON.stringify(state))
+  })
+
   it('looks an author up by public key or by principal id, and nothing else', () => {
     expect(authorHeadKey(authorHex)).toBe(principal)
     expect(authorHeadKey(principal)).toBe(principal)
