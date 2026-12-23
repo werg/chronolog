@@ -41,7 +41,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *A device that was removed* gets the entries up to its removal, so its person hears which writes are not in the log.
   - *Gone from the wire:* `getGroupEpochInfo`, `hasCasNode`, unsigned `fetchLockbox`. `genesisOf` takes a reader. A host in the same process uses `heldGenesis(logId)`.
 
-- **A page starts with less code.** The modules for signatures and for the state tree travel deflated in the page's code (`packed.ts`), which saves 58 KB of what a device loads the first time. The tab doesn't load BLAKE3 any more.
+- **A page starts with less code.** The modules for signatures and for the state tree travel deflated in the page's code (`packed.ts`), which saves 58 KB of what a device loads the first time. The tab doesn't load BLAKE3 any more. The worker loads the check of P-256 signatures, page observations, release checks and direct connections when it first uses them.
+  - Breaking: finality certificates, release observations, `ChannelFollowerPool` and page observations are exported by `@chronolog/peer-session/proofs` alone, and `openWorkerWebRtcConnection` by `/webrtc` alone.
+  - Breaking: `IncrementalDatalogViews` has no `proveLookup` and `verifyLookupProof` any more. `proveProllyLookup(cas, views.rootOf(relation), key)` and `verifyProllyProof` of `@chronolog/prolly` do the same.
 - **A signed request names the service it is for.** Breaking. `signHostRequest` takes `to`, a service refuses requests made out to another place (`REQUEST_ELSEWHERE`), and a host on a network says where it is reached: `openLogServiceHost({ origins: ['https://…'] })`.
   - *A request to read serves for five minutes* and for the whole log, opening included: its action is `read`, in place of `pull` for each domain and `boot`. A page signs once instead of for each read, which is about 5 ms less each time on a laptop, and the service keeps no list of the ones it saw. Every read is still checked against the current rights to that domain.
   - *A device whose clock is wrong* learns the time from the refusal and signs anew once. `info` is no longer asked for that.

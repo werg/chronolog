@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
-import { buildProllyTree } from '@chronolog/prolly'
+import { utf8 } from '@chronolog/canonical'
+import { buildProllyTree, proveProllyLookup, verifyProllyProof } from '@chronolog/prolly'
 import { DatalogParseError, MAX_PARSE_DEPTH, parseProgram } from './parser.js'
 import { evaluateProgram, FuelExhaustedError } from './reference.js'
 import { DatalogEnginePoisonedError, IncrementalDatalogViews, type RelationDelta } from './incremental-view.js'
@@ -136,13 +137,13 @@ describe('Phase 4: IncrementalDatalogViews + Prolly integration', () => {
     ])
 
     // Pure-JS inclusion & absence proofs verify against the incremental Prolly root
-    const inc = await views.proveLookup('dentry', '/home/alice/a.txt')
-    expect(inc.proof.kind).toBe('inclusion')
-    expect(views.verifyLookupProof(inc.root, inc.proof)).toBe(true)
+    const root = views.rootOf('dentry')!, inc = await proveProllyLookup(cas, root, utf8('/home/alice/a.txt'))
+    expect(inc.kind).toBe('inclusion')
+    expect(verifyProllyProof(root, inc).valid).toBe(true)
 
-    const abs = await views.proveLookup('dentry', '/home/alice/missing.txt')
-    expect(abs.proof.kind).toBe('absence')
-    expect(views.verifyLookupProof(abs.root, abs.proof)).toBe(true)
+    const abs = await proveProllyLookup(cas, root, utf8('/home/alice/missing.txt'))
+    expect(abs.kind).toBe('absence')
+    expect(verifyProllyProof(root, abs).valid).toBe(true)
 
     // Incremental mutateProllyTree root matches a fresh buildProllyTree bit-for-bit!
     await views.applyDelta({

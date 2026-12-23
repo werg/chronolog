@@ -1,7 +1,7 @@
 import { KEY_SCHEME, bytesToHex, hexToBytes, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
-import { AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
+import { signHostRequest } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogKeys, MAX_KEYS_ASKED, idOfKey, type WholeKey } from './log-keys.js'

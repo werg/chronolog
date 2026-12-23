@@ -524,6 +524,8 @@ export {
   noticeTag,
   noticeForGuest,
   type LogChangeNotice,
+  LOG_SERVICE_METHODS,
+  type LogServiceMethod,
 } from './log-session-wire-limits.js'
 export {
   LOG_CHECKPOINT_FORMAT,
@@ -538,8 +540,6 @@ export {
   LogService,
   SIGNAL_RING_SIZE,
   SIGNAL_TTL_MS,
-  LOG_SERVICE_METHODS,
-  type LogServiceMethod,
   type LogServiceApi,
   type LogServiceOptions,
   createLogAuthorityCache,

@@ -214,7 +214,7 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 39 KB of Chronolog and its worker with 662 KB (gzip). `page-size.check.ts` holds
+A page's tab starts with 39 KB of Chronolog and its worker with 698 KB (gzip). `page-size.check.ts` holds
 both to a limit and fails when something meant for later is in them:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from
@@ -224,6 +224,8 @@ both to a limit and fails when something meant for later is in them:
 - **What runs processes** (345 KB): the WASI runtime, its compiler and the derivation table load with the first
   process. A page that shows a machine calls `preloadProcesses()` at its start, beside everything else.
 - **The server's side of a log** is no part of a page.
+- **What few pages do**: the check of P-256 signatures in a program, page observations, release checks and direct
+  connections. The first program call that checks such a signature runs again once the check has loaded.
 
 Each loads through an `import()` with a fixed name, so a page's service worker can store them all ahead
 for use offline. When a part arrives never changes a result.

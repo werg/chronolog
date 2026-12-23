@@ -4,7 +4,6 @@ import { casRef, ContentAddressedStore, encodeGitCommitPayload, MemoryBytesStore
 import {
   signQuorumRotationCert,
   admitPrincipal,
-  ChannelFollowerPool,
   createLog,
   createLogIdentity,
   defaultTrackRule,
@@ -12,6 +11,7 @@ import {
   LogService,
   notaryPolicy,
 } from '@chronolog/peer-session'
+import { ChannelFollowerPool } from '@chronolog/peer-session/proofs'
 import {
   chunkCommitsForPush,
   createGitRemoteState,

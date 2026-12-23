@@ -1,7 +1,6 @@
 import { assertGenesisRecords, domainLabel } from './domain-records.js'
 import { evaluateLogAuthority, isWellFormedObservationCut, logTimeKey, validLogEntry, verifyExportedViewCutQuorum, type ExportedViewCut, type QuorumState } from './log-entries.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
-import { verifyReleaseObservation } from './release-observation.js'
 import { DEFAULT_SETTLEMENT, resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
 import { MAX_KEYS_ASKED, type WholeKey } from './log-keys.js'
 import { KEY_SCHEME, assertKnownOptions, bytesToHex, compareBytes, hexToBytes, optionKeys, perfCount, perfMax, sha256Sync, throwHostFault, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, sameStep, type StepName } from '@chronolog/canonical'
@@ -53,7 +52,7 @@ import {
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, isOpen, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { standingOf, type LogStanding } from './authority-standing.js'
-import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage, type LogServiceMethod } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import { contentRootOf } from './content-bytes.js'
@@ -3216,7 +3215,7 @@ export class LogService {
       if (!Array.isArray(names) || names.length > PULL_PAGE_ENTRIES) throw new Error(`ENTRY_NAMES_INVALID: at most ${PULL_PAGE_ENTRIES} names`)
       const out = new Map<string, StoredLogEntry>()
       let size = 0
-      for (let i = 0; i < names.length; i += 64) for (const entry of await Promise.all(names.slice(i, i + 64).map(name => this.#stored(logId, domain, name)))) {
+      for (let i = 0; i < names.length; i += 64) for (const entry of await Promise.all(names.slice(i, i + 64).map((name: string) => this.#stored(logId, domain, name)))) {
         if (entry === null || out.has(entry.factId)) continue
         size += encodeRecord(entry).length
         if (out.size > 0 && size > LOG_BATCH_BYTES) return [...out.values()]
@@ -3319,7 +3318,7 @@ export class LogService {
         }
       } else if (signed.v === 2 && signed.auth.kind === 'observation') {
         if (!isWellFormedObservationCut(signed)) throw new Error('EXPORT_CUT_INVALID: malformed observation cut')
-        const obs = await verifyReleaseObservation(this.#cas, signed.auth.certificateRef, {
+        const obs = await (await import('./release-observation.js')).verifyReleaseObservation(this.#cas, signed.auth.certificateRef, {
           expectedCut: signed,
           expectedSourceLogId: logId,
           expectedViewName: viewName,
@@ -4548,52 +4547,6 @@ const SIGNAL_CHAINS_MAX = 4096
 export const SIGNAL_RING_SIZE = 512
 
 export const SIGNAL_TTL_MS = 120_000
-
-/**
- * The service methods a remote caller may use by request: each takes only public data and the
- * caller's own signed facts and requests. Service-internal methods (join attestations, retention,
- * sweeping) are left out; a host exposes them only to its own operator. Signals are not requests:
- * a session sends and hears them on its signal stream (`LogServiceApi.watchSignals`).
- */
-export const LOG_SERVICE_METHODS = [
-  'info',
-  'openLog',
-  'boot',
-  'submitAuthorityFact',
-  'selfAdmit',
-  'storeLockboxes',
-  'fetchLockbox',
-  'listLockboxes',
-  'lockboxPresence',
-  'standing',
-  'submitEntry',
-  'getLatestCheckpoint',
-  'publishCheckpoint',
-  'pullAfter',
-  'certificatesAfter',
-  'putCertificates',
-  'submitEntries',
-  'submitTogether',
-  'reconcileUnsequenced',
-  'entriesNamed',
-  'keys',
-  'publishExportedView',
-  'draftExportedView',
-  'proveExportedViewLookup',
-  'proveExportedViewRange',
-  'readExportedView',
-  'genesisOf',
-  'beginRestore',
-  'restoreRecords',
-  'completeRestore',
-  'abortRestore',
-  'deleteLog',
-  'putContent',
-  'getContent',
-  'holdsContent',
-] as const satisfies readonly (keyof LogService)[]
-
-export type LogServiceMethod = (typeof LOG_SERVICE_METHODS)[number]
 
 type AnyFunction = (...args: never[]) => unknown
 

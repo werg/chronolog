@@ -213,7 +213,7 @@ describe('a service that lies', () => {
 
   /** What a new device is shown, at any time, by a service that answers its opening with `lie` of the right answer, and what it reads in the end. */
   async function shownBy(p: Awaited<ReturnType<typeof page>>, lie: (right: Boot) => Boot | Promise<Boot>) {
-    const shown: PictureSet[] = [], at = new Proxy(p.host as LogServiceApi, { get(target, name) {
+    const shown: PictureSet[] = [], at = new Proxy<LogServiceApi>(p.host, { get(target, name) {
       const value = Reflect.get(target, name, target) as unknown
       if (typeof value !== 'function') return value
       return name === 'boot' ? async (...args: Parameters<LogServiceApi['boot']>) => lie(await target.boot(...args)) : (...args: unknown[]) => (value as (...a: unknown[]) => unknown).apply(target, args)
