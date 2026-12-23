@@ -752,6 +752,10 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
       await deleteNames(due)
       return due.length
     },
+    /** No commit followed the one this was opened at. */
+    async current(): Promise<boolean> {
+      return (await bucket.get(head))?.etag === object?.etag
+    },
     swept: manifest.swept === true,
     /** Say in the manifest that no `retired/` record is left (a manifest that moved on meanwhile is left alone). */
     async markSwept(): Promise<void> {
@@ -1037,6 +1041,8 @@ export async function openObjectLogSnapshot(
         }
       }
       if (deletes.length) {
+        // A commit since may need this content: the next attempt decides again
+        if (!await main.current()) return false
         const packed = await loadPacked()
         if (!packed.packedOnly && !main.packedOnly) for (let i = 0; i < deletes.length; i += 1000) await bucket.delete(deletes.slice(i, i + 1000).map(key => casBase + key))
         if (packed.exists) await commitPackedCasBatch(bucket, rootPrefix, [], deletes, main.bytes, options, stats)

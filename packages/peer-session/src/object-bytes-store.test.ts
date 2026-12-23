@@ -283,6 +283,21 @@ describe('object-bytes-store', () => {
     }
   })
 
+  it.each([700, 14_000])('leaves content alone when the log has moved on since the delete was decided (%i bytes)', async size => {
+    clearObjectStoreCaches()
+    const mem = createMemoryBucket()
+    const prefix = 'logs/moved/'
+    const content = new Uint8Array(size).fill(7)
+    await transactObjectLogStore(mem.bucket, prefix, s => s.casStore.put('cas/x', content), { tailBytes: 0 })
+    const sweep = await openObjectLogSnapshot(mem.bucket, prefix)
+    await sweep.casStore.delete!('cas/x')
+    await sweep.store.put('swept', utf8('1'))
+    await transactObjectLogStore(mem.bucket, prefix, s => s.store.put('needs/x', utf8('1')))
+    expect(await sweep.commit()).toBe(false)
+    clearObjectStoreCaches()
+    expect(await (await openObjectLogSnapshot(mem.bucket, prefix)).casStore.get('cas/x')).toEqual(content)
+  })
+
   it('enforces maxBytes storage limits and sweeps retired packs past readerGraceMs', async () => {
     clearObjectStoreCaches()
     const mem = createMemoryBucket()
