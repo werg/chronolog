@@ -64,6 +64,12 @@ export interface LogCheckpointHeader {
   readonly nodes: readonly string[]
   readonly withdrawn?: number
   /**
+   * Every fact of the state was judged by the authority as it stood at the fact's time. Absent on a
+   * domain's checkpoint from before 0.3.5: a device that had started from an authority checkpoint
+   * newer than the domain's could then publish a state that lacks the writes between the two.
+   */
+  readonly judged?: true
+  /**
    * The guest facts at or before `throughMs` that the guest limits counted in a window reaching
    * past it (log-guest-quota.ts): a device starting from the checkpoint counts them with the facts
    * after the cut.

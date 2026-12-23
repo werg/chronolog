@@ -423,9 +423,10 @@ and a log creator who wants it puts that key in the policy.
 
 ### Server load
 
-Server load is one statement per log and domain per `intervalMs`, only while the log changes, plus
-one closing statement, not one signature per fact. A domain without writes of its own costs a service
-that signs for it about eight statements per `slackMs` while the log's other domains are written to.
+Server load is at most one statement per domain per `intervalMs`, only while the log changes, plus
+one closing statement, not one signature per fact. A statement that lists new writes also seals the
+windows that have passed. A domain without writes of its own costs a service that signs for it about
+eight statements per `slackMs` while the log's other domains are written to.
 A host with its own alarm (`autoAnchor: false`) runs `anchor(logId)` after a write and again at
 `await nextAnchorAt(logId)`. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
@@ -545,6 +546,21 @@ late, hidden and mistimed listings):
   decides;
 - the bound a listing puts on a hidden time (`vetoesThrough`) stays at or below the cut either
   way, and the device's floor lifts it to the cut.
+
+A quiet domain gets statements for as long as others are written to, and no facts. So an owner's or
+admin's device renews a domain's checkpoint for the statements behind its cut too
+(`CHECKPOINT_STATEMENTS`, `AUTHORITY_CHECKPOINT_STATEMENTS`), and what opening costs does not grow
+with the log's age.
+
+The authority's checkpoint says how the authority stands at its cut, not how it stood before. A
+device that holds a write of a domain dated before that cut, and past the domain's own, therefore
+reads the authority's history (`LogAuthorityView.takeHistory`), checks that it folds to the
+checkpoint's registers, keeps it, and judges the write by the authority at the write's time. Until it
+has the history it publishes no checkpoint of that domain (`lacksAuthorityHistory`). So that few
+devices need it, a publisher cuts the authority's checkpoint before the first write that no
+checkpoint of its own domain covers. A domain's checkpoint says `judged` when its whole state was
+folded so; one without it is replaced by an owner's or admin's device that folded the domain from the
+log's start.
 
 So a device that started from a checkpoint decides as a replica of the whole history, and its
 verifier calls and statement checks follow the tail after the cut: the head and the statements

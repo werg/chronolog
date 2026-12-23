@@ -126,7 +126,7 @@ export async function publishCheckpointClaim(
     readonly stateRoot: string
     readonly signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
     /** Where readers fetch the state (`LogSession.exportCheckpoint`'s bundle, put as content in parts). */
-    readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+    readonly bundle?: LogCheckpoint['bundle']
   },
 ): Promise<LogCheckpoint> {
   const genesis = await service.genesisOf(logId)

@@ -1006,6 +1006,44 @@ describe('finality a service signs', () => {
     expect([finalTexts(session).length, finalTexts(session).includes('now')]).toEqual([41, true])
   }, 60_000)
 
+  it('signs a domain at most once per interval while writes go on: one statement lists the new ones and seals what has passed', async () => {
+    const clock = { t: 10_000 }, notary = createLogIdentity(), owner = createLogIdentity(), slackMs = 5_000, intervalMs = 1_000
+    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const finality = notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs })
+    const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality, domains: [{ ...DOMAIN, finality }] })
+    const session = open(genesis, owner, clock, { host: service })
+    let runs = 0
+    // As a host with an alarm of its own: the alarm runs when the service said, and soon after a write
+    const until = async (end: number) => {
+      for (let at = await service.nextAnchorAt(genesis.logId); at !== null && at <= end; at = await service.nextAnchorAt(genesis.logId)) {
+        expect(at).toBeGreaterThan(clock.t)
+        clock.t = at
+        await service.anchor(genesis.logId)
+        runs++
+      }
+      clock.t = end
+    }
+    for (let i = 0; i < 12; i++) {
+      await until(10_000 + (i + 1) * 1_250)
+      await write(session, String(i))
+      await session.syncWithHost()
+      await service.anchor(genesis.logId)
+    }
+    // Final while writes go on: all but those of the last window and an interval
+    await session.syncWithHost()
+    expect(finalTexts(session).length).toBeGreaterThanOrEqual(6)
+    await until(Number.MAX_SAFE_INTEGER - 1)
+    await session.syncWithHost()
+    expect(finalTexts(session)).toHaveLength(12)
+    for (const domain of ['authority', 'notes']) {
+      const at = (await service.anchorsAfter(genesis.logId, domain, '')).anchors.map(a => a.atMs)
+      expect(at.every((t, i) => i === 0 || t - at[i - 1]! >= intervalMs), `${domain} ${at.join()}`).toBe(true)
+      // The last seals the last write, and none follows it
+      expect(at.at(-1)! - (10_000 + 12 * 1_250)).toBeLessThanOrEqual(slackMs + intervalMs)
+    }
+    expect(runs).toBeLessThanOrEqual(25)
+  }, 60_000)
+
   it('its first run on a log that others wrote to for long settles all of it and keeps a small record', async () => {
     const store = new MemoryBytesStore(), signer = createLogIdentity()
     const { clock, service, genesis, session, settled } = await hosted({ authority: WINDOW, notes: WINDOW }, notaryPolicy(signer.publicKeyHex, { slackMs: WINDOW, intervalMs: 0 }), store)

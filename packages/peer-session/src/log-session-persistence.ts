@@ -24,6 +24,8 @@ export interface LogSessionPersistenceAccess {
   keepPastCheckpoint(base: LogCheckpointBase): void
   /** This device's own folds as reopened, each tried once by the domain's first fold. */
   readonly foldSnapshots: Map<string, LogFoldSnapshot>
+  /** Judge by the kept history behind the authority base `stateRoot`; false when it is not that base's. */
+  takeAuthorityHistory(stateRoot: string, facts: readonly SignedFact[]): boolean
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], source?: 'service' | 'store'): Promise<{ added: number; locked: boolean }>
   /** Take statements from the store into their books without folding (signatures not checked again); returns the domains that took any. */
   takeStoredAnchors(statements: readonly AnchorStatement[]): Set<string>
@@ -112,6 +114,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       }
       else { session.serviceCursors.delete(d); session.anchorCursors.delete(d); session.store?.dropCheckpointBase(d) }
     }
+    if (loaded.authorityHistory !== null && !session.takeAuthorityHistory(loaded.authorityHistory.stateRoot, loaded.authorityHistory.facts)) session.store?.dropAuthorityHistory()
     // Offered to peers as stored: a peer checks the claim and the bundle itself
     for (const [d, c] of loaded.peerCheckpoints) if (session.domainSpecs.has(d)) session.peerCheckpoints.set(d, c)
     // A kept starting point for the past this version cannot read, or whose state no longer hashes

@@ -44,6 +44,10 @@ export interface LogSessionCheckpointsAccess {
   readonly settledEngines: Map<string, { readonly engine: DomainFoldEngine; applied: number }>
   readonly staleCheckpoints: Set<string>
   readonly logId: LogSession['logId']
+  /** `LogSession.judgedState`. */
+  judged(domain: string): boolean
+  /** When the log was made. */
+  genesisMs(): number
   readonly modulePrograms: ModulePrograms | null
   readonly host: LogSession['host']
   fetchContent: LogSession['fetchContent']
@@ -76,16 +80,20 @@ export interface LogSessionCheckpointsAccess {
 }
 
 /** Export the final fold and referenced content at the domain's final cut. */
-export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string): Promise<LogCheckpointBundle | null> {
+export async function exportCheckpoint(session: LogSessionCheckpointsAccess, domain: string, atMostMs = Number.POSITIVE_INFINITY): Promise<LogCheckpointBundle | null> {
   if (domain === AUTHORITY_DOMAIN) {
     const view = session.authorityView
     if (view === null) return null
     const decided = session.decide(AUTHORITY_DOMAIN)
-    const throughMs = decided?.finalThroughMs ?? null
-    if (throughMs === null) return null
+    const finalMs = decided?.finalThroughMs ?? null
+    if (finalMs === null) return null
+    const throughMs = Math.min(finalMs, atMostMs)
+    // Behind the base this device started from it may not know how the authority stood
+    if (throughMs < (view.base?.throughMs ?? session.genesisMs())) return null
     const at = view.atTime(throughMs)
     if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
-    const entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
+    let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
+    for (const [id, fact] of view.facts()) { const t = fact.authorTime ?? 0; if (t > throughMs && t <= finalMs && decided?.decisions.get(id) === 'accepted') entryCount-- }
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
     if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
     const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)
@@ -199,6 +207,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, ...(topicPages !== undefined ? { topicPages } : {}), nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
         withdrawn: session.authorityView!.latest().registers.withdrawn.size,
+        ...(session.judged(domain) ? { judged: true as const } : {}),
         ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)),
         ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
       return { header, nodes, externalPublicRoots: allExternalRoots, stateRoot: checkpointStateRoot(header) }

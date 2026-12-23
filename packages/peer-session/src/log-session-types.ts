@@ -253,7 +253,8 @@ export interface LogCheckpoint {
   readonly throughMs: number
   readonly stateRoot: string
   readonly claim: LogCheckpointClaim
-  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
+  /** `judged`: the publisher's word that the state is `LogCheckpointHeader.judged`, to be had without the bundle. */
+  readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[]; readonly judged?: true }
 }
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
