@@ -24,10 +24,12 @@
  */
 import { encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES, aes256GcmOpenSync, aes256GcmSealSync, generateMlKemKeyPair, hkdfSha256, mlkemDecapsulate, mlkemEncapsulate } from '@chronolog/crypto'
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import type { PeerDataStream, PeerDataStreamOptions, PeerStreamsController } from '@chronolog/transport-webrtc'
 
-export const LINK_SUITE = 'chronolog/link/v1'
+/** Builds that speak different protocols derive different keys, so nothing one sends opens at the other. */
+export const LINK_SUITE = `chronolog/link/${CHRONOLOG_PROTOCOL}`
 /** A sender moves to its next key after this many records of one key... */
 export const LINK_REKEY_RECORDS = 1 << 24
 /** ...or this many plaintext bytes. */

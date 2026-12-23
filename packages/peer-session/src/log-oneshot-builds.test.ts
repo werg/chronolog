@@ -24,7 +24,7 @@ const program = new Uint8Array(readFileSync(new URL('../../materializer/src/fixt
 const MEMORY = 4 * 1024 * 1024
 const KEY = wasiProcV3BuildKey(bytesToHex(sha256Sync(program)), { maxMemoryBytes: MEMORY, lowering: 'static' })
 const meter = (bytes: Uint8Array, maxMemoryBytes: number) =>
-  instrumentWasmModule(bytes, { allowWasiImports: true, allowPagesImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes }).bytes
+  instrumentWasmModule(bytes, { allowWasiImports: true, allowProcImports: true, memoryMaxBytes: maxMemoryBytes }).bytes
 
 const REDUCER = `import { derive } from 'chronolog:derive';
 export default {

@@ -33,7 +33,7 @@ describe('the fact protocol on a link', () => {
     // A fact whose author signature does not cover its payload
     const one = linkTo(b.session)
     const tampered: typeof fact = { ...fact!, authorTime: (fact!.authorTime ?? 0) + 1 }
-    await one.theirs.send(encodePeerFactMessage({ v: 2, t: 'facts', d: 'feed', facts: [tampered] }))
+    await one.theirs.send(encodePeerFactMessage({ t: 'facts', d: 'feed', facts: [tampered] }))
     await expect.poll(() => one.link.stats.receivedMessages, { timeout: 5_000 }).toBe(1)
     await one.link.settled()
     await new Promise(resolve => setTimeout(resolve, 50))
@@ -46,7 +46,7 @@ describe('the fact protocol on a link', () => {
     const two = linkTo(b.session)
     const stranger = createLogIdentity()
     const statement = signAnchorStatement(stranger, { logId: a.logId, domain: 'feed', seq: 0, prev: null, atMs: Date.now(), covers: [[ids[0]!, fact!.authorTime ?? 0]] })
-    await two.theirs.send(encodePeerFactMessage({ v: 2, t: 'anchors', d: 'feed', statements: [{ ...statement, signer: a.publicKeyHex }] }))
+    await two.theirs.send(encodePeerFactMessage({ t: 'anchors', d: 'feed', statements: [{ ...statement, signer: a.publicKeyHex }] }))
     await expect.poll(() => two.link.stats.receivedMessages, { timeout: 5_000 }).toBe(1)
     await two.link.settled()
     await new Promise(resolve => setTimeout(resolve, 50))
@@ -56,7 +56,7 @@ describe('the fact protocol on a link', () => {
 
     // The genuine fact is taken
     const three = linkTo(b.session)
-    await three.theirs.send(encodePeerFactMessage({ v: 2, t: 'facts', d: 'feed', facts: [fact!] }))
+    await three.theirs.send(encodePeerFactMessage({ t: 'facts', d: 'feed', facts: [fact!] }))
     await expect.poll(() => b.session.peerItems('feed').some(i => i.id === ids[0]), { timeout: 5_000 }).toBe(true)
     expect(three.link.stats.factsReceived).toBe(1)
     three.stop.abort()
@@ -203,10 +203,10 @@ describe('program bodies on a link', () => {
       const [mine, theirs] = memoryFrameLanePair()
       const client = link(b.session, mine)
       const fetched = client.link.fetchBody(ref)
-      expect(await next(theirs, stop.signal)).toEqual({ v: 2, t: 'body-want', ref })
+      expect(await next(theirs, stop.signal)).toEqual({ t: 'body-want', ref })
       const wrong = body.slice()
       wrong[0] = wrong[0]! ^ 1
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'body', ref, at: 0, total: wrong.byteLength, bytes: wrong }))
+      await theirs.send(encodePeerFactMessage({ t: 'body', ref, at: 0, total: wrong.byteLength, bytes: wrong }))
       expect(await within(fetched)).toBeNull()
       expect(await reported(client)).toEqual(['PEER_FACT_BODY_MISMATCH'])
       client.stop.abort()
@@ -217,7 +217,7 @@ describe('program bodies on a link', () => {
       const client = link(b.session, mine)
       const fetched = client.link.fetchBody(ref)
       await next(theirs, stop.signal)
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'body', ref, at: 0, total: PEER_BODY_MAX_BYTES + 1, bytes: body }))
+      await theirs.send(encodePeerFactMessage({ t: 'body', ref, at: 0, total: PEER_BODY_MAX_BYTES + 1, bytes: body }))
       expect(await within(fetched)).toBeNull()
       expect(await reported(client)).toEqual(['PEER_FACT_BODY_INVALID'])
       client.stop.abort()
@@ -228,7 +228,7 @@ describe('program bodies on a link', () => {
       const client = link(b.session, mine)
       const fetched = client.link.fetchBody(ref, { timeoutMs: 600_000 })
       await next(theirs, stop.signal)
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'body-none', ref }))
+      await theirs.send(encodePeerFactMessage({ t: 'body-none', ref }))
       expect(await within(fetched)).toBeNull()
       expect(client.violations).toEqual([])
       client.stop.abort()
@@ -294,10 +294,10 @@ it('aborting or overlapping fetchNodes does not violate the link when honest rep
     const ac = new AbortController()
     const aborted = link.fetchNodes([hash1], { signal: ac.signal, timeoutMs: 5000 })
     const ask1 = await nextFrame()
-    expect(ask1).toEqual({ v: 2, t: 'node-want', hashes: [hash1] })
+    expect(ask1).toEqual({ t: 'node-want', hashes: [hash1] })
     ac.abort()
     expect(await aborted).toEqual([])
-    await theirs.send(encodePeerFactMessage({ v: 2, t: 'nodes', nodes: [{ hash: hash1, bytes: enc1 }] }))
+    await theirs.send(encodePeerFactMessage({ t: 'nodes', nodes: [{ hash: hash1, bytes: enc1 }] }))
     await new Promise(r => setTimeout(r, 20))
     expect(violations).toEqual([])
 
@@ -305,14 +305,14 @@ it('aborting or overlapping fetchNodes does not violate the link when honest rep
     const r1 = link.fetchNodes([hash2], { timeoutMs: 5000 })
     const r2 = link.fetchNodes([hash2], { timeoutMs: 5000 })
     const ask2 = await nextFrame()
-    expect(ask2).toEqual({ v: 2, t: 'node-want', hashes: [hash2] })
-    await theirs.send(encodePeerFactMessage({ v: 2, t: 'nodes', nodes: [{ hash: hash2, bytes: enc2 }] }))
+    expect(ask2).toEqual({ t: 'node-want', hashes: [hash2] })
+    await theirs.send(encodePeerFactMessage({ t: 'nodes', nodes: [{ hash: hash2, bytes: enc2 }] }))
     expect(await r1).toEqual([{ hash: hash2, encoded: enc2 }])
     expect(await r2).toEqual([{ hash: hash2, encoded: enc2 }])
     expect(violations).toEqual([])
 
     // 3. Truly unasked node STILL violates the link
-    await theirs.send(encodePeerFactMessage({ v: 2, t: 'nodes', nodes: [{ hash: hashUnasked, bytes: encUnasked }] }))
+    await theirs.send(encodePeerFactMessage({ t: 'nodes', nodes: [{ hash: hashUnasked, bytes: encUnasked }] }))
     await expect.poll(() => violations, { timeout: 2000 }).toEqual(['PEER_FACT_NODE_UNASKED'])
   } finally { stop.abort() }
 })

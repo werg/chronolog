@@ -22,7 +22,7 @@ import { EPOCH_PAYLOAD_SALT_BYTES, encryptEpochPayload, decryptEpochPayload, typ
 import { bytesToHex, concatBytes, equalBytes, sha256, utf8, compareCodePoints } from '@chronolog/canonical'
 import { check, decodeRecord, encodeRecord, equalRecord, signRecord, verifyRecord, type Signed, type SigningIdentity } from '@chronolog/authority'
 import {
-  CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_CONTENT_BYTES,
+  ContentBrokenError, CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_CONTENT_BYTES,
   isPublicBlobReference, isPrivateContentReference,
   collectContentChunks, putContentBytes, putContentChunks, readContentBytes,
   type BlobGetOptions, type BlobInfo, type BlobPutOptions, type BlobReference,
@@ -32,7 +32,7 @@ import {
 } from './content-bytes.js'
 import { awaitOwnedTask } from './lifetime.js'
 import { ChunkPuller, type ChunkSink, type RangeSource } from './content-pull.js'
-export { CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_BLOB_CHUNKS, isPublicBlobReference, isPrivateContentReference } from './content-bytes.js'
+export { ContentBrokenError, CONTENT_CHUNK_BYTES, MAX_BLOB_BYTES, MAX_BLOB_CHUNKS, isPublicBlobReference, isPrivateContentReference } from './content-bytes.js'
 export type {
   BlobGetOptions, BlobInfo, BlobPutOptions, BlobReference,
   ContentCacheStats, ContentGetOptions, ContentPruneResult,
@@ -50,6 +50,8 @@ export interface ContentAuthority {
   /** Current epoch of `group` (64-hex key group id; the default group when omitted). */
   currentEpoch(group?: string): number
   epochKey(epoch: number, group?: string): Uint8Array | null
+  /** Whether the log names `key` as the one of this epoch. One held before it does may be another. */
+  isEpochKey?(key: Uint8Array, epoch: number, group?: string): boolean
   ensureReleaseEpoch?(group: string): Promise<void>
   releaseKey?(group: string, epoch: number, id: string): Promise<Uint8Array | null>
   /** Resolve an explicitly retained source application from immutable branch provenance. */
@@ -148,6 +150,10 @@ function encodeChunk(payload: EncryptedEpochPayload): Uint8Array {
   new DataView(out.buffer).setBigUint64(1, payload.epoch)
   out.set(payload.nonce, 9); out.set(payload.ciphertext, CONTENT_CHUNK_HEADER_BYTES)
   return out
+}
+/** What `check` finds in a reference, or in bytes whose hash is right. */
+function intact<T>(check: () => T): T {
+  try { return check() } catch (error) { throw new ContentBrokenError(error) }
 }
 /** Parse a binary encrypted chunk as zero-copy views; the exact length binds it to its plaintext size. */
 function envelope(bytes: Uint8Array, epoch: number, plaintextBytes: number): EncryptedEpochPayload {
@@ -570,7 +576,9 @@ export class ApplicationContent {
   }
   async #validateManifest(manifest: ContentManifest, reference: ContentReference): Promise<void> {
     assertContentManifest(manifest)
-    check(equalRecord(manifest.reference, body(reference)) && contentManifestHash(manifest) === reference.id, 'CONTENT_MANIFEST_INVALID')
+    // Another manifest than the one named is the fault of where it came from
+    check(contentManifestHash(manifest) === reference.id, 'CONTENT_MANIFEST_INVALID')
+    intact(() => { check(equalRecord(manifest.reference, body(reference)), 'CONTENT_MANIFEST_INVALID') })
   }
   #rememberManifest(id: string, raw: Uint8Array, manifest: ContentManifest): void {
     this.#manifests.delete(id); this.#manifests.set(id, { raw, manifest })
@@ -584,7 +592,7 @@ export class ApplicationContent {
       // Serving issues one manifest lookup per range request: skip re-validation of identical bytes.
       const known = this.#manifests.get(reference.id)
       if (known !== undefined && equalBytes(known.raw, raw)) {
-        check(equalRecord(known.manifest.reference, body(reference)), 'CONTENT_MANIFEST_INVALID')
+        intact(() => { check(equalRecord(known.manifest.reference, body(reference)), 'CONTENT_MANIFEST_INVALID') })
         signal.throwIfAborted(); return known.manifest
       }
       const manifest = decodeRecord<ContentManifest>(raw); await this.#validateManifest(manifest, reference); signal.throwIfAborted()
@@ -596,10 +604,14 @@ export class ApplicationContent {
     // An empty local record is a durable discard fence, including stores without deletion.
     const node = raw?.length === 0 ? null : await awaitOwnedTask(signal, () => this.#cas.get(reference.id, 'public'))
     if (node !== null) {
-      const manifest = decodeContentManifest(node.bytes)
-      await this.#validateManifest(manifest, reference)
-      const encoded = encodeContentManifest(manifest)
-      check(equalBytes(node.bytes, encoded.bytes) && equalRecord(node.links, encoded.links), 'CONTENT_MANIFEST_INVALID')
+      // The store checked the bytes against `reference.id`
+      const manifest = intact(() => {
+        const decoded = decodeContentManifest(node.bytes)
+        assertContentManifest(decoded)
+        const encoded = encodeContentManifest(decoded)
+        check(equalRecord(decoded.reference, body(reference)) && equalBytes(node.bytes, encoded.bytes) && equalRecord(node.links, encoded.links), 'CONTENT_MANIFEST_INVALID')
+        return decoded
+      })
       signal.throwIfAborted()
       return manifest
     }
@@ -627,7 +639,11 @@ export class ApplicationContent {
           } finally { await publication.abort() }
         })
         return manifest
-      } catch (error) { signal.throwIfAborted(); failure = error }
+      } catch (error) {
+        signal.throwIfAborted()
+        if (error instanceof ContentBrokenError) throw error
+        failure = error
+      }
     }
     if (failure !== undefined) throw failure instanceof Error ? failure : new Error('CONTENT_SOURCE_FAILED', { cause: failure })
     throw new Error('CONTENT_MANIFEST_MISSING')
@@ -638,16 +654,23 @@ export class ApplicationContent {
     const descriptor = manifest.chunks[index]; check(descriptor !== undefined, 'CONTENT_CHUNK_INDEX_INVALID')
     const storedNode = await awaitOwnedTask(signal, () => this.#cas.get(descriptor.hash, 'public', { cache: false }))
     if (storedNode === null || storedNode.bytes.length === 0) return null
-    check(storedNode.bytes.length === descriptor.bytes, 'CONTENT_CHUNK_INVALID')
-    envelope(storedNode.bytes, reference.epoch, plainBytesAt(reference, index))
+    intact(() => {
+      check(storedNode.bytes.length === descriptor.bytes, 'CONTENT_CHUNK_INVALID')
+      envelope(storedNode.bytes, reference.epoch, plainBytesAt(reference, index))
+    })
     signal.throwIfAborted()
     return storedNode.bytes
   }
   /** Verify a remote chunk exactly once (envelope shape, then one hash inside the CAS write) and persist it. */
   async #acceptChunk(reference: ContentReference, manifest: ContentManifest, index: number, bytes: Uint8Array, signal: AbortSignal, lease: CacheLease): Promise<Uint8Array> {
     const descriptor = manifest.chunks[index]; check(descriptor !== undefined, 'CONTENT_CHUNK_INDEX_INVALID')
-    check(bytes instanceof Uint8Array && bytes.length === descriptor.bytes, 'CONTENT_CHUNK_INVALID')
-    envelope(bytes, reference.epoch, plainBytesAt(reference, index))
+    check(bytes instanceof Uint8Array, 'CONTENT_CHUNK_INVALID')
+    const verify = (): void => {
+      check(bytes.length === descriptor.bytes, 'CONTENT_CHUNK_INVALID')
+      envelope(bytes, reference.epoch, plainBytesAt(reference, index))
+    }
+    // Another source may have the right bytes, unless these are the ones the manifest names
+    try { verify() } catch (error) { throw computeCasHash(bytes, []) === descriptor.hash ? new ContentBrokenError(error) : error }
     await this.#serial(async () => {
       signal.throwIfAborted(); this.#reader()
       const publication = await this.#cas.beginPublication()
@@ -687,7 +710,7 @@ export class ApplicationContent {
     }
   }
   async *#read(input: ContentReference, options: ContentOptions = {}, localOnly = false): AsyncIterable<Uint8Array> {
-    const reference = this.#reference(input), scope = await this.#readScope(reference, options)
+    const reference = intact(() => this.#reference(input)), scope = await this.#readScope(reference, options)
     let chunks: ChunkReader | undefined
     try {
       const lease = await this.#cacheLease('private', reference.id)
@@ -698,6 +721,7 @@ export class ApplicationContent {
       for (let index = 0; index < manifest.chunks.length; index++) {
         const bytes = await chunks.next(index)
         const plaintext = await decryptEpochPayload(key, envelope(bytes, reference.epoch, plainBytesAt(reference, index)), encodeRecord([`content/${reference.applicationId}`, manifest.stageId, index]))
+          .catch((error: unknown) => { throw this.#options.authority.isEpochKey?.(key, reference.epoch, reference.group) === true ? new ContentBrokenError(error) : error })
         scope.signal.throwIfAborted(); this.#reader(); yield plaintext
       }
     } finally { chunks?.close(); await scope.release() }

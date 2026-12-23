@@ -51,10 +51,8 @@ Authentication receipts link original signed operations to projection receipts; 
 be resolved, the verifier and program must match, and coverage must satisfy the recipient's requirement.
 The system rejects development receipts, unresolved proofs and unsupported formats.
 
-The retired authority Rust fold and public proof profile have been removed. Historical authority
-receipts are genuine negative-test inputs: cryptographic validity for an old guest does not establish
-current pinned authority execution. General QuickJS/SQLite state proofs are not supplied by the
-narrow sequence profiles. [Sequence proof qualification](SEQUENCE_PROOFS.md) records the exact scope,
+General QuickJS/SQLite state proofs are not supplied by the
+narrow sequence profiles. The [proof backend](../proofs/sequence/README.md) records the exact scope,
 proof-system assumptions and actual receipt evidence.
 
 ## Qualification

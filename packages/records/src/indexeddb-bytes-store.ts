@@ -14,8 +14,7 @@ const CHANGELOG = 'changelog'
 const CHANGELOG_META = 'changelog-meta'
 const FLOOR_KEY = 'floor'
 const CURSOR_PREFIX = 'cursor:'
-// 5: writers take the store's exclusive lock (the read cache's lease); a tab still on 4 is closed
-const VERSION = 5
+const VERSION = 1
 const DEFAULT_READ_CACHE_BYTES = 32 * 1024 * 1024
 /**
  * The read cache holds content-addressed bodies only: the content store checks each body against
@@ -38,7 +37,7 @@ function readLatestSeq(tx: IDBTransaction): () => number {
   const last = tx.objectStore(CHANGELOG).openKeyCursor(null, 'prev')
   return () => {
     const key = last.result?.key
-    return Math.max(typeof key === 'number' ? key : 0, floorValue(floor.result))
+    return Math.max(typeof key === 'number' ? key : 0, metaFloorOf(floor.result).floor)
   }
 }
 
@@ -128,19 +127,15 @@ export class IndexedDbBytesStore implements BytesStore {
     return new Promise((resolve, reject) => {
       let blocked = false, missing = false
       const request = indexedDB.open('chronolog-data:' + name, VERSION)
-      request.onupgradeneeded = event => {
+      request.onupgradeneeded = () => {
         if (blocked) { request.transaction?.abort(); return }
-        if (!create && event.oldVersion === 0) {
+        if (!create) {
           missing = true
           request.transaction?.abort()
           return
         }
-        if (!request.result.objectStoreNames.contains(TABLE)) request.result.createObjectStore(TABLE)
-        if (!request.result.objectStoreNames.contains(STAGING)) request.result.createObjectStore(STAGING)
-        if (!request.result.objectStoreNames.contains(CHANGELOG)) {
-          request.result.createObjectStore(CHANGELOG, { autoIncrement: true })
-        }
-        if (!request.result.objectStoreNames.contains(CHANGELOG_META)) request.result.createObjectStore(CHANGELOG_META)
+        for (const name of [TABLE, STAGING, CHANGELOG_META]) request.result.createObjectStore(name)
+        request.result.createObjectStore(CHANGELOG, { autoIncrement: true })
       }
       request.onerror = () => {
         reject(missing ? new Error('APPLICATION_DATA_STORAGE_MISSING') : request.error ?? new Error('INDEXEDDB_STORE_OPEN_FAILED'))
@@ -738,20 +733,7 @@ export class IndexedDbBytesStore implements BytesStore {
 }
 
 function metaFloorOf(value: unknown): MetaFloorRecord {
-  if (typeof value === 'number' && Number.isSafeInteger(value) && value >= 0) return { floor: value, casGen: 0 }
-  if (value !== null && typeof value === 'object') {
-    const f = (value as { readonly floor?: unknown }).floor
-    const g = (value as { readonly casGen?: unknown }).casGen
-    return {
-      floor: typeof f === 'number' && Number.isSafeInteger(f) && f >= 0 ? f : 0,
-      casGen: typeof g === 'number' && Number.isSafeInteger(g) && g >= 0 ? g : 0,
-    }
-  }
-  return { floor: 0, casGen: 0 }
-}
-
-function floorValue(value: unknown): number {
-  return metaFloorOf(value).floor
+  return value === undefined ? { floor: 0, casGen: 0 } : value as MetaFloorRecord
 }
 
 /** Scratch-only conformance probe; never opens the device's actual database. */
@@ -778,41 +760,4 @@ export async function probeIndexedDbBytesStore(): Promise<boolean> {
       request.onblocked = () => { reject(new Error('INDEXEDDB_PROBE_CLEANUP_BLOCKED')) }
     })
   }
-}
-
-/**
- * Read-only existence inspection for a data database whose metadata/pin may
- * have been erased. Abort the version-0 upgrade rather than creating a
- * replacement; callers must fail closed when an orphaned data DB exists.
- */
-export function inspectExistingIndexedDbRecords(name: string): Promise<boolean> {
-  if (typeof indexedDB === 'undefined') return Promise.resolve(false)
-  // Safari 17 and Chromium support enumeration. Prefer it: an OPFS-only
-  // first data use must not open a second IndexedDB database, and no
-  // versionchange transaction is needed to detect an orphaned journal.
-  if (typeof indexedDB.databases === 'function') {
-    return indexedDB.databases().then(databases =>
-      databases.some(database => database.name === 'chronolog-data:' + name))
-  }
-  // Older IDB engines lack enumeration. Abort their version-0 open before
-  // creating any new database, instead of taking absence as proof.
-  return new Promise((resolve, reject) => {
-    const request = indexedDB.open('chronolog-data:' + name)
-    let absent = false
-    request.onupgradeneeded = event => {
-      if (event.oldVersion === 0) {
-        absent = true
-        request.transaction?.abort()
-      }
-    }
-    request.onerror = () => {
-      if (absent && request.error?.name === 'AbortError') resolve(false)
-      else reject(request.error ?? new Error('INDEXEDDB_INSPECTION_FAILED'))
-    }
-    request.onblocked = () => { reject(new Error('INDEXEDDB_INSPECTION_BLOCKED')) }
-    request.onsuccess = () => {
-      request.result.close()
-      resolve(true)
-    }
-  })
 }

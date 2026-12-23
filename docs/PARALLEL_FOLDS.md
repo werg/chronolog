@@ -27,9 +27,9 @@ The apply happens at the run's position. That is the only position every replica
 
 A derivation answer is identified by its derivation and its read set, as claims already are. If no answer exists for a request's exact context, the table reuses an earlier executed answer of the same derivation (same inputs, intent and time) whose recorded read set is still valid in the new context (`validateWasiProcV3Reads`). A run folded provisionally and then folded again after unrelated drive writes, a run that did not stand, and a submit after a simulation all run the program once.
 
-A one-shot `wasi-proc-v3` run that is refused or crashes names what it had read by then, as any other: files that were not there, listings, log queries, accounts, and what its children read. A read set that is empty is `pure: true` when nothing was read. One that is empty and `pure: false` does not say what was read, and a refusal with it is never taken for another context, nor from a claim: the program runs again. Chronolog 0.3.5 and before recorded refusals that way.
+A one-shot `wasi-proc-v3` run that is refused or crashes names what it had read by then, as any other: files that were not there, listings, log queries, accounts, and what its children read. A read set that is empty is `pure: true` when nothing was read.
 
-A run may read more than a read set holds (64 KiB, about 700 files). Its read set then names the drive in place of paths and listings: `{ drive, log, users?, pure: false }`, with the hash of the drive's tree. It holds where the drive is the same and the queries and accounts answer the same; any change on the drive runs the program again. Where the queries alone are too many, it is `{ pure: false }`, which holds for no other context. Chronolog 0.3.5 takes neither form and runs the program itself.
+A run may read more than a read set holds (64 KiB, about 700 files). Its read set then names the drive in place of paths and listings: `{ drive, log, users?, pure: false }`, with the hash of the drive's tree. It holds where the drive is the same and the queries and accounts answer the same; any change on the drive runs the program again. Where the queries alone are too many, it is `{ pure: false }`, which holds for no other context.
 
 ## OS commands (chronolog-os, Tendriller)
 

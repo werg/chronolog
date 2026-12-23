@@ -87,12 +87,16 @@ let homeGenesis: DomainLogGenesis
 const cuts: { readonly view: PublishedExportView; readonly grants: DelegationGrant[] }[] = []
 
 beforeAll(async () => {
-  const host = new LogService()
+  // The Home's lists are dated before the page's entries, which begin at 1,000 ms
+  let ms = 100
+  const nowMs = (): number => ms
+  const host = new LogService({ now: nowMs })
   const homeOwner = createLogIdentity()
   homeGenesis = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home' })
   for (let k = 0; k < CUTS; k++) {
     const grants = listing(k)
-    const view = await publishExportedView(host, homeGenesis.logId, homeOwner, { domain: 'public', viewName: 'delegation', entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const })
+    ms += 1
+    const view = await publishExportedView(host, homeGenesis.logId, homeOwner, { domain: 'public', viewName: 'delegation', entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }, { nowMs })
     cuts.push({ view, grants })
   }
 }, 120_000)

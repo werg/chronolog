@@ -6,6 +6,7 @@ import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { encodeLogWire } from './log-wire.js'
+import { requestIdOf } from './log-session-derivations.js'
 import type { BootResponse, DomainRecord, SubmitEntryResult, SessionSyncResult, PendingOutboxItem, PutContentRequest } from './log-session-types.js'
 import { SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
@@ -49,6 +50,13 @@ export interface LogSessionSyncAccess {
   readonly refusedWrites: Map<string, { readonly domain: string; readonly code: string; readonly reason?: string; readonly commandId?: string }>
   /** A write of this device the service refused as past the guest limits: written again in a later window. */
   requeueQuota(domain: string, factId: string, fact: SignedFact): void
+  /** Writes of the outbox kept back for now (`LogSession.#heldBackWrites`): they stay in it. */
+  heldBackWrites(domain: string): ReadonlySet<string>
+  /** Note durably that these go to the service now; answers those that must not (written again meanwhile). */
+  handOut(domain: string, factIds: readonly string[]): Promise<ReadonlySet<string>>
+  /** Whether an item's window had passed at `at`, on the service's clock (`hostNow`). */
+  agedAt(item: PendingOutboxItem, at: number): boolean
+  hostNow(): number
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly store: LogSessionStore | null
   readonly getGroupKey: LogSession['getGroupKey']
@@ -68,9 +76,14 @@ export interface LogSessionSyncAccess {
   rewrappedTotal: number
   rebuildDomainEngine(domain: string): Promise<void>
 }
-export async function publishOutbox(session: LogSessionSyncAccess): Promise<SessionSyncResult> {
+/**
+ * Send the outbox. `checkedAt`: when the writes past their window were last settled; one that came
+ * past it since stops its domain there (`agedMeanwhile`), to be settled before it and the later ones go.
+ */
+export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: number): Promise<SessionSyncResult & { readonly agedMeanwhile: boolean }> {
+  let agedMeanwhile = false
   if (!session.host || !session.online) {
-    return { pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
+    return { agedMeanwhile, pulledCount: 0, pushedCount: 0, rewrappedCount: 0, rejected: [] }
   }
 
   let pushedCount = 0
@@ -95,7 +108,7 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
     // Refused for good: the write leaves the outbox and this device's state (no ghost write that
     // only this device sees); its outcome stays readable by fact id
     done.add(item)
-    session.refusedWrites.set(item.factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: item.fact.commandId ?? item.factId })
+    session.refusedWrites.set(item.factId, { domain, code, ...(reason !== undefined ? { reason } : {}), commandId: requestIdOf(item.fact) })
     // Past the guest limits: recorded (before the outbox forgets it) and written again later
     if (code === 'quota') session.requeueQuota(domain, item.factId, item.fact)
     session.knownFacts.get(domain)?.delete(item.factId)
@@ -118,13 +131,24 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
       try {
         for (let at = 0; at < items.length; ) {
           const chunk: { item: PendingOutboxItem; publicFact?: SignedFact; encryptedEnvelope?: EncryptedFactEnvelope }[] = []
+          const batch: PendingOutboxItem[] = []
+          const heldBack = session.heldBackWrites(domain), now = session.hostNow()
           let bytes = 0
-          for (; at < items.length && chunk.length < SUBMIT_BATCH_ENTRIES; at++) {
+          for (; at < items.length && batch.length < SUBMIT_BATCH_ENTRIES; at++) {
             const item = items[at]!
+            if (heldBack.has(item.factId)) continue
+            if (session.agedAt(item, now) && !session.agedAt(item, checkedAt)) { agedMeanwhile = true; break }
             // A batch stays well inside a request body: a large fact goes in a batch of its own
             const size = encodeLogWire(item.fact).length
-            if (chunk.length > 0 && bytes + size > LOG_BATCH_BYTES) break
+            if (batch.length > 0 && bytes + size > LOG_BATCH_BYTES) break
             bytes += size
+            batch.push(item)
+          }
+          // Without a key it goes nowhere yet, and can still be moved
+          const sendable = domainLabel(spec) === 'public' ? batch : batch.filter(item => session.getGroupKey(domainLabel(spec), Math.max(item.authoredEpoch ?? 1, session.getGroupKey(domainLabel(spec))?.epoch ?? 1)) !== null)
+          const moved = await session.handOut(domain, sendable.map(item => item.factId))
+          for (const item of batch) {
+            if (moved.has(item.factId)) continue
             if (domainLabel(spec) === 'public') {
               chunk.push({ item, publicFact: item.fact })
               continue
@@ -151,7 +175,7 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
             }
             chunk.push({ item, encryptedEnvelope: await session.wrapFactForEpoch(item, domainLabel(spec), epoch, key) })
           }
-          if (chunk.length === 0) continue
+          if (chunk.length === 0) { if (agedMeanwhile) break; continue }
           const chunkFacts = chunk.map(c => c.item.fact)
           const submitItems = chunk.map(c => (c.publicFact !== undefined ? { publicFact: c.publicFact } : { encryptedEnvelope: c.encryptedEnvelope! }))
           const prepared = await session.prepareInlineDeclaredContent(chunkFacts)
@@ -237,6 +261,7 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
               }
             }
           }
+          if (agedMeanwhile) break
         }
       } catch (err) {
         // A service-wide rate limit applies to the pull and other domains too. The finally below
@@ -260,7 +285,7 @@ export async function publishOutbox(session: LogSessionSyncAccess): Promise<Sess
   for (const domain of refusedDomains) await session.rebuildDomainEngine(domain)
 
   if (done.size) await session.store?.flush()
-  return { pulledCount: 0, pushedCount, rewrappedCount, rejected }
+  return { agedMeanwhile, pulledCount: 0, pushedCount, rewrappedCount, rejected }
 }
 
 export async function syncWithHostOnce(session: LogSessionSyncAccess, published: SessionSyncResult, afterBoot?: BootResponse): Promise<SessionSyncResult> {

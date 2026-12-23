@@ -2,56 +2,14 @@ import { readFile } from 'node:fs/promises'
 import { resolve } from 'node:path'
 import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { utf8 } from '@chronolog/canonical'
 import { encodeCanonicalJsonCbor, type JsonValue } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { jsonDigest } from '../../materializer/src/json-tree.js'
-import { keyedMapEntries, keyedMapGet } from '@chronolog/protocol'
 import { runTlaCheck, runTlaTraceValidation, TraceRecorder } from './tla.js'
 import { verifyReducerPackage, verifyReducerInvariants } from './reducer.js'
 
-function hex32(tag: string): string {
-  return bytesToHex(sha256Sync(utf8(tag)))
-}
-
 describe('Phase 0 — Stateful fast-check equivalence suites', () => {
-  it('KeyedMap reads identically across flat and 256-bucket forms regardless of insertion order', () => {
-    const pkArb = fc.integer({ min: 0, max: 63 }).map(i => hex32(`pk-${String(i)}`).repeat(61))
-    const entriesArb = fc.uniqueArray(fc.tuple(pkArb, fc.integer({ min: 0, max: 1000 })), {
-      selector: ([k]) => k,
-      minLength: 0,
-      maxLength: 20,
-    })
-
-    fc.assert(
-      fc.property(entriesArb, pairs => {
-        const flat: Record<string, number> = {}
-        const bucketed: Record<string, Record<string, number>> = {}
-        for (const [k, v] of pairs) {
-          flat[k] = v
-          const b = k.slice(0, 2)
-          bucketed[b] ??= {}
-          bucketed[b][k] = v
-        }
-        const reversedBucketed: Record<string, Record<string, number>> = {}
-        for (const [k, v] of [...pairs].reverse()) {
-          const b = k.slice(0, 2)
-          reversedBucketed[b] ??= {}
-          reversedBucketed[b][k] = v
-        }
-
-        expect(keyedMapEntries(flat)).toEqual(keyedMapEntries(bucketed))
-        expect(keyedMapEntries(bucketed)).toEqual(keyedMapEntries(reversedBucketed))
-        for (const [k, v] of pairs) {
-          expect(keyedMapGet(flat, k)).toBe(v)
-          expect(keyedMapGet(bucketed, k)).toBe(v)
-          expect(keyedMapGet(reversedBucketed, k)).toBe(v)
-        }
-      }),
-      { numRuns: 100, seed: 42 },
-    )
-  })
-
   it('jsonDigest computes identical Merkle hash and exact canonical CBOR size across shared vs fresh trees', () => {
     const jsonArb: fc.Arbitrary<JsonValue> = fc.letrec<{ tree: JsonValue }>(tie => ({
       tree: fc.oneof(

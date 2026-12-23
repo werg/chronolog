@@ -6,7 +6,6 @@ import { ml_kem768 } from '@noble/post-quantum/ml-kem.js'
 import { bytesToHex, hexToBytes, utf8, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES } from '@chronolog/protocol'
 import {
   decryptEpochPayload,
-  deriveEpochMailboxKeyPair,
   mldsa65PublicKeyFromSeedSync,
   hpkeBaseKeySchedule,
   encryptEpochPayload,
@@ -231,13 +230,6 @@ describe('pure post-quantum ML-KEM-768 HPKE, P-256, HMAC, and mailbox derivation
     }
     expect(found).not.toBeNull()
     expect(verifyP256Sync(pubUncompressed, found!.m, found!.sig, 'compact')).toBe(true)
-
-    const epochKey = bytes(0x77, 32)
-    const mb = deriveEpochMailboxKeyPair(epochKey)
-    expect(mb.publicKey).toHaveLength(MLDSA65_PUBLIC_KEY_BYTES)
-    const tag = signMLDSA65Sync(mb.seed, utf8('envelope-header'))
-    expect(verifyMLDSA65Sync(mb.publicKey, utf8('envelope-header'), tag)).toBe(true)
-    expect(verifyMLDSA65Sync(mb.publicKey, utf8('other'), tag)).toBe(false)
   })
 
   it('uses ML-DSA-65 mailbox signatures and rejects mutation, truncation and classical sizes', () => {

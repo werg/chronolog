@@ -56,7 +56,6 @@ import {
   createAuthorityFact,
   createLog,
   publishExportedView,
-  evaluateNotificationRules,
   readDelegationImport,
   replayAuthority,
   delegationViewEntries,
@@ -349,12 +348,15 @@ async function measureDelegationImport(size: number): Promise<{
   readonly changeHashes: number
   readonly changeMs: number
 }> {
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+  // One clock for the Home and the page: a page takes no list dated ahead of its own entry
+  let t = 1_000
+  const nowMs = (): number => t
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: nowMs })
   const homeOwner = createLogIdentity()
   const domains = [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }]
   const home = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home', domains })
   const publish = (body: { entries: [string, Uint8Array][] } | { changes: { set: [string, Uint8Array][]; removed: string[] } }) =>
-    publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body })
+    publishExportedView(host, home.logId, homeOwner, { domain: 'notes', viewName: 'delegation', keyMode: 'order-keyed' as const, ...body }, { nowMs })
   const roster: DelegationGrant[] = Array.from({ length: size }, (_, i) => ({ accountId: `acct:member-${i}`, role: i % 10 === 0 ? 'admin' : 'writer' }))
   await publish({ entries: delegationViewEntries(roster) })
 
@@ -365,7 +367,6 @@ async function measureDelegationImport(size: number): Promise<{
     authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [{ subject: SIGNED_IN, role: 'writer', target: PAGE }], trustedIssuers: [], maxAttestationSkewMs: 300_000,
   }
   let regs = AuthorityRegisters.initial(genesis)
-  let t = 1_000
   const importAll = async (): Promise<{ readonly facts: number; readonly bytes: number; readonly ms: number; readonly entries: number }> => {
     const held = regs.imports.get('home')
     const reads = { entries: 0 }
@@ -501,32 +502,6 @@ async function checkKeyDeliveryRequests(): Promise<Record<string, number>> {
     rotateUploads1000: n(at1000.rotate, 'storeLockboxes'),
     deliverMs1000: Math.round(at1000.deliverMs),
   }
-}
-
-/**
- * The service's ingress rate and notify check for one write (`evaluateNotificationRules`) on a log
- * of `members` active members with 3 ingress events each: it must look at the writer's events, not
- * every member's (the whole-log evaluation took 700 ms a write at 1,000 members).
- */
-function measureNotificationCheck(members: number): number {
-  const principals = Array.from({ length: members }, (_, i) => bytesToHex(sha256Sync(utf8(`bench:notify:${i}`))).repeat(61))
-  const events = principals.flatMap((principal, i) => [0, 1, 2].map(k => ({ principal, eventId: `e${i}:${k}`, time: 500 + k })))
-  const inputs = { group: 'g', nowMs: 900, rateLimit: 100, windowMs: 60_000, badNoticeThreshold: 3, isActive: () => true, events, badNotices: [], badNoticeConfirms: [] }
-  const start = performance.now()
-  for (let i = 0; i < 20; i++) {
-    const r = evaluateNotificationRules(inputs, principals[i]!)
-    assert(r.contains('can', [vString(principals[i]!), vString('notify'), vString('g')]), 'an active member under its rate notifies')
-  }
-  return (performance.now() - start) / 20
-}
-
-function checkNotificationCheckScaling(): Record<string, number> {
-  const at100 = measureNotificationCheck(100)
-  const at1000 = measureNotificationCheck(1_000)
-  assert(at1000 <= 25, `a write's rate and notify check at 1,000 members took ${at1000.toFixed(2)} ms (> 25 ms)`)
-  assert(at1000 <= Math.max(at100, 1) * 4, `a write's rate and notify check grew with members: ${at100.toFixed(2)} ms at 100, ${at1000.toFixed(2)} ms at 1,000`)
-  const round = (x: number): number => Math.round(x * 100) / 100
-  return { checkMs100: round(at100), checkMs1000: round(at1000) }
 }
 
 async function checkDelegationImportScaling(): Promise<Record<string, number>> {
@@ -762,7 +737,6 @@ const report = {
   authorityAdmissionScaling: checkAuthorityAdmissionScaling(),
   delegationImportScaling: await checkDelegationImportScaling(),
   keyDeliveryRequests: await checkKeyDeliveryRequests(),
-  notificationCheckScaling: checkNotificationCheckScaling(),
   negentropyO1PrefixFingerprints: checkNegentropyO1PrefixFingerprints(),
   logSessionBatchedCatchup: await checkLogSessionBatchedCatchup(),
   sqliteCasCleanForkScaling: await checkSqliteCasCleanForkScaling(),

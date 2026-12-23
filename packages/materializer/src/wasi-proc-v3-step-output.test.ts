@@ -1,10 +1,9 @@
-// A resident process goes on past the output limit. Its output holds all it ever printed, so up to
-// 0.3.5 any process stopped its domain once that was too much (a notebook cell with a plot at once,
-// a server after a while): now the text in the output is the last part, the step's bytes are a blob.
+// A resident process goes on past the output limit (a notebook cell with a plot at once, a server
+// after a while): the text in its output is then the last part, and the step's bytes are a blob.
 import { expect, it } from 'vitest'
 import { sha256Sync, bytesToHex, utf8, decodeUtf8, base64ToBytes } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
-import { parseCasRef, readBlobDag } from '@chronolog/records'
+import { contentListText, parseCasRef, readBlobDag } from '@chronolog/records'
 import { DerivationTable } from './derivation-table.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
@@ -40,7 +39,7 @@ async function cat(d: Device, options: { fd?: 1 | 2 } = {}) {
       (i32.store (i32.const 4) (i32.load (i32.const 8)))
       (if (call $write (i32.const ${options.fd ?? 1}) (i32.const 0) (i32.const 1) (i32.const 12)) (then (unreachable)))
       (br $l))))`))
-  return async (text?: string): Promise<Output> => text === undefined ? step() : step('/mnt/text', await d.drive({ '/text': utf8(text) }))
+  return async (text?: string | Uint8Array): Promise<Output> => text === undefined ? step() : step('/mnt/text', await d.drive({ '/text': typeof text === 'string' ? utf8(text) : text }))
 }
 
 let started = 0
@@ -87,7 +86,7 @@ it('a process that prints more in all than an output holds goes on, and each ste
   expect(all.length).toBeGreaterThan(65_544)
 })
 
-it('what 0.3.5 is given to resume such a process from is still too much for its output', async () => {
+it('the checkpoint of such a process keeps the last 64 KiB, from the start of a character', async () => {
   const d = await device()
   const step = await cat(d)
   await step()
@@ -97,7 +96,8 @@ it('what 0.3.5 is given to resume such a process from is still too much for its 
   const checkpoint = JSON.parse(decodeUtf8((await d.cas.get(parseCasRef(out!.checkpointRoot!), 'public'))!.bytes)) as { wasiStateRoot: string }
   const state = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(checkpoint.wasiStateRoot), 'public', { canonical: true, maxBytes: 1 << 20 }))!)) as { stdoutBase64: string; stdoutDropped: number }
   const kept = base64ToBytes(state.stdoutBase64)
-  expect(kept.byteLength).toBeGreaterThan(65_536)
+  expect(kept.byteLength).toBeLessThanOrEqual(65_536)
+  expect(kept.byteLength).toBeGreaterThan(65_532)
   expect(kept.byteLength + state.stdoutDropped).toBe(5 * 21_003 + 10)
   expect(decodeUtf8(kept).startsWith('\u20ac')).toBe(true)
 })
@@ -124,6 +124,36 @@ it.each([['one line of 200,000 bytes', 'p'.repeat(199_999) + '\n'], ['only escap
     expect(next.stdout.endsWith(text.slice(-100) + 'next\n')).toBe(true)
     expect(next.stdoutDeltaRef).toBeUndefined()
   })
+
+it('a character two steps write is whole in the later one, wherever the cut falls', async () => {
+  const d = await device()
+  const bytes = utf8('a\u00e9\u20ac\u{1f600}\ufeffb')
+  for (let cut = 1; cut < bytes.length; cut++) {
+    const step = await cat(d)
+    await step()
+    const first = await step(bytes.slice(0, cut)), second = await step(bytes.slice(cut))
+    // `stdout` shows one U+FFFD for what is missing; a step that begins with a byte order mark tells its text without it
+    const whole = decodeUtf8(bytes)
+    const complete = [...whole].filter((_c, i, all) => utf8(all.slice(0, i + 1).join('')).length <= cut).join('')
+    const split = utf8(complete).length < cut
+    expect([cut, first.stdout, first.stdoutDelta]).toEqual([cut, complete + (split ? '\ufffd' : ''), complete])
+    expect([cut, second.stdout, second.stdoutDelta]).toEqual([cut, whole, whole.slice(complete.length).replace(split ? '' : /^\ufeff/u, '')])
+  }
+})
+
+it('a step whose output just fits is recorded whole, and one character more is cut', async () => {
+  const d = await device()
+  const printed = async (length: number) => { const step = await cat(d); await step(); return step('p'.repeat(length)) }
+  const size = (out: Output) => utf8(canonicalJson(out as unknown as JsonValue)).byteLength
+  const some = await printed(30_000)
+  // Both `stdout` and `stdoutDelta` hold the text
+  const most = 30_000 + Math.floor((65_536 - size(some)) / 2)
+  const out = await printed(most)
+  expect(out).toMatchObject({ stdout: 'p'.repeat(most), stdoutDelta: 'p'.repeat(most) })
+  expect(size(out)).toBeGreaterThan(65_536 - 2)
+  expect(out.stdoutBytes ?? out.stdoutDeltaRef).toBeUndefined()
+  expect(await printed(most + 1)).toMatchObject({ status: 'suspended', stdoutBytes: most + 1 })
+})
 
 it('standard error is cut the same way, without a blob', async () => {
   const d = await device()
@@ -196,7 +226,7 @@ it('a step that writes a thousand small files names them as one tree, also those
   for (const { command, arguments: args } of out.commands!) {
     if (command !== 'writeTree') continue
     const ref = Object.values(args).find((v): v is string => typeof v === 'string' && v.startsWith('cas:'))!
-    const list = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(ref), 'public', { canonical: true, maxBytes: 1 << 20 }))!)) as { files: [string, string, number][] }
+    const list = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(contentListText((await d.cas.get(parseCasRef(ref), 'public'))!) as string), 'public', { canonical: true, maxBytes: 1 << 20 }))!)) as { files: [string, string, number][] }
     files += list.files.length
     for (const [, file] of list.files) expect(await d.cas.get(parseCasRef(file), 'public')).not.toBeNull()
   }

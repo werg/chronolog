@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { checkReport } from './lib/verification-report.mjs'
 
-const evidence = 'packages/verify/src/keytree-directory.test.ts'
+const evidence = 'packages/verify/src/internal-equivalence.test.ts'
 const assertion = { fullName: 'checks the invariant', status: 'passed' }
 const suite = { name: evidence, status: 'passed', assertionResults: [assertion] }
 const report = { success: true, numPassedTests: 1, numTotalTests: 1, testResults: [suite] }

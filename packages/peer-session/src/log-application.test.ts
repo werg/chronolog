@@ -5,7 +5,7 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { CHECKPOINT_TAIL_BOUND, isQuorumRequired, LogApplicationSession, type QuorumRequiredError } from './log-application.js'
 import { SIGNED_IN } from '@chronolog/authority'
-import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact, deviceSubjectOf, signHostRequest, type DelegationGrant } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, admitAs, createAuthorityFact, deviceSubjectOf, type DelegationGrant } from './datalog-authority.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { LOG_SERVICE_METHODS, LogService, LogSession, admitPrincipal, createLog, createLogIdentity, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
@@ -1535,7 +1535,7 @@ describe('enrolling a keyring again', () => {
     expect(a.members().find(m => m.principalHex === keyring.publicKeyHex)).toMatchObject({ role: 'reader', wrapKey: true })
     expect(await lockboxOf(keyring.publicKeyHex)).toBeNull()
     faults.failLockboxes = false
-    expect(await a.enrollKeyring(createLogIdentity(seeds(3)), { scope: 'recovery' })).toEqual({ created: false, repaired: true })
+    expect(await a.enrollKeyring(createLogIdentity(seeds(3)), { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
     const { openGroupLockbox } = await import('./log-session.js')
     const lb = await lockboxOf(keyring.publicKeyHex)
     expect(lb).not.toBeNull()
@@ -1549,7 +1549,7 @@ describe('enrolling a keyring again', () => {
     // Admitted, then the tab closed before the wrap key was published
     await a.admitMember({ principalHex: keyring.publicKeyHex, role: 'reader', keyringScope: 'recovery' })
     expect(a.members().find(m => m.principalHex === keyring.publicKeyHex)?.wrapKey).toBe(false)
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
     expect(a.session.authority!.latest().registers.wrapKeys.get(keyring.publicKeyHex)).toBe(bytesToHex(keyring.wrapPublicKey))
     expect(await lockboxOf(keyring.publicKeyHex)).not.toBeNull()
     await a.close()
@@ -1558,11 +1558,11 @@ describe('enrolling a keyring again', () => {
   it('stores again a lockbox the host lost after this device delivered it', async () => {
     const { a, lockboxOf, loseLockboxes } = await keyringLog()
     const keyring = createLogIdentity(seeds(7))
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false, accountId: null })
     await loseLockboxes(keyring.publicKeyHex)
     expect(await lockboxOf(keyring.publicKeyHex)).toBeNull()
     // This device delivered it before, in this session: it asks the host again rather than trusting that
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: true, accountId: null })
     expect(await lockboxOf(keyring.publicKeyHex)).not.toBeNull()
     await a.close()
   }, 60_000)
@@ -1570,10 +1570,10 @@ describe('enrolling a keyring again', () => {
   it('changes nothing when the enrollment is complete', async () => {
     const { a, faults, lockboxOf } = await keyringLog()
     const keyring = createLogIdentity(seeds(9))
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: true, repaired: false, accountId: null })
     const box = await lockboxOf(keyring.publicKeyHex)
     const before = { ...faults }
-    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: false })
+    expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: false, accountId: null })
     expect(faults).toEqual(before) // no fact, no upload
     expect(await lockboxOf(keyring.publicKeyHex)).toEqual(box)
     await a.close()
@@ -2203,17 +2203,15 @@ describe('delegation from a Home log', () => {
     await page.sync()
     expect(page.members().some(m => m.principalHex === agent.publicKeyHex)).toBe(false)
 
-    // Push delivery drives it too: a subscribed page relays each new cut with its grants
-    await page.session.subscribeToForeignExport({ sourceHost: host, sourceLogId: homeGenesis.logId, sourceDomain: 'notes', viewName: 'delegation', localAlias: 'home' })
+    // A view that gives a narrower role narrows it on the page
     await home.publishDelegationView([{ deviceHex: agent.publicKeyHex, role: 'reader' }, { accountId: 'acct:ada', role: 'admin' }])
-    const pushed = await page.session.processForeignExportPush('home', new TextEncoder().encode(agent.publicKeyHex))
-    expect(pushed.keyIncluded).toBe(true)
+    expect(await page.followDelegation('home', host)).toMatchObject({ grants: 2 })
     await onPage.sync()
     expect(onPage.isReader()).toBe(true)
     expect(onPage.isWriter()).toBe(false)
     for (const s of [home, page, onPage]) await s.close()
   }, 120_000)
-  it('close ends the log session and its foreign subscription at the service; a reopen on the same store holds the same state and writes again', async () => {
+  it('close ends the log session; a reopen on the same store holds the same state and writes again', async () => {
     const serviceStore = new MemoryBytesStore()
     const host = new LogService({ identity: createLogIdentity(), store: serviceStore })
     const person = createLogIdentity()
@@ -2231,38 +2229,11 @@ describe('delegation from a Home log', () => {
     expect(await page.importView({ alias: 'home', sourceHost: host, sourceLogId: homeGenesis.logId, viewName: 'delegation' })).toMatchObject({ grants: 1 })
     await page.setDelegation('home', 'admin')
 
-    // What the service holds and sends for the Home log's export
-    const held = async () => {
-      let n = 0
-      for await (const _ of serviceStore.iteratePrefix(`log/${homeGenesis.logId}/sub/`)) n++
-      return n
-    }
-    const signed = <B>(signer: typeof person, action: 'unsubscribe' | 'deliver_notices', body: B) =>
-      signHostRequest({ action, logId: homeGenesis.logId, body, issuedAtMs: Date.now(), signer })
-    const exportNotices = async () => (await host.deliverNotices(signed(person, 'deliver_notices', { consume: true }))).filter(n => n.group === 'export:delegation').length
-    const before = await held()
-    const sub = await page.session.subscribeToForeignExport({ sourceHost: host, sourceLogId: homeGenesis.logId, sourceDomain: 'notes', viewName: 'delegation', localAlias: 'home' })
-    expect(await held()).toBe(before + 1)
-    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }, { accountId: 'acct:bob', role: 'reader' }])
-    expect(await exportNotices()).toBe(1)
-    // Only its subscriber ends a subscription; an alias or id with none is no change
-    await expect(host.unregisterSubscription(signed(createLogIdentity(), 'unsubscribe', { subscriptionId: sub.subscriptionId }))).rejects.toThrow('SUBSCRIPTION_NOT_YOURS')
-    expect(await page.session.unsubscribeForeignExport('nobody')).toBe(false)
-    expect(await held()).toBe(before + 1)
-
     const state = page.delegations()
     await page.close()
-    // The service no longer holds the subscription
-    expect(await held()).toBe(before)
     expect(page.session.closed).toBe(true)
     expect(() => page.session.getEngine('notes')).toThrow('SESSION_CLOSED')
     await expect(page.session.authorCommand({ domain: 'notes', topic: 'notes', command: 'add', input: 1 })).rejects.toThrow('SESSION_CLOSED')
-    await expect(page.session.unsubscribeForeignExport('home')).rejects.toThrow('SESSION_CLOSED')
-    // Nor queues for it, and a retried end is no change
-    await home.publishDelegationView([{ accountId: 'acct:ada', role: 'admin' }])
-    expect(await exportNotices()).toBe(0)
-    expect(await host.unregisterSubscription(signed(person, 'unsubscribe', { subscriptionId: sub.subscriptionId }))).toEqual({ removed: false })
-
     const reopened = await open(pageGenesis, pageStore)
     expect(reopened.delegations()).toEqual(state)
     await reopened.setDelegation('home', 'writer')
@@ -2296,9 +2267,9 @@ describe('delegation from a Home log', () => {
     expect(page.delegations()[0]!.grants).toHaveLength(5_300)
 
     // A roster change publishes and imports only what changed
-    reads.mockClear()
     submit.mockClear()
     await home.publishDelegationView({ set: [{ accountId: 'acct:member-1', role: 'reader' }, { accountId: 'acct:newcomer', role: 'writer' }], removed: ['account:acct:member-2'] })
+    reads.mockClear()
     expect(await page.followDelegation('home', host)).toMatchObject({ grants: 5_300 })
     expect(imports()).toBe(1)
     const entries = await Promise.all(reads.mock.results.map(r => r.value as ReturnType<LogService['readExportedView']>))

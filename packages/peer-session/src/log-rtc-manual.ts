@@ -9,6 +9,7 @@
 import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, equalBytes, optionKeys, sha256Sync, utf8 } from '@chronolog/canonical'
 import { MLKEM_ENCAPSULATED_KEY_BYTES, MLKEM_PUBLIC_KEY_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
+import { CHRONOLOG_PROTOCOL, protocolMismatch } from '@chronolog/protocol'
 import { openWebRtcConnection, type PeerSignaling, type PeerSignalingMessage, type WebRtcOptions } from '@chronolog/transport-webrtc'
 import type { LogApplicationSession } from './log-application.js'
 import { LinkError, LinkKemOffer, answerLinkKem, type LinkKeys } from './log-link.js'
@@ -127,6 +128,9 @@ function decodeManualToken(token: string): Record<string, unknown> {
   if (decoded === null || typeof decoded !== 'object' || Array.isArray(decoded)) {
     throw new LinkError('LOG_RTC_MANUAL_TOKEN_INVALID')
   }
+  const { protocol } = decoded as Record<string, unknown>
+  const mismatch = protocolMismatch(typeof protocol === 'number' ? String(protocol) : null)
+  if (mismatch !== null) throw mismatch
   return decoded as Record<string, unknown>
 }
 
@@ -159,14 +163,14 @@ interface AnswerTokenBody {
 
 function manualOfferSignBytes(body: OfferTokenBody): Uint8Array {
   return concatBytes(utf8(MANUAL_RTC_OFFER_DOMAIN), encodeKernelCbor([
-    1, 'offer', body.logId, body.offererKey, body.offererSession, body.nonce,
+    CHRONOLOG_PROTOCOL, 'offer', body.logId, body.offererKey, body.offererSession, body.nonce,
     body.targetPeer, body.issuedAtMs, body.expiresAtMs, body.sdp, body.kem,
   ]))
 }
 
 function manualAnswerSignBytes(body: AnswerTokenBody): Uint8Array {
   return concatBytes(utf8(MANUAL_RTC_ANSWER_DOMAIN), encodeKernelCbor([
-    1, 'answer', body.logId, body.offererKey, body.offererSession, body.offererNonce,
+    CHRONOLOG_PROTOCOL, 'answer', body.logId, body.offererKey, body.offererSession, body.offererNonce,
     body.answererKey, body.answererSession, body.answererNonce, body.offerSdpHash,
     body.issuedAtMs, body.expiresAtMs, body.sdp, body.kem,
   ]))
@@ -174,7 +178,7 @@ function manualAnswerSignBytes(body: AnswerTokenBody): Uint8Array {
 
 function parseOfferToken(token: string, expectedLogId: string): OfferTokenBody & { readonly signature: Uint8Array } {
   const raw = decodeManualToken(token)
-  if (raw.v !== 1 || raw.kind !== 'offer') throw new LinkError('LOG_RTC_MANUAL_TOKEN_INVALID')
+  if (raw.kind !== 'offer') throw new LinkError('LOG_RTC_MANUAL_TOKEN_INVALID')
   if (raw.logId !== expectedLogId) throw new LinkError('LOG_RTC_MANUAL_WRONG_LOG')
   if (
     !(raw.offererKey instanceof Uint8Array) ||
@@ -205,7 +209,7 @@ function parseOfferToken(token: string, expectedLogId: string): OfferTokenBody &
 
 function parseAnswerToken(token: string, expectedLogId: string): AnswerTokenBody & { readonly signature: Uint8Array } {
   const raw = decodeManualToken(token)
-  if (raw.v !== 1 || raw.kind !== 'answer') throw new LinkError('LOG_RTC_MANUAL_TOKEN_INVALID')
+  if (raw.kind !== 'answer') throw new LinkError('LOG_RTC_MANUAL_TOKEN_INVALID')
   if (raw.logId !== expectedLogId) throw new LinkError('LOG_RTC_MANUAL_WRONG_LOG')
   if (
     !(raw.offererKey instanceof Uint8Array) ||
@@ -436,7 +440,7 @@ export async function createManualPeerOffer(
     kem: kemOffer.encapsulationKey,
   }
   const signature = signMLDSA65Sync(app.identity.signingSeed, manualOfferSignBytes(offerBody))
-  const token = encodeManualToken({ v: 1, kind: 'offer', ...offerBody, signature })
+  const token = encodeManualToken({ protocol: CHRONOLOG_PROTOCOL, kind: 'offer', ...offerBody, signature })
   let consumed = false
 
   return {
@@ -567,7 +571,7 @@ export async function acceptManualPeerOffer(
     kem: ciphertext,
   }
   const signature = signMLDSA65Sync(app.identity.signingSeed, manualAnswerSignBytes(answerBody))
-  const token = encodeManualToken({ v: 1, kind: 'answer', ...answerBody, signature })
+  const token = encodeManualToken({ protocol: CHRONOLOG_PROTOCOL, kind: 'answer', ...answerBody, signature })
   const connected = connPromise.then(connection =>
     sealManualConnection(connection, keys, offererKeyHex, offer.offererSession, false, options.endpoint !== undefined),
   )

@@ -2,7 +2,6 @@ import * as fc from 'fast-check'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 export {
   CHRONOLOG_PROP_QJS_SOURCE,
-  propQjsSourceDigest,
   putPropQjsEngine,
   verifyReducerPackage,
   type EnsurePropQjsEngineResult,

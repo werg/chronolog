@@ -31,6 +31,8 @@ import {
   guestMaySignal,
   guestStanding,
   isMember,
+  opensWrites,
+  pageOpensTo,
   pageRoleOf,
   parseDelegation,
   replayAuthority,
@@ -47,7 +49,6 @@ import { authorityRecordOf } from './log-session-genesis.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
-  createBootAuthProof,
   createPseudonym,
   createLogIdentity,
   deriveLogPrincipal,
@@ -63,7 +64,6 @@ import {
   admitPrincipal,
   createLog,
   publishExportedView,
-  reportBadNotice,
   rotateGroupEpoch,
 } from './log-session.js'
 import type { BootRequest, BootResponse, LogPrincipalIdentity } from './log-session.js'
@@ -552,6 +552,72 @@ describe('authority as signed facts', () => {
   })
 })
 
+describe('a page that holds every account back', () => {
+  const held = (grants: AuthorityGenesis['grants'] = []) => {
+    const s = setup({ grants })
+    const admin = createLogIdentity()
+    expect(s.submit(s.owner, [...admitAs(admin.publicKeyHex, 'admin', 'acct:admin'), { relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }]).ok).toBe(true)
+    return { ...s, admin }
+  }
+
+  it('binds a key to the account it signed in as only for an admitter who holds what the account holds', () => {
+    const s = held()
+    const phone = createLogIdentity()
+    expect(s.join(phone, 'acct:owner', 1_000, 1_000).ok).toBe(true)
+    expect(s.regs().joinRequests.get(phone.publicKeyHex)?.accountId).toBe('acct:owner')
+    expect(s.submit(s.admin, admitAs(phone.publicKeyHex, 'reader', 'acct:owner'))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.owner, admitAs(phone.publicKeyHex, null, 'acct:owner')).ok).toBe(true)
+    expect(s.can(phone, 'govern')).toBe(true)
+    expectReplayAgrees(s)
+  })
+
+  it('counts an account as approved only by who holds what it holds; a sign-in, or an admitter below it, leaves it attested', () => {
+    const s = setup({ grants: [] })
+    const [admin, phone, tablet, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.owner, admitAs(admin.publicKeyHex, 'admin', 'acct:admin')).ok).toBe(true)
+    // Both ask while Bea's account holds nothing; then it owns the page
+    for (const d of [phone, tablet]) expect(s.join(d, 'acct:bea', 1_000, 1_000).ok).toBe(true)
+    expect(s.regs().joinRequests.size).toBe(2)
+    expect(s.submit(s.owner, [{ relation: 'grant', subject: 'acct:acct:bea', role: 'owner', target: PAGE }]).ok).toBe(true)
+    // On a page that takes the sign-in's word an admitter may let it in as that account, and approves nothing by it
+    expect(s.submit(admin, admitAs(phone.publicKeyHex, null, 'acct:bea')).ok).toBe(true)
+    expect([s.role(phone), s.regs().settledJoins.get(phone.publicKeyHex)]).toEqual(['owner', false])
+    expect(s.submit(s.owner, admitAs(tablet.publicKeyHex, null, 'acct:bea')).ok).toBe(true)
+    expect(s.regs().settledJoins.get(tablet.publicKeyHex)).not.toBe(false)
+    // So a keyring the phone enrolls is nobody's, until a device the page approved enrolls it
+    const enroll: AuthorityAssertion = { relation: 'admit', principalHex: code.publicKeyHex, keyringScope: 'recovery' }
+    expect(s.submit(phone, [enroll]).ok).toBe(true)
+    expect(s.regs().keyringOwners.get(code.publicKeyHex)?.accountId).toBeUndefined()
+    expect(s.submit(tablet, [enroll], 2_000).ok).toBe(true)
+    expect(s.regs().keyringOwners.get(code.publicKeyHex)).toEqual({ accountId: 'acct:bea', principalHex: tablet.publicKeyHex, atMs: 2_000 })
+    // Then nobody enrolls it away
+    expect(s.submit(s.owner, [enroll], 3_000).ok).toBe(true)
+    expect(s.regs().keyringOwners.get(code.publicKeyHex)?.accountId).toBe('acct:bea')
+    expectReplayAgrees(s)
+    // Approving the phone itself makes its account its own
+    expect(s.submit(tablet, admitAs(phone.publicKeyHex, null, 'acct:bea'), 4_000).ok).toBe(true)
+    expect(s.regs().settledJoins.get(phone.publicKeyHex)).not.toBe(false)
+  })
+
+  it('gives a key it has not let in the standing of a guest', () => {
+    const issuer = createLogIdentity()
+    const s = held(OPEN)
+    const genesis = { ...s.genesis, trustedIssuers: [issuer.publicKeyHex] }
+    const fresh = createLogIdentity()
+    const attestation = { issuerHex: issuer.publicKeyHex, issuedAtMs: 1_000, expiresAtMs: 61_000,
+      signatureHex: signJoinAttestation(issuer.signingSeed, { logId: LOG, deviceHex: fresh.publicKeyHex, accountId: 'acct:owner', issuedAtMs: 1_000, expiresAtMs: 61_000 }) }
+    const fact = signFact({ v: 1, author: fresh.publicKey, authorTime: 1_000, target: { kind: 'log', logId: LOG }, label: 'public',
+      parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 1 }, credentialPart('acct:owner', attestation)], nonce: new Uint8Array(12) }, fresh.signingSeed)
+    const standing = (regs = s.regs()) => [guestStanding(genesis, regs, fact, 'book', 1_000)?.joins?.caps.includes('write') ?? false,
+      pageOpensTo(genesis, regs, fresh.publicKeyHex, 'acct:owner', 1_000), canDecideDerivation(genesis, regs, fresh.publicKeyHex, { fact, timeMs: 1_000 }),
+      canDecideDerivation(genesis, regs, fresh.publicKeyHex), opensWrites(regs)]
+    expect(standing()).toEqual([false, false, false, false, false])
+    // Not on a page that lets sign-ins in: there the same key writes as what its account holds
+    expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'attested' }]).ok).toBe(true)
+    expect(standing()).toEqual([true, true, true, true, true])
+  })
+})
+
 describe('authority facts on the service', () => {
   it('a relation this build does not write is refused by name before signing (AUTHORITY_RELATION_UNKNOWN), at genesis and after', async () => {
     const host = new LogService()
@@ -812,13 +878,14 @@ describe('host actions need signed facts or signed requests', () => {
     expect(await host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: 'REQUEST_STALE' })
   })
 
-  it('accepts a boot proof once, and only while fresh', async () => {
+  it('accepts a signed boot once, and only while fresh', async () => {
     const { host, clock, writer, genesis } = await teamLog()
-    const proof = createBootAuthProof(writer, genesis.logId, 'n1', clock.ms)
-    expect((await host.boot({ logId: genesis.logId, authProof: proof })).authenticated).toBe(true)
-    await expect(host.boot({ logId: genesis.logId, authProof: proof })).rejects.toThrow('BOOT_AUTH_PROOF_REPLAYED')
-    const old = createBootAuthProof(writer, genesis.logId, 'n2', clock.ms - REQUEST_FRESHNESS_MS - 1)
-    await expect(host.boot({ logId: genesis.logId, authProof: old })).rejects.toThrow('BOOT_AUTH_PROOF_STALE')
+    const bootAs = (issuedAtMs: number) => signHostRequest({ action: 'boot', logId: genesis.logId, body: null, issuedAtMs, signer: writer })
+    const proof = bootAs(clock.ms)
+    expect((await host.boot({ logId: genesis.logId, reader: proof })).authenticated).toBe(true)
+    await expect(host.boot({ logId: genesis.logId, reader: proof })).rejects.toThrow('REQUEST_REPLAYED')
+    const old = bootAs(clock.ms - REQUEST_FRESHNESS_MS - 1)
+    await expect(host.boot({ logId: genesis.logId, reader: old })).rejects.toThrow('REQUEST_STALE')
   })
 
   it('keeps an opened key and pseudonym only if the log named them, then writes hidden under the pseudonym', async () => {
@@ -901,18 +968,6 @@ describe('host actions need signed facts or signed requests', () => {
     expect(await host.getGroupEpochInfo(genesis.logId, group)).toEqual({ currentEpoch: 2, minWriteEpoch: 2 })
   })
 
-  it('subscribes and delivers only for the signer, and only readers subscribe to groups', async () => {
-    const { host, writer, outsider, group, req } = await teamLog()
-    await expect(host.registerSubscription(req(outsider, 'subscribe', { group, opaqueTags: [] }))).rejects.toThrow(/UNAUTHORIZED/u)
-    const sub = await host.registerSubscription(req(writer, 'subscribe', { group, opaqueTags: [] }))
-    expect(sub.subscriberHex).toBe(writer.publicKeyHex)
-    await expect(
-      host.updateSubscriptionTags(req(outsider, 'update_subscription', { subscriptionId: sub.subscriptionId, opaqueTags: ['x'] })),
-    ).rejects.toThrow(/SUBSCRIPTION_NOT_YOURS/u)
-    // The queue drained is always the signer's own
-    expect(await host.deliverNotices(req(outsider, 'deliver_notices', { consume: true }))).toHaveLength(0)
-  })
-
   it('needs bind to publish exports or declare imports, read to relay an import, govern to delete', async () => {
     const { host, clock, owner, writer, genesis } = await teamLog()
     const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
@@ -925,12 +980,13 @@ describe('host actions need signed facts or signed requests', () => {
 
     const imp = { alias: 'self', sourceLogId: genesis.logId, viewName: 'v' }
     const declare = { ...imp, sourceGenesis: genesis }
-    await expect(activateForeignImport(host, genesis.logId, { activator: writer, ...declare, cut: cut.cut })).rejects.toThrow(/bind/u)
-    await activateForeignImport(host, genesis.logId, { activator: owner, ...declare, cut: cut.cut })
+    const held = async () => (await host.authorityRegisters(genesis.logId)).imports.get('self')!
+    await expect(activateForeignImport(host, genesis.logId, { activator: writer, held: null, ...declare, cut: cut.cut })).rejects.toThrow(/bind/u)
+    await activateForeignImport(host, genesis.logId, { activator: owner, held: null, ...declare, cut: cut.cut })
     clock.ms++ // The relay depends on the declaration at an earlier author time.
-    await activateForeignImport(host, genesis.logId, { activator: writer, ...imp, cut: later.cut })
+    await activateForeignImport(host, genesis.logId, { activator: writer, held: await held(), ...imp, cut: later.cut })
     clock.ms++ // Authored after the relay of the later cut
-    await expect(activateForeignImport(host, genesis.logId, { activator: writer, ...imp, cut: cut.cut })).rejects.toThrow(
+    await expect(activateForeignImport(host, genesis.logId, { activator: writer, held: await held(), ...imp, cut: cut.cut })).rejects.toThrow(
       /stale or conflicting exported view/u,
     )
   })
@@ -939,7 +995,7 @@ describe('host actions need signed facts or signed requests', () => {
     const { host, clock, owner, outsider, genesis } = await teamLog()
     const body = { domain: 'team', viewName: 'v', entries: [['k', new Uint8Array([1])]] as const }
     const cut = await publishExportedView(host, genesis.logId, owner, body, { nowMs: () => clock.ms })
-    const imp = { activator: owner, alias: 'self', sourceLogId: genesis.logId, viewName: 'v', cut: cut.cut }
+    const imp = { activator: owner, held: null, alias: 'self', sourceLogId: genesis.logId, viewName: 'v', cut: cut.cut }
     await expect(activateForeignImport(host, genesis.logId, imp)).rejects.toThrow(/not the source log genesis/u)
     // A genesis naming another creator (who signs the cuts) no longer hashes to the source log id
     const swapped = { ...genesis, creatorPublicKeyHex: outsider.publicKeyHex }
@@ -965,15 +1021,6 @@ describe('host actions need signed facts or signed requests', () => {
     await expect(host.deleteLog(req(writer, 'delete_log', {}))).rejects.toThrow(/govern/u)
     await expect(host.deleteLog(req(outsider, 'delete_log', {}))).rejects.toThrow(/govern/u)
     expect((await host.deleteLog(req(owner, 'delete_log', {}))).deletedLogId).toBe(genesis.logId)
-  })
-
-  it('records bad-notice reports as facts by readers only', async () => {
-    const { host, owner, writer, outsider, group, genesis } = await teamLog()
-    const report = { group, senderHex: writer.publicKeyHex, factHash: 'c'.repeat(64), viewHash: 'd'.repeat(64) }
-    await expect(reportBadNotice(host, genesis.logId, { reporter: outsider, ...report })).rejects.toThrow(/read/u)
-    await expect(reportBadNotice(host, genesis.logId, { reporter: writer, ...report })).rejects.toThrow(/own notice/u)
-    const status = await reportBadNotice(host, genesis.logId, { reporter: owner, ...report })
-    expect(status.notifyRevoked).toBe(false)
   })
 
   it('accepts checkpoint claims from holders of anchor on the domain, at their signed cut', async () => {
@@ -1157,7 +1204,7 @@ describe('open grants, organization groups and join requests', () => {
     // Approving with no role and no default: the device holds what its account gets, now and later
     expect(s.submit(admin, [{ relation: 'approve_join', principalHex: colleague.publicKeyHex }])).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     expect(s.submit(admin, [{ relation: 'approve_join', principalHex: stranger.publicKeyHex }]).ok).toBe(true)
-    expect(s.regs().settledJoins.get(stranger.publicKeyHex)).toBe('acct:stranger')
+    expect([s.regs().settledJoins.get(stranger.publicKeyHex), s.regs().accounts.get(stranger.publicKeyHex)]).toEqual([true, 'acct:stranger'])
     expect(s.role(stranger)).toBe(null)
     expect(s.submit(admin, [grant(account('acct:stranger'), 'writer')]).ok).toBe(true)
     expect(s.can(stranger, 'write')).toBe(true)
@@ -1437,8 +1484,8 @@ describe('quorum governance', () => {
 
   it('makes no device an approver of an account outside a proposal, except its own attested sign-in', () => {
     const s = org()
-    // The approvers are a group: the owner's, a's and b's accounts, and y and z, who have no device yet
-    expect(s.submit(s.owner, ['acct:owner', 'acct:a', 'acct:b', 'acct:y', 'acct:z'].map(id => ({ relation: 'group_member' as const, group: 'grp:council', member: account(id) }))).ok).toBe(true)
+    // The approvers are a group: the owner's, a's and b's accounts, and v, y and z, who have no device yet
+    expect(s.submit(s.owner, ['acct:owner', 'acct:a', 'acct:b', 'acct:v', 'acct:y', 'acct:z'].map(id => ({ relation: 'group_member' as const, group: 'grp:council', member: account(id) }))).ok).toBe(true)
     expect(s.submit(s.owner, [{ relation: 'quorum', quorum: { gated: ['govern'], threshold: 2, approvers: 'grp:council' } }]).ok).toBe(true)
     const before = s.approvers()
     expect(before).toEqual(['account:acct:a', 'account:acct:b', 'account:acct:owner'])
@@ -1456,12 +1503,22 @@ describe('quorum governance', () => {
     expect(s.join(yDevice, 'acct:y', 1_000, 1_000).ok).toBe(true)
     expect(quorumApproverAccounts(s.genesis, s.regs()).has('account:acct:y')).toBe(true)
     // An attested join request for z, approved by an admitter with its attested account, counts for z
-    expect(s.submit(s.a1, [{ relation: 'admission_mode', mode: 'approval' }, { relation: 'approval_scope', scope: 'every' }]).ok).toBe(true)
+    expect(s.submit(s.a1, [{ relation: 'admission_mode', mode: 'approval' }]).ok).toBe(true)
     const zDevice = createLogIdentity()
     expect(s.join(zDevice, 'acct:z', 1_000, 1_000).ok).toBe(true)
     expect(s.regs().joinRequests.get(zDevice.publicKeyHex)?.accountId).toBe('acct:z')
     expect(s.submit(s.a1, admitAs(zDevice.publicKeyHex, 'reader', 'acct:z')).ok).toBe(true)
     expect(quorumApproverAccounts(s.genesis, s.regs()).has('account:acct:z')).toBe(true)
+    // A page that holds every account back takes no sign-in's word for a vote: the approvers let the device in
+    expect(s.submit(s.a1, [{ relation: 'approval_scope', scope: 'every' }]).ok).toBe(true)
+    const vDevice = createLogIdentity()
+    expect(s.join(vDevice, 'acct:v', 1_000, 1_000).ok).toBe(true)
+    const letIn: AuthorityAssertion = { relation: 'approve_join', principalHex: vDevice.publicKeyHex, role: 'reader' }
+    for (const alone of [[letIn], admitAs(vDevice.publicKeyHex, 'reader', 'acct:v')]) {
+      expect(s.submit(s.a1, alone)).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+    }
+    expect(s.endorse(s.b, s.propose(s.a1, [letIn], 502).id).ok).toBe(true)
+    expect(quorumApproverAccounts(s.genesis, s.regs()).has('account:acct:v')).toBe(true)
     // The same binding by proposal applies
     const bind = s.propose(s.a1, admitAs(ky.publicKeyHex, 'reader', 'acct:y'), 501)
     expect(s.endorse(s.b, bind.id).ok).toBe(true)
@@ -1473,12 +1530,16 @@ describe('quorum governance', () => {
 describe('delegation: grants a source log (a Home) lists', () => {
   /** A Home log on its own service, publishing delegation views (each a new cut its creator signs). */
   async function home() {
-    const host = new LogService()
+    // On the clock of the pages below, whose entries are dated from 1,000 ms on
+    const clock = { ms: 500 }
+    const host = new LogService({ now: () => clock.ms })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { creator: owner, creatorAccountId: 'acct:home' })
-    const publish = (grants: DelegationGrant[], viewName = 'delegation') =>
-      publishExportedView(host, genesis.logId, owner, { domain: 'public', viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const })
-    return { host, owner, genesis, publish }
+    const publish = (grants: DelegationGrant[], viewName = 'delegation') => {
+      clock.ms++
+      return publishExportedView(host, genesis.logId, owner, { domain: 'public', viewName, entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }, { nowMs: () => clock.ms })
+    }
+    return { host, owner, genesis, publish, clock }
   }
   type Cut = Awaited<ReturnType<Awaited<ReturnType<typeof home>>['publish']>>
 
@@ -1560,7 +1621,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
     const page = createLogIdentity()
     expect(s.join(page, 'acct:ada', 1_000, 1_000).ok).toBe(true)
     expect(s.regs().joinRequests.has(page.publicKeyHex)).toBe(false)
-    expect(s.regs().settledJoins.get(page.publicKeyHex)).toBe('acct:ada')
+    expect([s.regs().settledJoins.get(page.publicKeyHex), s.regs().accounts.get(page.publicKeyHex)]).toEqual([false, 'acct:ada'])
     expect(s.role(page)).toBe('writer')
     expect(roleCan(s, page)).toEqual(['write', 'read'])
     // An account the cut does not list waits for approval
@@ -1654,6 +1715,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
     expect(roleCan(s, b, t0 + 1_000)).toEqual(['write', 'read'])
     expect(roleCan(s, b, t0 + 61_000)).toEqual([])
     // A fresh cut brings it back
+    h.clock.ms = t0 + 61_000
     const fresh = await h.publish(grants)
     expect(s.submit(s.owner, [importOf(s, h, fresh, grants, false)], fresh.cutTimeMs + 1_000).ok).toBe(true)
     expect(roleCan(s, b, fresh.cutTimeMs + 1_000)).toEqual(['write', 'read'])
@@ -1693,13 +1755,13 @@ describe('delegation and quorum votes', () => {
   // Delegated device keys are members, but only a device the page itself admitted votes: otherwise a
   // source would mint votes by listing keys
   it('casts no vote for a device key a source lists: it holds the grant, not a vote', async () => {
-    const host = new LogService()
+    const host = new LogService({ now: () => 500 }) // on the page's clock
     const homeOwner = createLogIdentity()
     const homeGenesis = await createLog(host, { creator: homeOwner, creatorAccountId: 'acct:home' })
     const s = setup()
     const [a, keyed] = [createLogIdentity(), createLogIdentity()]
     const grants: DelegationGrant[] = [{ deviceHex: keyed.publicKeyHex, role: 'admin' }]
-    const cut = await publishExportedView(host, homeGenesis.logId, homeOwner, { domain: 'public', viewName: 'delegation', entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const })
+    const cut = await publishExportedView(host, homeGenesis.logId, homeOwner, { domain: 'public', viewName: 'delegation', entries: delegationViewEntries(grants), keyMode: 'order-keyed' as const }, { nowMs: () => 500 })
     expect(s.submit(s.owner, [
       ...admitAs(a.publicKeyHex, 'admin', 'acct:a'),
       {

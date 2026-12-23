@@ -1,6 +1,6 @@
 import { readFile } from 'node:fs/promises'
 import { isAbsolute, resolve } from 'node:path'
-import { assertKnownOptions, optionKeys, utf8, compareEntryKeys } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, utf8, compareEntryKeys, setOwn } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   casRef,
@@ -268,8 +268,8 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
       }
     }
 
-    imports[alias] = pkg.ref
-    entriesOut[alias] = {
+    setOwn(imports, alias, pkg.ref)
+    setOwn(entriesOut, alias, {
       alias,
       pkgHash: pkg.hash,
       pkgRef: pkg.ref,
@@ -280,8 +280,8 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
       ...(verifyResult === undefined ? {} : { verifyResult }),
       manifest: pkg.manifest,
       diagnostics: entryDiagnostics,
-    }
-    lockEntries[alias] = {
+    })
+    setOwn(lockEntries, alias, {
       pkgRef: pkg.ref,
       ...(drvRef === undefined ? {} : { drvRef }),
       ...(verifyDrvRef === undefined ? {} : { verifyDrvRef }),
@@ -289,7 +289,7 @@ export async function packReducers(options: PackReducersOptions): Promise<Packed
       runtime: pkg.manifest.runtime,
       builtins: pkg.manifest.builtins,
       dependencies: pkg.manifest.dependencies,
-    }
+    })
 
     // Export the executable package subgraph (manifest + files + dependencies; never bloaty source trees!)
     const sub = await cas.collectSubgraph([pkg.hash], { allowedPartition: partition, maxNodes: 4096, maxBytes: 32 * 1024 * 1024 })
@@ -330,7 +330,7 @@ export async function packNpmTarball(options: PackNpmTarballOptions): Promise<Pa
   })
   const dec = new TextDecoder()
   const files: Record<string, string> = {}
-  for (const e of tarEntries) files[e.path] = dec.decode(e.bytes)
+  for (const e of tarEntries) setOwn(files, e.path, dec.decode(e.bytes))
 
   let pkgJson: { name?: string; version?: string; module?: string; main?: string; exports?: unknown } = {}
   if (files['package.json'] !== undefined) {

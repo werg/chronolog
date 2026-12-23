@@ -458,58 +458,6 @@ describe('log session robustness', () => {
     expect(process.getActiveResourcesInfo().sort()).toEqual(before)
   })
 
-  it('keeps one notice subscription per device across reopens and closes, delivers what queued while it was closed, and ends it only on unsubscribeNotices', async () => {
-    const { host, serviceStore, owner, member, group, key, genesis, session } = await teamLog()
-    const held = async () => {
-      let n = 0
-      for await (const _ of serviceStore.iteratePrefix(`log/${genesis.logId}/sub/`)) n++
-      return n
-    }
-    const device = async (store: MemoryBytesStore) => {
-      const s = await LogSession.open({
-        logId: genesis.logId, identity: owner, host, domains: genesis.domains, programs: [notes],
-        initialBindings: [{ domain: 'team', topic: 'notes', programHash: notes.hash, initialState: [] }], store,
-      })
-      s.setGroupKey(group, 1, key)
-      return s
-    }
-    const subscribe = (s: LogSession) => s.subscribeNotices({ group, selectors: [], layer1Wakeups: true })
-    const phone = new MemoryBytesStore()
-    let open = await device(phone)
-    await open.bootFromHost()
-    const { subscriptionId } = await subscribe(open)
-    await open.close()
-    // Every reopen of the same store subscribes as the same device: replaced, never added; close keeps it
-    for (let i = 0; i < 3; i++) {
-      open = await device(phone)
-      expect((await subscribe(open)).subscriptionId).toBe(subscriptionId)
-      await open.close()
-    }
-    expect(await held()).toBe(1)
-
-    // Written while the device was closed: the reopened device gets it, once
-    const writer = session(member)
-    await writer.bootFromHost()
-    await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'while away' } })
-    await writer.syncWithHost()
-    open = await device(phone)
-    expect((await open.pollAndVerifyNotices()).layer1ReceiptTimes).toHaveLength(1)
-
-    // Another device of the same principal holds its own
-    const laptop = await device(new MemoryBytesStore())
-    expect((await subscribe(laptop)).subscriptionId).not.toBe(subscriptionId)
-    expect(await held()).toBe(2)
-
-    // Only the subscriber ends it; the reopened device ends its own without subscribing again
-    await expect(host.unregisterSubscription(signHostRequest({ action: 'unsubscribe', logId: genesis.logId, body: { subscriptionId }, issuedAtMs: Date.now(), signer: member })))
-      .rejects.toThrow('SUBSCRIPTION_NOT_YOURS')
-    expect(await held()).toBe(2)
-    expect(await open.unsubscribeNotices(group)).toBe(true)
-    expect(await open.unsubscribeNotices(group)).toBe(false)
-    expect(await held()).toBe(1)
-    for (const s of [open, laptop]) await s.close()
-  })
-
   it('folds no write by a principal the log does not let write, even when the sender is hidden', async () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()

@@ -33,9 +33,9 @@ export const DEFAULT_DOMAIN_PRIVACY: DomainPrivacy = Object.freeze({
   disclosure: Object.freeze({ exports: 'none' }),
 })
 
-/** The anchor-quorum binding of a settlement policy (`notaryPolicy`, `committeePolicy` and the default). */
+/** The anchor-quorum binding of a settlement policy (`notaryPolicy`, `committeePolicy` and the default): of a copy, so what its caller does with `policy` later changes no log. */
 export function anchorBinding(policy: SettlementPolicy = DEFAULT_SETTLEMENT): AnchorBinding {
-  return { verifier: 'anchor-quorum', policy }
+  return { verifier: 'anchor-quorum', policy: structuredClone(policy) }
 }
 
 /** The binding of a policy of either kind: a sequence policy's under the verifier of its kind. */
@@ -199,6 +199,7 @@ export function genesisRecordsProblem(genesis: {
   readonly creatorPublicKeyHex: string
   readonly grants: readonly { readonly subject: string }[]
   readonly trustedIssuers: readonly string[]
+  readonly signals: unknown
 }, authorityDomain: string): string | null {
   if (genesis.authorityRules !== STANDARD_AUTHORITY_RULES_REF) return 'AUTHORITY_RULES_UNKNOWN: the genesis starts under the standard rule set'
   const finality = verifierBindingProblem(genesis.authorityFinality)
@@ -228,6 +229,7 @@ export function genesisRecordsProblem(genesis: {
       topics.add(t)
     }
   }
+  if (genesis.signals === authorityDomain || !names.has(genesis.signals as string)) return 'GENESIS_SIGNALS_INVALID: signals name one of the genesis\'s domains'
   const policies = [genesis.authorityFinality as VerifierBinding, ...(genesis.domains as DomainRecord[]).map(r => r.finality)].map(b => b.policy)
   return orderingKeyProblem(policies, key => key === genesis.creatorPublicKeyHex ? 'is the creator’s device'
     : genesis.trustedIssuers.includes(key) ? 'signs guests in'

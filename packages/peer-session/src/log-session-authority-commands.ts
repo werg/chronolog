@@ -1,9 +1,9 @@
-import { signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
+import { briefCut, signCheckpointClaim, signExportedViewCut, type ExportedViewCut } from './log-signatures.js'
 import { defaultTrackRule, type ImportProofBundle } from './release-track.js'
 import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
 import type { SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type DelegationViewChanges, type SourceGenesis, type AuthorityAssertion, admitAs } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, createAuthorityFact, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type SourceGenesis, type AuthorityAssertion, admitAs } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
 import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
@@ -29,7 +29,7 @@ async function settleAuthorityFact(
  * facts over the peer fabric (`ingestPeerFacts`), or open it on a service (`openLog`).
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
-  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'badNoticeThreshold', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
+  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'signals', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
@@ -53,6 +53,7 @@ export function buildLogGenesis(
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
   const finality = options.finality ?? DEFAULT_SETTLEMENT
+  const domains = (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality))
   const body: Omit<DomainLogGenesis, 'logId'> = {
     v: 2,
     nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
@@ -62,8 +63,8 @@ export function buildLogGenesis(
     roles: STANDARD_ROLES_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
     authorityFinality: anchorBinding(finality),
-    domains: (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality)),
-    badNoticeThreshold: options.badNoticeThreshold ?? 2,
+    domains,
+    signals: options.signals ?? (domains.find(d => d.isDefaultDomain) ?? domains[0])?.domain ?? '',
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creatorAccountId !== undefined ? { creatorAccountId: options.creatorAccountId } : {}),
     maxAttestationSkewMs: options.maxAttestationSkewMs ?? 300_000,
@@ -178,7 +179,7 @@ async function rotate(
     readonly removedPrincipalHex?: string
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
   const { next } = params
   const lockboxes = params.newLockboxes.filter(lb => lb.group === next.group && lb.epoch === next.epoch)
   if (lockboxes.length === 0 || lockboxes.length !== params.newLockboxes.length) {
@@ -198,7 +199,7 @@ async function rotate(
   })
   const res = await settleAuthorityFact(service, logId, fact, lockboxes)
   const epochs = await service.getGroupEpochInfo(logId, next.group)
-  return { authorityTimeMs: res.entry.authorTime, minWriteEpoch: epochs.minWriteEpoch, layer1WakeupsEmitted: res.epochWakeups }
+  return { authorityTimeMs: res.entry.authorTime, minWriteEpoch: epochs.minWriteEpoch }
 }
 
 /** Start a group's next epoch with a signed `group_epoch` fact (needs `admit`), storing its lockboxes with it. */
@@ -212,7 +213,7 @@ export async function rotateGroupEpoch(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
   return rotate(service, logId, {
     signer: params.rotator,
     next: params.next,
@@ -223,8 +224,7 @@ export async function rotateGroupEpoch(
 
 /**
  * Remove a device and start the group's next epoch in one signed authority fact, so the removal
- * and the rotation settle together. Writes under earlier epochs stop (`minWriteEpoch`), and
- * subscribers of the group get a Layer-1 `epoch_rotation` wakeup (§9.2).
+ * and the rotation settle together. Writes under earlier epochs stop (`minWriteEpoch`),.
  */
 export async function removeMemberAndRotateGroup(
   service: LogServiceApi,
@@ -236,73 +236,13 @@ export async function removeMemberAndRotateGroup(
     readonly newLockboxes: readonly GroupLockbox[]
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number; readonly layer1WakeupsEmitted: number }> {
+): Promise<{ readonly authorityTimeMs: number; readonly minWriteEpoch: number }> {
   return rotate(service, logId, {
     signer: params.remover,
     next: params.next,
     newLockboxes: params.newLockboxes,
     removedPrincipalHex: params.removedPrincipalHex,
     ...(params.authorTimeMs !== undefined ? { authorTimeMs: params.authorTimeMs } : {}),
-  })
-}
-
-async function badNoticeFact(
-  service: LogServiceApi,
-  logId: string,
-  signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array },
-  authorTimeMs: number | undefined,
-  assertion: AuthorityAssertion & { readonly relation: 'bad_notice' | 'bad_notice_confirm' },
-): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
-  const fact = createAuthorityFact({
-    logId,
-    author: signer,
-    authorTimeMs: await authorTimeOf(service, authorTimeMs),
-    assertions: [assertion],
-  })
-  const res = await service.submitAuthorityFact(logId, fact)
-  if (!res.ok && res.code !== 'DUPLICATE_FACT') throw new Error(`${res.code}: ${res.reason}`)
-  return service.badNoticeStatus(logId, assertion.group, assertion.senderHex)
-}
-
-/** Report a notice that does not match its fact, as a signed `bad_notice` authority fact. */
-export async function reportBadNotice(
-  service: LogServiceApi,
-  logId: string,
-  params: {
-    readonly reporter: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-    readonly group: string
-    readonly senderHex: string
-    readonly factHash: string
-    readonly viewHash: string
-    readonly authorTimeMs?: number
-  },
-): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
-  return badNoticeFact(service, logId, params.reporter, params.authorTimeMs, {
-    relation: 'bad_notice',
-    group: params.group,
-    senderHex: params.senderHex,
-    factHash: params.factHash,
-    viewHash: params.viewHash,
-  })
-}
-
-/** Confirm a reported bad notice after recomputing it, as a signed authority fact. */
-export async function confirmBadNotice(
-  service: LogServiceApi,
-  logId: string,
-  params: {
-    readonly confirmer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }
-    readonly group: string
-    readonly senderHex: string
-    readonly factHash: string
-    readonly authorTimeMs?: number
-  },
-): Promise<{ readonly confirmedCount: number; readonly notifyRevoked: boolean }> {
-  return badNoticeFact(service, logId, params.confirmer, params.authorTimeMs, {
-    relation: 'bad_notice_confirm',
-    group: params.group,
-    senderHex: params.senderHex,
-    factHash: params.factHash,
   })
 }
 
@@ -351,6 +291,11 @@ export async function activateForeignImport(
     /** The source log's genesis (`genesisOf(sourceLogId)`); required to declare the import. */
     readonly sourceGenesis?: DomainLogGenesis
     readonly cut: ExportedViewCut
+    /**
+     * The import as the log holds it (`registers.imports`), null for the entry that declares it. The entry
+     * brings only the signers' steps past it, and names those the log knows by number (`briefCut`).
+     */
+    readonly held: ImportRegister | null
     /** A delegation view's changes since the cut the import holds (`readDelegationImport`); a delegated import needs them. */
     readonly grants?: DelegationViewChanges
     /** Selective Prolly inclusion/range proof bundle (`chronolog-release-view/v1`). */
@@ -358,6 +303,7 @@ export async function activateForeignImport(
     readonly authorTimeMs?: number
   },
 ): Promise<StoredLogEntry> {
+  const signers = importSigners({ imports: new Map(params.held === null ? [] : [[params.alias, params.held]]) }, params, params.sourceGenesis)
   const fact = createAuthorityFact({
     logId: targetLogId,
     author: params.activator,
@@ -369,7 +315,7 @@ export async function activateForeignImport(
         sourceLogId: params.sourceLogId,
         viewName: params.viewName,
         ...(params.sourceGenesis !== undefined ? { sourceGenesis: params.sourceGenesis as unknown as SourceGenesis } : {}),
-        cut: params.cut,
+        cut: signers === undefined ? params.cut : briefCut(params.cut, signers),
         ...(params.grants !== undefined ? { grants: params.grants } : {}),
         ...(params.proofs !== undefined ? { proofs: params.proofs } : {}),
       },

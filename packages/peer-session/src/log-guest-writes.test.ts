@@ -550,8 +550,8 @@ it('runs admitted guests on native VFS, SQL, and proc-tree commands without gran
 
 /**
  * An open page never gains a join step (docs/AUTHORITY_MODEL.md §2.8). A grant on the page itself
- * (the old open role) makes a visitor's first write a member's: it lands at once, joins the page and
- * carries the role's limits. A grant on topics only (the old guest writes) keeps the visitor a guest
+ * makes a visitor's first write a member's: it lands at once, joins the page and
+ * carries the role's limits. A grant on topics only keeps the visitor a guest
  * under the guest limits. The grants decide, never whether the key joined before.
  */
 describe('a visitor\'s first write', () => {
@@ -905,8 +905,8 @@ describe('guest limits in the fold', () => {
     const revised = await op.inspect()
     expect(revised.revisions).toEqual([{ factId: third.opId, code: 'quota' }])
     expect(Number(revised.authorTimestampMs) % WINDOW).toBe(0)
-    // The same command, by the first fact's id (it named none of its own)
-    expect(back.session.knownFact('app', revised.opId)!.commandId).toBe(third.opId)
+    // The same command, by the id programs and events know the first fact's by (it named none of its own)
+    expect(back.session.knownFact('app', revised.opId)!.commandId).toBe(third.operationId)
     expect(await texts(back)).toEqual(['a', 'b', 'c'])
     // Due: it lands once, everywhere
     clock.t = Number(revised.authorTimestampMs) + 10

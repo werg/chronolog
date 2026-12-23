@@ -1,4 +1,4 @@
-import { resolveSettlement, type ResolvedSettlement } from './log-anchors.js'
+import { settlementOf, type ResolvedSettlement } from './log-anchors.js'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import { importedFactOf, type FactTarget, type SignedFact } from '@chronolog/kernel'
 import { AUTHORITY_DOMAIN, AuthorityRegisters, domainFinalityAt, genesisLogId, type AuthorityGenesis } from './datalog-authority.js'
@@ -108,7 +108,6 @@ export function groupEpoch(
   }
 }
 
-/** A log's id: the hash of its whole genesis, so no field can be swapped under the same id. */
 /**
  * A log's creator must hold an ML-DSA-65 key (1952 bytes, hex): the log is post-quantum from its
  * genesis, so a classical or malformed key is refused when the log is built and when a service opens it.
@@ -119,12 +118,14 @@ export function assertCreatorKey(hex: unknown): void {
 
 /**
  * Refuse a genesis of any version but 2 (`GENESIS_INVALID`), as the service does at `openLog` and
- * `beginRestore`: a session never folds an older log's records as if they were v2.
+ * `beginRestore`.
  */
 export function assertGenesisV2(genesis: unknown): void {
   if (genesis === null || typeof genesis !== 'object' || (genesis as { readonly v?: unknown }).v !== 2) {
     throw Object.assign(new Error('GENESIS_INVALID: only a v2 genesis opens a session'), { code: 'GENESIS_INVALID' })
   }
+  const { domains, signals } = genesis as DomainLogGenesis
+  if (!domains.some(d => d.domain === signals)) throw Object.assign(new Error('GENESIS_INVALID: signals name none of its domains'), { code: 'GENESIS_INVALID' })
   assertForkBaseBeforeGenesis(genesis as DomainLogGenesis)
 }
 
@@ -209,7 +210,7 @@ export function genesisRegistersOf(genesis: DomainLogGenesis): AuthorityRegister
  */
 export function finalityOf(registers: Pick<AuthorityRegisters, 'domainFinality'>, domain: string, position = Number.MAX_SAFE_INTEGER): ResolvedSettlement | null {
   const binding = domainFinalityAt(registers, domain, position)
-  return binding === undefined ? null : resolveSettlement(binding.policy)
+  return binding === undefined ? null : settlementOf(binding)
 }
 
 /** What can say a domain's privacy at a position: a session (`LogSession.privacyAt`) or an authority view. */

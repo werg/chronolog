@@ -45,7 +45,8 @@
  * private domain only to holders of its key group). Finality comes from the statements of the
  * domain's signers (docs/FINALITY.md), wherever they travel.
  *
- * Wire: each message is CBOR binary (`encodeKernelCbor`), `{ v: 2, t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
+ * Wire: each message is CBOR binary (`encodeKernelCbor`), `{ t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
+ * It names no version: a link opens only between two devices of one `CHRONOLOG_PROTOCOL` (`log-link.ts`).
  *
  * Key ids (`LinkKeyIds`): a fact's or envelope's author key and a statement's signer key go whole
  * the first time the link carries them, then as the key's 32-byte id (its principal id). Both ends
@@ -69,7 +70,6 @@ import type { ExportedViewCut } from './log-signatures.js'
 import type { ImportProofBundle } from './release-track.js'
 import type { LogCheckpoint, PeerAnchorCursor, TransferredCasNode } from './log-session-types.js'
 
-export const PEER_FACT_PROTOCOL_VERSION = 2
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
 export const PEER_FACT_MAX_MESSAGE_BYTES = 1_048_576
 /** Batch bounds for one `facts` / `envelopes` / `anchors` message. */
@@ -128,48 +128,47 @@ const MAX_HINT_BYTES = 16 * 1024
 const MAX_SEATS = 256
 const MAX_SEAT_CHARS = 128
 export type PeerFactMessage =
-  | { readonly v: 2; readonly t: 'hint'; readonly d: string; readonly intentId: string; readonly commands: OperationHint['commands']; readonly assumes: OperationHint['assumes'] }
+  | { readonly t: 'hint'; readonly d: string; readonly intentId: string; readonly commands: OperationHint['commands']; readonly assumes: OperationHint['assumes'] }
   /** Advertised topic affinity filter (`'*'` for all topics, or the peer's active topic set). */
-  | { readonly v: 2; readonly t: 'interests'; readonly topics: readonly string[] | '*' }
+  | { readonly t: 'interests'; readonly topics: readonly string[] | '*' }
   /** A Negentropy round; `m: null` ends the reconciliation (the sender found nothing more to compare). */
-  | { readonly v: 2; readonly t: 'neg'; readonly d: string; readonly s: ItemSet; readonly m: NegentropyMessage | null; readonly round: number }
-  | { readonly v: 2; readonly t: 'want'; readonly d: string; readonly s: ItemSet; readonly ids: readonly string[] }
-  | { readonly v: 2; readonly t: 'facts'; readonly d: string; readonly facts: readonly SignedFact[]; readonly results?: readonly ResultNode[] }
-  | { readonly v: 2; readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
-  | { readonly v: 2; readonly t: 'anchors'; readonly d: string; readonly statements: readonly AnchorStatement[] }
+  | { readonly t: 'neg'; readonly d: string; readonly s: ItemSet; readonly m: NegentropyMessage | null; readonly round: number }
+  | { readonly t: 'want'; readonly d: string; readonly s: ItemSet; readonly ids: readonly string[] }
+  | { readonly t: 'facts'; readonly d: string; readonly facts: readonly SignedFact[]; readonly results?: readonly ResultNode[] }
+  | { readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
+  | { readonly t: 'anchors'; readonly d: string; readonly statements: readonly AnchorStatement[] }
   /** How far the sender's certificates of `d` reach (docs/SOVEREIGN_DOMAINS.md §3): it wants those after. */
-  | { readonly v: 2; readonly t: 'sequence'; readonly d: string; readonly height: number; readonly head: string }
+  | { readonly t: 'sequence'; readonly d: string; readonly height: number; readonly head: string }
   /** Certificates of `d`, by height; `more`: the sender holds others, for the asker to ask again. */
-  | { readonly v: 2; readonly t: 'certificates'; readonly d: string; readonly certificates: readonly PackedCertificate[]; readonly more: boolean }
+  | { readonly t: 'certificates'; readonly d: string; readonly certificates: readonly PackedCertificate[]; readonly more: boolean }
   /** The domains whose committee frames the sender takes, all of them each time. Unsigned: a frame proves its member itself, and says nothing a reader of the domain may not know. */
-  | { readonly v: 2; readonly t: 'seats'; readonly domains: readonly string[] }
+  | { readonly t: 'seats'; readonly domains: readonly string[] }
   /** A frame of `d`'s committee driver, opaque here. */
-  | { readonly v: 2; readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
-  | { readonly v: 2; readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
+  | { readonly t: 'committee'; readonly d: string; readonly frame: Uint8Array }
+  | { readonly t: 'presence'; readonly frames: readonly Uint8Array[] }
   /** Ask for public content nodes by hash. */
-  | { readonly v: 2; readonly t: 'node-want'; readonly hashes: readonly string[] }
+  | { readonly t: 'node-want'; readonly hashes: readonly string[] }
   /** Content nodes asked for, as their stored encodings. */
-  | { readonly v: 2; readonly t: 'nodes'; readonly nodes: readonly { readonly hash: string; readonly bytes: Uint8Array }[] }
+  | { readonly t: 'nodes'; readonly nodes: readonly { readonly hash: string; readonly bytes: Uint8Array }[] }
   /** Asked-for nodes the peer does not give (it holds none, or its budget is spent). */
-  | { readonly v: 2; readonly t: 'node-none'; readonly hashes: readonly string[] }
+  | { readonly t: 'node-none'; readonly hashes: readonly string[] }
   /** Ask for the program body `ref` names. */
-  | { readonly v: 2; readonly t: 'body-want'; readonly ref: string }
+  | { readonly t: 'body-want'; readonly ref: string }
   /** `bytes` of body `ref` from offset `at`, of `total` bytes in all. */
-  | { readonly v: 2; readonly t: 'body'; readonly ref: string; readonly at: number; readonly total: number; readonly bytes: Uint8Array }
+  | { readonly t: 'body'; readonly ref: string; readonly at: number; readonly total: number; readonly bytes: Uint8Array }
   /** The peer has no body `ref` to give (it holds none, the registry names none, or its budget is spent). */
-  | { readonly v: 2; readonly t: 'body-none'; readonly ref: string }
+  | { readonly t: 'body-none'; readonly ref: string }
   /** Group keys sealed to the receiving member (opened and checked against the log there). */
-  | { readonly v: 2; readonly t: 'lockboxes'; readonly lockboxes: readonly GroupLockbox[] }
+  | { readonly t: 'lockboxes'; readonly lockboxes: readonly GroupLockbox[] }
   /** Ask for the checkpoint the peer offers of domain `d`. */
-  | { readonly v: 2; readonly t: 'ckpt-want'; readonly d: string }
+  | { readonly t: 'ckpt-want'; readonly d: string }
   /** The checkpoint of `d`: its claim and bundle location, then `count` content nodes in `ckpt-nodes` messages. */
-  | { readonly v: 2; readonly t: 'ckpt'; readonly d: string; readonly cp: LogCheckpoint; readonly count: number }
-  | { readonly v: 2; readonly t: 'ckpt-nodes'; readonly d: string; readonly nodes: readonly CheckpointNodeSlice[] }
+  | { readonly t: 'ckpt'; readonly d: string; readonly cp: LogCheckpoint; readonly count: number }
+  | { readonly t: 'ckpt-nodes'; readonly d: string; readonly nodes: readonly CheckpointNodeSlice[] }
   /** The peer offers no checkpoint of `d` (none held, the domain is not one the asker may read, or the budget is spent). */
-  | { readonly v: 2; readonly t: 'ckpt-none'; readonly d: string }
+  | { readonly t: 'ckpt-none'; readonly d: string }
   /** Gossip a verified cross-log exported view cut + optional Prolly proof bundle over the page's peer mesh (§5.5). */
   | {
-      readonly v: 2
       readonly t: 'import-cut'
       readonly alias: string
       readonly sourceLogId: string
@@ -194,7 +193,7 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
   if (bytes.byteLength > PEER_FACT_MAX_MESSAGE_BYTES) fail('PEER_FACT_MESSAGE_TOO_LARGE')
   let value: unknown
   try { value = decodeKernelCbor(bytes, { maxBytes: PEER_FACT_MAX_MESSAGE_BYTES, maxBlobBytes: PEER_FACT_MAX_MESSAGE_BYTES }) } catch { fail('PEER_FACT_MESSAGE_MALFORMED') }
-  if (!isRecord(value) || value.v !== PEER_FACT_PROTOCOL_VERSION || typeof value.t !== 'string') fail('PEER_FACT_MESSAGE_MALFORMED')
+  if (!isRecord(value) || typeof value.t !== 'string') fail('PEER_FACT_MESSAGE_MALFORMED')
   const domain = (): string => {
     if (typeof value.d !== 'string' || value.d.length === 0 || value.d.length > MAX_DOMAIN_CHARS) fail('PEER_FACT_DOMAIN_INVALID')
     return value.d
@@ -208,41 +207,41 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
     case 'neg': {
       const d = domain()
       if ((value.s !== 'f' && value.s !== 'a') || !(value.m === null || isRecord(value.m)) || !Number.isSafeInteger(value.round) || (value.round as number) < 0) fail('PEER_FACT_NEG_INVALID')
-      return { v: 2, t: 'neg', d, s: value.s, m: value.m as unknown as NegentropyMessage | null, round: value.round as number }
+      return { t: 'neg', d, s: value.s, m: value.m as unknown as NegentropyMessage | null, round: value.round as number }
     }
     case 'want': {
       const d = domain()
       if (value.s !== 'f' && value.s !== 'a') fail('PEER_FACT_WANT_INVALID')
       const ids = list('ids', MAX_WANT_IDS)
       if (!ids.every(id => typeof id === 'string' && FACT_ID.test(id))) fail('PEER_FACT_WANT_INVALID')
-      return { v: 2, t: 'want', d, s: value.s, ids: ids as string[] }
+      return { t: 'want', d, s: value.s, ids: ids as string[] }
     }
     case 'anchors': {
       const d = domain()
       const statements = list('statements', BATCH_ITEMS)
       if (!statements.every(isRecord)) fail('PEER_FACT_ANCHOR_INVALID')
-      return { v: 2, t: 'anchors', d, statements: statements as unknown as AnchorStatement[] }
+      return { t: 'anchors', d, statements: statements as unknown as AnchorStatement[] }
     }
     case 'sequence': {
       const d = domain()
       if (!Number.isSafeInteger(value.height) || (value.height as number) < 0 || typeof value.head !== 'string' || !FACT_ID.test(value.head)) fail('PEER_FACT_SEQUENCE_INVALID')
-      return { v: 2, t: 'sequence', d, height: value.height as number, head: value.head }
+      return { t: 'sequence', d, height: value.height as number, head: value.head }
     }
     case 'certificates': {
       const d = domain()
       const certificates = list('certificates', BATCH_ITEMS)
       if (!certificates.every(isRecord) || typeof value.more !== 'boolean') fail('PEER_FACT_SEQUENCE_INVALID')
-      return { v: 2, t: 'certificates', d, certificates: certificates as unknown as PackedCertificate[], more: value.more }
+      return { t: 'certificates', d, certificates: certificates as unknown as PackedCertificate[], more: value.more }
     }
     case 'committee': {
       const d = domain()
       if (!(value.frame instanceof Uint8Array)) fail('PEER_FACT_SEQUENCE_INVALID')
-      return { v: 2, t: 'committee', d, frame: value.frame }
+      return { t: 'committee', d, frame: value.frame }
     }
     case 'seats': {
       const domains = list('domains', MAX_SEATS)
       if (!domains.every(d => typeof d === 'string' && d.length > 0 && d.length <= MAX_SEAT_CHARS)) fail('PEER_FACT_SEQUENCE_INVALID')
-      return { v: 2, t: 'seats', domains: domains as string[] }
+      return { t: 'seats', domains: domains as string[] }
     }
     case 'hint': {
       const d = domain()
@@ -251,13 +250,13 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       if (bytes.length > MAX_HINT_BYTES || typeof value.intentId !== 'string' || !NODE_HASH.test(value.intentId) ||
         !commands.length || !commands.every(c => isRecord(c) && typeof c.topic === 'string' && typeof c.command === 'string') ||
         !assumes.every(a => isRecord(a) && typeof a.topic === 'string' && (a.lastOpId === null || (typeof a.lastOpId === 'string' && NODE_HASH.test(a.lastOpId))))) fail('PEER_HINT_INVALID')
-      return { v: 2, t: 'hint', d, intentId: value.intentId, commands: commands as OperationHint['commands'], assumes: assumes as OperationHint['assumes'] }
+      return { t: 'hint', d, intentId: value.intentId, commands: commands as OperationHint['commands'], assumes: assumes as OperationHint['assumes'] }
     }
     case 'interests': {
-      if (value.topics === '*') return { v: 2, t: 'interests', topics: '*' }
+      if (value.topics === '*') return { t: 'interests', topics: '*' }
       const topics = list('topics', MAX_INTEREST_TOPICS)
       if (!topics.every(t => typeof t === 'string' && t.length > 0 && t.length <= MAX_INTEREST_TOPIC_CHARS)) fail('PEER_FACT_INTERESTS_INVALID')
-      return { v: 2, t: 'interests', topics: topics as string[] }
+      return { t: 'interests', topics: topics as string[] }
     }
     case 'facts': {
       const d = domain()
@@ -269,55 +268,55 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
         if (!isRecord(n) || typeof n.hash !== 'string' || !NODE_HASH.test(n.hash) ||
           !(n.bytes instanceof Uint8Array) || (left -= n.bytes.length) < 0) fail('PEER_FACT_NODE_INVALID')
       }
-      return { v: 2, t: 'facts', d, facts: facts as unknown as SignedFact[], ...(results.length ? { results: results as ResultNode[] } : {}) }
+      return { t: 'facts', d, facts: facts as unknown as SignedFact[], ...(results.length ? { results: results as ResultNode[] } : {}) }
     }
     case 'envelopes': {
       const d = domain()
       const envelopes = list('envelopes', BATCH_ITEMS)
       if (!envelopes.every(isRecord)) fail('PEER_FACT_ENVELOPE_INVALID')
-      return { v: 2, t: 'envelopes', d, envelopes: envelopes as unknown as EncryptedFactEnvelope[] }
+      return { t: 'envelopes', d, envelopes: envelopes as unknown as EncryptedFactEnvelope[] }
     }
     case 'presence': {
       const frames = list('frames', MAX_PRESENCE_FRAMES)
       if (!frames.every(f => f instanceof Uint8Array)) fail('PEER_FACT_PRESENCE_INVALID')
-      return { v: 2, t: 'presence', frames }
+      return { t: 'presence', frames }
     }
     case 'node-want':
     case 'node-none': {
       const hashes = list('hashes', PEER_NODE_WANT_HASHES)
       if (hashes.length === 0 || !hashes.every(h => typeof h === 'string' && NODE_HASH.test(h))) fail('PEER_FACT_NODE_INVALID')
-      return { v: 2, t: value.t, hashes: hashes as string[] }
+      return { t: value.t, hashes: hashes as string[] }
     }
     case 'nodes': {
       const nodes = list('nodes', PEER_NODE_WANT_HASHES)
       if (nodes.length === 0 || !nodes.every(n => isRecord(n) && typeof n.hash === 'string' && NODE_HASH.test(n.hash) &&
           n.bytes instanceof Uint8Array && n.bytes.byteLength > 0 && n.bytes.byteLength <= PEER_NODE_MAX_BYTES)) fail('PEER_FACT_NODE_INVALID')
-      return { v: 2, t: 'nodes', nodes: nodes as unknown as { hash: string; bytes: Uint8Array }[] }
+      return { t: 'nodes', nodes: nodes as unknown as { hash: string; bytes: Uint8Array }[] }
     }
     case 'body-want':
     case 'body-none':
       if (typeof value.ref !== 'string' || !BODY_REF.test(value.ref)) fail('PEER_FACT_BODY_INVALID')
-      return { v: 2, t: value.t, ref: value.ref }
+      return { t: value.t, ref: value.ref }
     case 'body': {
       const { ref, at, total, bytes } = value
       if (typeof ref !== 'string' || !BODY_REF.test(ref) || !(bytes instanceof Uint8Array) || !Number.isSafeInteger(at) || !Number.isSafeInteger(total)) fail('PEER_FACT_BODY_INVALID')
       const a = at as number, n = total as number
       if (n < 1 || n > PEER_BODY_MAX_BYTES || bytes.byteLength < 1 || bytes.byteLength > PEER_BODY_CHUNK_BYTES || a < 0 || a + bytes.byteLength > n) fail('PEER_FACT_BODY_INVALID')
-      return { v: 2, t: 'body', ref, at: a, total: n, bytes }
+      return { t: 'body', ref, at: a, total: n, bytes }
     }
     case 'lockboxes': {
       const lockboxes = list('lockboxes', BATCH_ITEMS)
       if (!lockboxes.every(lb => isRecord(lb) && lb.encapsulatedKey instanceof Uint8Array && lb.ciphertext instanceof Uint8Array)) fail('PEER_FACT_LOCKBOX_INVALID')
-      return { v: 2, t: 'lockboxes', lockboxes: lockboxes as unknown as GroupLockbox[] }
+      return { t: 'lockboxes', lockboxes: lockboxes as unknown as GroupLockbox[] }
     }
     case 'ckpt-want':
     case 'ckpt-none':
-      return { v: 2, t: value.t, d: domain() }
+      return { t: value.t, d: domain() }
     case 'ckpt': {
       const d = domain()
       const { cp, count } = value
       if (!Number.isSafeInteger(count) || (count as number) < 1 || (count as number) > MAX_CHECKPOINT_NODES || !isLogCheckpoint(cp)) fail('PEER_FACT_CHECKPOINT_INVALID')
-      return { v: 2, t: 'ckpt', d, cp, count: count as number }
+      return { t: 'ckpt', d, cp, count: count as number }
     }
     case 'ckpt-nodes': {
       const d = domain()
@@ -327,7 +326,7 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
         const at = n.at as number, total = n.total as number
         if (total < 1 || total > PEER_CHECKPOINT_MAX_BYTES || n.bytes.byteLength < 1 || at < 0 || at + n.bytes.byteLength > total) fail('PEER_FACT_CHECKPOINT_INVALID')
       }
-      return { v: 2, t: 'ckpt-nodes', d, nodes: nodes as unknown as CheckpointNodeSlice[] }
+      return { t: 'ckpt-nodes', d, nodes: nodes as unknown as CheckpointNodeSlice[] }
     }
     case 'import-cut': {
       const { alias, sourceLogId, viewName, cut, proofs } = value
@@ -339,7 +338,6 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
         || (proofs !== undefined && !isRecord(proofs))
       ) fail('PEER_FACT_IMPORT_CUT_INVALID')
       return {
-        v: 2,
         t: 'import-cut',
         alias,
         sourceLogId,
@@ -630,7 +628,7 @@ export class PeerFactLink {
       options.signal?.addEventListener('abort', giveUp, { once: true })
       alive()
       this.#checkpoints.set(domain, request)
-      this.#send({ v: 2, t: 'ckpt-want', d: domain })
+      this.#send({ t: 'ckpt-want', d: domain })
     })
   }
 
@@ -672,7 +670,7 @@ export class PeerFactLink {
       // An answer the peer still owes to an earlier ask serves this one
       if (owed === undefined) {
         this.#bodies.set(ref, request)
-        this.#send({ v: 2, t: 'body-want', ref })
+        this.#send({ t: 'body-want', ref })
       }
     })
   }
@@ -714,7 +712,7 @@ export class PeerFactLink {
     this.#nodeAsks.add(request)
     if (fresh.length > 0) {
       for (const h of fresh) this.#owedNodes.add(h)
-      this.#send({ v: 2, t: 'node-want', hashes: fresh })
+      this.#send({ t: 'node-want', hashes: fresh })
     }
     return true
   }
@@ -748,7 +746,7 @@ export class PeerFactLink {
       const encoded = loaded[i] ?? null
       if (encoded === null || encoded.byteLength > PEER_NODE_MAX_BYTES || encoded.byteLength > this.#remainingBudget()) { none.push(hash); continue }
       if (bytes + encoded.byteLength > PEER_FACT_MAX_MESSAGE_BYTES / 2 && batch.length > 0) {
-        this.#send({ v: 2, t: 'nodes', nodes: batch })
+        this.#send({ t: 'nodes', nodes: batch })
         batch = []
         bytes = 0
       }
@@ -758,8 +756,8 @@ export class PeerFactLink {
       batch.push({ hash, bytes: encoded })
       bytes += encoded.byteLength
     }
-    if (batch.length > 0) this.#send({ v: 2, t: 'nodes', nodes: batch })
-    if (none.length > 0) this.#send({ v: 2, t: 'node-none', hashes: none })
+    if (batch.length > 0) this.#send({ t: 'nodes', nodes: batch })
+    if (none.length > 0) this.#send({ t: 'node-none', hashes: none })
   }
 
   /** Nodes or refusals for asks of this device: anything not asked for, or not hashing to its name, is a violation. */
@@ -812,13 +810,13 @@ export class PeerFactLink {
   start(): void {
     const detachBody = this.#o.session.attachBodyPeer(this)
     const sendInterests = (): void => {
-      this.#send({ v: 2, t: 'interests', topics: this.#o.session.interests.wireTopics() })
+      this.#send({ t: 'interests', topics: this.#o.session.interests.wireTopics() })
     }
     const detachInterests = this.#o.session.interests.onChange(sendInterests)
     const detachHint = this.#o.session.onOperationHint(({ source, domain, intentId, commands, assumes }) => {
       if (source !== 'author' || !this.#accepts(domain) || domainLabel(this.#o.session.peerDomain(domain)) !== 'public') return
       if (!peerInterestsMatch(this.#peerInterests, commands.map(c => c.topic))) return
-      this.#send({ v: 2, t: 'hint', d: domain, intentId, commands, assumes })
+      this.#send({ t: 'hint', d: domain, intentId, commands, assumes })
     })
     const detachCommittee = this.#o.session.attachCommitteeLink(this)
     const detach = () => { detachBody(); detachHint(); detachInterests(); detachCommittee() }
@@ -847,7 +845,7 @@ export class PeerFactLink {
     if (this.#asked.get(domain) === reach) return
     this.#asked.set(domain, reach)
     this.#owed.delete(domain)
-    this.#send({ v: 2, t: 'sequence', d: domain, height, head })
+    this.#send({ t: 'sequence', d: domain, height, head })
   }
 
   /** Send the peer a page of the certificates it lacks, once it said how far its own reach. */
@@ -864,20 +862,20 @@ export class PeerFactLink {
       page.push(certificate)
       bytes += size
     }
-    if (page.length > 0) this.#send({ v: 2, t: 'certificates', d: domain, certificates: page.map(packCertificate), more: page.length < lacks.length })
+    if (page.length > 0) this.#send({ t: 'certificates', d: domain, certificates: page.map(packCertificate), more: page.length < lacks.length })
   }
 
   /** The domains whose committee frames the peer takes, as it last said. */
   #peerSeats: ReadonlySet<string> = new Set()
 
   sendSeats(domains: readonly string[]): void {
-    if (!this.#closed) this.#send({ v: 2, t: 'seats', domains: domains.slice(0, MAX_SEATS) })
+    if (!this.#closed) this.#send({ t: 'seats', domains: domains.slice(0, MAX_SEATS) })
   }
 
   /** Send the peer a frame of `domain`'s committee, if it takes them. */
   sendCommitteeFrame(domain: string, frame: Uint8Array): void {
     if (this.#closed || !this.#accepts(domain) || !this.#peerSeats.has(domain)) return
-    this.#send({ v: 2, t: 'committee', d: domain, frame })
+    this.#send({ t: 'committee', d: domain, frame })
   }
 
   /** Start reconciling `domain` (the initiator calls it on open; either side may call it again). */
@@ -886,7 +884,7 @@ export class PeerFactLink {
     for (const set of ['f', 'a'] as const) {
       const rec = new NegentropyReconciler(this.#items(domain, set))
       this.#reconcilers.set(`${set}:${domain}`, rec)
-      this.#send({ v: 2, t: 'neg', d: domain, s: set, m: rec.initiate(), round: 0 })
+      this.#send({ t: 'neg', d: domain, s: set, m: rec.initiate(), round: 0 })
     }
     this.#asked.delete(domain)
     this.#askCertificates(domain)
@@ -1002,7 +1000,7 @@ export class PeerFactLink {
   /** Hand the peer group keys sealed to it (the caller picks those whose recipient is the peer). */
   sendLockboxes(lockboxes: readonly GroupLockbox[]): void {
     if (this.#closed) return
-    for (const batch of batches(lockboxes)) this.#send({ v: 2, t: 'lockboxes', lockboxes: batch })
+    for (const batch of batches(lockboxes)) this.#send({ t: 'lockboxes', lockboxes: batch })
   }
 
   /** Reconcile every domain both sides read again (this device just gained a group's key). */
@@ -1013,7 +1011,7 @@ export class PeerFactLink {
 
   /** Send signed presence frames (on open: the current set). */
   sendPresence(frames: readonly Uint8Array[]): void {
-    for (let at = 0; at < frames.length; at += MAX_PRESENCE_FRAMES) this.#send({ v: 2, t: 'presence', frames: frames.slice(at, at + MAX_PRESENCE_FRAMES) })
+    for (let at = 0; at < frames.length; at += MAX_PRESENCE_FRAMES) this.#send({ t: 'presence', frames: frames.slice(at, at + MAX_PRESENCE_FRAMES) })
   }
 
   /** Whether a reconciliation, ingest or send is outstanding. */
@@ -1051,7 +1049,7 @@ export class PeerFactLink {
     } catch {
       // A large signed fact may fit the lane only without the optional result.
       if (wire.t !== 'facts' || !wire.results) return
-      try { bytes = encodePeerFactMessage({ v: 2, t: 'facts', d: wire.d, facts: wire.facts }) } catch { return }
+      try { bytes = encodePeerFactMessage({ t: 'facts', d: wire.d, facts: wire.facts }) } catch { return }
     }
     this.#keys.commit(carried)
     this.#sendTail = this.#track(this.#sendTail.then(async () => {
@@ -1069,22 +1067,22 @@ export class PeerFactLink {
         const statements = session.peerAnchors(domain, ids).filter(s => s.signer !== this.#o.peerKey)
         for (const id of ids) this.#peerHas.add(`a:${id}`)
         this.#statementsSent += statements.length
-        for (const batch of batches(statements)) this.#send({ v: 2, t: 'anchors', d: domain, statements: batch })
+        for (const batch of batches(statements)) this.#send({ t: 'anchors', d: domain, statements: batch })
         return
       }
-      const { facts: rawFacts, envelopes } = await session.peerFacts(domain, ids)
+      const { facts: rawFacts, envelopes, keptBack } = await session.peerFacts(domain, ids)
       // On unsolicited live push, never echo a peer's own signed fact back to it (e.g. learned via
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own facts.
       const facts = skipOwnAuthor && this.#o.peerKey !== undefined ? rawFacts.filter(f => bytesToHex(f.author) !== this.#o.peerKey) : rawFacts
-      for (const id of ids) this.#peerHas.add(`f:${id}`)
+      for (const id of ids) if (keptBack?.has(id) !== true) this.#peerHas.add(`f:${id}`)
       this.#factsSent += facts.length + envelopes.length
       for (const batch of batches(facts)) {
         const budget = this.#remainingBudget()
         const results = domain === AUTHORITY_DOMAIN ? [] : session.peerResults(batch, budget, this.#peerHasNodes)
         for (const node of results) this.#notePeerNode(node.hash)
-        this.#send({ v: 2, t: 'facts', d: domain, facts: batch, ...(results.length ? { results } : {}) })
+        this.#send({ t: 'facts', d: domain, facts: batch, ...(results.length ? { results } : {}) })
       }
-      for (const batch of batches(envelopes)) this.#send({ v: 2, t: 'envelopes', d: domain, envelopes: batch })
+      for (const batch of batches(envelopes)) this.#send({ t: 'envelopes', d: domain, envelopes: batch })
     })())
   }
 
@@ -1219,14 +1217,14 @@ export class PeerFactLink {
         try { result = rec.reconcile(message.m) } catch { fail('PEER_FACT_NEG_INVALID') }
         if (result.haveIds.length > 0) await this.#sendItems(message.d, message.s, result.haveIds)
         for (let at = 0; at < result.needIds.length; at += MAX_WANT_IDS) {
-          this.#send({ v: 2, t: 'want', d: message.d, s: message.s, ids: result.needIds.slice(at, at + MAX_WANT_IDS) })
+          this.#send({ t: 'want', d: message.d, s: message.s, ids: result.needIds.slice(at, at + MAX_WANT_IDS) })
         }
         if (result.nextMessage === null || message.round + 1 >= MAX_ROUNDS) {
           // Done (or out of rounds: the next link open continues): tell the peer, which holds its side open
           this.#reconcilers.delete(key)
-          this.#send({ v: 2, t: 'neg', d: message.d, s: message.s, m: null, round: message.round + 1 })
+          this.#send({ t: 'neg', d: message.d, s: message.s, m: null, round: message.round + 1 })
         } else {
-          this.#send({ v: 2, t: 'neg', d: message.d, s: message.s, m: result.nextMessage, round: message.round + 1 })
+          this.#send({ t: 'neg', d: message.d, s: message.s, m: result.nextMessage, round: message.round + 1 })
         }
         return
       }
@@ -1320,20 +1318,20 @@ export class PeerFactLink {
     readonly proofs?: ImportProofBundle
   }): void {
     if (this.#closed) return
-    this.#send({ v: 2, t: 'import-cut', ...payload })
+    this.#send({ t: 'import-cut', ...payload })
   }
 
   /** Serve body `ref` if the log's registry names it, this device holds it, and the budget allows. */
   async #serveBody(ref: string): Promise<void> {
     const bytes = await this.#o.session.peerProgramBody(ref)
     if (bytes === null || bytes.byteLength > PEER_BODY_MAX_BYTES || bytes.byteLength > this.#remainingBudget()) {
-      this.#send({ v: 2, t: 'body-none', ref })
+      this.#send({ t: 'body-none', ref })
       return
     }
     this.#budgetUsed += bytes.byteLength
     this.#bodyBytesSent += bytes.byteLength
     for (let at = 0; at < bytes.byteLength; at += PEER_BODY_CHUNK_BYTES) {
-      this.#send({ v: 2, t: 'body', ref, at, total: bytes.byteLength, bytes: bytes.subarray(at, at + PEER_BODY_CHUNK_BYTES) })
+      this.#send({ t: 'body', ref, at, total: bytes.byteLength, bytes: bytes.subarray(at, at + PEER_BODY_CHUNK_BYTES) })
     }
   }
 
@@ -1349,16 +1347,16 @@ export class PeerFactLink {
     }
     const bytes = offered?.nodes.reduce((n, node) => n + node.encoded.byteLength, 0) ?? 0
     if (offered === null || offered.nodes.length === 0 || offered.nodes.length > MAX_CHECKPOINT_NODES || this.#checkpointBudgetUsed + bytes > PEER_CHECKPOINT_BUDGET_BYTES) {
-      this.#send({ v: 2, t: 'ckpt-none', d: domain })
+      this.#send({ t: 'ckpt-none', d: domain })
       return
     }
     this.#checkpointBudgetUsed += bytes
     this.#checkpointBytesSent += bytes
-    this.#send({ v: 2, t: 'ckpt', d: domain, cp: offered.checkpoint, count: offered.nodes.length })
+    this.#send({ t: 'ckpt', d: domain, cp: offered.checkpoint, count: offered.nodes.length })
     let batch: CheckpointNodeSlice[] = []
     let batchBytes = 0
     const flush = () => {
-      if (batch.length > 0) this.#send({ v: 2, t: 'ckpt-nodes', d: domain, nodes: batch })
+      if (batch.length > 0) this.#send({ t: 'ckpt-nodes', d: domain, nodes: batch })
       batch = []
       batchBytes = 0
     }

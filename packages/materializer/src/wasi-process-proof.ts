@@ -3,7 +3,7 @@ import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatByt
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
-  casRef, computeCasHash, parseCasRef, putBlobDag, readMerklePageGraph,
+  casRef, parseCasRef, putBlobDag, readMerklePageGraph,
   type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
@@ -734,11 +734,6 @@ export async function verifyWasiProcessReceipt(
   assertKnownOptions(options, VERIFY_WASI_PROCESS_RECEIPT_OPTIONS, 'verifyWasiProcessReceipt')
   const verifier = await wasiProcessReceiptVerifier(options)
   verifier.verify(input, { ...(options.fuel === undefined ? {} : { fuel: options.fuel }), maxMemoryBytes: WASI_PROCESS_VERIFIER_MEMORY })
-}
-
-/** The pinned verifier's content reference (one CAS node, as page observations name theirs). */
-export function wasiProcessVerifierRef(wasm: Uint8Array): string {
-  return casRef(computeCasHash(wasm, []))
 }
 
 export interface WasiProcessProofOptions {
