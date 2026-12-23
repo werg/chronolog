@@ -53,6 +53,7 @@ export interface CheckExports {
   digest(tree: number): void
   release(tree: number): void
   nodes(): number
+  seated(size: number): number
 }
 
 /** What `get` calls the kinds from 3 on. */
@@ -127,15 +128,27 @@ export class TreeModule<E extends CheckExports = CheckExports> {
   }
 
   /** What the state with this root has at `path`, which must come from whoever asks, not from whoever answers. */
-  check(root: Uint8Array, path: Path, proof: Uint8Array): Answer {
-    const tree = this.open(root, proof, pathLimits(path))
+  check(root: Uint8Array, path: Path, proof: Uint8Array): Answer { return this.checkAll(root, [path], proof)[0]! }
+
+  /** The same for several paths in one proof. */
+  checkAll(root: Uint8Array, paths: readonly Path[], proof: Uint8Array): readonly Answer[] {
+    const limits = paths.map(pathLimits)
+    const tree = this.open(root, proof, { maxBytes: limits.reduce((n, l) => n + l.maxBytes, 0), maxNodes: limits.reduce((n, l) => n + l.maxNodes, 0) })
     try {
-      const answer = this.get(tree, path)
-      if (answer.found === 'missing') throw new WitnessError('it does not show this path')
-      return answer
+      return paths.map(path => {
+        const answer = this.get(tree, path)
+        if (answer.found === 'missing') throw new WitnessError('it does not show this path')
+        return answer
+      })
     } finally {
       this.release(tree)
     }
+  }
+
+  /** Whether the seat with this record has the device (its key's id) and the cohort until `until` (minutes), as `slots` shows. */
+  seated(record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array): boolean {
+    if (record.length !== 64 || device.length !== 32) throw new Error('SEAT_RECORD: a record has 64 bytes, and a key id 32')
+    return this.call(new Bytes().put(record).put(device).u32(cohort).u32(until).put(slots), (e, size) => e.seated(size)) === 1
   }
 }
 

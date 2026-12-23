@@ -450,7 +450,7 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry; readonly authorityRoot: string; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
+  | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 

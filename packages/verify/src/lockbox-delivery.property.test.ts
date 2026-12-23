@@ -154,7 +154,7 @@ describe('concurrent key delivery (Layer 3)', () => {
           const leaving = [...admitted].find(m => !removed.has(m))
           if (batch.rotate && leaving !== undefined) {
             await a.sync()
-            await a.removeMember(members[leaving]!.publicKeyHex)
+            await a.removeDevice(members[leaving]!.publicKeyHex)
             removed.add(leaving)
           }
         }

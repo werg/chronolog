@@ -158,7 +158,7 @@ export async function admitPrincipal(
     /** The admitter's author time; defaults to the service clock. */
     readonly authorTimeMs?: number
   },
-): Promise<{ readonly authorityTimeMs: number; readonly authorityRoot: string }> {
+): Promise<{ readonly authorityTimeMs: number }> {
   const fact = createAuthorityFact({
     logId,
     author: params.admitter,
@@ -166,7 +166,7 @@ export async function admitPrincipal(
     assertions: admitAs(params.principalHex, params.role, params.accountId, params.also),
   })
   const res = await settleAuthorityFact(service, logId, fact, params.lockboxes)
-  return { authorityTimeMs: res.entry.authorTime, authorityRoot: res.authorityRoot }
+  return { authorityTimeMs: res.entry.authorTime }
 }
 
 async function rotate(
@@ -226,7 +226,7 @@ export async function rotateGroupEpoch(
  * Remove a device and start the group's next epoch in one signed authority fact, so the removal
  * and the rotation settle together. Writes under earlier epochs stop (`minWriteEpoch`),.
  */
-export async function removeMemberAndRotateGroup(
+export async function removeDeviceAndRotateGroup(
   service: LogServiceApi,
   logId: string,
   params: {

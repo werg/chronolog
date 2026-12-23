@@ -51,7 +51,7 @@ describe('the device that made the page', () => {
     expect([p.phone.isMember(), p.ben.can('admin')]).toEqual([true, true])
     expect(await p.does(p.ben, p.remove)).toBe('AUTHORITY_UNAUTHORIZED')
     expect(await p.does(p.ben, { relation: 'ban', subject: p.laptop.publicKeyHex, banned: true })).not.toBe('done')
-    await p.phone.removeMember(p.laptop.publicKeyHex)
+    await p.phone.removeDevice(p.laptop.publicKeyHex)
     expect([await p.isIn(p.phone), await p.isIn(p.ben), p.phone.can('admin')]).toEqual([false, false, true])
     await p.a.sync()
     // It neither writes, nor lets itself in, nor signs in again; and nobody else brings it back
@@ -68,11 +68,11 @@ describe('the device that made the page', () => {
 
   it('having removed the phone first, goes once the phone signed in again', async () => {
     const p = await page()
-    await p.a.removeMember(p.phone.publicKeyHex)
+    await p.a.removeDevice(p.phone.publicKeyHex)
     await p.phone.sync()
     expect(await p.does(p.phone, p.remove)).not.toBe('done')
     const again = await p.signIn(ADA)
-    await again.removeMember(p.laptop.publicKeyHex)
+    await again.removeDevice(p.laptop.publicKeyHex)
     expect([await p.isIn(again), again.can('admin')]).toEqual([false, true])
     await p.close(again)
   }, 180_000)
@@ -87,7 +87,7 @@ describe('the device that made the page', () => {
     expect((await p.phone.enrollKeyring(nobodys, { scope: 'recovery', role: 'owner' })).accountId).toBe(null)
     for (const k of [code, bens, nobodys]) { const app = await p.open(k); expect(await p.does(app, p.remove)).toBe('AUTHORITY_UNAUTHORIZED'); await app.close() }
     const h = await p.open(home)
-    await h.removeMember(p.laptop.publicKeyHex)
+    await h.removeDevice(p.laptop.publicKeyHex)
     expect(await p.isIn(p.phone)).toBe(false)
     await p.close(h)
   }, 180_000)
@@ -120,7 +120,7 @@ describe('the device that made the page', () => {
     // Not with the removal in one fact either
     expect(await p.does(p.phone, p.remove, change)).toBe('AUTHORITY_UNAUTHORIZED')
     expect(await p.isIn(p.phone)).toBe(true)
-    await p.phone.removeMember(p.laptop.publicKeyHex)
+    await p.phone.removeDevice(p.laptop.publicKeyHex)
     await p.ben.sync()
     expect(await p.does(p.ben, change)).toBe('AUTHORITY_UNAUTHORIZED')
     expect(await p.does(p.ben, { relation: 'grant', ...grant, untilMs: Date.now() + 60_000 })).toBe('AUTHORITY_UNAUTHORIZED')
@@ -131,7 +131,7 @@ describe('the device that made the page', () => {
   it('gone, neither opens nor drops a restore of the page', async () => {
     const p = await page()
     const logId = p.genesis.logId
-    await p.phone.removeMember(p.laptop.publicKeyHex)
+    await p.phone.removeDevice(p.laptop.publicKeyHex)
     const authority = await p.host.pullAfter(logId, AUTHORITY_DOMAIN, '')
     const other = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const request = (step: 'begin' | 'records' | 'complete' | 'abort', by: LogPrincipalIdentity) => signHostRequest({ action: 'restore_log', logId, body: { step }, issuedAtMs: Date.now(), signer: by })
@@ -172,13 +172,13 @@ describe('a list other pages follow', () => {
     expect(await codeOf(tablet.publishDelegationView(list([ADA, 'admin']), { viewName }))).toBe('VIEW_SIGNER_REQUIRED')
     expect(await codeOf(tablet.updateViewSigners(viewName))).toBe('VIEW_SIGNER_REQUIRED')
     await phone.updateViewSigners(viewName, { without: tablet.publicKeyHex })
-    await phone.removeMember(tablet.publicKeyHex)
+    await phone.removeDevice(tablet.publicKeyHex)
     await tablet.close()
     for (const app of [laptop, phone]) expect(await app.updateViewSigners(viewName)).toEqual({ changed: false, signers: both })
     expect(await h.follow()).toEqual([ADA, BEN])
     // The phone signs the set without the laptop, removes it, and goes on alone
     expect(await phone.updateViewSigners(viewName, { without: laptop.publicKeyHex })).toEqual({ changed: true, signers: [phone.publicKeyHex] })
-    await phone.removeMember(laptop.publicKeyHex)
+    await phone.removeDevice(laptop.publicKeyHex)
     expect(await phone.updateViewSigners(viewName)).toEqual({ changed: false, signers: [phone.publicKeyHex] })
     await phone.publishDelegationView(list([ADA, 'admin']), { viewName })
     expect(await h.follow()).toEqual([ADA])
@@ -202,7 +202,7 @@ describe('a list other pages follow', () => {
     const done = await Promise.all([laptop, phone, ben].map(app => app.updateViewSigners(viewName)))
     expect(done.map(d => d.signers)).toEqual([now, now, now])
     // Also while one publishes
-    await tablet.removeMember(ben.publicKeyHex)
+    await tablet.removeDevice(ben.publicKeyHex)
     await Promise.all([laptop.updateViewSigners(viewName), phone.publishDelegationView(list([ADA, 'admin']), { viewName }), tablet.updateViewSigners(viewName)])
     const rest = now.filter(k => k !== ben.publicKeyHex)
     expect(await tablet.updateViewSigners(viewName)).toEqual({ changed: false, signers: rest })
@@ -247,7 +247,7 @@ describe('a list other pages follow', () => {
     // Not removed after all: the next call takes it in again
     expect(await tablet.updateViewSigners(viewName)).toEqual({ changed: true, signers: [l, p, t].sort() })
     // Removed without the call: the next one leaves it out
-    await phone.removeMember(l)
+    await phone.removeDevice(l)
     expect(await tablet.updateViewSigners(viewName)).toEqual({ changed: true, signers: [p, t].sort() })
     expect(await h.follow()).toEqual([ADA, BEN])
     expect(h.signers()?.signers).toEqual([p, t].sort())
@@ -270,7 +270,7 @@ describe('a list other pages follow', () => {
       }
       return submit(...args)
     }
-    await phone.removeMember(l, { views: [viewName] })
+    await phone.removeDevice(l, { views: [viewName] })
     expect([between, h.home.genesis.creatorPublicKeyHex]).toEqual([[l, p, t].sort(), l])
     expect((await h.home.host.readExportedView(h.home.genesis.logId, viewName, { limit: 1 })).quorumState!.signers).toEqual([p, t].sort())
     expect(await h.follow()).toEqual([ADA])
@@ -281,7 +281,7 @@ describe('a list other pages follow', () => {
     }
     // A device that is no signer removes nobody by this call
     const late = await h.home.signIn(ADA)
-    expect(await codeOf(late.removeMember(p, { views: [viewName] }))).toBe('VIEW_SIGNER_REQUIRED')
+    expect(await codeOf(late.removeDevice(p, { views: [viewName] }))).toBe('VIEW_SIGNER_REQUIRED')
     expect(late.members().map(m => m.principalHex)).toContain(p)
     await tablet.close(); await late.close(); await h.close()
   }, 180_000)
@@ -299,7 +299,7 @@ describe('a list other pages follow', () => {
     for (const k of others) expect(signers).not.toContain(k.publicKeyHex)
     const fresh = await h.home.signIn(ADA)
     expect(await fresh.approveJoinWith(code)).toEqual({ applied: true })
-    for (const app of [laptop, h.home.phone]) await fresh.removeMember(app.publicKeyHex)
+    for (const app of [laptop, h.home.phone]) await fresh.removeDevice(app.publicKeyHex)
     expect(await codeOf(fresh.publishDelegationView(list([ADA, 'admin']), { viewName }))).toBe('VIEW_SIGNER_REQUIRED')
     expect(await fresh.updateViewSigners(viewName, { signer: code })).toMatchObject({ changed: true })
     await fresh.publishDelegationView(list([ADA, 'admin']), { viewName })

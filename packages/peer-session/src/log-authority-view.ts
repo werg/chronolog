@@ -232,9 +232,9 @@ export class LogAuthorityView {
     let { registers, evaluation, latestTimeMs } = timeline
     const fold = this.#fold
     const snapshots = new Map(timeline.snapshots)
-    for (const { fact, t } of rows) {
+    for (const { fact, id, t } of rows) {
       latestTimeMs = Math.max(latestTimeMs, t)
-      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold)
+      const result = applyAuthorityFact(rules, registers, evaluation, fact, t, true, fold, id)
       if (result.ok) {
         registers = result.registers
         if (fold === undefined) evaluation = result.evaluation

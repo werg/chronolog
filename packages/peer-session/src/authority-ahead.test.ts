@@ -106,7 +106,7 @@ async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
     const member = await p.open(p.writer)
     for (let i = 0; i < 3; i++, writes++) await member.write('counter', 'inc', { i })
     await p.settle(app, member)
-    if (change === 'removed') await app.removeMember(p.writer.publicKeyHex)
+    if (change === 'removed') await app.removeDevice(p.writer.publicKeyHex)
   }
   await p.settle(app)
   const bundle = (await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!

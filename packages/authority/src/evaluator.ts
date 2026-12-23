@@ -16,10 +16,13 @@ import {
   NEVER,
   PAGE,
   SIGNED_IN,
+  UNNAMED,
   accountSubject,
+  directGrant,
+  isOwnCohort,
+  isSomebody,
   isUnboundedSubject,
   keyringSubject,
-  orgSubject,
   subjectKind,
   targetKind,
   targetName,
@@ -53,11 +56,18 @@ export interface AuthorityFacts {
   keyringScopeOf(device: string): string | undefined
   /** The device subjects that are keyrings for `scope`. */
   keyringsOf(scope: string): readonly string[]
-  /** `[org subject, until]` of the organization groups a device's join attestation named. */
-  attestedGroupsOf(device: string): readonly Until[]
+  /** `[org subject, until]` of the organization groups an account's latest join attestation named. */
+  attestedGroupsOf(accountId: string): readonly Until[]
   /** `[member, until]` of a group's direct members. */
   membersOf(group: string): readonly Until[]
-  isRevoked(device: string): boolean
+  /** `[group, until]` of the groups a member is in directly. */
+  memberOf(member: string): readonly Until[]
+  /** `[cohort, until]` of the cohorts somebody is in by grants of their own or a list's (`isOwnCohort`). */
+  directOf(who: string): readonly Until[]
+  /** `[who, until]` of those in such a cohort. */
+  inDirect(cohort: string): readonly Until[]
+  /** Whether a device, or an account (`acct:<id>`) with all its devices, was removed. */
+  isRevoked(subject: string): boolean
   isBanned(subject: string): boolean
   /** The domain a topic is in (undefined: the page holds it directly). */
   domainOfTopic(topic: string): string | undefined
@@ -67,8 +77,8 @@ export interface AuthorityFacts {
   roleCaps(role: string): readonly string[] | undefined
   /** Whether a domain's content is encrypted to a key group (`DomainPrivacy.content` `{group}`). */
   isPrivateDomain(domain: string): boolean
-  /** The grants of `subject` on `target` (`[role, until]`), for `explain`. */
-  grantsOf?(subject: string, target: string): readonly Until[]
+  /** The grants of `subject` (a set of people) on `target` (`[role, until]`), for `explain`. */
+  grantsOf(subject: string, target: string): readonly Until[]
   /** `agent` when the account's issuer marks it an agent. */
   accountKind?(accountId: string): 'person' | 'agent'
 }
@@ -84,33 +94,67 @@ export function resetAuthorityCounters(): void {
 const live = (at: number) => ([, until]: Until): boolean => at <= until
 
 /**
- * Everything `principal` acts as at `at`: itself, its account, the organization groups its join
- * named, `@signed-in` once it acts for an account, `keyring:<scope>` when it is a keyring,
- * `@anyone`, and every group any of those is in (closed over nesting). A revoked device, or a banned device or account, acts as nothing.
+ * Whom `subject` acts as: a device its account, where it has one, and nobody beside it, so all
+ * devices of a person hold the same. Null for a device or account that was removed or banned.
  */
+export function actsAs(state: Pick<AuthorityFacts, 'accountOf' | 'isRevoked' | 'isBanned'>, subject: string): string | null {
+  const kind = subjectKind(subject)
+  if (kind !== 'device' && kind !== 'account') return kind === null ? null : subject
+  if (state.isRevoked(subject) || state.isBanned(subject)) return null
+  const account = kind === 'device' ? state.accountOf(subject) : undefined
+  return account === undefined ? subject : actsAs(state, accountSubject(account))
+}
+
+/**
+ * The cohorts `subject` is in, with their ends: itself, and what it is in directly, its own grants
+ * among them (`directCohort`). Rights are held by cohorts, never by somebody as such; what else a
+ * cohort leads to (the groups it is in itself) is the cohort's, not its members' (`cohortUntil`). So a
+ * member's own part never changes when groups are put into groups, or a role or a cut changes.
+ */
+export function cohortsOf(state: AuthorityFacts, subject: string): readonly Until[] {
+  const who = actsAs(state, subject)
+  if (who === null) return []
+  const kind = subjectKind(who)
+  const out: Until[] = [[who, NEVER]]
+  if (kind === 'account') out.push([SIGNED_IN, NEVER], ...state.attestedGroupsOf(who.slice(5)))
+  if (who === SIGNED_IN || (kind === 'account' && !isNamed(state, who))) out.push([UNNAMED, NEVER])
+  // A keyring acts for no account, only as the page's keyrings of its scope
+  const scope = kind === 'device' ? state.keyringScopeOf(who) : undefined
+  if (scope !== undefined) out.push([keyringSubject(scope), NEVER])
+  out.push(...state.directOf(who), ...state.memberOf(who))
+  if (kind !== 'group' && who !== ANYONE) out.push([ANYONE, NEVER])
+  return out
+}
+
+/**
+ * Whether the page names `account`: a grant on the page itself, or a list's, gives it a role. Then it
+ * has that one there and not also what any account has there (`UNNAMED`). It goes by the grant, also past
+ * its end: whoever was let in until Friday is no visitor from Saturday on, and no clock changes who is in
+ * which cohort.
+ */
+function isNamed(state: AuthorityFacts, account: string): boolean {
+  return state.directOf(account).some(([cohort]) => {
+    const direct = directGrant(cohort)
+    return direct !== null ? direct.target === PAGE : state.grantsOf(cohort, PAGE).length > 0
+  })
+}
+
+/** Whose grants on `target` count for `subject`: its own, but those to `@signed-in` on the page for `UNNAMED`. */
+const granteeOn = (subject: string, target: string): string | null =>
+  (subject === UNNAMED ? (target === PAGE ? SIGNED_IN : null) : subject === SIGNED_IN && target === PAGE ? null : subject)
+
+/** `[subject, until]` of all that a cohort leads to: itself, and the groups it is in, however deep. */
+function reach(state: DerivedAuthority, cohort: string): readonly Until[] {
+  // Somebody is in groups directly only (`cohortsOf`), and their own cohorts are in none
+  return isSomebody(cohort) || isOwnCohort(cohort) ? [[cohort, NEVER]] : [[cohort, NEVER], ...state.groupsOf(cohort)]
+}
+
+/** Everything `principal` acts as at `at`: its cohorts (`cohortsOf`) and all they lead to. */
 export function subjectsOf(state: AuthorityState, principal: string, at: number): readonly string[] {
-  const kind = subjectKind(principal)
-  if (kind === null) return []
-  const base = [principal]
-  if (kind === 'device') {
-    if (state.isRevoked(principal) || state.isBanned(principal)) return []
-    const account = state.accountOf(principal)
-    if (account !== undefined) {
-      const acct = accountSubject(account)
-      if (state.isBanned(acct)) return []
-      base.push(acct, SIGNED_IN)
-      for (const [org] of state.attestedGroupsOf(principal).filter(live(at))) base.push(org)
-    }
-    // A keyring acts for no account, only as the page's keyrings of its scope
-    const scope = state.keyringScopeOf(principal)
-    if (scope !== undefined) base.push(keyringSubject(scope))
-  } else if (kind === 'account') {
-    if (state.isBanned(principal)) return []
-    base.push(SIGNED_IN)
-  }
-  if (kind !== 'group' && principal !== ANYONE) base.push(ANYONE)
-  const out = new Set(base)
-  for (const s of base) for (const [g] of state.groupsOf(s).filter(live(at))) out.add(g)
+  const out = new Set<string>()
+  const cohorts = cohortsOf(state, principal).filter(live(at))
+  for (const [c] of cohorts) out.add(c)
+  for (const [c] of cohorts) for (const [s] of reach(state, c).filter(live(at))) out.add(s)
   return [...out]
 }
 
@@ -146,19 +190,30 @@ function ancestry(state: AuthorityFacts, target: string): readonly (readonly [st
 /** Whether a capability from above a cut is limited there: non-read ones always, `read` below a read-limiting cut. */
 const limited = (cap: string, aboveCut: boolean, aboveReadCut: boolean): boolean => (cap === 'read' ? aboveReadCut : aboveCut)
 
-function holdsOn(state: AuthorityState, subjects: readonly string[], cap: string, target: string, at: number): string | null {
-  for (const s of subjects) {
-    authorityCounters.lookups += 1
-    if (state.subjectCap(s, cap, target).some(u => at <= u)) return s
-  }
-  return null
+/** The end of what nobody holds: before every time. */
+export const NOT_HELD = -1
+const latest = (untils: readonly number[]): number => untils.reduce((a, b) => Math.max(a, b), NOT_HELD)
+
+/**
+ * Until when `subject`, a cohort or what it leads to, holds `cap` on one target of an ancestry, or `NOT_HELD`.
+ * What was granted above a cut counts below it only if the same group, or the same grant to somebody,
+ * also governs the page.
+ */
+function heldAt(state: AuthorityState, subject: string, cap: string, [target, aboveCut, aboveReadCut]: readonly [string, boolean, boolean]): number {
+  const grantee = isSomebody(subject) ? null : granteeOn(subject, target)
+  if (grantee === null) return NOT_HELD
+  authorityCounters.lookups += 1
+  const until = latest(state.subjectCap(grantee, cap, target))
+  if (until === NOT_HELD || !limited(cap, aboveCut, aboveReadCut)) return until
+  authorityCounters.lookups += 1
+  return Math.min(until, heldAt(state, subject, 'govern', [PAGE, false, false]))
 }
 
 /**
- * Whether `principal` holds `cap` on `target` at authority time `at`: some subject it acts as holds
- * it on the target or an ancestor. Below an inheritance cut, grants above it give non-read
- * capabilities only to principals holding `govern` on the page; below a cut on a key group or in a
- * private domain, `read` too.
+ * Whether `principal` holds `cap` on `target` at authority time `at`: some subject it acts as was
+ * granted it on the target or an ancestor. Below an inheritance cut, grants above it give non-read
+ * capabilities only where the same subject also holds `govern` on the page; below a cut on a key
+ * group or in a private domain, `read` too.
  */
 export function can(state: AuthorityState, principal: string, cap: string, target: string, at: number): boolean {
   return explainPath(state, principal, cap, target, at) !== null
@@ -168,16 +223,24 @@ function explainPath(state: AuthorityState, principal: string, cap: string, targ
   if (targetKind(target) === null) return null
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return null
-  let governs: boolean | undefined
-  for (const [t, aboveCut, aboveReadCut] of ancestry(state, target)) {
-    if (limited(cap, aboveCut, aboveReadCut)) {
-      governs ??= holdsOn(state, subjects, 'govern', PAGE, at) !== null
-      if (!governs) continue
-    }
-    const s = holdsOn(state, subjects, cap, t, at)
-    if (s !== null) return { subject: s, target: t }
+  for (const step of ancestry(state, target)) {
+    const subject = subjects.find(s => heldAt(state, s, cap, step) >= at)
+    if (subject !== undefined) return { subject, target: step[0] }
   }
   return null
+}
+
+/**
+ * Until when whoever is in `cohort` holds every one of `caps` on `target` through it (`NEVER`: no
+ * end), or `NOT_HELD`. The rule is `can`'s: a principal holds `cap` on `target` at `at` exactly when one of
+ * its cohorts (`cohortsOf`) and this both last until then.
+ */
+export function cohortUntil(state: AuthorityState, cohort: string, caps: readonly string[], target: string): number {
+  if (targetKind(target) === null || caps.length === 0) return NOT_HELD
+  const steps = ancestry(state, target)
+  const ways = reach(state, cohort)
+  return caps.reduce((until, cap) => Math.min(until, latest(ways.flatMap(([s, end]) =>
+    steps.map(step => Math.min(end, heldAt(state, s, cap, step)))))), NEVER)
 }
 
 /** Every capability `principal` holds on `target` at `at`, sorted. Bounded: for the UI, Unix groups and snapshots. */
@@ -186,15 +249,17 @@ export function capsOf(state: AuthorityState, principal: string, target: string,
   const subjects = subjectsOf(state, principal, at)
   if (subjects.length === 0) return []
   const caps = new Set<string>()
-  let governs: boolean | undefined
-  for (const [t, aboveCut, aboveReadCut] of ancestry(state, target)) {
-    if (aboveCut) governs ??= holdsOn(state, subjects, 'govern', PAGE, at) !== null
-    for (const s of subjects) {
+  const steps = ancestry(state, target)
+  for (const s of subjects) {
+    if (isSomebody(s)) continue
+    // Above a cut only what the same subject governs the page with counts (`heldAt`)
+    const governs = steps.at(-1)![1] && heldAt(state, s, 'govern', [PAGE, false, false]) >= at
+    for (const [t, aboveCut, aboveReadCut] of steps) {
+      const grantee = granteeOn(s, t)
+      if (grantee === null) continue
       authorityCounters.lookups += 1
-      for (const [cap, until] of state.subjectCapsOn(s, t)) {
-        if (at > until) continue
-        if (limited(cap, aboveCut, aboveReadCut) && governs !== true) continue
-        caps.add(cap)
+      for (const [cap, until] of state.subjectCapsOn(grantee, t)) {
+        if (at <= until && (governs || !limited(cap, aboveCut, aboveReadCut))) caps.add(cap)
       }
     }
   }
@@ -202,7 +267,7 @@ export function capsOf(state: AuthorityState, principal: string, target: string,
 }
 
 export interface Explanation {
-  /** The subject the principal acts as that holds the capability (itself, its account, a group, ...). */
+  /** The subject the capability was granted to: the principal itself, its account, a group, ... */
   readonly subject: string
   /** The target the capability is held on (the asked target or an ancestor). */
   readonly target: string
@@ -217,9 +282,18 @@ export interface Explanation {
 export function explain(state: AuthorityState, principal: string, cap: string, target: string, at: number): Explanation | null {
   const path = explainPath(state, principal, cap, target, at)
   if (path === null) return null
-  const grants = (state.grantsOf?.(path.subject, path.target) ?? [])
+  if (isOwnCohort(path.subject)) {
+    const who = actsAs(state, principal)!
+    const own = latest(state.directOf(who).filter(([c]) => c === path.subject).map(([, end]) => end))
+    const direct = directGrant(path.subject)
+    const grants = direct !== null ? [[direct.role, own] as const]
+      : state.grantsOf(path.subject, path.target).map(([role, until]) => [role, Math.min(own, until)] as const)
+    return { subject: who, target: path.target, grants }
+  }
+  const subject = granteeOn(path.subject, path.target)!
+  const grants = state.grantsOf(subject, path.target)
     .filter(([role, until]) => at <= until && (state.roleCaps(role)?.includes(cap) ?? false))
-  return { ...path, grants }
+  return { subject, target: path.target, grants }
 }
 
 export interface PrincipalInfo {
@@ -261,6 +335,7 @@ export function holders(state: AuthorityState, cap: string, target: string, at: 
     else if (kind === 'account') for (const d of state.devicesOf(subject.slice(5))) candidates.add(d)
     else if (kind === 'keyring') for (const d of state.keyringsOf(subject.slice(8))) candidates.add(d)
     else if (kind === 'group' && depth <= 8) for (const [m, until] of state.membersOf(subject)) { if (at <= until) expand(m, depth + 1) }
+    else if (isOwnCohort(subject)) for (const [m, until] of state.inDirect(subject)) { if (at <= until) expand(m, depth) }
     else if (subject !== '' && isUnboundedSubject(subject)) unbounded.add(subject)
   }
   for (const [t] of ancestry(state, target)) {
@@ -344,8 +419,8 @@ export function undominated(state: AuthorityState, author: string, subject: stri
   const held = new Map<string, Set<string>>()
   for (const s of subjectsOf(state, subject, at)) {
     authorityCounters.lookups += 1
-    for (const [cap, target, until] of state.subjectCapsOf(s)) {
-      if (at > until) continue
+    for (const [cap, target, until] of state.subjectCapsOf(s === UNNAMED ? SIGNED_IN : s)) {
+      if (at > until || granteeOn(s, target) === null) continue
       let caps = held.get(target)
       if (caps === undefined) held.set(target, (caps = new Set()))
       caps.add(cap)
@@ -369,10 +444,11 @@ export function governable(state: AuthorityState): boolean {
   const alive = (subject: string, depth: number): boolean => {
     const kind = subjectKind(subject)
     if (kind === 'device') return !state.isRevoked(subject) && !state.isBanned(subject)
-    if (kind === 'account') return !state.isBanned(subject)
+    if (kind === 'account') return !state.isRevoked(subject) && !state.isBanned(subject)
     // Only an admitter adds keyrings: a scope none is left in governs nothing
     if (kind === 'keyring') return state.keyringsOf(subject.slice(8)).some(d => !state.isRevoked(d) && !state.isBanned(d))
     if (kind === 'group') return depth < MAX_GROUP_DEPTH && state.membersOf(subject).some(([m, until]) => until === NEVER && alive(m, depth + 1))
+    if (isOwnCohort(subject)) return state.inDirect(subject).some(([who, until]) => until === NEVER && alive(who, depth))
     return kind !== null && isUnboundedSubject(subject)
   }
   return state.holdersOf('govern', PAGE).some(([s, until]) => until === NEVER && alive(s, 0))
@@ -409,15 +485,15 @@ export function derivedFromResult(result: Pick<ReferenceResult, 'lookup'>): Deri
 
 /** The runtime's base relations for a rule set (`AUTHORITY_INPUTS`), as plain data. */
 export interface AuthorityInputData {
+  /** Grants to groups and other sets of people. Those to somebody count through their cohort, in `direct`. */
   readonly grants: Iterable<readonly [subject: string, role: string, target: string, until: number]>
+  /** Every direct cohort the page has (`directCohort`), whoever is in it. */
+  readonly direct?: Iterable<string>
   readonly roles: Iterable<{ readonly name: string; readonly caps: readonly string[] }>
+  /** Memberships; only those of groups and other sets reach the rule set. */
   readonly groupMembers: Iterable<readonly [group: string, member: string, until: number]>
-  readonly actsAs?: Iterable<readonly [device: string, account: string]>
-  readonly revoked?: Iterable<string>
-  readonly banned?: Iterable<string>
   readonly targetParents?: Iterable<readonly [target: string, parent: string]>
   readonly cuts?: Iterable<string>
-  readonly attestedGroups?: Iterable<readonly [device: string, org: string, until: number]>
 }
 
 /** The base facts a rule set reading `inputs` is evaluated over (only the relations it declares are built). */
@@ -426,14 +502,11 @@ export function authorityInputFacts(data: AuthorityInputData, inputs: ReadonlySe
   const put = <T>(name: string, rows: Iterable<T> | undefined, row: (r: T) => DatalogTuple): void => {
     if (inputs.has(name)) facts[name] = [...(rows ?? [])].map(row)
   }
-  put('grant', data.grants, ([s, r, t, u]) => [sv(s), sv(r), sv(t), vInt(u)])
+  const direct = [...(data.direct ?? [])].map(c => [c, directGrant(c)!] as const)
+  put('grant', [...data.grants, ...direct.map(([c, g]) => [c, g.role, g.target, NEVER] as const)], ([s, r, t, u]) => [sv(s), sv(r), sv(t), vInt(u)])
   if (inputs.has('role_cap')) facts['role_cap'] = [...data.roles].flatMap(r => r.caps.map(c => [sv(r.name), sv(c)]))
-  put('group_member', data.groupMembers, ([g, m, u]) => [sv(g), sv(m), vInt(u)])
-  put('acts_as', data.actsAs, ([d, a]) => [sv(d), sv(accountSubject(a))])
-  put('revoked', data.revoked, d => [sv(d)])
-  put('banned', data.banned, s => [sv(s)])
+  put('group_member', [...data.groupMembers].filter(([, m]) => !isSomebody(m)), ([g, m, u]) => [sv(g), sv(m), vInt(u)])
   put('target_parent', data.targetParents, ([t, p]) => [sv(t), sv(p)])
   put('target_cut', data.cuts, t => [sv(t)])
-  put('attested_group', data.attestedGroups, ([d, g, u]) => [sv(d), sv(orgSubject(g)), vInt(u)])
   return facts
 }

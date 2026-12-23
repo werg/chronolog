@@ -125,7 +125,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
           } else if (step.kind === 'rotate') {
             const m = createLogIdentity({ signingSeed: new Uint8Array(32).fill(100 + filler), wrapSeed: new Uint8Array(64).fill(150 + filler++) })
             await a.admitMember({ principalHex: m.publicKeyHex, role: 'reader', wrapKeyHex: bytesToHex(m.wrapPublicKey) })
-            await a.removeMember(m.publicKeyHex)
+            await a.removeDevice(m.publicKeyHex)
           } else {
             const wasMember = isMember()
             const lacking = !hasWrapKey() || (await boxes()).size < epochs()

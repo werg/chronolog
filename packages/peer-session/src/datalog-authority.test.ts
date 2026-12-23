@@ -299,7 +299,7 @@ describe('authority as signed facts', () => {
     ])).toMatchObject({ ok: true })
     expect(s.submit(s.owner, [
       ...admitAs(mod.publicKeyHex, 'mod'), ...admitAs(host.publicKeyHex, 'host'),
-      // The account holds nothing itself: each device of it holds its own role
+      // What its devices are given is the account's, and each of them has it
       ...admitAs(co.publicKeyHex, 'owner', 'acct:co'), ...admitAs(laptop.publicKeyHex, 'reader', 'acct:co'),
       ...admitAs(guest.publicKeyHex, 'writer', 'acct:guest'), ...admitAs(old.publicKeyHex, 'owner', 'acct:guest'),
     ])).toMatchObject({ ok: true })
@@ -309,8 +309,10 @@ describe('authority as signed facts', () => {
       expect(s.submit(who, ban('acct:guest', true))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     }
     expect([s.can(co, 'govern'), s.can(guest, 'write')]).toEqual([true, true])
-    // A removed device counts for nothing: what is left of the account is a writer. `admit` is enough, as `moderate` is
+    // Removing a device takes no role from the account. Once it is a writer only, `admit` is enough, as `moderate` is
     expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: old.publicKeyHex }]).ok).toBe(true)
+    expect(s.submit(host, ban('acct:guest', true))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.owner, [{ relation: 'revoke_grant', subject: 'acct:acct:guest', role: 'owner', target: PAGE }])).toMatchObject({ ok: true })
     for (const who of [mod, host]) {
       expect(s.submit(who, ban('acct:guest', true)).ok).toBe(true)
       expect(s.can(guest, 'write')).toBe(false)
@@ -1790,7 +1792,7 @@ describe('keyrings', () => {
     expect(s.role(keyring)).toBe('reader')
     expect(s.can(keyring, 'write')).toBe(false)
     // The scope survives a restore from register rows
-    expect(registersFromRows(registerRowChanges(null, regs).map(row => ({ row }))).keyringScopes.get(keyring.publicKeyHex)).toBe('recovery')
+    expect(registersFromRows(registerRowChanges(null, regs)).keyringScopes.get(keyring.publicKeyHex)).toBe('recovery')
     // Removing it drops its scope, and re-admitting it may give another
     expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: keyring.publicKeyHex }]).ok).toBe(true)
     expect(s.regs().keyringScopes.has(keyring.publicKeyHex)).toBe(false)
@@ -2372,11 +2374,15 @@ describe('evaluation work', () => {
         regs.devices.set(subject, hex)
         regs.grants.set(grantKey(subject, 'writer', PAGE), { subject, role: 'writer', target: PAGE })
       }
-      const current = evaluationOf(genesis, regs)
-      const fact = createAuthorityFact({ logId, author: owner, authorTimeMs: 1_000, assertions: admitAs(newcomer.publicKeyHex, 'writer') })
+      const admitted = (regs: AuthorityRegisters, hex: string, at: number) =>
+        applyAuthorityFact(genesis, regs, evaluationOf(genesis, regs), createAuthorityFact({ logId, author: owner, authorTimeMs: at, assertions: admitAs(hex, 'writer') }), at)
+      // The registers were filled by hand: the first fact finds the writers' cohort new
+      const first = admitted(regs, createLogIdentity().publicKeyHex, 999)
+      if (!first.ok) throw new Error(`${first.code}: ${first.reason}`)
+      evaluationOf(genesis, first.registers)
       resetAuthorityEvaluationCounters()
       resetAuthorityCounters()
-      const res = applyAuthorityFact(genesis, regs, current, fact, 1_000)
+      const res = admitted(first.registers, newcomer.publicKeyHex, 1_000)
       if (!res.ok) throw new Error(`${res.code}: ${res.reason}`)
       expect(capable(genesis, res.registers, newcomer.publicKeyHex, 'write')).toBe(true)
       return {
@@ -2387,13 +2393,12 @@ describe('evaluation work', () => {
       }
     }
     const [small, large] = [measure(1_000), measure(10_000)]
-    // One evaluation per fact; its derivation work (the incremental step's fuel) and the checks'
-    // lookups are the same for both pages: O(changed), measured once and pinned
-    expect(small).toMatchObject({ evaluations: 1, lookups: 11, fuel: 480 })
-    expect(large).toMatchObject({ evaluations: 1, lookups: 11, fuel: 480 })
-    // The base facts handed to the engine are the whole input (the n grants, the creator's and the
-    // newcomer's, and the standard roles' 23 capabilities), diffed in O(input) probes before the step
-    expect([small.baseTuples, large.baseTuples]).toEqual([1_025, 10_025])
+    // One more writer is one more member of a cohort: nothing is derived anew, and the checks'
+    // lookups are the same for both pages, measured once and pinned
+    expect(small).toMatchObject({ evaluations: 1, lookups: 6, fuel: 0 })
+    expect(large).toMatchObject({ evaluations: 1, lookups: 6, fuel: 0 })
+    // The engine gets the page's cohorts, roles and groups and none of its members: the owners' and the writers' grants and the standard roles' 23 capabilities
+    expect([small.baseTuples, large.baseTuples]).toEqual([25, 25])
   })
 
   it('replayAuthority folds mixed admissions, grants, revocations, binds, and rejected ungovernable facts identically to step-by-step applyAuthorityFact in O(A) base tuples', () => {

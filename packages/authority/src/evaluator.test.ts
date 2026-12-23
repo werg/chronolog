@@ -1,12 +1,12 @@
 import { describe, expect, it } from 'vitest'
 import { evaluateProgram, STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'
 import {
-  ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES, STANDARD_ROLES_REF,
-  capabilityProblem, roleDominates, roleProblem, subjectKind, targetKind, type RoleDefinition,
+  ANYONE, NEVER, PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES, STANDARD_ROLES_REF, UNNAMED,
+  capabilityProblem, directCohort, directGrant, isSomebody, roleDominates, roleProblem, subjectKind, targetKind, type RoleDefinition,
 } from './model.js'
 import { AuthorityRulesError, analyzeAuthorityRules, authorityRuleSet } from './rules.js'
 import {
-  authorityCounters, authorityInputFacts, can, capsOf, checkGrant, derivedFromResult, explain, governable, holders,
+  NOT_HELD, actsAs, authorityCounters, authorityInputFacts, can, capsOf, cohortUntil, cohortsOf, checkGrant, derivedFromResult, explain, governable, holders,
   principal, resetAuthorityCounters, subjectsOf, undominated, type AuthorityState, type Until,
 } from './evaluator.js'
 
@@ -17,6 +17,7 @@ interface Page {
   members?: [string, string, number?][]
   accounts?: [string, string][]
   keyrings?: [string, string][]
+  /** `[account id, org group, until]` */
   orgs?: [string, string, number?][]
   revoked?: string[]
   banned?: string[]
@@ -34,13 +35,13 @@ function stateOf(page: Page): AuthorityState {
   const set = page.rules === undefined ? authorityRuleSet(STANDARD_AUTHORITY_RULES_REF, STANDARD_AUTHORITY_RULES) : analyzeAuthorityRules('custom', page.rules)
   const grants = (page.grants ?? []).map(([s, r, t, u]) => [s, r, t, u ?? NEVER] as const)
   const groupMembers = (page.members ?? []).map(([g, m, u]) => [g, m, u ?? NEVER] as const)
+  const direct = grants.filter(g => isSomebody(g[0])).map(([s, r, t, u]) => [s, directCohort(r, t), u] as const)
   const result = evaluateProgram(set.analyzed, {
     facts: authorityInputFacts({
-      grants,
+      grants: grants.filter(g => !isSomebody(g[0])),
+      direct: new Set(direct.map(d => d[1])),
       roles,
       groupMembers,
-      actsAs: page.accounts ?? [],
-      revoked: page.revoked ?? [],
       cuts: page.cuts ?? [],
     }, set.inputs),
   })
@@ -52,8 +53,11 @@ function stateOf(page: Page): AuthorityState {
     devicesOf: a => [...accounts].filter(([, acct]) => acct === a).map(([d]) => d).sort(),
     keyringScopeOf: d => page.keyrings?.find(([k]) => k === d)?.[1],
     keyringsOf: scope => (page.keyrings ?? []).filter(([, s]) => s === scope).map(([d]) => d).sort(),
-    attestedGroupsOf: d => pick(page.orgs ?? [], r => r[0] === d, r => [`org:${r[1]}`, r[2] ?? NEVER]),
+    attestedGroupsOf: a => pick(page.orgs ?? [], r => r[0] === a, r => [`org:${r[1]}`, r[2] ?? NEVER]),
     membersOf: g => pick(groupMembers, r => r[0] === g, r => [r[1], r[2]]),
+    memberOf: m => pick(groupMembers, r => r[1] === m, r => [r[0], r[2]]),
+    directOf: w => pick(direct, r => r[0] === w, r => [r[1], r[2]]),
+    inDirect: c => pick(direct, r => r[1] === c, r => [r[0], r[2]]),
     isRevoked: d => page.revoked?.includes(d) ?? false,
     isBanned: s => page.banned?.includes(s) ?? false,
     domainOfTopic: t => page.topics?.[t],
@@ -85,6 +89,10 @@ describe('vocabulary', () => {
   it('names subjects, targets, capabilities and roles, and refuses anything else', () => {
     expect([owner, 'acct:alice', `pn:${'a'.repeat(64)}`, 'grp:team', ANYONE, SIGNED_IN, 'org:github-org:acme'].map(subjectKind))
       .toEqual(['device', 'account', 'pseudonym', 'group', 'anyone', 'signed-in', 'org'])
+    // A direct cohort is no subject: no fact names one
+    expect(subjectKind(directCohort('writer', PAGE))).toBeNull()
+    expect(directGrant(directCohort('writer', 'topic:a@b'))).toEqual({ role: 'writer', target: 'topic:a@b' })
+    expect(directGrant('grp:direct')).toBeNull()
     expect(['pid:12', 'alice', 'grp:', 'org:acme', 'acct:'].map(subjectKind)).toEqual([null, null, null, null, null])
     expect(['keyring:recovery', 'keyring:invite:x1', 'keyring:', 'keyring:Recovery'].map(subjectKind)).toEqual(['keyring', 'keyring', null, null])
     expect([PAGE, 'domain:social', 'topic:vm/box', `keys:${'b'.repeat(64)}`, 'branch:main'].map(targetKind))
@@ -132,7 +140,7 @@ describe('rule sets', () => {
       }
     }
     expect(refusal('relation grant(S, R, T, U) base; relation subject_cap(S, C, T, U) derived; subject_cap(S, R, T, U) :- grant(S, R, T, U).')).toBe('OUTPUT_MISSING')
-    expect(refusal(`${STANDARD_AUTHORITY_RULES} relation revoked(D) derived; revoked(S) :- grant(S, _, _, _).`)).toBe('INPUT_DERIVED')
+    expect(refusal(`${STANDARD_AUTHORITY_RULES} relation target_cut(T) derived; target_cut(T) :- grant(_, _, T, _).`)).toBe('INPUT_DERIVED')
     expect(refusal(STANDARD_AUTHORITY_RULES.replace('relation grant(Subject, Role, Target, Until) base;', 'relation grant(Subject, Role, Target) base;')
       .replace('grant(Subject, Role, Target, Until), role_cap', 'grant(Subject, Role, Target), role_cap(Role, Cap), grant(Subject, Role, Target), role_cap')))
       .toMatch(/INPUT_ARITY|UNSAFE|ARITY/u)
@@ -169,7 +177,7 @@ describe('can', () => {
         ['grp:ops', 'admin', 'domain:machines', 500],
       ],
       accounts: [[alice, 'alice'], [bob, 'bob']],
-      orgs: [[bob, 'github-org:acme', 200]],
+      orgs: [['bob', 'github-org:acme', 200]],
       members: [['grp:ops', 'grp:oncall', 300], ['grp:oncall', carol]],
     })
     expect(can(s, alice, 'write', 'topic:chat', 0)).toBe(true)
@@ -180,7 +188,7 @@ describe('can', () => {
     // carol is in oncall, which is in ops until 300; ops admins machines until 500
     expect(can(s, carol, 'bind', 'topic:vm/box', 300)).toBe(true)
     expect(can(s, carol, 'bind', 'topic:vm/box', 301)).toBe(false)
-    expect(subjectsOf(s, carol, 0)).toEqual([carol, ANYONE, 'grp:oncall', 'grp:ops'])
+    expect(subjectsOf(s, carol, 0)).toEqual([carol, 'grp:oncall', ANYONE, 'grp:ops'])
     // A grant's own expiry
     expect(can(s, dave, 'write', 'topic:chat', 400)).toBe(true)
     expect(can(s, dave, 'write', 'topic:chat', 401)).toBe(false)
@@ -252,6 +260,105 @@ describe('can', () => {
     expect(can(s, writer, 'read', 'topic:vm/box', 0)).toBe(true)
     // Without the cut, every page reader reads the group
     expect(can(stateOf(basePage), writer, 'read', group, 0)).toBe(true)
+  })
+
+  it('an account the page names has its own role there, not what every signed-in account has', () => {
+    const [guest, member, anon, alone] = [pid(80), pid(81), pid(82), pid(83)]
+    const accounts: [string, string][] = [[guest, 'guest'], [member, 'member'], [alone, 'alone']]
+    const topics = { chat: 'talk', plan: 'work' }
+    const open: Page = { accounts, topics, grants: [[owner, 'owner', PAGE], [SIGNED_IN, 'writer', PAGE], [SIGNED_IN, 'writer', 'topic:chat'], ['acct:guest', 'reader', PAGE, 100]] }
+    const s = stateOf(open)
+    expect([guest, member, anon].map(d => can(s, d, 'write', PAGE, 0))).toEqual([false, true, false])
+    // Below the page, what `@signed-in` is granted counts for every account
+    expect([guest, member, anon].map(d => can(s, d, 'write', 'topic:chat', 0))).toEqual([true, true, false])
+    expect([guest, member].map(d => can(s, d, 'write', 'topic:plan', 0))).toEqual([false, true])
+    // Past its end the grant still names the account: nobody becomes a writer by the clock
+    expect(capsOf(s, guest, PAGE, 101)).toEqual([])
+    expect(capsOf(s, member, PAGE, 101)).toEqual(['decide', 'read', 'write'])
+    // A grant below the page, or a role in a group, names nobody
+    const below = stateOf({ ...open, grants: [...open.grants!, ['acct:member', 'reader', 'topic:plan']], members: [['grp:readers', 'acct:alone']] })
+    expect([member, alone].map(d => can(below, d, 'write', PAGE, 0))).toEqual([true, true])
+    // One rule in every answer
+    for (const [state, device] of [[s, guest], [s, member], [below, alone]] as const) {
+      for (const target of [PAGE, 'topic:chat', 'topic:plan']) {
+        for (const cap of ['read', 'write']) {
+          const byCohort = cohortsOf(state, device).some(([c, until]) => Math.min(until, cohortUntil(state, c, [cap], target)) >= 0)
+          expect(byCohort).toBe(can(state, device, cap, target, 0))
+          expect(capsOf(state, device, target, 0).includes(cap)).toBe(byCohort)
+          expect(explain(state, device, cap, target, 0) !== null).toBe(byCohort)
+        }
+      }
+    }
+    expect(explain(s, member, 'write', PAGE, 0)).toEqual({ subject: SIGNED_IN, target: PAGE, grants: [['writer', NEVER]] })
+    const reads = stateOf({ ...open, roles: [...STANDARD_ROLES, { name: 'door', label: 'Door', caps: ['read', 'admit'] }], grants: [...open.grants!, [anon, 'door', PAGE]] })
+    expect(undominated(reads, anon, 'acct:guest', 0)).toEqual({ cap: 'decide', target: 'topic:chat' })
+    expect(undominated(reads, anon, 'acct:member', 0)).toEqual({ cap: 'decide', target: PAGE })
+  })
+
+  it('a grant crosses a cut only for a subject that governs the page itself', () => {
+    const group = `keys:${'c'.repeat(64)}`
+    const [ada, ben] = [pid(70), pid(71)]
+    const page = (grants: NonNullable<Page['grants']>, members: NonNullable<Page['members']>): AuthorityState => stateOf({ grants, members, cuts: ['topic:vm/box', group], topics: { 'vm/box': 'machines' } })
+    // The editors write, the board governs, and Ada is in both: neither group writes below the cut by
+    // itself, so she does not, though she writes above it and governs
+    const roles = [...STANDARD_ROLES, { name: 'chair', label: 'Chair', caps: ['govern'] }]
+    const apart = stateOf({ roles, grants: [['grp:editors', 'writer', PAGE], ['grp:board', 'chair', PAGE]], members: [['grp:editors', ada], ['grp:board', ada], ['grp:editors', ben]], cuts: ['topic:vm/box', group], topics: { 'vm/box': 'machines' } })
+    expect([can(apart, ada, 'write', PAGE, 0), can(apart, ada, 'govern', PAGE, 0)]).toEqual([true, true])
+    expect([can(apart, ada, 'write', 'topic:vm/box', 0), can(apart, ada, 'read', group, 0)]).toEqual([false, false])
+    expect(capsOf(apart, ada, 'topic:vm/box', 0)).toEqual(['govern', 'read'])
+    // One group that has both, by one role or two, crosses it
+    const board = page([['grp:board', 'owner', PAGE]], [['grp:board', ada]])
+    expect([can(board, ada, 'write', 'topic:vm/box', 0), can(board, ada, 'read', group, 0)]).toEqual([true, true])
+    const two = stateOf({ roles, grants: [['grp:board', 'chair', PAGE], ['grp:board', 'writer', PAGE, 100]], members: [['grp:board', ada]], cuts: ['topic:vm/box'], topics: { 'vm/box': 'machines' } })
+    expect([can(two, ada, 'write', 'topic:vm/box', 100), can(two, ada, 'write', 'topic:vm/box', 101)]).toEqual([true, false])
+    // Nor do two grants to Ada herself, unless one role has both
+    const hers = stateOf({ roles, grants: [[ada, 'chair', PAGE], [ada, 'writer', PAGE], [ben, 'owner', PAGE]], cuts: ['topic:vm/box'], topics: { 'vm/box': 'machines' } })
+    expect([can(hers, ada, 'write', PAGE, 0), can(hers, ada, 'write', 'topic:vm/box', 0), can(hers, ben, 'write', 'topic:vm/box', 0)]).toEqual([true, false, true])
+    // Governing ends the crossing when it ends
+    const brief = stateOf({ roles, grants: [['grp:board', 'chair', PAGE, 50], ['grp:board', 'writer', PAGE]], members: [['grp:board', ada]], cuts: ['topic:vm/box'], topics: { 'vm/box': 'machines' } })
+    expect([can(brief, ada, 'write', 'topic:vm/box', 50), can(brief, ada, 'write', 'topic:vm/box', 51), can(brief, ada, 'write', PAGE, 51)]).toEqual([true, false, true])
+  })
+
+  it('a device holds what its account holds, and nothing of its own beside it', () => {
+    const [phone, laptop, key] = [pid(80), pid(81), pid(82)]
+    const s = stateOf({ grants: [[phone, 'admin', PAGE], ['acct:ada', 'writer', PAGE], [key, 'reader', PAGE], ['org:github-org:acme', 'writer', 'topic:vm/box']],
+      accounts: [[phone, 'ada'], [laptop, 'ada']], orgs: [['ada', 'github-org:acme', 100]], topics: { 'vm/box': 'machines' } })
+    for (const device of [phone, laptop]) {
+      expect(capsOf(s, device, PAGE, 0)).toEqual(['decide', 'read', 'write'])
+      expect(subjectsOf(s, device, 0)).toEqual(['acct:ada', SIGNED_IN, 'org:github-org:acme', directCohort('writer', PAGE), ANYONE])
+      expect(subjectsOf(s, device, 101)).toEqual(['acct:ada', SIGNED_IN, directCohort('writer', PAGE), ANYONE])
+    }
+    expect(capsOf(s, 'acct:ada', PAGE, 0)).toEqual(['decide', 'read', 'write'])
+    expect([actsAs(s, phone), actsAs(s, key), actsAs(s, 'acct:ada')]).toEqual(['acct:ada', key, 'acct:ada'])
+    // Removing one device leaves the other; removing the person leaves none
+    const one = stateOf({ grants: [['acct:ada', 'writer', PAGE]], accounts: [[phone, 'ada'], [laptop, 'ada']], revoked: [phone] })
+    expect([can(one, phone, 'read', PAGE, 0), can(one, laptop, 'read', PAGE, 0), can(one, 'acct:ada', 'read', PAGE, 0)]).toEqual([false, true, true])
+    const person = stateOf({ grants: [['acct:ada', 'writer', PAGE], [ANYONE, 'reader', PAGE]], accounts: [[phone, 'ada'], [laptop, 'ada']], revoked: ['acct:ada'] })
+    expect([phone, laptop, 'acct:ada'].map(d => can(person, d, 'read', PAGE, 0))).toEqual([false, false, false])
+  })
+
+  it('a cohort holds a right as long as somebody in nothing else would: over nesting, cuts, ends and several capabilities', () => {
+    const s = stateOf({
+      roles: STANDARD_ROLES,
+      grants: [['grp:ops', 'admin', 'domain:machines', 500], ['grp:oncall', 'writer', 'topic:vm/box', 200], [SIGNED_IN, 'reader', PAGE]],
+      members: [['grp:ops', 'grp:oncall', 300], ['grp:oncall', pid(12), 50], ['grp:oncall', SIGNED_IN, 20]],
+      topics: { 'vm/box': 'machines' },
+    })
+    expect(cohortUntil(s, 'grp:oncall', ['write'], 'topic:vm/box')).toBe(300)
+    expect(cohortUntil(s, 'grp:oncall', ['write', 'bind'], 'topic:vm/box')).toBe(300)
+    expect(cohortUntil(s, 'grp:oncall', ['govern'], 'topic:vm/box')).toBe(NOT_HELD)
+    // On the page itself `@signed-in` is whoever the page does not name
+    expect([UNNAMED, SIGNED_IN].map(c => cohortUntil(s, c, ['read'], PAGE))).toEqual([NEVER, NOT_HELD])
+    expect(cohortUntil(s, SIGNED_IN, ['write'], 'topic:vm/box')).toBe(20)
+    expect(cohortUntil(s, 'grp:oncall', [], PAGE)).toBe(NOT_HELD)
+    // What a person's groups give is the groups' cohort, not the person's own
+    expect(cohortUntil(s, pid(12), ['write'], 'topic:vm/box')).toBe(NOT_HELD)
+    expect(cohortsOf(s, pid(12))).toEqual([[pid(12), NEVER], ['grp:oncall', 50], [ANYONE, NEVER]])
+    // Somebody's own grant is a cohort too: everybody granted that role there
+    const own = stateOf({ grants: [[pid(12), 'writer', PAGE, 70], [pid(13), 'writer', PAGE]] })
+    expect(cohortsOf(own, pid(12))).toEqual([[pid(12), NEVER], [directCohort('writer', PAGE), 70], [ANYONE, NEVER]])
+    expect(cohortUntil(own, directCohort('writer', PAGE), ['read', 'write'], 'topic:x')).toBe(NEVER)
+    expect(explain(own, pid(12), 'write', 'topic:x', 70)).toEqual({ subject: pid(12), target: PAGE, grants: [['writer', 70]] })
   })
 
   it('counts lookups exactly, and as many for a page of 10 members as for one of 1,000', () => {

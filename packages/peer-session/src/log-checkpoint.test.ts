@@ -802,7 +802,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     // The member's writes and then its removal, all past the domain's checkpoint
     for (let i = 0; i < 3; i++) await member.write('counter', 'inc', { member: i })
     await settle(app, member)
-    await app.removeMember(writer.publicKeyHex)
+    await app.removeDevice(writer.publicKeyHex)
     await settle(app)
     // Others write on: the quiet authority's statements pile up until its checkpoint is owed
     let renewed = false

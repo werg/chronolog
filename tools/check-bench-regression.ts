@@ -473,7 +473,7 @@ async function measureKeyDelivery(members: number): Promise<{ readonly deliver: 
   await again.sync()
   const fresh = take()
   // The removal's rotation seals to every remaining member
-  await again.removeMember(device(0))
+  await again.removeDevice(device(0))
   const rotate = take()
   await again.close()
   return { deliver, fresh, rotate, deliverMs }

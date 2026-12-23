@@ -52,7 +52,7 @@ import {
   vString,
   admitPrincipal,
   createLog,
-  removeMemberAndRotateGroup,
+  removeDeviceAndRotateGroup,
   reconcilePeerSessions,
 } from '@chronolog/peer-session'
 import type {
@@ -990,7 +990,7 @@ describe('Adversarial Chaos & Property-Fuzz Verification Suite', () => {
           ),
         )
         clock.set((logicalTime += 500))
-        const rot = await removeMemberAndRotateGroup(host, genesis.logId, {
+        const rot = await removeDeviceAndRotateGroup(host, genesis.logId, {
           remover: admin,
           removedPrincipalHex: removedId.publicKeyHex,
           next: groupEpoch(groupId, nextKey, currentEpoch),

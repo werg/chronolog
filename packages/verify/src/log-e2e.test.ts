@@ -17,7 +17,7 @@ import {
   deviceSubjectOf,
   createAuthorityFact,
   createLog,
-  removeMemberAndRotateGroup,
+  removeDeviceAndRotateGroup,
   rotateGroupEpoch,
   publishCheckpointClaim,
   publishExportedView,
@@ -406,7 +406,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       recipientWrapPublicKey: bob.wrapPublicKey,
     })
     clock.set(11_000)
-    const rot = await removeMemberAndRotateGroup(host, genesis.logId, {
+    const rot = await removeDeviceAndRotateGroup(host, genesis.logId, {
       remover: alice,
       removedPrincipalHex: charlie.publicKeyHex,
       next: groupEpoch(groupId, epoch2Key, 2),
@@ -548,7 +548,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
       logId: genesis.logId, group: groupId, epoch: 2, epochKey: epoch2Key,
       recipientPublicKeyHex: bob.publicKeyHex, recipientWrapPublicKey: bob.wrapPublicKey,
     })
-    expect((await removeMemberAndRotateGroup(host, genesis.logId, {
+    expect((await removeDeviceAndRotateGroup(host, genesis.logId, {
       remover: alice, removedPrincipalHex: carol.publicKeyHex, next: groupEpoch(groupId, epoch2Key, 2), newLockboxes: [aliceLb2, bobLb2],
     })).minWriteEpoch).toBe(2)
     aliceSession.setGroupKey(groupId, 2, epoch2Key)

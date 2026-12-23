@@ -479,7 +479,8 @@ export function serveLogApplication(
     revokeInvite: (inviteId: string) => session.revokeInvite(inviteId),
     join: (how: LogJoin) => session.join(how),
     admitMember: (params: { principalHex: string; role: string; accountId?: string }) => session.admitMember(params),
-    removeMember: (principalHex: string) => session.removeMember(principalHex),
+    removeDevice: (principalHex: string) => session.removeDevice(principalHex),
+    removePerson: (accountId: string) => session.removePerson(accountId),
     setDisplayName: (displayName: string | null) => session.setDisplayName(displayName),
     bindTopic: (params: Parameters<LogApplicationSession['bindTopic']>[0]) => session.bindTopic(params),
     rebindTopic: (params: Parameters<LogApplicationSession['rebindTopic']>[0]) => session.rebindTopic(params),
@@ -750,7 +751,9 @@ export interface RemoteLogApplication {
   revokeInvite(inviteId: string): Promise<void>
   join(how: LogJoin): Promise<void>
   admitMember(params: { readonly principalHex: string; readonly role: string; readonly accountId?: string }): Promise<void>
-  removeMember(principalHex: string): Promise<void>
+  /** Take one device off the page, or a person with all they have there (`LogApplicationSession.removePerson`). */
+  removeDevice(principalHex: string): Promise<void>
+  removePerson(accountId: string): Promise<void>
   /** Name this member for the others (`LogApplicationSession.setDisplayName`). */
   setDisplayName(displayName: string | null): Promise<void>
   /** Bind a topic to a pinned module on-log (`LogApplicationSession.bindTopic`). */
@@ -1333,7 +1336,8 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
     revokeInvite: inviteId => call('revokeInvite', inviteId),
     join: how => call('join', how),
     admitMember: params => call('admitMember', params),
-    removeMember: principalHex => call('removeMember', principalHex),
+    removeDevice: principalHex => call('removeDevice', principalHex),
+    removePerson: accountId => call('removePerson', accountId),
     setDisplayName: displayName => call('setDisplayName', displayName),
     bindTopic: params => call('bindTopic', params),
     rebindTopic: params => call('rebindTopic', params),

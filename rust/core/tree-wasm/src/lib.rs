@@ -10,7 +10,7 @@
 //! read is an error, and nothing of it is done.
 #![allow(static_mut_refs)]
 
-use chronolog_tree::{Answer, Error, Limits, Result, Store};
+use chronolog_tree::{seat, Answer, Error, Limits, Result, Store};
 #[cfg(feature = "change")]
 use chronolog_tree::{Edit, EditKeys, Key, Keys, StateKeys, What};
 
@@ -146,9 +146,66 @@ pub extern "C" fn nodes() -> usize {
     state().store.nodes()
 }
 
+/// `the seat's record (64) ‖ device (32) ‖ cohort (4) ‖ end (4) ‖ two slots`. Gives 1 if the seat has this device and this cohort until then, and 0 if not.
+#[no_mangle]
+pub extern "C" fn seated(size: usize) -> i32 {
+    call(
+        size,
+        |args| Ok((args.take(64)?, args.take(32)?.try_into().unwrap(), args.size()? as u32, args.size()? as u32, args.rest())),
+        |_, (record, device, cohort, until, slots), _| {
+            let slots = seat::read_slots(slots).ok_or(Error::Witness("these are not two slots of a seat"))?;
+            Ok(seat::in_slots(&record[32..].try_into().unwrap(), &slots, &device, cohort, until) as i32)
+        },
+    )
+}
+
 #[cfg(feature = "change")]
 mod change {
     use super::*;
+    use chronolog_tree::seat::Person;
+
+    impl<'a> Args<'a> {
+        /// `fact (32) ‖ seat (4) ‖ count (4) ‖ devices (32 each) ‖ count (4) ‖ cohorts (number, end: 4 each)`, both in ascending order.
+        fn person(&mut self) -> Result<Person> {
+            let (fact, seat) = (self.take(32)?.try_into().unwrap(), self.size()? as u32);
+            let some = |count: usize| if count > 1 << 10 { Err(Error::Edit("a seat with more than 1,024 slots")) } else { Ok(count) };
+            let devices = (0..some(self.size()?)?).map(|_| Ok(self.take(32)?.try_into().unwrap())).collect::<Result<_>>()?;
+            let cohorts = (0..some(self.size()?)?).map(|_| Ok((self.size()? as u32, self.size()? as u32))).collect::<Result<_>>()?;
+            Ok(Person { fact, seat, devices, cohorts })
+        }
+    }
+    const WRONG: Error = Error::Edit("a seat with a device or cohort twice, out of order, or with more than 1,024 slots");
+
+    /// For each seat `the half without a name (64) ‖ person`, to the end. The output has their records, 64 bytes each.
+    #[no_mangle]
+    pub extern "C" fn seats(size: usize) -> i32 {
+        call(
+            size,
+            |args| {
+                let mut all: Vec<([u8; 64], Person)> = Vec::new();
+                while !args.0.is_empty() {
+                    all.push((args.take(64)?.try_into().unwrap(), args.person()?));
+                }
+                Ok(all)
+            },
+            |_, all, out| {
+                for (unnamed, person) in &all {
+                    out.extend(person.record(unnamed).ok_or(WRONG)?);
+                }
+                Ok(0)
+            },
+        )
+    }
+    /// `device (32) ‖ cohort (4) ‖ person`: the two slots that show it. Gives 0 if the seat has not both.
+    #[no_mangle]
+    pub extern "C" fn show_seat(size: usize) -> i32 {
+        call(size, |args| Ok((args.take(32)?.try_into().unwrap(), args.size()? as u32, args.person()?)), |_, (device, cohort, person), out| {
+            person.slots().ok_or(WRONG)?;
+            let Some(slots) = person.show(&device, cohort) else { return Ok(0) };
+            *out = seat::slots_bytes(&slots);
+            Ok(1)
+        })
+    }
 
     type Change<'a> = (Vec<Vec<u8>>, What<'a>);
 

@@ -14,6 +14,7 @@ pub mod dense;
 pub mod hash;
 pub mod keys;
 pub mod layout;
+pub mod seat;
 mod store;
 mod witness;
 

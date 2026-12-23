@@ -29,6 +29,8 @@ import {
 import { bytesToHex, decodeUtf8, hexToBytes, principalIdHexSync, sha256Sync, utf8, setOwn } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
+  accountSubject,
+  actsAs,
   ANYONE,
   authorityInputFacts,
   authorityRuleSet,
@@ -37,12 +39,20 @@ import {
   capabilityProblem,
   checkGrant,
   derivedFromResult,
+  directGrant,
   governable,
+  isOwnCohort,
   isRuntimeCapability,
+  isSomebody,
   isUnboundedSubject,
   keyringSubject,
+  listCohort,
+  MAX_AUDIENCES,
   MAX_GROUP_DEPTH,
+  MAX_SLOTS,
   NEVER,
+  ONCE_CLOSES_MS,
+  orgSubject,
   PAGE,
   roleProblem,
   SIGNED_IN,
@@ -57,8 +67,8 @@ import {
   type AuthorityInputData,
   type AuthorityRuleSet,
   type AuthorityState,
+  type OnceChange,
   type RoleDefinition,
-  type Until,
 } from '@chronolog/authority'
 import { DatalogEnginePoisonedError, evaluateProgram, IncrementalDatalogViews, STANDARD_AUTHORITY_RULES, vInt } from '@chronolog/datalog'
 import type { AnalyzedProgram, DatalogTuple, ReferenceResult } from '@chronolog/datalog'
@@ -79,6 +89,9 @@ import { REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
+import { isListed, listedKeys, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
+import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, type AudienceQuestion, type AudienceRegister, type CohortRegister, type SeatRegister } from './authority-seats.js'
+import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import { PinnedWasmRejectedError, type PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -506,12 +519,13 @@ export function guestMaySignal(
  * The authority state as a key that has not joined acts in one fact: signed in as `account` (its
  * credential's) when it carries one.
  */
-function guestState(state: AuthorityState, device: string, account: string | null, groups: readonly string[] = []): AuthorityState {
+function guestState(state: AuthorityState, device: string, account: string | null, groups?: readonly string[]): AuthorityState {
   if (account === null) return state
   return {
     ...state,
     accountOf: d => (d === device ? account : state.accountOf(d)),
-    attestedGroupsOf: d => (d === device ? groups.map(g => [`org:${g}`, NEVER] as const) : state.attestedGroupsOf(d)),
+    // A join says anew which organizations its account is in
+    attestedGroupsOf: a => (a === account && groups !== undefined ? groups.map(g => [orgSubject(g), NEVER] as const) : state.attestedGroupsOf(a)),
   }
 }
 
@@ -542,14 +556,15 @@ function visitorState(regs: AuthorityRegisters, state: AuthorityState, device: s
   const signedIn = guestState(state, device, account)
   if (!joinWaits(regs, signedIn, device, at)) return signedIn
   const own = account === null ? undefined : `acct:${account}`
-  const held = (subject: string, cap: string, target: string): boolean =>
-    subject !== own && (target !== PAGE || cap === 'read' || !isUnboundedSubject(subject))
+  const held = (subject: string, cap: string, target: string): boolean => target !== PAGE || cap === 'read' || !isUnboundedSubject(subject)
   return {
     ...signedIn,
+    directOf: who => (who === own ? [] : signedIn.directOf(who)),
+    memberOf: who => (who === own ? [] : signedIn.memberOf(who)),
     subjectCap: (s, cap, target) => (held(s, cap, target) ? signedIn.subjectCap(s, cap, target) : []),
     subjectCapsOn: (s, target) => signedIn.subjectCapsOn(s, target).filter(([cap]) => held(s, cap, target)),
     subjectCapsOf: s => signedIn.subjectCapsOf(s).filter(([cap, target]) => held(s, cap, target)),
-    groupsOf: s => (s === own || isUnboundedSubject(s) ? [] : signedIn.groupsOf(s)),
+    groupsOf: s => (isUnboundedSubject(s) ? [] : signedIn.groupsOf(s)),
   }
 }
 
@@ -738,6 +753,26 @@ export type AuthorityAssertion =
    * page and dominance over what the subject holds), or lift the ban (`banned: false`).
    */
   | { readonly relation: 'ban'; readonly subject: string; readonly banned: boolean }
+  /**
+   * Take a person off the page (needs `admit` and dominance over the account and each of its devices, or it
+   * is the author's own): all their devices and keyrings, what they were granted, and their groups. No
+   * sign-in, list or older invitation brings them back: only a new grant to the account, or an invitation made since.
+   * `revoke_device` takes one device and leaves the person what they have.
+   */
+  | { readonly relation: 'remove_person'; readonly accountId: string }
+  /**
+   * Ask who has all of `capabilities` on `target`, under a name (needs `govern`), so that members can show it
+   * to others with a short proof (docs/AUTHORITY_MODEL.md §12). Each role asks for itself on the page, by its own name. `null` takes the question back.
+   */
+  | { readonly relation: 'audience'; readonly name: string; readonly question: AudienceQuestion | null }
+  /** Write the seats of these people anew (none named: one's own), where some of their cohorts have ended. Any member may. */
+  | { readonly relation: 'refresh'; readonly people: readonly string[] }
+  /**
+   * The commitment of the secret that all devices of the author's person hold (`memberCommitment`). In a join
+   * it counts only where their seat has none that counts. `once` says when the key for things done once
+   * changes with it (`onceKeyAt`): `closed`, no service holds the old one any more; `lost`, all other devices are gone.
+   */
+  | { readonly relation: 'seat_secret'; readonly commitmentHex: string; readonly once?: OnceChange['why'] }
   /**
    * Withdraw facts of a domain without an order of its own (needs `moderate`): replicas fold them as
    * if never sent, the service stops serving and keeping them, and they are never sequenced again.
@@ -1164,7 +1199,7 @@ const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
   'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms',
   'propose', 'endorse', 'withdraw_proposal',
-  'recovery_request', 'recovery_share', 'recover', 'display_name',
+  'recovery_request', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh',
 ])
 /** Whether `a` may be part of a proposal. */
 export function isProposable(a: AuthorityAssertion): boolean {
@@ -1420,6 +1455,8 @@ export interface JoinRequest {
   readonly role?: string
   /** The organization groups the device's attestation named, for whoever approves it. */
   readonly groups?: readonly string[]
+  /** The commitment its join carried (`seat_secret`), which counts once it is let in. */
+  readonly commitment?: string
   /** The name its join carried (`display_name`): approvers see it, and it is the member's once let in. */
   readonly displayName?: string
   readonly requestedAtMs: number
@@ -1438,20 +1475,27 @@ const requesterOf = (r: JoinRequest): string =>
   r.accountId !== undefined ? `account:${r.accountId}` : r.inviteId !== undefined ? `invite:${r.inviteId}` : 'open'
 
 /** Queue `device`'s join request (replacing an earlier one), within the per-account and per-log bounds. */
+/** By date, and by key where dates are equal: every device has them in this order, also one that read them back from its store. */
+export const oldestFirst = <T>(of: ReadonlyMap<string, T>, at: (value: T) => number): [string, T][] =>
+  [...of].sort(([a, x], [b, y]) => at(x) - at(y) || (a < b ? -1 : a > b ? 1 : 0))
+
+/** With `key` at the end: what has just come in does not give way to others of the same millisecond. */
+const latest = <T>(key: string, rows: readonly [string, T][]): [string, T][] => [...rows.filter(([k]) => k !== key), ...rows.filter(([k]) => k === key)]
+
 function queueJoinRequest(requests: Map<string, JoinRequest>, device: string, request: JoinRequest): void {
-  requests.delete(device)
   requests.set(device, request)
+  const inOrder = () => latest(device, oldestFirst(requests, r => r.requestedAtMs))
   if (request.accountId !== undefined) {
     const key = requesterOf(request)
-    const mine = [...requests].filter(([, r]) => requesterOf(r) === key)
+    const mine = inOrder().filter(([, r]) => requesterOf(r) === key)
     for (const [d] of mine.slice(0, Math.max(0, mine.length - MAX_JOIN_REQUESTS_PER_ACCOUNT))) requests.delete(d)
   }
   while (requests.size > MAX_JOIN_REQUESTS) {
-    // Requests are in arrival order: the first requester to reach the top count has the oldest request among them
+    // The oldest request of those who hold the most
     const counts = new Map<string, number>()
     for (const r of requests.values()) counts.set(requesterOf(r), (counts.get(requesterOf(r)) ?? 0) + 1)
     const top = Math.max(...counts.values())
-    for (const [d, r] of requests) {
+    for (const [d, r] of inOrder()) {
       if (counts.get(requesterOf(r)) === top) { requests.delete(d); break }
     }
   }
@@ -1612,6 +1656,14 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'cancel_recovery', tuple: [a.principalHex] }
     case 'recover':
       return { kind: 'assertion', relation: 'recover', tuple: [a.principalHex] }
+    case 'remove_person':
+      return { kind: 'assertion', relation: 'remove_person', tuple: [a.accountId] }
+    case 'audience':
+      return { kind: 'assertion', relation: 'audience', tuple: a.question === null ? [a.name] : [a.name, a.question.target, ...a.question.caps] }
+    case 'refresh':
+      return { kind: 'assertion', relation: 'refresh', tuple: [...a.people] }
+    case 'seat_secret':
+      return { kind: 'assertion', relation: 'seat_secret', tuple: [a.commitmentHex, ...(a.once !== undefined ? [a.once] : [])] }
     case 'display_name':
       return { kind: 'assertion', relation: 'display_name', tuple: [a.displayName ?? ''] }
     case 'domain_lane':
@@ -1700,6 +1752,9 @@ function validRelease(branch: unknown, treeRoot: unknown, entry: unknown, files:
 const isStr = (v: unknown): v is string => typeof v === 'string' && v.length > 0
 const splitPseudonyms = (v: string): string[] => (v === '' ? [] : v.split(','))
 const HEX32 = /^[0-9a-f]{64}$/u
+/** Capabilities one audience asks for together, and seats one `refresh` writes anew. */
+const MAX_AUDIENCE_CAPS = 8
+export const MAX_REFRESH = 256
 /** Pseudonym hash lists are sorted, distinct sha256 hex, so their order says nothing about members. */
 const validPseudonyms = (list: readonly string[]): boolean =>
   list.every((h, i) => HEX32.test(h) && (i === 0 || list[i - 1]! < h))
@@ -2021,6 +2076,22 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'recover':
       if (t.length !== 1 || typeof t[0] !== 'string' || !DEVICE_HEX.test(t[0])) return null
       return { relation: part.relation, principalHex: t[0] }
+    case 'remove_person':
+      return t.length === 1 && isStr(t[0]) && t[0].length <= 256 ? { relation: 'remove_person', accountId: t[0] } : null
+    case 'audience': {
+      const [name, target, ...caps] = t
+      if (!isRoleName(name)) return null
+      if (t.length === 1) return { relation: 'audience', name, question: null }
+      if (!isStr(target) || targetKind(target) === null || caps.length === 0 || caps.length > MAX_AUDIENCE_CAPS) return null
+      if (!caps.every((c, i) => capabilityProblem(c) === null && (i === 0 || caps[i - 1]! < c!))) return null
+      return { relation: 'audience', name, question: { caps: caps as string[], target } }
+    }
+    case 'refresh':
+      if (t.length > MAX_REFRESH || !t.every((who, i) => isStr(who) && isSomebody(who) && (i === 0 || t[i - 1]! < who))) return null
+      return { relation: 'refresh', people: t as string[] }
+    case 'seat_secret':
+      if (t.length < 1 || t.length > 2 || typeof t[0] !== 'string' || !HEX32.test(t[0]) || (t.length === 2 && t[1] !== 'closed' && t[1] !== 'lost')) return null
+      return { relation: 'seat_secret', commitmentHex: t[0], ...(t.length === 2 ? { once: t[1] as OnceChange['why'] } : {}) }
     case 'display_name':
       if (t.length !== 1 || typeof t[0] !== 'string' || (t[0] !== '' && !validDisplayName(t[0]))) return null
       return { relation: 'display_name', displayName: t[0] === '' ? null : t[0] }
@@ -2420,51 +2491,11 @@ export function parseDelegationViewEntries(entries: Iterable<{ readonly key: Uin
 }
 
 /** The account a device signed in as on this log (an attested join, or a join a delegation let in). */
-/**
- * The grants delegations give on this page now (`[subject, role, target, until]`): each entry of a
- * delegated import's current cut holds `map[its source role]` on the page, as long as that role is
- * defined and the delegation's `max` dominates it. An account entry grants the account, a key entry
- * the device, unless that key orders a domain here (`ordersDomain`). Expiry is compared at lookup,
- * like every grant's.
- */
-export function delegatedGrants(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>): readonly (readonly [string, string, string, number])[] {
-  return delegated(regs).grants
+/** What the lists the page takes roles from give, a grant for each entry whose role counts here: `[subject, role, target, until]`. */
+export function delegatedGrants(regs: MemberRegisters): readonly (readonly [string, string, string, number])[] {
+  const { lists, members } = memberIndex(regs)
+  return lists.flatMap(([cohort, role, target, until]) => [...(members.get(cohort) ?? [])].map(([who, end]) => [who, role, target, Math.min(end, until)] as const))
 }
-
-/** The device keys delegations list (key entries whose mapped role the delegation's `max` dominates): members like joined devices. */
-export function delegatedDevices(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>): ReadonlySet<string> {
-  return delegated(regs).devices
-}
-
-function delegated(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>): Delegated {
-  const cached = DELEGATED.get(regs)
-  if (cached !== undefined) return cached
-  const out: [string, string, string, number][] = []
-  const devices = new Set<string>()
-  for (const [alias, d] of regs.delegations ?? []) {
-    const max = regs.roleDefs?.get(d.max)
-    const grants = regs.imports.get(alias)?.grants
-    if (max === undefined || grants === undefined) continue
-    for (const g of grants.values()) {
-      const role = d.map[g.role]
-      const caps = role === undefined ? undefined : regs.roleDefs?.get(role)?.caps
-      if (caps === undefined || !caps.every(c => max.caps.includes(c))) continue
-      const subject = g.accountId !== undefined ? `acct:${g.accountId}` : deviceSubjectOf(g.deviceHex)
-      if (g.accountId === undefined) {
-        if (ordersDomain(regs, subject)) continue
-        devices.add(g.deviceHex)
-      }
-      // A delegation older than its staleness bound holds nothing: its grants expire with it
-      const stale = d.maxStalenessMs !== undefined ? regs.imports.get(alias)!.cutTimeMs + d.maxStalenessMs : NEVER
-      out.push([subject, role!, PAGE, Math.min(g.expiresAtMs ?? NEVER, stale)])
-    }
-  }
-  const result = { grants: out, devices }
-  DELEGATED.set(regs, result)
-  return result
-}
-interface Delegated { readonly grants: readonly (readonly [string, string, string, number])[]; readonly devices: ReadonlySet<string> }
-const DELEGATED = new WeakMap<object, Delegated>()
 
 export function keyFingerprint(publicKeyHex: string): string {
   return bytesToHex(sha256Sync(hexToBytes(publicKeyHex)))
@@ -2598,8 +2629,18 @@ export interface AuthorityRegistersRecord {
   readonly joinRequests: ReadonlyMap<string, JoinRequest>
   readonly staleGroups: ReadonlySet<string>
   readonly branchPolicies: ReadonlyMap<string, BranchPolicy>
-  /** The organization groups each self-admitted device's attestation named when it joined. */
+  /** The organization groups each account is in, as the latest join attestation of one of its devices named them. */
   readonly joinGroups: ReadonlyMap<string, readonly string[]>
+  /** Accounts that were removed with all their devices (`remove_person`), and when: only somebody's new grant or invite lets them in again. */
+  readonly removedPeople: ReadonlyMap<string, number>
+  /** By person, when their key for things done once changed (`onceKeyAt`), in order. */
+  readonly onceChanges: ReadonlyMap<string, readonly OnceChange[]>
+  /** Everybody's seat, by person: an account's subject, or that of a key without one (docs/AUTHORITY_MODEL.md §12). */
+  readonly seats: ReadonlyMap<string, SeatRegister>
+  /** The number of each cohort, by name: a group, an organization, a scope's keyrings, those granted a role directly, a list's. */
+  readonly cohorts: ReadonlyMap<string, CohortRegister>
+  /** What others may ask of the log, and the answer for each cohort: one for each role, and what `audience` facts declare. */
+  readonly audiences: ReadonlyMap<string, AudienceRegister>
   /** The page's governance quorum (`quorum`); none: holders act alone. */
   readonly quorum: QuorumConfig | null
   /** Pending governance proposals by id. */
@@ -2757,54 +2798,37 @@ function topicDomainsOf(genesis: Pick<AuthorityGenesis, 'domains'>): (topic: str
 /** What an agent's account looks like: its issuer names it `agent:` or `mcp:` (a hosted connection). */
 const AGENT_ACCOUNT = /^(?:agent|mcp):/u
 
-/** Indexes over the registers a few lookups need, built once per register snapshot. */
-interface RegisterIndexes {
-  readonly devicesByAccount: ReadonlyMap<string, readonly string[]>
-  readonly devicesByKeyring: ReadonlyMap<string, readonly string[]>
-  readonly membersByGroup: ReadonlyMap<string, readonly Until[]>
-  readonly grantsBySubjectTarget: ReadonlyMap<string, readonly Until[]>
-  /** Device keys the page knows other than joined ones, by subject: delegation-listed and banned keys. */
-  readonly otherKeys: ReadonlyMap<string, string>
-  /** Every finite expiry of a grant (delegated ones too) or a group membership, sorted and distinct. */
-  readonly expiries: readonly number[]
-}
-const INDEXES = new WeakMap<AuthorityRegisters, RegisterIndexes>()
-function indexesOf(regs: AuthorityRegisters): RegisterIndexes {
-  let ix = INDEXES.get(regs)
-  if (ix === undefined) {
-    const devicesByAccount = new Map<string, string[]>()
-    for (const [subject, hex] of regs.devices) {
-      const account = regs.accounts.get(hex)
-      if (account !== undefined) devicesByAccount.set(account, [...(devicesByAccount.get(account) ?? []), subject])
-    }
-    const devicesByKeyring = new Map<string, string[]>()
-    for (const [hex, scope] of regs.keyringScopes) devicesByKeyring.set(scope, [...(devicesByKeyring.get(scope) ?? []), deviceSubjectOf(hex)])
-    const membersByGroup = new Map<string, Until[]>()
-    for (const m of regs.groupMembers.values()) membersByGroup.set(m.group, [...(membersByGroup.get(m.group) ?? []), [m.member, m.untilMs ?? NEVER]])
-    const grantsBySubjectTarget = new Map<string, Until[]>()
-    for (const [subject, role, target, until] of grantTuples(regs)) {
-      const k = `${subject}\u0000${target}`
-      grantsBySubjectTarget.set(k, [...(grantsBySubjectTarget.get(k) ?? []), [role, until]])
-    }
-    // A key a delegation lists, or a ban names, may never have joined: its subject still resolves
-    const otherKeys = new Map<string, string>()
-    for (const hex of delegatedDevices(regs)) otherKeys.set(deviceSubjectOf(hex), hex)
-    for (const b of regs.banned) if (!b.startsWith('account:')) otherKeys.set(deviceSubjectOf(b), b)
-    const untils = new Set<number>()
-    for (const [, , , until] of grantTuples(regs)) if (until !== NEVER) untils.add(until)
-    for (const m of regs.groupMembers.values()) if (m.untilMs !== undefined && m.untilMs !== NEVER) untils.add(m.untilMs)
-    const expiries = [...untils].sort((a, b) => a - b)
-    ix = { devicesByAccount, devicesByKeyring, membersByGroup, grantsBySubjectTarget, otherKeys, expiries }
-    INDEXES.set(regs, ix)
-  }
-  return ix
+const MEMBERS = new WeakMap<MemberRegisters, { readonly of: readonly unknown[]; readonly members: ReturnType<typeof nextMembers> }>()
+const memberSources = (r: MemberRegisters): readonly (ReadonlyMap<string, unknown> | ReadonlySet<string>)[] =>
+  [r.devices, r.accounts, r.keyringScopes, r.revoked, r.grants, r.groupMembers, r.banned, r.joinGroups, r.imports, r.delegations, r.roleDefs, r.domainFinality]
+
+/** Who is where under `regs` (`Members`), made from those it was cloned from where it was. */
+export function memberIndex(regs: MemberRegisters): ReturnType<typeof nextMembers> {
+  const held = MEMBERS.get(regs)
+  const of = memberSources(regs)
+  // The registers change while a fact is applied to them
+  if (held !== undefined && of.every((m, i) => sameLayers(m, held.of[i]))) return held.members
+  const was = regs instanceof AuthorityRegisters ? regs.clonedFrom : undefined
+  const members = was === undefined ? nextMembers(undefined, undefined, regs) : nextMembers(memberIndex(was), was, regs)
+  MEMBERS.set(regs, { of: of.map(layersNow), members })
+  return members
 }
 
-/** Every grant in force as data (`[subject, role, target, until]`): the page's own and what delegations give. */
-function grantTuples(regs: AuthorityRegisters): readonly (readonly [string, string, string, number])[] {
-  const own = [...regs.grants.values()].map(g => [g.subject, g.role, g.target, g.untilMs ?? NEVER] as const)
-  const delegated = delegatedGrants(regs)
-  return delegated.length === 0 ? own : [...own, ...delegated]
+/** Every grant to a set of people (`[set, role, target, until]`): the page's own, and what its lists' cohorts are given. */
+function setGrants(regs: MemberRegisters): readonly (readonly [string, string, string, number])[] {
+  return [...memberIndex(regs).setGrants].flatMap(([key, held]) => {
+    const [subject, target] = key.split('\u0000') as [string, string]
+    return held.map(([role, until]) => [subject, role, target, until] as const)
+  })
+}
+
+const ENDS = new WeakMap<ReadonlyMap<number, number>, readonly number[]>()
+/** Every end of a grant or membership, sorted. */
+function endsOf(regs: MemberRegisters): readonly number[] {
+  const { ends } = memberIndex(regs)
+  let sorted = ENDS.get(ends)
+  if (sorted === undefined) ENDS.set(ends, (sorted = [...ends.keys()].sort((a, b) => a - b)))
+  return sorted
 }
 
 const STATES = new WeakMap<AuthorityRegisters, AuthorityState>()
@@ -2820,6 +2844,40 @@ export function evaluationOf(genesis: AuthorityGenesis, regs: AuthorityRegisters
   return e
 }
 
+/** The facts of the registers about keys and accounts themselves. */
+export function keyFacts(regs: MemberRegisters & Pick<AuthorityRegistersRecord, 'removedPeople'>) {
+  let index: Members | undefined
+  const members = (): Members => (index ??= memberIndex(regs))
+  const hexOf = (device: string): string | undefined => regs.devices.get(device) ?? members().otherKeys.get(device)?.hex
+  return {
+    accountOf: (device: string): string | undefined => {
+      const hex = regs.devices.get(device)
+      return hex === undefined ? undefined : regs.accounts.get(hex)
+    },
+    devicesOf: (account: string): readonly string[] => [...(members().devices.get(`acct:${account}`)?.keys() ?? [])],
+    isRevoked: (subject: string): boolean => {
+      if (subject.startsWith('acct:')) return regs.removedPeople.has(subject.slice(5))
+      const hex = subject.startsWith('pid:') ? hexOf(subject) : undefined
+      return hex !== undefined && regs.revoked.has(hex)
+    },
+    isBanned: (subject: string): boolean => {
+      if (subject.startsWith('acct:')) return regs.banned.has(accountBanSubject(subject.slice(5)))
+      const hex = subject.startsWith('pid:') ? hexOf(subject) : undefined
+      return hex !== undefined && regs.banned.has(hex)
+    },
+  }
+}
+
+/** The keys a person acts with, those removed or banned left out: whose slots their seat has. */
+export const seatDevices = (regs: AuthorityRegisters, who: string): readonly string[] => liveDevices(seatSide(regs), who)
+const seatSide = (regs: AuthorityRegisters) => {
+  const members = memberIndex(regs)
+  // A key that never came has a seat where it is given something by name
+  const known = (device: string): boolean => regs.devices.has(device) || isListed(members, device) || members.memberOf.has(device)
+  // A keyring is no member: with a seat of its own it would be its person's second vote
+  return { state: keyFacts(regs), knows: (device: string) => known(device) && !(regs.keyringScopes.size > 0 && regs.keyringScopes.has(regs.devices.get(device) ?? '')) }
+}
+
 function buildAuthorityState(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
@@ -2830,38 +2888,27 @@ function buildAuthorityState(
   // otherwise the genesis records decide
   const genesisDomainOf = topicDomainsOf(genesis)
   const domainOfTopic = (topic: string): string | undefined => regs.bindings.get(topic)?.domain ?? genesisDomainOf(topic)
-  const hexOf = (device: string): string | undefined => regs.devices.get(device) ?? indexesOf(regs).otherKeys.get(device)
+  let index: Members | undefined
+  const members = (): Members => (index ??= memberIndex(regs))
+  const facts = (): ReturnType<typeof memberFacts> => memberFacts(members())
   return {
     ...derived,
-    accountOf: device => {
-      const hex = hexOf(device)
-      return hex === undefined ? undefined : regs.accounts.get(hex)
-    },
-    devicesOf: account => indexesOf(regs).devicesByAccount.get(account) ?? [],
+    ...keyFacts(regs),
     keyringScopeOf: device => {
-      const hex = hexOf(device)
+      const hex = regs.devices.get(device)
       return hex === undefined ? undefined : regs.keyringScopes.get(hex)
     },
-    keyringsOf: scope => indexesOf(regs).devicesByKeyring.get(scope) ?? [],
-    attestedGroupsOf: device => {
-      const hex = hexOf(device)
-      return hex === undefined ? [] : (regs.joinGroups.get(hex) ?? []).map(g => [`org:${g}`, NEVER] as const)
-    },
-    membersOf: group => indexesOf(regs).membersByGroup.get(group) ?? [],
-    isRevoked: device => {
-      const hex = hexOf(device)
-      return hex !== undefined && regs.revoked.has(hex)
-    },
-    isBanned: subject => {
-      if (subject.startsWith('acct:')) return regs.banned.has(accountBanSubject(subject.slice(5)))
-      const hex = subject.startsWith('pid:') ? hexOf(subject) : undefined
-      return hex !== undefined && regs.banned.has(hex)
-    },
+    keyringsOf: scope => facts().keyringsOf(scope),
+    attestedGroupsOf: account => (regs.joinGroups.get(account) ?? []).map(g => [orgSubject(g), NEVER] as const),
+    membersOf: group => facts().membersOf(group),
+    memberOf: who => facts().memberOf(who),
+    directOf: who => facts().directOf(who),
+    inDirect: cohort => facts().inDirect(cohort),
     domainOfTopic,
     isCut: target => regs.cuts.has(target),
     roleCaps: role => regs.roleDefs.get(role)?.caps,
     isPrivateDomain: domain => (domainPrivacyAt(regs, domain, regs.timeMs)?.content ?? 'public') !== 'public',
-    grantsOf: (subject, target) => indexesOf(regs).grantsBySubjectTarget.get(`${subject}\u0000${target}`) ?? [],
+    grantsOf: (subject, target) => facts().grantsOf(subject, target),
     accountKind: account => (AGENT_ACCOUNT.test(account) ? 'agent' : 'person'),
   }
 }
@@ -2938,7 +2985,7 @@ export function holdsAnywhere(state: AuthorityState, principal: string, cap: str
  * joins wait for approval.
  */
 export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boolean {
-  return grantTuples(regs).some(([subject, role, target]) =>
+  return setGrants(regs).some(([subject, role, target]) =>
     (target !== PAGE || regs.admissionMode !== 'approval') &&
     (only === undefined ? isUnboundedSubject(subject) : subject === only) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))
 }
@@ -2950,14 +2997,14 @@ export function opensWrites(regs: AuthorityRegisters, only?: typeof ANYONE): boo
  * itself opens the page instead, and a visitor's write there joins it, as a member's.
  */
 export function opensGuestWrites(regs: AuthorityRegisters): boolean {
-  return grantTuples(regs).some(([subject, role, target]) =>
+  return setGrants(regs).some(([subject, role, target]) =>
     target !== PAGE && isUnboundedSubject(subject) && (regs.roleDefs.get(role)?.caps.includes('write') ?? false))
 }
 
 /**
- * The assertions that admit a key and grant it `role` on the page (`role: null`: no grant of its
- * own) and each of `also` (a role on another target: `{ role: 'reader', target: 'keys:<g>' }`),
- * bound to `accountId` when given: one fact's worth, for `initialAuthority` or `submitAuthority`.
+ * The assertions that admit a key and grant `role` on the page (`role: null`: no grant) and each of
+ * `also` (a role on another target: `{ role: 'reader', target: 'keys:<g>' }`) to whoever acts with it:
+ * the account `accountId` it is bound to, or the key itself without one. One fact's worth, for `initialAuthority` or `submitAuthority`.
  */
 /** A keyring's admission (`admitAs` with its scope in place of an account). */
 export function admitKeyringAs(principalHex: string, role: string | null, keyringScope: string): AuthorityAssertion[] {
@@ -2970,7 +3017,7 @@ export function admitAs(
   accountId?: string,
   also: readonly { readonly role: string; readonly target: string }[] = [],
 ): AuthorityAssertion[] {
-  const subject = deviceSubjectOf(principalHex)
+  const subject = accountId !== undefined ? accountSubject(accountId) : deviceSubjectOf(principalHex)
   return [
     { relation: 'admit', principalHex, ...(accountId !== undefined ? { accountId } : {}) },
     ...(role !== null ? [{ relation: 'grant' as const, subject, role, target: PAGE }] : []),
@@ -2979,10 +3026,10 @@ export function admitAs(
 }
 
 /** Every device key the page knows (admitted, joined or recovered) and has not removed. */
-export function authorityPrincipals(regs: Pick<AuthorityRegistersRecord, 'devices' | 'revoked' | 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>): Set<string> {
+export function authorityPrincipals(regs: MemberRegisters): Set<string> {
   const out = new Set<string>()
   for (const hex of regs.devices.values()) if (!regs.revoked.has(hex)) out.add(hex)
-  for (const hex of delegatedDevices(regs)) if (!regs.revoked.has(hex)) out.add(hex)
+  for (const hex of listedKeys(memberIndex(regs))) if (!regs.revoked.has(hex)) out.add(hex)
   return out
 }
 
@@ -2990,8 +3037,8 @@ export function authorityPrincipals(regs: Pick<AuthorityRegistersRecord, 'device
  * Whether device `principalHex` has joined the page: admitted (or listed by a delegation) and not
  * removed. A key that has not joined writes only as a guest, even where `@anyone` holds `write`.
  */
-export function isJoined(regs: Pick<AuthorityRegistersRecord, 'devices' | 'revoked' | 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>, principalHex: string): boolean {
-  return !regs.revoked.has(principalHex) && (regs.devices.has(deviceSubjectOf(principalHex)) || delegatedDevices(regs).has(principalHex))
+export function isJoined(regs: MemberRegisters, principalHex: string): boolean {
+  return !regs.revoked.has(principalHex) && (regs.devices.has(deviceSubjectOf(principalHex)) || isListed(memberIndex(regs), deviceSubjectOf(principalHex)))
 }
 
 /**
@@ -3042,7 +3089,8 @@ const approvedAccount = (regs: Pick<AuthorityRegistersRecord, 'accounts' | 'sett
 
 /** Whether `subject` is, or stands behind, one of the approvers `approvers` names. */
 const isApprover = (state: AuthorityState, subject: string, approvers: string, at: number): boolean =>
-  approvers.startsWith('holders:') ? canOn(state, subject, approvers.slice(8), PAGE, at) : subjectsOf(state, subject, at).includes(approvers)
+  approvers.startsWith('holders:') ? canOn(state, subject, approvers.slice(8), PAGE, at)
+    : (approvers === subject && actsAs(state, subject) !== null) || subjectsOf(state, subject, at).includes(approvers)
 
 /**
  * Whether a keyring votes for `assertions` in its person's place: only for letting in a device that
@@ -3144,7 +3192,7 @@ export function approvalByProposal(genesis: AuthorityGenesis, regs: AuthorityReg
   const role = request.role ?? regs.defaultRole
   const approver = !trustsSignIn(regs) && isApprover(state, subject, approvers, regs.timeMs)
   if (!approver && !gated.some(cap => canOn(state, subject, cap, PAGE, regs.timeMs) || (role !== null && state.roleCaps(role)?.includes(cap) === true))) return null
-  const pending = [...regs.proposals].filter(([, p]) => p.assertions.some(a => a.relation === 'approve_join' && a.principalHex === principalHex))
+  const pending = oldestFirst(regs.proposals, p => p.proposedAtMs).filter(([, p]) => p.assertions.some(a => a.relation === 'approve_join' && a.principalHex === principalHex))
     .map(([id, p]) => [id, proposalEndorsements(genesis, regs, p)] as const).sort(([, a], [, b]) => b - a)[0]
   const endorsements = pending?.[1] ?? 0
   return {
@@ -3157,14 +3205,15 @@ export function approvalByProposal(genesis: AuthorityGenesis, regs: AuthorityReg
 function queueProposal(proposals: Map<string, ProposalRegister>, id: string, proposal: ProposalRegister, nowMs: number): void {
   for (const [k, p] of proposals) if (p.expiresAtMs < nowMs) proposals.delete(k)
   proposals.set(id, proposal)
-  const mine = [...proposals].filter(([, p]) => p.proposerKey === proposal.proposerKey)
+  const inOrder = () => latest(id, oldestFirst(proposals, p => p.proposedAtMs))
+  const mine = inOrder().filter(([, p]) => p.proposerKey === proposal.proposerKey)
   for (const [k] of mine.slice(0, Math.max(0, mine.length - MAX_PROPOSALS_PER_ACCOUNT))) proposals.delete(k)
   while (proposals.size > MAX_PROPOSALS) {
-    // In arrival order: the first proposal of an account holding the most is that account's oldest
+    // The oldest proposal of those who hold the most
     const counts = new Map<string, number>()
     for (const p of proposals.values()) counts.set(p.proposerKey, (counts.get(p.proposerKey) ?? 0) + 1)
     const top = Math.max(...counts.values())
-    for (const [k, p] of proposals) {
+    for (const [k, p] of inOrder()) {
       if (counts.get(p.proposerKey) === top) { proposals.delete(k); break }
     }
   }
@@ -3175,6 +3224,8 @@ export interface InviteRegister {
   /** The role a redeemer is granted on the page (dominated by the inviter when it was created). */
   readonly role: string
   readonly maxUses: number
+  /** When it was made: an older one brings nobody back who was removed since. */
+  readonly madeAtMs: number
   readonly expiresAtMs: number
   readonly uses: number
   readonly revoked: boolean
@@ -3188,6 +3239,9 @@ export interface InviteRegister {
 export function inviteAccountDigest(logId: string, accountId: string): string {
   return bytesToHex(sha256Sync(utf8(`chronolog/invite-account/v1\u0000${logId}\u0000${accountId}`)))
 }
+
+/** Seats, cohorts and audiences that a genesis starts with. */
+const FIRST_SEATS = new WeakMap<AuthorityGenesis, Pick<AuthorityRegistersRecord, 'seats' | 'cohorts' | 'audiences'>>()
 
 export class AuthorityRegisters {
   /** Every device key the page knows, by subject (`pid:<principal id>`), as hex. */
@@ -3246,8 +3300,13 @@ export class AuthorityRegisters {
    * removed, or read on the group narrowed) until a new epoch starts: an entitled member rotates them.
    */
   readonly staleGroups: Set<string>
-  /** The organization groups each self-admitted device's attestation named when it joined. */
+  /** The organization groups each account is in, as the latest join attestation of one of its devices named them. */
   readonly joinGroups: Map<string, readonly string[]>
+  readonly removedPeople: Map<string, number>
+  readonly onceChanges: Map<string, readonly OnceChange[]>
+  readonly seats: Map<string, SeatRegister>
+  readonly cohorts: Map<string, CohortRegister>
+  readonly audiences: Map<string, AudienceRegister>
   /** The page's governance quorum (`quorum`); null: holders act alone. */
   quorum: QuorumConfig | null = null
   /** Pending governance proposals by id, oldest first. */
@@ -3285,50 +3344,63 @@ export class AuthorityRegisters {
   /** The authority rule set's segments, oldest first (`authority_rules`; the genesis seeds the first). */
   authorityRules: readonly AuthorityRulesSegment[] = []
 
+  #from: AuthorityRegisters | undefined
+  /** The registers this one was cloned from, while they are still wanted. */
+  get clonedFrom(): AuthorityRegisters | undefined { return this.#from }
+
   constructor(src?: AuthorityRegisters) {
     if (src === undefined) {
-      this.devices = new Map()
-      this.accounts = new Map()
-      this.keyringScopes = new Map()
-      this.keyringOwners = new Map()
-      this.removedKeyrings = new Map()
-      this.settledJoins = new Map()
-      this.returned = new Map()
-      this.revoked = new Set()
-      this.grants = new Map()
-      this.roleDefs = new Map()
-      this.capabilities = new Map()
-      this.groupMembers = new Map()
-      this.cuts = new Set()
-      this.groups = new Map()
-      this.imports = new Map()
-      this.bindings = new Map()
-      this.seals = new Set()
-      this.wrapKeys = new Map()
-      this.invites = new Map()
-      this.releases = new Map()
-      this.routes = new Map()
-      this.joinRequests = new Map()
-      this.branchPolicies = new Map()
-      this.staleGroups = new Set()
-      this.joinGroups = new Map()
-      this.proposals = new Map()
-      this.delegations = new Map()
-      this.tracks = new Map()
-      this.recoveryRequests = new Map()
-      this.banned = new Set()
-      this.withdrawn = new Set()
-      this.hidden = new Map()
-      this.displayNames = new Map()
-      this.domainLane = new Map()
-      this.domainFinality = new Map()
-      this.domainPrivacy = new Map()
-      this.domainUses = new Map()
-      this.registry = new Map()
+      this.devices = new LayeredMap()
+      this.accounts = new LayeredMap()
+      this.keyringScopes = new LayeredMap()
+      this.keyringOwners = new LayeredMap()
+      this.removedKeyrings = new LayeredMap()
+      this.settledJoins = new LayeredMap()
+      this.returned = new LayeredMap()
+      this.revoked = new LayeredSet()
+      this.grants = new LayeredMap()
+      this.roleDefs = new LayeredMap()
+      this.capabilities = new LayeredMap()
+      this.groupMembers = new LayeredMap()
+      this.cuts = new LayeredSet()
+      this.groups = new LayeredMap()
+      this.imports = new LayeredMap()
+      this.bindings = new LayeredMap()
+      this.seals = new LayeredSet()
+      this.wrapKeys = new LayeredMap()
+      this.invites = new LayeredMap()
+      this.releases = new LayeredMap()
+      this.routes = new LayeredMap()
+      this.joinRequests = new LayeredMap()
+      this.branchPolicies = new LayeredMap()
+      this.staleGroups = new LayeredSet()
+      this.joinGroups = new LayeredMap()
+      this.removedPeople = new LayeredMap()
+      this.onceChanges = new LayeredMap()
+      this.seats = new LayeredMap()
+      this.cohorts = new LayeredMap()
+      this.audiences = new LayeredMap()
+      this.proposals = new LayeredMap()
+      this.delegations = new LayeredMap()
+      this.tracks = new LayeredMap()
+      this.recoveryRequests = new LayeredMap()
+      this.banned = new LayeredSet()
+      this.withdrawn = new LayeredSet()
+      this.hidden = new LayeredMap()
+      this.displayNames = new LayeredMap()
+      this.domainLane = new LayeredMap()
+      this.domainFinality = new LayeredMap()
+      this.domainPrivacy = new LayeredMap()
+      this.domainUses = new LayeredMap()
+      this.registry = new LayeredMap()
       return
     }
-    const cloneMap = <K, V>(m: Map<K, V>): Map<K, V> => (m.size > 0 ? new Map<K, V>(m) : new Map<K, V>())
-    const cloneSet = <T>(s: Set<T>): Set<T> => (s.size > 0 ? new Set<T>(s) : new Set<T>())
+    // The clone finds who is where from what differs (`memberIndex`), so the one before it is kept, and no older one
+    memberIndex(src)
+    this.#from = src
+    if (src.#from !== undefined) src.#from.#from = undefined
+    const cloneMap = <K, V>(m: Map<K, V>): Map<K, V> => new LayeredMap<K, V>(m)
+    const cloneSet = <T>(s: Set<T>): Set<T> => new LayeredSet<T>(s)
     this.devices = cloneMap(src.devices)
     this.accounts = cloneMap(src.accounts)
     this.keyringScopes = cloneMap(src.keyringScopes)
@@ -3345,7 +3417,7 @@ export class AuthorityRegisters {
     this.defaultRole = src.defaultRole
     this.guestLimits = src.guestLimits
     this.timeMs = src.timeMs
-    this.groups = new Map()
+    this.groups = new LayeredMap()
     for (const [k, v] of src.groups) {
       this.groups.set(k, { currentEpoch: v.currentEpoch, minWriteEpoch: v.minWriteEpoch, startedMs: v.startedMs, commitments: new Map(v.commitments), pseudonyms: new Map(v.pseudonyms) })
     }
@@ -3362,10 +3434,15 @@ export class AuthorityRegisters {
     this.branchPolicies = cloneMap(src.branchPolicies)
     this.staleGroups = cloneSet(src.staleGroups)
     this.joinGroups = cloneMap(src.joinGroups)
+    this.removedPeople = cloneMap(src.removedPeople)
+    this.onceChanges = cloneMap(src.onceChanges)
+    this.seats = cloneMap(src.seats)
+    this.cohorts = cloneMap(src.cohorts)
+    this.audiences = cloneMap(src.audiences)
     this.quorum = src.quorum
     this.proposals = cloneMap(src.proposals)
     this.delegations = cloneMap(src.delegations)
-    this.tracks = new Map()
+    this.tracks = new LayeredMap()
     for (const [k, v] of src.tracks) {
       this.tracks.set(k, {
         id: v.id,
@@ -3421,6 +3498,17 @@ export class AuthorityRegisters {
     }
     r.authorityRules = [{ from: GENESIS_POSITION, rules: genesis.authorityRules }]
     r.tookGuests = opensGuestWrites(r)
+    let first = FIRST_SEATS.get(genesis)
+    if (first === undefined) {
+      for (const [name, cohort] of firstCohorts()) r.cohorts.set(name, cohort)
+      numberCohorts(r.cohorts, memberIndex(r).changes.named)
+      const { program, facts } = authorityEvaluationInput(genesis, r)
+      settleRights(genesis, undefined, r, buildAuthorityState(genesis, r, evaluateProgram(program, { facts })), { id: sha256Sync(utf8(`chronolog/first-seats/v1\0${genesis.logId}`)), fresh: [] })
+      FIRST_SEATS.set(genesis, (first = { seats: new Map(r.seats), cohorts: new Map(r.cohorts), audiences: new Map(r.audiences) }))
+    }
+    for (const [k, v] of first.seats) r.seats.set(k, v)
+    for (const [k, v] of first.cohorts) r.cohorts.set(k, v)
+    for (const [k, v] of first.audiences) r.audiences.set(k, v)
     return r
   }
 
@@ -3464,6 +3552,11 @@ export class AuthorityRegisters {
       staleGroups: this.staleGroups,
       branchPolicies: this.branchPolicies,
       joinGroups: this.joinGroups,
+      removedPeople: this.removedPeople,
+      onceChanges: this.onceChanges,
+      seats: this.seats,
+      cohorts: this.cohorts,
+      audiences: this.audiences,
       quorum: this.quorum,
       proposals: this.proposals,
       delegations: this.delegations,
@@ -3517,6 +3610,11 @@ export class AuthorityRegisters {
     for (const [k, v] of record.branchPolicies) r.branchPolicies.set(k, v)
     for (const v of record.staleGroups) r.staleGroups.add(v)
     for (const [k, v] of record.joinGroups) r.joinGroups.set(k, v)
+    for (const [k, v] of record.removedPeople) r.removedPeople.set(k, v)
+    for (const [k, v] of record.onceChanges) r.onceChanges.set(k, v)
+    for (const [k, v] of record.seats) r.seats.set(k, v)
+    for (const [k, v] of record.cohorts) r.cohorts.set(k, v)
+    for (const [k, v] of record.audiences) r.audiences.set(k, v)
     r.quorum = record.quorum
     for (const [k, v] of record.proposals) r.proposals.set(k, v)
     for (const [k, v] of record.delegations) r.delegations.set(k, v)
@@ -3612,18 +3710,11 @@ export function evaluateAuthority(genesis: AuthorityGenesis, regs: AuthorityRegi
   }
 }
 
-interface AuthorityTouchedInputs {
-  readonly grants: ReadonlySet<string>
-  readonly groupMembers: ReadonlySet<string>
-  readonly rolesChanged: boolean
-  readonly fullSync: boolean
-}
-
 /**
  * Per-fold incremental Datalog session for `evaluateLogAuthority` / `replayAuthority`:
  * - Owns a dedicated `IncrementalDatalogViews` (no cross-peer thrash on the global cache).
- * - Applies exact O(delta) `grant` / `group_member` / `role_cap` deltas under the standard rule set
- *   (zero Datalog work on non-Datalog facts such as `bind`, `display_name`, `domain_*`, etc.).
+ * - Applies the exact `grant` / `group_member` / `role_cap` deltas under the standard rule set. A rule
+ *   set reads sets of people and roles only, so somebody's own grant or membership is no delta.
  * - Serves O(1) live indexed lookups via `liveLookup` without cloning `TupleSet`s or rebuilding
  *   hash-trie indexes on every intermediate fact; snapshots `ReferenceResult` once at the end.
  */
@@ -3653,60 +3744,15 @@ export class AuthorityFoldSession {
     this.#engine.syncBaseFactsSync(input.facts, {})
   }
 
-  advance(prev: AuthorityRegisters, next: AuthorityRegisters, touched: AuthorityTouchedInputs): () => void {
+  /** Goes on from `prev` to `next`; the result goes back. */
+  advance(prev: AuthorityRegisters, next: AuthorityRegisters): () => void {
     const nextRules = authorityRulesOf(next)
-    const standardFastPath =
-      !touched.fullSync &&
-      nextRules.ref === STANDARD_AUTHORITY_RULES_REF &&
-      this.#rules.ref === STANDARD_AUTHORITY_RULES_REF &&
-      prev.delegations.size === 0 &&
-      next.delegations.size === 0
-
-    if (standardFastPath) {
-      if (touched.grants.size === 0 && touched.groupMembers.size === 0 && !touched.rolesChanged) {
-        return () => undefined
-      }
-      const grantInserts: DatalogTuple[] = []
-      const grantRetractions: DatalogTuple[] = []
-      for (const k of touched.grants) {
-        const b = prev.grants.get(k)
-        const a = next.grants.get(k)
-        if (b !== undefined && a !== undefined && (b.untilMs ?? NEVER) === (a.untilMs ?? NEVER)) continue
-        if (b !== undefined) grantRetractions.push([sv(b.subject), sv(b.role), sv(b.target), vInt(b.untilMs ?? NEVER)])
-        if (a !== undefined) grantInserts.push([sv(a.subject), sv(a.role), sv(a.target), vInt(a.untilMs ?? NEVER)])
-      }
-      const memberInserts: DatalogTuple[] = []
-      const memberRetractions: DatalogTuple[] = []
-      for (const k of touched.groupMembers) {
-        const b = prev.groupMembers.get(k)
-        const a = next.groupMembers.get(k)
-        if (b !== undefined && a !== undefined && (b.untilMs ?? NEVER) === (a.untilMs ?? NEVER)) continue
-        if (b !== undefined) memberRetractions.push([sv(b.group), sv(b.member), vInt(b.untilMs ?? NEVER)])
-        if (a !== undefined) memberInserts.push([sv(a.group), sv(a.member), vInt(a.untilMs ?? NEVER)])
-      }
-      const roleInserts: DatalogTuple[] = []
-      const roleRetractions: DatalogTuple[] = []
-      if (touched.rolesChanged) {
-        const roleNames = new Set([...prev.roleDefs.keys(), ...next.roleDefs.keys()])
-        for (const name of roleNames) {
-          const bCaps = new Set(prev.roleDefs.get(name)?.caps ?? [])
-          const aCaps = new Set(next.roleDefs.get(name)?.caps ?? [])
-          for (const c of bCaps) if (!aCaps.has(c)) roleRetractions.push([sv(name), sv(c)])
-          for (const c of aCaps) if (!bCaps.has(c)) roleInserts.push([sv(name), sv(c)])
-        }
-      }
-      const inserts: Record<string, DatalogTuple[]> = {}
-      const retractions: Record<string, DatalogTuple[]> = {}
-      let deltaCount = 0
-      if (grantInserts.length > 0) { inserts['grant'] = grantInserts; deltaCount += grantInserts.length }
-      if (grantRetractions.length > 0) { retractions['grant'] = grantRetractions; deltaCount += grantRetractions.length }
-      if (memberInserts.length > 0) { inserts['group_member'] = memberInserts; deltaCount += memberInserts.length }
-      if (memberRetractions.length > 0) { retractions['group_member'] = memberRetractions; deltaCount += memberRetractions.length }
-      if (roleInserts.length > 0) { inserts['role_cap'] = roleInserts; deltaCount += roleInserts.length }
-      if (roleRetractions.length > 0) { retractions['role_cap'] = roleRetractions; deltaCount += roleRetractions.length }
-      if (deltaCount === 0) return () => undefined
+    if (nextRules.ref === STANDARD_AUTHORITY_RULES_REF && this.#rules.ref === STANDARD_AUTHORITY_RULES_REF) {
+      const { inserts, retractions } = standardDelta(prev, next)
+      const delta = [...Object.values(inserts), ...Object.values(retractions)].reduce((n, tuples) => n + tuples.length, 0)
+      if (delta === 0) return () => undefined
       authorityEvaluationCounters.evaluations++
-      authorityEvaluationCounters.baseTuples += deltaCount
+      authorityEvaluationCounters.baseTuples += delta
       try {
         this.#engine.applyDeltaSync({ inserts, retractions }, {})
       } catch (err) {
@@ -3757,6 +3803,35 @@ export class AuthorityFoldSession {
   }
 }
 
+/** What the standard rule set's inputs lose and gain from `prev` to `next`, by relation. */
+function standardDelta(prev: AuthorityRegisters, next: AuthorityRegisters): { readonly inserts: Record<string, DatalogTuple[]>; readonly retractions: Record<string, DatalogTuple[]> } {
+  const inserts: Record<string, DatalogTuple[]> = {}, retractions: Record<string, DatalogTuple[]> = {}
+  const compare = <T>(relation: string, was: readonly T[], now: readonly T[], tuple: (row: T) => DatalogTuple): void => {
+    const [a, b] = [new Set(was.map(String)), new Set(now.map(String))]
+    const [gone, come] = [was.filter(row => !b.has(String(row))), now.filter(row => !a.has(String(row)))]
+    if (gone.length > 0) (retractions[relation] ??= []).push(...gone.map(tuple))
+    if (come.length > 0) (inserts[relation] ??= []).push(...come.map(tuple))
+  }
+  const [a, b] = [memberIndex(prev), memberIndex(next)]
+  for (const key of keysChanged(a.setGrants, b.setGrants)) {
+    const [subject, target] = key.split('\u0000') as [string, string]
+    compare('grant', a.setGrants.get(key) ?? [], b.setGrants.get(key) ?? [], ([role, until]) => [sv(subject), sv(role), sv(target), vInt(until)])
+  }
+  for (const cohort of keysChanged(prev.cohorts, next.cohorts)) {
+    const direct = directGrant(cohort)
+    if (direct !== null && !prev.cohorts.has(cohort)) (inserts['grant'] ??= []).push([sv(cohort), sv(direct.role), sv(direct.target), vInt(NEVER)])
+  }
+  const nested = (m: GroupMemberRegister | undefined): readonly (readonly [string, string, number])[] =>
+    (m === undefined || isSomebody(m.member) ? [] : [[m.group, m.member, m.untilMs ?? NEVER]])
+  for (const key of keysChanged(prev.groupMembers, next.groupMembers)) {
+    compare('group_member', nested(prev.groupMembers.get(key)), nested(next.groupMembers.get(key)), ([g, m, until]) => [sv(g), sv(m), vInt(until)])
+  }
+  for (const name of keysChanged(prev.roleDefs, next.roleDefs)) {
+    compare('role_cap', prev.roleDefs.get(name)?.caps ?? [], next.roleDefs.get(name)?.caps ?? [], cap => [sv(name), sv(cap)])
+  }
+  return { inserts, retractions }
+}
+
 /** The parent of every target the page names (`target_parent`), for a rule set that reads it. */
 function targetParentsOf(genesis: AuthorityGenesis, regs: AuthorityRegisters): (readonly [string, string])[] {
   const out: [string, string][] = []
@@ -3783,19 +3858,14 @@ export function authorityEvaluationInput(
   regs: AuthorityRegisters,
   rules: AuthorityRuleSet = authorityRulesOf(regs),
 ): { readonly program: AnalyzedProgram; readonly facts: Record<string, DatalogTuple[]> } {
+  const { leading, memberOf } = memberIndex(regs)
   const data: AuthorityInputData = {
-    grants: grantTuples(regs),
+    grants: setGrants(regs),
+    direct: [...regs.cohorts.keys()].filter(c => directGrant(c) !== null),
     roles: [...regs.roleDefs.values()],
-    groupMembers: [...regs.groupMembers.values()].map(m => [m.group, m.member, m.untilMs ?? NEVER] as const),
-    actsAs: [...regs.devices].flatMap(([subject, hex]) => {
-      const account = regs.accounts.get(hex)
-      return account === undefined ? [] : [[subject, account] as const]
-    }),
-    revoked: [...regs.devices].filter(([, hex]) => regs.revoked.has(hex)).map(([subject]) => subject),
-    banned: [...regs.banned].map(b => (b.startsWith('account:') ? `acct:${b.slice(8)}` : deviceSubjectOf(b))),
+    groupMembers: [...leading.keys()].flatMap(set => (memberOf.get(set) ?? []).map(([group, until]) => [group, set, until] as const)),
     cuts: [...regs.cuts],
     targetParents: targetParentsOf(genesis, regs),
-    attestedGroups: [...regs.joinGroups].flatMap(([hex, groups]) => groups.map(g => [deviceSubjectOf(hex), `org:${g}`, NEVER] as const)),
   }
   return { program: rules.analyzed, facts: authorityInputFacts(data, rules.inputs) }
 }
@@ -3805,6 +3875,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_WRONG_TARGET'
   | 'AUTHORITY_MALFORMED'
   | 'AUTHORITY_UNAUTHORIZED'
+  /** Somebody would have more devices, groups and roles of their own than a seat has room for (`MAX_SLOTS`). */
+  | 'AUTHORITY_SEAT_FULL'
   /** The device or account is banned (`ban`). */
   | 'AUTHORITY_BANNED'
   | 'AUTHORITY_ATTESTATION_INVALID'
@@ -3937,13 +4009,53 @@ function inlineBodyRefusal(ref: string, bytes: Uint8Array, maxBytes: number): Au
  * capability on the page (the approvers together act as one holder of them).
  */
 function withQuorumCaps(state: AuthorityState, author: string, gated: readonly string[]): AuthorityState {
-  const extra = gated.map(c => [c, PAGE, NEVER] as const)
+  const who = actsAs(state, author)
   return {
     ...state,
-    subjectCap: (s, cap, t) => (s === author && t === PAGE && gated.includes(cap) ? [NEVER] : state.subjectCap(s, cap, t)),
-    subjectCapsOn: (s, t) => (s === author && t === PAGE ? [...state.subjectCapsOn(s, t), ...gated.map(c => [c, NEVER] as const)] : state.subjectCapsOn(s, t)),
-    subjectCapsOf: s => (s === author ? [...state.subjectCapsOf(s), ...extra] : state.subjectCapsOf(s)),
+    directOf: w => (w === who ? [...state.directOf(w), [QUORUM, NEVER] as const] : state.directOf(w)),
+    subjectCap: (s, cap, t) => (s === QUORUM ? (t === PAGE && gated.includes(cap) ? [NEVER] : []) : state.subjectCap(s, cap, t)),
+    subjectCapsOn: (s, t) => (s === QUORUM ? (t === PAGE ? gated.map(c => [c, NEVER] as const) : []) : state.subjectCapsOn(s, t)),
+    subjectCapsOf: s => (s === QUORUM ? gated.map(c => [c, PAGE, NEVER] as const) : state.subjectCapsOf(s)),
   }
+}
+/** What the approvers of a proposal hold together. No list gives a role without a name, so nobody is in it otherwise. */
+const QUORUM = listCohort('', 'quorum')
+
+/**
+ * Bring the seats, cohorts and audiences of `next` up to date with a fact, once its rights are worked out
+ * (`after`). Returns somebody whose devices and cohorts are more than a seat has room for.
+ */
+function settleRights(genesis: AuthorityGenesis, before: AuthorityRegisters | undefined, next: AuthorityRegisters, after: AuthorityState, fact: {
+  readonly id: Uint8Array
+  readonly fresh: readonly string[]
+  readonly again?: Iterable<string>
+  readonly secrets?: ReadonlyMap<string, Uint8Array>
+  readonly offered?: ReadonlyMap<string, Uint8Array>
+  readonly declared?: ReadonlyMap<string, AudienceQuestion | undefined>
+}): string | null {
+  const members = memberIndex(next)
+  const { people, ways } = members.changes
+  return settleSeats(next, before === undefined ? { state: after, knows: () => false } : seatSide(before), { ...seatSide(next), state: after }, members, {
+    id: fact.id,
+    atMs: next.timeMs,
+    people: new Set([...people, ...fact.again ?? [], ...fact.secrets?.keys() ?? [], ...fact.offered?.keys() ?? []]),
+    secrets: fact.secrets ?? new Map(),
+    offered: fact.offered ?? new Map(),
+    ways: ways || before === undefined || leadsElsewhere(genesis, before, next),
+    fresh: fact.fresh,
+    declared: fact.declared ?? new Map(),
+    roles: next.roleDefs,
+  })
+}
+
+/** Whether what a set of people is granted may count for something else now: by a role, a cut, a rule set, or the domain of a topic and who reads it. */
+function leadsElsewhere(genesis: AuthorityGenesis, before: AuthorityRegisters, next: AuthorityRegisters): boolean {
+  const some = <K>(keys: Iterable<K>, differs: (key: K) => boolean = () => true): boolean => { for (const key of keys) if (differs(key)) return true; return false }
+  const domainOf = topicDomainsOf(genesis)
+  const isPrivate = (regs: AuthorityRegisters, domain: string): boolean => (domainPrivacyAt(regs, domain, regs.timeMs)?.content ?? 'public') !== 'public'
+  return some(keysChanged(before.roleDefs, next.roleDefs)) || some(keysChanged(before.cuts, next.cuts)) || authorityRulesOf(before) !== authorityRulesOf(next) ||
+    some(keysChanged(before.bindings, next.bindings), t => (before.bindings.get(t)?.domain ?? domainOf(t)) !== (next.bindings.get(t)?.domain ?? domainOf(t))) ||
+    some(next.domainPrivacy.keys(), d => isPrivate(before, d) !== isPrivate(next, d))
 }
 
 /** Whether adding `member` to `group` would close a cycle or nest groups deeper than `MAX_GROUP_DEPTH`. */
@@ -4000,7 +4112,7 @@ const EPOCH_EXPIRIES = new WeakMap<AuthorityRegisters, Map<string, number>>()
 export function epochReaderExpired(stateOf: () => AuthorityState, regs: AuthorityRegisters, group: string, epoch: number, t: number): boolean {
   const g = regs.groups.get(group)
   if (g === undefined || g.currentEpoch !== epoch) return false
-  const expiries = indexesOf(regs).expiries
+  const expiries = endsOf(regs)
   if (!expiryPassed(expiries, g.startedMs, t)) return false
   let perGroup = EPOCH_EXPIRIES.get(regs)
   if (perGroup === undefined) EPOCH_EXPIRIES.set(regs, perGroup = new Map<string, number>())
@@ -4045,19 +4157,19 @@ function expiryPassed(expiries: readonly number[], from: number, to: number): bo
 /** Assertions that can take `read` away from someone (then key groups may need a new epoch). */
 const NARROWING: ReadonlySet<string> = new Set([
   'admit', 'revoke_device', 'revoke_keyring', 'grant', 'revoke_grant', 'role', 'group_member', 'target_policy', 'ban', 'delegate', 'import',
-  'guardians', 'authority_rules', 'recover', 'domain_privacy', 'propose', 'endorse',
+  'guardians', 'authority_rules', 'recover', 'domain_privacy', 'propose', 'endorse', 'remove_person',
 ])
 
 /** Whose capabilities `a` takes away without the author having to govern, and from when on: at once, or from a nearer end. */
 function endedBy(regs: AuthorityRegisters, a: AuthorityAssertion, at: number): readonly { readonly subject: string; readonly fromMs: number }[] {
   const nearer = (subject: string, prior: { readonly untilMs?: number } | undefined, untilMs: number | undefined) =>
     prior === undefined || untilMs === undefined || untilMs >= (prior.untilMs ?? Infinity) ? [] : [{ subject, fromMs: Math.max(at, untilMs + 1) }]
-  // An account's rights are no keyring's
+  // An account's rights are no keyring's, and what a key of an account is given is the account's
   const ends = a.relation === 'revoke_grant' ? [{ subject: a.subject, fromMs: at }]
     : a.relation === 'grant' ? nearer(a.subject, regs.grants.get(grantKey(a.subject, a.role, a.target)), a.untilMs)
     : a.relation === 'group_member' ? (a.remove === true ? [{ subject: a.member, fromMs: at }] : nearer(a.member, regs.groupMembers.get(groupMemberKey(a.group, a.member)), a.untilMs))
     : a.relation === 'ban' && a.banned && !a.subject.startsWith('account:') ? [{ subject: deviceSubjectOf(a.subject), fromMs: at }] : []
-  return ends.filter(e => subjectKind(e.subject) !== 'account')
+  return ends.filter(e => subjectKind(e.subject) !== 'account' && (subjectKind(e.subject) !== 'device' || personOf(regs, e.subject) === e.subject))
 }
 
 /** The grant `invite` creation checks dominance for: the invite's role, to a key not yet known. */
@@ -4163,13 +4275,17 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
   return true
 }
 
+/** The keys that order a domain by these rules, or did. */
+export const orderingKeys = (segments: readonly FinalitySegment[]): readonly string[] =>
+  segments.flatMap(({ verifier: { policy } }) => (isSequencePolicy(policy) ? sequenceMembers(policy).map(m => m.key) : []))
+
 const ORDERING_SUBJECTS = new WeakMap<readonly FinalitySegment[], ReadonlySet<string>>()
 /** Whether `subject` is a key that orders a domain, or did. */
-function ordersDomain(regs: Pick<AuthorityRegistersRecord, 'domainFinality'>, subject: string): boolean {
+export function ordersDomain(regs: Pick<AuthorityRegistersRecord, 'domainFinality'>, subject: string): boolean {
   for (const segments of regs.domainFinality.values()) {
     let subjects = ORDERING_SUBJECTS.get(segments)
     if (subjects === undefined) {
-      subjects = new Set(segments.flatMap(({ verifier: { policy } }) => isSequencePolicy(policy) ? sequenceMembers(policy).map(m => deviceSubjectOf(m.key)) : []))
+      subjects = new Set(orderingKeys(segments).map(deviceSubjectOf))
       ORDERING_SUBJECTS.set(segments, subjects)
     }
     if (subjects.has(subject)) return true
@@ -4180,9 +4296,10 @@ function ordersDomain(regs: Pick<AuthorityRegistersRecord, 'domainFinality'>, su
 /** Refuse `regs`, which a fact made of `before`, where a key that orders a domain, or did, is or was a device, holds a role or a group, or signs anything else. */
 function orderingKeyRefusal(genesis: AuthorityGenesis, before: AuthorityRegisters, regs: AuthorityRegisters): AuthorityRejected | null {
   const policies = [...regs.domainFinality.values()].flatMap(segments => segments.map(s => s.verifier.policy))
-  const held = new Set([...[...regs.grants.values()].map(g => g.subject), ...[...regs.groupMembers.values()].map(m => m.member)])
-  const problem = orderingKeyProblem(policies, key => regs.devices.has(deviceSubjectOf(key)) || delegatedDevices(before).has(key) ? 'is or was a device of this log'
-    : genesis.trustedIssuers.includes(key) ? 'signs guests in' : held.has(deviceSubjectOf(key)) ? 'holds a role or a group' : null)
+  const { memberOf } = memberIndex(regs), was = memberIndex(before)
+  const holds = (subject: string): boolean => (memberOf.get(subject) ?? []).some(([set]) => directGrant(set) !== null || !isOwnCohort(set))
+  const problem = orderingKeyProblem(policies, key => regs.devices.has(deviceSubjectOf(key)) || isListed(was, deviceSubjectOf(key)) ? 'is or was a device of this log'
+    : genesis.trustedIssuers.includes(key) ? 'signs guests in' : holds(deviceSubjectOf(key)) ? 'holds a role or a group' : null)
   return problem === null ? null : reject('ORDERING_KEY_IN_USE', problem.slice('ORDERING_KEY_IN_USE: '.length))
 }
 
@@ -4196,6 +4313,8 @@ export function applyAuthorityFact(
   signatureChecked = false,
   /** Optional per-fold incremental session (used by `evaluateLogAuthority` / `replayAuthority` for O(A) folds). */
   fold?: AuthorityFoldSession,
+  /** The fact's id, from a caller that has it: making it encodes the whole fact. */
+  factId?: string,
 ): AuthorityApplyResult {
   if (!signatureChecked && !verifySignedFact(fact)) return reject('AUTHORITY_INVALID_SIGNATURE', 'fact signature does not verify')
   if (fact.target.kind !== 'log' || fact.target.logId !== genesis.logId || fact.label !== 'public') {
@@ -4209,10 +4328,13 @@ export function applyAuthorityFact(
   }
   const selfJoins = assertions.filter(a => a.relation === 'join' || a.relation === 'open_join')
   // A join stands alone, except an attested join followed by the redemption of an invite bound to its
-  // account, then the joining device's wrap key (so it is sealed keys without coming back), then its
-  // display name (so the others know it by the name its person confirmed, without another fact)
+  // account, then the joining device's wrap key (so it is sealed keys without coming back), then the
+  // commitment of its person's secret, then its display name (so the others know it by the name its
+  // person confirmed), all without another fact
   const named = assertions.at(-1)?.relation === 'display_name' ? assertions.slice(0, -1) : assertions
-  const joinParts = named.at(-1)?.relation === 'wrap_key' ? named.slice(0, -1) : named
+  const secret = named.at(-1)
+  const secretless = secret?.relation === 'seat_secret' ? named.slice(0, -1) : named
+  const joinParts = secretless.at(-1)?.relation === 'wrap_key' ? secretless.slice(0, -1) : secretless
   const boundRedemption = joinParts.length === 2 && joinParts[0]!.relation === 'join' && joinParts[1]!.relation === 'redeem'
   const selfAdmission = joinParts.length === 1 && ['join', 'open_join', 'redeem'].includes(joinParts[0]!.relation)
   if (assertions.length === 0 || (selfJoins.length > 0 && !selfAdmission && !boundRedemption)) {
@@ -4221,7 +4343,10 @@ export function applyAuthorityFact(
   // The name a join carries is applied once the join is decided (below): to the member, or to its request
   const joinName = (selfAdmission || boundRedemption) && named !== assertions ? (assertions.at(-1) as Extract<AuthorityAssertion, { relation: 'display_name' }>).displayName : undefined
   if (joinName === null) return reject('AUTHORITY_MALFORMED', 'a join names its device, it does not clear a name')
-  const ruled = joinName === undefined ? assertions : named
+  // So is its secret, which gives no new one to somebody who has one already
+  const joinSecret = (selfAdmission || boundRedemption) && secret?.relation === 'seat_secret' ? secret : undefined
+  if (joinSecret?.once !== undefined) return reject('AUTHORITY_MALFORMED', 'a join changes no key for things done once')
+  const ruled = joinSecret !== undefined ? secretless : joinName === undefined ? assertions : named
   if (assertions.length > 1 && assertions.some(a => a.relation === 'propose' || a.relation === 'endorse' || a.relation === 'withdraw_proposal')) {
     return reject('AUTHORITY_MALFORMED', 'a proposal, endorsement or withdrawal stands alone in its fact')
   }
@@ -4244,22 +4369,55 @@ export function applyAuthorityFact(
   const creatorSubjects = new Set([creator, ...(genesis.creatorAccountId !== undefined ? [`acct:${genesis.creatorAccountId}`] : [])])
   // Key groups this fact starts an epoch of (their keys go only to members entitled now)
   const rotated = new Set<string>()
-  const touchedGrants = new Set<string>()
-  const touchedMembers = new Set<string>()
-  let rolesChanged = false
-  let fullSync = false
   let pendingJoin: PendingJoin | undefined
   let boundInvite: { readonly inviteId: string; readonly role: string; readonly grants: boolean } | undefined
   // Whether this fact applied a proposal (then the quorum consented to what it changes)
   let appliedProposal = false
+  // What this fact says of seats and audiences: secrets by person (those of joins only where none counts), seats to write anew, questions
+  const secrets = new Map<string, Uint8Array>(), offered = new Map<string, Uint8Array>()
+  const again = new Set<string>()
+  const declared = new Map<string, AudienceQuestion | undefined>()
   // Devices this fact recovered (`recover`): the guardians the page set decided their identity
   const recovered = new Set<string>()
-  // Who got a key, a grant or a group in this fact, and whether it changed a finality: no key that orders may be among them
+  // Which keys came in by this fact, and whether it changed a finality: no key that orders may be among them
   const enrolled = new Set<string>()
   let refinalized = false
   const enrol = (subject: string, device: string): void => {
     next.devices.set(subject, device)
     enrolled.add(subject)
+  }
+  /** Who was given something by this fact so far, by a grant or into a group. */
+  const given = new Set<string>()
+  /** Take somebody's own grants and memberships. */
+  const takeAll = (who: string): void => {
+    for (const [set] of memberIndex(next).memberOf.get(who) ?? []) {
+      const direct = directGrant(set)
+      if (direct !== null) next.grants.delete(grantKey(who, direct.role, direct.target))
+      else next.groupMembers.delete(groupMemberKey(set, who))
+    }
+  }
+  /** Who has what is given to `subject`: a key that acts for an account has nothing beside it, so all its person's devices have the same. */
+  const holderOf = (subject: string): string => (subjectKind(subject) === 'device' ? personOf(next, subject) : subject)
+  /** Whoever was removed is back once they are granted something, or put into a group, by name. */
+  const welcome = (subject: string): void => { if (subjectKind(subject) === 'account') next.removedPeople.delete(subject.slice('acct:'.length)) }
+  /** Let `device` act for `account`. What it held itself is its person's from then on, as it would be had it been given after. */
+  const bind = (device: string, account: string): void => {
+    const [key, person] = [deviceSubjectOf(device), accountSubject(account)]
+    // The usual device comes with nothing: then the index of members is not needed in the middle of the fact
+    const held = given.has(key) || memberIndex(regs).memberOf.has(key) ? memberIndex(next).memberOf.get(key) ?? [] : []
+    if (held.length > 0) takeAll(key)
+    next.accounts.set(device, account)
+    const later = (a: number, b: number): { readonly untilMs?: number } => (Math.max(a, b) === NEVER ? {} : { untilMs: Math.max(a, b) })
+    for (const [set, until] of held) {
+      const direct = directGrant(set)
+      if (direct !== null) {
+        const grant = { subject: person, role: direct.role, target: direct.target }, k = grantKey(person, direct.role, direct.target), own = next.grants.get(k)
+        next.grants.set(k, { ...grant, ...later(until, own === undefined ? 0 : own.untilMs ?? NEVER) })
+      } else if (!isOwnCohort(set)) {
+        const k = groupMemberKey(set, person), own = next.groupMembers.get(k)
+        next.groupMembers.set(k, { group: set, member: person, ...later(until, own === undefined ? 0 : own.untilMs ?? NEVER) })
+      }
+    }
   }
   const removeDevice = (device: string): void => {
     const subject = deviceSubjectOf(device)
@@ -4278,13 +4436,11 @@ export function applyAuthorityFact(
     const via = next.returned.get(device)
     next.returned.delete(device)
     if (via !== undefined) for (const [k, r] of next.returned) if (r.keyringHex === device) next.returned.set(k, { ...r, keyringHex: via.keyringHex })
-    next.joinGroups.delete(device)
     next.joinRequests.delete(device)
     next.recoveryRequests.delete(device)
     next.displayNames.delete(displayNameKey(device, undefined))
     // A removed key keeps no grant and no membership: re-admitting it starts from nothing
-    for (const [k, g] of next.grants) if (g.subject === subject) { next.grants.delete(k); touchedGrants.add(k) }
-    for (const [k, m] of next.groupMembers) if (m.member === subject) { next.groupMembers.delete(k); touchedMembers.add(k) }
+    takeAll(subject)
   }
   const isKeyring = (device: string): boolean => next.guardians?.keyringHex === device
   // The keyring whose vote let a device in (a proposal's), and whether another account agreed to the proposal
@@ -4324,11 +4480,22 @@ export function applyAuthorityFact(
     if (request?.displayName === undefined || next.accounts.get(device) !== request.accountId) return
     next.displayNames.set(displayNameKey(device, request.accountId), request.displayName)
   }
+  // An organization is its account's, on all its devices: the latest sign-in says which it is in
+  const setOrganizations = (account: string, groups: readonly string[]): void => {
+    if (groups.length > 0) next.joinGroups.set(account, groups)
+    else next.joinGroups.delete(account)
+  }
   const putGrant = (subject: string, role: string, target: string, untilMs?: number): void => {
     const k = grantKey(subject, role, target)
+    given.add(subject)
     next.grants.set(k, { subject, role, target, ...(untilMs !== undefined ? { untilMs } : {}) })
-    touchedGrants.add(k)
-    enrolled.add(subject)
+  }
+
+  /** Whether this fact also redeems an invitation that was made after `account` was removed. */
+  const invitedSince = (account: string): boolean => {
+    const redeemed = joinParts[1]
+    const invite = redeemed?.relation === 'redeem' ? next.invites.get(redeemed.inviteId) : undefined
+    return invite !== undefined && invite.madeAtMs > next.removedPeople.get(account)!
   }
 
   /** How one run checks: the state it judges by, and the capability check (quorum-gated for a fact's own assertions). */
@@ -4436,6 +4603,9 @@ export function applyAuthorityFact(
           if (a.accountId !== undefined && a.accountId !== verified) {
             const undom = dominate(`acct:${a.accountId}`, `binding a key to account ${a.accountId}`)
             if (undom !== null) return undom
+            // What the key holds itself goes to all the account's devices, and here the key did not ask for that
+            const theirs = removed ? null : dominate(deviceSubjectOf(a.principalHex), `binding this key to account ${a.accountId}`)
+            if (theirs !== null) return theirs
             if (outranked(author, a.principalHex)) return refuseOutranked(a.principalHex)
           }
           const request = next.joinRequests.get(a.principalHex)
@@ -4449,7 +4619,7 @@ export function applyAuthorityFact(
             // Bound to another account than it signed in as, it is no longer the service's to vouch for
             if (!approved || (next.settledJoins.has(a.principalHex) && next.accounts.get(a.principalHex) === a.accountId)) next.settledJoins.set(a.principalHex, approved)
             else next.settledJoins.delete(a.principalHex)
-            next.accounts.set(a.principalHex, a.accountId)
+            bind(a.principalHex, a.accountId)
           } else if (removed) {
             // Re-admitted as it was: it keeps its account only when the admitter dominates that
             // account (as binding it anew would need), else it comes back a bare key
@@ -4495,36 +4665,39 @@ export function applyAuthorityFact(
         case 'grant':
         case 'revoke_grant': {
           const revoke = a.relation === 'revoke_grant'
+          const subject = holderOf(a.subject)
           if (sealedGrants(a.target)) return reject('AUTHORITY_SEALED', `grants on ${a.target} are sealed`)
           if (governSealed()) return reject('AUTHORITY_SEALED', 'the authority is sealed')
-          const key = grantKey(a.subject, a.role, a.target)
+          const key = grantKey(subject, a.role, a.target)
           const held = next.grants.get(key)
           if (revoke && held === undefined) return reject('AUTHORITY_MALFORMED', `no grant of ${a.role} on ${a.target} to ${a.subject}`)
           // The creator's own owner grant is the creator's to change; once the key that made the page is out,
           // its account's devices' (which hold what the role gives, checked below)
           const heir = regs.revoked.has(genesis.creatorPublicKeyHex) && genesis.creatorAccountId !== undefined &&
             (trustsSignIn(next) ? next.accounts.get(author) : approvedAccount(next, author)) === genesis.creatorAccountId
-          if (held !== undefined && a.role === 'owner' && a.target === PAGE && creatorSubjects.has(a.subject) && author !== genesis.creatorPublicKeyHex && !heir) {
+          if (held !== undefined && a.role === 'owner' && a.target === PAGE && creatorSubjects.has(subject) && author !== genesis.creatorPublicKeyHex && !heir) {
             return reject('AUTHORITY_UNAUTHORIZED', "only the creator changes the creator's owner grant")
           }
-          const refused = grantable(a, `${revoke ? 'revoking' : 'granting'} ${a.role}`, revoke)
+          const refused = grantable({ subject, role: a.role, target: a.target }, `${revoke ? 'revoking' : 'granting'} ${a.role}`, revoke)
           if (refused !== null) return refused
           if (!revoke && subjectKind(a.subject) === 'device' && !next.devices.has(a.subject) && !/^pid:[0-9a-f]{64}$/u.test(a.subject)) {
             return reject('AUTHORITY_MALFORMED', `not a device key: ${a.subject}`)
           }
-          if (revoke) { next.grants.delete(key); touchedGrants.add(key) }
-          else putGrant(a.subject, a.role, a.target, a.relation === 'grant' ? a.untilMs : undefined)
+          if (revoke) next.grants.delete(key)
+          else { welcome(subject); putGrant(subject, a.role, a.target, a.relation === 'grant' ? a.untilMs : undefined) }
           break
         }
         case 'role': {
           const refused = governs('defining a role')
           if (refused !== null) return refused
           if (next.isSealed('role', a.name)) return reject('AUTHORITY_SEALED', `role ${a.name} is sealed`)
+          if (!next.roleDefs.has(a.name) && (declared.get(a.name) ?? (declared.has(a.name) ? undefined : next.audiences.get(a.name))) !== undefined) {
+            return reject('AUTHORITY_MALFORMED', `${a.name} is an audience of this page`)
+          }
           if (a.name === 'owner') return reject('AUTHORITY_MALFORMED', 'the owner role holds every runtime capability, always')
           if (a.caps === null) {
             if ([...next.grants.values()].some(g => g.role === a.name)) return reject('AUTHORITY_MALFORMED', `grants still name ${a.name}: revoke them first`)
             next.roleDefs.delete(a.name)
-            rolesChanged = true
             break
           }
           // Whoever defines a role holds what it gives: a definition is a grant to everyone who holds it
@@ -4533,7 +4706,6 @@ export function applyAuthorityFact(
             if (missing !== null) return missing
           }
           next.roleDefs.set(a.name, { name: a.name, label: a.label, caps: [...a.caps].sort() })
-          rolesChanged = true
           break
         }
         case 'capability': {
@@ -4545,7 +4717,6 @@ export function applyAuthorityFact(
             if (next.isSealed('role', r)) return reject('AUTHORITY_SEALED', `role ${r} is sealed`)
             if (!def.caps.includes(a.name)) {
               next.roleDefs.set(r, { ...def, caps: [...def.caps, a.name].sort() })
-              rolesChanged = true
             }
           }
           next.capabilities.set(a.name, { label: a.label, ...(a.description !== undefined ? { description: a.description } : {}) })
@@ -4555,18 +4726,18 @@ export function applyAuthorityFact(
           const refused = need('admit', PAGE, 'changing a group') ?? dominate(a.group, `changing ${a.group}`)
           if (refused !== null) return refused
           if (governSealed()) return reject('AUTHORITY_SEALED', 'the authority is sealed')
-          const key = groupMemberKey(a.group, a.member)
+          const member = holderOf(a.member)
+          const key = groupMemberKey(a.group, member)
           if (a.remove === true) {
             if (!next.groupMembers.has(key)) return reject('AUTHORITY_MALFORMED', `${a.member} is not in ${a.group}`)
             next.groupMembers.delete(key)
-            touchedMembers.add(key)
             break
           }
           const problem = groupNestingProblem(next.groupMembers, a.group, a.member)
           if (problem !== null) return reject('AUTHORITY_MALFORMED', problem)
-          next.groupMembers.set(key, { group: a.group, member: a.member, ...(a.untilMs !== undefined ? { untilMs: a.untilMs } : {}) })
-          enrolled.add(a.member)
-          touchedMembers.add(key)
+          welcome(member)
+          given.add(member)
+          next.groupMembers.set(key, { group: a.group, member, ...(a.untilMs !== undefined ? { untilMs: a.untilMs } : {}) })
           break
         }
         case 'target_policy': {
@@ -4610,23 +4781,25 @@ export function applyAuthorityFact(
           if (request === undefined) return reject('AUTHORITY_MALFORMED', 'no such join request')
           const role = a.role ?? request.role ?? next.defaultRole ?? undefined
           if (role === undefined && request.accountId === undefined) return reject('AUTHORITY_MALFORMED', 'approving a key that signed in as no account names a role')
-          const subject = deviceSubjectOf(a.principalHex)
+          const device = deviceSubjectOf(a.principalHex)
+          const subject = request.accountId !== undefined ? accountSubject(request.accountId) : device
           let refused = need('admit', PAGE, 'approving a join')
           // What it inherits through its account, and the role it is granted, are the approver's to give
           if (refused === null && request.accountId !== undefined) refused = dominate(`acct:${request.accountId}`, `letting in a device of ${request.accountId}`)
           if (refused === null && role !== undefined) refused = grantable({ subject, role, target: PAGE }, `approving a join as ${role}`)
           if (refused !== null) return refused
           next.joinRequests.delete(a.principalHex)
-          enrol(subject, a.principalHex)
+          enrol(device, a.principalHex)
           letIn(a.principalHex, author)
           if (request.accountId !== undefined) {
-            next.accounts.set(a.principalHex, request.accountId)
+            next.removedPeople.delete(request.accountId)
+            bind(a.principalHex, request.accountId)
             next.settledJoins.set(a.principalHex, true)
           }
-          if (request.groups !== undefined && request.groups.length > 0) next.joinGroups.set(a.principalHex, request.groups)
-          else next.joinGroups.delete(a.principalHex)
+          if (request.accountId !== undefined) setOrganizations(request.accountId, request.groups ?? [])
           if (role !== undefined) putGrant(subject, role, PAGE)
           adoptRequestName(a.principalHex, request)
+          if (request.commitment !== undefined) offered.set(holderOf(device), hexToBytes(request.commitment))
           break
         }
         case 'default_role': {
@@ -4662,6 +4835,7 @@ export function applyAuthorityFact(
             return reject('AUTHORITY_BANNED', 'this device or account is banned from the log')
           }
           if (next.revoked.has(author)) return reject('AUTHORITY_SELF_ADMISSION_REJECTED', 'this device was removed; an admitter re-admits it')
+          if (next.removedPeople.has(a.accountId) && !invitedSince(a.accountId)) return reject('AUTHORITY_SELF_ADMISSION_REJECTED', 'this person was removed; a new grant or invitation brings them back')
           if (next.keyringScopes.has(author)) return reject('AUTHORITY_KEYRING_ACCOUNT', 'a keyring acts for no account, so it signs in as none')
           pendingJoin = {
             device: author,
@@ -4688,6 +4862,7 @@ export function applyAuthorityFact(
           break
         }
         case 'group_epoch': {
+          if (isSeatGroup(a.group)) return reject('AUTHORITY_MALFORMED', 'such a name is for people\'s secrets')
           // A group a removed device still reads (stale), or whose current epoch a reader's expiry
           // passed (`epochReaderExpired`), may be rekeyed by any writer it holds too: a group only
           // writers hold would otherwise keep writing to the removed or expired one
@@ -4972,7 +5147,6 @@ export function applyAuthorityFact(
           if (refused !== null) return refused
           if (a.delegation === null) {
             next.delegations.delete(a.alias)
-            fullSync = true
             break
           }
           if (next.imports.get(a.alias)?.grants === undefined) {
@@ -4989,7 +5163,6 @@ export function applyAuthorityFact(
             if (missing !== null) return missing
           }
           next.delegations.set(a.alias, a.delegation)
-          fullSync = true
           break
         }
         case 'bind': {
@@ -5124,7 +5297,7 @@ export function applyAuthorityFact(
           if (sealedGrants(PAGE)) return reject('AUTHORITY_SEALED', 'grants on the page are sealed')
           const id = inviteIdOf(a.publicKeyHex)
           if (next.invites.has(id)) return reject('AUTHORITY_MALFORMED', 'this invite key is already used')
-          next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
+          next.invites.set(id, { publicKeyHex: a.publicKeyHex, role: a.role, maxUses: a.maxUses, madeAtMs: nowMs, expiresAtMs: a.expiresAtMs, uses: 0, revoked: false, redeemers: [], ...(a.accountDigest !== undefined ? { accountDigest: a.accountDigest } : {}) })
           break
         }
         case 'revoke_invite': {
@@ -5176,7 +5349,7 @@ export function applyAuthorityFact(
             break
           }
           enrol(me, author)
-          putGrant(me, inv.role, PAGE)
+          putGrant(personOf(next, me), inv.role, PAGE)
           break
         }
         case 'guest_limits': {
@@ -5196,9 +5369,8 @@ export function applyAuthorityFact(
           const refused = holds('admit') ? null : need('moderate', PAGE, 'banning')
           if (refused !== null) return refused
           const named = a.subject.startsWith('account:') ? a.subject.slice('account:'.length) : null
-          // Banning an account stops its devices, and lifting the ban gives them back what they hold
-          // themselves: a role mostly sits on the device, not on the account
-          const devices = named === null ? [a.subject] : [...next.accounts].filter(([d, account]) => account === named && !next.revoked.has(d)).map(([d]) => d).sort()
+          // Banning an account stops its devices, and lifting the ban gives back what it holds
+          const devices = named === null ? [a.subject] : [...(memberIndex(next).devices.get(accountSubject(named))?.keys() ?? [])].map(d => next.devices.get(d)!).filter(d => !next.revoked.has(d)).sort()
           const subject = named === null ? deviceSubjectOf(a.subject) : `acct:${named}`
           if (a.banned) {
             const account = named ?? next.accounts.get(a.subject)
@@ -5353,6 +5525,7 @@ export function applyAuthorityFact(
           const g = next.guardians
           if (g === null) return reject('AUTHORITY_RECOVERY_NOT_SET', 'this log has no recovery guardians')
           if (author !== g.keyringHex) return reject('AUTHORITY_UNAUTHORIZED', 'only the recovery keyring completes a recovery')
+          if (g.accountId !== undefined && next.removedPeople.has(g.accountId)) return reject('AUTHORITY_UNAUTHORIZED', 'this person was removed; a new grant or invitation brings them back')
           const request = next.recoveryRequests.get(a.principalHex)
           if (request === undefined) return reject('AUTHORITY_RECOVERY_REQUEST_UNKNOWN', 'no pending recovery request for this device')
           if (nowMs < request.requestedAtMs + g.delayMs) return reject('AUTHORITY_RECOVERY_DELAY', 'the recovery delay has not passed')
@@ -5362,17 +5535,71 @@ export function applyAuthorityFact(
           enrol(device, a.principalHex)
           // The recovered device takes the guarded identity: the account's grants through the
           // account, a key-only setter's grants copied to the new key
-          if (g.accountId !== undefined && !next.accounts.has(a.principalHex)) next.accounts.set(a.principalHex, g.accountId)
+          if (g.accountId !== undefined && !next.accounts.has(a.principalHex)) bind(a.principalHex, g.accountId)
           if (next.settledJoins.has(a.principalHex)) next.settledJoins.set(a.principalHex, true)
           next.returned.set(a.principalHex, { keyringHex: author, ...(signsInAgain(genesis, next) ? {} : { atMs: nowMs }) })
           if (g.principalHex !== undefined) {
-            const from = deviceSubjectOf(g.principalHex)
-            for (const gr of [...next.grants.values()]) if (gr.subject === from) putGrant(device, gr.role, gr.target, gr.untilMs)
+            const [from, to] = [holderOf(deviceSubjectOf(g.principalHex)), holderOf(device)]
+            if (from !== to) for (const [set, until] of memberIndex(next).memberOf.get(from) ?? []) {
+              const direct = directGrant(set)
+              if (direct !== null) putGrant(to, direct.role, direct.target, until === NEVER ? undefined : until)
+            }
           }
           next.wrapKeys.set(a.principalHex, request.wrapKeyHex)
           next.joinRequests.delete(a.principalHex)
           next.recoveryRequests.delete(a.principalHex)
           recovered.add(a.principalHex)
+          break
+        }
+        case 'remove_person': {
+          const who = accountSubject(a.accountId)
+          if (a.accountId === genesis.creatorAccountId || next.accounts.get(genesis.creatorPublicKeyHex) === a.accountId) {
+            return reject('AUTHORITY_UNAUTHORIZED', 'nobody removes the person who made the page')
+          }
+          const devices = [...(memberIndex(next).devices.get(who)?.keys() ?? [])].map(d => next.devices.get(d)!).filter(d => !next.revoked.has(d)).sort()
+          if (approvedAccount(next, author) !== a.accountId) {
+            let refused = need('admit', PAGE, 'removing a person') ?? dominate(who, `removing ${a.accountId}`)
+            for (const d of devices) refused ??= dominate(deviceSubjectOf(d), `removing ${a.accountId}`)
+            if (refused !== null) return refused
+          }
+          for (const d of devices) if (outranked(author, d)) return refuseOutranked(d)
+          if (devices.length === 0 && (memberIndex(next).memberOf.get(who) ?? []).length === 0) return reject('AUTHORITY_MALFORMED', `${a.accountId} is not on this page`)
+          for (const d of devices) removeDevice(d)
+          for (const [keyring, o] of [...next.keyringOwners]) if (o.accountId === a.accountId) removeDevice(keyring)
+          takeAll(who)
+          for (const [device, q] of [...next.joinRequests]) if (q.accountId === a.accountId) next.joinRequests.delete(device)
+          next.joinGroups.delete(a.accountId)
+          next.displayNames.delete(displayNameKey('', a.accountId))
+          next.removedPeople.set(a.accountId, nowMs)
+          break
+        }
+        case 'audience': {
+          const refused = governs('declaring an audience')
+          if (refused !== null) return refused
+          if (next.roleDefs.has(a.name)) return reject('AUTHORITY_MALFORMED', `${a.name} is a role, which asks for itself`)
+          const held = declared.has(a.name) ? declared.get(a.name) : next.audiences.get(a.name)
+          if (a.question === null && held === undefined) return reject('AUTHORITY_MALFORMED', `no audience ${a.name}`)
+          declared.set(a.name, a.question ?? undefined)
+          const names = new Set([...next.audiences.keys()].filter(name => !next.roleDefs.has(name)))
+          for (const [name, question] of declared) { if (question === undefined) names.delete(name); else names.add(name) }
+          if (names.size > MAX_AUDIENCES) return reject('AUTHORITY_MALFORMED', `a page declares at most ${MAX_AUDIENCES} audiences`)
+          break
+        }
+        case 'refresh': {
+          if (!isJoined(next, author)) return reject('AUTHORITY_UNAUTHORIZED', 'only members write seats anew')
+          for (const who of a.people.length > 0 ? a.people.map(holderOf) : [holderOf(me)]) again.add(who)
+          break
+        }
+        case 'seat_secret': {
+          const who = holderOf(me)
+          if (!liveDevices(seatSide(next), who).includes(me)) return reject('AUTHORITY_UNAUTHORIZED', 'only a device on the page has a seat')
+          if (a.once !== undefined) {
+            const changes = next.onceChanges.get(who) ?? [], waits = changes.at(-1)?.why === 'closed' && changes.at(-1)!.fromMs > nowMs
+            if (a.once === 'closed' && waits) return reject('AUTHORITY_MALFORMED', 'the last change of this key is not in force yet')
+            // Nobody else has the old one then, so nothing is left to wait for
+            next.onceChanges.set(who, [...(waits ? changes.slice(0, -1) : changes), { why: a.once, fromMs: a.once === 'closed' ? nowMs + ONCE_CLOSES_MS : nowMs }])
+          }
+          secrets.set(who, hexToBytes(a.commitmentHex))
           break
         }
         case 'display_name': {
@@ -5504,7 +5731,6 @@ export function applyAuthorityFact(
           next.authorityRules = withSegment(next.authorityRules, {
             from: nowMs + 1, rules: a.rules, ...(standard ? {} : { source: a.source! }), ...(hooks !== undefined ? { hooks } : {}),
           })
-          fullSync = true
           break
         }
       }
@@ -5557,7 +5783,7 @@ export function applyAuthorityFact(
     const join = pendingJoin
     // What the device would hold once signed in as its account (its organization groups included)
     const signedIn = guestState(before, me, join.account, join.groups)
-    const reads = canOn(signedIn, me, 'read', PAGE, at) || boundInvite !== undefined
+    const reads = canOn(signedIn, me, 'read', PAGE, at) || canOn(before, me, 'read', PAGE, at) || boundInvite !== undefined
     // Let in before for this very account: another one is a new question
     const settled = next.devices.has(me) && next.accounts.get(author) === join.account
     const held = !settled && joinWaits(next, signedIn, me, at)
@@ -5572,14 +5798,14 @@ export function applyAuthorityFact(
     } else {
       enrol(me, author)
       if (!settled) next.settledJoins.set(author, false)
-      next.accounts.set(author, join.account)
-      if (join.groups.length > 0) next.joinGroups.set(author, join.groups)
-      else next.joinGroups.delete(author)
-      if (boundInvite?.grants === true) putGrant(me, boundInvite.role, PAGE)
+      next.removedPeople.delete(join.account)
+      bind(author, join.account)
+      setOrganizations(join.account, join.groups)
+      if (boundInvite?.grants === true) putGrant(accountSubject(join.account), boundInvite.role, PAGE)
     }
   }
 
-  const shared = refinalized || [...enrolled].some(s => ordersDomain(next, s)) ? orderingKeyRefusal(genesis, regs, next) : null
+  const shared = refinalized || [...enrolled, ...given].some(s => ordersDomain(next, s)) ? orderingKeyRefusal(genesis, regs, next) : null
   if (shared !== null) return shared
 
   // Precompute pre-advance `before` queries while `fold.liveLookup` still reflects `regs`.
@@ -5602,7 +5828,7 @@ export function applyAuthorityFact(
   // membership whose `until` passed since then narrowed read as a revocation does, and the first
   // fact past it marks the group, the same on every replica
   const beforeAt = Math.min(regs.timeMs, at)
-  const checkNarrowingGroups = next.groups.size > 0 && (ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(indexesOf(regs).expiries, beforeAt, at))
+  const checkNarrowingGroups = next.groups.size > 0 && (ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(endsOf(regs), beforeAt, at))
   let priorGroupReaders: Map<string, string[]> | undefined
   if (checkNarrowingGroups && fold !== undefined) {
     priorGroupReaders = new Map()
@@ -5619,13 +5845,14 @@ export function applyAuthorityFact(
     }
   }
 
-  if (!next.tookGuests && (touchedGrants.size > 0 || rolesChanged || fullSync)) next.tookGuests = opensGuestWrites(next)
+  if (!next.tookGuests) next.tookGuests = opensGuestWrites(next)
+  const fresh = numberCohorts(next.cohorts, memberIndex(next).changes.named)
 
   let evaluation: ReferenceResult
   let after: AuthorityState
   let rollback: (() => void) | undefined
   if (fold !== undefined) {
-    rollback = fold.advance(regs, next, { grants: touchedGrants, groupMembers: touchedMembers, rolesChanged, fullSync })
+    rollback = fold.advance(regs, next)
     evaluation = current
     after = buildAuthorityState(genesis, next, fold.liveLookup)
   } else {
@@ -5652,6 +5879,18 @@ export function applyAuthorityFact(
       next.displayNames.set(displayNameKey(author, next.accounts.get(author)), joinName)
     } else if (request !== undefined) {
       next.joinRequests.set(author, { ...request, displayName: joinName })
+    }
+  }
+  // So with its secret
+  if (joinSecret !== undefined) {
+    const request = next.joinRequests.get(author)
+    if (request !== undefined) next.joinRequests.set(author, { ...request, commitment: joinSecret.commitmentHex })
+    else offered.set(holderOf(me), hexToBytes(joinSecret.commitmentHex))
+  }
+  // Somebody says that all their other devices are lost: then the page has none of them
+  for (const [who, changes] of next.onceChanges) {
+    if (changes !== regs.onceChanges.get(who) && changes.at(-1)!.why === 'lost' && liveDevices(seatSide(next), who).length !== 1) {
+      return refuseAfter('AUTHORITY_MALFORMED', 'a device that says all others are lost removes them in the same fact')
     }
   }
   // A quorum its approvers cannot reach would lock governance for good. What other logs decide
@@ -5706,6 +5945,11 @@ export function applyAuthorityFact(
         }
       }
     }
+  }
+  const full = settleRights(genesis, regs, next, after, { id: hexToBytes(factId ?? computeFactId(fact)), fresh, again, secrets, offered, declared })
+  if (full !== null) return refuseAfter('AUTHORITY_SEAT_FULL', `${full} would have more than ${MAX_SLOTS} devices, groups and roles of its own`)
+  if (assertions.every(a => a.relation === 'refresh') && [...again].every(who => next.seats.get(who) === regs.seats.get(who))) {
+    return refuseAfter('AUTHORITY_MALFORMED', 'nothing has ended in these seats')
   }
   // The pinned hooks of the rule set in force at the fact's position narrow what the rules allowed:
   // each answers 1 or the fact is refused, the same way on every replica. Only a page that binds

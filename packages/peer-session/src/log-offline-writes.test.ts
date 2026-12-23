@@ -207,7 +207,7 @@ describe('a base replaced under a device that wrote while it was away', () => {
       const { p, app } = await scene(async (mine, page) => {
         goOffline(mine)
         for (let i = 0; i < 2; i++) ids.push((await mine.write('count', 'add', { id: `mine ${i}` })).id)
-        await page.owned.removeMember(page.writer.publicKeyHex)
+        await page.owned.removeDevice(page.writer.publicKeyHex)
       }, { shut: privacy === 'sealed' })
       expect(await counted(p)).toEqual(others)
       expect((await app.refusals()).map(r => r.opId).sort()).toEqual([...ids].sort())

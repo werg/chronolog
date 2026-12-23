@@ -1,6 +1,4 @@
 import { protocolMismatch } from '@chronolog/protocol'
-import type { AuthorityRegisters } from './datalog-authority.js'
-import type { RegisterRowOrder } from './authority-index.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import type { DomainLogGenesis } from './log-session-types.js'
 
@@ -69,21 +67,9 @@ export const encodeRecord = (value: unknown): Uint8Array => textEncoder.encode(e
 
 export const decodeRecord = <T>(bytes: Uint8Array): T => decodeLogWire(textDecoder.decode(bytes)) as T
 
-/** The authority's committed root and claim; its registers are stored row by row (`LogStoreKeys.authorityRow`). */
+/** Which state of the authority is stored; its registers are there row by row (`LogStoreKeys.authorityRow`). */
 export interface StoredAuthority {
-  readonly root: string
-}
-
-/** A stored register row (`RegisterRowOrder`): its value, and its place among its field's keys. */
-export interface StoredRegisterRecord {
-  readonly o?: number
-  readonly v: unknown
-}
-
-/** Registers as a service stored them, with the order their rows keep. */
-export interface StoredRegisters {
-  readonly registers: AuthorityRegisters
-  readonly order: RegisterRowOrder
+  readonly version: string
 }
 
 export interface StoredLogMeta extends StoredGenesis {

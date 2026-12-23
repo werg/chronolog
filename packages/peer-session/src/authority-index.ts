@@ -1,21 +1,8 @@
 /**
- * A log service's committed authority state, kept in O(changed) per authority fact.
- *
- * The authority index is the prolly tree whose root every authority statement signs
- * (`context.authorityRoot`): one entry per derived `subject_cap` tuple (proofs of what a subject
- * holds, with its expiry), one per key group
- * epoch (`proveGroupEpoch`), and one per register row, so a successor or a restore rebuilds the
- * same root from the same registers. The service keeps the same rows in its store. Both change by
- * the rows a fact changed: registers are diffed by reference (`clone` shares unchanged values), and
- * `subject_cap` by the snapshots of the incremental evaluation, which share unchanged sets.
+ * The registers of a log's authority as rows: what a service stores, and what stands under the root of the
+ * authority's state (`authority-tree.ts`). A fact changes only the rows of what it changed, since a copy of
+ * the registers shares the values it leaves alone (`clone`).
  */
-import { utf8 } from '@chronolog/canonical'
-import { sv } from '@chronolog/authority'
-import type { DatalogTuple, ReferenceResult } from '@chronolog/datalog'
-import { encodeKernelCbor } from '@chronolog/kernel'
-import { buildProllyTree, mutateProllyTree } from '@chronolog/prolly'
-import type { ProllyMutation } from '@chronolog/prolly'
-import type { ContentAddressedStore } from '@chronolog/records'
 import {
   AuthorityRegisters,
   type AuthorityRegistersRecord,
@@ -23,23 +10,7 @@ import {
   type GroupEpochRegister,
   type ImportRegister,
 } from './datalog-authority.js'
-
-/** The prolly domain of the authority index (thin clients check proofs under it). */
-export const AUTHORITY_INDEX_DOMAIN = 'authority:caps'
-
-/** The derivation function an authority index root is the output of (its entry layout). */
-export const AUTHORITY_INDEX_FUNCTION = 'chronolog/datalog/authority-index/v8'
-
-/** The index key of a group epoch's on-log keys (`proveGroupEpoch`). */
-export function groupEpochLookupKey(group: string, epoch: number): Uint8Array {
-  return utf8(`group_epoch:${group}:${epoch}`)
-}
-
-/** The index key of a derived `subject_cap(subject, cap, target, until)` tuple (its value holds `until`). */
-export function subjectCapLookupKey(subject: string, cap: string, target: string): Uint8Array {
-  return utf8(`cap:${subject}\u0000${cap}\u0000${target}`)
-}
-
+import { keysChanged } from './layered-map.js'
 
 /**
  * One register row: `m` a map entry, `s` a set member, `v` a scalar field, `g` a key group's head
@@ -59,7 +30,7 @@ export interface RegisterRow {
   readonly value: unknown
 }
 
-/** A row's path: unique per row, `/`-free segments (a store key suffix, and the index key after `reg:`). */
+/** A row's path: unique per row, `/`-free segments (the end of a store key). */
 export function registerRowPath(row: Pick<RegisterRow, 'kind' | 'field' | 'key' | 'epoch' | 'entry'>): string {
   const seg = encodeURIComponent
   switch (row.kind) {
@@ -162,7 +133,7 @@ const recordOf = (r: AuthorityRegisters | null): Record<string, unknown> =>
 /**
  * The rows `next` holds that `prev` does not hold equally (`prev` null: every row of `next`).
  * Values are compared by reference, so a changed row is never missed and a row whose value was
- * rebuilt equal is written again unchanged. O(rows) reference comparisons, O(changed) values.
+ * rebuilt equal is written again unchanged. From one state to the next it looks only at the keys that fact changed.
  */
 export function registerRowChanges(prev: AuthorityRegisters | null, next: AuthorityRegisters): RegisterRow[] {
   const before = recordOf(prev)
@@ -178,104 +149,21 @@ export function registerRowChanges(prev: AuthorityRegisters | null, next: Author
     } else if (a instanceof Map || b instanceof Map) {
       const am = (a ?? new Map()) as ReadonlyMap<unknown, unknown>
       const bm = (b ?? new Map()) as ReadonlyMap<unknown, unknown>
-      for (const [k, v] of am) {
-        if (bm.get(k) !== v || !bm.has(k)) out.push({ kind: 'm', field, key: mapKey(field, k), value: v })
+      for (const k of keysChanged(bm, am)) {
+        if (!am.has(k)) { if (bm.has(k)) out.push({ kind: 'm', field, key: mapKey(field, k), value: undefined }) }
+        else if (!bm.has(k) || bm.get(k) !== am.get(k)) out.push({ kind: 'm', field, key: mapKey(field, k), value: am.get(k) })
       }
-      for (const k of bm.keys()) if (!am.has(k)) out.push({ kind: 'm', field, key: mapKey(field, k), value: undefined })
     } else if (a instanceof Set || b instanceof Set) {
       const as = (a ?? new Set()) as ReadonlySet<unknown>
       const bs = (b ?? new Set()) as ReadonlySet<unknown>
-      for (const k of as) if (!bs.has(k)) out.push({ kind: 's', field, key: mapKey(field, k), value: true })
-      for (const k of bs) if (!as.has(k)) out.push({ kind: 's', field, key: mapKey(field, k), value: undefined })
+      for (const k of keysChanged(bs, as)) {
+        if (as.has(k) !== bs.has(k)) out.push({ kind: 's', field, key: mapKey(field, k), value: as.has(k) ? true : undefined })
+      }
     } else if (a !== b || !(field in before)) {
       out.push({ kind: 'v', field, value: a })
     }
   }
   return out
-}
-
-/** A register row as a service stores it: with its place among its field's keys (`m`, `s`, `g`). */
-export interface StoredRegisterRow {
-  readonly row: RegisterRow
-  readonly ordinal?: number
-}
-
-const ordered = (kind: RegisterRow['kind']): boolean => kind === 'm' || kind === 's' || kind === 'g'
-
-/**
- * Where each key of each map and set register sits, so registers read back from stored rows
- * iterate as the replayed ones do (pending proposals and join requests give way oldest first).
- * A key keeps its ordinal while it stays; a new key takes the next one. A field whose keys were
- * reordered otherwise is written again whole, in its new order.
- */
-export class RegisterRowOrder {
-  readonly #fields = new Map<string, { next: number; readonly of: Map<string, number> }>()
-
-  /** The order of rows a service stored (`StoredRegisterRow`). */
-  static of(rows: Iterable<StoredRegisterRow>): RegisterRowOrder {
-    const order = new RegisterRowOrder()
-    for (const { row, ordinal } of rows) {
-      if (!ordered(row.kind) || ordinal === undefined) continue
-      const f = order.#field(row.field)
-      f.of.set(row.key!, ordinal)
-      f.next = Math.max(f.next, ordinal + 1)
-    }
-    return order
-  }
-
-  #field(field: string): { next: number; readonly of: Map<string, number> } {
-    let f = this.#fields.get(field)
-    if (f === undefined) {
-      f = { next: 0, of: new Map() }
-      this.#fields.set(field, f)
-    }
-    return f
-  }
-
-  clone(): RegisterRowOrder {
-    const copy = new RegisterRowOrder()
-    for (const [field, f] of this.#fields) {
-      copy.#fields.set(field, { next: f.next, of: new Map(f.of) })
-    }
-    return copy
-  }
-
-  /** The rows to store for `changes` (`registerRowChanges(prev, next)`), with ordinals; this order moves to `next`. */
-  place(next: AuthorityRegisters, changes: readonly RegisterRow[]): StoredRegisterRow[] {
-    const after = recordOf(next)
-    const out = new Map<string, RegisterRow>(changes.map(row => [registerRowPath(row), row]))
-    for (const row of changes) if (ordered(row.kind) && row.value === undefined) this.#fields.get(row.field)?.of.delete(row.key!)
-    const fields = new Set([...this.#fields.keys(), ...changes.filter(r => ordered(r.kind)).map(r => r.field)])
-    for (const field of fields) {
-      const value = after[field]
-      const keys: string[] = value instanceof Map || value instanceof Set ? [...value.keys()].map(k => mapKey(field, k)) : []
-      const f = this.#field(field)
-      // In order: the keys already placed, in their placed order, then the new ones
-      let last = -1
-      let fresh = false
-      let inOrder = true
-      for (const k of keys) {
-        const o = f.of.get(k)
-        if (o === undefined) fresh = true
-        else if (fresh || o <= last) inOrder = false
-        else last = o
-        if (!inOrder) break
-      }
-      if (inOrder) {
-        for (const k of keys) if (!f.of.has(k)) f.of.set(k, f.next++)
-        continue
-      }
-      f.of.clear()
-      f.next = 0
-      for (const k of keys) f.of.set(k, f.next++)
-      // Every row of the field again, under its new ordinal
-      for (const row of registerRowChanges(null, next)) {
-        if (row.field === field && ordered(row.kind)) out.set(registerRowPath(row), row)
-      }
-    }
-    return [...out.values()].map(row =>
-      ordered(row.kind) && row.value !== undefined ? { row, ordinal: this.#fields.get(row.field)!.of.get(row.key!)! } : { row })
-  }
 }
 
 /** Parse a row path (`registerRowPath`) back into its row, holding `value`. */
@@ -304,8 +192,8 @@ export function registerRowAt(path: string, value: unknown): RegisterRow {
   throw new Error(`AUTHORITY_REGISTER_ROW_INVALID:${path}`)
 }
 
-/** Registers from their stored rows (as `RegisterRowOrder.place` gave them), each field in its stored order. */
-export function registersFromRows(rows: Iterable<StoredRegisterRow>): AuthorityRegisters {
+/** Registers from their rows, which may come in any order: no rule goes by that of a map's keys. */
+export function registersFromRows(rows: Iterable<RegisterRow>): AuthorityRegisters {
   const record = new AuthorityRegisters().toRecord() as unknown as Record<string, unknown>
   const groups = new Map<string, GroupEpochRegister>()
   const group = (name: string): GroupEpochRegister => {
@@ -316,10 +204,9 @@ export function registersFromRows(rows: Iterable<StoredRegisterRow>): AuthorityR
     }
     return g
   }
-  const sorted = [...rows].sort((x, y) => (x.ordinal ?? -1) - (y.ordinal ?? -1))
   const epochs: RegisterRow[] = []
   const importEntries: RegisterRow[] = []
-  for (const { row } of sorted) {
+  for (const row of rows) {
     if (row.value === undefined) continue
     switch (row.kind) {
       case 'v':
@@ -400,60 +287,4 @@ function importsFromRows(headers: ReadonlyMap<string, ImportHeader>, entries: re
     })
   }
   return out
-}
-
-/** The registers and evaluation an authority index root was built from. */
-export interface AuthorityIndexState {
-  readonly root: string
-  readonly registers: AuthorityRegisters
-  readonly evaluation: ReferenceResult
-}
-
-const str = (t: DatalogTuple, i: number): string => (t[i]?.kind === 'string' ? (t[i] as { readonly value: string }).value : '')
-const utf8Key = (t: DatalogTuple): string => `${str(t, 0)}\u0000${str(t, 1)}\u0000${str(t, 2)}`
-// One subject, capability and target may hold under several grants: the entry lists each expiry
-const untilOf = (t: DatalogTuple): number => (t[3]?.kind === 'int' ? Number(t[3].value) : -1)
-
-function indexMutations(base: AuthorityIndexState | null, registers: AuthorityRegisters, evaluation: ReferenceResult): ProllyMutation[] {
-  const out: ProllyMutation[] = []
-  const caps = base === null ? { added: evaluation.query('subject_cap'), removed: [] } : evaluation.relationChanges('subject_cap', base.evaluation)
-  // An entry is rewritten whole from the evaluation whenever any of its tuples changed
-  const touched = new Map<string, readonly [string, string, string]>()
-  for (const t of [...caps.removed, ...caps.added]) touched.set(utf8Key(t), [str(t, 0), str(t, 1), str(t, 2)])
-  for (const [, [subject, cap, target]] of touched) {
-    const key = subjectCapLookupKey(subject, cap, target)
-    const untils = evaluation.lookup('subject_cap', 4, [0, 1, 2], [sv(subject), sv(cap), sv(target)]).map(untilOf).sort((a, b) => a - b)
-    out.push(untils.length === 0 ? { type: 'delete', key } : { type: 'set', key, value: encodeKernelCbor({ until: untils }) })
-  }
-  for (const row of registerRowChanges(base?.registers ?? null, registers)) {
-    const key = row.kind === 'e' ? groupEpochLookupKey(row.key!, row.epoch!) : utf8(`reg:${registerRowPath(row)}`)
-    if (row.value === undefined) {
-      out.push({ type: 'delete', key })
-    } else if (row.kind === 'e') {
-      const e = row.value as { keyCommitment: string; pseudonyms: readonly string[] | null }
-      out.push({ type: 'set', key, value: encodeKernelCbor({ group: row.key!, epoch: row.epoch!, keyCommitment: e.keyCommitment, pseudonyms: [...(e.pseudonyms ?? [])].sort() }) })
-    } else {
-      out.push({ type: 'set', key, value: encodeKernelCbor(row.value) })
-    }
-  }
-  return out
-}
-
-/**
- * The authority index of `registers` and their `evaluation`: from `base` (the state of an earlier
- * root) by the entries that changed, else built whole. Either way the root is the one a whole
- * build of the same registers gives (prolly trees are history independent).
- */
-export async function commitAuthorityIndex(
-  cas: ContentAddressedStore,
-  base: AuthorityIndexState | null,
-  registers: AuthorityRegisters,
-  evaluation: ReferenceResult,
-): Promise<AuthorityIndexState> {
-  const usable = base !== null && base.root !== '' ? base : null
-  const mutations = indexMutations(usable, registers, evaluation)
-  const root = usable === null
-    ? await buildProllyTree(cas, mutations.flatMap(m => (m.type === 'set' ? [{ key: m.key, value: m.value }] : [])), { keyMode: 'hash-keyed', domain: AUTHORITY_INDEX_DOMAIN })
-    : await mutateProllyTree(cas, usable.root, mutations)
-  return { root, registers, evaluation }
 }

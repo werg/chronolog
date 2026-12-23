@@ -17,9 +17,9 @@ const core = join(root, 'rust/core')
 const out = join(root, 'packages/state-tree')
 const manifestPath = join(out, 'wasm/tree.manifest.json')
 const FLAGS = '-C target-feature=+simd128,+bulk-memory'
-const READ = ['memory', 'input', 'output', 'output_size', 'open', 'get', 'digest', 'release', 'nodes']
+const READ = ['memory', 'input', 'output', 'output_size', 'open', 'get', 'digest', 'release', 'nodes', 'seated']
 const MODULES = [
-  { name: 'tree', args: [], exports: [...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'keys_at', 'written_with', 'keys_of_edit', 'keys_hash', 'holds'] },
+  { name: 'tree', args: [], exports: [...READ, 'build', 'edit', 'covered', 'record', 'recorded', 'key_of', 'keys_at', 'written_with', 'keys_of_edit', 'keys_hash', 'holds', 'seats', 'show_seat'] },
   { name: 'tree-check', args: ['--no-default-features'], exports: READ },
 ]
 const sha256 = bytes => createHash('sha256').update(bytes).digest('hex')
