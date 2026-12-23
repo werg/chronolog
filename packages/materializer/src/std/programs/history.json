@@ -325,7 +325,7 @@
       ]
     },
     "chronolog/vfs": {
-      "current": "cas:sha256-ac214794ecb8575639f88e0103d23df054b3831cfff3bfe47bcf911884d1cbda",
+      "current": "cas:sha256-40907de23abb162395c5886d7434f799ea94c5cb053f5dbf1af0514337af1047",
       "superseded": [
         "cas:sha256-fda6b53a35cb2b4a25240592c616d5f78269b586615de9bbc135c3d2fb22c082",
         "cas:sha256-098aa57fe51ada8c1b5598a04fcab64affa03fea40f59c47bcd69fa322534f66",

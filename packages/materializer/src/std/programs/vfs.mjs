@@ -83,133 +83,6 @@ function pathDenial(policy, path, tx, ctx, action) {
   return null;
 }
 
-// What `pathDenial` goes by for the paths below `path`, as `spliceTree` takes it.
-function rulesBelow(policy, path, tx, ctx) {
-  if (policy.admins === undefined || ctx.can('administrator', tx.author)) return {};
-  const adminPrefixes = policy.admins.filter(p => beneath(p, path));
-  const lockedPrefixes = policy.locks
-    .filter(({ prefix, topic, flag }) => {
-      if (!beneath(prefix, path)) return false;
-      const source = ctx.topic(topic);
-      return source != null && Object.hasOwn(source, flag) && Boolean(source[flag]);
-    })
-    .map(l => l.prefix);
-  let homePrefix = null;
-  let homeUserPrefix = null;
-  if (policy.home !== undefined && beneath(policy.home, path)) {
-    homePrefix = policy.home;
-    const id = typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
-    const principal = /^[A-Za-z0-9_.-]{1,128}$/.test(id) ? id : 'sha256-' + sha256(id);
-    const accounts = ctx.topic(policy.accountsTopic)?.accounts;
-    const user = accounts && Object.hasOwn(accounts, principal) ? accounts[principal]?.user : null;
-    if (typeof user === 'string' && user && normalizePath('/' + user) === '/' + user && !user.includes('/')) {
-      homeUserPrefix = policy.home + '/' + user;
-    }
-  }
-  return {
-    ...(adminPrefixes.length > 0 ? { adminPrefixes } : {}),
-    ...(lockedPrefixes.length > 0 ? { lockedPrefixes } : {}),
-    ...(homePrefix !== null ? { homePrefix, homeUserPrefix } : {}),
-  };
-}
-
-// The files of a `chronolog-file-list/v1` blob, or null when it is none, as `spliceTree` reads it.
-function listedFiles(ref) {
-  const length = blobSize(ref);
-  if (typeof length !== 'number' || length > 8 * 1024 * 1024) return null;
-  let text = '';
-  for (let at = 0; at < length; at += REF_COPY_BYTES) {
-    const bytes = blobRead(ref, at, Math.min(REF_COPY_BYTES, length - at));
-    for (let i = 0; i < bytes.length; i += 8192) text += String.fromCharCode.apply(null, bytes.subarray(i, i + 8192));
-  }
-  // It is ASCII
-  if (/[\u0080-\uffff]/.test(text)) return null;
-  let list;
-  try { list = JSON.parse(text); } catch { return null; }
-  if (!list || typeof list !== 'object' || Object.keys(list).length !== 2 || list.format !== 'chronolog-file-list/v1' ||
-      !Array.isArray(list.files) || list.files.length > 65536) return null;
-  const paths = new Set();
-  let previous = '';
-  for (const file of list.files) {
-    if (!Array.isArray(file) || file.length !== 3) return null;
-    const [rel, blob, size] = file;
-    if (typeof rel !== 'string' || !(previous < rel) || normalizePath('/' + rel) !== '/' + rel ||
-        typeof blob !== 'string' || !TREE_ROOT_REF.test(blob) || !Number.isSafeInteger(size) || size < 0) return null;
-    // No file is another's directory
-    for (let at = rel.indexOf('/'); at > 0; at = rel.indexOf('/', at + 1)) if (paths.has(rel.slice(0, at))) return null;
-    paths.add(rel);
-    previous = rel;
-  }
-  return list.files;
-}
-
-// `spliceTree` for the drive's root, which that builtin refuses in every version: a device of an
-// earlier one must fold this command the same.
-function spliceAtRoot(cur, tree, rules, max, tx, nowMs) {
-  const files = listedFiles(tree);
-  if (files === null) return { ok: false, code: 'vfs:invalid_tree' };
-  const { adminPrefixes = [], lockedPrefixes = [], homePrefix = null, homeUserPrefix = null } = rules;
-  const refused = (path, subtree) => {
-    const touches = prefix => beneath(path, prefix) || (subtree && beneath(prefix, path));
-    if (adminPrefixes.some(touches)) return 'vfs:admin_only';
-    if (lockedPrefixes.some(touches)) return 'vfs:path_locked';
-    return homePrefix !== null && touches(homePrefix) && (homeUserPrefix === null || !beneath(path, homeUserPrefix)) ? 'vfs:home_denied' : null;
-  };
-  const author = tx.author;
-  let nextIno = cur.nextIno;
-  const ops = [];
-  const dirs = new Set(['/']);
-  const dirAt = path => {
-    const missing = [];
-    for (let p = path; !dirs.has(p); p = parentPath(p)) {
-      dirs.add(p);
-      if (getEntry(cur.treeRoot, p)?.kind !== 'dir') missing.push(p);
-    }
-    for (const p of missing.reverse()) {
-      ops.push({ type: 'set', key: p, value: JSON.stringify({ kind: 'dir', ino: nextIno++, path: p, mode: 0o755, version: 1,
-        createdBy: author, createdAtMs: nowMs, updatedBy: author, updatedAtMs: nowMs }) });
-    }
-  };
-  // The first entry at or after the last path looked up: the paths before it are new, in one lookup.
-  let next = { key: '', value: '' };
-  for (const [rel, ref, size] of files) {
-    const path = '/' + rel;
-    let there;
-    // The tree sorts by UTF-8, these strings by UTF-16: the same but for surrogates
-    if (/[\ud800-\udfff]/.test(path)) there = getEntry(cur.treeRoot, path);
-    else {
-      if (next !== undefined && next.key < path) next = prollyRange(cur.treeRoot, { start: path, limit: 1 })[0];
-      there = next?.key === path ? JSON.parse(next.value) : null;
-    }
-    const code = refused(path, there?.kind === 'dir');
-    if (code !== null) return { ok: false, code };
-    if (max !== undefined && (size > max || blobSize(ref) !== size)) return { ok: false, code: 'vfs:file_too_large', detail: path };
-    if (there?.kind === 'dir') for (const e of prollyRange(cur.treeRoot, { prefix: path + '/' })) ops.push({ type: 'delete', key: e.key });
-    const old = there?.kind === 'file' ? there : null;
-    dirAt(parentPath(path));
-    ops.push({ type: 'set', key: path, value: JSON.stringify({
-      kind: 'file',
-      ino: old !== null && typeof old.ino === 'number' ? old.ino : nextIno++,
-      path,
-      ref,
-      pageRoot: null,
-      pageSize: old?.pageSize ?? 4096,
-      size,
-      mode: old?.mode ?? 0o644,
-      concurrency: old !== null && VALID_CONCURRENCY.has(old.concurrency) ? old.concurrency : 'conflict-fork',
-      label: old?.label ?? null,
-      mediaType: old?.mediaType ?? 'application/octet-stream',
-      version: (old?.version ?? 0) + 1,
-      opId: tx.opId,
-      createdBy: old?.createdBy ?? author,
-      createdAtMs: old?.createdAtMs ?? nowMs,
-      updatedBy: author,
-      updatedAtMs: nowMs,
-    }) });
-  }
-  return { ok: true, treeRoot: ops.length > 0 ? prollyMutate(cur.treeRoot, ops) : cur.treeRoot, nextIno, files: files.length };
-}
-
 function parentPath(p) {
   if (p === '/') return null;
   const idx = p.lastIndexOf('/');
@@ -287,7 +160,7 @@ function hasChildren(treeRoot, path) {
 /**
  * The bytes an input carries: `base64` (any size), `bytes` (an array of byte values, or
  * `{ base64 }` / `{ text }`), or `text` (UTF-8). `null` when it carries none. A numeric `bytes` is
- * the `chronolog/fs` size of a `ref` write, not content.
+ * the size of a `ref` write, not content.
  */
 function inputData(input) {
   if (typeof input.base64 === 'string') return { base64: input.base64 };
@@ -296,7 +169,7 @@ function inputData(input) {
   return null;
 }
 
-// The explicit assertion fails closed. Keep older commands' read-set parsing unchanged.
+// `assertReads` takes only a read set that names what it checks, well formed.
 function validAssertion(reads) {
   if (!reads || typeof reads !== 'object' || Array.isArray(reads)) return false;
   const paths = Object.keys(reads);
@@ -357,7 +230,7 @@ function checkReadSet(treeRoot, basedOnReads) {
  *   `readRange` answers base64 (or `text` with `encoding: 'utf8'`), so files of any size round-trip.
  * - Mode bits are metadata only (projected to Git as 100644/100755 and to guests); the reducer never
  *   enforces them. The optional binding policy constrains admitted writes by path and file size.
- * - Speaks the `chronolog/fs` queries (`list`, `conflicts`, `resolveConflict`, `tree`) and projects
+ * - Answers `list`, `conflicts` and `tree`, takes `resolveConflict`, and projects
  *   to/from `chronolog/source` Git remotes without requiring Linux.
  */
 export const vfsComponent = {
@@ -451,14 +324,34 @@ export const vfsComponent = {
       // `path/<its path>`, holding the blob the list names, as a `writeFile { ref, size }` would.
       // Uses the native host `chronolog:prolly` `spliceTree` builtin for O(log N + K) subtree
       // insertion without QuickJS per-file bytecode overhead (so 1,000-10,000+ file installs
-      // commit in 1 fact well within the default 1M fuel budget). At the root it is done here.
+      // commit in 1 fact well within the default 1M fuel budget).
       const path = normalizePath(input.path);
       if (!path) return { ok: false, code: 'vfs:invalid_path' };
       if (typeof input.tree !== 'string' || !TREE_ROOT_REF.test(input.tree)) return { ok: false, code: 'vfs:invalid_ref' };
       const refusal = denied(path);
       if (refusal) return refusal;
-      const rules = rulesBelow(policy, path, tx, ctx);
-      const res = path === '/' ? spliceAtRoot(cur, input.tree, rules, policy.max, tx, nowMs) : prollySpliceTree(cur.treeRoot, {
+      const isAdmin = policy.admins === undefined || ctx.can('administrator', tx.author);
+      const adminPrefixes = isAdmin ? [] : policy.admins.filter(p => beneath(p, path));
+      const lockedPrefixes = isAdmin ? [] : policy.locks
+        .filter(({ prefix, topic, flag }) => {
+          if (!beneath(prefix, path)) return false;
+          const source = ctx.topic(topic);
+          return source != null && Object.hasOwn(source, flag) && Boolean(source[flag]);
+        })
+        .map(l => l.prefix);
+      let homePrefix = null;
+      let homeUserPrefix = null;
+      if (!isAdmin && policy.home !== undefined && beneath(policy.home, path)) {
+        homePrefix = policy.home;
+        const id = typeof tx.account === 'string' && tx.account !== '' ? tx.account : String(tx.author);
+        const principal = /^[A-Za-z0-9_.-]{1,128}$/.test(id) ? id : 'sha256-' + sha256(id);
+        const accounts = ctx.topic(policy.accountsTopic)?.accounts;
+        const user = accounts && Object.hasOwn(accounts, principal) ? accounts[principal]?.user : null;
+        if (typeof user === 'string' && user && normalizePath('/' + user) === '/' + user && !user.includes('/')) {
+          homeUserPrefix = policy.home + '/' + user;
+        }
+      }
+      const res = prollySpliceTree(cur.treeRoot, {
         path,
         tree: input.tree,
         nextIno: cur.nextIno,
@@ -466,7 +359,9 @@ export const vfsComponent = {
         opId: tx.opId,
         nowMs,
         ...(policy.max !== undefined ? { maxFileBytes: policy.max } : {}),
-        ...rules,
+        ...(adminPrefixes.length > 0 ? { adminPrefixes } : {}),
+        ...(lockedPrefixes.length > 0 ? { lockedPrefixes } : {}),
+        ...(homePrefix !== null ? { homePrefix, homeUserPrefix } : {}),
       });
       if (!res || !res.ok) {
         return { ok: false, code: res?.code ?? 'vfs:invalid_tree', ...(res?.detail !== undefined ? { detail: res.detail } : {}) };
@@ -546,7 +441,7 @@ export const vfsComponent = {
         if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };
         pageRoot = input.pageRoot;
       } else if (action === 'writeFile' && ref !== undefined && data === null) {
-        // Support external `ref` (compatible with `chronolog/fs`) OR paged binary contents via `chronolog:pages`
+        // Contents by reference (`ref`), or in pages (`chronolog:pages`)
         pageRoot = null;
         size = Number.isSafeInteger(input.size) ? input.size : (Number.isSafeInteger(input.bytes) ? input.bytes : 0);
         if (typeof ref === 'string' && TREE_ROOT_REF.test(ref) && (policy.max !== undefined || input.casRef !== undefined)) size = blobSize(ref) ?? size;
@@ -875,7 +770,7 @@ export const vfsComponent = {
         { name: 'stat', description: 'Read entry metadata for a path', input: anyObj },
         { name: 'readRange', description: 'Read a byte range: { base64, size, length } (or { text } with encoding: utf8)', input: anyObj },
         { name: 'readdir', description: 'List direct children of a directory (O(k + log N) Prolly prefix scan)', input: anyObj },
-        { name: 'list', description: 'Compatibility alias for chronolog/fs list query', input: anyObj },
+        { name: 'list', description: 'List direct children of a directory, with its path: { path, entries }', input: anyObj },
         { name: 'conflicts', description: 'List unresolved conflict forks', input: anyObj },
         { name: 'tree', description: 'List directory entries and Prolly tree root', input: anyObj },
         { name: 'treeDigest', description: 'Compute canonical SHA-256 digest of the VFS Prolly root', input: anyObj },
