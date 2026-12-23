@@ -496,17 +496,19 @@ export interface LogSessionSnapshot {
   readonly authorityRoot: string | null
   readonly bindingsRoot: string
   readonly importedViewRoots: Readonly<Record<string, string>>
-  readonly topicToDomain: ReadonlyMap<string, string>
+  /** The domain a topic is in. */
+  domainOf(topic: string): string | undefined
   readonly domains: ReadonlyMap<string, {
     readonly label: string
     readonly stateRoot: string
     readonly states: ReadonlyMap<string, unknown>
-    readonly programs: ReadonlyMap<string, ModuleProgram | undefined>
-    /** Each written topic's last accepted write (fact id), as `UnsignedFact.assumes` names it. */
-    readonly lastOps: ReadonlyMap<string, string>
+    /** The program hash each bound topic runs. */
+    readonly topicPrograms: ReadonlyMap<string, string>
+    /** The program a topic runs, if this device can run it. */
+    programOf(topic: string): ModuleProgram | undefined
     /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
     readonly topicRoots: ReadonlyMap<string, string>
-    /** The fold's topic and author heads at the capture, as programs read them. */
+    /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `UnsignedFact.assumes` names it. */
     readonly foldHeads: DomainFoldHeads
     /** The results each topic keeps at the capture. */
     readonly results: (topic: string) => readonly WriteResult[]

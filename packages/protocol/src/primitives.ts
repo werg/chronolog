@@ -180,11 +180,18 @@ function countExpansions(before: number): void {
   const expanded = mldsa65KeyExpansions() - before
   if (expanded > 0) perfCount('mldsa65.keygen', expanded)
 }
-export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array): Uint8Array {
+/**
+ * `publicKey`, the seed's own: this device will meet the signature again (its vote inside a
+ * certificate, its statement in its own book), and `verifyMLDSA65Sync` then knows it as accepted.
+ */
+export function signMLDSA65Sync(seed: Uint8Array, message: Uint8Array, publicKey?: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')
   const start = perfNow()
-  try { return hedgedSign(seed, message) }
+  let signature: Uint8Array
+  try { signature = hedgedSign(seed, message) }
   finally { countMLDSA65('sign', message, start) }
+  if (publicKey !== undefined) remember(head(signature, 48), publicKey, message, signature, true)
+  return signature
 }
 export function mldsa65PublicKeyFromSeedSync(seed: Uint8Array): Uint8Array {
   protocolInvariant(seed.length === MLDSA65_SEED_BYTES, 'INVALID_KEY', 'ML-DSA-65 private seed must contain 32 bytes')

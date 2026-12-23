@@ -24,7 +24,7 @@ export async function bindLogEffects(app: LogApplicationSession, config: EffectP
   if (!/^[A-Za-z][A-Za-z0-9_./-]{0,255}$/u.test(topic)) throw new Error('EFFECT_TOPIC_INVALID')
   const normalized = normalizeEffectProgram(config)
   if (normalized.source.topic === topic) throw new Error('EFFECT_SOURCE_RECURSION')
-  const source = app.session.authority?.latest().registers.bindings.get(normalized.source.topic)
+  const source = app.session.authority?.latest().registers.bindingOf(normalized.source.topic)
   if (source === undefined) throw new Error('EFFECT_SOURCE_UNBOUND')
   await seedStandardModules(app.cas, ['chronolog/effects'])
   const bound = await app.session.bindTopic({ domain: source.domain, topic, module: EFFECTS_PROGRAM_REF, exportName: 'effects',

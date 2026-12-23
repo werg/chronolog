@@ -427,11 +427,6 @@ function descriptorLimits(d: DerivationDescriptor) {
   return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
 }
 
-function queryPrograms(view: DeriveView): string {
-  // Maps are rebuilt for each invocation. Key just the programs, never the (large) topic states.
-  return JSON.stringify([view.imports, view.topicBindings])
-}
-
 function claimKey(keys: DeriveKeys, readsRoot: string, outputRoot: string): string {
   return `${keys.execKey}:${readsRoot}:${outputRoot}`
 }
@@ -494,8 +489,8 @@ export class DerivationTable implements DeriveHost {
   readonly #continuationRunners = new Map<string, ContinuationRunner>()
   readonly #pendingContinuations = new Map<string, Promise<void>>()
   readonly #executedSteps = new Set<string>()
-  /** Query answers are valid for a topics snapshot and the programs answering its queries. */
-  readonly #validIn = new Map<string, WeakMap<object, string>>()
+  /** Query answers are valid for a topics snapshot and the programs answering its queries: the views' own objects, one set for each invocation. */
+  readonly #validIn = new Map<string, WeakMap<object, DeriveView>>()
   /** A newer view may displace a claim that already contributed to a provisional fold. */
   readonly #displaced = new Set<DerivationAnswer>()
   readonly #disproved = new Set<string>()
@@ -646,7 +641,7 @@ export class DerivationTable implements DeriveHost {
     const a = this.#answers.get(execKey)
     if (a === undefined || (a.basis === 'claimed' && !this.#hasCurrentClaimQuorum(a)) || this.#disprovedSince(a)) return undefined
     const view = typeof viewOrFactId === 'string' ? undefined : viewOrFactId
-    if (doesQueryLog(d) && (view === undefined || this.#validIn.get(execKey)?.get(view.topics) !== queryPrograms(view))) return undefined
+    if (doesQueryLog(d) && (view === undefined || !this.#isValidIn(execKey, view))) return undefined
     // A read set not made yet: `resolve` makes it
     const reads = request.reads === true ? this.#readSets.get(a) : null
     if (reads === undefined) return undefined
@@ -788,13 +783,12 @@ export class DerivationTable implements DeriveHost {
       }
       if (!doesQueryLog(d)) return
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
-      const programs = queryPrograms(view)
-      if (this.#validIn.get(keys.execKey)?.get(view.topics) === programs) return
+      if (this.#isValidIn(keys.execKey, view)) return
       const valid = await this.#valid(d, request, known.reads, view, run)
       // A concurrent fold may have installed another answer while the query was running.
       if (this.#answers.get(keys.execKey) !== known) continue
       if (valid) {
-        this.#validIn.get(keys.execKey)!.set(view.topics, programs)
+        this.#validIn.get(keys.execKey)!.set(view.topics, view)
         return
       }
       // What it queried answers differently here: it is another run
@@ -1573,8 +1567,13 @@ export class DerivationTable implements DeriveHost {
     const previous = this.#answers.get(a.keys.execKey)
     if (previous?.basis === 'claimed' && previous.view !== undefined) this.#displaced.add(previous)
     this.#answers.set(a.keys.execKey, a)
-    if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakMap([[a.view.topics, queryPrograms(a.view)]]))
+    if (a.view !== undefined) this.#validIn.set(a.keys.execKey, new WeakMap([[a.view.topics, a.view]]))
     this.#options.onAnswer?.(a)
+  }
+
+  #isValidIn(execKey: string, view: DeriveView): boolean {
+    const seen = this.#validIn.get(execKey)?.get(view.topics)
+    return seen !== undefined && seen.topicBindings === view.topicBindings && seen.imports === view.imports
   }
 
   /**
@@ -1614,7 +1613,7 @@ export class DerivationTable implements DeriveHost {
     const log = d.queriesLog === true ? view : undefined
     if (d.queriesLog === true && log === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
     return this.#options.sandbox.invoke({
-      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.topics as JsonValue, log.imports as JsonValue])]) },
+      contentReads: { declared: contentResourceHashes([state, payload, d.emulator, d.host.module, d.host.imports, ...(log === undefined ? [] : [log.imports as JsonValue])]) },
       imports: { ...log?.imports, ...d.host.imports, [HOST_SPECIFIER]: d.host.module },
       ...(log?.topicBindings === undefined ? {} : { topicBindings: log.topicBindings }),
       builtins: DEFAULT_RUNTIME_MANIFEST.builtins,

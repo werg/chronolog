@@ -4,7 +4,7 @@ import {
   areSignerChanges, askSigners, firstSigners, goesOver, isSignersWord, MAX_FORMER, mayStop, mayWeaken, saySigners, signerChange, signerList, signerListHash, stepHash, USUAL_LIST, USUAL_WAIT_MS,
   type Helpers, type KeyKind, type OwnerKeys, type SignerChange, type SignerList, type SignersOutcome, type SignersRefusal, type SignersState, type SignersWord,
 } from './signers.js'
-import type { StepName } from './step.js'
+import type { StepName } from '@chronolog/canonical'
 
 const DAY = 24 * 60 * 60 * 1000, LOG = 'log'
 const keys = (which: string): OwnerKeys => ({ passkey: which.includes('p'), code: which.includes('c'), half: which.includes('h') })

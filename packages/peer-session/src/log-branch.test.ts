@@ -830,7 +830,7 @@ describe('LogApplicationSession.branch', () => {
     }, 'public')
     const bound = await ownerApp.session.bindTopic({
       domain: 'app',
-      topic: 'jobs',
+      topic: 'jobs/*',
       module: mod.ref,
       config: { instanceCommands: ['spawn'] },
     })

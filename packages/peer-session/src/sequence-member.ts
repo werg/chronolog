@@ -13,13 +13,13 @@
  * like a stranger's. Its frames go over the session's links to other members; certificates reach
  * everyone, members that were away included, by the links' own certificate exchange.
  */
-import type { StepName } from '@chronolog/authority'
-import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
+import { assertKnownOptions, optionKeys, type StepName } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { BytesStore } from '@chronolog/records'
 import type { LogSession } from './log-session.js'
 import type { CrashCommittee } from './crash-committee.js'
-import type { CommitteeClock, CommitteeTiming, MemberEquivocation, SequenceCommittee, SequenceCommitteeStatus } from './sequence-committee.js'
+import type { BatchVoter } from './batch-voter.js'
+import type { CommitteeClock, CommitteeTiming, MemberEquivocation, SequenceCommitteeStatus } from './sequence-committee.js'
 import { sequenceCommitteeId, type SequencePolicy } from './settled-sequence.js'
 
 export type CommitteeKind = 'bft-qc' | 'crash-quorum'
@@ -72,7 +72,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
   if (orderingKey === null) throw new Error('ORDERING_KEY_MISSING: a session votes with its orderingKey')
   const side = session.sequenceHost(domain)
   const clock = options.clock ?? { now: side.now, after }
-  let driver: SequenceCommittee | CrashCommittee | null = null
+  let driver: BatchVoter | CrashCommittee | null = null
   /** The committee the driver was opened for, or that refused to open: each is tried once. */
   let seated: string | null = null
   let error: string | null = null
@@ -88,7 +88,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
     const kind = policy.kind === 'crash-quorum' ? 'crash-quorum' : 'bft-qc'
     const Driver = kind === 'crash-quorum'
       ? (await import(/*! @chronolog-lazy */ './crash-committee.js')).CrashCommittee
-      : (await import(/*! @chronolog-lazy */ './sequence-committee.js')).SequenceCommittee
+      : (await import(/*! @chronolog-lazy */ './batch-voter.js')).BatchVoter
     const engine = typeof options.engine === 'function' ? await options.engine(kind) : options.engine
     if (closed) return
     const opened = await Driver.open({

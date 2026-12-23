@@ -24,8 +24,7 @@
  * no settled or refused fact is decided again; only held facts are named, dated within the lane's
  * segment and the authority's cut. A violating answer changes nothing and is reported.
  */
-import { sameStep, type StepName } from '@chronolog/authority'
-import { bytesToHex, perfCount, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, perfCount, sha256Sync, sameStep, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { cachedPinnedWasm, callPinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import { encodeVerifierCall, type VerifierHeldFact } from './finality-call.js'

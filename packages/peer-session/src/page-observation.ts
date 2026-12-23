@@ -1,4 +1,4 @@
-import { syncTrackedBinding } from './release-migration.js'
+import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 /**
  * Verified observations of a page log (docs/PAGE_OBSERVATIONS.md): a result bound to an exact set of
  * signed facts, checked by replaying them through the page's own fold code or by a sequence proof.
@@ -412,15 +412,16 @@ const foldsBySandbox = new WeakMap<ReducerSandbox, Map<string, Folded>>()
 const MAX_FOLDS = 8
 
 async function syncBindings(engine: DomainFoldEngine, view: LogAuthorityView, programs: ModulePrograms, domain: string, atMs: number): Promise<void> {
-  for (const b of view.bindings(atMs).values()) {
+  const bindings = view.bindings(atMs), exact = exactNames(bindings.values())
+  for (const b of bindings.values()) {
     if (b.domain !== domain) continue
-    if (engine.getBinding(b.topic) === b.programHash && engine.hasProgram(b.programHash)) continue
+    if (!needsTrackedBindingSync(engine, b)) continue
     if (bindingDerivations(b) !== null) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:derivations')
     const missing = await programs.missing(b)
     if (missing.length > 0) throw new MissingDependencyError(missing[0]!, 'cas')
     const program = programs.forBinding(b)
     if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
-    await syncTrackedBinding(engine, b, programs)
+    await syncTrackedBinding(engine, b, programs, exact)
   }
 }
 
@@ -488,7 +489,7 @@ export async function foldPageDomain(input: {
 export async function projectFolded(folded: Folded, projection: PageObservationProjection): Promise<{ readonly present: boolean; readonly value: JsonValue }> {
   const p = normalizePageProjection(projection)
   const { engine, view } = folded
-  if (!engine.topics.has(p.topic)) return { present: false, value: null }
+  if (!engine.hasTopic(p.topic)) return { present: false, value: null }
   if (p.kind === 'json-path') {
     const state = engine.getTopicState(p.topic)
     if (state === undefined) return { present: false, value: null }
@@ -499,7 +500,7 @@ export async function projectFolded(folded: Folded, projection: PageObservationP
   if (program === undefined) throw new Error(`PAGE_OBSERVATION_TOPIC_NOT_QUERYABLE:${p.topic}`)
   const states = engine.topicStates(true)
   const value = await program.query(states.get(p.topic), p.input, {
-    topics: queryTopics(states), topicPrograms: new Map(engine.topicPrograms()), label: engine.label,
+    topic: p.topic, topics: queryTopics(states), topicPrograms: engine.topicPrograms(), label: engine.label,
     authorityGrants: view.grants(Number.MAX_SAFE_INTEGER), declaredCapabilities: view.declaredCapabilities(Number.MAX_SAFE_INTEGER), foldHeads: engine.foldHeads(), results: engine.getTopicResults(p.topic),
   })
   return { present: true, value: normalizeJsonValue(value ?? null) }

@@ -4,6 +4,6 @@
   "core": "raft-rs@0.7.0",
   "wire": "chronolog-consensus-step/v1",
   "artifacts": {
-    "wasm32-wasip1-step": "9f99ba262c9ef4a0329a53624090979991d299d3dcd2e251160cf95378169ef4"
+    "wasm32-wasip1-step": "29d9ea0c348a55af0057469225009dae66d423e213a1c816f8536e64a12aa2ac"
   }
 }

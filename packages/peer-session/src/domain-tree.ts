@@ -3,7 +3,8 @@
  *
  * | At the top | What stands there |
  * |---|---|
- * | `topic`, `program`, `write` | by topic: its state, the hash of its program, the id of its last accepted write |
+ * | `topic`, `write` | by topic: its state, the id of its last accepted write |
+ * | `program` | by topic, and by the name with a `*` that topics are made by: the hash of the program bound to it |
  * | `results` | by topic: the results it keeps, by their numbers |
  * | `last` | by author (principal id): id and time of the last accepted write |
  * | `imported` | ids of the family facts folded as imports |
@@ -15,7 +16,7 @@ import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8 } from '@chronolo
 import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer'
 import { contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
-import { residentValue, TopicPage, TopicState, type DomainAuthorHead, type DomainRows, type TopicResults, type WriteResult } from '@chronolog/kernel'
+import { noRows, residentValue, SharedMap, SharedSet, TopicPage, TopicState, TopicTree, type DomainAuthorHead, type DomainRows, type TopicResults, type WriteResult } from '@chronolog/kernel'
 import { changes, type Edit, type NewPart, type PartLink, type PartsTree, type Path, type PlaceKey, stateParts, type StateParts, valuesIn } from '@chronolog/state-tree'
 
 const damaged = (what: string): Error => new Error(`DOMAIN_STATE_INVALID: ${what}`)
@@ -49,37 +50,34 @@ const NONCE = new Uint8Array(12)
 const partKey = (key: StateKey, digest: Uint8Array, places: readonly string[]): Uint8Array => hkdfSha256(key.seal, digest, concatBytes(utf8('part'), ...places.map(hexToBytes)), 32)
 
 const EMPTY = { topic: {}, program: {}, write: {}, results: {}, last: {}, imported: {} }
-const NOTHING: DomainRows = { topics: new TopicState(), programs: new Map(), writes: new Map(), results: new Map(), authors: new Map(), imported: new Set() }
+const NOTHING = noRows()
 
 const resultRow = (r: WriteResult): unknown => [hexToBytes(r.factId), r.operationId, hexToBytes(r.authorHex), r.timeMs, r.result]
 const resultRows = ({ first, kept }: TopicResults): Map<number, unknown> => new Map(kept.map((r, i) => [first + i, resultRow(r)]))
 
-/** The entries of `after` that are others than in `before`, and the keys that went. */
-function moved<V>(before: ReadonlyMap<string, V>, after: ReadonlyMap<string, V>, same: (a: V, b: V) => boolean, change: (key: string, now: V, was: V | undefined) => void, gone: (key: string) => void): void {
-  for (const [key, now] of after) {
-    const was = before.get(key)
-    if (was === undefined || !same(was, now)) change(key, now, was)
-  }
-  for (const key of before.keys()) if (!after.has(key)) gone(key)
+/** A topic's state as a value. That of a batch program is a tree of its own, which no state's tree takes in yet. */
+function stateValue(topic: string, held: unknown): unknown {
+  if (held instanceof TopicTree) throw new Error(`TOPIC_TREE_NOT_STORED: ${topic}`)
+  return residentValue(held) ?? null
 }
 
-/** The edits that lead from the tree of `before` to that of `after`. What is the same object costs nothing. */
+/** The edits that lead from the tree of `before` to that of `after`: work for what is another object in the two, where one began as a copy of the other. */
 function edits(before: DomainRows, after: DomainRows): Edit[] {
   const out: Edit[] = []
-  for (const topic of after.topics.keys()) {
-    const now = after.topics.raw(topic) ?? null, was = before.topics.raw(topic) ?? null
-    if (!before.topics.has(topic)) out.push({ path: ['topic', topic], value: residentValue(now) })
-    else if (now !== was) for (const edit of changes(residentValue(was), residentValue(now), ['topic', topic])) out.push(edit)
+  for (const topic of after.states.changedSince(before.states)) {
+    if (!after.states.has(topic)) out.push({ path: ['topic', topic], gone: true })
+    else if (!before.states.has(topic)) out.push({ path: ['topic', topic], value: stateValue(topic, after.states.raw(topic)) })
+    else for (const edit of changes(stateValue(topic, before.states.raw(topic)), stateValue(topic, after.states.raw(topic)), ['topic', topic])) out.push(edit)
   }
-  for (const topic of before.topics.keys()) if (!after.topics.has(topic)) out.push({ path: ['topic', topic], gone: true })
-  const ids = (at: string, was: ReadonlyMap<string, string>, now: ReadonlyMap<string, string>): void => {
-    moved(was, now, (a, b) => a === b, (key, id) => out.push({ path: [at, key], value: hexToBytes(id) }), key => out.push({ path: [at, key], gone: true }))
+  for (const [at, was, now] of [['program', before.programs, after.programs], ['write', before.writes, after.writes]] as const) for (const key of now.changedSince(was)) {
+    const id = now.get(key)
+    out.push(id === undefined ? { path: [at, key], gone: true } : { path: [at, key], value: hexToBytes(id) })
   }
-  ids('program', before.programs, after.programs)
-  ids('write', before.writes, after.writes)
-  moved(before.results, after.results, (a, b) => a === b, (topic, now, was) => {
+  for (const topic of after.results.changedSince(before.results)) {
+    const now = after.results.get(topic), was = before.results.get(topic)
+    if (now === undefined) { out.push({ path: ['results', topic], gone: true }); continue }
     const rows = resultRows(residentValue(now))
-    if (was === undefined) return void out.push({ path: ['results', topic], value: rows })
+    if (was === undefined) { out.push({ path: ['results', topic], value: rows }); continue }
     const { first, kept } = residentValue(was), held = new Map(kept.map((r, i) => [first + i, r]))
     residentValue(now).kept.forEach((r, i) => {
       const n = residentValue(now).first + i
@@ -87,11 +85,12 @@ function edits(before: DomainRows, after: DomainRows): Edit[] {
       held.delete(n)
     })
     for (const n of held.keys()) out.push({ path: ['results', topic, n], gone: true })
-  }, topic => out.push({ path: ['results', topic], gone: true }))
-  moved(before.authors, after.authors, (a, b) => a === b || (a.opId === b.opId && a.authorTimestampMs === b.authorTimestampMs),
-    (author, head) => out.push({ path: ['last', hexToBytes(author)], value: [hexToBytes(head.opId), head.authorTimestampMs] }), author => out.push({ path: ['last', hexToBytes(author)], gone: true }))
-  for (const id of after.imported) if (!before.imported.has(id)) out.push({ path: ['imported', hexToBytes(id)], value: true })
-  for (const id of before.imported) if (!after.imported.has(id)) out.push({ path: ['imported', hexToBytes(id)], gone: true })
+  }
+  for (const author of after.authors.changedSince(before.authors)) {
+    const head = after.authors.get(author), path = ['last', hexToBytes(author)]
+    out.push(head === undefined ? { path, gone: true } : { path, value: [hexToBytes(head.opId), head.authorTimestampMs] })
+  }
+  for (const id of after.imported.changedSince(before.imported)) out.push(after.imported.has(id) ? { path: ['imported', hexToBytes(id)], value: true } : { path: ['imported', hexToBytes(id)], gone: true })
   return out
 }
 
@@ -120,12 +119,12 @@ interface Point { readonly rows: DomainRows; readonly tree: PartsTree }
 /** How many topics the two have as different objects: a look at none of the values. From `a` nothing leads to `b` where `b` has one that isn't loaded and `a` has another. */
 function apart(a: DomainRows, b: DomainRows): number {
   const lacks = (was: unknown, now: unknown): boolean => was !== now && now instanceof TopicPage && !now.resident
-  let n = Math.abs(a.topics.size - b.topics.size)
-  for (const topic of b.topics.keys()) {
-    const was = a.topics.raw(topic), now = b.topics.raw(topic)
-    if (lacks(was, now) || lacks(a.results.get(topic), b.results.get(topic))) return Infinity
-    if (was !== now) n++
+  let n = 0
+  for (const topic of b.states.changedSince(a.states)) {
+    if (lacks(a.states.raw(topic), b.states.raw(topic))) return Infinity
+    n++
   }
+  for (const topic of b.results.changedSince(a.results)) if (lacks(a.results.get(topic), b.results.get(topic))) return Infinity
   return n
 }
 
@@ -154,8 +153,8 @@ export class DomainTree {
   readonly #nodes: ReadNodes
   /** The states it has a tree of, the one asked for last at the end: the final state and the one shown go on side by side. */
   #points: Point[]
-  /** What `topicRoot` said last of each topic. */
-  readonly #topicRoots = new Map<string, { readonly of: readonly unknown[]; readonly root: string }>()
+  /** What `topicRoots` said last. */
+  #topicRoots: { readonly of: DomainRows; readonly roots: SharedMap<string> } = { of: NOTHING, roots: new SharedMap() }
   /** Parts under way, by digest: two readers wait for the same ones. */
   readonly #loading = new Map<string, Promise<void>>()
   #wanted: Uint8Array[] = []
@@ -192,18 +191,18 @@ export class DomainTree {
       const [names, programs, writes, results, last, imported] = await Promise.all([
         this.#at(tree, ['topic'], 'keys'), this.#at(tree, ['program']), this.#at(tree, ['write']), this.#at(tree, ['results'], 'keys'), this.#at(tree, ['last']), this.#at(tree, ['imported']),
       ])
-      const topics = new TopicState()
-      for (const topic of (names as string[]).sort()) topics.set(topic, this.#page(tree, ['topic', topic], rows => rows.topics.raw(topic), value => value))
-      const ids = (value: unknown) => new Map(entriesOf(value).map(([topic, id]) => [topic as string, hexOf(id)]))
+      const states = new TopicState()
+      for (const topic of names as string[]) states.set(topic, this.#page(tree, ['topic', topic], rows => rows.states.raw(topic), value => value))
+      const ids = (value: unknown) => new SharedMap(entriesOf(value).map(([topic, id]) => [topic as string, hexOf(id)]))
       const rows: DomainRows = {
-        topics, programs: ids(programs), writes: ids(writes),
-        results: new Map((results as string[]).map(topic => [topic, this.#page(tree, ['results', topic], rows => rows.results.get(topic), value => readResults(topic, value))])),
-        authors: new Map(entriesOf(last).map(([author, head]): [string, DomainAuthorHead] => {
+        topics: new SharedSet(names as string[]), states, unmerged: new SharedSet(), programs: ids(programs), writes: ids(writes),
+        results: new SharedMap((results as string[]).map(topic => [topic, this.#page(tree, ['results', topic], rows => rows.results.get(topic), value => readResults(topic, value))])),
+        authors: new SharedMap(entriesOf(last).map(([author, head]): [string, DomainAuthorHead] => {
           const [id, time] = Array.isArray(head) ? head as unknown[] : []
           if (typeof time !== 'number') throw damaged('the last write of an author')
           return [hexOf(author), { opId: hexOf(id), authorTimestampMs: time }]
         })),
-        imported: new Set(entriesOf(imported).map(([id]) => hexOf(id))),
+        imported: new SharedSet(entriesOf(imported).map(([id]) => hexOf(id))),
       }
       this.#keep({ rows, tree })
       return rows
@@ -227,7 +226,7 @@ export class DomainTree {
   async loadHere(rows: DomainRows): Promise<void> {
     const tree = this.#point(rows).tree
     await this.#reading(tree, async () => {
-      let left = [...rows.topics.keys()].flatMap(topic => ([['topic', rows.topics.raw(topic)], ['results', rows.results.get(topic)]] as const).flatMap(([at, page]) => page instanceof TopicPage && !page.resident ? [{ page, path: [at, topic] }] : []))
+      let left = [...rows.states.keys()].flatMap(topic => ([['topic', rows.states.raw(topic)], ['results', rows.results.get(topic)]] as const).flatMap(([at, page]) => page instanceof TopicPage && !page.resident ? [{ page, path: [at, topic] }] : []))
       while (left.length > 0) {
         const wanted = new Map<string, { digest: Uint8Array; hash: string }>(), more: { of: typeof left[number]; names: string[] }[] = [], ready: TopicPage[] = []
         for (const of of left) {
@@ -346,7 +345,7 @@ export class DomainTree {
   /** Whether all of `rows` is in memory. */
   static whole(rows: DomainRows): boolean {
     const there = (held: unknown): boolean => !(held instanceof TopicPage) || held.resident
-    return [...rows.topics.keys()].every(topic => there(rows.topics.raw(topic)) && there(rows.results.get(topic)))
+    return [...rows.states.keys()].every(topic => there(rows.states.raw(topic)) && there(rows.results.get(topic)))
   }
 
   /** The point for `rows`, made from the nearest one there is. */
@@ -367,20 +366,20 @@ export class DomainTree {
   /** The root of `rows`. */
   root(rows: DomainRows): Uint8Array { return this.#point(rows).tree.root }
 
-  /** One digest over all that a query of `topic` can read of it: state, results, program and last write. */
-  topicRoot(rows: DomainRows, topic: string): string {
-    const now = [rows.topics.raw(topic), rows.results.get(topic), rows.programs.get(topic), rows.writes.get(topic)] as const
-    const held = this.#topicRoots.get(topic)
-    if (held?.of.every((v, i) => v === now[i]) === true) return held.root
-    const { tree } = this.#point(rows)
-    const digests = ['topic', 'results', 'program', 'write'].map(at => {
-      const digest = this.#parts.digest(tree, [at, topic])
-      if (digest !== null && 'found' in digest) throw damaged('a part on the way was not loaded')
-      return digest ?? new Uint8Array(32)
-    })
-    const root = bytesToHex(sha256Sync(concatBytes(...digests)))
-    this.#topicRoots.set(topic, { of: now, root })
-    return root
+  /** By topic, one digest over all that a query of it can read of it: state, results, program and last write. Work for what changed since it was asked last. */
+  topicRoots(rows: DomainRows): SharedMap<string> {
+    const { of, roots: last } = this.#topicRoots, roots = last.copy(), { tree } = this.#point(rows)
+    for (const topic of new Set([...rows.states.changedSince(of.states), ...rows.results.changedSince(of.results), ...rows.programs.changedSince(of.programs), ...rows.writes.changedSince(of.writes)])) {
+      if (!rows.states.has(topic)) { roots.delete(topic); continue }
+      const digests = ['topic', 'results', 'program', 'write'].map(at => {
+        const digest = this.#parts.digest(tree, [at, topic])
+        if (digest !== null && 'found' in digest) throw damaged('a part on the way was not loaded')
+        return digest ?? new Uint8Array(32)
+      })
+      roots.set(topic, bytesToHex(sha256Sync(concatBytes(...digests))))
+    }
+    this.#topicRoots = { of: rows, roots }
+    return roots.copy()
   }
 
   /**

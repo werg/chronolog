@@ -31,7 +31,7 @@ import {
 } from '@chronolog/materializer'
 import type { WorkerReducerHost } from '@chronolog/materializer/reducer-host'
 import { DerivationTable } from '@chronolog/materializer/derivation-table'
-import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, registerTopicMirror, SovereignFuelMeter, TopicPage, type ComputePriority } from '@chronolog/kernel'
+import { COMPUTE_PRIORITIES, DEFAULT_COST_SCHEDULE, FoldInterruptedError, JetRegistry, ProgramRejectedError, residentValue, SharedMap, SovereignFuelMeter, TopicPage, topicView, type ComputePriority } from '@chronolog/kernel'
 import { computeCasHash, ContentAddressedStore, MemoryBytesStore, MerklePageFile, putBlobDag, putPackageDag, type ChronologBuiltinName } from '@chronolog/records'
 import {
   clearPureWasiProcV3Memo, putWasiProcV3Descriptor, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
@@ -156,8 +156,8 @@ async function programSetup() {
   })
   const stdin = `cas:sha256-${(await putBlobDag(cas, utf8('process input'), 'public')).hash}`
   const bind = (topic: string, module: string, config?: JsonValue): BindRegister => {
-    const b = { topic, domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
-    return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0, sinceMs: 0 }
+    const b = { topics: [topic], domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
+    return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
   }
   return {
     cas, descriptor, wasiV3, wasiProcess, stdin,
@@ -188,13 +188,9 @@ interface FoldCase {
 }
 
 /** The topics a case may read, as a fold hands them over: a page is asked for its state only when read. */
-function readable(c: Pick<FoldCase, 'topics' | 'paged'>): Record<string, JsonValue> {
-  const topics: Record<string, JsonValue> = { ...c.topics as Record<string, JsonValue> }
-  for (const [name, page] of Object.entries(c.paged?.() ?? {})) {
-    Object.defineProperty(topics, name, { enumerable: true, get: () => page.read() as JsonValue })
-    registerTopicMirror(topics, name, page)
-  }
-  return topics
+function readable({ topics, paged }: Pick<FoldCase, 'topics' | 'paged'>): Record<string, JsonValue> {
+  const held = new SharedMap<unknown>(Object.entries({ ...topics as Record<string, JsonValue>, ...paged?.() }))
+  return topicView({ has: name => held.has(name), get size() { return held.size }, names: () => [...held.keys()], raw: name => held.get(name) }, residentValue) as Record<string, JsonValue>
 }
 
 /** A topic state that is loaded when it is first read. */
@@ -209,13 +205,13 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
   const meter = new SovereignFuelMeter({ budget: 200_000_000, schedule: DEFAULT_COST_SCHEDULE })
   const topics = readable(c)
   const ctx = {
-    label: 'public', domain: 'app', topic: c.binding(s).topic, settled: true, meter,
-    beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
+    label: 'public', domain: 'app', topic: c.binding(s).topics[0]!, settled: true, meter,
+    expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => topics,
     topicPrograms: () => new Map<string, string>(),
     authorityGrants: () => undefined, declaredCapabilities: () => undefined,
     foldHeads: () => undefined,
     intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: 'stable-op',
-    effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topic, command: 'do', input: payload }], updateIndex: 0, content: [],
+    effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topics[0]!, command: 'do', input: payload }], updateIndex: 0, content: [],
   } as unknown as FoldContext
   let outcome: unknown
   try {

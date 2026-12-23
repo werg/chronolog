@@ -20,7 +20,7 @@ beforeAll(async () => {
 })
 const RAFT: Kind<CrashCommittee> = { policy: crashQuorumPolicy, open: options => CrashCommittee.open(options), engine: () => engine }
 class Net extends Network<CrashCommittee> {
-  constructor(size: number) { super(RAFT, Array.from({ length: size }, () => 1)) }
+  constructor(size: number, options?: Parameters<typeof crashQuorumPolicy>[1]) { super(RAFT, Array.from({ length: size }, () => 1), options) }
   async startAll(): Promise<this> { for (const m of this.members) await this.start(m.index); return this }
 }
 
@@ -83,6 +83,28 @@ describe('a crash-tolerant committee orders a domain', () => {
     oneChain(net)
     expect(signedTwice(net)).toEqual([])
     net.close()
+  })
+
+  it('goes on to a new state key once a majority holds it, also where the one that leads lacks it', async () => {
+    for (const without of [0, 1, 2]) {
+      const net = await new Net(3, { stateBefore: 'test/state/v1' }).startAll()
+      // The first to have something leads from then on
+      net.fact(1, [net.members[without]!])
+      await net.run(5_000)
+      net.fact(1)
+      await net.run(30_000, net.settledBy(1))
+      for (const m of net.members) if (m.index !== without) m.stateKeys = [1]
+      let n = 2
+      for (; n < 8 && net.members[without]!.chain.stateKey === 0; n++) { net.fact(n); await net.run(30_000, net.settledBy(n)) }
+      expect(net.members.map(m => m.chain.stateKey), `without ${without}`).toEqual([1, 1, 1])
+      // Heard with the first messages, so the next height or the one after names it
+      expect(n).toBeLessThanOrEqual(5)
+      // Whoever leads now keeps it: the next heights wait for no timeout, though that member still lacks the key
+      const began = net.clock.time
+      for (let i = 0; i < 3; i++, n++) { net.fact(n); await net.run(30_000, net.settledBy(n)) }
+      expect(net.clock.time - began).toBeLessThan(10)
+      net.close()
+    }
   })
 
   it('settles on the majority side of a partition, and the rest follows its certificates', async () => {

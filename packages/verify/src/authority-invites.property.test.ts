@@ -478,3 +478,55 @@ describe('grants name device keys by principal id (Layer 3)', () => {
     expect(deviceSubjectOf(owner.publicKeyHex)).toMatch(/^pid:[0-9a-f]{64}$/u)
   })
 })
+
+/**
+ * What a gated capability is needed for is a proposal's, whoever holds it: also giving and taking
+ * back a role, or an invitation to one. The needs are written down here, not asked of the code.
+ */
+describe('a quorum over grants and invitations', () => {
+  const gives = ['grant', 'revoke_grant', 'invite', 'revoke_invite'] as const
+  it('lets nobody give or take back a role alone once `admit` or a capability of it is gated; its proposal does', () => {
+    let direct = 0, proposed = 0
+    fc.assert(fc.property(fc.constantFrom(...gives), fc.constantFrom(...ROLES), fc.subarray(['admit', 'write', 'courier', 'govern', 'moderate']), (relation, role, gated) => {
+      const genesis = genesisWith([]), key = inviteKey.publicKeyHex, subject = 'acct:mail:eve'
+      let regs = AuthorityRegisters.initial(genesis), t = 1_000
+      const submit = (author: LogPrincipalIdentity, assertions: AuthorityAssertion[]) => {
+        const fact = createAuthorityFact({ logId: LOG, author, authorTimeMs: ++t, assertions })
+        const res = applyAuthorityFact(genesis, regs, evaluateAuthority(genesis, regs), fact, t)
+        if (res.ok) regs = res.registers
+        return res
+      }
+      const invite: AuthorityAssertion = { relation: 'invite', publicKeyHex: key, role, maxUses: 1, expiresAtMs: 1e9 }
+      const grant: AuthorityAssertion = { relation: 'grant', subject, role, target: 'page' }
+      const second = devices[0]!
+      expect(submit(owner, admitAs(second.publicKeyHex, 'admin', 'mail:ada')).ok).toBe(true)
+      if (relation === 'revoke_grant') expect(submit(owner, [grant]).ok).toBe(true)
+      if (relation === 'revoke_invite') expect(submit(owner, [invite]).ok).toBe(true)
+      if (gated.length > 0) expect(submit(owner, [{ relation: 'quorum', quorum: { gated, threshold: 2, approvers: 'holders:admit' } }]).ok).toBe(true)
+      const act = { grant, invite, revoke_grant: { ...grant, relation: 'revoke_grant' }, revoke_invite: { relation: 'revoke_invite', inviteId: inviteIdOf(key) } }[relation] as AuthorityAssertion
+      const held = () => [...regs.grants.values()].some(g => g.subject === subject && g.role === role)
+      const done = () => ({
+        grant: held(), revoke_grant: !held(),
+        invite: regs.invites.has(inviteIdOf(key)), revoke_invite: regs.invites.get(inviteIdOf(key))?.revoked === true,
+      })[relation]
+      expect(done()).toBe(false)
+      const alone = submit(owner, [act])
+      if (![...capsOfRole(role), 'admit'].some(cap => gated.includes(cap))) {
+        expect(alone).toMatchObject({ ok: true })
+        expect(done()).toBe(true)
+        direct++
+        return
+      }
+      expect(alone).toMatchObject({ ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' })
+      expect(done()).toBe(false)
+      const nonce = '7'.repeat(32), assertions = [act]
+      expect(submit(owner, [{ relation: 'propose', nonce, expiresAtMs: 1e9, assertions }]).ok).toBe(true)
+      expect(done()).toBe(false)
+      expect(submit(second, [{ relation: 'endorse', proposalId: proposalIdOf(LOG, nonce, assertions) }]).ok).toBe(true)
+      expect(done()).toBe(true)
+      proposed++
+    }), { numRuns: 200 })
+    expect(direct).toBeGreaterThan(20)
+    expect(proposed).toBeGreaterThan(80)
+  })
+})

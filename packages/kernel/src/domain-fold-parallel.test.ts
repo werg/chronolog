@@ -73,6 +73,23 @@ describe('DomainFoldEngine: the parallel window', () => {
     expect(par.e.getTopicState('a')).toEqual(['slow-a1', 'a2'])
   })
 
+  it('a program that took the last writes before another fact changed them, and reads them after, runs again', async () => {
+    const facts = [fact(1, [{ topic: 'a', command: 'write' }]), fact(2, [{ topic: 'b', command: 'look' }])]
+    const run = async (parallel: boolean) => {
+      const e = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a', 'b'], logId: LOG_ID })
+      e.registerProgram({ hash: PROG, parallel, async reduce(_state, command, _input, ctx) {
+        const { topics } = ctx.foldHeads(), programs = ctx.readableTopics()
+        await new Promise(resolve => setTimeout(resolve, command === 'look' ? 20 : 0))
+        return { state: command === 'look' ? [topics.get('a') ?? null, programs.a] : command }
+      } })
+      for (const t of ['a', 'b']) e.bindInitial(t, PROG, null)
+      await e.fold(batch(facts))
+      return e.getTopicState('b')
+    }
+    expect(await run(true)).toEqual([computeFactId(facts[0]!), 'write'])
+    expect(await run(true)).toEqual(await run(false))
+  })
+
   it('judges each fact at its own position, whichever others run with it', async () => {
     const facts = [1, 2, 3].map(n => fact(n, [{ topic: `t${n}`, command: `c${n}` }]))
     // The author may write until position 2: the third fact is refused, the first two are not

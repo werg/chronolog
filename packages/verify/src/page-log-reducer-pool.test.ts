@@ -274,8 +274,8 @@ describe('reducer pool overhead and workers on demand', () => {
   it('an ordinary reduce on a worker costs one round trip more than in process, and sequential calls never start a second worker', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = (await putPackageDag(cas, { name: 'test/counter', version: '1.0.0', runtime: 'esm-quickjs', files: { 'index.mjs': COUNTER }, exports: { '.': 'index.mjs' }, builtins: [] }, 'public')).ref
-    const b = { topic: 'counter', domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
-    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0, sinceMs: 0 }
+    const b = { topics: ['counter'], domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF }
+    const binding: BindRegister = { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0], sinceMs: 0 }
     type FoldContext = Parameters<ModuleProgram['reduce']>[3]
     const fold = async (sandbox: ReducerSandbox, n: number) => {
       const program = new ModulePrograms({ logId: 'ab'.repeat(32), cas, sandbox }).forBinding(binding)
@@ -286,7 +286,7 @@ describe('reducer pool overhead and workers on demand', () => {
         const meter = new SovereignFuelMeter({ budget: 10_000_000, schedule: DEFAULT_COST_SCHEDULE })
         const ctx = {
           label: 'public', domain: 'app', topic: 'counter', settled: true, meter,
-          beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
+          expects: [], beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => ({ other: { big: 'x'.repeat(256) } }), topicPrograms: () => new Map<string, string>(),
           authorityGrants: () => undefined, declaredCapabilities: () => undefined, foldHeads: () => undefined,
           intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: `op${i}`,
           effectiveTimeMs: 1_000 + i, updates: [{ topic: 'counter', command: 'add', input: { by: 1 } }], updateIndex: 0, content: [],

@@ -318,12 +318,26 @@ describe('domain relations', () => {
     ok(apply(owner, t + 12, [{ relation: 'registry_entry', registry: 'proof', name: 'risc0-sequence', ref: other, profile: 'risc0/v1' }], sealed))
   })
 
+  it('no program is ever bound in the authority domain, whatever its topic is called, not even once an interpreter is listed there', () => {
+    const { apply } = authority()
+    const t = T0 + 840, module = programRef(utf8('export default {}'))
+    const program = { module, exportName: 'default', imports: {}, builtins: {}, initialState: null }
+    const bind = (topic: string, domain = 'authority') => ({ relation: 'bind' as const, topics: [topic], domain, ...program })
+    for (const topic of ['list', 'steps']) expect(refused(apply(owner, t, [bind(topic)]))).toBe('AUTHORITY_MALFORMED')
+    const uses = apply(owner, t, [{ relation: 'domain_uses', domain: 'authority', uses: [...STANDARD_USES].sort() }])
+    if (uses.ok) expect(refused(apply(owner, t + 1, [bind('steps')], uses.registers))).toBe('AUTHORITY_MALFORMED')
+    // A rebind can't bring a topic there either: it names no domain, and one that isn't bound is refused
+    const from = { programHash: 'ab'.repeat(32), revision: 0 }
+    expect(refused(apply(owner, t, [{ relation: 'rebind', topics: ['steps'], module, exportName: 'default', imports: {}, builtins: {}, from }]))).toBe('AUTHORITY_REBIND_UNBOUND')
+    expect(refused(apply(owner, t, [bind('steps', 'notes')]))).toBe('ok')
+  })
+
   it('interpreters: a binding runs under a listed interpreter entry, pinned to its ref where the binding lands; the resolved ref is part of the program hash', () => {
     const { apply, applyParts } = authority()
     const t = T0 + 850
     const module = programRef(utf8('export default {}'))
     const other = programRef(utf8('another reducer runtime build'))
-    const bind = (interpreter?: string) => ({ relation: 'bind' as const, topic: 'list', domain: 'notes', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
+    const bind = (interpreter?: string) => ({ relation: 'bind' as const, topics: ['list'], domain: 'notes', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
       ...(interpreter !== undefined ? { interpreter } : {}) })
     const hashUnder = (interpreterRef: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef })
     // The default interpreter is the standard QuickJS entry
@@ -347,7 +361,7 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 3, [bind('no-such')], both))).toBe('AUTHORITY_BIND_EXISTS')
     // A rebind that only changes the interpreter is a program change: the revision moves
     const from = { programHash: hashUnder(QUICKJS_INTERPRETER_REF), revision: 0 }
-    const rebind = (interpreter: string, f = from) => ({ relation: 'rebind' as const, topic: 'list', module, exportName: 'default', imports: {}, builtins: {}, interpreter, from: f })
+    const rebind = (interpreter: string, f = from) => ({ relation: 'rebind' as const, topics: ['list'], module, exportName: 'default', imports: {}, builtins: {}, interpreter, from: f })
     const moved = ok(apply(owner, t + 3, [rebind('other-js')], both))
     expect(moved.bindings.get('list')).toMatchObject({ interpreter: 'other-js', interpreterRef: other, programHash: hashUnder(other), revision: 1 })
     // Under the name it already resolves to, a rebind is a no-op; a stale rebind is refused as stale before its interpreter is looked at
@@ -356,8 +370,8 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 4, [rebind('no-such', { programHash: hashUnder(other), revision: 1 })], moved))).toBe('REGISTRY_NAME_UNKNOWN')
     // A decoded bind always names its interpreter: a fact without one is malformed
     const rest = (r: object) => bytesToHex(encodeKernelCbor({ imports: {}, builtins: {}, initialState: null, ...r }))
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: ['list', 'notes', module, 'default', rest({})] }]))).toBe('AUTHORITY_MALFORMED')
-    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: ['list', 'notes', module, 'default', rest({ interpreter: DEFAULT_INTERPRETER })] }]))).toBe('ok')
+    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: [['list'], 'notes', module, 'default', rest({})] }]))).toBe('AUTHORITY_MALFORMED')
+    expect(refused(applyParts(owner, t, [{ kind: 'assertion', relation: 'bind', tuple: [['list'], 'notes', module, 'default', rest({ interpreter: DEFAULT_INTERPRETER })] }]))).toBe('ok')
   })
 
   it('seals only accumulate: the fold adds them and nothing removes one', () => {
@@ -470,7 +484,7 @@ group_closure(Member, Group, Until) :- group_member(Group, Member, Until).
     const t = T0 + 1_200
     const module = programRef(utf8('export default {}'))
     // `board` is in no genesis record: its binding puts it in `team`, not the default domain
-    const bound = ok(apply(owner, t, [{ relation: 'bind', topic: 'board', domain: 'team', module, exportName: 'default', imports: {}, builtins: {}, initialState: null }]))
+    const bound = ok(apply(owner, t, [{ relation: 'bind', topics: ['board'], domain: 'team', module, exportName: 'default', imports: {}, builtins: {}, initialState: null }]))
     const can = (regs: AuthorityRegisters, target: string) => capable(rules, regs, writer.publicKeyHex, 'write', target)
     expect([can(bound, 'topic:board'), can(bound, 'topic:list')]).toEqual([true, true])
     // A cut on `team` holds the page's writer grant back from `board`; the default domain stays open

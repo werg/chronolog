@@ -1,6 +1,6 @@
 /** Writes packages/kernel/vectors/entry-v2.json. Signatures are hedged, so every run makes other ones; `entry.test.ts` checks the file against the text of docs/ENTRY_FORMAT.md. */
 import { writeFileSync } from 'node:fs'
-import { bytesToHex as hex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { bytesToHex as hex, hexToBytes, NO_STEP, utf8 } from '@chronolog/canonical'
 import { encryptEpochPayload, mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
 import { alongMessage, authorId, closingDigest, copyPath, decodeEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, MAX_REQUEST_MS, onceMark, programEntryId, requestId, sealEntries, showPart, STEPS_TOPIC, voteParts, type AgreementStep, type EntryHead, type EntryPart, type EntrySealing } from '@chronolog/kernel'
 
@@ -62,25 +62,25 @@ const innerValue: EntryPart = ['entry', [2, inner.log, inner.domain, inner.by, i
 entries.push(await entry('public, naming the one before it, in a domain without chains', headOf(), fill(0x6c), [...one, ['after', fill(0x78)]], [null]))
 entries.push(await entry('private, the author hidden behind a pseudonym', headOf({ domain: 'secret', by: cleo.id, at: null }), fill(0x69), [innerValue], [first], [], cleo))
 
-const e1 = fill(0x81), e2 = fill(0x82), then = historyAfter(HISTORY_START, e1), cash = { under: null, topic: 'account/ada', from: 1_766_400_000_000 }, shop = { ...cash, topic: 'account/ben' }
+const e1 = fill(0x81), e2 = fill(0x82), then = historyAfter(HISTORY_START, e1), cash = { under: NO_STEP, topic: 'account/ada', from: 1_766_400_000_000 }, shop = { ...cash, topic: 'account/ben' }
 const placed = voteParts({ places: [{ ...cash, after: HISTORY_START, entry: e1 }, { ...cash, after: then, entry: e2 }, { ...cash, after: then, entry: e2, from: cash.from + 60_000 }, { ...shop, after: HISTORY_START, entry: e1 }] })
 const vote: EntryPart[] = [['request', 'v-1'], ['after', null], ...placed]
 entries.push(await entry('public, a vote on places in two topics', headOf({ domain: 'votes/ledger' }), fill(0x6a), vote, [null]),
   await entry('private, the same vote', headOf({ domain: 'votes/secret' }), fill(0x6b), vote, [first]))
 // Votes in one chain: one that closes nothing, one that closes up to its own date and says all there is, one that closes less, and one whose values are wrong
 const at = 1_766_500_000_000, inClosing = [0x84, 0x85, 0x86, 0x87, 0x88].map(n => fill(n)), closing = closingDigest(at - 5, inClosing)
-const place = { ...cash, after: then }, window = { under: null, topic: null, after: HISTORY_START, from: cash.from }, firstVotes = [fill(0xa1), fill(0xa2), fill(0xa3)]
+const place = { ...cash, after: then }, window = { under: NO_STEP, topic: null, after: HISTORY_START, from: cash.from }, firstVotes = [fill(0xa1), fill(0xa2), fill(0xa3)]
 const agreed = voteParts({ agreements: [
   { ...place, try: 1, step: 'precommit', answer: e2 }, { ...place, try: 1, step: 'prevote', answer: e2 },
   { ...place, try: 1, step: 'propose', answer: e2, backed: 0, votes: firstVotes, throughMs: null }, { ...place, try: 0, step: 'precommit', answer: null },
   { ...window, try: 0, step: 'propose', answer: closing, backed: null, votes: firstVotes, throughMs: at - 5 },
 ] })
 // Several parties settle the first step of their log and then the second. Nobody names one beforehand, so the proposal rests on no votes
-const steps = { under: null, topic: STEPS_TOPIC, after: HISTORY_START, from: 0 }, firstStep = { number: 1, hash: fill(0x9b) }, proposal = { step: 'propose', backed: null, votes: [], throughMs: null } as const
+const steps = { under: NO_STEP, topic: STEPS_TOPIC, after: HISTORY_START, from: 0 }, firstStep = { number: 1, hash: hex(fill(0x9b)) }, proposal = { step: 'propose', backed: null, votes: [], throughMs: null } as const
 const onSteps = [
-  { ...steps, try: 0, step: 'prevote', answer: null }, { ...steps, try: 1, ...proposal, answer: firstStep.hash }, { ...steps, try: 1, step: 'prevote', answer: firstStep.hash }, { ...steps, try: 1, step: 'precommit', answer: firstStep.hash },
+  { ...steps, try: 0, step: 'prevote', answer: null }, { ...steps, try: 1, ...proposal, answer: hexToBytes(firstStep.hash) }, { ...steps, try: 1, step: 'prevote', answer: hexToBytes(firstStep.hash) }, { ...steps, try: 1, step: 'precommit', answer: hexToBytes(firstStep.hash) },
 ] satisfies AgreementStep[]
-for (const [n, said] of [onSteps, [{ ...steps, under: firstStep, after: firstStep.hash, try: 0, step: 'precommit', answer: fill(0x9c) } satisfies AgreementStep]].entries()) {
+for (const [n, said] of [onSteps, [{ ...steps, under: firstStep, after: hexToBytes(firstStep.hash), try: 0, step: 'precommit', answer: fill(0x9c) } satisfies AgreementStep]].entries()) {
   entries.push(await entry(`public, one of several parties votes on step ${n + 1}`, headOf({ domain: 'votes/authority', at: at + n }), fill(0x6d + n), [['request', `v-${n + 1}`], ['after', n === 0 ? null : hexToBytes(entries.at(-1)!.id)], ...voteParts({ agreements: said })], [null]))
 }
 const chained: { readonly name: string; readonly parts: EntryPart[]; readonly says: boolean }[] = [
@@ -91,10 +91,10 @@ const chained: { readonly name: string; readonly parts: EntryPart[]; readonly sa
   { name: 'one with nothing to say', says: true, parts: voteParts({}) },
   { name: 'one that only says which votes it had', says: true, parts: voteParts({ seen: [fill(0x96)] }) },
   { name: 'one with an early root', says: true, parts: voteParts({ list: [{ copy: fill(0x89), at: at + 6 }], root: { through: null, authority: at - 7, root: fill(0x97) } }) },
-  { name: 'one under the log\'s second step', says: true, parts: voteParts({ under: { number: 2, hash: fill(0x9a) }, places: [{ ...place, under: { number: 2, hash: fill(0x9a) }, entry: e1 }], root: { through: at - 5, authority: at - 7, root: fill(0x99) } }) },
-  { name: 'the next one agrees on the closing that everything under this step goes on from', says: true, parts: voteParts({ agreements: [{ under: { number: 2, hash: fill(0x9a) }, topic: null, after: fill(0x9a), from: 0, try: 0, step: 'propose', answer: closing, backed: null, votes: [], throughMs: at - 5 }] }) },
-  { name: 'one under another second step', says: true, parts: voteParts({ places: [{ ...place, under: { number: 2, hash: fill(0x9d) }, entry: e2 }] }) },
-  { name: 'one under the first step, after a stronger one came', says: true, parts: voteParts({ places: [{ ...place, under: { number: 1, hash: fill(0x9e) }, entry: e1 }] }) },
+  { name: 'one under the log\'s second step', says: true, parts: voteParts({ under: { number: 2, hash: hex(fill(0x9a)) }, places: [{ ...place, under: { number: 2, hash: hex(fill(0x9a)) }, entry: e1 }], root: { through: at - 5, authority: at - 7, root: fill(0x99) } }) },
+  { name: 'the next one agrees on the closing that everything under this step goes on from', says: true, parts: voteParts({ agreements: [{ under: { number: 2, hash: hex(fill(0x9a)) }, topic: null, after: fill(0x9a), from: 0, try: 0, step: 'propose', answer: closing, backed: null, votes: [], throughMs: at - 5 }] }) },
+  { name: 'one under another second step', says: true, parts: voteParts({ places: [{ ...place, under: { number: 2, hash: hex(fill(0x9d)) }, entry: e2 }] }) },
+  { name: 'one under the first step, after a stronger one came', says: true, parts: voteParts({ places: [{ ...place, under: { number: 1, hash: hex(fill(0x9e)) }, entry: e1 }] }) },
   { name: 'one with an early root of the authority', says: true, parts: voteParts({ root: { through: null, authority: null, root: fill(0x98) } }) },
 ]
 const chain: ({ readonly says: boolean } & Awaited<ReturnType<typeof entry>>)[] = []

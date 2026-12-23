@@ -330,7 +330,7 @@ describe('lazy replicas', () => {
 
     // A checkpoint is lazy; a final read (what effects are released from) runs every claimed answer
     const lazy = await device(createLogIdentity(), { policy: TRUST })
-    expect((await rowsIn((await lazy.session.exportCheckpoint('d'))!)).topics.get('plain')).toEqual(value)
+    expect((await rowsIn((await lazy.session.exportCheckpoint('d'))!)).states.get('plain')).toEqual(value)
     expect(lazy.runs).toEqual([])
     expect(await lazy.session.queryFinal('d', 'plain', null)).toEqual(expected)
     expect(lazy.runs).toHaveLength(6)

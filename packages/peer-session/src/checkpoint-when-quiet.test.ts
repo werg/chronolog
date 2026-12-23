@@ -157,7 +157,7 @@ it('publishing loads no topic that nobody looked at, and whoever starts from it 
   const asked = vi.spyOn(host, 'getContent')
   expect(await b.publishCheckpoint('app')).toHaveLength(1)
   expect(asked).not.toHaveBeenCalled()
-  expect(b.session.getEngine('app').rows().topics.raw('big')).toMatchObject({ resident: false })
+  expect(b.session.getEngine('app').rows().states.raw('big')).toMatchObject({ resident: false })
   await settle(a)
 
   const n = await open()

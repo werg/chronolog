@@ -161,7 +161,7 @@ function lastOpsOf(session: LogApplicationSession, names: readonly string[]): Re
   const out: Record<string, string | null> = {}
   for (const t of names) {
     const domain = session.session.domainOfTopic(t)
-    if (domain && session.session.getEngine(domain).topics.has(t)) setOwn(out, t, session.session.topicLastOp(t))
+    if (domain && session.session.getEngine(domain).hasTopic(t)) setOwn(out, t, session.session.topicLastOp(t))
   }
   return out
 }

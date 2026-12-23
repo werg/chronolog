@@ -332,7 +332,7 @@ export function anchorStatementHash(s: AnchorStatementBody): string {
 
 export function signAnchorStatement(signer: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, body: Omit<AnchorStatementBody, 'signer'>): AnchorStatement {
   const full: AnchorStatementBody = { ...body, signer: bytesToHex(signer.publicKey), covers: [...body.covers].sort((a, b) => (a[0] < b[0] ? -1 : 1)) }
-  const statement: AnchorStatement = { v: 1, ...full, signature: signMLDSA65Sync(signer.signingSeed, statementBytes(full)) }
+  const statement: AnchorStatement = { v: 1, ...full, signature: signMLDSA65Sync(signer.signingSeed, statementBytes(full), signer.publicKey) }
   const problem = anchorStatementProblem(statement)
   if (problem !== null) throw new Error(`ANCHOR_STATEMENT_INVALID: ${problem}`)
   return statement
@@ -1044,6 +1044,30 @@ export interface SignerSegment {
   readonly signers: readonly string[]
   /** Each signer's weight, in `signers` order (positive integers); absent, each weighs 1. */
   readonly weights?: readonly number[]
+  /** The weight that may lie among these signers, where it follows from more than the policy (members present: a share of all enrolled, `presentSegments`). */
+  readonly liars?: number
+  /**
+   * Those of `signers` whose votes no longer count (stopped, for a stolen key say). They still weigh
+   * in what a fact needs, so nobody comes to decide alone by stopping others.
+   */
+  readonly stopped?: readonly string[]
+}
+
+/** The weight a vote of the `i`-th signer of `seg` has. */
+export function voteWeight(seg: SignerSegment, i: number): number {
+  return seg.stopped?.includes(seg.signers[i]!) === true ? 0 : signerWeight(seg, i)
+}
+
+/** `segments` with each of `stops` in force from its time on, until its end if it has one. */
+export function withStops(segments: readonly SignerSegment[], stops: readonly { readonly signer: string; readonly fromMs: number; readonly untilMs?: number }[]): SignerSegment[] {
+  const edges = [...new Set(stops.flatMap(s => s.untilMs === undefined ? [s.fromMs] : [s.fromMs, s.untilMs]))].sort((a, b) => a - b)
+  return segments.flatMap((seg, i) => {
+    const end = segments[i + 1]?.from ?? Number.POSITIVE_INFINITY
+    return [seg.from, ...edges.filter(t => t > seg.from && t < end)].map(from => {
+      const out = seg.signers.filter(k => stops.some(s => s.signer === k && s.fromMs <= from && from < (s.untilMs ?? Number.POSITIVE_INFINITY)))
+      return out.length === 0 ? { ...seg, from } : { ...seg, from, stopped: out }
+    })
+  })
 }
 
 /** A segment of `signers` (sorted), weighed as `policy` says. */

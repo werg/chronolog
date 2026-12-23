@@ -1,6 +1,5 @@
 import { readFileSync } from 'node:fs'
-import { bytesToHex } from '@chronolog/canonical'
-import { NO_STEP, type StepName } from '@chronolog/authority'
+import { bytesToHex, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync, signMLDSA65Sync } from '@chronolog/crypto'
 import { describe, expect, it } from 'vitest'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'

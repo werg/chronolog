@@ -3,7 +3,7 @@ import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-eng
 import { factId, Network, type Driver, type Kind } from './committee-network.fixture.js'
 import { CrashCommittee } from './crash-committee.js'
 import { loadCommitteeEngine } from './native.js'
-import { SequenceCommittee } from './sequence-committee.js'
+import { BatchVoter } from './batch-voter.js'
 import { bftPolicy, crashQuorumPolicy, DEFAULT_MAX_LEAD_MS, maxLeadOf, sequencePolicyProblem, type SequencePolicyOptions } from './settled-sequence.js'
 
 /**
@@ -13,7 +13,7 @@ import { bftPolicy, crashQuorumPolicy, DEFAULT_MAX_LEAD_MS, maxLeadOf, sequenceP
 
 const engines = new Map<string, ProtocolEngineFactory>()
 beforeAll(async () => { for (const kind of ['bft-qc', 'crash-quorum'] as const) engines.set(kind, await loadCommitteeEngine(kind)) })
-const BFT: Kind<Driver> = { policy: bftPolicy, open: o => SequenceCommittee.open(o), engine: () => engines.get('bft-qc')! }
+const BFT: Kind<Driver> = { policy: bftPolicy, open: o => BatchVoter.open(o), engine: () => engines.get('bft-qc')! }
 const RAFT: Kind<Driver> = { policy: crashQuorumPolicy, open: o => CrashCommittee.open(o), engine: () => engines.get('crash-quorum')! }
 
 async function committee(kind: Kind<Driver>, size: number, options: SequencePolicyOptions = {}, skews: Readonly<Record<number, number>> = {}, silent: readonly number[] = [], ahead: Readonly<Record<number, number>> = {}): Promise<Network<Driver>> {
