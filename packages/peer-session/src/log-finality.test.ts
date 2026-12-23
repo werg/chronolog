@@ -873,7 +873,7 @@ describe('the cut and equivocating signers', () => {
     expect(without.finality('notes').finalThroughMs).toBe(a.finality('notes').finalThroughMs)
   }, 120_000)
 
-  it.each([3, 2].flatMap(listers => (['too early', 'too late', 'far too late'] as const).map(lie => [listers, lie] as const)))('a withdrawn fact %i of three honest members list, and one lies about as dated %s, moves the cut of a device without it as of one with it', async (listers, lie) => {
+  it.each([3, 2, 1].flatMap(listers => (['too early', 'too late', 'far too late'] as const).map(lie => [listers, lie] as const)))('a withdrawn fact %i of three honest members list, and one lies about as dated %s, moves the cut of a device without it as of one with it', async (listers, lie) => {
     const clock = { t: 170_000 }
     const owner = createLogIdentity()
     const k = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
@@ -923,8 +923,10 @@ describe('the cut and equivocating signers', () => {
       if (final) expect([liveState(without), without.finality('notes').finalThroughMs]).toEqual([['y'], a.finality('notes').finalThroughMs])
     }
     // Two of the honest ones against one: its votes stay split, and the cut waits before it on both
-    expect([a.factStatus('notes', id), a.factStatus('notes', y)]).toEqual(listers === 3 ? ['final', 'final'] : ['provisional', 'accepted'])
+    expect([a.factStatus('notes', id), a.factStatus('notes', y)]).toEqual(listers === 3 ? ['final', 'final'] : listers === 2 ? ['provisional', 'accepted'] : ['refused', 'final'])
     expect(a.finality('notes').finalThroughMs! < t).toBe(listers === 2)
+    // Refused as late as well, it is not written again: it was withdrawn
+    expect([liveState(a), await a.requeueQuotaWrites(), a.revisedWrite(id)]).toEqual([['y'], 0, undefined])
   }, 60_000)
 })
 

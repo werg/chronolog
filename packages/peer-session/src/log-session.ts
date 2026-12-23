@@ -6987,6 +6987,8 @@ export class LogSession {
   #lateRewritable(domain: string, factId: string): boolean {
     const origin = this.#origins.get(factId)
     if (origin == null || this.#superseded.has(factId) || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
+    // What the log withdrew does not come back under another id
+    if (this.#authorityView?.withdrawn(factId, Number.MAX_SAFE_INTEGER) === true) return false
     if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused') return false
     const facts = this.#knownFacts.get(domain)
     const fact = facts?.get(factId)
@@ -7205,8 +7207,8 @@ export class LogSession {
       if (view === null || spec === undefined) { this.#quotaBounced.set(id, { domain, fact }); continue }
       const t = fact.authorTime ?? 0
       const regs = view.registersAt(t)
-      // No guest writes any more: the refusal stands
-      if (!opensGuestWrites(regs)) { settled(); continue }
+      // No guest writes any more, or the log withdrew it: the refusal stands
+      if (!opensGuestWrites(regs) || view.withdrawn(id, Number.MAX_SAFE_INTEGER)) { settled(); continue }
       const authorTime = Math.max(guestQuotaWindow(t, guestLimitsOf(regs.guestLimits)).to, this.#authorNow(domain))
       const { signature: _signature, nonce: _nonce, content: _content, ...rest } = fact
       // The current sign-in, or the one the write was signed under (a restart forgets the sign-in)
@@ -7265,8 +7267,8 @@ export class LogSession {
     let fact = this.#quotaBounced.get(factId)?.fact
     if (fact === undefined && this.#quotaRefused.has(factId)) for (const facts of this.#knownFacts.values()) fact ??= facts.get(factId)
     if (fact === undefined || bytesToHex(fact.author) !== this.identity.publicKeyHex) return false
-    const regs = this.#authorityView?.registersAt(fact.authorTime ?? 0)
-    return regs !== undefined && opensGuestWrites(regs)
+    const view = this.#authorityView
+    return view != null && opensGuestWrites(view.registersAt(fact.authorTime ?? 0)) && !view.withdrawn(factId, Number.MAX_SAFE_INTEGER)
   }
 
   /** A fact of `domain` this device holds, by id. */
