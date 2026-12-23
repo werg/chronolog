@@ -157,7 +157,7 @@
       "superseded": []
     },
     "chronolog/proc-tree": {
-      "current": "cas:sha256-590af52c363aa46cf4d127eff3ec2d126f8f21bdeb3a9a31f2c7af791ad0c7c4",
+      "current": "cas:sha256-172ff5c6e071c7b315d8fc0fe0fda084056a71c2fef79a263b56d635a2c34d95",
       "superseded": [
         "cas:sha256-887bd9a2b1d4c4cbe1acac3e7e474018dfed45be4e9a4f171b99ed8c5637fffd",
         "cas:sha256-a3ad57f04eb2f41a7c46029ee1353df2771ea7498f9d7df3e90485dd81970bd4",
@@ -190,7 +190,8 @@
         "cas:sha256-409a4eb0686489cce4be36683bbca1afa22466ffc4b6ceead6b85c89b8cd411e",
         "cas:sha256-fd06640edae0c2529831c43ec4491f1ef2f0e519896301a0e25137dcba0c3922",
         "cas:sha256-be1ca555b4a32d9af26041248f032436932da3a0e16c70cc2e60bdd11ee8339c",
-        "cas:sha256-3da3b8d3d98ca286593f15dfff35795fb31fc83a15e3966f7d01653d2a775717"
+        "cas:sha256-3da3b8d3d98ca286593f15dfff35795fb31fc83a15e3966f7d01653d2a775717",
+        "cas:sha256-590af52c363aa46cf4d127eff3ec2d126f8f21bdeb3a9a31f2c7af791ad0c7c4"
       ]
     },
     "chronolog/publications": {
@@ -224,8 +225,10 @@
       ]
     },
     "chronolog/reducer": {
-      "current": "cas:sha256-8423c81d64c4ddba8c13ef6574f41b435c5ac2e53b609130f4db701f5befff8d",
-      "superseded": []
+      "current": "cas:sha256-3f842561c7f1177d20305aebe259f3bf1656db5de9c09324cfbb8ac038338fd2",
+      "superseded": [
+        "cas:sha256-8423c81d64c4ddba8c13ef6574f41b435c5ac2e53b609130f4db701f5befff8d"
+      ]
     },
     "chronolog/registry": {
       "current": "cas:sha256-576218053b54670352daf489dafe0c296d2f926f14b7ba505a637d0b81a1c706",

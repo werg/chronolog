@@ -298,6 +298,21 @@ function stageWrites(cur, ran, tx) {
   }
 }
 
+// The topics this operation's processes wrote to, whose `applyFrom` the fold runs right after it
+// (docs/PARALLEL_FOLDS.md): one that refuses, or that the writer may not write to, refuses the
+// step. A topic with an `applyFrom` of its own in the write is left to that when it comes before the
+// tree's next command, which begins with nothing staged. A program that runs processes with
+// `procTreeComponent` returns them too.
+export function appliesOf(state, tx) {
+  if (!state?.staged || state.staged.opId !== tx.opId) return [];
+  const self = tx.updates?.[tx.updateIndex]?.topic;
+  const later = (tx.updates ?? []).slice((tx.updateIndex ?? 0) + 1);
+  const next = later.findIndex(u => u?.topic === self);
+  const signed = (next < 0 ? later : later.slice(0, next))
+    .filter(u => u?.input?.command === 'applyFrom' && u.input.arguments?.topic === self).map(u => u.topic);
+  return Object.keys(state.staged.topics).filter(t => state.staged.topics[t].length > 0 && !signed.includes(t)).sort();
+}
+
 function computeProcRoot(p) {
   return sha256(JSON.stringify({
     pid: p.pid,
@@ -924,6 +939,8 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
       quantum: {
         inspect: true,
         ...capabilities,
+        // The drive takes its files alone, and a process tree nothing of its own processes.
+        ...(capabilities.topicWrites ? { topicWrites: capabilities.topicWrites.filter(t => t !== cur.drive && t !== tx.updates?.[tx.updateIndex]?.topic) } : {}),
         entry: proc.entry,
         args: proc.args,
         ...(proc.command ? { command: proc.command } : {}),
@@ -938,6 +955,8 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
         maxFuel: proc.halt.maxFuel,
         quantumFuel,
         ...(proc.checkpointRoot !== null ? { checkpointRoot: proc.checkpointRoot } : {}),
+        // What the process it is a fork of had written and not sent yet, that one sends.
+        ...(proc.forked ? { forked: true } : {}),
         ...(deliveries.length > 0 ? { deliveries } : {}),
       },
       // The packages are inputs: a replay or a fork reads the same `/pkg` bytes.
@@ -957,7 +976,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
   // Checkpoint rewind restores memory, not the process capability's fuel ledger.
   const fuelUsed = actual > accounted ? actual : accounted;
   if (budget !== undefined && fuelUsed > BigInt(budget)) return { ok: false, code: 'proc:fuel_budget' };
-  const { stdoutBytes, stderrBytes, ...kept } = proc;
+  const { stdoutBytes, stderrBytes, forked, ...kept } = proc;
   // A step given up leaves both streams as they were.
   const wholeStdout = typeof out.stdout === 'string' && out.rewound !== true ? wholeBytes(out.stdoutBytes) : stdoutBytes;
   const wholeStderr = typeof out.stderr === 'string' && out.rewound !== true ? wholeBytes(out.stderrBytes) : stderrBytes;
@@ -976,6 +995,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
     // Of a stream too long for a step's output the text is its end, and this the whole length.
     ...(wholeStdout === undefined ? {} : { stdoutBytes: wholeStdout }),
     ...(wholeStderr === undefined ? {} : { stderrBytes: wholeStderr }),
+    ...(forked && out.rewound === true ? { forked } : {}),
     frame: out.frame !== undefined ? out.frame : (proc.frame ?? null),
     tty: withMode(proc.tty, out.tty),
   };
@@ -1027,6 +1047,7 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
       out,
       stderrDelta: stderrDelta(proc, out),
       driveCommands,
+      writes: out.writes,
       event: { type: 'proc.suspended', payload: { pid: next.pid, status: next.status, waitReason, stepId: tx.opId, checkpointRoot: next.checkpointRoot, ramRoot: next.ramRoot } },
     };
   }
@@ -1062,6 +1083,12 @@ function runOneQuantum(cur, proc, tx, ctx, opts) {
 
 export const procTreeComponent = {
   reduce(state, tx, ctx) {
+    const out = procTreeComponent.run(state, tx, ctx);
+    const applies = out.ok === true ? appliesOf(out.state, tx) : [];
+    return applies.length > 0 ? { ...out, applies } : out;
+  },
+
+  run(state, tx, ctx) {
     const input = tx.payload;
     if (!input || typeof input !== 'object') return { ok: false, code: 'invalid_input' };
     const action = typeof input.action === 'string' ? input.action : 'step';
@@ -1428,6 +1455,7 @@ export const procTreeComponent = {
         // It has no children of its own yet, and nothing set aside for them.
         ...(source.reserved !== undefined ? { reserved: '0' } : {}),
         ...(source.reservation !== undefined ? { reservation: '0' } : {}),
+        ...(source.checkpointRoot !== null ? { forked: true } : {}),
         owner: principalOf(tx),
         ownerKey: String(tx.author),
         incarnation: existing.incarnation + 1,

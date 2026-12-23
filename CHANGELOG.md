@@ -24,6 +24,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **`chronolog/proc-tree`: a process in quanta whose spawn sets no `halt.maxFuel` has 1,000,000,000 fuel** instead of 1,000,000, which ended it after 20 steps of the default size. Pages that step processes automatically should [set a limit of their own](docs/WASI_PROCESSES.md#stopping-a-runaway-program).
 - **`chronolog/proc-tree`: `step` checks `expectedProcess`** as `deliver`, `signal` and `resize` do (`proc:state_moved`), beside its `fence`.
+- **`chronolog/proc-tree`: a process sends what it writes to topics with the step that wrote it**, not when it ends: the fold runs the topic's `applyFrom` right after the step, whether its fact names it or not, and a refusal there refuses the step. A program that wraps `procTreeComponent` passes its `applies` on (`appliesOf`). A fork no longer sends what the process it was forked from had written. The limit of 64 writes is gone; what a step has no room for is an error of the call. Processes that waited with unsent writes under an earlier version lose those writes.
 - **`chronolog/proc-tree`: a child of a process whose budget renews each step (`per-transition`) has that much for each of its own steps**, and a budget for its life only where its package sets one or its parent has a `fuelBudget`. Before, one step's amount was all it had.
 
 ## [0.3.6] - 2026-12-23

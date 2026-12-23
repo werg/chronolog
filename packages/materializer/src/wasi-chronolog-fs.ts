@@ -22,7 +22,7 @@
 //            and `/sys/cas/<sha256>` (admitted CAS blobs only).
 
 import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, utf8 } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
+import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
   computeBlobDagHash, decodeTreeNode, MerklePageFile, openBlobDagSync, parseCasRef, readBlobDagSync,
   type CasPartition, type ContentAddressedStore,
@@ -226,6 +226,15 @@ export interface ChronologFsDirEntry {
   readonly ino: number
 }
 
+/** A command a program sends to a topic, whose `applyFrom` applies it in the fact of the run. */
+export interface TopicWrite {
+  readonly command: string
+  readonly arguments: JsonValue
+}
+
+/** What a command's text may hold; how much of it a run sends is the host's to say. */
+const COMMAND_LIMITS = { maxBytes: Number.MAX_SAFE_INTEGER, maxNodes: Number.MAX_SAFE_INTEGER, maxDepth: 27 }
+
 export interface ChronologFsHost {
   readonly cas: ContentAddressedStore
   readonly partition: CasPartition | 'any'
@@ -235,7 +244,11 @@ export interface ChronologFsHost {
   readonly queriesLog: boolean
   readonly askTopic: (topic: string, query: JsonValue) => { readonly value?: JsonValue; readonly error?: string }
   readonly canWrite: (topic: string) => boolean
-  readonly stageWrite: (topic: string, command: string, args: JsonValue) => void
+  /**
+   * Take all of `writes`, or none and say why: NOSPC when a later step has room, FBIG when none has.
+   * With `ended` the program is gone and cannot be told: they are taken whatever their size.
+   */
+  readonly stageWrites: (topic: string, writes: readonly TopicWrite[], ended: boolean) => number
   readonly isAdmittedCas: (hash: string) => boolean
   readonly sourceTopic?: string | undefined
   readonly dbTopic?: string | undefined
@@ -290,6 +303,8 @@ export class ChronologFs {
   #wwwIndexCache = new Map<string, { files: Map<string, string>; dirs: Set<string> }>()
   #dbTopicsCache: string[] | null = null
   #dbSchemaCache = new Map<string, Record<string, JsonValue> | null>()
+  /** Topics that took SQL in this step: they answer nothing until the next one. */
+  readonly #dbWritten = new Set<string>()
 
   // Writable overlay for `/src` (default branch) — flushed into a deterministic `source.push`.
   readonly #srcOverlay = new Map<string, SrcOverlayFile>()
@@ -620,7 +635,7 @@ export class ChronologFs {
   }
 
   #defaultDbTopic(): string | null {
-    if (this.#host.dbTopic && this.#dbSchema(this.#host.dbTopic) !== null) return this.#host.dbTopic
+    if (this.#host.dbTopic && (this.#dbWritten.has(this.#host.dbTopic) || this.#dbSchema(this.#host.dbTopic) !== null)) return this.#host.dbTopic
     const list = this.#listDbTopics()
     if (list.includes('db')) return 'db'
     if (list.includes('sql')) return 'sql'
@@ -673,9 +688,9 @@ export class ChronologFs {
       return this.#statDbSqlite(topic, '/db' + sub)
     }
     const topic = first
-    const schema = this.#dbSchema(topic)
-    if (schema === null) return null
     const rest = segs.length === 1 ? '/' : '/' + segs.slice(1).join('/')
+    const schema = this.#dbWritten.has(topic) && (rest === '/' || rest === '/exec') ? {} : this.#dbSchema(topic)
+    if (schema === null) return null
     if (rest === '/') return { kind: 'dir', ino: stableIno('/db/' + topic), size: 0, mode: 0o555, updatedAtMs: this.#host.timeMs, readOnly: true }
     if (rest === '/exec') {
       return { kind: 'file', ino: stableIno('/db' + sub), size: 0, mode: 0o222, updatedAtMs: this.#host.timeMs, readOnly: !this.#host.canWrite(topic), bytes: new Uint8Array(0), control: { kind: 'db_exec', topic } }
@@ -1138,8 +1153,8 @@ export class ChronologFs {
     return ERRNO_SUCCESS
   }
 
-  /** Stage the commands `bytes` holds, which are text. */
-  sendControl(control: ControlFile, bytes: Uint8Array): number {
+  /** Stage the commands `bytes` holds, which are text: all of them, or none. */
+  sendControl(control: ControlFile, bytes: Uint8Array, ended = false): number {
     if (!this.#host.canWrite(control.topic)) return ERRNO_ACCES
     let text: string
     try { text = decodeUtf8(bytes).trim() } catch (error) {
@@ -1160,19 +1175,30 @@ export class ChronologFs {
         statements = splitSqlStatements(text).map(sql => ({ sql, params: [] }))
       }
       if (statements.length === 0) return ERRNO_SUCCESS
-      this.#host.stageWrite(control.topic, 'exec', { statements })
-      return ERRNO_SUCCESS
+      return this.#send(control, [{ command: 'exec', arguments: { statements } }], ended)
     }
     // topic_ctl: newline-delimited JSON `{ "command": "...", "arguments": ... }`
+    const commands: TopicWrite[] = []
     for (const line of text.split('\n')) {
       const trimmed = line.trim()
       if (!trimmed) continue
       let parsed: unknown
       try { parsed = JSON.parse(trimmed) } catch { return ERRNO_INVAL }
       if (!isRecord(parsed) || typeof parsed.command !== 'string' || !parsed.command) return ERRNO_INVAL
-      this.#host.stageWrite(control.topic, parsed.command, parsed.arguments ?? {})
+      commands.push({ command: parsed.command, arguments: parsed.arguments ?? {} })
     }
-    return ERRNO_SUCCESS
+    return this.#send(control, commands, ended)
+  }
+
+  #send(control: ControlFile, commands: readonly TopicWrite[], ended: boolean): number {
+    // A command no log can record is none
+    try { canonicalJson(commands as unknown as JsonValue, COMMAND_LIMITS) } catch (error) {
+      if (error instanceof ProtocolError) return ERRNO_INVAL
+      throw error
+    }
+    const rc = this.#host.stageWrites(control.topic, commands, ended)
+    if (rc === ERRNO_SUCCESS && control.kind === 'db_exec') this.#dbWritten.add(control.topic)
+    return rc
   }
 
   mkdir(rawPath: string): number {
@@ -1377,7 +1403,7 @@ export class ChronologFs {
     const commitRaw = utf8(lines.join('\n') + '\n')
     const commitSha = gitObjectSha('commit', commitRaw)
 
-    this.#host.stageWrite(base.topic, 'push', {
+    this.#host.stageWrites(base.topic, [{ command: 'push', arguments: {
       ref: `refs/heads/${base.branch}`,
       expectedOldSha: base.head,
       newSha: commitSha,
@@ -1389,7 +1415,7 @@ export class ChronologFs {
         files: totalFiles,
         bytes: totalBytes,
       }],
-    })
+    } }], true)
     this.#srcOverlay.clear()
     this.#srcDirs.clear()
     this.#srcDeleted.clear()

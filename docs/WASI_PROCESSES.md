@@ -462,7 +462,7 @@ A one-shot run and a proc-tree process can make the `chronolog_proc` calls `sql_
 - Open `/dev/chronolog` read-write. Every open is its own descriptor state; `O_DIRECTORY` answers `NOTDIR`, `O_CREAT|O_EXCL` answers `EXIST`, and other open flags are ignored.
 - Write one request, in as many writes as you like: a JSON object `{"call": "sql_query" | "sql_exec" | "log_query" | "http" | "link", "topic": …, "request": …}` that ends at a newline, or as soon as the bytes written form one whole object. SQL calls default `topic` to `db`; `log_query` needs one. `sql_query` takes `{"sql", "params"}` and asks the topic `{"query": "sql", "arguments": {"sql", "params"}}`, as the import does; `sql_exec` stages `{"command": "exec", "arguments": request}`; `log_query` asks the topic `request`. A request holds at most 64 KiB. Blank space between requests is ignored; a second request after the newline in the same bytes makes neither run.
 - The host makes the call before the write that completes the request returns. Read the answer: one JSON object and a newline, `{"value": …}` (`null` for `sql_exec`) or `{"error": "<code>"}`. Reads past it return 0 (end of file). Then write the next request to the same descriptor; a new request discards whatever is left of the last answer.
-- Codes: `chronolog:unauthorized` for a query by a descriptor without `queriesLog`, or a SQL write to a topic outside the run's `writes` (one-shot) or `topicWrites` (proc-tree); `chronolog:invalid_request`, `chronolog:unknown_call`, `db:invalid_topic`, `vm:read_after_write` (a query of a topic the run has written), `chronolog:too_many_writes` (proc-tree, past 64 staged writes), and a topic's own query error. A refused call asks nothing and records no read.
+- Codes: `chronolog:unauthorized` for a query by a descriptor without `queriesLog`, or a SQL write to a topic outside the run's `writes` (one-shot) or `topicWrites` (proc-tree); `chronolog:invalid_request`, `chronolog:unknown_call`, `db:invalid_topic`, `vm:read_after_write` (a query of a topic the run has written), `chronolog:too_many_writes` (proc-tree, when [the step has no room](#drive-files-in-wasi-proc-v3) for it), and a topic's own query error. A refused call asks nothing and records no read.
 - Each request costs what the matching one-shot import costs: one host call plus its bytes (`HOST_CALL_FUEL + hostBytesFuel(request bytes)`), refused or not. Bytes that make no request cost only the write. In a proc-tree process a `sql_exec` request keeps the import's bounds (128-byte topic, 8 KiB request).
 - `http` is `await_http` ([process HTTP](PROC_HTTP.md)): `request` holds the import's fields without `format`: `method`, `url`, optional `body` or `bodyRef`, `secret`, and `id`. Without an `id` the host makes one from the operation that writes the request and the request itself, so a replay asks under the same id. The host checks the request as the import does (`chronolog:invalid_request` otherwise). A read before the owner's `chronolog-http-response/v2` receipt is delivered answers `AGAIN` and suspends the process at its next poll point with the import's wait: `httpRequest` is the import's request and `waitReason` is `http:<id>`, so the OS sees and serves it as any other wait. Retry the read after the resume. Once the receipt is in the inbox, the read takes it and the descriptor holds the answer: a JSON line `{"value": {"status", "headers", "sha256", "length"}}` followed by exactly `length` raw response bytes, then end of file. An inline receipt (`base64`) and a stored one (`bodyRef`, a content-addressed blob of up to 8 MiB that the host reads from the store by its hash) read the same way; a stream reader needs no base64 and no second call. A receipt that refused or failed the request answers `{"error": "http:<receipt error>"}` (`http:denied`, `http:network`, …), and bytes that do not hash to the receipt's `sha256` answer `http:body_mismatch`. The wait and its receipt are the process's inputs, so a trusting replica and a replay read the same bytes. A one-shot run has no `await_http` and answers `chronolog:unavailable`.
 - `link` (proc-tree only) takes `{"from": "/pkg/<package>/<dir>", "to": "/mnt/<dir>"}` and answers `{"value": {"files": n}}`. Every file below `from` is at once a file below `to` for the process, read through its blob, and the step stages them as one `writeTree` ([drive files](#drive-files-in-wasi-proc-v3)); a later write, delete or link of the same path wins. The call costs one host call and the bytes of each file's path. Codes: `link:no_source` when `from` is no package directory, `chronolog:unauthorized` when `to` is outside the process's scope, `link:not_a_directory` when `to` or a directory above it is a file, `link:too_many_files` past 65,536, and `chronolog:unavailable` in a one-shot run (whose output names each file it writes) or a process without a drive tree.
@@ -564,8 +564,29 @@ the size itself is held to `maxMemoryBytes`.
 
 **A control file sends what is written to it once.** Commands written to `/db/<topic>/exec` or
 `/sys/topics/<topic>/ctl` are sent when the program syncs or closes the file or ends, which empties
-it: what is written afterwards is sent next. A resident process that waits in between keeps what it
-has not sent yet, and nothing it has. Commands that are not text get `INVAL` and are not sent.
+it: what is written afterwards is sent next. The commands of one sync are sent all or none. Those
+that are not text or that no log can record get `INVAL` and are not sent. A resident process that
+waits in between keeps what it has not sent yet, and sends it once: a fork of it does not.
+
+**A resident process sends what it writes to topics with the step that wrote it**, as it does its
+drive files. The step's fact need not name such a topic: `chronolog/proc-tree` names those its
+processes wrote to, and the fold runs each one's `applyFrom` right after the step, as its author
+([derived applies](PARALLEL_FOLDS.md#derived-applies)). Only the drive's `applyFrom` is the host's to
+add, when a simulation of the step shows `driveOutput.commands`. A topic that refuses a write, one the
+log does not have (`UNKNOWN_TOPIC_IN_DOMAIN:<topic>`) and one the author may not write to
+(`UNAUTHORIZED_WRITE:<topic>`) refuse the whole step: the process stands where it was before it, so it
+never goes on as if it had written, and the refusal is the caller's to see, not the program's. The
+commands of one sync are one transaction, also when they were written over several steps: a process
+killed before it syncs sends none of them. A SQL topic takes no `BEGIN` or `COMMIT`, which would leave
+a transaction open between two commands: it refuses the step.
+
+Within that step the topic then answers `vm:read_after_write`, and from the next on it answers with
+the write. There is no limit on the number of commands. Those of one step hold at most 56 KiB of JSON
+(7,168 values). A process that wrote 16 KiB (2,048 values) goes on in a next step at the next place it
+can stop: a loop or a call under `polls: 'io+fuel'`, where it waits under `'io'`. A call there is no
+room for says so: `NOSPC` for a control file, which keeps the commands for its next sync, `-4` or
+`chronolog:too_many_writes` for a call. Commands of one sync that alone hold more get `FBIG`. What a
+process sends as it ends is not refused, though the step is, as any whose output does not fit.
 
 A file of more than 16 MiB that a run writes is recorded as `writeFile { path, pageRoot, mode }`: the page tree
 the drive keeps files in, of which only new pages are stored. Its root depends only on the bytes and

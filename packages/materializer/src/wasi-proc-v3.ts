@@ -2840,8 +2840,9 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             queriesLog: true,
             askTopic: (topic, query) => askSharedTopic(shared, topic, query),
             canWrite: topic => shared.writesAllowed.has(topic),
-            stageWrite: (topic, command, args) => {
-              ;(shared.stagedWrites[topic] ??= []).push({ command, arguments: args })
+            stageWrites: (topic, writes) => {
+              ;(shared.stagedWrites[topic] ??= []).push(...writes)
+              return ERRNO_SUCCESS
             },
             isAdmittedCas: hash => shared.admittedCas.has(hash),
             ...(typeof cfsHints.sourceTopic === 'string' ? { sourceTopic: cfsHints.sourceTopic } : {}),

@@ -404,11 +404,13 @@ describe('process capability attenuation', () => {
     expect(await get()).toMatchObject({ exitCode: 0, halt: { maxFuel: 2000, fuelPolicy: 'lifetime' } })
     for (const [pid, args, code] of [
       ['sibling', [192, 14, 0], 76], ['traversal', [256, 16, 0], 76],
-      ['db', [320, 6, 0], 0], ['denied', [320, 2, 0], -3],
+      ['denied', [320, 2, 0], -3],
     ] as const) {
       expect(await send('spawn', { ...run, pid, args: [...args] })).toMatchObject({ outcome: 'accepted' })
       expect(await get(pid)).toMatchObject({ exitCode: code })
     }
+    // Granted: its write goes to the topic, which this log does not have
+    expect(await send('spawn', { ...run, pid: 'db', args: [320, 6, 0] })).toMatchObject({ outcome: 'rejected', rejectionCode: 'UNKNOWN_TOPIC_IN_DOMAIN:db/bot' })
     expect(await send('spawn', { ...run, pid: 'none', capabilities: { topicWrites: [] }, args: [320, 6, 0] })).toMatchObject({ outcome: 'accepted' })
     expect(await get('none')).toMatchObject({ exitCode: -3 })
     for (const capabilities of [
