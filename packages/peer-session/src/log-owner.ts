@@ -30,6 +30,7 @@ import type {
   LogMember,
   LogOperationInspection,
   LogReadView,
+  TopicSource,
   LogReadViewQuery,
   LogReadViewQueryResult,
   LogMomentView,
@@ -320,16 +321,15 @@ export function serveLogApplication(
       const id = nextViewId++
       openViews.set(id, view)
       const states: Record<string, unknown> = {}
-      const lastOps: Record<string, string | null> = {}
-      const topicRoots: Record<string, string | null> = {}
+      const sources: Record<string, TopicSource> = {}
       const evidence: Record<string, DomainReadEvidence> = {}
       // Reuse only the exact immutable cut requested. Historical and racing
       // reads still receive their own state, independent of later events.
       const reuse = target === undefined && mirrorRoot === view.stateRoot
       for (const t of view.topics) {
         if (!reuse && session.session.mirrorsTopic(t)) setOwn(states, t, view.topic(t) ?? null)
-        setOwn(lastOps, t, view.topicLastOpId(t))
-        setOwn(topicRoots, t, view.topicStateRoot?.(t) ?? null)
+        const source = view.topicSource(t)
+        if (source !== null) setOwn(sources, t, source)
       }
       for (const { domain } of session.session.domains) {
         const e = view.evidenceForDomain(domain)
@@ -337,8 +337,7 @@ export function serveLogApplication(
       }
       return {
         applicationId: view.applicationId,
-        lastOps,
-        topicRoots,
+        sources,
         evidence,
         id,
         revision: view.revision,
@@ -1176,8 +1175,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       readonly reuse: boolean
       readonly id: number
       readonly applicationId: string
-      readonly lastOps: Readonly<Record<string, string | null>>
-      readonly topicRoots?: Readonly<Record<string, string | null>>
+      readonly sources: Readonly<Record<string, TopicSource>>
       readonly evidence: Readonly<Record<string, DomainReadEvidence>>
       readonly revision: LogRevision
       readonly stateRoot: string
@@ -1202,7 +1200,7 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
       topics: capturedTopics,
       topic: <T>(name: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        if (!Object.hasOwn(opened.lastOps, name)) return undefined
+        if (!Object.hasOwn(opened.sources, name)) return undefined
         const source = opened.reuse ? mirror : opened.states
         if (!Object.hasOwn(source, name)) throw Error('TOPIC_NOT_RESIDENT:' + name)
         const value = source[name]
@@ -1218,13 +1216,12 @@ export async function connectLogApplication(port: LogOwnerPort, options: Connect
           : call<readonly LogReadViewQueryResult[]>('readView.queryMany', opened.id, requests),
       topicLastOpId: (topic: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return opened.lastOps[topic] ?? null
+        if (!Object.hasOwn(opened.sources, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
+        return opened.sources[topic]!.lastOpId
       },
-      topicStateRoot: (topic: string) => {
+      topicSource: (topic: string) => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        if (!Object.hasOwn(opened.lastOps, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return opened.topicRoots?.[topic] ?? null
+        return Object.hasOwn(opened.sources, topic) ? opened.sources[topic]! : null
       },
       readEvents: (readOptions?: LogReadEventsOptions) =>
         released

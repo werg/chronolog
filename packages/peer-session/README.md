@@ -96,8 +96,9 @@ checkpoint (`computation`), and how much of the history it holds (`availability`
 the decisions `op.finalized()`, `LogSession.whenFinal`, `queryFinal` and `factStatus` make; use
 those for decisions that require finality.
 
-`createLiveView(session, derive, { persistKey, profileId })` paints a saved IndexedDB
-snapshot with `stale: true` while the first read is pending. A change of evidence
+`createLiveView(session, derive, { pictures: openPictures({ profileId, logId, account }) })` draws
+from the device's last state while the first read is pending, with `stale: true`. A write made from
+it takes `snapshot.picture.assumes` along. A change of evidence
 (`revision.evidence`: a fact turned final or refused, a cut moved) triggers a fresh render even
 at an unchanged state root. Snapshots preserve bigints
 and byte arrays. Use `createViewStore` for local drafts. Browser storage persistence

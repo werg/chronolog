@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A page draws from a picture before its log is open.** Breaking. `createLiveView` takes `pictures: openPictures({ profileId, logId, account })` in place of `persistKey`, `profileId` and `storage`. A picture holds answers to the page's first queries, all from one state, and the page's own `derive` runs on it; before, the device stored what `derive` had made. If one answer is missing nothing is drawn early. `LogReadView.topicSource(topic)` says which domain, state, program and last write a topic's answers rest on, and replaces `topicStateRoot`. See [Pictures](docs/ARCHITECTURE.md#pictures).
+
 - **A page log keeps and carries votes as signed entries** (docs/ENTRY_FORMAT.md §11). The votes on a domain lie in `votes/<domain>`, sealed for the same readers. `giveVote(domain, entry)` keeps one of this device's own and sends it, `votesOn(domain)` and `onVotes(listener)` give those that were checked and can be read. They come along with a boot's answer and with each pull, so nobody asks for them separately.
   - `submitEntries` takes `{ entry, key }` in such a domain, `key` being the author's whole key. A service takes votes only of those whom a policy of the domain names or ever named.
   - `pullAfter` gives votes after `votesAfter` and answers with `votes` and `nextVotes`; a boot answers with `votes` and `voteCursors`.

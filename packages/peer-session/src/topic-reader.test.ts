@@ -79,17 +79,13 @@ describe('createTopicReader', () => {
     topics: Record<string, { lastOp: string | null; value: unknown; fail?: boolean }>
     onQueryMany?: (requests: readonly LogReadViewQuery[]) => void
   }): TopicReaderView {
-    const topicNames = Object.keys(opts.topics)
     return {
       revision: { digest: opts.stateRoot },
       stateRoot: opts.stateRoot,
       bindingsRoot: opts.bindingsRoot ?? 'b1',
       authorityRoot: opts.authorityRoot ?? null,
-      topics: topicNames,
-      topicLastOpId(topic: string) {
-        if (!Object.hasOwn(opts.topics, topic)) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return opts.topics[topic]!.lastOp
-      },
+      topics: Object.keys(opts.topics),
+      topicSource: (topic: string) => Object.hasOwn(opts.topics, topic) ? { stateRoot: null, lastOpId: opts.topics[topic]!.lastOp } : null,
       async query<T>(topic: string): Promise<T> {
         const entry = opts.topics[topic]
         if (!entry) throw new Error(`UNKNOWN_TOPIC:${topic}`)
@@ -352,7 +348,7 @@ describe('createTopicReader', () => {
     expect(s3.changedTopics).toEqual(['doc/b', 'index'])
   })
 
-  it('invalidates cached topic when topicStateRoot changes even if topicLastOpId stays unchanged (out-of-order concurrent write)', async () => {
+  it('asks a topic again when its state root changes, also with the same last write (out-of-order concurrent write)', async () => {
     let queries = 0
     const reader = createTopicReader({
       queries: () => [{ topic: 'journal' }],
@@ -367,8 +363,7 @@ describe('createTopicReader', () => {
       authorityRoot: 'auth-1',
       bindingsRoot: 'bind-1',
       topics: ['journal'],
-      topicLastOpId: () => 'op-B',
-      topicStateRoot: () => topicRoot,
+      topicSource: () => ({ stateRoot: topicRoot, lastOpId: 'op-B' }),
       query: async <T = unknown>() => { queries++; return rows as T },
       release() {},
     })
@@ -377,27 +372,27 @@ describe('createTopicReader', () => {
     expect(r1.rows).toEqual(['B1'])
     expect(queries).toBe(1)
 
-    // Out-of-order concurrent write A1 lands before B1: topicLastOpId is still 'op-B',
-    // but stateRoot and topicStateRoot both advance. Must re-query instead of serving stale ['B1']!
+    // Out-of-order concurrent write A1 lands before B1: the last write is still 'op-B',
+    // but both roots advance. Must re-query instead of serving stale ['B1']!
     const r2 = await reader.derive(makeView('sr-2', 'tr-2', ['A1', 'B1']))
     expect(r2.rows).toEqual(['A1', 'B1'])
     expect(r2.changedTopics).toEqual(['journal'])
     expect(queries).toBe(2)
 
-    // Real LogReadView exposes topicStateRoot across MessagePort proxy and changes on write
+    // A real read view gives it across a port too, and a write changes it
     const { session } = await openMessages()
     const ch = new MessageChannel()
     const stop = serveLogApplication(session, ch.port1)
     const remote = await connectLogApplication(ch.port2)
     try {
       const v1 = await remote.readView()
-      const root1 = v1.topicStateRoot?.('messages') ?? null
+      const root1 = v1.topicSource('messages')?.stateRoot ?? null
       v1.release()
       expect(root1).toMatch(/^[0-9a-f]{64}$/u)
 
       await session.write('messages', 'say', { text: 'hello' })
       const v2 = await remote.readView()
-      const root2 = v2.topicStateRoot?.('messages') ?? null
+      const root2 = v2.topicSource('messages')?.stateRoot ?? null
       v2.release()
       expect(root2).toMatch(/^[0-9a-f]{64}$/u)
       expect(root2).not.toBe(root1)

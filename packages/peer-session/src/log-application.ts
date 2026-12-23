@@ -424,6 +424,21 @@ export type LogReadViewQueryResult<T = unknown> =
 export { MAX_READ_VIEW_QUERY_MANY }
 
 /** One coherent read of the application at a revision. */
+/** Where a topic's answers come from in one captured state (`LogReadView.topicSource`). */
+export interface TopicSource {
+  readonly domain: string
+  /** The domain's state root. */
+  readonly root: string
+  /** Everything final up to this time of the log is in that state (`null`: nothing is final yet). */
+  readonly throughMs: number | null
+  /** The program that answers, by its binding's hash. `null`: none this device can run. */
+  readonly program: string | null
+  /** The topic's own state root: changes with any change of its state, one from a late write included. */
+  readonly stateRoot: string | null
+  /** The fact id of its last accepted write. */
+  readonly lastOpId: string | null
+}
+
 export interface LogReadView {
   readonly applicationId: string
   readonly revision: LogRevision
@@ -443,8 +458,8 @@ export interface LogReadView {
   queryMany(requests: readonly LogReadViewQuery[]): Promise<readonly LogReadViewQueryResult[]>
   /** The fact id of `topic`'s last accepted write at this revision (`null`: none yet): what `LogSubmission.assumes` names. */
   topicLastOpId(topic: string): string | null
-  /** The cryptographic state commitment digest of `topic` at this revision (changes on any state mutation, including out-of-order concurrent writes). */
-  topicStateRoot?(topic: string): string | null
+  /** What an answer of `topic` rests on at this revision. `null`: the log has no such topic. */
+  topicSource(topic: string): TopicSource | null
   /** The writes this revision folded, in fold order, a page at a time (`LogEvents`). */
   readEvents(options?: LogReadEventsOptions): Promise<LogEvents>
   /**
@@ -1807,11 +1822,18 @@ export class LogApplicationSession {
         if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
         return snapshot.domains.get(domain)?.foldHeads.topics.get(topic) ?? null
       },
-      topicStateRoot: (topic: string): string | null => {
+      topicSource: (topic: string): TopicSource | null => {
         if (released) throw new Error('READ_VIEW_RELEASED')
-        const domain = snapshot.domainOf(topic)
-        if (domain === undefined) throw new Error(`UNKNOWN_TOPIC:${topic}`)
-        return snapshot.domains.get(domain)?.topicRoots.get(topic) ?? null
+        const domain = snapshot.domainOf(topic), at = domain === undefined ? undefined : snapshot.domains.get(domain)
+        if (domain === undefined || at === undefined) return null
+        return {
+          domain,
+          root: at.stateRoot,
+          throughMs: at.evidence.ordering.finalThroughMs,
+          program: at.programOf(topic)?.hash ?? null,
+          stateRoot: at.topicRoots.get(topic) ?? null,
+          lastOpId: at.foldHeads.topics.get(topic) ?? null,
+        }
       },
       evidenceForDomain: (domain: string): DomainReadEvidence | undefined => {
         if (released) throw new Error('READ_VIEW_RELEASED')

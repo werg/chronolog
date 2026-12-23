@@ -1,7 +1,7 @@
 import { encodeCanonicalCbor } from '@chronolog/canonical'
 import { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 import { browserProfileDatabases, openBrowserDevice, probeBrowserCapabilities, wipeBrowserProfile } from '@chronolog/peer-session/worker'
-import { createIndexedDbSnapshotStorage } from '@chronolog/peer-session/browser'
+import { profilePictures } from '@chronolog/peer-session/browser'
 import { ContentAddressedStore, encodeCasNode, hashCasNode, type BytesStore } from '@chronolog/records'
 
 const endpoint = globalThis as unknown as {
@@ -206,9 +206,9 @@ async function wipeProfile(name: string): Promise<void> {
   const device = await openBrowserDevice({ name, create: true })
   const storage = await device.openStorage()
   await storage.store.put('history/test', Uint8Array.of(1))
-  const snapshots = createIndexedDbSnapshotStorage(name)
-  await snapshots.setItem('view', 'snapshot')
-  check(await snapshots.getItem('view') === 'snapshot', 'snapshot store round trip')
+  const pictures = profilePictures(name)
+  await pictures.put('page', 'picture')
+  check(await pictures.get('page') === 'picture', 'picture store round trip')
   // The device and snapshot connections are still open: the wipe closes them.
   await wipeBrowserProfile(name)
   const left = (await indexedDB.databases()).map(database => database.name)
