@@ -34,6 +34,8 @@ export {
 export { DEFAULT_VM_IMAGE_BUDGET_BYTES, setVmImageBudget, vmImageBudget } from './quickjs-images.js'
 export * from './wasm-sandbox.js'
 export * from './wasm-continuation-compiler.js'
+export { compileDeepCalls, type DeepCallModule, type DeepCallOptions } from './wasm-deep-calls.js'
+export { WASM_OUT_OF_FRAMES_EXPORT } from './wasm-instrumentation.js'
 export * from './wasm-strip-residency.js'
 export * from './program-builds.js'
 export { WASM_CONTINUATION_COMPILER, type ContinuationProfile, type WasmContinuationProgram } from './wasm-continuation-prototype.js'
