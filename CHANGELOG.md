@@ -8,6 +8,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **`@chronolog/peer-session/live-view`** has `createLiveView` alone: 5 kB (2 kB gzipped) in a page that needs nothing else of `./browser`, where a bundler kept 32 kB (13 kB gzipped) for it.
+
 ### On-log modules
 
 ## [0.3.7] - 2026-12-23

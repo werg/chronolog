@@ -33,13 +33,14 @@ const source = git(['rev-parse', 'HEAD']).trim(), sourceTree = git(['rev-parse',
 const sessionDir = join(root, 'packages/peer-session');
 const manifest = JSON.parse(await readFile(join(sessionDir, 'package.json'), 'utf8'));
 // Keep the public name and its actual implementation together, including renamed log modules.
-// Build browser main-thread entries (`./browser`, `./webrtc`) in their own isolated group so
+// Build browser main-thread entries (`./browser`, `./live-view`) each as one file, so
 // browser main threads never inherit shared chunks from worker/Node entries (`index`, `kernel`,
 // `worker`) that run in a separate realm and would otherwise defeat tree-shaking.
 const portableEntries = Object.fromEntries(Object.entries(manifest.exports)
   .filter(([name, path]) => name !== './webrtc-native' && typeof path === 'string' && path.endsWith('.ts') && !path.endsWith('.d.ts'))
   .map(([name, path]) => [name === '.' ? 'index' : name.slice(2), join(sessionDir, path)]));
-const browserThreadNames = new Set(['browser']);
+// `./live-view` is for pages that show a session of their own and need nothing else of `./browser`.
+const browserThreadNames = new Set(['browser', 'live-view']);
 const splitPortableEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => !browserThreadNames.has(name)));
 const browserThreadEntries = Object.fromEntries(Object.entries(portableEntries).filter(([name]) => browserThreadNames.has(name)));
 
