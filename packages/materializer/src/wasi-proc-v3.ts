@@ -919,8 +919,8 @@ function compiledFor(descriptor: WasiProcV3Descriptor, wasmHash: string, bytes: 
 class NotAProgramError extends Error {}
 
 /**
- * The program a package (or a raw Wasm blob) runs as `binName`. A missing node of it is a fault in
- * the package's tree (`MissingContentTreeError`), which a run loads whole before it restarts.
+ * The program a package (or a raw Wasm blob) runs as `binName`. A run that lacks it loads the
+ * package's node, then this program whole, and nothing else of the package.
  */
 export function resolveExecutableWasm(
   cas: ContentAddressedStore,
@@ -958,7 +958,7 @@ export function resolveExecutableIdentity(
   const named = executableEntry(cas, refOrHash, partition, binName)
   if (named.bytes === undefined && !named.packaged) {
     const head = new Uint8Array(4)
-    openBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.root)).readInto(0, head)
+    openBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.wasmHash)).readInto(0, head)
     if (!isWasmMagic(head)) throw new NotAProgramError('PKG_NODE_INVALID')
   }
   return {
@@ -968,11 +968,11 @@ export function resolveExecutableIdentity(
   }
 }
 
-function readProgramBlob(cas: ContentAddressedStore, named: { readonly root: string; readonly wasmHash: string }, partition: CasPartition | 'any'): Uint8Array {
+function readProgramBlob(cas: ContentAddressedStore, named: { readonly wasmHash: string }, partition: CasPartition | 'any'): Uint8Array {
   const node = cas.getSyncView(named.wasmHash, partition)
   // What the blob says it holds is allocated before it is read
   if (node !== null && (tryDecodeBlobTreeNode(node.bytes, node.links)?.bytes ?? 0) > WASM_ENGINE_LIMITS.module_size) throw new NotAProgramError('PKG_NODE_INVALID')
-  try { return readBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.root)) } catch (error) {
+  try { return readBlobDagSync(cas, named.wasmHash, partition, missingInTree(named.wasmHash)) } catch (error) {
     if (error instanceof CasContentInvalidError) throw new NotAProgramError(error.message, { cause: error })
     throw error
   }
@@ -985,23 +985,23 @@ function executableEntry(
   partition: CasPartition | 'any',
   binName?: string,
 ): {
-  readonly root: string; readonly wasmHash: string; readonly packaged: boolean; readonly bytes?: Uint8Array
+  readonly wasmHash: string; readonly packaged: boolean; readonly bytes?: Uint8Array
   readonly toolEnv?: Readonly<Record<string, string>>; readonly limits?: ChronologProgramLimits
 } {
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
   if (!HEX64_RE.test(hash)) throw new Error(`WASI_PROC_V3_INVALID_HASH:${refOrHash}`)
   const node = cas.getSyncView(hash, partition)
-  if (node === null) return missingInTree(hash)(hash)
-  if (isWasmMagic(node.bytes)) return { root: hash, wasmHash: hash, packaged: false, bytes: node.bytes }
+  if (node === null) throw new MissingContentNodesError(hash)
+  if (isWasmMagic(node.bytes)) return { wasmHash: hash, packaged: false, bytes: node.bytes }
   const pkg = tryDecodePackageNode(node.bytes, node.links)
-  if (pkg === null) return { root: hash, wasmHash: hash, packaged: false }
+  if (pkg === null) return { wasmHash: hash, packaged: false }
   const bin = pkg.tool?.bin
   const binEntry = binName !== undefined && bin !== undefined && Object.hasOwn(bin, binName) ? bin[binName] : undefined
   const firstBin = pkg.tool?.bin !== undefined ? Object.values(pkg.tool.bin)[0] : undefined
   const entry = binEntry ?? pkg.wasm?.entry ?? firstBin ?? pkg.exports['.']
   if (entry === undefined || pkg.files[entry] === undefined) throw new NotAProgramError('WASI_PROC_V3_PKG_ENTRY_MISSING')
   return {
-    root: hash, wasmHash: parseCasRef(pkg.files[entry]), packaged: true,
+    wasmHash: parseCasRef(pkg.files[entry]), packaged: true,
     ...(pkg.tool?.env !== undefined ? { toolEnv: pkg.tool.env } : {}),
     ...(pkg.tool?.limits !== undefined ? { limits: pkg.tool.limits } : {}),
   }
@@ -1020,7 +1020,7 @@ export function resolveCommandBuild(
   const hash = tryParseCasRef(refOrHash) ?? refOrHash
   if (!HEX64_RE.test(hash)) return undefined
   const node = cas.getSyncView(hash, partition)
-  if (node === null) return missingInTree(hash)(hash)
+  if (node === null) throw new MissingContentNodesError(hash)
   const pkg = isWasmMagic(node.bytes) ? null : tryDecodePackageNode(node.bytes, node.links)
   const builds = pkg?.tool?.continuation
   if (pkg === null || builds === undefined) return undefined

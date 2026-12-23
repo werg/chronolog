@@ -18,6 +18,7 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 - **`vfs` keeps modification times.** It takes `utimes`, and an entry may have `mtimeNs`, which its digest covers. Entries without one keep their digests.
 - **Runs can fork and hold as many processes as their fuel pays for.** A one-shot WASI descriptor may set `processes: 'posix-processes-v1'`. Shells, `make` and `configure` scripts then run as they expect to: `wasi_ext.fork` (for a program built with the new `compileWasmFork`), children that wait on a pipe, file modes and modification times, symbolic links, the lowest free number for a new descriptor, and commands under `/bin`. What a run holds at one time is bounded, and past the bound a call gets `EAGAIN`, `ENOMEM` or `ENOSPC`, the same on every replica. A descriptor without the field keeps the smaller limits. Such a run cannot be proved yet, and resident programs do not have the profile. See `docs/WASI_PROCESSES.md`.
+- **A command loads its program alone.** A new device that runs a command of a package no longer fetches the package's library unless the command reads it: `perl -e 'print 1'` takes 1.7 MB instead of 8.0 MB.
 - **A cold device reads many small files quickly.** A one-shot run that lacks a file reads ahead, twice as much at each stop, and stops some ten times for thousands of files.
 
 ## [0.3.7] - 2026-12-23

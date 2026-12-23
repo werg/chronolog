@@ -92,4 +92,39 @@ describe('wasi-proc-v3: a lookup in a mounted package', () => {
     expect([...bigNodes].filter(hash => hash !== bigRoot && reads.has(hash))).toEqual([])
     expect(fetched.reduce((n, [, bytes]) => n + bytes, 0)).toBeLessThan(CAS_BLOB_CHUNK_BYTES / 4)
   })
+
+  it('runs a package\'s command without loading its library, and ends as on a device that holds everything', async () => {
+    const module = binaryen.parseText(`(module
+      (import "wasi_snapshot_preview1" "fd_write" (func $write (param i32 i32 i32 i32) (result i32)))
+      (memory (export "memory") 1)
+      (data (i32.const 100) "ran")
+      (func (export "_start")
+        (i32.store (i32.const 8) (i32.const 100)) (i32.store (i32.const 12) (i32.const 3))
+        (drop (call $write (i32.const 1) (i32.const 8) (i32.const 1) (i32.const 16)))))`)
+    const wasm = module.emitBinary()
+    module.dispose()
+    const backing = new MemoryBytesStore()
+    const writer = new ContentAddressedStore({ store: backing, compression: 'none' })
+    const lib = await putTreeDag(writer, { 'a.py': utf8('a = 1\n'), 'b.py': utf8('b = 2\n') }, 'public')
+    const pkg = await putPackageDag(writer, {
+      runtime: 'wasi-proc-v3', files: { 'bin/tool.wasm': wasm }, tool: { bin: { tool: 'bin/tool.wasm' }, libRoot: lib.ref },
+    })
+    const run = (cas: ContentAddressedStore) => {
+      clearPureWasiProcV3Memo()
+      return executeWasiProcV3({
+        cas, partition: 'public', inputs: {}, context: {},
+        descriptor: {
+          format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: pkg.ref,
+          packages: { tool: pkg.ref }, maxMemoryBytes: 4 * 1024 * 1024, maxFuel: 10_000_000,
+        },
+      })
+    }
+    const { store, reads } = countingStore(backing)
+    const cold = new ContentAddressedStore({ store, maxCacheEntries: 32 })
+    cold.markPartial()
+    const result = await run(cold)
+    expect(result.output).toMatchObject({ stdout: 'ran', exitCode: 0 })
+    expect([...await writer.reachable([lib.hash])].filter(hash => reads.has(hash))).toEqual([])
+    expect(result).toEqual(await run(writer))
+  })
 })

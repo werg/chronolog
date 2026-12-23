@@ -918,7 +918,7 @@ one). A resident process's program is read from the store once and reused across
 module whose file the store has not loaded interrupts the step like any other fault; it never
 fails the `dlopen`, so a cold device records what a warm one does.
 
-A mounted package is read whole only once the run reads a file in it. Its root node (the package
+A run never loads a mounted package whole. Its root node (the package
 and its file list) and its library's index are read alone, without what they link: a `stat` of
 `/pkg/<name>/lib` needs the root alone, and a listing of it the index alone. A fault on a root
 names every mounted package root the store does not hold, and a fault on a library's index names
@@ -926,8 +926,9 @@ the index of every library whose `/lib` the run looked at (a search path lists e
 Python's path finder does on an import). All of them come in one request, each alone, through the
 requests already in flight, so an idle prefetch of one is joined rather than repeated
 (`MissingContentNodesError`, `FoldInterruptedError.nodes`). A run that stats N packages restarts
-once, not N times, and fetches none of their files. A file below `/lib` loads its library's tree;
-any other file of the package loads the package's tree. Which nodes are fetched never changes what
+once, not N times, and fetches none of their files. A file below `/lib` loads its library's tree.
+Any other file, the program among them, loads alone: a command that reads nothing of its library
+fetches none of it. Which nodes are fetched never changes what
 a run reads: `wasi-package-faults.test.ts` (peer-session) checks that a cold replica gets the
 output and fuel of a warm one, asks once for all the roots, and fetches no file of a package it
 only stats, and no file of another library when it reads one.
