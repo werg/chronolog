@@ -246,8 +246,14 @@ fast finality. A domain that needs fast finality, for example process timers, se
 
 With `q` of `n` signers, finality stays live while at least `max(q, v)` of them are online and
 honest. It stays safe while at most `e` of them equivocate; a fact whose votes split short of both
-quorums stays pending (see [Equivocating signers](#equivocating-signers)). A single notary
-(`n = q = v = 1`) is trusted for liveness and can censor: it can refuse any fact by not listing it in
+quorums stays pending (see [Equivocating signers](#equivocating-signers)).
+
+A replica that lacks a withdrawn fact takes its time from the signers' listings, but only where the
+signers naming that time weigh at least `q`. So one signer that lists a wrong time doesn't move the
+cut. If too few of the others name the right one, because one of them is away as well, the listing
+blocks the cut of such a replica until `v` signers have refused it or `q` name one time.
+
+A single notary (`n = q = v = 1`) is trusted for liveness and can censor: it can refuse any fact by not listing it in
 time. This is the trust the old notary had over inclusion, minus order and authority positions. A
 log that doesn't want that names its admins, or its admins and the notary.
 
@@ -337,6 +343,13 @@ withdraws the subject's facts dated from `sinceMs`, final and provisional, at on
 wait). A sweep from `banTime - slackMs` run once the slack has passed after the ban catches every such
 fact, since no fact dated before the ban is taken after that (it is `late`). A withdrawn fact never
 happened: it does not fold when delivered again, and the service never sequences it.
+
+Withdrawing takes away a fact's effect. It doesn't recall its content everywhere:
+
+- In a public domain the service drops the fact's body and hands out only its id and position.
+- In a private domain the sealed entry stays with the service for now, which still hands it out.
+  Whoever holds the group's key of that epoch can read it.
+- Devices that already hold the fact keep their copy.
 
 ## Policies
 

@@ -3154,7 +3154,8 @@ export class LogApplicationSession {
   /**
    * Withdraw facts (needs `admin`): they never happened. Every device folds the log again without
    * them, an administrator's device publishes a checkpoint without them at its next sync, and the
-   * service drops their bodies and never sequences them again.
+   * service never sequences them again. It drops their bodies in public domains; in private ones the
+   * sealed entries stay readable for whoever holds the group's key (docs/FINALITY.md#bans-and-withdrawal).
    */
   async withdraw(factIds: readonly string[]): Promise<void> {
     const ids = [...new Set(factIds)].sort()
