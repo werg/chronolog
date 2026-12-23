@@ -282,6 +282,29 @@ describe('finality with no service', () => {
     expect(perfCounters()['session.ownWrite.refused:late']).toBe(1)
   }, 60_000)
 
+  it('a fact withdrawn after it was final leaves the final state of a device that hears of it over a link', async () => {
+    const clock = { t: 60_000 }
+    const owner = createLogIdentity()
+    const reader = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(reader.publicKeyHex, 'reader') })
+    const store = new MemoryBytesStore()
+    const a = open(genesis, owner, clock)
+    const r = open(genesis, reader, clock, { store })
+    await a.ingestPeerFacts('authority', facts)
+    clock.t += 10
+    const x = await write(a, 'x')
+    await write(a, 'y')
+    for (let i = 0; i < 2; i++) { await settle(clock, SLACK + 10, a); await gossip(a, r) }
+    expect([liveState(a), liveState(r), finalTexts(r)]).toEqual([['x', 'y'], ['x', 'y'], ['x', 'y']])
+    expect(await a.submitAuthority([{ relation: 'withdraw', factIds: [x] }])).toMatchObject({ ok: true })
+    await write(a, 'z')
+    for (let i = 0; i < 3; i++) { await settle(clock, SLACK + 10, a); await gossip(a, r) }
+    // One that never saw it before the withdrawal has the same state as those that did
+    const late = open(genesis, createLogIdentity(), clock)
+    await gossip(a, late)
+    expect([liveState(a), liveState(r), liveState(late)]).toEqual([['y', 'z'], ['y', 'z'], ['y', 'z']])
+  }, 60_000)
+
   it('a signer back from offline accepts what reached it meanwhile, but not what came after its statement', async () => {
     const clock = { t: 60_000 }
     const owner = createLogIdentity()

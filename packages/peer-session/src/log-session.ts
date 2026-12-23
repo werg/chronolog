@@ -8301,6 +8301,12 @@ export class LogSession {
     for (const folds of [this.#settledEngines, this.#liveFolds]) if (domain === undefined) folds.clear(); else folds.delete(domain)
   }
 
+  /** Whether the log withdrew the same facts now as when `held` was folded. */
+  #withdrawnAsIn(held: { readonly withdrawn: ReadonlySet<string> }): boolean {
+    const withdrawn = this.#authorityView?.latest().registers.withdrawn
+    return (withdrawn?.size ?? 0) === held.withdrawn.size && [...withdrawn ?? []].every(id => held.withdrawn.has(id))
+  }
+
   /**
    * How many of the kept live fold's facts still fold as they did under the authority as it is now:
    * those before the first authority fact added since (a fact folds under the authority as of its
@@ -8313,8 +8319,7 @@ export class LogSession {
     if (!sameCheckpointBase(held.base, this.#checkpointBases.get(domain))) return -1
     if ((view?.version ?? -1) === held.authorityVersion) return held.items.length
     if (view === null) return -1
-    const withdrawn = view.latest().registers.withdrawn
-    if (withdrawn.size !== held.withdrawn.size || [...withdrawn].some(id => !held.withdrawn.has(id))) return -1
+    if (!this.#withdrawnAsIn(held)) return -1
     let earliest = Infinity
     for (const [id, fact] of view.facts()) if (!held.authorityIds.has(id)) earliest = Math.min(earliest, fact.authorTime ?? 0)
     let valid = held.items.length
@@ -8729,8 +8734,9 @@ export class LogSession {
       // What turned final meanwhile is kept apart once the fold is at rest
       return { done: going.done.then(() => { if ((this.#shownFolds.get(domain)?.settled.length ?? 0) < finalCount) return this.#rebuildDomainEngine(domain) }) }
     }
-    const cached = this.#settledEngines.get(domain)
     const tip = this.#liveFolds.get(domain), drops = this.#foldDrops(domain)
+    // A withdrawal takes a fact out of the final prefix too, whenever it came
+    const cached = tip === undefined || this.#withdrawnAsIn(tip) ? this.#settledEngines.get(domain) : undefined
     if (rows.length === 0 && this.#knownFacts.get(domain)!.size === 0 && cached !== undefined && cached.applied === 0 &&
         tip !== undefined && tip.items.length === 0 && tip.authorityVersion === (view?.version ?? -1) &&
         !this.#interrupted.has(domain) && this.#engines.has(domain)) return { done: Promise.resolve() }
