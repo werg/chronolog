@@ -11,9 +11,9 @@ protobuf = "=2.28.0"
 slog = "=2.8.2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-malachite-state-machine = { package = "informalsystems-malachitebft-core-state-machine", version = "=0.5.0" }
-malachite-core-types = { package = "informalsystems-malachitebft-core-types", version = "=0.5.0" }
-malachite-driver = { package = "informalsystems-malachitebft-core-driver", version = "=0.5.0" }
+malachite-state-machine = { package = "arc-malachitebft-core-state-machine", version = "=0.9.0" }
+malachite-core-types = { package = "arc-malachitebft-core-types", version = "=0.9.0" }
+malachite-driver = { package = "arc-malachitebft-core-driver", version = "=0.9.0" }
 
 [dev-dependencies]
 stateright = "=0.31.0"

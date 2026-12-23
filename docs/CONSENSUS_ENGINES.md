@@ -47,6 +47,26 @@ to a session and changes it with a rotation. Both work alike:
 | Leader | another each height | the last height's, until it is gone |
 | Weights | yes | no: Raft counts members |
 
+### A member that says different things
+
+Malachite counts what a member says first in a step. A liar can tell each member something else first,
+so members can count different votes, and hold different proposals. Two answers never both win while
+liars weigh less than a third. To go on, the engine (`protocols/src/bft.rs`) takes a second word too:
+
+- **A second vote or proposal is taken once more than a third of the weight has named the same answer
+  first.** Until then it is `missing`, and the host offers it again. Any answer that can win has that
+  much from honest members, and a liar's inventions never fill the journal.
+- **Second votes count for the answer they name.** Once an answer has a quorum with them, the engine
+  gives Malachite a certificate of these votes. Members send each other no certificates: everybody makes
+  them from the votes that reach everybody anyway.
+- **What it rests on:** what one member was told has to reach the others. So members pass on each other's
+  messages, second words included.
+
+Once messages arrive in time, one turn through the proposers brings a decision. It can take that long: a
+member may have bound itself to a batch for votes the others heard of only after that round, and then it
+has to propose it itself. `protocols/tests/bft_stateright.rs` tries it with random liars in committees of
+4, 7 and 10; the most in 7,100 runs was 4 rounds.
+
 ### When members disagree about the application's state
 
 A member that does not know its state yet waits, as it does for a missing fact. The others go on

@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **The engine of `bft-qc` committees runs Malachite 0.9.0** (`arc-malachitebft-core-*`, the name it goes on under). Breaking for a committee: journals of earlier versions are not read, and all members need the same version. Batches and what proves them stay as they are.
+  - *A proposal that names an earlier round* is held by Malachite itself until that round's votes for its value are in. The engine no longer answers it with `missing`.
+  - *A second, different proposal of the same member is taken,* like a second vote, once more than a third of the weight has named it. A member that a liar had told another proposal first could never follow the others' decision before.
+  - *A committee may have 1,024 members.*
+
 - **The key that orders a domain signs nothing else.** Breaking for a domain on the `settled-sequence` lane. `LogSession` and `LogApplicationSession.open` take an `orderingKey` beside `identity`: it signs the batches or committee votes, `identity` everything else. Until now it was the device's own key, so whoever stole it could also write as that device. A sequence policy that names a device of the log, a key with a role, a trusted issuer or a signer of anchor statements is refused (`ORDERING_KEY_IN_USE`), and so is letting in a key that orders or has ordered. `joinCommittee` needs a session with an `orderingKey` (`ORDERING_KEY_MISSING`). `LogSession.certifies` is gone. See [the key that orders](docs/SOVEREIGN_DOMAINS.md#the-key-that-orders).
 
 - **One protocol number for everything.** Breaking. `CHRONOLOG_PROTOCOL` (4) names what two builds have to agree on: requests, links between devices, the messages between a tab and its Worker, and both stores. A build speaks and reads its own number only and refuses everything else with an error that begins with `PROTOCOL_MISMATCH`. It replaces `CHRONOLOG_PROTOCOL_VERSIONS` and `PEER_FACT_PROTOCOL_VERSION`.
