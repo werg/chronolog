@@ -24,9 +24,9 @@ const outcome = (run: () => unknown): unknown => {
   try { return run() } catch (error) { return `threw ${/^STATE_TREE/u.exec((error as Error).message)?.[0] ?? String(error)}` }
 }
 /** The state an edit made. With two things wrong, one place hidden and another not there, either may be named: both refuse. */
-const made = <T>(state: unknown, kind: abstract new (...args: never[]) => T): T => {
-  if (state instanceof kind) return state
-  throw new Error('STATE_TREE_MISSING')
+const made = <T extends object>(state: T | oracle.NotShown | ReturnType<Tree['get']>): T => {
+  if ('found' in state) throw new Error('STATE_TREE_MISSING')
+  return state as T
 }
 const plainAnswer = (a: oracle.Answer | oracle.NotShown | ReturnType<Tree['get']>): object =>
   ('digest' in a ? { ...a, digest: hex(a.digest) } : a)
@@ -77,8 +77,8 @@ describe('the module and the oracle', () => {
         expect(hex(mine.root)).toBe(hex(theirs.digest))
       }
       let root: unknown, expected: unknown, after: Tree | undefined
-      const witness = outcome(() => mine.record(t => { after = made(t.with(edits), Tree); root = hex(after.root) }, ANY))
-      const theirWitness = outcome(() => oracle.recordWitness(theirs, t => { expected = hex(made(t.with(edits), oracle.StateView).root) }, isPrivate ? { state: theirBoth } : undefined, true))
+      const witness = outcome(() => mine.record(t => { after = made<Tree>(t.with(edits)); root = hex(after.root) }, ANY))
+      const theirWitness = outcome(() => oracle.recordWitness(theirs, t => { expected = hex(made<oracle.StateView>(t.with(edits)).root) }, isPrivate ? { state: theirBoth } : undefined, true))
       expect(root).toBe(expected)
       expect(witness instanceof Uint8Array ? hex(witness) : witness).toBe(theirWitness instanceof Uint8Array ? hex(theirWitness) : theirWitness)
       if (after !== undefined) {

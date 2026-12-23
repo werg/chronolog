@@ -10,20 +10,22 @@ import { admitPrincipal, createLog, createLogIdentity, groupEpoch, LogService, L
 
 const SLACK = 1_000, LIST = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
-/** `host`, slow enough that what is asked together goes out together, and what it answered. */
+/** `host`, and what it answered. After its first answer it gives none until `goOn`. */
 function counted(host: LogServiceApi) {
+  let goOn = (): void => undefined
+  const held = new Promise<void>(done => { goOn = done })
   const calls: { readonly name: string; readonly bytes: number }[] = []
   const api = new Proxy(host, { get(target, key) {
     const value: unknown = Reflect.get(target, key, target)
     if (typeof value !== 'function') return value
     return async (...args: unknown[]) => {
-      await new Promise(done => setTimeout(done, 40))
+      if (key !== 'boot') await held
       const answer = await (value as (...args: unknown[]) => Promise<unknown>).apply(target, args)
       calls.push({ name: String(key), bytes: encodeLogWire(answer).length })
       return answer
     }
   } })
-  return { api, calls }
+  return { api, calls, goOn }
 }
 
 // Ten notes by `devices` devices. Without a checkpoint 0.3.7 needed two rounds, and 116 KB or 192 KB with five devices
@@ -67,13 +69,14 @@ it.each([
   await settle()
   for (let i = 0; i < 4; i++) { clock.t += 60_000; await settle() }
 
-  const { api, calls } = counted(host)
+  const { api, calls, goOn } = counted(host)
   const fresh = await device(member, api)
   await expect.poll(() => fresh.query<unknown[]>('notes', null).then(notes => notes.length, () => 0), { timeout: 10_000, interval: 2 }).toBe(10)
   const until = [...calls]
   expect(until.map(call => call.name)).toEqual(['boot'])
   expect(until[0]!.bytes).toBeLessThan(kb * 1_000)
   // What it checks afterwards changes nothing
+  goOn()
   await fresh.caughtUp()
   await fresh.session.authorityCheckpointChecked()
   expect([fresh.checkpointNotes.size, fresh.session.authorityCheckpointWarnings.length, (await fresh.query<unknown[]>('notes', null)).length]).toEqual([0, 0, 10])
