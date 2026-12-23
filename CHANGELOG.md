@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **What a page shows somebody else is checked in one of two ways.** Breaking. Either by the path from a value to the root that the log's signers voted for (`checkPath`, docs/STATE_TREE.md §9), which shows that value and nothing else, also from a private domain. Or as a page observation, by running the page's own program over its signed entries (docs/PAGE_OBSERVATIONS.md). The third way, small counting programs of their own over a domain's entries, is gone, with its proofs, its replay and what members attested about the results.
+  - Gone: exports with `kind: 'page-sequence'` or `evidence: 'proof'`; `observations.attest`, `proofWitnesses`, `attachProof` and `useVerifier`; `share` with `final` or any `evidence` but `'replay'`; the options of `outbox.send`; the `quorum` of a consent and the outbox command `attest`; `verifyPageSequenceProof`, `attestPageSequence` and what belongs to them.
+  - A verdict and a connection's state have no `evidence` and no `finality` any more. A release observation is always `release-replay/v1`.
+  - A tally over a private domain's votes that shows no vote is a topic that the page's program keeps, shown by its path. It was a proof or a statement of members before.
+
 - **A page log keeps and carries votes as signed entries** (docs/ENTRY_FORMAT.md §11). The votes on a domain lie in `votes/<domain>`, sealed for the same readers. `giveVote(domain, entry)` keeps one of this device's own and sends it, `votesOn(domain)` and `onVotes(listener)` give those that were checked and can be read. They come along with a boot's answer and with each pull, so nobody asks for them separately.
   - `submitEntries` takes `{ entry, key }` in such a domain, `key` being the author's whole key. A service takes votes only of those whom a policy of the domain names or ever named.
   - `pullAfter` gives votes after `votesAfter` and answers with `votes` and `nextVotes`; a boot answers with `votes` and `voteCursors`.

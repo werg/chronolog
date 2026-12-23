@@ -113,10 +113,6 @@ Family facts move between logs this way:
   no window the receiving log's signer closes in between can separate them.
 - `finalCommands` and `provisionalCommands` show an imported command at the import's place, by its
   author, with `imported: { factId, authorTimeMs, importerHex }` naming the original.
-- Page-sequence statements (replay and proofs, [observations](PAGE_OBSERVATIONS.md#proof-evidence))
-  cover imports the same way: the page core checks the imported command's signature, folds it at
-  the import's place as its author's, once per log, and takes the family and creation time from
-  the source's genesis node. A tally over a page that merged a copy back counts the copy's writes.
 
 Following a parent and merging from a copy are both this: fetch the other log's family facts, then
 import them. Importing syncs with the service; nothing waits for finality.

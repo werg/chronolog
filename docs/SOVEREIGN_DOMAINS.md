@@ -435,7 +435,7 @@ Two registries live in the authority domain as `registry_entry` facts: `name -> 
   `vm:module_rejected`, on every replica of this build.
 - **Proof-verifier registry.** Pinned proof verifiers by profile. The pinned sequence verifier
   (`SEQUENCE_VERIFIER_CAS_REF`) is the first entry, and the Lean/nanoda checker is another.
-  Observations, page-proof certificates, finality verifiers (zk validity, fraud proofs) and the
+  Observations, finality verifiers (zk validity, fraud proofs) and the
   evidence framework call a verifier only through the registry.
 
 The registries are keyed by name, and each entry keeps its kind (`interpreter`, `proof`,

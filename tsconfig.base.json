@@ -79,12 +79,6 @@
       "@chronolog/materializer/page-replay-artifact": [
         "./packages/materializer/src/page-replay-artifact.ts"
       ],
-      "@chronolog/materializer/page-sequence-replay": [
-        "./packages/materializer/src/page-sequence-replay.ts"
-      ],
-      "@chronolog/materializer/page-signature-rows": [
-        "./packages/materializer/src/page-signature-rows.ts"
-      ],
       "@chronolog/materializer/sandbox-errors": [
         "./packages/materializer/src/sandbox-errors.ts"
       ],
@@ -135,9 +129,6 @@
       ],
       "@chronolog/materializer/state-node": [
         "./packages/materializer/src/state-node.ts"
-      ],
-      "@chronolog/materializer/page-sequence-proof": [
-        "./packages/materializer/src/page-sequence-proof.ts"
       ],
       "@chronolog/materializer/fuel": [
         "./packages/materializer/src/fuel.ts"

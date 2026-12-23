@@ -92,7 +92,8 @@ function signedBytes(committee: string, m: Omit<BatchMessage, 'signature'>): Uin
 const idOf = (committee: string, m: Omit<BatchMessage, 'signature'>): string => bytesToHex(sha256Sync(new ByteWriter().u32(m.member).raw(signedBytes(committee, m)).done()))
 
 /** `m` as its member signs it. */
-export const signBatchMessage = (committee: string, signingSeed: Uint8Array, m: Omit<BatchMessage, 'signature'>): BatchMessage => ({ ...m, signature: signMLDSA65Sync(signingSeed, signedBytes(committee, m)) })
+/** With `key`, the seed's own, this device won't check the signature again when it comes back in a certificate. */
+export const signBatchMessage = (committee: string, signingSeed: Uint8Array, m: Omit<BatchMessage, 'signature'>, key?: Uint8Array): BatchMessage => ({ ...m, signature: signMLDSA65Sync(signingSeed, signedBytes(committee, m), key) })
 
 export function encodeBatchMessage(committee: string, m: BatchMessage): Uint8Array {
   const w = new ByteWriter().u8(FRAME[m.kind]).id(committee).u64(m.height).u32(m.round).u32(m.member).raw(m.signature)
@@ -588,7 +589,7 @@ export class BatchVoter {
     const batch = step.step === 'propose' ? at.batches.get(answer!) ?? null : null
     if (step.step === 'propose' && batch === null) throw new Error('COMMITTEE_BATCH_MISSING')
     const word = { kind: KIND[step.step], height: at.height, round: step.try, member: this.#self, answer, backed: step.step === 'propose' ? step.backed : null, batch }
-    const known = this.#held.get(idOf(this.#committee, word)), m = known ?? signBatchMessage(this.#committee, this.#options.signer.signingSeed, word)
+    const known = this.#held.get(idOf(this.#committee, word)), m = known ?? signBatchMessage(this.#committee, this.#options.signer.signingSeed, word, this.#keys[this.#self])
     this.#hold(m)
     if (batch !== null) this.#options.host.proposed?.(batch)
     this.#options.host.send(encodeBatchMessage(this.#committee, m))
