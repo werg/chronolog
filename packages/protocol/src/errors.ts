@@ -1,3 +1,5 @@
+export { HostFaultError, hostFaultIn, throwHostFault } from '@chronolog/canonical'
+
 export type ProtocolErrorCode =
   | 'CBOR_INVALID'
   | 'CBOR_NON_CANONICAL'
@@ -42,4 +44,3 @@ export function protocolInvariant(
 ): asserts condition {
   if (!condition) throw new ProtocolError(code, message, details)
 }
-

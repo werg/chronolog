@@ -21,7 +21,7 @@
  */
 import { utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor } from '@chronolog/kernel'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
+import { canonicalJson, throwHostFault, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, computeCasHash, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { ReducerSandbox } from '@chronolog/materializer'
 import { readFinalityCertificate, verifyFinalityCertificate, type FinalityCertificate, type FinalityVerdict } from './finality-certificate.js'
@@ -197,6 +197,7 @@ export async function verifyReleaseObservation(
     if (finCert.authority === null) return { valid: false, reason: 'missing chained authority finality certificate' }
     authFin = await readFinalityCertificate(cas, finCert.authority)
   } catch (error) {
+    throwHostFault(error)
     return { valid: false, reason: `finality certificate invalid: ${String(error)}` }
   }
   const genesis = await cas.get(parseCasRef(finCert.genesis), 'public')

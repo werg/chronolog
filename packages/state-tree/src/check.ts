@@ -18,5 +18,5 @@ export const checkAll = (root: Uint8Array, paths: readonly Path[], proof: Uint8A
 export const seated = (record: Uint8Array, device: Uint8Array, cohort: number, until: number, slots: Uint8Array): boolean =>
   host.load().seated(record, device, cohort, until, slots)
 
-export { type Answer, TreeDeviceError, WitnessError } from './module.js'
+export { type Answer, WitnessError } from './module.js'
 export type { Path, Plain, Step } from './value.js'

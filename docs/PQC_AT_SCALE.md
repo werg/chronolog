@@ -60,8 +60,10 @@ intrinsic cost and the ratios between implementations are stable. A mid-range la
 ## One ML-DSA-65 implementation
 
 - `rust/mldsa-wasm`: RustCrypto `ml-dsa` 0.1.2 behind a synchronous, zero-import ABI (streamed
-  message, external µ, bounded caches of expanded signing keys and of verifying keys with their
-  matrix Â, signing keys zeroized when dropped). `tools/build-mldsa-wasm.mjs` builds it with the
+  message, external µ, a fixed number of places for expanded signing keys and for verifying keys with
+  their matrix Â, signing keys zeroized when dropped). It has no allocator, and its 9 MiB of memory
+  are there from the start: a device that is short of memory cannot load it, and never fails in the
+  middle of a check. `tools/build-mldsa-wasm.mjs` builds it with the
   pinned toolchain (byte-identical on rebuild), records source and artifact hashes in
   `packages/protocol/wasm/mldsa65.manifest.json` and embeds the bytes in `mldsa65-wasm.ts`;
   `mldsa65-artifact.test.ts` runs its `--check`.

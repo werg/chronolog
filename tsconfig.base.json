@@ -130,6 +130,12 @@
       "@chronolog/materializer/pinned-wasm": [
         "./packages/materializer/src/pinned-wasm.ts"
       ],
+      "@chronolog/materializer/batch-program": [
+        "packages/materializer/src/batch-program.ts"
+      ],
+      "@chronolog/materializer/state-node": [
+        "packages/materializer/src/state-node.ts"
+      ],
       "@chronolog/materializer/page-sequence-proof": [
         "./packages/materializer/src/page-sequence-proof.ts"
       ],

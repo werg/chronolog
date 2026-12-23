@@ -1,5 +1,6 @@
 /** Classical standards interoperability only; never Chronolog protocol identity. */
 import { p256 } from '@noble/curves/nist.js'
+import { throwHostFault } from '@chronolog/protocol'
 
 /** Wire format of an ECDSA P-256 signature: ASN.1 DER (WebAuthn / ES256 attestations) or 64-byte IEEE P1363 `r || s`. */
 export type P256SignatureFormat = 'der' | 'compact'
@@ -29,7 +30,8 @@ export function verifyP256Sync(
   }
   try {
     return p256.verify(signature, message, publicKey, { format, lowS: false })
-  } catch {
+  } catch (error) {
+    throwHostFault(error)
     return false
   }
 }

@@ -2,7 +2,7 @@
  * The state tree's WebAssembly module (rust/core/tree-wasm): how calls get in and answers out. Two builds share it. `tree.wasm` has everything;
  * `tree-check.wasm` only opens witnesses and reads them, for a reader that keeps no state.
  */
-import { compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { compileWasm, compileWasmSync, HostFaultError, instantiateWasm } from '@chronolog/canonical'
 import { Bytes, decodePlain, type Path, type Plain } from './value.js'
 
 /** What a state has at a path. Digests are 32 bytes. */
@@ -29,11 +29,6 @@ export function pathLimits(path: Path): WitnessLimits {
 export class WitnessError extends Error {
   constructor(reason: string) { super(`STATE_TREE_WITNESS: ${reason}`) }
 }
-
-/**
- * This device could not do it: too little memory, or the module broke off. It says nothing about the state or the witness, so nobody makes a verdict of it.
- */
-export class TreeDeviceError extends Error {}
 
 /**
  * None of the state keys opens the place with this digest. This device lacks a key or has a wrong one, so it says nothing about the state or an edit of it, and
@@ -69,12 +64,12 @@ export class TreeModule<E extends CheckExports = CheckExports> {
 
   /** Every way into the module. It never throws by itself, so what is thrown is a trap. */
   run<T>(run: (exports: E) => T): T {
-    if (this.#lost) throw new TreeDeviceError('STATE_TREE_LOST: the module that held this tree broke off in an earlier call. Make the tree anew')
+    if (this.#lost) throw new HostFaultError('STATE_TREE_LOST: the module that held this tree broke off in an earlier call. Make the tree anew')
     try {
       return run(this.#exports)
     } catch (cause) {
       this.#lost = true
-      throw new TreeDeviceError('STATE_TREE_LOST: the module broke off, most likely for want of memory, and its trees are gone', { cause })
+      throw new HostFaultError('STATE_TREE_LOST: the module broke off, most likely for want of memory, and its trees are gone', { cause })
     }
   }
 
@@ -83,7 +78,7 @@ export class TreeModule<E extends CheckExports = CheckExports> {
     const { size } = args
     // An address over 2 GB comes back as a negative number
     const at = this.run(e => e.input(size)) >>> 0
-    if (at === 0) throw new TreeDeviceError('STATE_TREE_MEMORY: there is no room for it')
+    if (at === 0) throw new HostFaultError('STATE_TREE_MEMORY: there is no room for it')
     new Uint8Array(this.#exports.memory.buffer, at, size).set(args.done())
     return this.result(e => run(e, size))
   }
@@ -96,7 +91,7 @@ export class TreeModule<E extends CheckExports = CheckExports> {
     if (result === -7) throw new TreeKeyError(this.output())
     const reason = new TextDecoder().decode(this.output())
     if (result === -2) throw new WitnessError(reason)
-    if (result === -6) throw new TreeDeviceError(`STATE_TREE_MEMORY: ${reason}`)
+    if (result === -6) throw new HostFaultError(`STATE_TREE_MEMORY: ${reason}`)
     throw new Error(`${result === -5 ? 'STATE_TREE_NEIGHBOUR' : result === -4 ? 'STATE_TREE_VALUE' : 'STATE_TREE_EDIT'}: ${reason}`)
   }
 

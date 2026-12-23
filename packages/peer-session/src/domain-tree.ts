@@ -12,7 +12,7 @@
  * asks for it (`TopicPage`). After that a new root costs what changed.
  */
 import { bytesToHex, concatBytes, hexToBytes, sha256Sync, utf8 } from '@chronolog/canonical'
-import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256 } from '@chronolog/crypto'
+import { aes256GcmOpenSync, aes256GcmSealSync, hkdfSha256, throwHostFault } from '@chronolog/crypto'
 import { decodeStateNode, encodeStateNode, type StatePart } from '@chronolog/materializer'
 import { contentResourceHashes, sealedContentIds, type CasNode } from '@chronolog/records'
 import { residentValue, TopicPage, TopicState, type DomainAuthorHead, type DomainRows, type TopicResults, type WriteResult } from '@chronolog/kernel'
@@ -238,7 +238,7 @@ export class DomainTree {
         try { await Promise.all(ready.map(page => page.hydrate())) } finally { for (const page of ready) this.#given.delete(page) }
         const asked = [...wanted], nodes = await this.#nodes.here(asked.map(([, { hash }]) => hash)), lacking = new Set<string>()
         asked.forEach(([name, { digest, hash }], i) => { const node = nodes[i] ?? null
-          try { if (node !== null) this.#take(digest, hash, node) } catch { this.#nodes.bad(hash); lacking.add(name) }
+          try { if (node !== null) this.#take(digest, hash, node) } catch (error) { throwHostFault(error); this.#nodes.bad(hash); lacking.add(name) }
           if (node === null) lacking.add(name)
         })
         left = more.filter(({ names }) => !names.some(name => lacking.has(name))).map(({ of }) => of)
@@ -291,7 +291,7 @@ export class DomainTree {
     this.#request = null
     const places = digests.map(d => this.#placeOf(d).hash), nodes = await this.#nodes.all(places)
     const bad: number[] = []
-    digests.forEach((digest, i) => { try { this.#take(digest, places[i]!, nodes[i]!) } catch { bad.push(i) } })
+    digests.forEach((digest, i) => { try { this.#take(digest, places[i]!, nodes[i]!) } catch (error) { throwHostFault(error); bad.push(i) } })
     if (bad.length === 0) return
     for (const i of bad) this.#nodes.bad(places[i]!)
     const again = await this.#nodes.all(bad.map(i => places[i]!))
@@ -309,7 +309,7 @@ export class DomainTree {
     const part = decodeStateNode(node)
     if (part === null) throw damaged('not a part of a state')
     let bytes = part.bytes
-    try { if (this.#key !== undefined) bytes = aes256GcmOpenSync(partKey(this.#key, digest, part.content), NONCE, new Uint8Array(), bytes) } catch { throw damaged('a part under another key') }
+    try { if (this.#key !== undefined) bytes = aes256GcmOpenSync(partKey(this.#key, digest, part.content), NONCE, new Uint8Array(), bytes) } catch (error) { throwHostFault(error); throw damaged('a part under another key') }
     bytes = this.#readNames(bytes, part.content)
     this.#parts.load(digest, bytes)
     this.#links.set(bytesToHex(digest), { hash, links: part.links })

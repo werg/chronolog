@@ -18,20 +18,28 @@ export function utf8(value: string): Uint8Array {
     if (i === value.length) return out
   }
   const encoded = textEncoder.encode(value)
-  try {
-    if (fatalTextDecoder.decode(encoded) !== value) throw new CanonicalError('INVALID_UTF8', 'Text contains an unpaired UTF-16 surrogate')
-  } catch (error) {
-    if (error instanceof CanonicalError) throw error
-    throw new CanonicalError('INVALID_UTF8', 'Text cannot be represented as canonical UTF-8')
-  }
+  if (decodeUtf8(encoded) !== value) throw new CanonicalError('INVALID_UTF8', 'Text contains an unpaired UTF-16 surrogate')
   return encoded
 }
 
 export function decodeUtf8(value: Uint8Array): string {
+  // The names in a message are short and ASCII, and a call of the decoder costs far more than reading them
+  if (value.length <= 32) {
+    let out = ''
+    let i = 0
+    for (; i < value.length; i++) {
+      const c = value[i]!
+      if (c >= 0x80) break
+      out += String.fromCharCode(c)
+    }
+    if (i === value.length) return out
+  }
   try {
     return fatalTextDecoder.decode(value)
-  } catch {
-    throw new CanonicalError('INVALID_UTF8', 'Bytes are not valid UTF-8')
+  } catch (error) {
+    // The decoder's own error for bad bytes. Any other (no stack left, no memory) is this device's and says nothing about them
+    if (error instanceof TypeError) throw new CanonicalError('INVALID_UTF8', 'Bytes are not valid UTF-8')
+    throw error
   }
 }
 

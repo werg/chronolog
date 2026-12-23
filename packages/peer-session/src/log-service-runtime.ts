@@ -1813,12 +1813,12 @@ export class LogService {
    * device's cursor, else past the checkpoint's cut) and of anchor statements, and, for authenticated
    * members, their epoch lockboxes.
    */
-  boot(request: BootRequest): Promise<BootResponse> {
+  async boot(request: BootRequest): Promise<BootResponse> {
     const { reader } = request
     // The signature is checked outside the write queue: it takes time and changes nothing
     const problem = reader === undefined ? null : requestProblem(reader, 'boot', request.logId)
-    if (problem !== null) return Promise.reject(new Error(problem))
-    return (async () => {
+    if (problem !== null) throw new Error(problem)
+    return await (async () => {
       let log: HostLogState
       let authenticated = false
       let principalHex: string | null = null

@@ -1,3 +1,4 @@
+import { aesGcmOpen } from './aes-gcm.js'
 import { verifyP256Sync } from './standards.js'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
@@ -11,6 +12,7 @@ import {
   encryptEpochPayload,
   generateMlKemKeyPair,
   hmacSha256Sync,
+  HostFaultError,
   hpkeOpenBase,
   hpkeSealBase,
   hpkeSendExportBase,
@@ -137,6 +139,43 @@ describe('epoch payload encryption', () => {
     expect(await decryptEpochPayload(key, encrypted, utf8('visible header'))).toEqual(utf8('private transaction'))
     await expect(decryptEpochPayload(key, encrypted, utf8('different header'))).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
     await expect(decryptEpochPayload(key, { ...encrypted, epoch: 13n }, utf8('visible header'))).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
+  })
+
+  it('takes a fault of this device for no answer about a ciphertext', async () => {
+    const key = bytes(9), aad = utf8('header'), recipient = generateMlKemKeyPair()
+    const encrypted = await encryptEpochPayload(key, 12n, utf8('text'), aad)
+    const sealed = await hpkeSealBase(recipient.publicKey, utf8('text'), aad, aad)
+    const open = [
+      () => decryptEpochPayload(key, encrypted, aad),
+      () => hpkeOpenBase(recipient.secretKey, recipient.publicKey, sealed.encapsulatedKey, sealed.ciphertext, aad, aad),
+    ]
+    const real = crypto.subtle.decrypt.bind(crypto.subtle)
+    const failWith = (error: Error): void => { crypto.subtle.decrypt = () => Promise.reject(error) }
+    try {
+      for (const one of open) {
+        failWith(new RangeError('Array buffer allocation failed'))
+        await expect(one()).rejects.toBeInstanceOf(HostFaultError)
+        failWith(new TypeError('no such parameter'))
+        await expect(one()).rejects.toBeInstanceOf(HostFaultError)
+        failWith(new DOMException('no key store', 'UnknownError'))
+        await expect(one()).rejects.toBeInstanceOf(HostFaultError)
+        failWith(new DOMException('', 'OperationError'))
+        await expect(one()).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
+      }
+    } finally {
+      crypto.subtle.decrypt = real
+    }
+    for (const one of open) expect(await one()).toEqual(utf8('text'))
+    // What the ciphertext brings about: empty, cut off, no bytes at all
+    await expect(decryptEpochPayload(key, { ...encrypted, ciphertext: new Uint8Array() }, aad)).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
+    await expect(decryptEpochPayload(key, { ...encrypted, ciphertext: encrypted.ciphertext.subarray(0, 5) }, aad)).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
+    await expect(decryptEpochPayload(key, { ...encrypted, ciphertext: undefined as never }, aad)).rejects.toMatchObject({ code: 'INVALID_SIGNATURE' })
+    // What we do wrong: a buffer that was handed to another thread, a key and a nonce of another length
+    const gone = encrypted.ciphertext.slice()
+    structuredClone(gone, { transfer: [gone.buffer] })
+    await expect(decryptEpochPayload(key, { ...encrypted, ciphertext: gone }, aad)).rejects.toBeInstanceOf(HostFaultError)
+    await expect(aesGcmOpen(bytes(1, 31), bytes(1, 12), encrypted.ciphertext, aad, '')).rejects.toBeInstanceOf(HostFaultError)
+    await expect(aesGcmOpen(bytes(1), bytes(1, 11), encrypted.ciphertext, aad, '')).rejects.toBeInstanceOf(HostFaultError)
   })
 
   it('uses hkdf-aes-256-gcm (192-bit salt) with power-of-two bucket padding', async () => {

@@ -8,7 +8,7 @@
 import { rightPaths } from '@chronolog/authority/seats'
 import { changes, type Edit } from './changes.js'
 import { type PlaceKey, putEdits, type TreeExports } from './exports.js'
-import { type Answer, lazily, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
+import { type Answer, lazily, type NotShown, pathLimits, TreeKeyError, TreeModule, WitnessError, type WitnessLimits } from './module.js'
 import { StateParts } from './parts.js'
 import type { ShownRight } from './rights.js'
 import { TREE_WASM_BASE64 } from './tree-wasm.js'
@@ -286,7 +286,7 @@ export function showRight(tree: Tree, audience: string, person: Seated, device: 
   return { seat: person.seat, cohort, until: person.cohorts.find(c => c[0] === cohort)![1], slots, proof }
 }
 
-export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeDeviceError, TreeKeyError, WitnessError, type WitnessLimits }
+export { type Answer, changes, type Edit, type NotShown, pathLimits, TreeKeyError, WitnessError, type WitnessLimits }
 /** An empty shelf for states in parts (`StateParts`), of a private state with its keys by number and the number to write with. */
 export const stateParts = (keys?: { readonly all: ReadonlyMap<number, PlaceKey>; readonly write: number }): StateParts => new StateParts(host.load(), keys)
 

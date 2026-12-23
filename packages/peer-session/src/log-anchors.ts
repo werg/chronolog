@@ -13,9 +13,9 @@
  * same. Nothing here reads a clock.
  */
 import { assertKnownOptions, bytesToHex, concatBytes, equalBytes, hexToBytes, optionKeys, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
-import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
+import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { encodeKernelCbor } from '@chronolog/kernel'
-import { check as checkTree, Tree, TreeDeviceError, WitnessError } from '@chronolog/state-tree'
+import { check as checkTree, Tree, WitnessError } from '@chronolog/state-tree'
 
 export type SettlementSignerRole = 'owner' | 'admin'
 export type SettlementQuorum = number | 'majority' | 'all' | 'any'
@@ -352,7 +352,7 @@ export function verifyAnchorStatement(s: AnchorStatement): boolean {
     return anchorStatementProblem(s) === null && verifyMLDSA65Sync(hexToBytes(s.signer), statementBytes(s), s.signature)
   } catch (error) {
     // This device could not tell: no verdict about the statement
-    if (error instanceof TreeDeviceError) throw error
+    throwHostFault(error)
     return false
   }
 }
