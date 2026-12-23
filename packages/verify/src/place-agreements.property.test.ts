@@ -41,7 +41,7 @@ describe('what first votes allow for a place', () => {
     let proposed = 0, contested = 0
     fc.assert(fc.property(setting, s => {
       const n = s.weights.length, total = s.weights.reduce((a, b) => a + b, 0), liars = Math.floor(Math.floor((total - 1) / 3) * s.share / 100)
-      const signers = s.weights.map((_, i) => id(100 + i)), segment: SignerSegment = { from: 0, signers, weights: s.weights, liars }
+      const signers = s.weights.map((_, i) => id(100 + i)), segment: SignerSegment<string> = { from: 0, signers, weights: s.weights, liars }
       const votes: PlaceVote[] = s.votes.slice(0, n).flatMap((v, i) => v === null ? [] : [{ id: id(200 + i), by: signers[i]!, entry: id(v) }])
       const asked = (over: Partial<PlaceAsked> = {}): PlaceAsked => ({
         policy: POLICY, segment, topic: 't', last: null,

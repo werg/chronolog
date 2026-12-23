@@ -18,7 +18,7 @@ const A = filled(0xa1), B = filled(0xb1), DAY = 86_400_000
 const network = (count: number) => new VoteNetwork(() => Promise.resolve(engine), count)
 
 /** Everybody in `live` runs, and the first votes are `entries`, by voter. */
-async function split(net: VoteNetwork, question: VoteQuestion, voters: SignerSegment, entries: readonly (Uint8Array | null)[], live = entries.map((_, i) => i), turn = 0): Promise<void> {
+async function split(net: VoteNetwork, question: VoteQuestion, voters: SignerSegment<string>, entries: readonly (Uint8Array | null)[], live = entries.map((_, i) => i), turn = 0): Promise<void> {
   for (const i of live) if (net.voters[i]!.journal === null) await net.start(i)
   for (const [i, entry] of entries.entries()) {
     if (entry === null) continue
@@ -387,7 +387,7 @@ describe('voters agree on what their first votes left open', () => {
     const driver = net.drive(net.voters[2]!, old), shown = net.close(old, now.from)
     expect(() => { driver.open(question, now, 0) }).toThrow('AGREEMENT_SEGMENT')
     expect(() => driver.first(question, now, () => A)).toThrow('AGREEMENT_SEGMENT')
-    const refused: [SignerSegment, typeof shown][] = [
+    const refused: [SignerSegment<string>, typeof shown][] = [
       // Too few of the old ones, up to another time than agreed, or up to where nobody begins
       [now, { ...shown, votes: shown.votes.slice(1, 3) }],
       [now, { ...shown, closing: { ...shown.closing!, count: 1 } }],

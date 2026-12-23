@@ -6,7 +6,7 @@ import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './relea
  * positions come from what the authors signed (`(authorTime, factId)`).
  */
 import { domainLabel, factFuelOf, foldEngineOptionsOf } from './domain-records.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId, decodeKernelCbor, decodeSignedFact, DomainFoldEngine, encodeKernelCbor, encodeSignedFact, verifySignedFact,
   type AuthorityOracle, type SignedFact } from '@chronolog/kernel'
 import { canonicalJson, normalizeJsonValue, type JsonValue } from '@chronolog/protocol'

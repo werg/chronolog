@@ -166,7 +166,7 @@ describe('a device joins and writes with no other device online', () => {
             return async (...args: Parameters<LogService['selfAdmit']>) => {
               const answer = await target.selfAdmit(...args)
               if (!answer.ok || !letIn) return answer
-              return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientPublicKeyHex: identity.publicKeyHex, recipientWrapPublicKey: identity.wrapPublicKey })] }
+              return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: identity.id, recipientWrapPublicKey: identity.wrapPublicKey })] }
             }
           },
         })

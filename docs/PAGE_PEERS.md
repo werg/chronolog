@@ -88,12 +88,12 @@ A device's own presence frame goes through the relay only when it announces itse
 **Link over a byte stream** (`log-link-stream.ts`, `/link-stream`). Two services that reach each other directly need neither WebRTC nor the log service: `callStreamLink(stream, peer, …)` on one side and `answerStreamLink(stream, admit, …)` on the other make the same link over any byte stream, such as a TCP connection. Every message is four bytes of length and a frame. The side that was called speaks first:
 
 ```
-called  ['chronolog/link-stream/4', 'greet',  SHA-256(key), session, nonce]
-caller  ['chronolog/link-stream/4', 'offer',  logId, key, session, nonce, SHA-256(called key), called session, called nonce, encapsulation key, signature]
+called  ['chronolog/link-stream/4', 'greet',  key id, session, nonce]
+caller  ['chronolog/link-stream/4', 'offer',  logId, key, session, nonce, id of the called key, called session, called nonce, encapsulation key, signature]
 called  ['chronolog/link-stream/4', 'answer', SHA-256(offer), ciphertext, signature]
 ```
 
-From here every frame is a record of the link, taken strictly in order. The caller sends the first, and the called side counts the link as open once that one opened. An offer names the nonce it answers, so it works only once. The answer covers the whole offer. The caller takes only the key it called, or looks up the greeting's digest among the keys it would link to when it has nothing but an address. The called side asks `admit` about a key before it checks a signature or encapsulates, and cuts a stream that has not proven itself within 10 s. How many such streams it lets wait is up to whoever accepts them. A record's first byte says what it is for: the fact protocol (0), the application's notes (1), "are you there" (2) and "yes" (3). After 20 s of silence a side asks, and after 40 s more without an answer it closes the link.
+From here every frame is a record of the link, taken strictly in order. The caller sends the first, and the called side counts the link as open once that one opened. An offer names the nonce it answers, so it works only once. The answer covers the whole offer. The caller takes only the key it called, or looks up the greeting's id among the keys it would link to when it has nothing but an address. The called side asks `admit` about a key's id before it checks a signature or encapsulates, and cuts a stream that has not proven itself within 10 s. How many such streams it lets wait is up to whoever accepts them. A record's first byte says what it is for: the fact protocol (0), the application's notes (1), "are you there" (2) and "yes" (3). After 20 s of silence a side asks, and after 40 s more without an answer it closes the link.
 
 Nothing is trusted to the stream: somebody in between can cut or delay it, but not read, change, reorder or repeat what it carries. They do see the log's id, both keys, and how much is sent when, so for a private log they learn who links to whom.
 

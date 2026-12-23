@@ -22,7 +22,7 @@ import {
   type TrackRule,
 } from './release-track.js'
 /** Authority changes are signed facts with notary receipts. Replay in receipt-time and fact-id order derives the registers used by admission. */
-import { bytesToHex, decodeUtf8, hexToBytes, principalOf, sha256Sync, utf8, type PrincipalId, isBindName, templateOf, NO_STEP, type StepName } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, hexToBytes, principalOf, sha256Sync, utf8, type PrincipalId, templateOf, NO_STEP, type StepName } from '@chronolog/canonical'
 import { signMLDSA65Sync, throwHostFault, verifyMLDSA65Sync } from '@chronolog/crypto'
 import {
   accountSubject,
@@ -58,7 +58,6 @@ import {
   subjectKind,
   subjectsOf,
   sv,
-  targetKind,
   targetParent,
   topicTarget,
   undominated,
@@ -83,7 +82,6 @@ import {
   RULE_SOURCE_MAX_BYTES,
   segmentAt,
   orderingKeyProblem,
-  verifierBindingProblem,
   whoOrders,
 } from './domain-records.js'
 import { REQUEST_FRESHNESS_MS } from './log-session-wire-limits.js'
@@ -4022,7 +4020,7 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           const healing = (next.staleGroups.has(a.group) || (head !== undefined && !rotated.has(a.group) && epochReaderExpired(() => before, regs, a.group, head.currentEpoch, at))) &&
             holds('write', target)
           // Whoever starts a circle starts its first epoch with it, and whoever just left it starts none
-          const listed = isCircle(a.group) ? next.circles.get(a.group)?.has(me.slice(4)) === true : undefined
+          const listed = isCircle(a.group) ? next.circles.get(a.group)?.has(author) === true : undefined
           if (listed === false || (listed === undefined && !holds('courier', target) && !healing)) return reject('AUTHORITY_UNAUTHORIZED', `starting an epoch of ${a.group} needs courier on ${target} (or write, for a stale group)`)
           // Whoever starts an epoch knows its key: only a holder of the group's keys
           if (listed === undefined && !canOn(state, me, 'read', target, at)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
@@ -4052,9 +4050,9 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
           break
         }
         case 'circle': {
-          const person = (hex: string | undefined): string | undefined => hex === undefined ? undefined : approvedAccount(next, hex) ?? next.keyringOwners.get(hex)?.accountId
+          const person = (id: PrincipalId): string | undefined => approvedAccount(next, id) ?? next.keyringOwners.get(id)?.accountId
           const mine = person(author)
-          const circles = changeCircle(next.circles, me.slice(4), a, id => mine !== undefined && person(next.devices.get(`pid:${id}`)) === mine)
+          const circles = changeCircle(next.circles, author, a, id => mine !== undefined && person(id) === mine)
           if ('reason' in circles) return reject(circles.code, circles.reason)
           next.circles = circles
           break
@@ -5043,11 +5041,11 @@ function applyStatements(genesis: AuthorityGenesis, regs: AuthorityRegisters, cu
   }
   // Who reads the page no longer is in no circle either. Each circle that lost or gained somebody needs a new key
   if (next.circles !== regs.circles || (next.circles.size > 0 && mayNarrow)) {
-    const settled = settleCircles(regs.circles, next.circles, id => next.devices.has(`pid:${id}`) && canOn(after, `pid:${id}`, 'read', PAGE, at))
+    const settled = settleCircles(regs.circles, next.circles, id => next.devices.has(id) && canOn(after, `pid:${id}`, 'read', PAGE, at))
     if (settled.stranger !== undefined) return refuseAfter('AUTHORITY_UNAUTHORIZED', `${settled.stranger.slice(0, 16)} does not read this page, so it is in no circle`)
     next.circles = settled.circles
     // (a key its maker may not hold any more is no new one)
-    for (const id of settled.changed) if (next.groups.has(id) && (!rotated.has(id) || next.circles.get(id)?.has(deviceSubjectOf(author).slice(4)) !== true)) next.staleGroups.add(id)
+    for (const id of settled.changed) if (next.groups.has(id) && (!rotated.has(id) || next.circles.get(id)?.has(principalOf(bytesToHex(fact.author))) !== true)) next.staleGroups.add(id)
   }
   // The non-bricking probe: a fact that leaves no one governing for good is refused (unless the
   // authority is sealed: then nothing changes it anyway)

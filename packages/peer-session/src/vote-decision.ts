@@ -161,7 +161,7 @@ export type VotePolicy = Pick<ResolvedSettlement, 'quorum' | 'equivocators'>
  * less than a third. So a voter can always be taken out, and once enough are back the stated number
  * holds again.
  */
-export function mayLie(policy: VotePolicy, seg: SignerSegment): number {
+export function mayLie(policy: VotePolicy, seg: SignerSegment<string>): number {
   return Math.max(0, Math.min(seg.liars ?? policy.equivocators ?? 0, Math.floor((segmentWeight(seg) - 1) / 3)))
 }
 
@@ -171,7 +171,7 @@ export function mayLie(policy: VotePolicy, seg: SignerSegment): number {
  * tell of each fact that it is accepted nowhere, or that it is refused nowhere, and a closing need not
  * wait for those who are away. A lower number in the policy is raised to that.
  */
-export function voteWeights(policy: VotePolicy, seg: SignerSegment): { readonly accept: number; readonly refuse: number } {
+export function voteWeights(policy: VotePolicy, seg: SignerSegment<string>): { readonly accept: number; readonly refuse: number } {
   const w = segmentWeight(seg), e = mayLie(policy, seg)
   const accept = Math.max(quorumOf(policy.quorum, w), e === 0 ? 1 : Math.floor((w + 3 * e) / 2) + 1)
   return { accept, refuse: Math.max(1, w + 3 * e + 1 - accept) }
@@ -190,7 +190,7 @@ export interface VoteQuestion {
   readonly policy: VotePolicy
   readonly facts: readonly HeldCopy[]
   /** The voters for each author time (sorted by `from`, the first from -Infinity). */
-  readonly segments: readonly SignerSegment[]
+  readonly segments: readonly SignerSegment<string>[]
   /** Through which time `segments` are settled (an application domain's come from the authority's cut). */
   readonly signersKnownThrough: number
   /** The authority domain, whose voters come from its own earlier facts: a fact is decided only when every time before it is final. */
@@ -209,7 +209,7 @@ export interface VoteQuestion {
 }
 
 /** The greatest value that voters of `seg` weighing `need` together reach (-Infinity: they never weigh that much). */
-function reachedBy(seg: SignerSegment, valueOf: (by: string) => number, need: number): number {
+function reachedBy(seg: SignerSegment<string>, valueOf: (by: string) => number, need: number): number {
   let w = 0
   for (const [value, weight] of seg.signers.map((s, i) => [valueOf(s), voteWeight(seg, i)] as const).filter(([, weight]) => weight > 0).sort((a, b) => b[0] - a[0])) {
     w += weight
@@ -239,9 +239,9 @@ function hiddenRefusedThrough({ votes, policy, segments, floor, genesisMs }: Vot
 export function decideVotes(q: VoteQuestion): VoteDecisions {
   const { votes, policy, segments } = q
   const facts = [...q.facts].sort((a, b) => a.t - b.t || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0))
-  const segmentAt = (t: number): SignerSegment | null => {
+  const segmentAt = (t: number): SignerSegment<string> | null => {
     if (t > q.signersKnownThrough) return null
-    let found: SignerSegment | null = null
+    let found: SignerSegment<string> | null = null
     for (const s of segments) { if (s.from <= t) found = s; else break }
     return found
   }
@@ -254,7 +254,7 @@ export function decideVotes(q: VoteQuestion): VoteDecisions {
     if (bound < end) { sealedThrough = Math.min(sealedThrough, Math.max(bound, seg.from - 1)); break }
   }
   // Each voter of the segment counts once, with its weight
-  const tally = (seg: SignerSegment, id: string, t: number) => {
+  const tally = (seg: SignerSegment<string>, id: string, t: number) => {
     let accepts = 0, vetoes = 0
     for (let i = 0; i < seg.signers.length; i++) {
       const vote = votes.vote(seg.signers[i]!, id, t)

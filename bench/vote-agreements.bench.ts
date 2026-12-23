@@ -6,9 +6,9 @@
  * signed and checked for real, and timed by itself.
  */
 import { readFile } from 'node:fs/promises'
-import { bytesToHex, NO_STEP } from '@chronolog/canonical'
+import { authorId, bytesToHex, NO_STEP } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { authorId, decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
+import { decodeEntry, encodeEntry, entryId, entryRoot, HISTORY_START, readVote, sealEntries, sealHolds, voteParts, type AgreementStep, type EntryPart, type VoteQuestion } from '@chronolog/kernel'
 import { PROTOCOL_ENGINE_MANIFESTS } from '@chronolog/materializer/protocol-artifacts'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { createWasiProtocolEngine } from '@chronolog/materializer/protocol-wasi'

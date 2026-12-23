@@ -573,11 +573,12 @@ enters it in the authority first.
 | `redeem` | `invite`, `signature` |
 | `group_epoch` | `group`, `epoch`, `commitment`, `pseudonyms` |
 | `group_pseudonyms` | `group`, `epoch`, `pseudonyms` |
+| `circle` | `circle`, `keepers`, `members`, `gone`: at least one key in all, and none twice |
 | `import` | `alias`, `log`, `view`, `cut`, `genesis?`, `grants?`, `proofs?` |
 | `track` | `id`, `rule?` (*none*: it goes) |
 | `track_activate` | `id`, `key`, `seq`, `finality?` |
 | `delegate` | `alias`, `delegation?` (*none*: it goes) |
-| `bind` | `topic`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?` |
+| `bind` | `topics`, `domain`, `module`, `export`, `imports`, `builtins`, `interpreter`, `config?`, `state?` |
 | `rebind` | as `bind`, without `domain`, with `from` { `program`, `revision` } |
 | `seal` | `action`, `resource` |
 | `wrap_key`, `member_wrap_key` | `wrapKey`; the second also `key` |
@@ -592,7 +593,6 @@ enters it in the authority first.
 | `recovery_request` | `wrapKey`, `label?`, `attestation?` |
 | `recovery_share` | `key`, `share` |
 | `display_name` | `name?` (*none*: unset) |
-| `domain_lane` | `domain`, `lane` |
 | `domain_finality` | `domain`, `verifier` |
 | `domain_privacy` | `domain`, `privacy` |
 | `domain_uses` | `domain`, `uses` |

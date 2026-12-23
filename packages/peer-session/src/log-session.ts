@@ -22,7 +22,7 @@ import { AuthorityRoots, programsRoot } from './authority-roots.js'
 import { laneSegments, SessionLanes, type CheckpointSequence, type LaneRecord, type LaneSegment } from './log-session-lane.js'
 import { sequenceBindingRef, type SequenceWait, type SettledBatch, type ChainEnd, type HeldCertificate } from './sequence-runtime.js'
 import type { ServiceCursor, StoredCertificate, StoredQuotaRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
-import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf } from './log-anchors.js'
+import { AnchorBook, anchorHeadsAt, settledTailAt, anchorSignatureCheck, type AnchorChainHead, anchorStatementHash, anchorStatementProblem, verifyAnchorStatement, type AnchorAddResult, DEFAULT_SETTLEMENT, MAX_ANCHOR_COVERS, signAnchorStatement, staticSignerSegments, type AnchorStatement, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, keysNamedBy, settlementOf } from './log-anchors.js'
 import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
 import { ANCHOR_QUORUM_PROGRAM_REF } from './finality-programs.generated.js'
 import type { CertificatePage, DomainFinality, AppStateCut, FactStatus, LogCheckpoint, SequenceCut, StoredLogEntry, VerifierBinding } from './log-session-types.js'
@@ -5333,7 +5333,9 @@ export class LogSession {
 
   /** Keys somebody sent: those that were asked for are kept. */
   takeKeys(answer: readonly WholeKey[]): void {
-    if (this.keys.takeAnswer([...this.#keysWanted], answer) > 0) for (const listener of [...this.#keysCame]) listener()
+    if (this.keys.takeAnswer([...this.#keysWanted], answer) === 0) return
+    void this.#entries.lookAgain().catch(() => undefined)
+    for (const listener of [...this.#keysCame]) listener()
   }
 
   /** Learn the service's clock (after a request was refused as stale). */
@@ -10595,6 +10597,14 @@ export class LogSession {
   /** The whole key behind an id, as the signatures want it. */
   readonly #keyOf = (by: Uint8Array): Uint8Array | null => {
     const key = this.keys.get(bytesToHex(by))
+    return key === null ? null : hexToBytes(key)
+  }
+
+  /** The key of `id` if it signs for `domain` and is here. Else the vote waits, and a key that is missing is asked for. */
+  #voterKey(domain: string, id: PrincipalId): Uint8Array | null {
+    if (!this.#votersOf(domain).has(id)) return null
+    const key = this.keys.get(id)
+    if (key === null) void this.wantKeys([id])
     return key === null ? null : hexToBytes(key)
   }
 

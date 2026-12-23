@@ -1,4 +1,4 @@
-import { principalIdHexSync, utf8 } from '@chronolog/canonical'
+import { utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, computeCasHash, encodeCasNode, parseCasRef } from '@chronolog/records'

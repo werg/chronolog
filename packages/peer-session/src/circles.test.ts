@@ -1,11 +1,12 @@
 import { beforeAll, describe, expect, it } from 'vitest'
 import { can, capsOf, holders, PAGE } from '@chronolog/authority'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { AuthorityTree } from './authority-tree.js'
+import { readStatement, writeStatement } from './authority-relations.js'
 import { decodeRecord, encodeRecord } from './log-session-storage.js'
-import { changeCircle, circleId, circleOfTuple, circlesLeftWithoutKeeper, circleTuple, settleCircles, CIRCLE_MAX_MEMBERS, CIRCLE_MAX_STARTED, type CircleAssertion, type Circles } from './circles.js'
+import { changeCircle, circleId, circlesLeftWithoutKeeper, settleCircles, CIRCLE_MAX_MEMBERS, CIRCLE_MAX_STARTED, type CircleAssertion, type Circles } from './circles.js'
 import { admitAs, admitKeyringAs, applyAuthorityFact, authorityStateOf, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, groupAdmits, signJoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import { authorityGenesisOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLogIdentity, type LogPrincipalIdentity } from './log-session.js'
@@ -14,23 +15,26 @@ const RANDOM = '01'.repeat(16)
 const lists = (l: Partial<Pick<CircleAssertion, 'keepers' | 'members' | 'gone'>>) => ({ keepers: [], members: [], gone: [], ...l })
 
 describe('the list of a circle', () => {
-  const key = (n: number) => n.toString(16).padStart(64, '0')
-  const [ann, ben, cem] = [1, 2, 3].map(key) as [string, string, string]
+  const key = (n: number) => n.toString(16).padStart(64, '0') as PrincipalId
+  const [ann, ben, cem] = [1, 2, 3].map(key) as [PrincipalId, PrincipalId, PrincipalId]
   const id = circleId(ann, RANDOM)
-  const change = (circles: Circles, author: string, circle: string, l: Partial<CircleAssertion>) => {
+  const change = (circles: Circles, author: PrincipalId, circle: string, l: Partial<CircleAssertion>) => {
     const r = changeCircle(circles, author, { relation: 'circle', circle, ...lists(l) }, () => false)
     return 'reason' in r ? r.reason : r
   }
 
-  it('has one encoding', () => {
+  it('has one written form', () => {
     const a: CircleAssertion = { relation: 'circle', circle: id, keepers: [ann], members: [ben, cem], gone: [] }
-    expect(circleTuple(a)).toEqual([`circle:${'0'.repeat(63)}1:${'01'.repeat(16)}`, ann, `${ben},${cem}`, ''])
-    expect(circleOfTuple(circleTuple(a))).toEqual(a)
+    expect(id).toBe(`circle:${'0'.repeat(63)}1:${'01'.repeat(16)}`)
+    expect(readStatement(...writeStatement(a))).toEqual(a)
     for (const wrong of [
-      { ...a, members: [cem, ben] }, { ...a, members: [ann] }, { ...a, members: [ben, ben] }, { ...a, members: ['ab'] },
+      { ...a, members: [ann] }, { ...a, members: ['ab' as PrincipalId] },
       { ...a, circle: `${id}0` }, { ...a, circle: 'default' }, { ...a, keepers: [], members: [] },
-    ]) expect(circleOfTuple(circleTuple(wrong))).toBeNull()
-    expect(circleOfTuple([id, ann, ben])).toBeNull()
+    ]) expect(() => writeStatement(wrong)).toThrow()
+    // Written in one order, whatever order they are given in, and read in no other
+    const [relation, fields] = writeStatement({ ...a, members: [cem, ben, ben] }) as [string, { readonly members: readonly Uint8Array[] }]
+    expect(readStatement(relation, fields)).toEqual(a)
+    for (const members of [[...fields.members].reverse(), [fields.members[0], ...fields.members]]) expect(readStatement(relation, { ...fields, members })).toBeNull()
   })
 
   it('has limits for its members and for what one key starts', () => {
@@ -47,12 +51,12 @@ describe('the list of a circle', () => {
   })
 
   it('names the circles that would lose their last keeper', () => {
-    const circles = [{ id, keepers: ['ann'], members: ['ben'] }], left = (leaving: string[], among = circles) => circlesLeftWithoutKeeper(among, new Set(leaving)).map(c => c.id)
-    expect(left(['ann'])).toEqual([id])
-    expect(left(['ben'])).toEqual([])
+    const circles = [{ id, keepers: [ann], members: [ben] }], left = (leaving: PrincipalId[], among = circles) => circlesLeftWithoutKeeper(among, new Set(leaving)).map(c => c.id)
+    expect(left([ann])).toEqual([id])
+    expect(left([ben])).toEqual([])
     // Nobody is left who could miss a keeper
-    expect(left(['ann', 'ben'])).toEqual([])
-    expect(left(['ann'], [{ id, keepers: ['ann', 'ben'], members: [] }])).toEqual([])
+    expect(left([ann, ben])).toEqual([])
+    expect(left([ann], [{ id, keepers: [ann, ben], members: [] }])).toEqual([])
   })
 
   it('names only what changed, and nobody who does not read', () => {
@@ -69,7 +73,7 @@ describe('circles in the log', () => {
   const T0 = 1_000_000
   const who = () => createLogIdentity()
   const [owner, admin, ben, benPhone, cem, stranger, issuer, code] = Array.from({ length: 8 }, who) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
-  const pid = (k: LogPrincipalIdentity) => deviceSubjectOf(k.publicKeyHex).slice(4)
+  const pid = (k: LogPrincipalIdentity) => k.id
   const ids = (...keys: LogPrincipalIdentity[]) => keys.map(pid).sort()
   const id = circleId(pid(ben), RANDOM), target = `keys:${id}`
   const circle = (l: Partial<CircleAssertion>, circle = id): AuthorityAssertion => ({ relation: 'circle', circle, ...lists(l) })

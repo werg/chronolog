@@ -48,7 +48,7 @@ export const comesBefore = (a: Pick<TopicEntry, 'atMs' | 'id'>, b: Pick<TopicEnt
   a.atMs < b.atMs || (a.atMs === b.atMs && a.id < b.id)
 
 /** The weight that makes an entry final in a place: more than `(n + 3 L) / 2`. Then whoever holds the votes of all but `L` sees more than `(n - L) / 2` for it, and for no other. */
-export function placeWeight(policy: VotePolicy, seg: SignerSegment): number {
+export function placeWeight(policy: VotePolicy, seg: SignerSegment<string>): number {
   return Math.floor((segmentWeight(seg) + 3 * mayLie(policy, seg)) / 2) + 1
 }
 
@@ -154,7 +154,7 @@ export function placeVote({ topic, last, held, mayComeNext, clock, sinceMs, unkn
 
 const NONE: ReadonlySet<TopicEntry> = new Set()
 
-function weightsFor(seg: SignerSegment, votes: PlaceVotes): ReadonlyMap<string, number> {
+function weightsFor(seg: SignerSegment<string>, votes: PlaceVotes): ReadonlyMap<string, number> {
   const weights = new Map<string, number>()
   seg.signers.forEach((s, i) => {
     const vote = votes.get(s)
@@ -170,14 +170,14 @@ function weightsFor(seg: SignerSegment, votes: PlaceVotes): ReadonlyMap<string, 
  * Whoever sees a place final hands on the votes that made it so. A liar may have shown its own to
  * some only, and where they were needed the others would wait for good.
  */
-export function finalByVotes(policy: VotePolicy, seg: SignerSegment, votes: PlaceVotes): string | null {
+export function finalByVotes(policy: VotePolicy, seg: SignerSegment<string>, votes: PlaceVotes): string | null {
   const need = placeWeight(policy, seg)
   for (const [id, weight] of weightsFor(seg, votes)) if (weight >= need) return id
   return null
 }
 
 /** The entry that more than half of `votes` name, by weight, or null. What is final by votes already is this one, in any votes that leave out no more than may lie. */
-export function namedByMost(seg: SignerSegment, votes: PlaceVotes): string | null {
+export function namedByMost(seg: SignerSegment<string>, votes: PlaceVotes): string | null {
   const weights = weightsFor(seg, votes), all = [...weights.values()].reduce((sum, w) => sum + w, 0)
   for (const [id, weight] of weights) if (2 * weight > all) return id
   return null
@@ -204,7 +204,7 @@ export function namedByMost(seg: SignerSegment, votes: PlaceVotes): string | nul
  */
 export function placeProposal(input: {
   readonly policy: VotePolicy
-  readonly segment: SignerSegment
+  readonly segment: SignerSegment<string>
   readonly topic: string
   readonly last: TopicEntry | null
   readonly votes: PlaceVotes

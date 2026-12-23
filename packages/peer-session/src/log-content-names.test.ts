@@ -291,7 +291,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
       clock.ms++
       return createAuthorityFact({ logId, author, authorTimeMs: clock.ms, assertions: [{ relation: 'group_epoch', ...groupEpoch(group, epochKey) }] })
     }
-    const box = (epochKey: Uint8Array) => sealGroupLockbox({ logId, group, epoch: 1, epochKey, recipientPublicKeyHex: t.owner.publicKeyHex, recipientWrapPublicKey: t.owner.wrapPublicKey })
+    const box = (epochKey: Uint8Array) => sealGroupLockbox({ logId, group, epoch: 1, epochKey, recipientHex: t.owner.id, recipientWrapPublicKey: t.owner.wrapPublicKey })
     const sealed = async (epochKey: Uint8Array): Promise<JointEntry> => {
       clock.ms++
       const fact = signFact({ v: 1, author: t.owner.publicKey, authorTime: clock.ms, target: { kind: 'log', logId }, label: group, epoch: 1,

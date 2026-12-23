@@ -50,7 +50,7 @@ export const liarsAmong = (policy: Pick<PresencePolicy, 'oneLiarIn'>, enrolled: 
   enrolled < 4 ? 0 : Math.max(1, Math.floor(enrolled / policy.oneLiarIn))
 
 export interface Presence {
-  readonly segments: readonly SignerSegment[]
+  readonly segments: readonly SignerSegment<string>[]
   /** The signers are settled for times up to here (`decideDomain`'s `signersKnownThrough`). */
   readonly knownThrough: number
   /** Periods in which too few would have been present, so that those of the period before went on, by when they begin. */
@@ -94,7 +94,7 @@ export function presentSegments(input: {
   }
   const first = new Set(input.first)
   let present = [...first].sort()
-  const segments: SignerSegment[] = [{ from: Number.NEGATIVE_INFINITY, signers: present, liars: liarsAmong(policy, present.length) }]
+  const segments: SignerSegment<string>[] = [{ from: Number.NEGATIVE_INFINITY, signers: present, liars: liarsAmong(policy, present.length) }]
   const carriedOver: number[] = []
   for (let period = 0; ; period++) {
     const next = policy.startMs + (period + 1) * policy.periodMs, settled = next - policy.settleMs

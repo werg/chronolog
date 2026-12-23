@@ -23,7 +23,7 @@ import {
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
 import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
 import {
-  admitAs, admitPrincipal, deviceSubjectOf, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
+  admitAs, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
   LogApplicationSession, LogService, LogSession, notaryPolicy, publishCheckpointClaim, removeDeviceAndRotateGroup,
   sealGroupLockbox, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'

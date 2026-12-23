@@ -82,7 +82,7 @@ export function groupCount(present: number, liars: number): number {
 }
 
 /** The groups of the period that begins at `segment.from`. Each member present is in one, and each group reckons with less than a fifth of liars; one alone with all there may be. */
-export function drawGroups(seed: string, segment: SignerSegment): readonly SignerSegment[] {
+export function drawGroups(seed: string, segment: SignerSegment<string>): readonly SignerSegment<string>[] {
   const { from, signers, liars = 0 } = segment, count = groupCount(signers.length, liars)
   if (count === 1) return [segment]
   const row = inOrder('group', seed, signers)

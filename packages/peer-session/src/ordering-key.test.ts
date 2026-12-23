@@ -107,7 +107,7 @@ describe('a key that orders a domain', () => {
 
   it('gets nothing from another log that lists it: a delegation passes over it, and a rule that names a listed device is refused', () => {
     const { genesis } = logOf(orders.publicKeyHex), g = authorityGenesisOf(genesis), made = AuthorityRegisters.initial(g)
-    const listed = new Map([orders, member].map(k => [k.id, { deviceHex: k.id, role: 'writer' }]))
+    const listed = new Map([orders, member].map(k => [pid(k), { deviceHex: k.id, role: 'writer' }]))
     made.delegations.set('org', { importAlias: 'org', viewName: 'members', map: { writer: 'writer' }, max: 'writer' } as never)
     made.imports.set('org', { cutTimeMs: T0, grants: listed } as never)
     const regs = made.clone()

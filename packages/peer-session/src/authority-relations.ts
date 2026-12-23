@@ -5,8 +5,8 @@
  *
  * One table does both ways, so that whatever is written can be read.
  */
-import { areSignerChanges, capabilityProblem, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind, type StepName } from '@chronolog/authority'
-import { bytesToHex, equalBytes, hexToBytes, isBindName, principalOf, setOwn, type PrincipalId } from '@chronolog/canonical'
+import { areSignerChanges, capabilityProblem, isRuntimeCapability, isSignersWord, isSomebody, ROLE_NAME, roleProblem, subjectKind, targetKind} from '@chronolog/authority'
+import { bytesToHex, equalBytes, hexToBytes, isBindName, principalOf, setOwn, type PrincipalId, type StepName } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import { isCircle } from '@chronolog/protocol'
 import { CIRCLE_MAX_MEMBERS, type CircleAssertion } from './circles.js'
@@ -75,12 +75,12 @@ const subject = (is: (subject: string) => boolean = s => subjectKind(s) !== null
 const isTarget = (v: unknown): v is string => targetKind(v) !== null
 const target = of(isTarget)
 /** A set, in the order of its text, each value once. */
-const set = (kind: Kind<string>, most: number, least = 0): Kind<readonly string[]> => ({
+const set = <T extends string>(kind: Kind<T>, most: number, least = 0): Kind<readonly T[]> => ({
   write: v => [...new Set(v)].sort().map(kind.write),
   read: v => {
     if (!Array.isArray(v) || v.length < least || v.length > most) return undefined
     const out = v.map(kind.read)
-    return out.every((x, i) => x !== undefined && (i === 0 || out[i - 1]! < x)) ? out as string[] : undefined
+    return out.every((x, i) => x !== undefined && (i === 0 || out[i - 1]! < x)) ? out as T[] : undefined
   },
 })
 /** A value with a form of its own: written as `canonical` has it, and read in that form only. */
@@ -158,7 +158,7 @@ const time = count()
 const wrapKey = bytes(1184)
 /** What one binding names. */
 const topics = must('topics', set(matching(isBindName), MAX_BIND_TOPICS, 1))
-const inCircle = set(key, CIRCLE_MAX_MEMBERS)
+const inCircle = set<PrincipalId>({ write: key.write, read: key.read as Kind<PrincipalId>['read'] }, CIRCLE_MAX_MEMBERS)
 const names: Kind<Readonly<Record<string, string>>> = of(isStringRecord)
 const step = record<StepName>({ number: must('number', count()), hash: must('hash', hash) })
 const attestation = {
@@ -216,7 +216,7 @@ const quorumCut = record<ExportedViewCutQuorumAuth>({
   }), 0, Infinity)),
 })
 const observedCut = record<ExportedViewCutObservationAuth>({
-  kind: must('kind', one('observation')), certificateRef: must('certificate', module), profile: must('profile', one('release-replay/v1', 'release-proof/v1')), finalityCertRef: must('finality', module),
+  kind: must('kind', one('observation')), certificateRef: must('certificate', module), profile: must('profile', one('release-replay/v1')), finalityCertRef: must('finality', module),
   projectionProgramRef: must('program', module), authorityCutThroughMs: must('authorityThrough', time), domainCutThroughMs: must('through', time), coverageCount: must('count', count()),
 })
 const viewCut = record<ExportedViewCut>({

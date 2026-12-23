@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption, DomainRows } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, isTemplate, principalIdOfKeyHex } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, isPrincipalId, principalOf, type KeyHex, type PrincipalId, isTemplate } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
@@ -2951,9 +2951,8 @@ export class LogApplicationSession {
   circles(): readonly LogCircle[] {
     const regs = this.session.authority?.latest().registers
     if (regs === undefined) return []
-    const key = (id: string): string => regs.devices.get(`pid:${id}`)!
     return [...regs.circles].map(([id, circle]) => ({
-      id, keepers: [...circle].flatMap(([m, keeps]) => (keeps ? [key(m)] : [])), members: [...circle].flatMap(([m, keeps]) => (keeps ? [] : [key(m)])),
+      id, keepers: [...circle].flatMap(([m, keeps]) => (keeps ? [m] : [])), members: [...circle].flatMap(([m, keeps]) => (keeps ? [] : [m])),
     }))
   }
 
@@ -2962,8 +2961,8 @@ export class LogApplicationSession {
    * governs it included. Returns its id, for `sealFor`. Name a person's every device: members are devices.
    */
   async startCircle(others: { readonly keepers?: readonly string[]; readonly members?: readonly string[] } = {}): Promise<string> {
-    const id = circleId(principalIdOfKeyHex(this.publicKeyHex), bytesToHex(crypto.getRandomValues(new Uint8Array(16))))
-    await this.changeCircle(id, { ...others, keepers: [this.publicKeyHex, ...(others.keepers ?? [])] })
+    const id = circleId(this.id, bytesToHex(crypto.getRandomValues(new Uint8Array(16))))
+    await this.changeCircle(id, { ...others, keepers: [this.id, ...(others.keepers ?? [])] })
     return id
   }
 
@@ -2975,17 +2974,18 @@ export class LogApplicationSession {
   async changeCircle(id: string, change: { readonly keepers?: readonly string[]; readonly members?: readonly string[]; readonly gone?: readonly string[] }): Promise<void> {
     const at = this.session.authority?.latest()
     if (at === undefined) throw new Error('SESSION_NOT_SYNCED')
-    const { keepers = [], members = [], gone = [] } = change
-    const list = (keys: readonly string[]): string[] => [...new Set(keys.map(principalIdOfKeyHex))].sort()
-    const assertion: AuthorityAssertion = { relation: 'circle', circle: id, keepers: list(keepers), members: list(members), gone: list(gone) }
-    const circle = at.registers.circles.get(id), was = (key: string): boolean => circle?.has(principalIdOfKeyHex(key)) === true
-    const moves = [...keepers, ...members].some(key => !was(key)) || gone.some(was)
-    if (!moves || gone.includes(this.publicKeyHex)) await this.#authority([assertion])
+    const list = (keys: readonly string[] = []): PrincipalId[] => [...new Set(keys.map(principalOf))].sort()
+    const keepers = list(change.keepers), members = list(change.members), gone = list(change.gone)
+    const assertion: AuthorityAssertion = { relation: 'circle', circle: id, keepers, members, gone }
+    const circle = at.registers.circles.get(id), was = (who: PrincipalId): boolean => circle?.has(who) === true
+    const moves = [...keepers, ...members].some(who => !was(who)) || gone.some(was)
+    if (!moves || gone.includes(this.id)) await this.#authority([assertion])
     else await this.#startEpochs([id], new Set(gone), [assertion], new Set([...keepers, ...members]))
   }
 
-  /** Hand every earlier key of a circle that this device holds to `principalHex`, a member: it then reads what was sealed before it came. */
-  async shareCircleHistory(id: string, principalHex: string): Promise<void> {
+  /** Hand every earlier key of a circle that this device holds to `member`: it then reads what was sealed before it came. */
+  async shareCircleHistory(id: string, member: string): Promise<void> {
+    const principalHex = principalOf(member)
     const at = this.session.authority?.latest()
     if (at === undefined || !isCircle(id) || !this.holdsGroup(id) || !this.holdsGroup(id, principalHex)) throw Object.assign(new Error(`CIRCLE_NOT_IN:${id}`), { code: 'CIRCLE_NOT_IN' })
     const wrapKey = at.registers.wrapKeys.get(principalHex)
@@ -2993,7 +2993,7 @@ export class LogApplicationSession {
     const lockboxes: GroupLockbox[] = []
     for (let epoch = 1; epoch <= at.registers.groups.get(id)!.currentEpoch; epoch++) {
       const held = this.session.getGroupKey(id, epoch)
-      if (held?.epoch === epoch) lockboxes.push(await sealGroupLockbox({ logId: this.logId, group: id, epoch, epochKey: held.key, recipientPublicKeyHex: principalHex, recipientWrapPublicKey: hexToBytes(wrapKey) }))
+      if (held?.epoch === epoch) lockboxes.push(await sealGroupLockbox({ logId: this.logId, group: id, epoch, epochKey: held.key, recipientHex: principalHex, recipientWrapPublicKey: hexToBytes(wrapKey) }))
     }
     await this.session.storeLockboxes(lockboxes)
     this.#mesh?.pushLockboxes(lockboxes)
@@ -3203,7 +3203,7 @@ export class LogApplicationSession {
       // A pseudonym is a right to write without a name: only writers get one (a reader holding one
       // could write unseen), this device included when it may write
       const seeds = new Map(recipients.map(r => [r.principalHex, hidden && r.capabilities.includes('write') ? createPseudonym() : null]))
-      const mine = seeds.get(this.publicKeyHex), own = mine !== undefined ? mine : hidden && this.can('write') ? createPseudonym() : null
+      const mine = seeds.get(this.id), own = mine !== undefined ? mine : hidden && this.can('write') ? createPseudonym() : null
       const spec = groupEpoch(group, key, epoch, [...new Set([...seeds.values(), own])].flatMap(p => (p === null ? [] : [p.publicKey])))
       assertions.push({ relation: 'group_epoch', ...spec })
       for (const r of recipients) {

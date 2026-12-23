@@ -8,7 +8,7 @@
  * Its members are single keys: a member's new device is in no circle until a keeper adds it, or a
  * device of the same person that is in it.
  */
-import { principalOf } from '@chronolog/canonical'
+import { principalOf, type PrincipalId } from '@chronolog/canonical'
 import { isCircle } from '@chronolog/protocol/primitives'
 
 /** Members of one circle, devices and codes counted singly: each gets a box with every new key. */
@@ -17,7 +17,7 @@ export const CIRCLE_MAX_MEMBERS = 256
 export const CIRCLE_MAX_STARTED = 256
 
 /** A circle's members by principal id, in hex, and whether each keeps it: adds and removes others. */
-export type Circle = ReadonlyMap<string, boolean>
+export type Circle = ReadonlyMap<PrincipalId, boolean>
 export type Circles = ReadonlyMap<string, Circle>
 
 /**
@@ -29,11 +29,11 @@ export interface CircleAssertion {
   /** `circle:<principal id of who starts it>:<16 random bytes>`, both in hex. */
   readonly circle: string
   /** In it, and may add and remove others. */
-  readonly keepers: readonly string[]
+  readonly keepers: readonly PrincipalId[]
   /** In it. */
-  readonly members: readonly string[]
+  readonly members: readonly PrincipalId[]
   /** Not in it any more. */
-  readonly gone: readonly string[]
+  readonly gone: readonly PrincipalId[]
 }
 
 /** The id of the circle that the key with principal id `starter` starts with `random` (16 bytes in hex). */
@@ -42,7 +42,7 @@ export const circleId = (starter: string, random: string): string => `circle:${s
 export interface CircleRefusal { readonly code: 'AUTHORITY_MALFORMED' | 'AUTHORITY_UNAUTHORIZED'; readonly reason: string }
 
 /** The circles after `author`'s assertion, or why it is refused. `same`: whether a key is of the same person as the author's. */
-export function changeCircle(circles: Circles, author: string, a: CircleAssertion, same: (id: string) => boolean): Circles | CircleRefusal {
+export function changeCircle(circles: Circles, author: PrincipalId, a: CircleAssertion, same: (id: PrincipalId) => boolean): Circles | CircleRefusal {
   const circle = circles.get(a.circle)
   if (circle === undefined) {
     if (!a.circle.startsWith(circleId(author, ''))) return { code: 'AUTHORITY_UNAUTHORIZED', reason: 'only its members change a circle, and only the key named in its id starts it' }
@@ -78,9 +78,9 @@ function withCircle(circles: Circles, id: string, circle: Circle): Circles {
  * put into a circle, for which it is refused. `changed` are the circles that lost or gained somebody and
  * still have members: nothing more is sealed to them before one of these starts a new epoch.
  */
-export function settleCircles(before: Circles, after: Circles, reads: (id: string) => boolean): { readonly circles: Circles; readonly changed: readonly string[]; readonly stranger?: string } {
-  const known = new Map<string, boolean>()
-  const isReader = (id: string): boolean => {
+export function settleCircles(before: Circles, after: Circles, reads: (id: PrincipalId) => boolean): { readonly circles: Circles; readonly changed: readonly string[]; readonly stranger?: string } {
+  const known = new Map<PrincipalId, boolean>()
+  const isReader = (id: PrincipalId): boolean => {
     let yes = known.get(id)
     if (yes === undefined) known.set(id, (yes = reads(id)))
     return yes
@@ -102,12 +102,12 @@ export function settleCircles(before: Circles, after: Circles, reads: (id: strin
 /** Whether the key is in the circle. */
 export const inCircle = (registers: { readonly circles: Circles }, circle: string, keyOrId: string): boolean => registers.circles.get(circle)?.has(principalOf(keyOrId)) === true
 
-/** A circle as the page's members see it: who is in it, by their keys (`LogApplicationSession.circles`). */
+/** A circle as the page's members see it: who is in it, by the ids of their keys (`LogApplicationSession.circles`). */
 export interface LogCircle {
   readonly id: string
   /** In it, and may add and remove others. */
-  readonly keepers: readonly string[]
-  readonly members: readonly string[]
+  readonly keepers: readonly PrincipalId[]
+  readonly members: readonly PrincipalId[]
 }
 
 /**

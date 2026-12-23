@@ -4,7 +4,7 @@ import { comesBefore, comesNext, finalByVotes, finalHistory, inHistories, placeP
 
 const random = (seed: number) => () => { seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9) | 0; return ((seed ^ (seed >>> 13)) >>> 0) / 2 ** 32 }
 const names = (n: number, p: string) => Array.from({ length: n }, (_, i) => p + i)
-const segment = (n: number, liars: number): SignerSegment => ({ from: 0, signers: names(n, 's'), liars })
+const segment = (n: number, liars: number): SignerSegment<string> => ({ from: 0, signers: names(n, 's'), liars })
 const POLICY = { quorum: 'majority', equivocators: null } as const
 const next = (after: string, id: string) => `${after}>${id}`
 
@@ -33,7 +33,7 @@ interface Letter { readonly to: string; readonly vote?: Vote; readonly entry?: s
  */
 function run(seed: number, o: Setting) {
   const rnd = random(seed), pick = <T>(of: readonly T[]): T => of[Math.floor(rnd() * of.length)]!
-  const seg: SignerSegment = { from: 0, signers: [...names(o.honest, 'h'), ...names(o.liars, 'x')], liars: o.reckoned }
+  const seg: SignerSegment<string> = { from: 0, signers: [...names(o.honest, 'h'), ...names(o.liars, 'x')], liars: o.reckoned }
   const topics = ['A', 'B', 'C', 'D'], honest = names(o.honest, 'h'), liars = names(o.liars, 'x')
   const entries: TopicEntry[] = names(5, 'e').map(id => ({ id, atMs: Math.floor(rnd() * 6), writes: topics.filter(() => rnd() < 0.4).slice(0, 3) })).map(e => o.pairs ? { ...e, writes: ['A', 'B'] } : e.writes.length > 0 ? e : { ...e, writes: ['A'] })
   if (o.changes) entries.forEach((e, i) => { const keys = Math.floor(rnd() * 3); if (keys > 0) entries[i] = { ...e, changes: { [e.writes[0]!]: keys as 1 | 2 } } })

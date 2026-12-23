@@ -26,9 +26,9 @@
  * batch only when that names the same one: another value is an invalid batch, shown in the status. A
  * member that does not know its own state yet waits, as for a missing fact, and proposes nothing.
  */
-import { principalIdSync, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, equalBytes, hexToBytes, NO_STEP, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, concatBytes, equalBytes, hexToBytes, NO_STEP, principalIdHexSync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { type AgreementStep, type VoteQuestion } from '@chronolog/kernel'
+import type { AgreementStep, VoteQuestion } from '@chronolog/kernel'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { AGREEMENT_KINDS, agreementPlace, agreementQuorum, ROUND_WINDOW, systemClock, type AgreementKind, type AgreementMessage, type CommitteeClock } from './agreement.js'
 import { ByteReader, ByteWriter } from './finality-call.js'
@@ -186,7 +186,7 @@ export class BatchVoter {
   readonly #keys: readonly Uint8Array[]
   /** The members as voters: their ids ascend, their numbers in the policy need not. */
   readonly #ids: readonly string[]
-  readonly #voters: SignerSegment
+  readonly #voters: SignerSegment<string>
   readonly #self: number
   readonly #votes: VoteAgreements
   #record: HeightRecord | null
@@ -222,7 +222,7 @@ export class BatchVoter {
     this.#committee = committee
     this.#members = sequenceMembers(options.policy)
     this.#keys = this.#members.map(m => hexToBytes(m.key))
-    this.#ids = this.#keys.map(key => bytesToHex(principalIdSync(key)))
+    this.#ids = this.#keys.map(key => principalIdHexSync(key))
     this.#self = this.#members.findIndex(m => m.key === options.signer.key)
     this.#record = record
     const order = this.#ids.map((id, i) => ({ id, weight: this.#members[i]!.weight })).sort((a, b) => a.id < b.id ? -1 : 1)

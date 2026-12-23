@@ -53,7 +53,7 @@ export interface AgreedAnswer {
  */
 export interface SegmentShown {
   /** Those who agreed on it, whom this device follows already. */
-  readonly voters: SignerSegment
+  readonly voters: SignerSegment<string>
   readonly question: VoteQuestion
   /** `null`: a step came before anything was closed, so its voters begin where the log's first ones did. */
   readonly closing: { readonly throughMs: number; readonly count: number; readonly root: Uint8Array } | null
@@ -108,7 +108,7 @@ export interface VoteAgreementsOptions {
   /** This device's own id as a voter. */
   readonly self: Uint8Array
   /** The segment this device starts from: the log's first one, or that of the checkpoint it took. Others follow (`follow`). */
-  readonly voters: SignerSegment
+  readonly voters: SignerSegment<string>
   /** The step under which those have the say, `NO_STEP` before the log's first one. */
   readonly under: StepName
   /** Asked for once, when this device is a voter in an open question. */
@@ -168,9 +168,9 @@ class Pace {
   /** A proposal came, however late. */
   proposed(by: string): void { this.#silent.delete(by) }
   /** This device gives itself the most there is: whether it is quick enough is for the others to say. */
-  for(by: string, voters: SignerSegment): number { return by === this.#self ? clamped(2 * this.middle(voters)) : clamped(Math.min(this.#of(by), 2 * this.middle(voters)) / 2 ** (this.#silent.get(by) ?? 0)) }
+  for(by: string, voters: SignerSegment<string>): number { return by === this.#self ? clamped(2 * this.middle(voters)) : clamped(Math.min(this.#of(by), 2 * this.middle(voters)) / 2 ** (this.#silent.get(by) ?? 0)) }
   /** What at least half of the weight gets by with. */
-  middle(voters: SignerSegment): number {
+  middle(voters: SignerSegment<string>): number {
     const waits = voters.signers.map((id, i) => ({ ms: this.#of(id), weight: signerWeight(voters, i) })).sort((a, b) => a.ms - b.ms)
     let left = waits.reduce((sum, w) => sum + w.weight, 0) / 2
     for (const w of waits) if ((left -= w.weight) <= 0) return w.ms
@@ -207,7 +207,7 @@ interface StoredProposal { readonly votes: readonly string[]; readonly throughMs
 interface Open {
   readonly key: string
   readonly question: VoteQuestion
-  readonly voters: SignerSegment
+  readonly voters: SignerSegment<string>
   readonly places: ReadonlyMap<string, number>
   readonly count: PrecommitCount
   agreement: Agreement<Heard> | null
@@ -239,14 +239,14 @@ interface Open {
 }
 
 /** What waits until this voter knows what it said before a start. */
-interface Unsure { readonly voters: SignerSegment; readonly first: boolean; readonly go: () => void }
+interface Unsure { readonly voters: SignerSegment<string>; readonly first: boolean; readonly go: () => void }
 
 /**
  * The voter that proposes first. With every place of a history the turn moves on by one, whoever
  * writes there: with a turn that hangs on the entries, their author could try out ids until a liar
  * is first, each time.
  */
-export function firstToPropose(domain: string, q: VoteQuestion, voters: SignerSegment, turn: number): number {
+export function firstToPropose(domain: string, q: VoteQuestion, voters: SignerSegment<string>, turn: number): number {
   const start = sha256Sync(encodeKernelCbor(['chronolog/vote-turn/v1', domain, q.topic, q.from]))
   return (new DataView(start.buffer, start.byteOffset).getUint32(0) + turn) % voters.signers.length
 }
@@ -258,10 +258,10 @@ export function questionKey(domain: string, q: VoteQuestion): string {
 const sameQuestion = (a: VoteQuestion, b: VoteQuestion): boolean => a.topic === b.topic && a.from === b.from && compareBytes(a.after, b.after) === 0 && sameStep(a.under, b.under)
 /** Voters by the step that they have the say under and their start; 0 for whom the step itself names. */
 const segmentKey = (under: StepName, from: number): string => `${under.number}-${under.hash}/${from}`
-const sameVoters = (a: SignerSegment, b: SignerSegment): boolean => a === b || a.from === b.from && a.signers.join() === b.signers.join() && weightsOf(a).join() === weightsOf(b).join()
-const weightsOf = (voters: SignerSegment): number[] => voters.signers.map((_, i) => signerWeight(voters, i))
+const sameVoters = (a: SignerSegment<string>, b: SignerSegment<string>): boolean => a === b || a.from === b.from && a.signers.join() === b.signers.join() && weightsOf(a).join() === weightsOf(b).join()
+const weightsOf = (voters: SignerSegment<string>): number[] => voters.signers.map((_, i) => signerWeight(voters, i))
 /** Those whose votes count. The others still weigh in what an answer needs, so nobody decides alone by stopping them. */
-const placesOf = (voters: SignerSegment): Map<string, number> => new Map(voters.signers.map((id, i) => [id, i] as const).filter(([, i]) => voteWeight(voters, i) > 0))
+const placesOf = (voters: SignerSegment<string>): Map<string, number> => new Map(voters.signers.map((id, i) => [id, i] as const).filter(([, i]) => voteWeight(voters, i) > 0))
 
 /**
  * Precommits of one question. A voter who gives two answers in a try lies, and each counts for the
@@ -337,7 +337,7 @@ function takeUnder<T extends VoteQuestion>(words: T[], under: StepName, count: n
 }
 
 /** What `votes` agreed on for `question` among `voters`, or null: needs neither engine nor journal. */
-export function agreedBy(question: VoteQuestion, voters: SignerSegment, votes: readonly AgreeingVote[]): Pick<AgreedAnswer, 'answer' | 'try' | 'votes'> | null {
+export function agreedBy(question: VoteQuestion, voters: SignerSegment<string>, votes: readonly AgreeingVote[]): Pick<AgreedAnswer, 'answer' | 'try' | 'votes'> | null {
   if (voters.from !== question.from || voters.signers.length === 0) return null
   const places = placesOf(voters), count = new PrecommitCount(question, weightsOf(voters), places, () => votes)
   for (const vote of votes) {
@@ -366,7 +366,7 @@ export class VoteAgreements {
   readonly #places: TopicPlace[] = []
   readonly #steps: AgreementStep[] = []
   /** The segments whose voters have the say (`segmentKey`). */
-  readonly #segments = new Map<string, SignerSegment>()
+  readonly #segments = new Map<string, SignerSegment<string>>()
   /** When it began to ask the others what it said before, who answered, and what waits for that. */
   #askedMs: number | null = null
   readonly #heardFrom = new Set<string>()
@@ -396,7 +396,7 @@ export class VoteAgreements {
    * answer the questions `byStep`: where everything under it goes on, and what the next step is. They
    * have no say on anything else until the first of them is agreed and shown (`follow`).
    */
-  named(under: StepName, voters: SignerSegment): void {
+  named(under: StepName, voters: SignerSegment<string>): void {
     const key = segmentKey(under, 0), known = this.#segments.get(key)
     if (voters.from !== 0 || (known !== undefined && !sameVoters(known, voters))) throw new Error('AGREEMENT_SEGMENT: a step names its voters once, whatever the time')
     this.#segments.set(key, voters)
@@ -406,7 +406,7 @@ export class VoteAgreements {
    * From `voters.from` on these have the say. They begin right behind a closing, and this refuses them
    * until it is shown who agreed on that one.
    */
-  follow(voters: SignerSegment, shown: SegmentShown): void {
+  follow(voters: SignerSegment<string>, shown: SegmentShown): void {
     const { question, closing } = shown, { under } = question, before = this.#segments.get(segmentKey(under, shown.voters.from)), agreed = agreedBy(question, shown.voters, shown.votes)
     const answer = closing === null ? HISTORY_START : overClosing(closing.throughMs, closing.count, closing.root), from = closing === null ? this.#options.voters.from : closing.throughMs + 1
     if (before === undefined || !sameVoters(before, shown.voters) || question.topic !== null || voters.from <= before.from || voters.from !== from || agreed === null || compareBytes(agreed.answer, answer) !== 0 ||
@@ -417,7 +417,7 @@ export class VoteAgreements {
     this.#segments.set(segmentKey(under, voters.from), voters)
   }
 
-  #checkVoters(question: VoteQuestion, voters: SignerSegment): void {
+  #checkVoters(question: VoteQuestion, voters: SignerSegment<string>): void {
     const { signers, from } = voters
     if (from !== question.from || signers.length === 0 || signers.some((id, i) => i > 0 && signers[i - 1]! >= id) || weightsOf(voters).some(w => !Number.isSafeInteger(w) || w < 1)) {
       throw new Error('AGREEMENT_VOTERS: the voters of the question\'s segment, ascending, each with a positive weight')
@@ -432,7 +432,7 @@ export class VoteAgreements {
    * out, whatever would be chosen then. The answer is what it said, perhaps long ago, or null if it
    * is no voter there, may have forgotten what it said there (`after`), or `choose` gave none.
    */
-  first(question: VoteQuestion & { readonly topic: string }, voters: SignerSegment, choose: () => Uint8Array | null): Promise<Uint8Array | null> {
+  first(question: VoteQuestion & { readonly topic: string }, voters: SignerSegment<string>, choose: () => Uint8Array | null): Promise<Uint8Array | null> {
     this.#checkVoters(question, voters)
     if (byStep(question)) throw new Error('AGREEMENT_FIRST: nobody gives a first word on what a step\'s voters settle')
     const key = questionKey(this.#options.domain, question), at = `place/${key}`, journal = this.#options.journal
@@ -479,7 +479,7 @@ export class VoteAgreements {
    * whoever starts from a checkpoint counts alike, and `finalHistory` has those since. A closing is a
    * place in the domain's own history.
    */
-  open(question: VoteQuestion, voters: SignerSegment, turn: number): void {
+  open(question: VoteQuestion, voters: SignerSegment<string>, turn: number): void {
     const key = questionKey(this.#options.domain, question)
     if (this.#closed || this.#open.has(key)) return
     this.#checkVoters(question, voters)
@@ -550,7 +550,7 @@ export class VoteAgreements {
   // --- What it said before a start ---
 
   /** Whether enough others said what they have of this voter (`FEWER_MS`), for a `first` word or an agreement. */
-  #sure(voters: SignerSegment, first: boolean): boolean {
+  #sure(voters: SignerSegment<string>, first: boolean): boolean {
     if (this.#askedMs === null) {
       this.#askedMs = this.#clock.now()
       for (const ms of [ALONE_MS, FEWER_MS]) this.#unsureTimers.push(this.#clock.after(ms, () => { this.#lookAgain() }))

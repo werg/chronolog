@@ -1,7 +1,7 @@
-import { bytesToHex, equalBytes } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, principalOf } from '@chronolog/canonical'
 import type { PeerFrameLane } from '@chronolog/records'
 import { afterEach, beforeAll, describe, expect, it } from 'vitest'
-import { answerStreamLink, callStreamLink, linkKeyDigest, randomLinkSession, readTwinSession, signTwinSession, type LinkByteStream, type StreamLink, type StreamLinkOptions } from './log-link-stream.js'
+import { answerStreamLink, callStreamLink, randomLinkSession, readTwinSession, signTwinSession, type LinkByteStream, type StreamLink, type StreamLinkOptions } from './log-link-stream.js'
 import { createLogIdentity } from './log-session.js'
 
 /** The link of `log-link.ts` over a plain byte stream: who gets in, and what somebody in between can do. */
@@ -51,7 +51,7 @@ const as = (identity: Identity, more: Partial<StreamLinkOptions> = {}): StreamLi
 const everybody = (): boolean => true
 async function linked(taps: Parameters<typeof pipe>[0] = {}, more: Partial<StreamLinkOptions> = {}) {
   const ends = pipe(taps)
-  const [a, b] = await Promise.all([callStreamLink(ends.caller, bob.publicKeyHex, as(alice, more)), answerStreamLink(ends.called, key => key === alice.publicKeyHex, as(bob, more))])
+  const [a, b] = await Promise.all([callStreamLink(ends.caller, bob.publicKeyHex, as(alice, more)), answerStreamLink(ends.called, id => id === principalOf(alice.publicKeyHex), as(bob, more))])
   return { a, b, ends }
 }
 /** How each side ends: the code it failed with, or `open`. */
@@ -71,7 +71,7 @@ const gone = (link: StreamLink): Promise<void> => link.signal.aborted ? Promise.
 describe('a link over a byte stream', () => {
   it('proves both keys and carries both lanes, whatever pieces the stream comes in', async () => {
     const { a, b, ends } = await linked()
-    expect([a.peer, b.peer, a.caller, b.caller]).toEqual([bob.publicKeyHex, alice.publicKeyHex, true, false])
+    expect([a.peer, b.peer, a.caller, b.caller]).toEqual([bob, alice].map(k => principalOf(k.publicKeyHex)).concat([true, false] as never))
     expect(a.peerSession).not.toBe(b.peerSession)
     const big = new Uint8Array(1_048_576).fill(7)
     const all = Promise.all([take(b.facts, 3), take(b.notes, 1), take(a.facts, 1)])
@@ -94,15 +94,15 @@ describe('a link over a byte stream', () => {
     const wrong = await Promise.allSettled([callStreamLink(ends.caller, bob.publicKeyHex, as(alice)), answerStreamLink(ends.called, everybody, as(eve))])
     expect(wrong.map(one => (one as PromiseRejectedResult).reason.code)).toEqual(['LINK_STREAM_HELLO_OTHER', 'LINK_STREAM_CLOSED'])
     // Known by its address only: whoever greets there is looked up, and then has to prove it
-    const found = (keys: Identity[]) => (digest: string) => keys.find(one => linkKeyDigest(one.publicKeyHex) === digest)?.publicKeyHex ?? null
+    const found = (keys: Identity[]) => (id: string) => keys.find(one => principalOf(one.publicKeyHex) === id)?.publicKeyHex ?? null
     const byAddress = async (keys: Identity[], who: Identity) => {
       const ends = pipe(), [link] = await Promise.allSettled([callStreamLink(ends.caller, found(keys), as(alice)), answerStreamLink(ends.called, everybody, as(who))])
       return link.status === 'fulfilled' ? link.value.peer : (link.reason as { code: string }).code
     }
-    expect(await byAddress([bob, eve], eve)).toBe(eve.publicKeyHex)
+    expect(await byAddress([bob, eve], eve)).toBe(principalOf(eve.publicKeyHex))
     expect(await byAddress([bob], eve)).toBe('LINK_STREAM_NOT_ADMITTED')
     expect(await byAddress([bob], { publicKeyHex: bob.publicKeyHex, signingSeed: eve.signingSeed })).toBe('LINK_STREAM_SIGNATURE_INVALID')
-    const other = pipe(), refused = await Promise.allSettled([callStreamLink(other.caller, bob.publicKeyHex, as(eve)), answerStreamLink(other.called, key => key === alice.publicKeyHex, as(bob))])
+    const other = pipe(), refused = await Promise.allSettled([callStreamLink(other.caller, bob.publicKeyHex, as(eve)), answerStreamLink(other.called, id => id === principalOf(alice.publicKeyHex), as(bob))])
     expect(refused.map(one => (one as PromiseRejectedResult).reason.code)).toEqual(['LINK_STREAM_CLOSED', 'LINK_STREAM_NOT_ADMITTED'])
     expect(other.called.closed).toBe(true)
     expect(await outcome({}, as(bob, { logId: '2'.repeat(64) }))).toEqual({ caller: 'LINK_STREAM_CLOSED', called: 'LINK_STREAM_HELLO_OTHER' })

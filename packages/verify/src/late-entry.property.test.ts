@@ -62,7 +62,7 @@ function engine(): DomainFoldEngine {
       if (command === 'take') return (state as number) >= (input as number) ? { state: (state as number) - (input as number) } : no('poor')
       if (command === 'issue') return (state as number) + (input as number) <= CAP ? { state: (state as number) + (input as number) } : no('cap')
       if (command === 'use') return state === null ? { state: input } : no('used')
-      if (command === 'next' && (ctx.foldHeads().authors.get(ctx.authorPrincipalIdHex)?.opId ?? null) !== input) no('not next')
+      if (command === 'next' && (ctx.foldHeads().authors.get(ctx.authorHex)?.opId ?? null) !== input) no('not next')
       return { state: (state as number) + (command === 'next' ? 1 : input as number) }
     },
   }

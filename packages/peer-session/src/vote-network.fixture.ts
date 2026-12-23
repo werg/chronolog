@@ -58,7 +58,7 @@ export class VoteNetwork {
   /** Calls to a voter's application that fail, by name and voter: how many still. */
   readonly failing = new Map<string, number>()
   /** Segments that follow the first one asked about. */
-  readonly #shown: { readonly voters: SignerSegment; readonly shown: SegmentShown }[] = []
+  readonly #shown: { readonly voters: SignerSegment<string>; readonly shown: SegmentShown }[] = []
   /** Entries whose authors may not write there. */
   readonly strangers = new Set<number>()
   /** Voters who don't run, and say "none" in every try they hear of, and at once. */
@@ -74,7 +74,7 @@ export class VoteNetwork {
   readonly #votes = new WeakMap<Uint8Array, ReturnType<VoteNetwork['read']>>()
   /** How long each message to or from a voter takes, in ms. */
   readonly slow = new Map<number, number>()
-  readonly #asked = new Map<string, { readonly question: VoteQuestion; readonly voters: SignerSegment; readonly turn: number }>()
+  readonly #asked = new Map<string, { readonly question: VoteQuestion; readonly voters: SignerSegment<string>; readonly turn: number }>()
   constructor(readonly engine: () => Promise<ProtocolEngineFactory>, count: number) {
     this.voters = Array.from({ length: count }, (_, index) => {
       const seed = new Uint8Array(32).fill(index + 1)
@@ -84,15 +84,15 @@ export class VoteNetwork {
     })
   }
   /** These voters from `START` on, of whom fewer than a third may lie. */
-  of(...indexes: number[]): SignerSegment { return this.since(START, ...indexes) }
-  since(from: number, ...indexes: number[]): SignerSegment { return { from, signers: indexes.map(i => bytesToHex(this.voters[i]!.id)).sort(), liars: Math.floor((indexes.length - 1) / 3) } }
+  of(...indexes: number[]): SignerSegment<string> { return this.since(START, ...indexes) }
+  since(from: number, ...indexes: number[]): SignerSegment<string> { return { from, signers: indexes.map(i => bytesToHex(this.voters[i]!.id)).sort(), liars: Math.floor((indexes.length - 1) / 3) } }
   /** The one of `voters` that proposes first. */
-  first(question: VoteQuestion, voters: SignerSegment, turn = 0): number {
+  first(question: VoteQuestion, voters: SignerSegment<string>, turn = 0): number {
     const id = voters.signers[firstToPropose(DOMAIN, question, voters, turn)]
     return this.voters.find(v => bytesToHex(v.id) === id)!.index
   }
   /** A question in which `index` proposes first. */
-  placeWhere(index: number, voters: SignerSegment, topic = 'account/ada'): VoteQuestion & { topic: string } {
+  placeWhere(index: number, voters: SignerSegment<string>, topic = 'account/ada'): VoteQuestion & { topic: string } {
     for (let n = 0; ; n++) { const question = place(`${topic}/${n}`); if (this.first(question, voters) === index) return question }
   }
 
@@ -219,7 +219,7 @@ export class VoteNetwork {
     for (const { question, voters, turn } of this.#asked.values()) this.drive(voter, voters).open(question, voters, turn)
   }
   /** The driver of a voter that runs; `voters` is the segment it starts from. */
-  drive(voter: Voter, voters: SignerSegment): VoteAgreements {
+  drive(voter: Voter, voters: SignerSegment<string>): VoteAgreements {
     if (voter.driver !== null) return voter.driver
     voter.driver = new VoteAgreements({
       domain: DOMAIN, self: voter.id, voters, under: NO_STEP, journal: voter.journal!, clock: this.clock, host: this.host(voter),
@@ -229,19 +229,19 @@ export class VoteNetwork {
     return voter.driver
   }
   /** The closing by which `voters` end, up to where the next ones begin. Enough of them agree on it. */
-  close(voters: SignerSegment, until: number, question: VoteQuestion = { under: NO_STEP, topic: null, after: HISTORY_START, from: voters.from }): SegmentShown {
+  close(voters: SignerSegment<string>, until: number, question: VoteQuestion = { under: NO_STEP, topic: null, after: HISTORY_START, from: voters.from }): SegmentShown {
     const closing = { throughMs: until - 1, count: 0, root: HISTORY_START }
     const agreements: AgreementStep[] = [{ ...question, try: 0, step: 'precommit', answer: overClosing(closing.throughMs, closing.count, closing.root) }]
     const votes = this.voters.filter(v => voters.signers.includes(bytesToHex(v.id))).map(v => this.read(this.sign(v, { agreements }))!)
     return { voters, question, closing, votes }
   }
   /** Everybody learns that `voters` go on from where `before` end. */
-  follow(before: SignerSegment, voters: SignerSegment): void {
+  follow(before: SignerSegment<string>, voters: SignerSegment<string>): void {
     const next = { voters, shown: this.close(before, voters.from) }
     this.#shown.push(next)
     for (const v of this.voters) v.driver?.follow(next.voters, next.shown)
   }
-  ask(question: VoteQuestion, voters: SignerSegment, turn = 0): void {
+  ask(question: VoteQuestion, voters: SignerSegment<string>, turn = 0): void {
     this.#asked.set(questionKey(DOMAIN, question), { question, voters, turn })
     for (const v of this.voters) if (v.journal !== null) this.drive(v, voters).open(question, voters, turn)
   }

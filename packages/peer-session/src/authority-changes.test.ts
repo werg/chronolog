@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, principalIdOfKeyHex, utf8 } from '@chronolog/canonical'
+import { bytesToHex, utf8 } from '@chronolog/canonical'
 import { PAGE, type SignerChange } from '@chronolog/authority'
 import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
@@ -185,7 +185,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
     atOnce: after(log => log.act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }]).act(owner, [{ relation: 'grant', subject: 'acct:carol', role: 'writer', target: PAGE }]),
       by(owner, { relation: 'remove_person', accountId: 'carol' })),
   },
-  circle: { atOnce: by(second, { relation: 'circle', circle: circleId(principalIdOfKeyHex(second.publicKeyHex), 'a'.repeat(32)), keepers: [principalIdOfKeyHex(second.publicKeyHex)], members: [], gone: [] }) },
+  circle: { atOnce: by(second, { relation: 'circle', circle: circleId(second.id, 'a'.repeat(32)), keepers: [second.id], members: [], gone: [] }) },
   seat_secret: { atOnce: by(second, { relation: 'seat_secret', changingHex: hex, lastingHex: hex }) },
   new_seat: { atOnce: by(owner, { relation: 'new_seat', person: 'acct:ben' }) },
   refresh: { atOnce: after(log => { log.act(owner, [{ relation: 'grant', subject: 'acct:ben', role: 'writer', target: 'topic:list', untilMs: log.time + 10 }]); log.time += 20 }, by(owner, { relation: 'refresh', people: ['acct:ben'] })) },

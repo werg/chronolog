@@ -50,7 +50,7 @@ describe('who wrote, in SQL', () => {
   it('no statement sees the caller of another: each field alone, two databases open at once', async () => {
     const driver = await createSqliteCasDriver()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const key = 'ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES - 1)
+    const key = 'ab'.repeat(31)
     type Caller = { actor: string; opId: string; factId: string; time: number; operationId: string; visibility: 'public' | 'encrypted'; readOnly: boolean }
     const base: Caller = { actor: `${key}01`, opId: 'c'.repeat(64), factId: 'd'.repeat(64), time: 5, operationId: 'one', visibility: 'encrypted', readOnly: false }
     const open = (c: Caller) => driver.openDb({

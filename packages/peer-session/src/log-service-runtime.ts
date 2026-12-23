@@ -1262,17 +1262,17 @@ export class LogService {
   }
 
   /** Keys this service has stored or read, by id: every relayed signal needs one. A hash names one key, whatever the log. */
-  readonly #keys = new Map<PrincipalId, KeyHex>()
+  readonly #keysById = new Map<PrincipalId, KeyHex>()
 
   #rememberKey(id: PrincipalId, key: KeyHex): KeyHex {
-    if (this.#keys.size >= KEYS_REMEMBERED) this.#keys.delete(this.#keys.keys().next().value!)
-    this.#keys.set(id, key)
+    if (this.#keysById.size >= KEYS_REMEMBERED) this.#keysById.delete(this.#keysById.keys().next().value!)
+    this.#keysById.set(id, key)
     return key
   }
 
   /** The key of `id`, or null: nobody showed it here. */
   async #keyOf(log: HostLogState, id: PrincipalId): Promise<KeyHex | null> {
-    const known = this.#keys.get(id)
+    const known = this.#keysById.get(id)
     if (known !== undefined) return known
     // The creator's stands in the genesis, before they wrote anything
     if (principalOf(log.genesis.creatorPublicKeyHex) === id) return this.#rememberKey(id, log.genesis.creatorPublicKeyHex as KeyHex)
@@ -1304,7 +1304,7 @@ export class LogService {
       const out: WholeKey[] = []
       for (const [i, id] of ids.entries()) {
         // The creator's is in the genesis, and one that only sent signals so far is remembered and not stored
-        const key = found[i] ?? this.#keys.get(id) ?? (principalOf(log.genesis.creatorPublicKeyHex) === id ? log.genesis.creatorPublicKeyHex : null)
+        const key = found[i] ?? this.#keysById.get(id) ?? (principalOf(log.genesis.creatorPublicKeyHex) === id ? log.genesis.creatorPublicKeyHex : null)
         if (key !== null) out.push(typeof key === 'string' ? [KEY_SCHEME, hexToBytes(key)] : key)
       }
       return out
@@ -2164,12 +2164,12 @@ export class LogService {
     if (!(bytes instanceof Uint8Array) || !(key instanceof Uint8Array)) return refuse('INVALID_SIGNATURE', `${spec.domain} holds entries, each given with its author's key`)
     let read: ReturnType<typeof entryRow>
     try { read = entryRow(log.genesis.logId, spec, bytes) } catch (err) { throwHostFault(err); return refuse('INVALID_SIGNATURE', errorMessage(err)) }
-    const { row, outer } = read, { logId, createdAtMs } = log.genesis, keyHex = bytesToHex(key)
+    const { row, outer } = read, { logId, createdAtMs } = log.genesis, by = idOf(key)
     const held = batch.get(row.factId) ?? await this.#stored(logId, spec.domain, row.factId)
     if (held !== null) return 'pendingIndex' in held ? held : { ok: true, entry: held }
     if (!entryHolds(outer, key)) return refuse('INVALID_SIGNATURE', 'The entry\'s signature does not hold for this key')
-    if (this.#isSuspended(log, keyHex)) return refuse('PRINCIPAL_SUSPENDED', `Principal ${keyHex.slice(0, 12)} is suspended on this service`)
-    if (!await this.#mayVote(log, on, keyHex)) return refuse('UNAUTHORIZED', `Principal ${keyHex.slice(0, 12)} signs nothing for ${on}`)
+    if (this.#isSuspended(log, by)) return refuse('PRINCIPAL_SUSPENDED', `Principal ${by.slice(0, 12)} is suspended on this service`)
+    if (!await this.#mayVote(log, on, by)) return refuse('UNAUTHORIZED', `Principal ${by.slice(0, 12)} signs nothing for ${on}`)
     if (row.authorTime < createdAtMs) return refuse('BEFORE_GENESIS', `BEFORE_GENESIS: dated ${row.authorTime}, before the log was created at ${createdAtMs}`)
     const skew = this.#maxFutureSkewMs(log.genesis, on)
     if (row.authorTime > this.#now() + skew) return { ok: false, code: 'FACT_FROM_FUTURE', retryAtMs: row.authorTime - skew, reason: `FACT_FROM_FUTURE: dated more than ${skew} ms ahead; retry at ${row.authorTime - skew}` }
@@ -2185,9 +2185,9 @@ export class LogService {
   }
 
   /** Whether a policy of `domain` names this key, or a role that it held at some state of the authority. */
-  async #mayVote(log: HostLogState, domain: string, keyHex: string): Promise<boolean> {
-    if ((log.authority.domainFinality.get(domain) ?? []).some(({ verifier: { policy } }) => isSequencePolicy(policy) && sequenceMembers(policy).some(m => m.key === keyHex))) return true
-    for (const policy of this.#policiesOf(log, domain)) if (await this.#maySign(log, policy, keyHex)) return true
+  async #mayVote(log: HostLogState, domain: string, by: PrincipalId): Promise<boolean> {
+    if ((log.authority.domainFinality.get(domain) ?? []).some(({ verifier: { policy } }) => isSequencePolicy(policy) && sequenceMembers(policy).some(m => principalOf(m.key) === by))) return true
+    for (const policy of this.#policiesOf(log, domain)) if (await this.#maySign(log, policy, by)) return true
     return false
   }
 
@@ -4356,7 +4356,7 @@ export class LogService {
       let f: LogSignalFrame, sentKey: KeyHex | null = null
       for (let looked = false; ; looked = true) {
         try {
-          const checked = decodeLogSignalFrame(frame, log.genesis.logId, id => this.#keys.get(id as PrincipalId) ?? null)
+          const checked = decodeLogSignalFrame(frame, log.genesis.logId, id => this.#keysById.get(id as PrincipalId) ?? null)
           f = checkLogSignalFrame(checked)
           if (!checked.byKeyId) sentKey = bytesToHex(checked.authorKey) as KeyHex
           break
