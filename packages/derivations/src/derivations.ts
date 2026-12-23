@@ -68,8 +68,6 @@ export interface UnifiedClaimPartInput {
   readonly runtime?: string | null
   /** Optional semantic invocation identity (`computeIntentId`) this execution claim memoizes. */
   readonly intentId?: string | null
-  /** Optional CAS reference to step-commitment transcript (`chronolog-replay-steps/v1`). */
-  readonly stepsRef?: string | null
   readonly context?: unknown
 }
 
@@ -85,7 +83,6 @@ export interface UnifiedChallengePartInput {
   readonly disputedFactId: string
   readonly claimedOutputRoot: string
   readonly expectedOutputRoot: string
-  readonly stepIndex?: number | null
 }
 
 export interface ParsedClaimFact {
@@ -98,7 +95,6 @@ export interface ParsedClaimFact {
   readonly height: number | null
   readonly runtime: string | null
   readonly targetIntentId: string | null
-  readonly stepsRef: string | null
   readonly context: unknown
 }
 
@@ -109,7 +105,6 @@ export interface ParsedChallengeFact {
   readonly disputedFactId: string
   readonly claimedOutputRoot: string
   readonly expectedOutputRoot: string
-  readonly stepIndex: number | null
 }
 
 export function buildClaimPart(input: UnifiedClaimPartInput): FactPart {
@@ -123,7 +118,6 @@ export function buildClaimPart(input: UnifiedClaimPartInput): FactPart {
       input.height ?? null,
       input.runtime ?? null,
       input.intentId ?? null,
-      input.stepsRef ?? null,
       input.context ?? null,
     ],
   }
@@ -151,7 +145,6 @@ export function buildChallengePart(input: UnifiedChallengePartInput): FactPart {
       input.disputedFactId,
       input.claimedOutputRoot,
       input.expectedOutputRoot,
-      input.stepIndex ?? null,
     ],
   }
 }
@@ -217,7 +210,7 @@ const isClaimRef = (value: unknown): value is string => typeof value === 'string
 
 /**
  * Verify `fact` once and extract all well-formed `claim` assertions it carries. A claim whose
- * `derivationHash`, `outputRoot` or `stepsRef` is not a canonical reference (`isClaimRef`) is
+ * `derivationHash`, or `outputRoot` is not a canonical reference (`isClaimRef`) is
  * dropped as malformed.
  */
 export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFact[] {
@@ -228,11 +221,10 @@ export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFa
   const out: ParsedClaimFact[] = []
   for (const part of fact.parts) {
     if (part.kind !== 'assertion' || part.relation !== 'claim') continue
-    const [kind, derivationHash, outputRoot, height, runtime, targetIntentId, stepsRef, context] = part.tuple
+    const [kind, derivationHash, outputRoot, height, runtime, targetIntentId, context] = part.tuple
     if (
       typeof kind !== 'string' || !VALID_CLAIM_KINDS.has(kind) ||
-      !isClaimRef(derivationHash) || !isClaimRef(outputRoot) ||
-      (typeof stepsRef === 'string' && !isClaimRef(stepsRef))
+      !isClaimRef(derivationHash) || !isClaimRef(outputRoot)
     ) continue
     out.push({
       factId,
@@ -244,7 +236,6 @@ export function extractClaimAssertions(fact: SignedFact): readonly ParsedClaimFa
       height: typeof height === 'number' ? height : null,
       runtime: typeof runtime === 'string' ? runtime : null,
       targetIntentId: typeof targetIntentId === 'string' ? targetIntentId : null,
-      stepsRef: typeof stepsRef === 'string' ? stepsRef : null,
       context: context ?? null,
     })
   }
@@ -259,7 +250,7 @@ export function extractChallengeAssertions(fact: SignedFact): readonly ParsedCha
   const out: ParsedChallengeFact[] = []
   for (const part of fact.parts) {
     if (part.kind !== 'assertion' || part.relation !== 'challenge') continue
-    const [derivationHash, disputedFactId, claimedOutputRoot, expectedOutputRoot, stepIndex] = part.tuple
+    const [derivationHash, disputedFactId, claimedOutputRoot, expectedOutputRoot] = part.tuple
     if (
       typeof derivationHash !== 'string' ||
       typeof disputedFactId !== 'string' ||
@@ -273,7 +264,6 @@ export function extractChallengeAssertions(fact: SignedFact): readonly ParsedCha
       disputedFactId,
       claimedOutputRoot,
       expectedOutputRoot,
-      stepIndex: typeof stepIndex === 'number' ? stepIndex : null,
     })
   }
   return out

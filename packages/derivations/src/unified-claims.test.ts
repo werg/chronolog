@@ -190,30 +190,27 @@ describe('Phase 3: Unified chronolog-drv/v2 & first-class SignedFact claims/chal
         disputedFactId: 'f'.repeat(64),
         claimedOutputRoot: badOut,
         expectedOutputRoot: goodOut,
-        stepIndex: 128,
       },
     })
     const challenges = extractChallengeAssertions(challengeFact)
     expect(challenges).toHaveLength(1)
-    expect(challenges[0]?.stepIndex).toBe(128)
     expect(challenges[0]?.signerHex).toBe(s2.hex)
   })
 
   it('drops claims whose references are not canonical sha256 refs', () => {
     const signer = makeSigner(5)
     const good = 'ab12'.repeat(16)
-    const sign = (derivationHash: string, outputRoot: string, stepsRef?: string) => signClaimFact({
+    const sign = (derivationHash: string, outputRoot: string) => signClaimFact({
       target: TARGET, label: 'public', authorPublicKey: signer.pub, signingSeed: signer.seed,
-      claim: { kind: 'state', derivationHash, outputRoot, ...(stepsRef === undefined ? {} : { stepsRef }) },
+      claim: { kind: 'state', derivationHash, outputRoot },
     })
     // Bare digests and `cas:sha256-` refs are the two canonical shapes.
     expect(extractClaimAssertions(sign(good, good))).toHaveLength(1)
-    expect(extractClaimAssertions(sign(`cas:sha256-${good}`, `cas:sha256-${good}`, `cas:sha256-${good}`))).toHaveLength(1)
+    expect(extractClaimAssertions(sign(`cas:sha256-${good}`, `cas:sha256-${good}`))).toHaveLength(1)
     for (const bad of ['', 'not-a-ref', good.slice(1), good.toUpperCase(), `cas:sha512-${good}`, `${good}00`, ` ${good}`]) {
       expect(extractClaimAssertions(sign(bad, good)), `derivationHash ${JSON.stringify(bad)}`).toHaveLength(0)
       expect(extractClaimAssertions(sign(good, bad)), `outputRoot ${JSON.stringify(bad)}`).toHaveLength(0)
     }
-    expect(extractClaimAssertions(sign(good, good, 'steps'))).toHaveLength(0)
   })
 
   it('refuses every claim of a signer that equivocates on one derivation and reports it', () => {

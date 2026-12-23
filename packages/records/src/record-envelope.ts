@@ -12,10 +12,6 @@ export function recordFilenameSync(key: string): string {
   return 'value-' + bytesToHex(sha256Sync(utf8(key)))
 }
 
-export async function recordFilename(key: string): Promise<string> {
-  return recordFilenameSync(key)
-}
-
 const RECORD_FORMAT = 2
 let crcTable: Uint32Array | undefined
 
@@ -86,8 +82,4 @@ export function decodeRecordValueSync(key: string, raw: Uint8Array, corruptionCo
 
 export async function decodeRecordValue(key: string, raw: Uint8Array, corruptionCode: string): Promise<Uint8Array> {
   return decodeRecordValueSync(key, raw, corruptionCode)
-}
-
-export async function decodeRecordEntry(raw: Uint8Array, corruptionCode: string): Promise<{ key: string; value: Uint8Array }> {
-  return decodeRecordEntrySync(raw, corruptionCode)
 }

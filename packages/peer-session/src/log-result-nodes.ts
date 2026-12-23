@@ -17,7 +17,7 @@ export function resultRoots(facts: readonly SignedFact[], limit = RESULT_COUNT):
     if (fact.label !== 'public') continue
     for (const part of fact.parts) {
       if (part.kind !== 'assertion' || part.relation !== 'claim' || part.tuple[0] !== 'execution') continue
-      for (const hash of contentResourceHashes([part.tuple[2], part.tuple[7]])) {
+      for (const hash of contentResourceHashes([part.tuple[2], part.tuple[6]])) {
         roots.add(hash)
         if (roots.size === limit) return [...roots]
       }

@@ -110,7 +110,6 @@ export interface EvidenceRecord {
   readonly outputRoot?: string
   readonly signerHex: string
   readonly height?: number
-  readonly stepIndex?: number
 }
 
 /**
