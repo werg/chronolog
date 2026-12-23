@@ -368,16 +368,33 @@ function matchesFence(proc, fence) {
 // requests on behalf of other members.
 export const HTTP_RECEIPT_FORMAT = 'chronolog-http-response/v2';
 const HTTP_RECEIPT_KEYS = ['format', 'id', 'requestDigest', 'origin', 'approval', 'via', 'fetchedAtMs', 'signer', 'logId',
-  'status', 'sha256', 'headers', 'base64', 'bodyRef', 'content', 'error'];
+  'status', 'sha256', 'headers', 'base64', 'bodyRef', 'content', 'error', 'parts'];
 // A refusal is the owner's `denied` or the gateway's `invalid` (a request it
-// would not show); fetch errors follow an approval.
+// would not show); fetch errors follow an approval, `undeliverable` a response the process could not
+// take in (its step was refused for good).
 const HTTP_REFUSALS = ['denied', 'invalid'];
-const HTTP_FETCH_ERRORS = ['blocked', 'network', 'timeout', 'redirect', 'too_large', 'rate_limited', 'uncertain'];
+const HTTP_FETCH_ERRORS = ['blocked', 'network', 'timeout', 'redirect', 'too_large', 'rate_limited', 'uncertain', 'undeliverable'];
 
 /** The lower-cased scheme and authority of an `https:` request URL, as the gateway shows it in its prompt. */
 export function httpRequestOrigin(url) {
   const m = typeof url === 'string' ? /^https:\/\/([^/?#\\]+)/u.exec(url) : null;
   return m ? 'https://' + m[1].toLowerCase() : null;
+}
+
+const HTTP_ROUTES = ['direct', 'tendriller-relay'];
+const isHeaders = headers => headers === undefined || (headers && typeof headers === 'object' && !Array.isArray(headers) &&
+  Object.values(headers).every(v => typeof v === 'string'));
+const isHttpStatus = status => Number.isSafeInteger(status) && status >= 100 && status <= 599;
+
+// What was seen of one address of a request that names several (`also`): a response, with the length of
+// its part of the body, or a fetch error. `deferred`: the answers before it filled the body, so ask again.
+function isReceiptPart(part) {
+  if (!part || typeof part !== 'object' || Array.isArray(part)) return false;
+  if (part.error === 'deferred') return Object.keys(part).length === 1;
+  if (!HTTP_ROUTES.includes(part.via)) return false;
+  if (part.error !== undefined) return HTTP_FETCH_ERRORS.includes(part.error) && Object.keys(part).length === 2;
+  return Object.keys(part).every(k => ['via', 'status', 'headers', 'length'].includes(k)) &&
+    isHttpStatus(part.status) && isHeaders(part.headers) && Number.isSafeInteger(part.length) && part.length >= 0;
 }
 
 function receiptData(input, request, tx, ctx) {
@@ -390,18 +407,18 @@ function receiptData(input, request, tx, ctx) {
         receipt.requestDigest !== sha256('chronolog/http/request/v2:' + canonicalJson(request)) ||
         receipt.origin === null || receipt.origin !== httpRequestOrigin(request.url) ||
         !Number.isSafeInteger(receipt.fetchedAtMs) || receipt.fetchedAtMs < 0) return null;
-    const observed = ['status', 'sha256', 'headers', 'base64', 'bodyRef', 'content'].filter(k => receipt[k] !== undefined);
+    const observed = ['status', 'sha256', 'headers', 'base64', 'bodyRef', 'content', 'parts'].filter(k => receipt[k] !== undefined);
     if (receipt.approval === 'denied') {
       if (!HTTP_REFUSALS.includes(receipt.error) || receipt.via !== undefined || observed.length > 0) return null;
     } else if (receipt.approval === 'once' || receipt.approval === 'origin') {
-      if (receipt.via !== 'direct' && receipt.via !== 'tendriller-relay') return null;
       if (receipt.error !== undefined) {
-        if (!HTTP_FETCH_ERRORS.includes(receipt.error) || observed.length > 0) return null;
+        if (!HTTP_ROUTES.includes(receipt.via) || !HTTP_FETCH_ERRORS.includes(receipt.error) || observed.length > 0) return null;
       } else {
-        if (!Number.isSafeInteger(receipt.status) || receipt.status < 100 || receipt.status > 599 ||
-            !/^[a-f0-9]{64}$/u.test(receipt.sha256) ||
-            (receipt.headers !== undefined && (!receipt.headers || typeof receipt.headers !== 'object' || Array.isArray(receipt.headers) ||
-              Object.values(receipt.headers).some(v => typeof v !== 'string')))) return null;
+        if (request.also !== undefined) {
+          if (!Array.isArray(receipt.parts) || receipt.parts.length !== 1 + request.also.length || !receipt.parts.every(isReceiptPart) ||
+              receipt.via !== undefined || receipt.status !== undefined || receipt.headers !== undefined) return null;
+        } else if (receipt.parts !== undefined || !HTTP_ROUTES.includes(receipt.via) || !isHttpStatus(receipt.status) || !isHeaders(receipt.headers)) return null;
+        if (!/^[a-f0-9]{64}$/u.test(receipt.sha256)) return null;
         if (receipt.bodyRef !== undefined) {
           if (receipt.base64 !== undefined || !/^cas:sha256-[0-9a-f]{64}$/u.test(receipt.bodyRef) ||
               receipt.bodyRef !== 'cas:sha256-' + (receipt.content?.hash ?? receipt.content?.id)) return null;

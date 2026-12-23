@@ -42,7 +42,7 @@ import {
 import { ChildWaitsError, posixStatImports, writePosixMode, ExtDescriptors, packageCommand, POSIX_SPAWN_LIMITS, SIGILL, SIGSEGV, SIGXCPU, WASI_PACKAGE_NAME_RE, WasiExt } from './wasi-ext.js'
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
-import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
+import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
 import { answering, GuestCallError, guestFuelLimit, GuestMemory, guestJson, guestObject, guestString, guestText, leastFuel, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
 import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
@@ -50,7 +50,7 @@ import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.js'
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFork, isDynamicMain, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFork, isDynamicMain, isProgramModule, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
@@ -611,8 +611,8 @@ const compiledSideCache = new Map<string, WebAssembly.Module>()
 const takenV3Cache = new Map<string, CompiledV3Module>()
 const takenSideCache = new Map<string, WebAssembly.Module>()
 
-function cacheSet<V>(cache: Map<string, V>, key: string, value: V): void {
-  if (cache.size >= MAX_COMPILED_CACHE && !cache.has(key)) cache.delete(cache.keys().next().value!)
+function cacheSet<V>(cache: Map<string, V>, key: string, value: V, limit = MAX_COMPILED_CACHE): void {
+  if (cache.size >= limit && !cache.has(key)) cache.delete(cache.keys().next().value!)
   cache.set(key, value)
 }
 
@@ -640,8 +640,8 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
   assertWasmCompilable(program)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
   const module = compileWasmSync(program, 'wasi-proc-v3.side')
-  if (stored?.bytes !== undefined) cacheSet(takenSideCache, stored.root!, module)
-  else cacheSet(compiledSideCache, key, module)
+  if (stored?.bytes !== undefined) cacheSet(takenSideCache, stored.root!, module, MAX_CACHED_LIBRARIES)
+  else cacheSet(compiledSideCache, key, module, MAX_CACHED_LIBRARIES)
   return module
 }
 
@@ -808,7 +808,7 @@ class RunBuilds {
   async flush(): Promise<void> {
     for (const [key, bytes] of this.#made) {
       const { hash } = await putBlobDag(this.cas, bytes, this.partition)
-      await this.builds!.built(key, casRef(hash))
+      await this.builds!.built(key, casRef(hash), WASI_PROC_V3_BUILD_FORMAT)
     }
     this.#made.clear()
   }
@@ -2075,11 +2075,10 @@ export interface ExecuteWasiProcV3Options {
    * beginning with it loaded, so the result is the one a run with it loaded up front gives.
    */
   readonly zkVerifier?: WasiProcessVerifierSource | (() => Promise<WasiProcessVerifierSource>)
-  /** Side module builds kept beyond one run, for a continuation's `dlopen` (`ProgramBuilds`). */
-  readonly builds?: ProgramBuilds
   /**
-   * One-shot builds kept beyond one run (`WasiProgramBuilds`): a program this device lowered and
-   * metered before is taken instead of doing it again. Without it, builds last only in memory.
+   * Builds kept beyond one run (`WasiProgramBuilds`): a program this device lowered and metered
+   * before, or a side module it made resumable for a process, is taken instead of building it
+   * again. Without it, builds last only in memory.
    */
   readonly programBuilds?: WasiProgramBuilds
   /**
@@ -3650,7 +3649,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       ...(options.memory !== undefined ? { memory: options.memory } : {}),
       ...(options.fetchNodes !== undefined ? { fetchNodes: options.fetchNodes } : {}),
       partition,
-      ...(options.builds !== undefined ? { builds: options.builds } : {}),
+      ...(options.programBuilds !== undefined ? { builds: options.programBuilds } : {}),
+      ...(builds !== undefined ? { pinnedBuilds: builds.pinned } : {}),
     })
     if (memoKey !== undefined && qRes.reads.pure && partition === 'public') await storePureWasiProcV3Memo(memoKey, qRes, cas, partition, writes)
     return qRes
@@ -3932,6 +3932,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           if (err instanceof MissingDependencyError) {
             lost = { hash: err.hash, times: err.hash === lost.hash ? lost.times + 1 : 1 }
             if (lost.times > MAX_LOSSES || !await loadWasiFault(cas, err, readPart, hydrated)) throw err
+            perfCount('wasi-proc-v3.fault-restart')
             await faults.after(err)
             continue
           }
