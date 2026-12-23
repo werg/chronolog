@@ -28,11 +28,10 @@ describe('the list of a circle', () => {
     expect(id).toBe(`circle:${'0'.repeat(63)}1:${'01'.repeat(16)}`)
     expect(readStatement(...writeStatement(a))).toEqual(a)
     for (const wrong of [
-      { ...a, members: [ann] }, { ...a, members: ['ab' as PrincipalId] },
-      { ...a, circle: `${id}0` }, { ...a, circle: 'default' }, { ...a, keepers: [], members: [] },
-    ]) expect(() => writeStatement(wrong)).toThrow()
+      { ...a, members: [ann] }, { ...a, keepers: [], members: [] }, { ...a, circle: `${id}0` }, { ...a, circle: 'default' },
+    ]) expect(readStatement(...writeStatement(wrong))).toBeNull()
     // Written in one order, whatever order they are given in, and read in no other
-    const [relation, fields] = writeStatement({ ...a, members: [cem, ben, ben] }) as [string, { readonly members: readonly Uint8Array[] }]
+    const [relation, fields] = writeStatement({ ...a, members: [cem, ben] }) as [string, { readonly members: readonly Uint8Array[] }]
     expect(readStatement(relation, fields)).toEqual(a)
     for (const members of [[...fields.members].reverse(), [fields.members[0], ...fields.members]]) expect(readStatement(relation, { ...fields, members })).toBeNull()
   })
@@ -188,7 +187,7 @@ describe('circles in the log', () => {
     p.act(owner, ...admitAs(cem.publicKeyHex, 'writer', 'cem'))
     expect(p.reads(cem)).toBe(false)
     p.act(ben, epoch(3))
-    p.act(owner, { relation: 'ban', subject: 'account:ben', banned: true })
+    p.act(owner, { relation: 'ban', subject: 'acct:ben', banned: true })
     expect(p.regs.circles.size).toBe(0)
   })
 

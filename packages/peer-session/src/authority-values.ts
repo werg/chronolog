@@ -92,7 +92,7 @@ const MAX_QUORUM_THRESHOLD = 64
 
 /** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
-  'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms',
+  'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms', 'circle',
   'propose', 'endorse', 'withdraw_proposal',
   'recovery_request', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'signers_ask', 'signers_say',
 ])

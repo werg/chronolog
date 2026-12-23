@@ -5419,12 +5419,12 @@ export class LogApplicationSession {
     if (this.#settledSince.count !== count) this.#settledSince = { count, atMs: now }
     if (this.#newReader) return 0
     // The others only when those before them did not
-    const turn = this.#stateSigners().indexOf(this.publicKeyHex)
+    const turn = this.#stateSigners().indexOf(this.id)
     return Math.max(0, this.#settledSince.atMs + this.#checkpointQuietMs * (1 + Math.min(Math.max(turn, 0), CHECKPOINT_TURNS - 1)) - now)
   }
 
   /** Whether `principalHex` may sign a state that others start from: `anchor` on the page, which owners and administrators have. */
-  #signsStates(principalHex: string = this.publicKeyHex): boolean {
+  #signsStates(principalHex: string = this.id): boolean {
     const at = this.session.authority?.latest()
     return at !== undefined && capable(this.#authorityGenesis, at.registers, principalHex, 'anchor', PAGE, this.#keyTime(at))
   }

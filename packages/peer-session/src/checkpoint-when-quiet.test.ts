@@ -76,7 +76,7 @@ it('a few entries are published once nothing more settles, and a new device fold
 
 it('administrators take turns: one publishes, and another when that one does not', async () => {
   const { clock, open, owner, second, settle, host, published } = await page()
-  const publish = vi.spyOn(host, 'publishCheckpoint'), [early, late] = [owner, second].sort((x, y) => x.publicKeyHex < y.publicKeyHex ? -1 : 1) as [typeof owner, typeof owner]
+  const publish = vi.spyOn(host, 'publishCheckpoint'), [early, late] = [owner, second].sort((x, y) => x.id < y.id ? -1 : 1) as [typeof owner, typeof owner]
   const a = await open(early), b = await open(late)
   await a.write('notes', 'add', 0)
   await settle(a, b)

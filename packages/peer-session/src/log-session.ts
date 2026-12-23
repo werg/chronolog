@@ -5328,12 +5328,12 @@ export class LogSession {
    */
   async wantKeys(ids: readonly PrincipalId[]): Promise<void> {
     const registers = this.#authorityView?.latest().registers
-    const wanted = this.keys.lacks(ids).filter(id => !this.#keysWanted.has(id) && registers?.devices.has(id) === true).slice(0, MAX_KEYS_ASKED)
+    const wanted = this.keys.lacks(ids).filter(id => !this.#keysWanted.has(id) && (registers?.devices.has(id) === true || registers?.revoked.has(id) === true)).slice(0, MAX_KEYS_ASKED)
     if (wanted.length === 0) return
     for (const id of wanted) this.#keysWanted.add(id)
     for (const ask of this.#keyHolders) ask(wanted)
     try {
-      if (this.host) this.takeKeys(await this.#withHostClock(() => this.host!.keys(this.logId, wanted, { reader: this.#request('pull', this.logId, { domain: AUTHORITY_DOMAIN }) })))
+      if (this.host && this.#online) this.takeKeys(await this.#withHostClock(() => this.host!.keys(this.logId, wanted, { reader: this.#request('pull', this.logId, { domain: AUTHORITY_DOMAIN }) })))
     } catch { /* A link may still bring them, and the next that needs one asks again */ }
     finally { setTimeout(() => { for (const id of wanted) this.#keysWanted.delete(id) }, KEYS_WAIT_MS) }
   }

@@ -1745,7 +1745,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
       view.ingest(facts)
       for (const [at, first, second] of [...asked, ...asked]) {
         const table = view.grants(at)
-        expect([at, table[a.publicKeyHex]?.includes('administrator') ?? false, table[b.publicKeyHex]?.includes('writer') ?? false]).toEqual([at, first, second])
+        expect([at, table[a.id]?.includes('administrator') ?? false, table[b.id]?.includes('writer') ?? false]).toEqual([at, first, second])
       }
     }
   })

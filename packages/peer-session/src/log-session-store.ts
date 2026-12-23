@@ -15,7 +15,7 @@ import { decodeKernelCbor, encodeKernelCbor, type LogEntry } from '@chronolog/ke
 import { keptEntry } from './entry-log.js'
 import { commandTopics } from './log-session-derivations.js'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import { bytesToHex, type PrincipalId } from '@chronolog/canonical'
+import { bytesToHex, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 
 const seg = (s: string): string => encodeURIComponent(s)
@@ -267,7 +267,7 @@ export class LogSessionStore {
 
   /** Where the statement a chain starts at stands. */
   #headAt(domain: string, { atMs, signer, seq }: Pick<AnchorChainHead, 'atMs' | 'signer' | 'seq'>): string {
-    return `${this.#logPrefix(domain)}t${pad(atMs)}/a/${signer.slice(0, 64)}/${pad(seq)}-`
+    return `${this.#logPrefix(domain)}t${pad(atMs)}/a/${signer}/${pad(seq)}-`
   }
 
   /** Forget the log of `domain` up to a time and a batch, but for the `heads`: a published state stands for it now. */
@@ -321,7 +321,7 @@ export class LogSessionStore {
   deleteVote(domain: string, { at, copy }: Pick<StoredLogEntry, 'at' | 'copy'>): void { this.#delAt(this.#at(domain, at, `v/${copy}`)) }
 
   putAnchor(statement: AnchorStatement): void {
-    this.#putAt(this.#at(statement.domain, statement.atMs, `a/${statement.signer.slice(0, 64)}/${pad(statement.seq)}-${bytesKey(statement.signature)}`), statement)
+    this.#putAt(this.#at(statement.domain, statement.atMs, `a/${principalOf(statement.signer)}/${pad(statement.seq)}-${bytesKey(statement.signature)}`), statement)
   }
 
   putCertificate(c: StoredCertificate): void {
