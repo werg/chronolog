@@ -94,6 +94,7 @@ export const CHANGES: { readonly [R in AuthorityRelation]: ChangeRow } = {
   member_wrap_key: { atOnce: 'it decides who can open an entry, not what it does' },
   group_epoch: { atOnce: 'an entry counts whatever epoch it is sealed under' },
   group_pseudonyms: { atOnce: 'it decides how authors are shown' },
+  circle: { atOnce: 'it decides who can open a cell, and gives no say' },
 }
 
 /** The capabilities with which somebody can change the rules, or sign for what is final. */

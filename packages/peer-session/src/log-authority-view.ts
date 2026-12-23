@@ -8,6 +8,7 @@ import type { ReferenceResult } from '@chronolog/datalog'
 import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/kernel'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
+import type { Circles } from './circles.js'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
 import { domainFactKey,
   AuthorityRegisters,
@@ -403,27 +404,32 @@ export class LogAuthorityView {
     return out
   }
 
-  /** By evaluation, and the declared names it was made with: declaring one may leave the evaluation as it was. */
-  readonly #grants = new WeakMap<ReferenceResult, { readonly declared: string; readonly table: Readonly<Record<string, readonly string[]>> }>()
+  /** By evaluation, with the declared names and the circles it was made with: these may change and leave the evaluation as it was. */
+  readonly #grants = new WeakMap<ReferenceResult, { readonly declared: string; readonly circles: Circles; readonly table: Readonly<Record<string, readonly string[]>> }>()
 
   /**
    * Each member's program words at `cutTimeMs` (`LOG_CAPABILITIES`): its capabilities on the page
-   * as actions, the words they grant (`logCapabilitiesOf`), and `agent` for an agent account's devices.
+   * as actions, the words they grant (`logCapabilitiesOf`), `agent` for an agent account's devices, and
+   * each circle it is in by its id.
    */
   grants(cutTimeMs: number): Readonly<Record<string, readonly string[]>> {
     const at = this.atTime(cutTimeMs)
     const declared = this.declaredCapabilities(cutTimeMs).join()
     const known = this.#grants.get(at.evaluation)
-    if (known?.declared === declared) return known.table
+    const { circles } = at.registers
+    if (known?.declared === declared && known.circles === circles) return known.table
+    const circlesOf = new Map<string, string[]>()
+    for (const [id, circle] of circles) for (const member of circle.keys()) circlesOf.set(member, [...(circlesOf.get(member) ?? []), id])
     const table: Record<string, string[]> = {}
     const principals = authorityPrincipals(at.registers)
     for (const p of [...principals].sort()) {
       const subject = deviceSubjectOf(p)
       const caps = wordsOf(capsOf(at.state, subject, PAGE, at.timeMs), at.state.accountOf(subject), at.registers.capabilities)
+      if (caps.includes('read')) caps.push(...(circlesOf.get(subject.slice(4)) ?? []))
       if (caps.length > 0) table[p] = caps
     }
     Object.freeze(table)
-    this.#grants.set(at.evaluation, { declared, table })
+    this.#grants.set(at.evaluation, { declared, circles, table })
     return table
   }
 

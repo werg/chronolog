@@ -55,7 +55,7 @@ import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/
 import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
-import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, deviceSubjectOf, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
+import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, deviceSubjectOf, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
 import { LogSessionStore } from './log-session-store.js'
@@ -4361,13 +4361,14 @@ export class LogSession {
     return this.#withHostClock(() => this.host!.watchSignals!(this.#request('signal_poll', this.logId, { ring: params.ring ?? null, after: params.after ?? 0 }), onSignals, signal))
   }
 
-  /** Fetch and open this device's lockbox for each key group's current epoch it lacks; returns how many opened. */
+  /** Fetch and open this device's lockbox for the current epoch it lacks of each key group it may read; returns how many opened. */
   async fetchGroupKeys(): Promise<number> {
     const at = this.#authorityView?.latest()
     if (at === undefined || !this.host) return 0
     let opened = 0
+    const rules = authorityGenesisOf(await this.#logGenesis())
     for (const [group, g] of at.registers.groups) {
-      if (this.getGroupKey(group, g.currentEpoch)?.epoch === g.currentEpoch) continue
+      if (this.getGroupKey(group, g.currentEpoch)?.epoch === g.currentEpoch || !groupAdmits(rules, at.registers, group, this.identity.publicKeyHex, Math.max(this.nowMs(), at.timeMs + 1))) continue
       if ((await this.#obtainGroupKey(group, g.currentEpoch)) !== null) opened += 1
     }
     return opened
@@ -4376,9 +4377,10 @@ export class LogSession {
   /**
    * Take the group keys sealed to another principal whose private keys this device holds (a
    * passkey keyring): open each of that principal's lockboxes, keep only keys the log names for
-   * their epoch, and store copies sealed to this device. Returns how many epoch keys it gained.
+   * their epoch, and store copies sealed to this device. Of its own (the default): every key it
+   * has a box for. Returns how many epoch keys it gained.
    */
-  async adoptGroupKeys(from: LogPrincipalIdentity): Promise<number> {
+  async adoptGroupKeys(from: LogPrincipalIdentity = this.identity): Promise<number> {
     const at = this.#authorityView?.latest()
     if (at === undefined || !this.host) return 0
     let gained = 0
@@ -4399,15 +4401,16 @@ export class LogSession {
         }
         if ((await this.#onLogGroupEpoch(group, epoch)).keyCommitment !== epochKeyCommitment(epochKey)) continue
         this.setGroupKey(group, epoch, epochKey)
+        gained += 1
+        if (from.publicKeyHex === this.identity.publicKeyHex) continue
         mine.push(await sealGroupLockbox({
           logId: this.logId, group, epoch, epochKey,
           recipientPublicKeyHex: this.identity.publicKeyHex, recipientWrapPublicKey: this.identity.wrapPublicKey,
         }))
-        gained += 1
       }
     }
     // Copies for this device, so it reopens them from the host like any member (best effort: the keys are held)
-    await this.storeLockboxes(mine).catch(() => {})
+    if (mine.length > 0) await this.storeLockboxes(mine).catch(() => {})
     return gained
   }
 

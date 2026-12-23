@@ -97,6 +97,8 @@ import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY,
 import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { isListed, listedKeys, memberFacts, nextMembers, personOf, type MemberRegisters, type Members } from './authority-members.js'
 import { applySigners, ordersAfter, seedSigners, type GenesisSigners, type SignersAssertion } from './authority-signers.js'
+import { isCircle } from '@chronolog/protocol'
+import { changeCircle, circleOfTuple, circleTuple, settleCircles, type CircleAssertion, type Circles } from './circles.js'
 import { firstCohorts, isSeatGroup, liveDevices, numberCohorts, settleSeats, type AudienceQuestion, type AudienceRegister, type CohortRegister, type SeatDigests, type SeatRegister } from './authority-seats.js'
 import { keysChanged, LayeredMap, LayeredSet, layersNow, sameLayers } from './layered-map.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
@@ -179,8 +181,7 @@ function sameInitialState(a: unknown, b: unknown): boolean {
  */
 export function bindingProgramHash(b: Pick<BindRegister, 'module' | 'exportName' | 'imports' | 'builtins' | 'config' | 'interpreterRef' | 'migrations'>): string {
   const sorted = (r: Readonly<Record<string, string>>): [string, string][] => Object.entries(r).sort(([a], [b2]) => (a < b2 ? -1 : a > b2 ? 1 : 0))
-  const config = b.config ?? null
-  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v2', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, ...(config === null ? [] : [config]), ...(b.migrations?.length ? ['migrations', b.migrations] : [])])))
+  return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/bind/v3', b.module, b.exportName, sorted(b.imports), sorted(b.builtins), b.interpreterRef, b.config ?? null, b.migrations ?? []])))
 }
 
 /** Largest binding `config`, in canonical JSON bytes. */
@@ -842,6 +843,7 @@ export type AuthorityAssertion =
       readonly keyCommitment: string
       readonly pseudonyms: readonly string[]
     }
+  | CircleAssertion
   /**
    * List more pseudonyms for a started epoch (needs `courier` on `keys:<group>`), for members added mid-epoch. The
    * service sees which admission they arrive with; hand out spares listed at the epoch's start instead
@@ -1226,7 +1228,7 @@ const MAX_PROPOSAL_TTL_MS = 30 * 24 * 60 * 60 * 1000
 
 /** Assertions a device makes for itself, or that carry what a proposal cannot (lockboxes): never proposed. */
 const NOT_PROPOSABLE: ReadonlySet<string> = new Set([
-  'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms',
+  'join', 'open_join', 'redeem', 'wrap_key', 'group_epoch', 'group_pseudonyms', 'circle',
   'propose', 'endorse', 'withdraw_proposal',
   'recovery_request', 'recovery_share', 'recover', 'display_name', 'seat_secret', 'refresh', 'signers_ask', 'signers_say',
 ])
@@ -1590,6 +1592,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
       return { kind: 'assertion', relation: 'redeem', tuple: [a.inviteId, a.signatureHex] }
     case 'group_epoch':
       return { kind: 'assertion', relation: 'group_epoch', tuple: [a.group, a.epoch, a.keyCommitment, a.pseudonyms.join(',')] }
+    case 'circle':
+      return { kind: 'assertion', relation: 'circle', tuple: circleTuple(a) }
     case 'group_pseudonyms':
       return { kind: 'assertion', relation: 'group_pseudonyms', tuple: [a.group, a.epoch, a.pseudonyms.join(',')] }
     case 'import':
@@ -1905,6 +1909,8 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'group_epoch':
       if (t.length !== 4 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2]) || typeof t[3] !== 'string') return null
       return { relation: 'group_epoch', group: t[0], epoch: t[1], keyCommitment: t[2], pseudonyms: splitPseudonyms(t[3]) }
+    case 'circle':
+      return circleOfTuple(t)
     case 'group_pseudonyms':
       if (t.length !== 3 || !isStr(t[0]) || !isInt(t[1]) || !isStr(t[2])) return null
       return { relation: 'group_pseudonyms', group: t[0], epoch: t[1], pseudonyms: splitPseudonyms(t[2]) }
@@ -2676,6 +2682,8 @@ export interface AuthorityRegistersRecord {
   readonly approvalScope: ApprovalScope
   readonly joinRequests: ReadonlyMap<string, JoinRequest>
   readonly staleGroups: ReadonlySet<string>
+  /** Who is in each circle (`circle`). */
+  readonly circles: Circles
   readonly branchPolicies: ReadonlyMap<string, BranchPolicy>
   /** The organization groups each account is in, as the latest join attestation of one of its devices named them. */
   readonly joinGroups: ReadonlyMap<string, readonly string[]>
@@ -2958,6 +2966,7 @@ function buildAuthorityState(
     inDirect: cohort => facts().inDirect(cohort),
     domainOfTopic,
     isCut: target => regs.cuts.has(target),
+    circleOf: circle => { const of = regs.circles.get(circle); return of && [...of.keys()].map(id => `pid:${id}`) },
     roleCaps: role => regs.roleDefs.get(role)?.caps,
     isPrivateDomain: domain => (domainPrivacyAt(regs, domain, regs.timeMs)?.content ?? 'public') !== 'public',
     grantsOf: (subject, target) => facts().grantsOf(subject, target),
@@ -3358,6 +3367,8 @@ export class AuthorityRegisters {
    * removed, or read on the group narrowed) until a new epoch starts: an entitled member rotates them.
    */
   readonly staleGroups: Set<string>
+  /** Who is in each circle. Never changed in place. */
+  circles: Circles = new Map()
   /** The organization groups each account is in, as the latest join attestation of one of its devices named them. */
   readonly joinGroups: Map<string, readonly string[]>
   readonly removedPeople: Map<string, number>
@@ -3498,6 +3509,7 @@ export class AuthorityRegisters {
     this.joinRequests = cloneMap(src.joinRequests)
     this.branchPolicies = cloneMap(src.branchPolicies)
     this.staleGroups = cloneSet(src.staleGroups)
+    this.circles = src.circles
     this.joinGroups = cloneMap(src.joinGroups)
     this.removedPeople = cloneMap(src.removedPeople)
     this.seats = cloneMap(src.seats)
@@ -3620,6 +3632,7 @@ export class AuthorityRegisters {
       approvalScope: this.approvalScope,
       joinRequests: this.joinRequests,
       staleGroups: this.staleGroups,
+      circles: this.circles,
       branchPolicies: this.branchPolicies,
       joinGroups: this.joinGroups,
       removedPeople: this.removedPeople,
@@ -3683,6 +3696,7 @@ export class AuthorityRegisters {
     for (const [k, v] of record.joinRequests) r.joinRequests.set(k, v)
     for (const [k, v] of record.branchPolicies) r.branchPolicies.set(k, v)
     for (const v of record.staleGroups) r.staleGroups.add(v)
+    r.circles = record.circles
     for (const [k, v] of record.joinGroups) r.joinGroups.set(k, v)
     for (const [k, v] of record.removedPeople) r.removedPeople.set(k, v)
     for (const [k, v] of record.seats) r.seats.set(k, v)
@@ -4998,9 +5012,11 @@ export function applyAuthorityFact(
           const head = regs.groups.get(a.group)
           const healing = (next.staleGroups.has(a.group) || (head !== undefined && !rotated.has(a.group) && epochReaderExpired(() => before, regs, a.group, head.currentEpoch, at))) &&
             holds('write', target)
-          if (!holds('courier', target) && !healing) return reject('AUTHORITY_UNAUTHORIZED', `starting an epoch of ${a.group} needs courier on ${target} (or write, for a stale group)`)
+          // Whoever starts a circle starts its first epoch with it, and whoever just left it starts none
+          const listed = isCircle(a.group) ? next.circles.get(a.group)?.has(me.slice(4)) === true : undefined
+          if (listed === false || (listed === undefined && !holds('courier', target) && !healing)) return reject('AUTHORITY_UNAUTHORIZED', `starting an epoch of ${a.group} needs courier on ${target} (or write, for a stale group)`)
           // Whoever starts an epoch knows its key: only a holder of the group's keys
-          if (!canOn(state, me, 'read', target, at)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
+          if (listed === undefined && !canOn(state, me, 'read', target, at)) return reject('AUTHORITY_UNAUTHORIZED', `group ${a.group} is not this device's to key`)
           if (!validPseudonyms(a.pseudonyms)) return reject('AUTHORITY_MALFORMED', 'pseudonyms must be sorted distinct sha256 hex')
           rotated.add(a.group)
           const g = next.groups.get(a.group)
@@ -5025,6 +5041,14 @@ export function applyAuthorityFact(
             g.commitments.set(a.epoch, a.keyCommitment)
             g.pseudonyms.set(a.epoch, new Set(a.pseudonyms))
           }
+          break
+        }
+        case 'circle': {
+          const person = (hex: string | undefined): string | undefined => hex === undefined ? undefined : approvedAccount(next, hex) ?? next.keyringOwners.get(hex)?.accountId
+          const mine = person(author)
+          const circles = changeCircle(next.circles, me.slice(4), a, id => mine !== undefined && person(next.devices.get(`pid:${id}`)) === mine)
+          if ('reason' in circles) return reject(circles.code, circles.reason)
+          next.circles = circles
           break
         }
         case 'group_pseudonyms': {
@@ -5991,13 +6015,14 @@ export function applyAuthorityFact(
   // membership whose `until` passed since then narrowed read as a revocation does, and the first
   // fact past it marks the group, the same on every replica
   const beforeAt = Math.min(regs.timeMs, at)
-  const checkNarrowingGroups = next.groups.size > 0 && (narrowed || ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(endsOf(regs), beforeAt, at))
+  const mayNarrow = narrowed || ruled.some(a => NARROWING.has(a.relation)) || expiryPassed(endsOf(regs), beforeAt, at)
+  const checkNarrowingGroups = next.groups.size > 0 && mayNarrow
   let priorGroupReaders: Map<string, string[]> | undefined
   if (checkNarrowingGroups && fold !== undefined) {
     priorGroupReaders = new Map()
     const principals = authorityPrincipals(regs)
     for (const group of next.groups.keys()) {
-      if (rotated.has(group) || next.staleGroups.has(group)) continue
+      if (rotated.has(group) || next.staleGroups.has(group) || isCircle(group)) continue
       const target = `keys:${group}`
       const readers: string[] = []
       for (const hex of principals) {
@@ -6025,6 +6050,14 @@ export function applyAuthorityFact(
   const refuseAfter = (code: AuthorityRejection, reason: string): AuthorityRejected => {
     rollback?.()
     return reject(code, reason)
+  }
+  // Who reads the page no longer is in no circle either. Each circle that lost or gained somebody needs a new key
+  if (next.circles !== regs.circles || (next.circles.size > 0 && mayNarrow)) {
+    const settled = settleCircles(regs.circles, next.circles, id => next.devices.has(`pid:${id}`) && canOn(after, `pid:${id}`, 'read', PAGE, at))
+    if (settled.stranger !== undefined) return refuseAfter('AUTHORITY_UNAUTHORIZED', `${settled.stranger.slice(0, 16)} does not read this page, so it is in no circle`)
+    next.circles = settled.circles
+    // (a key its maker may not hold any more is no new one)
+    for (const id of settled.changed) if (next.groups.has(id) && (!rotated.has(id) || next.circles.get(id)?.has(deviceSubjectOf(author).slice(4)) !== true)) next.staleGroups.add(id)
   }
   // The non-bricking probe: a fact that leaves no one governing for good is refused (unless the
   // authority is sealed: then nothing changes it anyway)
@@ -6091,7 +6124,7 @@ export function applyAuthorityFact(
       }
     } else {
       for (const group of next.groups.keys()) {
-        if (rotated.has(group) || next.staleGroups.has(group)) continue
+        if (rotated.has(group) || next.staleGroups.has(group) || isCircle(group)) continue
         const target = `keys:${group}`
         for (const hex of authorityPrincipals(regs)) {
           const subject = deviceSubjectOf(hex)

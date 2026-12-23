@@ -14,7 +14,7 @@ import {
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
 import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
+import { isCircle, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
   applicationEffectId,
   commandRequestKey,
@@ -657,12 +657,12 @@ ${VIEW_PRELUDE}
 
 /**
  * Whether `actor` holds `capability` on the log: what `ctx.can` and SQL `chronolog_can()` answer. A
- * name that is neither a standard word (`LOG_PROGRAM_CAPABILITY_NAMES`) nor one the log declares is a
+ * name that is neither a standard word (`LOG_PROGRAM_CAPABILITY_NAMES`), nor one the log declares, nor a circle's is a
  * program error, not a no.
  */
 function programCan(input: ReducerInvocationInput, capability: string, actor: string): boolean {
   const { authorityGrants: grants, declaredCapabilities: declared = [] } = input
-  if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability) && !declared.includes(capability)) {
+  if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability) && !declared.includes(capability) && !isCircle(capability)) {
     throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a program capability on this log (one of ${[...LOG_PROGRAM_CAPABILITY_NAMES, ...declared].join(', ')})`)
   }
   return grants !== undefined && Object.hasOwn(grants, actor) && grants[actor]!.includes(capability)

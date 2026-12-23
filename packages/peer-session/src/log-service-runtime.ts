@@ -31,6 +31,7 @@ import { can as canOn, PAGE } from '@chronolog/authority'
 import { declaredContent } from './log-programs.js'
 import { GENESIS_POSITION } from './domain-records.js'
 import { domainFinalityAt, registryAt } from './datalog-authority.js'
+import { inCircle } from './circles.js'
 import { isSeatGroup } from './authority-seats.js'
 import { seatBoxProblem, seatNames } from './seat-secrets.js'
 import { laneSegments, SessionLanes, type LaneSegment } from './log-session-lane.js'
@@ -47,7 +48,7 @@ import {
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, targetMatchesLog, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { MAX_LOCKBOX_PRESENCE, lockboxRecipientDigest, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, MAX_FORK_RETAINED_ROOTS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice } from './log-session-wire-limits.js'
-import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
+import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta } from './log-session-storage.js'
 import {
   LogSignalAuthorUnknownError, atReceiverClock, checkPresenceChain, decodePresenceTick, isPresenceTick, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame,
@@ -1040,6 +1041,8 @@ export class LogService {
         const reason = seatBoxProblem(registers, senderHex, lb)
         if (reason !== null) return { ok: false, reason }
       } else {
+        // Slots are filled once: nobody else takes them from a circle
+        if (isCircle(lb.group) && !inCircle(registers, lb.group, senderHex)) return { ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' }
         const commitment = registers.groups.get(lb.group)?.commitments.get(lb.epoch)
         if (commitment === undefined) return { ok: false, reason: `LOCKBOX_EPOCH_UNKNOWN:${lb.group}@${lb.epoch}` }
         if (commitment !== lb.keyCommitment) return { ok: false, reason: `LOCKBOX_COMMITMENT_MISMATCH:${lb.group}@${lb.epoch}` }
@@ -1156,7 +1159,7 @@ export class LogService {
           return { ok: false, reason: 'LOCKBOX_RECIPIENT_INVALID' }
         }
         // A person's secrets go to their own devices, whatever they may do on the page (`seatBoxProblem`)
-        if (!canDistribute && lb.recipientHex !== checked.signerHex && !isSeatGroup(lb.group)) {
+        if (!canDistribute && lb.recipientHex !== checked.signerHex && !isSeatGroup(lb.group) && !isCircle(lb.group)) {
           return { ok: false, reason: 'LOCKBOX_UNAUTHORIZED_RECIPIENT' }
         }
       }
@@ -1222,7 +1225,7 @@ export class LogService {
 
   /**
    * Which recipients already hold a lockbox for each group epoch asked about: what a device that
-   * delivers keys (`admit`, `deliver_keys`) checks before sealing, in one request for up to
+   * delivers keys (`admit`, `deliver_keys`; for a circle, a member) checks before sealing, in one request for up to
    * `MAX_LOCKBOX_PRESENCE` recipients (named by `lockboxRecipientDigest`, not by their keys).
    * Returns, for each epoch asked about, the digests that hold one.
    */
@@ -1234,15 +1237,14 @@ export class LogService {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'lockbox_presence', null)
       if (!checked.ok) throw new Error(checked.reason)
-      if (!['admit', 'courier'].some(a => this.#allows(log, checked.signerHex, a, logId))) {
-        throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only a device that delivers keys')
-      }
+      const courier = ['admit', 'courier'].some(a => this.#allows(log, checked.signerHex, a, logId))
       const epochs: readonly unknown[] = Array.isArray(request.body?.epochs) ? request.body.epochs : []
       const asked = epochs.map(e => {
         const { group, epoch, recipients } = (e ?? {}) as { group?: unknown; epoch?: unknown; recipients?: unknown }
         if (typeof group !== 'string' || typeof epoch !== 'number' || !Number.isSafeInteger(epoch) || !Array.isArray(recipients)) {
           throw new Error('LOCKBOX_PRESENCE_INVALID')
         }
+        if (!(isCircle(group) ? inCircle(log.authority, group, checked.signerHex) : courier)) throw new Error('LOCKBOX_FETCH_UNAUTHORIZED: only a device that delivers keys')
         return { group, epoch, recipients: recipients as readonly unknown[] }
       })
       if (asked.reduce((n, e) => n + e.recipients.length, 0) > MAX_LOCKBOX_PRESENCE) {

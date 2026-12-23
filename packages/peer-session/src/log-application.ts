@@ -29,8 +29,8 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn, principalIdHexSync } from '@chronolog/canonical'
-import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn, principalIdHexSync, principalIdOfKeyHex } from '@chronolog/canonical'
+import { canonicalJson, importSigningPrivateKey, isCircle, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
 import { grantsHeld } from './grants-held.js'
@@ -41,8 +41,10 @@ import type { DerivationAttestation } from '@chronolog/materializer/derivation-t
 import type { ContentProgress } from './log-content-progress.js'
 import { ContentBrokenError, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
-import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, oldestFirst, type GroupEpochRegister, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister, quorumApproves, approvalByProposal, cameInThrough, capable, type ApprovalByProposal, type KeyringOwner, type RemovedKeyring, type ReturnRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
+import { circleId, inCircle, isSealedCell, type LogCircle, type SealedCell } from './circles.js'
+import { openCell, sealCell } from './sealed-cell.js'
 import { requestIdOf } from './log-session-derivations.js'
 import { ANYONE, PAGE, type RoleDefinition } from '@chronolog/authority'
 import { createSessionEffects, type LogSessionEffects } from './effect-release.js'
@@ -97,6 +99,9 @@ import { forkStateDigest } from './log-session-branches.js'
 import type { AuthorityAt } from './log-authority-view.js'
 import { DEFAULT_REBASE_ON, OwnWrites, type LogRefusal, type OwnWriteRecord, type OwnWriteState } from './log-own-writes.js'
 import { encodeLogWire, decodeLogWire } from './log-wire.js'
+
+/** What `LogApplicationSession.openSealed` found. */
+export type OpenedCell = { readonly ok: true; readonly value: JsonValue } | { readonly ok: false; readonly reason: 'no-key' | 'damaged' }
 
 export interface LogMember {
   readonly principalHex: string
@@ -2726,9 +2731,9 @@ export class LogApplicationSession {
     return grantsHeld(this.session.authority?.grants(Number.MAX_SAFE_INTEGER), principalHex)
   }
 
-  /** Whether `principalHex` holds `capability`, a name from the log's vocabulary (`LOG_CAPABILITIES`) or one the log declares. */
+  /** Whether `principalHex` holds `capability`, a name from the log's vocabulary (`LOG_CAPABILITIES`) or one the log declares, or is in the circle of that id. */
   can(capability: string, principalHex: string = this.publicKeyHex): boolean {
-    if (!LOG_CAPABILITIES.has(capability) && !this.session.authority?.latest().registers.capabilities.has(capability)) throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a log capability (one of ${[...LOG_CAPABILITIES].join(', ')})`)
+    if (!LOG_CAPABILITIES.has(capability) && !isCircle(capability) && !this.session.authority?.latest().registers.capabilities.has(capability)) throw new Error(`capability:unknown: ${JSON.stringify(capability)} is not a log capability (one of ${[...LOG_CAPABILITIES].join(', ')})`)
     return this.#grants(principalHex).includes(capability)
   }
 
@@ -2811,7 +2816,7 @@ export class LogApplicationSession {
         ...(at.registers.keyringOwners.has(principalHex) ? { keyringOwner: at.registers.keyringOwners.get(principalHex)! } : {}),
         ...(at.registers.settledJoins.get(principalHex) === false ? { attested: true as const } : {}),
         ...(at.registers.returned.has(principalHex) ? { returned: at.registers.returned.get(principalHex)! } : {}),
-        capabilities,
+        capabilities: capabilities.filter(c => !isCircle(c)),
         wrapKey: at.registers.wrapKeys.has(principalHex),
         ...(displayName !== undefined ? { displayName } : {}),
       })
@@ -2914,6 +2919,89 @@ export class LogApplicationSession {
     await this.#deliverKeys()
   }
 
+  // --- circles ---
+
+  /** The page's circles and who is in each. Everybody on the page sees that much, and nobody outside a circle what it is for. */
+  circles(): readonly LogCircle[] {
+    const regs = this.session.authority?.latest().registers
+    if (regs === undefined) return []
+    const key = (id: string): string => regs.devices.get(`pid:${id}`)!
+    return [...regs.circles].map(([id, circle]) => ({
+      id, keepers: [...circle].flatMap(([m, keeps]) => (keeps ? [key(m)] : [])), members: [...circle].flatMap(([m, keeps]) => (keeps ? [] : [key(m)])),
+    }))
+  }
+
+  /**
+   * Start a circle: this device and those named share a key that nobody else on the page has, whoever
+   * governs it included. Returns its id, for `sealFor`. Name a person's every device: members are devices.
+   */
+  async startCircle(others: { readonly keepers?: readonly string[]; readonly members?: readonly string[] } = {}): Promise<string> {
+    const id = circleId(principalIdOfKeyHex(this.publicKeyHex), bytesToHex(crypto.getRandomValues(new Uint8Array(16))))
+    await this.changeCircle(id, { ...others, keepers: [this.publicKeyHex, ...(others.keepers ?? [])] })
+    return id
+  }
+
+  /**
+   * Change who is in a circle: a keeper anybody, a member itself and its own person's other devices. All
+   * who stay get a new key with it, so whoever leaves reads nothing sealed later, and whoever comes
+   * nothing sealed before. A device that leaves cannot make that key: one of the others does when it next syncs.
+   */
+  async changeCircle(id: string, change: { readonly keepers?: readonly string[]; readonly members?: readonly string[]; readonly gone?: readonly string[] }): Promise<void> {
+    const at = this.session.authority?.latest()
+    if (at === undefined) throw new Error('SESSION_NOT_SYNCED')
+    const { keepers = [], members = [], gone = [] } = change
+    const list = (keys: readonly string[]): string[] => [...new Set(keys.map(principalIdOfKeyHex))].sort()
+    const assertion: AuthorityAssertion = { relation: 'circle', circle: id, keepers: list(keepers), members: list(members), gone: list(gone) }
+    const circle = at.registers.circles.get(id), was = (key: string): boolean => circle?.has(principalIdOfKeyHex(key)) === true
+    const moves = [...keepers, ...members].some(key => !was(key)) || gone.some(was)
+    if (!moves || gone.includes(this.publicKeyHex)) await this.#authority([assertion])
+    else await this.#startEpochs([id], new Set(gone), [assertion], new Set([...keepers, ...members]))
+  }
+
+  /** Hand every earlier key of a circle that this device holds to `principalHex`, a member: it then reads what was sealed before it came. */
+  async shareCircleHistory(id: string, principalHex: string): Promise<void> {
+    const at = this.session.authority?.latest()
+    if (at === undefined || !isCircle(id) || !this.holdsGroup(id) || !this.holdsGroup(id, principalHex)) throw Object.assign(new Error(`CIRCLE_NOT_IN:${id}`), { code: 'CIRCLE_NOT_IN' })
+    const wrapKey = at.registers.wrapKeys.get(principalHex)
+    if (wrapKey === undefined) throw Object.assign(new Error('WRAP_KEY_MISSING'), { code: 'WRAP_KEY_MISSING' })
+    const lockboxes: GroupLockbox[] = []
+    for (let epoch = 1; epoch <= at.registers.groups.get(id)!.currentEpoch; epoch++) {
+      const held = this.session.getGroupKey(id, epoch)
+      if (held?.epoch === epoch) lockboxes.push(await sealGroupLockbox({ logId: this.logId, group: id, epoch, epochKey: held.key, recipientPublicKeyHex: principalHex, recipientWrapPublicKey: hexToBytes(wrapKey) }))
+    }
+    await this.session.storeLockboxes(lockboxes)
+    this.#mesh?.pushLockboxes(lockboxes)
+  }
+
+  /**
+   * Seal `value` so that only the circle's members read it, for the one `place` where it will stand (the topic, row and
+   * column, say): `openSealed` needs the same. While the circle is due a new key and this device cannot make it, it throws `CIRCLE_KEY_DUE`.
+   */
+  async sealFor(circle: string, value: JsonValue, place: readonly string[]): Promise<SealedCell> {
+    const due = (): boolean => { const at = this.session.authority?.latest(); return at !== undefined && (at.registers.staleGroups.has(circle) || this.#epochExpired(circle, at)) }
+    if (!isCircle(circle) || !this.holdsGroup(circle)) throw Object.assign(new Error(`CIRCLE_NOT_IN:${circle}`), { code: 'CIRCLE_NOT_IN' })
+    if (due() && this.session.online) await this.#rotateStale().catch(() => false)
+    const held = this.session.getGroupKey(circle)
+    if (due() || held === null || held.epoch !== this.session.authority?.latest().registers.groups.get(circle)?.currentEpoch) throw Object.assign(new Error(`CIRCLE_KEY_DUE:${circle}`), { code: 'CIRCLE_KEY_DUE' })
+    return sealCell(circle, held, value, place)
+  }
+
+  /** The look for keys shared with this device (`shareCircleHistory`), until boxes come in or it syncs on request. */
+  #sharedKeys: Promise<number> | null = null
+
+  /** What is in a sealed cell, or why this device cannot tell: it has no key for it (`no-key`), or it is no cell sealed for this `place` (`damaged`). */
+  async openSealed(cell: unknown, place: readonly string[]): Promise<OpenedCell> {
+    if (!isSealedCell(cell)) return { ok: false, reason: 'damaged' }
+    let held = this.session.getGroupKey(cell.circle, cell.epoch)
+    // An earlier key somebody shared since: asked for once until there are new boxes, however many cells lack it
+    if (held?.epoch !== cell.epoch && this.holdsGroup(cell.circle) && this.session.online) {
+      await (this.#sharedKeys ??= this.session.adoptGroupKeys().catch(() => 0))
+      held = this.session.getGroupKey(cell.circle, cell.epoch)
+    }
+    if (held?.epoch !== cell.epoch) return { ok: false, reason: 'no-key' }
+    try { return { ok: true, value: await openCell(cell, held.key, place) } } catch { return { ok: false, reason: 'damaged' } }
+  }
+
   // --- key groups ---
 
   /** Whether `principalHex` (this device by default) is a member entitled to `group`'s keys. */
@@ -2945,7 +3033,7 @@ export class LogApplicationSession {
   }
 
   /** Members entitled to `group`'s keys who published a wrap key, other than this device. */
-  #recipients(group: string, except: ReadonlySet<string> = NO_ONE, explicitRecipient: string | null = null): LogMember[] {
+  #recipients(group: string, except: ReadonlySet<string> = NO_ONE, explicitRecipient: string | null = null, added: ReadonlySet<string> = NO_ONE): LogMember[] {
     const authority = this.session.authority
     if (!authority) return []
     const latest = authority.latest()
@@ -2954,7 +3042,9 @@ export class LogApplicationSession {
     // device that keyed it rotates the group (`#keysToProvisional`)
     return this.members().filter(m => {
       if (m.principalHex === this.publicKeyHex || except.has(m.principalHex) || !m.wrapKey ||
-          !m.capabilities.includes('read') || !this.holdsGroup(group,m.principalHex)) return false
+          !m.capabilities.includes('read')) return false
+      if (added.has(m.principalHex)) return true
+      if (!this.holdsGroup(group, m.principalHex)) return false
       // An administrator explicitly admitting or enrolling/repairing a keyring chooses that recipient directly.
       if (explicitRecipient !== null && m.principalHex === explicitRecipient) return true
       return groupAdmits(this.#authorityGenesis, latest.registers, group, m.principalHex, this.#keyTime(latest))
@@ -3055,8 +3145,8 @@ export class LogApplicationSession {
     if (at === undefined) return false
     const keyer = this.can('admit') || this.can('deliver_keys')
     // A writer may rekey stale or expired groups only (the log lets it heal a group a removed or
-    // expired device reads)
-    if (!keyer && !this.can('write')) return false
+    // expired device reads), and any member those of its circles
+    const may = (group: string): boolean => keyer || isCircle(group) || this.can('write')
     const groups = new Set<string>(at.registers.staleGroups)
     for (const group of at.registers.groups.keys()) if (this.#epochExpired(group, at)) groups.add(group)
     if (keyer) {
@@ -3064,7 +3154,7 @@ export class LogApplicationSession {
         if (domainLabel(d) !== 'public' && !at.registers.groups.has(domainLabel(d))) groups.add(domainLabel(d))
       }
     }
-    const targets = [...groups].filter(group => this.holdsGroup(group) &&
+    const targets = [...groups].filter(group => may(group) && this.holdsGroup(group) &&
       (!at.registers.groups.has(group) || this.session.getGroupKey(group, at.registers.groups.get(group)!.currentEpoch) !== null))
     if (targets.length === 0) return false
     await this.#startEpochs(targets)
@@ -3072,7 +3162,7 @@ export class LogApplicationSession {
   }
 
   /** One authority fact starting the next epoch of `groups`, sealed to their entitled members. */
-  async #startEpochs(groups: readonly string[], removed: ReadonlySet<string> = NO_ONE, before: AuthorityAssertion[] = []): Promise<void> {
+  async #startEpochs(groups: readonly string[], removed: ReadonlySet<string> = NO_ONE, before: AuthorityAssertion[] = [], added: ReadonlySet<string> = NO_ONE): Promise<void> {
     const at = this.session.authority!.latest()
     const assertions: AuthorityAssertion[] = [...before]
     const lockboxes: GroupLockbox[] = []
@@ -3081,7 +3171,7 @@ export class LogApplicationSession {
       const g = at.registers.groups.get(group)
       const epoch = g === undefined ? 1 : g.currentEpoch + 1
       const key = generateEpochKey()
-      const recipients = this.#recipients(group, removed)
+      const recipients = this.#recipients(group, removed, null, added)
       const hidden = g !== undefined && (g.pseudonyms.get(g.currentEpoch)?.size ?? 0) > 0
       // A pseudonym is a right to write without a name: only writers get one (a reader holding one
       // could write unseen), this device included when it may write
@@ -4085,7 +4175,7 @@ export class LogApplicationSession {
     if (at === undefined) throw new Error('SESSION_NOT_SYNCED')
     // Rotate, in the same fact, every group whose key this device holds and may start; a group it
     // cannot key stays marked stale until an entitled admitter rotates it
-    const groups = [...at.registers.groups].filter(([group, g]) => capable(this.#authorityGenesis, at.registers, this.publicKeyHex, 'courier', `keys:${group}`, this.#keyTime(at)) && this.holdsGroup(group) && this.session.getGroupKey(group, g.currentEpoch) !== null).map(([group]) => group)
+    const groups = [...at.registers.groups].filter(([group, g]) => (!isCircle(group) || [...keys].some(key => inCircle(at.registers, group, key))) && capable(this.#authorityGenesis, at.registers, this.publicKeyHex, 'courier', `keys:${group}`, this.#keyTime(at)) && this.holdsGroup(group) && this.session.getGroupKey(group, g.currentEpoch) !== null).map(([group]) => group)
     await this.#startEpochs(groups, keys, [removal])
     // A device of this person's own took their secret with it
     await this.#tendSeat()
@@ -4344,19 +4434,30 @@ export class LogApplicationSession {
     return this.session.seatSecrets.tend(boxes => this.#mesh?.pushLockboxes(boxes) ?? new Set()).catch(() => undefined)
   }
 
+  /** The groups whose keys this device hands on: all as a courier, and otherwise those of its circles. A circle that is due a new key waits for it. */
+  #groupsToDeliver(at: AuthorityAt): (readonly [string, GroupEpochRegister])[] {
+    const courier = this.can('admit') || this.can('deliver_keys')
+    return [...at.registers.groups].filter(([group]) => (isCircle(group) ? this.holdsGroup(group) && !at.registers.staleGroups.has(group) : courier))
+  }
+
+  /** The first epoch handed on unasked: whoever comes into a circle reads from then on (`shareCircleHistory` gives the rest). */
+  #firstToDeliver(group: string, g: GroupEpochRegister): number {
+    return isCircle(group) ? g.currentEpoch : 1
+  }
+
   async #deliverKeysNow(explicitRecipient: string | null = null): Promise<void> {
     await this.#tendSeat()
-    if (this.session.authority?.latest() === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    let at = this.session.authority?.latest()
+    if (at === undefined || this.#groupsToDeliver(at).length === 0) return
     await this.#keysToProvisional()
-    const at = this.session.authority?.latest()
-    if (at === undefined) return
+    at = this.session.authority!.latest()
     // Every (group, epoch, member) this device can key and has not checked yet; the host is asked a
     // few at a time rather than one request after another
     const todo: { group: string; epoch: number; key: Uint8Array; member: LogMember; id: string; hidden: boolean }[] = []
-    for (const [group, g] of at.registers.groups) {
+    for (const [group, g] of this.#groupsToDeliver(at)) {
       // A group's keys go only to the members its policy admits
       const members = this.#recipients(group, NO_ONE, explicitRecipient)
-      for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
+      for (let epoch = this.#firstToDeliver(group, g); epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null || key.epoch !== epoch) continue
         // Writes go under the newest epoch: a writer joining a hidden-sender group mid-epoch needs a
@@ -4420,14 +4521,14 @@ export class LogApplicationSession {
     await this.#tendSeat()
     const mesh = this.#mesh
     const at = this.session.authority?.latest()
-    if (mesh === null || at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
+    if (mesh === null || at === undefined) return
     const linked = new Set(mesh.list().map(info => info.peer))
     if (linked.size === 0) return
     const lockboxes: GroupLockbox[] = []
     const sealed: { group: string; epoch: number; recipientHex: string; id: string }[] = []
-    for (const [group, g] of at.registers.groups) {
+    for (const [group, g] of this.#groupsToDeliver(at)) {
       const members = this.#recipients(group).filter(m => linked.has(m.principalHex))
-      for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
+      for (let epoch = this.#firstToDeliver(group, g); epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null || key.epoch !== epoch) continue
         const hidden = epoch === g.currentEpoch && (g.pseudonyms.get(epoch)?.size ?? 0) > 0
@@ -4646,6 +4747,7 @@ export class LogApplicationSession {
    * waits for that too).
    */
   async sync(): Promise<void> {
+    this.#sharedKeys = null
     await this.session.flushDeferredFolds()
     this.#hostGone = false
     this.#waitStreak = 0
@@ -5502,6 +5604,7 @@ export class LogApplicationSession {
 
   /** The service has new boxes: whether one may be for this device, for a group's key or its person's secrets. */
   #lacksKeys(): boolean {
+    this.#sharedKeys = null
     this.session.seatSecrets.boxesCame()
     return this.#missingKeys().length > 0 || this.session.seatSecrets.waits
   }

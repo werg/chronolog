@@ -465,6 +465,7 @@ goes through every row with an act of each kind.
 | `member_wrap_key` | at once | it decides who can open an entry, not what it does |
 | `group_epoch` | at once | an entry counts whatever epoch it is sealed under |
 | `group_pseudonyms` | at once | it decides how authors are shown |
+| `circle` | at once | it decides who can open a cell, and gives no say |
 
 *Open:* who validates can be named by a role (`domain_finality` with `roles`). A grant of that role then waits, as the table has it.
 Whether a member who takes a seat by a rule in force needs no waiting is for the consensus to say.
@@ -558,6 +559,42 @@ has the page for a while and not for good. What stands against each other are th
 A step's hash covers the log, its number, the step before, the changes and each list by its own hash. So a reader follows one list with the hashes of the others. `packages/authority/src/signers.ts` is the whole rule and knows neither clock nor
 log. A ledger keeps the lists of its people by the same one.
 
+### 2.12 Circles
+
+**Which one to take.** If a whole domain is only for certain roles or groups, make it private and cut off its inheritance; whoever governs the page can still read it. If a few members want to
+share single cells that nobody else can read, not even whoever governs the page, they start a circle.
+
+A circle is a key group like a private domain's: epochs, boxes and what makes a new key due are the same. Only who is in it is said differently. It is listed, by its own keepers, and on
+`keys:circle:…` nothing counts but that list and `read` on the page. No role, grant, group or quorum leads into one, and nothing can be granted, cut off or sealed there.
+
+`circle` says who is in it from now on, in three lists: `keepers`, `members`, `gone`. The first entry with a new id starts the circle. The id holds the starter's own, so nobody starts one under another's name.
+
+- **A keeper** adds and removes anybody. **A member** removes itself, and adds or removes other devices of its own person.
+- **Members are keys, not people.** Whoever governs the page can bind a key of their own to somebody's account, so an account must not be enough. A person's new device is in the circle once a
+  device that is in it, or a keeper, says so; signing in or being let in to the page does not do it. A recovery code can be a member too. Then a new device opens the cells with nobody else online.
+- **Whoever stops reading the page is out of every circle,** in the same step, and does not come back into one by coming back to the page.
+- **Every change of people makes a new key due.** Whoever makes the change makes the key with it. If somebody left by themselves or was removed from the page, any member who stays makes it, whichever
+  device is there first. Until then nobody's device seals anything more (`CIRCLE_KEY_DUE`).
+- **Without a keeper a circle only gets smaller.** `circlesLeftWithoutKeeper` names the circles this would happen to, for a page to ask first and offer to name another keeper. Afterwards the
+  members start a new circle.
+
+**For a page:**
+
+| | |
+|---|---|
+| `startCircle({ keepers, members })` | this device keeps it; name a person's every device |
+| `changeCircle(id, { keepers, members, gone })` | with a new key |
+| `circles()` | who is in which |
+| `sealFor(id, value, place)`, `openSealed(cell, place)` | a cell for its members, and what is in one. `place` is where it stands, the row and the column, say: put somewhere else it does not open |
+| `shareCircleHistory(id, member)` | who comes in reads what is sealed from then on; this hands them the earlier keys |
+
+A program sees a cell and not what is in it. It can ask whether the writer is in the circle, `ctx.can('circle:…')`, and in SQL `chronolog_can('circle:…')`, so a row's rule can say who may write such a cell:
+`chronolog_can(json_extract(NEW.salary, '$.circle'))`.
+
+**What others see.** Others on the page can see that a circle exists and who is in it, not what it's called or what's in it. Keep its name in a cell sealed for the circle. The service that keeps the page
+sees that too, and how long each cell is. Whoever was in a circle keeps what they have read. A member that has not heard yet that somebody left can still seal under the key they have. A copy of the page
+has the cells and not the circles.
+
 ## 3. Mapping every authority relation
 
 Every assertion has exactly one check, `can(author, cap, target)`, plus dominance where marked
@@ -576,7 +613,8 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `seal` | `seal` (T) + D |
 | `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
 | `import` (relay; its cut dated at most five minutes after the entry), `wrap_key`, `display_name`, `handle` (own) | `read` (page) |
-| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule) |
+| `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule). For a circle's key: being in it |
+| `circle` | being one of its keepers, or a member for itself and its own person's devices; to start one, `read` (page) (§2.12) |
 | `withdraw`, `hide` | `moderate` (page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |

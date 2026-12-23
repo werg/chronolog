@@ -1,8 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
+import { bytesToHex, principalIdOfKeyHex, utf8 } from '@chronolog/canonical'
 import { PAGE, type SignerChange } from '@chronolog/authority'
 import { signerId } from './authority-signers.js'
+import { circleId } from './circles.js'
 import { CHANGES, changedRules, domainRules, type AuthorityRelation } from './authority-changes.js'
 import {
   admitAs, applyAuthorityFact, AuthorityRegisters, createAuthorityFact, deviceSubjectOf, evaluationOf, inviteIdOf, signInviteRedeem, signJoinAttestation,
@@ -186,6 +187,7 @@ const CASES: { readonly [R in AuthorityRelation]: { readonly waits?: Case; reado
     atOnce: after(log => log.act(stranger, [{ relation: 'join', accountId: 'carol', ...log.attest(stranger, 'carol') }]).act(owner, [{ relation: 'grant', subject: 'acct:carol', role: 'writer', target: PAGE }]),
       by(owner, { relation: 'remove_person', accountId: 'carol' })),
   },
+  circle: { atOnce: by(second, { relation: 'circle', circle: circleId(principalIdOfKeyHex(second.publicKeyHex), 'a'.repeat(32)), keepers: [principalIdOfKeyHex(second.publicKeyHex)], members: [], gone: [] }) },
   seat_secret: { atOnce: by(second, { relation: 'seat_secret', changingHex: hex, lastingHex: hex }) },
   new_seat: { atOnce: by(owner, { relation: 'new_seat', person: 'acct:ben' }) },
   refresh: { atOnce: after(log => { log.act(owner, [{ relation: 'grant', subject: 'acct:ben', role: 'writer', target: 'topic:list', untilMs: log.time + 10 }]); log.time += 20 }, by(owner, { relation: 'refresh', people: ['acct:ben'] })) },
@@ -345,7 +347,7 @@ describe('what waits in a domain with a waiting time', () => {
 
   it('stands in the document, row for row', () => {
     const doc = readFileSync(new URL('../../../docs/AUTHORITY_MODEL.md', import.meta.url), 'utf8')
-    const section = doc.slice(doc.indexOf('### 2.9 '), doc.indexOf('## 3. '))
+    const section = doc.slice(doc.indexOf('### 2.9 '), doc.indexOf('### 2.10 '))
     const rows = Object.entries(CHANGES).map(([relation, row]) => {
       if ('waits' in row) return `| \`${relation}\` | waits | ${row.waits} |`
       if ('waitsIf' in row) return `| \`${relation}\` | waits if | ${row.waitsIf}; otherwise ${row.otherwise} |`

@@ -5,7 +5,7 @@ export { installMLDSA65Module, mldsa65ForgetKeys, preloadMLDSA65 } from './mldsa
 import { concatBytes, utf8 } from './bytes.js'
 import { ProtocolError, protocolInvariant } from './errors.js'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES } from './standard-constants.js'
-export { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES } from './standard-constants.js'
+export { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, MLDSA65_SEED_BYTES, isCircle } from './standard-constants.js'
 
 /** Chronolog has one signature scheme; there is no algorithm negotiation or classical fallback. */
 export const SIGNING_ALGORITHM = 'ML-DSA-65' as const
