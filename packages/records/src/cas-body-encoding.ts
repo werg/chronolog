@@ -52,7 +52,7 @@ const nativeInflateStream: boolean = (() => {
  * - `deflate-raw`: `CZB1` magic, the plain length as a big-endian u32, then RFC 1951 raw
  *   deflate of the canonical node.
  *
- * The first byte tells them apart, so bodies written before compression existed read unchanged.
+ * The first byte tells them apart.
  */
 export type CasBodyEncoding = 'identity' | 'deflate-raw'
 

@@ -107,8 +107,17 @@ describe('anchor statements', () => {
     expect(book.restartAt({ signer: alice.publicKeyHex, seq: 2, hash: hashes[2]!, carried: [] })).toBe(true)
     expect([...book.held().keys()].sort()).toEqual([other, hashes[2]!, hashes[3]!].sort())
     expect([...book.heldSince(0).hashes].sort()).toEqual([...book.held().keys()].sort())
+    // However often a later checkpoint takes the place of one, nothing is kept of statements no longer held
+    const more = Array.from({ length: 40 }, () => a.next(100)), before = book.heldSince(0).at
+    for (const m of more) {
+      book.add(m)
+      expect(book.restartAt({ signer: alice.publicKeyHex, seq: m.seq, hash: anchorStatementHash(m), carried: [] })).toBe(true)
+      expect([...book.heldSince(0).hashes].sort()).toEqual([other, anchorStatementHash(m)].sort())
+    }
+    // One that went on from before hears of what is held now
+    expect(book.heldSince(before).hashes).toEqual([anchorStatementHash(more.at(-1)!)])
     // A statement that does not link is not held
-    const backwards = signAnchorStatement(alice, { logId, domain, seq: 4, prev: hashes[3]!, atMs: 5, covers: [] })
+    const backwards = signAnchorStatement(alice, { logId, domain, seq: more.at(-1)!.seq + 1, prev: anchorStatementHash(more.at(-1)!), atMs: 5, covers: [] })
     expect(book.add(backwards)).toBe('invalid')
     expect(book.held().has(anchorStatementHash(backwards))).toBe(false)
   })

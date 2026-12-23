@@ -97,7 +97,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 
 | Capability | On | Allows | Replaces |
 |---|---|---|---|
-| `read` | domain, key group, branch | key delivery (lockboxes), notices, lockbox fetch, branch reads, `display_name`/`handle` for oneself, `wrap_key`, bad-notice reports | action `read` |
+| `read` | domain, key group, branch | key delivery (lockboxes), lockbox fetch, branch reads, `display_name`/`handle` for oneself, `wrap_key` | action `read` |
 | `write` | domain, topic | authoring facts there | action `write` |
 | `admit` | any target | admitting keys, grants, invites, join approval/decline, group membership, `member_wrap_key`, tightening admission. Always together with dominance (§2.5). | action `admit` and the `STRONG_ROLES` switch |
 | `courier` | key group | `group_epoch`, `group_pseudonyms`, delivering lockboxes | action `deliver_keys` |
@@ -106,7 +106,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
 | `anchor` | domain | signing anchor, settlement and finality statements. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
-| `moderate` | page, domain | `ban`, `withdraw`, `hide`, `bad_notice_confirm` | `has('admin')` on these |
+| `moderate` | page, domain | `ban`, `withdraw`, `hide` | `has('admin')` on these |
 
 **`decide` judges a claim under the latest authority, on purpose.** A replica takes an execution
 claim only while its signer holds `decide` on the domain under the latest authority it holds. The
@@ -295,10 +295,65 @@ These stop naming roles in their own fields and become grants:
 | `delegate(alias, maxRole)` + view `{role}` | `delegate(alias, map: {sourceRole: localRole}, max: role)`. Imported entries become grants with the source's expiry, capped by dominance under `max`. Tendriller's team roster, Home people and agents all arrive this way. |
 | `quorum` with `approvers.roles`, `QUORUM_APPROVER_ROLES` | `quorum({gated: [caps], threshold, approvers: <subject>})`. An assertion whose required capability is in `gated` becomes a proposal. Giving or taking back a role, or an invitation to one, requires `admit` and every capability of the role. `approvers` is a group or `holders:<cap>`. Each account counts once. The default is `gated: ['govern']`, `approvers: 'holders:govern'`. |
 | `guardians.role` | Deleted. A recovered device joins its account and gets the account's grants. A key-only principal's grants move to the recovered key with `recover`. |
-| keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope })` lists them; `removeMember` removes one). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`).. Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
+| keyring `accountId` (`keyring:<scope>`) | Becomes `keyringScope`. A keyring (`enrollKeyring(keyring, { scope, role? })`: keys derived from a passkey's secret or a recovery code, held for a later device) is a backup holder, not an account's device: `admit` names its scope (`recovery`, `invite:<id>`) instead of an account, as a label through which it holds nothing (`keyrings({ scope, accountId })` lists them; `revokeKeyring` takes one back). It is `reader` unless told otherwise; another role (an owner keyring) the enroller must be able to grant, through the quorum where the page has one. A key never is both a keyring and an account's device (`AUTHORITY_KEYRING_ACCOUNT`: no account binding, no sign-in), and keeps its scope until removed (`AUTHORITY_KEYRING_SCOPE`). Grants and group memberships name a scope's keyrings as `keyring:<scope>`. `keyring:` names no account: an `admit` under a `keyring:<scope>` account is refused (`AUTHORITY_KEYRING_ACCOUNT`), and `enrollKeyring` with an account label throws `KEYRING_SCOPE_REQUIRED`. No log carries the old form (ledger-cr starts a fresh storage revision), so nothing migrates it. |
 
 The admission settings `mode` (`attested`/`approval`) and `approvalScope` remain: they decide how
-keys bind to accounts. They no longer decide what anyone may do.
+keys bind to accounts. A key whose join waits for approval has the standing of a guest: it writes,
+uploads and decides only what a grant on a topic or domain gives `@signed-in` or `@anyone`, never what
+its account holds or what a grant on the page gives everyone. Where every account waits
+(`approvalScope: 'every'`), an attestation proves nothing by itself: an admitter who binds the key to
+an account holds what the account holds, and the key becomes a quorum's approver only by a proposal.
+A device that is in already and signs in as another account waits like a new one.
+
+**Whose a keyring is.** The log records who enrolled each keyring (`KeyringOwner`): the account the page
+approved for the enrolling device, the device, and when. An account that only the sign-in service gave the
+device does not count (`LogMember.attested`); the keyring is then nobody's until somebody the page approved
+enrolls it again.
+
+- In a quorum, a keyring counts as its person, never as a second one. It votes for one thing: letting in a
+  device that signed in as that person, with no role but the one the request would get anyway. It needs
+  `admit` on the page, and its person has to be an approver. So somebody who lost every device comes back
+  (`approveJoinWith`), alone where they are the only approver, and otherwise with the others' endorsement.
+- Its person takes it back (`revoke_keyring`, `revokeKeyring`) from a device the page approved, and so
+  does a holder of `govern`, and a keyring takes back one it let in. One that may let nobody in (no `admit`, the
+  host's keyring for example) goes like any key: whoever may admit and holds what it holds removes it. Everybody that came in through it goes
+  with it, also through a keyring it let in, except those the fact names: the ones the revoking device knew of. An approval it signed earlier and that arrives later lets nobody in.
+- It stays when the device that enrolled it is removed, and after it was used. It goes when its person is banned.
+- Nobody who may not take it back takes its `admit` away by another fact: not by revoking a grant or giving it a
+  nearer end, nor through a group or by banning its key.
+- When it is gone, the log keeps whose it was, who removed it and when (`removedKeyrings`), until it is enrolled again.
+
+**One's own devices.** A device removes another of its account with no further capability and no proposal,
+if the page approved the account for it. Where a removed person can sign in again with a new device, that is
+all. Where they cannot, because every account waits for approval or the page has no sign-in service, a device
+that comes in through a keyring stands above those that were in before (`returned.atMs`): they can neither remove nor ban it, nor bind it to another account, unless another
+approver agrees (`AUTHORITY_DEVICE_RETURNED`). The keyring itself can. What the device lets in, and the
+keyrings it makes, stand where it stands. A keyring that lets in another keyring gives it only its own
+standing: the log cannot tell a return from Home letting in the host's keyring, so only a device counts as one.
+
+On such pages it holds for every keyring, Home's too, since a lost laptop and one on the desk look the same to
+the log: a phone Home let in is removed in Home, not on the laptop. What counts is the page's setting when the
+device came in: whoever was in before the page began to approve every device gains nothing by it, and whoever
+came back keeps their standing if it stops. If the laptop is stolen and takes Home's keyring off
+the page, the phone stays, removes the laptop and enrolls Home again. But the old device can take the keyring
+back without naming the phone, which then goes too. So whoever comes back removes the lost device first.
+If the keyring went before it let the new device in, it no longer helps: then another recovery code does, or another owner.
+
+**The device that made the page** is one of its person's devices. Where a sign-in lets devices in, any admitting
+device of the account the genesis names removes it, and so does the Home keyring that such a device enrolled; elsewhere a device
+the page approved for that account does. Other owners do not, and nobody else admits the key again. The account
+keeps its owner grant and is never banned. While the key is in, only it changes that grant; once it is out, the
+account's devices that hold `govern` do. A removed key neither opens nor drops a restore of the page.
+
+**When only the quorum lets a device in**, `approvalByProposal()` says so, to the waiting device about itself
+and to approvers about any device:
+
+| Code | When | With |
+|---|---|---|
+| `APPROVAL_BY_PROPOSAL` | A device waits, and its account is an approver where every account waits, or holds or would get a capability the quorum gates | `accountId`, `proposalId` (null: nobody proposed it yet), `endorsements`, `threshold`, `missing` |
+| `AUTHORITY_QUORUM_REQUIRED` | An approver lets it in directly: `propose(error.assertions)` makes it a proposal | `assertions` |
+| `AUTHORITY_QUORUM_LOCKOUT` | A quorum is set that its approvers cannot reach. A person counts once, with all their devices and keyrings | |
+| `AUTHORITY_DEVICE_RETURNED` | An older device acts against one that came in through a keyring | The reason names the keyring's scope; `LogMember.returned` the keyring |
 
 ## 3. Mapping every authority relation
 
@@ -309,23 +364,24 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 |---|---|
 | `grant`, `revoke_grant`, `invite`, `revoke_invite`, `approve_join` | `admit` (T) + D |
 | `decline_join`, `member_wrap_key` | `admit` (page) |
-| `revoke_device` | `admit` (page) + D over the subject |
+| `revoke_device` | `admit` (page) + D over the subject; none for a device of the author's own approved account |
+| `revoke_keyring`, and `revoke_device` of a keyring that is somebody's | None for its person; else `govern` (page). `admit` (page) + D for a keyring without `admit`, or one the author let in |
 | `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
 | `role`, `capability`, `target_policy`, `quorum`, `delegate`, `guardians`, `history_retention`, `route`, `domain_lane`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
 | admission tightening | `admit` (page) |
 | `seal` | `seal` (T) + D |
 | `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
-| `import` (relay), `wrap_key`, `display_name`, `handle` (own), `bad_notice` | `read` (page) |
+| `import` (relay; its cut dated at most five minutes after the entry), `wrap_key`, `display_name`, `handle` (own) | `read` (page) |
 | `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule) |
-| `withdraw`, `hide`, `bad_notice_confirm` | `moderate` (page) |
+| `withdraw`, `hide` | `moderate` (page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 
 **One encoding per state.** Each relation has one tuple form of fixed arity. `admit` is always
 `[key, account | null, keyring scope | null]`: an account or a scope, never both, and the decoder
 refuses any other arity (`AUTHORITY_MALFORMED`). The committed registers (`toRecord`, the
-`authority-index/v7` rows) hold every register whether it is empty or not. An unset scalar
+`authority-index/v8` rows) hold every register whether it is empty or not. An unset scalar
 (`defaultRole`, `guestLimits`, `quorum`, `guardians`, `historyRetention`, `approvalScope`) takes its
 row with its unset value. So a state has exactly one root, whatever the history that reached it,
 and no field is kept out of the root just so that older roots stay the same.

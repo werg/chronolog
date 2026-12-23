@@ -250,11 +250,10 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
     expect(result.added.length).toBe(10)
     const prewarmed = sent.map(c => 'envelope' in c ? c.envelope : undefined)
     expect(prewarmed.every(e => e !== undefined && e.authorTime !== null && e.authorTime > floor)).toBe(true)
-    // Every envelope after the floor (the 10 new and the 5 the reader holds, whose outer headers name
+    // Every envelope after the floor (the 10 new and the 5 the reader holds: an envelope names
     // no fact, so the loop opens them again), none of the 40 behind it
     expect(prewarmed.length).toBe(envelopes.filter(e => e.authorTime !== null && e.authorTime > floor).length)
     expect(prewarmed.length).toBe(15)
-    expect(envelopes.every(e => e.outerNoticeHeader?.factHash === undefined)).toBe(true)
     expect((await reader.query<{ n: number }>('counter', null)).n).toBe(55)
     for (const s of [reader, app]) await s.close()
   }, 120_000)

@@ -733,6 +733,7 @@ export async function fork(session: LogSessionBranchesAccess, options: SessionFo
       finality: parent.authorityFinality.policy,
       grants: parent.grants,
       domains: [...session.domainSpecs.values()].map(domainOptionsOf),
+      signals: parent.signals,
       origin: {
         parentLogId: session.logId,
         ...(await session.familyRootIfCopy()),

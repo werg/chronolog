@@ -55,17 +55,6 @@ export type FactPart =
       readonly fact: SignedFact
     }
 
-export interface OuterNoticeHeader {
-  readonly v: 1
-  readonly factHash: string
-  readonly group: string
-  readonly epoch: number
-  readonly viewHash: string
-  readonly tags: readonly string[]
-  readonly signer: Uint8Array
-  readonly signature: Uint8Array
-}
-
 export interface UnsignedFact {
   readonly v: 1
   readonly author: Uint8Array
@@ -118,7 +107,6 @@ export const COMMAND_ID_RE = /^[A-Za-z0-9][A-Za-z0-9_.:#-]{0,127}$/u
 
 export interface SignedFact extends UnsignedFact {
   readonly signature: Uint8Array
-  readonly outerNoticeHeader?: OuterNoticeHeader
 }
 
 export interface EncryptedFactEnvelope {
@@ -134,7 +122,6 @@ export interface EncryptedFactEnvelope {
   /** ML-DSA-65 signature by `mailboxKey` over the outer payload (hidden author). */
   readonly mailboxTag?: Uint8Array
   readonly ciphertext: Uint8Array
-  readonly outerNoticeHeader?: OuterNoticeHeader
   /** ML-DSA-65 signature by `author` over the outer payload (named author). */
   readonly authorSignature?: Uint8Array
   /**
@@ -204,7 +191,6 @@ export class KernelCodecError extends Error {
 
 const FACT_SIGN_DOMAIN = utf8('chronolog/fact/v1')
 const INTENT_ID_DOMAIN = utf8('chronolog/intent/v1')
-const NOTICE_SIGN_DOMAIN = utf8('chronolog/notice-header/v1')
 
 /** Assertion relations that carry optional evidence/claims rather than semantic intent. */
 export const EVIDENCE_ASSERTION_RELATIONS: ReadonlySet<string> = new Set([
@@ -353,7 +339,6 @@ function validateImportPart(outer: UnsignedFact, inner: unknown): void {
   const fact = inner as SignedFact
   validateUnsignedFact(fact)
   assertFactSignature(fact.signature, 'import.fact.signature')
-  if (fact.outerNoticeHeader !== undefined) throw invalid('an imported fact carries no notice header')
   if (fact.target.kind !== 'family' || fact.label !== 'public') throw invalid('only public family facts are imported')
   if (fact.parts.some(part => part.kind !== 'command')) throw invalid('only command facts are imported')
 }
@@ -489,12 +474,6 @@ export function verifySignedFact(fact: SignedFact): boolean {
     // An import vouches for no one: the imported fact holds by its own author's signature
     const imported = importedFactOf(fact)
     if (imported !== null && !verifySignedFact(imported)) return false
-    if (fact.outerNoticeHeader !== undefined) {
-      const factHash = computeFactId(fact)
-      if (fact.outerNoticeHeader.factHash !== factHash) return false
-      if (!bytesEqual(fact.outerNoticeHeader.signer, fact.author)) return false
-      if (!verifyOuterNoticeHeader(fact.outerNoticeHeader)) return false
-    }
     return true
   } catch {
     return false
@@ -518,9 +497,6 @@ export function encodeSignedFact(fact: SignedFact): Uint8Array {
   if (fact.commandId !== undefined) record['commandId'] = fact.commandId
   if (fact.assumes !== undefined) record['assumes'] = fact.assumes
   if (fact.content !== undefined) record['content'] = fact.content
-  if (fact.outerNoticeHeader !== undefined) {
-    record['outerNoticeHeader'] = fact.outerNoticeHeader
-  }
   return encodeKernelCbor(record)
 }
 
@@ -539,7 +515,7 @@ export function computeFactId(fact: SignedFact): string {
 
 /**
  * Semantic invocation identity independent of hedged ML-DSA-65 signatures,
- * outer notice headers, and optional evidence assertions (`claim`, `audit`, `challenge`).
+ * and optional evidence assertions (`claim`, `audit`, `challenge`).
  *
  * Adding, removing, or relaying optional evidence preserves `intentId`, deterministic RNG,
  * effect identities, continuations, and semantic ordering.
@@ -562,48 +538,6 @@ export function computeIntentId(fact: UnsignedFact): string {
   if (fact.content !== undefined) canonicalCore['content'] = fact.content
   const coreBytes = encodeKernelCbor(canonicalCore)
   return bytesToHex(createSha256().update(INTENT_ID_DOMAIN).update(coreBytes).digest())
-}
-
-export function signOuterNoticeHeader(
-  header: Omit<OuterNoticeHeader, 'signature'>,
-  signingSeed: Uint8Array,
-): OuterNoticeHeader {
-  assertHashHex(header.factHash, 'outerNoticeHeader.factHash')
-  assertHashHex(header.viewHash, 'outerNoticeHeader.viewHash')
-  assertPublicKey(header.signer, 'outerNoticeHeader.signer')
-  const payload = encodeKernelCbor({
-    v: header.v,
-    factHash: header.factHash,
-    group: header.group,
-    epoch: header.epoch,
-    viewHash: header.viewHash,
-    tags: [...header.tags],
-    signer: header.signer,
-  })
-  const signature = signMLDSA65Sync(signingSeed, concatBytes(NOTICE_SIGN_DOMAIN, payload))
-  return { ...header, signature }
-}
-
-export function verifyOuterNoticeHeader(header: OuterNoticeHeader): boolean {
-  try {
-    if (header.v !== 1) return false
-    assertHashHex(header.factHash, 'outerNoticeHeader.factHash')
-    assertHashHex(header.viewHash, 'outerNoticeHeader.viewHash')
-    assertPublicKey(header.signer, 'outerNoticeHeader.signer')
-    assertSignature(header.signature, 'outerNoticeHeader.signature')
-    const payload = encodeKernelCbor({
-      v: header.v,
-      factHash: header.factHash,
-      group: header.group,
-      epoch: header.epoch,
-      viewHash: header.viewHash,
-      tags: [...header.tags],
-      signer: header.signer,
-    })
-    return verifyMLDSA65Sync(header.signer, concatBytes(NOTICE_SIGN_DOMAIN, payload), header.signature)
-  } catch {
-    return false
-  }
 }
 
 export function computeDerivationHash(record: DerivationRecord): string {

@@ -219,6 +219,3 @@ export function commandOfUpdate(u: LogBranchUpdate): string {
   const named = (u.input as { command?: unknown } | null)?.command
   return u.command ?? (typeof named === 'string' && named.length > 0 ? named : 'update')
 }
-
-/** Compatibility name for callers resolving branch commands. */
-export const branchCommandOfUpdate = commandOfUpdate

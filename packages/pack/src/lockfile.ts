@@ -1,3 +1,4 @@
+import { setOwn } from '@chronolog/canonical'
 import { parseCasRef, type ChronologBuiltinName, type ChronologPackageRuntime } from '@chronolog/records'
 
 export interface ChronologLockEntry {
@@ -27,9 +28,9 @@ export function createLockfile(packages: Readonly<Record<string, ChronologLockEn
     const deps: Record<string, string> = {}
     for (const k of Object.keys(entry.dependencies).sort()) {
       parseCasRef(entry.dependencies[k]!)
-      deps[k] = entry.dependencies[k]!
+      setOwn(deps, k, entry.dependencies[k]!)
     }
-    sorted[alias] = {
+    setOwn(sorted, alias, {
       pkgRef: entry.pkgRef,
       ...(entry.drvRef === undefined ? {} : { drvRef: entry.drvRef }),
       ...(entry.verifyDrvRef === undefined ? {} : { verifyDrvRef: entry.verifyDrvRef }),
@@ -38,7 +39,7 @@ export function createLockfile(packages: Readonly<Record<string, ChronologLockEn
       builtins: [...new Set(entry.builtins)].sort(),
       dependencies: deps,
       ...(entry.integrity === undefined ? {} : { integrity: entry.integrity }),
-    }
+    })
   }
   return { format: 'chronolog-lock/v1', packages: sorted }
 }

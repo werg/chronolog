@@ -1,10 +1,10 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
-import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { AnchorStatement } from './log-anchors.js'
-import { createBootAuthProof, type GroupLockbox } from './log-session-identity.js'
+import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
 import { domainLabel } from './domain-records.js'
@@ -143,17 +143,10 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   for (const [d, from] of session.anchorsFrom) if (from.size > 0) anchorsFrom[d] = [...from]
 
   const bootOnce = (): Promise<BootResponse> => {
-    const authProof = wantAuth
-      ? createBootAuthProof(
-          session.identity,
-          session.logId,
-          bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(12))),
-          session.hostNow(),
-        )
-      : undefined
+    const reader = wantAuth ? signHostRequest({ action: 'boot', logId: session.logId, body: null, issuedAtMs: session.hostNow(), signer: session.identity }) : undefined
     return session.host!.boot({
       logId: session.logId,
-      ...(authProof !== undefined ? { authProof } : {}),
+      ...(reader !== undefined ? { reader } : {}),
       ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
       cursors,

@@ -8,7 +8,7 @@
  *   another call: a call goes to a worker with nothing in flight, and when every worker is busy a
  *   fresh one starts. Where workers cannot run (no `spawn`, not started yet, failed to start) the
  *   same host runs its calls on an in-process endpoint: the same messages, proxies and host reads.
- * - `inProcessReducerHost`: a bare `QuickJsSandbox` per kernel (tests and explicit callers).
+ * - A caller may pass a bare `QuickJsSandbox` as `sandbox`.
  */
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'
@@ -1134,7 +1134,7 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
   #longTimer: ReturnType<typeof setTimeout> | undefined
   readonly #cap: number
   readonly #ceiling: number
-  readonly #casIds = new WeakMap<ContentAddressedStore, number>()
+  readonly #casIds = new WeakMap<ContentAddressedStore, { readonly id: number; readonly store: object }>()
   readonly #sandboxes = new Set<number>()
   /** Each sandbox's builtin runtime (`QuickJsSandboxOptions.builtins`), by sandbox id. */
   readonly #runtimes = new Map<number, NonNullable<QuickJsSandboxOptions['builtins']>>()
@@ -1194,10 +1194,17 @@ export class WorkerReducerHost implements ReducerHost, ComputeRunner {
 
   nextId(): number { return ++this.#nextId }
 
+  /**
+   * The id a worker keeps `cas`'s content under. A new one once `cas` deleted content or gave up a
+   * batch: a worker takes what it holds to be in the session's store, and would not send it again.
+   */
   casId(cas: ContentAddressedStore): number {
-    let id = this.#casIds.get(cas)
-    if (id === undefined) { id = ++this.#nextCas; this.#casIds.set(cas, id) }
-    return id
+    let known = this.#casIds.get(cas)
+    if (known === undefined || known.store !== cas.readCacheIdentity) {
+      known = { id: ++this.#nextCas, store: cas.readCacheIdentity }
+      this.#casIds.set(cas, known)
+    }
+    return known.id
   }
 
   countCall(worker: PoolWorker): void {

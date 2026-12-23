@@ -1,7 +1,5 @@
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js'
-import { protocolInvariant,utf8 } from '@chronolog/protocol'
-import {hkdf} from '@noble/hashes/hkdf'
-import {sha256} from '@noble/hashes/sha256'
+import { protocolInvariant } from '@chronolog/protocol'
 import { hpkeOpenBase, hpkeSealBase, type HpkeCiphertext } from './hpke.js'
 
 export const KEY_BOX_SUITE_MLKEM = 'hpke-mlkem768-aes256gcm' as const
@@ -15,15 +13,6 @@ export const MLKEM_ENCAPSULATED_KEY_BYTES = 1088
 export interface MlKemKeyPair {
   readonly publicKey: Uint8Array
   readonly secretKey: Uint8Array
-}
-
-/** Shared inbox key for exactly one key-group epoch. Never reuse the epoch key as a KEM seed. */
-export function deriveEpochRecipientKeyPair(epochKey:Uint8Array,context:{readonly scopeLogId:string;readonly group:string;readonly epoch:number}):MlKemKeyPair {
-  protocolInvariant(epochKey.length===32 && /^[0-9a-f]{64}$/u.test(context.scopeLogId) &&
-    (context.group==='default' || /^[0-9a-f]{64}$/u.test(context.group)) && Number.isSafeInteger(context.epoch) && context.epoch>=0,
-  'INVALID_KEY','Invalid group recipient context')
-  const seed=hkdf(sha256,epochKey,sha256(utf8(JSON.stringify([context.scopeLogId,context.group,context.epoch]))),utf8('chronolog/group-recipient/mlkem768/v1'),MLKEM_SEED_BYTES)
-  try {return generateMlKemKeyPair(seed)} finally {seed.fill(0)}
 }
 
 /** Generate a pure FIPS 203 ML-KEM-768 keypair, retaining only its 64-byte seed. */

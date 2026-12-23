@@ -8,7 +8,7 @@ import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
 import { encodeKernelCbor, type JetRegistry } from '@chronolog/kernel'
 import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, decodeWaitingOn, STANDARD_FINALITY_JETS, type AnchorQuorumCallContext, type AnchorQuorumProgram } from './finality-anchor-quorum.js'
 import { FinalityRuntime, type BindingSegmentInput, type DomainDecisionRecord, type FinalityVerifierReport } from './finality-runtime.js'
-import { resolveSettlement, type AnchorEvidence, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
+import { settlementOf, type AnchorEvidence, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 import type { VerifierBinding } from './log-session-types.js'
 import { ANCHOR_QUORUM_PROFILE, type RegistrySegment } from './program-registry.js'
 
@@ -138,7 +138,7 @@ export class SessionFinality {
     const floorMs = input.floor
     const known = floorMs === undefined ? applied : applied.filter((_, i) => i === applied.length - 1 || applied[i + 1]!.from - 1 > floorMs)
     const bindings: BindingSegmentInput[] = known.map(b => {
-      const policy = resolveSettlement(b.verifier.policy)
+      const policy = settlementOf(b.verifier)
       // The verifier name resolves where the segment starts: a later rotation of the entry never changes it
       const program = policy === null ? null : this.#programFor(b.verifier.verifier, input.resolve(b.verifier.verifier, b.from))
       const context = (range: { readonly from: number }): AnchorQuorumCallContext => {

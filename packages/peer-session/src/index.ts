@@ -19,7 +19,6 @@ export * from '@chronolog/kernel'
  * Read them in the realm that runs the session (its Worker).
  */
 export { perfCounters, resetPerfCounters } from '@chronolog/canonical'
-export { keyedMapEntries, keyedMapGet, keyedMapKeys, keyedMapPut, keyedMapDelete, keyedMapFrom, type KeyedMap } from '@chronolog/protocol'
 export {
   bytesToHex,
   hexToBytes,
@@ -27,7 +26,9 @@ export {
   DEFAULT_RUNTIME_MANIFEST,
   DEFAULT_GENESIS_LIMITS,
   CHRONOLOG_VERSION,
-  CHRONOLOG_PROTOCOL_VERSIONS,
+  CHRONOLOG_PROTOCOL,
+  PROTOCOL_MISMATCH_CLOSE,
+  protocolMismatch,
   CHRONOLOG_RUNTIME_INFO,
   isValidSemver,
   parseSemver,
@@ -39,10 +40,8 @@ export type {
   ParsedSemver,
   RuntimeCompatibilityResult,
   EventPayload,
-  FuelPolicy,
   JsonValue,
   RuntimeManifest,
-  TopicBinding,
   TopicUpdate,
 } from '@chronolog/protocol'
 export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'
@@ -66,17 +65,7 @@ export type { MerkleDbDiff } from '@chronolog/records'
 export {
   splitSecret,
   combineShares,
-  deriveEpochMailboxKeyPair,
   verifyMLDSA65Sync,
-  KEY_TREE_SUITE_MLKEM,
-  buildTreeEpochUpdate,
-  openTreeEpoch,
-  writeKeyTreeToCas,
-  readKeyTreeFromCas,
-  type KeyTreeSuite,
-  type KeyTreeEpochPayload,
-  type KeyTreeDagRootNode,
-  type KeyTreeSubtreeNode,
   type ShamirShare,
 } from '@chronolog/crypto'
 
@@ -164,7 +153,7 @@ export { CONTENT_PROGRESS_INTERVAL_MS, type ContentProgress } from './log-conten
 export { LogSignals, LogPresence, linkDigestOf, signalMember, signalMemberDevice, type LogSignalsHost, type LogSignalRoute, type LogPresenceMember } from './log-signals.js'
 export { signLogSignalFrame, verifyLogSignalFrame, decodeLogSignalFrame, signalRecipientDigest, signalKeyId, LogSignalFrameError, LogSignalAuthorUnknownError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody, type SignalKeyResolver } from './log-signal-frame.js'
 export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MAX_LINKS, DEFAULT_DIAL_CONCURRENCY, type LogPeerMeshHost } from './log-peer-mesh.js'
-export { reconcilePeerSessions, PeerFactLink, PEER_FACT_PROTOCOL_VERSION, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
+export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
 export * from './log-branch.js'
 export * from './log-sql-branch.js'
 export * from './log-recovery.js'
@@ -196,7 +185,6 @@ export * from './datalog-authority.js'
 export * from './program-registry.js'
 export { PAGE_PROOF_VERIFIER, proofVerifierAt } from './page-observation-registry.js'
 export * from './delegation-import.js'
-export * from './notification-rules.js'
 export * from './negentropy-index.js'
 export * from '@chronolog/derivations'
 

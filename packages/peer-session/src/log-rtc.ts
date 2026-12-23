@@ -20,6 +20,7 @@
  */
 import { assertKnownOptions, bytesToHex, optionKeys, utf8 } from '@chronolog/canonical'
 import { openWebRtcConnection, validateRtcSignalMessage, type InBandSignalingHandle, type PeerSignaling, type PeerSignalingMessage, type WebRtcOptions, type WebRtcRoute, type WebRtcSession } from '@chronolog/transport-webrtc'
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import type { LiveMessageConnection, PeerFrameLane, PeerLiveLane } from '@chronolog/records'
 import type { LogApplicationSession } from './log-application.js'
 import { openWorkerWebRtcConnection, type ApplicationWorkerEndpoint, type WorkerWebRtcConnection } from './worker-transport.js'
@@ -47,14 +48,15 @@ type RtcBody = { readonly kind: 'hello' } | { readonly kind: 'rtc'; readonly mes
  * (two ML-DSA keys in hex were most of a rendezvous frame's bytes).
  */
 interface RtcWire {
-  readonly v: 4
+  /** The sender's `CHRONOLOG_PROTOCOL`: another one ends the attempt, whichever way the signals came. */
+  readonly protocol: number
   readonly nonce: string
   /** The nonce of the receiver's attempt this message answers; null in a first hello. */
   readonly peerNonce: string | null
   /**
    * The receiver's signal session, when the sender dials one: the frame is addressed to a device
    * key, and the relay hands it to every session (tab, process) of that device, which each run
-   * their own links. Absent from an earlier release's messages (any session may take them).
+   * their own links. Absent when the sender names none: any session may take the message.
    */
   readonly peerSession?: string
   readonly seq: number
@@ -154,7 +156,7 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
         kem = answer.ciphertext
       }
     }
-    const wire: RtcWire = { v: 4, nonce, peerNonce, ...(peerSession !== null ? { peerSession } : {}), seq: sent++, body, ...(kem !== undefined ? { kem } : {}) }
+    const wire: RtcWire = { protocol: CHRONOLOG_PROTOCOL, nonce, peerNonce, ...(peerSession !== null ? { peerSession } : {}), seq: sent++, body, ...(kem !== undefined ? { kem } : {}) }
     await app.signals.send(LOG_RTC_SIGNAL_TOPIC, wire, { to: peer, signal: done })
   }
   /** The KEM part of a description the peer signed: the offer's key, or the answer's ciphertext. False refuses the attempt. */
@@ -191,7 +193,9 @@ export function logPeerSignaling(app: LogApplicationSession, peer: string, signa
   // session, `sentAtMs` its signed time
   const accept = (authorId: string, session: string, payload: unknown, sentAtMs: number): void => {
     const w = payload as Partial<RtcWire> | null
-    if (authorId !== peer || (peerSession !== null && session !== peerSession) || w === null || typeof w !== 'object' || w.v !== 4 ||
+    if (authorId !== peer || (peerSession !== null && session !== peerSession) || w === null || typeof w !== 'object') return
+    if (w.protocol !== CHRONOLOG_PROTOCOL) { refuse('PROTOCOL_MISMATCH'); return }
+    if (
       // Another session of this device is dialed
       (w.peerSession !== undefined && (typeof w.peerSession !== 'string' || !SESSION.test(w.peerSession) || w.peerSession !== app.signals.session)) ||
       typeof w.nonce !== 'string' || !NONCE.test(w.nonce) || !(w.peerNonce === null || (typeof w.peerNonce === 'string' && NONCE.test(w.peerNonce))) ||

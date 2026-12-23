@@ -45,7 +45,7 @@ export const STANDALONE_SPECS = {
   crypto: {
     name: '@chronolog/crypto',
     slug: 'chronolog-crypto',
-    description: 'Chronolog pure post-quantum ML-KEM-768 HPKE, epoch payload AEAD, Key-Tagged TreeKEM, Shamir secret sharing, and outbox sealing',
+    description: 'Chronolog pure post-quantum ML-KEM-768 HPKE, epoch payload AEAD, Shamir secret sharing, and outbox sealing',
     repositoryDirectory: 'packages/crypto',
     workspacePackageJson: 'packages/crypto/package.json',
     readmePath: 'packages/crypto/README.md',

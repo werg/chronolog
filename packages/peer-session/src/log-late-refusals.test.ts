@@ -126,7 +126,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     await b.close()
   }, 120_000)
 
-  it.each([['once it is back', false], ['when the page opens again', true]] as const)('names an early offline write that a later one of the same list keeps out, with what it said: %s', async (_, closes) => {
+  it.each([['once it is back', false], ['when the page opens again', true]] as const)('names an early offline write that a later one of the same list keeps out, dated by the person and so not to be moved, with what it said: %s', async (_, closes) => {
     const clock = { t: 1_000_000 }
     const { a, b, open, host, logId } = await notesLog(clock)
     const seen: LogRefusal[] = []
@@ -147,7 +147,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     await b.sync()
     await settle(b)
     clock.t += 10
-    const later = await a.write('notes', 'add', 'later')
+    const later = await a.submit({ updates: [{ topic: 'notes', command: 'add', input: 'later' }], authorTimeMs: clock.t })
     if (closes) await a.close()
     const back = closes ? await open() : a
     back.setOnline(true)

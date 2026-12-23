@@ -1,3 +1,5 @@
+import { getOwn } from '../../../../canonical/src/own-key.ts';
+
 /**
  * Deterministic per-author token-bucket rate limiter, payload-size quota & moderation helpers
  * driven purely by tx.authorTimestampMs (with bounded bucket retention so public logs stay small).
@@ -5,7 +7,7 @@
  */
 
 export function consumeTokenBucket(buckets, actor, nowMs, { capacity = 60, refillPerSec = 1, cost = 1, maxBuckets = 2048 } = {}) {
-  const cur = (buckets && buckets[actor]) || { tokens: capacity, lastMs: nowMs };
+  const cur = getOwn(buckets, actor) || { tokens: capacity, lastMs: nowMs };
   const elapsedSec = Math.max(0, (nowMs - cur.lastMs) / 1000);
   const replenished = Math.min(capacity, cur.tokens + elapsedSec * refillPerSec);
   if (replenished < cost) {
@@ -87,7 +89,7 @@ export const tokenBucketQuotas = {
         maxBuckets: Number(cfg.maxBuckets || 2048),
       });
       if (!res.ok) return { ok: false, code: res.code, detail: 'Retry after ' + res.retryAfterMs + 'ms' };
-      const prevUsage = Number((cur.usage && cur.usage[tx.author]) || 0);
+      const prevUsage = Number(getOwn(cur.usage, tx.author) || 0);
       return {
         ok: true,
         state: { buckets: res.buckets, usage: { ...(cur.usage || {}), [tx.author]: prevUsage + cost } },
@@ -100,8 +102,8 @@ export const tokenBucketQuotas = {
     const cur = state && typeof state === 'object' ? state : { buckets: {}, usage: {} };
     if (input && typeof input.actor === 'string') {
       return {
-        bucket: (cur.buckets && cur.buckets[input.actor]) || null,
-        usage: Number((cur.usage && cur.usage[input.actor]) || 0),
+        bucket: getOwn(cur.buckets, input.actor) || null,
+        usage: Number(getOwn(cur.usage, input.actor) || 0),
       };
     }
     return cur;

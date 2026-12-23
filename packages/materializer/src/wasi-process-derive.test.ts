@@ -18,16 +18,6 @@ import { WASM_GROW_REFUSED_GLOBAL_EXPORT } from './wasm-sandbox.js'
 const signer = '1'.repeat(64)
 
 describe('WASI processes inside the reducer derivation table', () => {
-  it('requires a separately pinned runtime for a legacy process descriptor', async () => {
-    const env = await setup()
-    const descriptor = await readWasiProcessDescriptor(env.cas, env.fn)
-    const legacy = { ...descriptor, profile: 'wasi-proc-v1' }
-    const fn = `cas:sha256-${await env.cas.put(utf8(canonicalJson(legacy)), [parseCasRef(descriptor.program)], 'public')}`
-    const table = new DerivationTable({ cas: env.cas, sandbox, allowed: new Set([fn]), policy: { mode: 'execute' } })
-    await expect(table.resolve({ ...env.request, fn })).rejects.toThrow('DERIVE_RUNTIME_UNAVAILABLE:wasi-proc-v1')
-    await expect(readWasiProcessDescriptor(env.cas, fn)).rejects.toThrow('WASI_PROCESS_DESCRIPTOR_INVALID')
-  })
-
   it('keeps its execution store and partition when the caller mutates constructor options', async () => {
     const env = await setup()
     const options = { cas: env.cas, sandbox, allowed: new Set([env.fn]), policy: { mode: 'execute' as const }, partition: 'public' as 'public' | 'private' }
@@ -218,7 +208,7 @@ describe('WASI processes inside the reducer derivation table', () => {
     await trusted.resolve(env.request)
     expect(trusted.known(env.request)).toMatchObject({ basis: 'claimed', profile: WASI_PROCESS_PROFILE, output: first.output })
     expect(await trusted.verifyClaimed()).toEqual({ verified: 1, overturned: [] })
-    for (const runtime of [null, 'wasi-proc-v1', 'riscv-linux-v1', 'wasm-pure']) {
+    for (const runtime of ['wasi-proc-v1', 'riscv-linux-v1', 'wasm-pure']) {
       await expect(claiming([{ ...honest, runtime }]).resolve(env.request)).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')
     }
     await expect(claiming([honest]).resolve({ ...env.request, context: { version: 2 } })).rejects.toThrow('DERIVATION_AWAITING_ATTESTATION')

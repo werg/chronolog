@@ -1,3 +1,4 @@
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { MemoryBytesStore } from '@chronolog/records'
 import { signFact } from '@chronolog/kernel'
 import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
@@ -73,11 +74,11 @@ describe('edge checks', () => {
     // No notice heard yet: the last page is not kept
     expect(seen.at(-1)).toMatchObject({ method: 'GET', cache: 'no-store' })
     const a = encodeURIComponent(encodeLogWire([logId, 'app', page.next]))
-    const withNotice = (await handler(new Request(`https://svc.test/log/pullAfter?a=${a}&s=ring.3.0`)))!
+    const withNotice = (await handler(new Request(`https://svc.test/log/pullAfter?protocol=${CHRONOLOG_PROTOCOL}&a=${a}&s=ring.3.0`)))!
     expect(withNotice.headers.get('cache-control')).toBe(`public, max-age=${PULL_CACHE_TAIL_SECONDS}`)
     // A signed pull never goes by GET
     const signed = encodeURIComponent(encodeLogWire([logId, 'app', '', { reader: { body: {} } }]))
-    expect((await handler(new Request(`https://svc.test/log/pullAfter?a=${signed}`)))!.status).toBe(400)
+    expect((await handler(new Request(`https://svc.test/log/pullAfter?protocol=${CHRONOLOG_PROTOCOL}&a=${signed}`)))!.status).toBe(400)
   })
 
   it('a pull after a notice of newly stored facts misses a cache that kept the page before it', async () => {

@@ -69,6 +69,17 @@ describe('CAS retention across shared store owners', () => {
     expect(await store.get(`cas/pub/${prepared.hash}`)).toBeNull()
   })
 
+  it('learns what another instance deleted also from putting a node it holds already', async () => {
+    const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store }), other = new ContentAddressedStore({ store })
+    const [held, gone] = [await cas.put(utf8('held'), [], 'public'), await cas.put(utf8('gone'), [], 'public')]
+    const before = cas.readCacheIdentity
+    expect(await cas.put(utf8('held'), [], 'public')).toBe(held)
+    expect(cas.readCacheIdentity).toBe(before)
+    await other.deleteNodes([gone], 'public')
+    await cas.put(utf8('held'), [], 'public')
+    expect(cas.readCacheIdentity).not.toBe(before)
+  })
+
   it('does not close a sibling replay when an old batch handle is rolled back or flushed again', async () => {
     const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
     const rolledBack = cas.beginBatch(), live = cas.beginBatch()

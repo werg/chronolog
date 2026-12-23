@@ -4,6 +4,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { FoldInterruptedError, type DomainFoldEngine, type FoldedFact, type PendingStep } from '@chronolog/kernel'
 import {
   computeFactId,
+  computeIntentId,
   type FoldRow,
   type AuthorityOracle,
   type CommandOutcomeRecord,
@@ -19,7 +20,6 @@ import type {
 } from '@chronolog/materializer/derivation-table'
 import type * as DerivationTableModule from '@chronolog/materializer/derivation-table'
 import { buildClaimPart } from '@chronolog/derivations'
-import type { NotificationViewSpec } from './log-session-identity.js'
 import type { DomainRecord } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 
@@ -67,8 +67,6 @@ export interface LogSessionDerivationsAccess {
     readonly nowMs: number
     readonly attest: boolean | 'deferred'
     readonly currentEpoch?: number
-    readonly authoredView?: NotificationViewSpec
-    readonly overrideNoticeTags?: readonly string[]
     /** Content ids declared beyond what the parts carry (`#declarations`). */
     readonly content?: readonly string[]
   }): Promise<{
@@ -224,6 +222,25 @@ export function once(topics: readonly string[]): ActUntil {
 /** The topics `fact` writes commands to. */
 export function commandTopics(fact: SignedFact): readonly string[] {
   return fact.parts.flatMap(p => p.kind === 'command' ? [p.topic] : [])
+}
+
+/** Whether two facts write the same topics with the same commands: a fact written again does. */
+export function sameCommands(a: SignedFact, b: SignedFact): boolean {
+  const commands = (fact: SignedFact) => JSON.stringify(fact.parts.flatMap(p => p.kind === 'command' ? [[p.topic, p.command]] : []))
+  return commands(a) === commands(b)
+}
+
+const intents = new WeakMap<SignedFact, string>()
+
+/**
+ * The request `fact` carries: its command id, else its intent id. Programs see it as `tx.operationId`,
+ * the person's operation goes by it, and a fact written again for this one is signed with it.
+ */
+export function requestIdOf(fact: SignedFact): string {
+  if (fact.commandId !== undefined) return fact.commandId
+  let id = intents.get(fact)
+  if (id === undefined) intents.set(fact, id = computeIntentId(fact))
+  return id
 }
 
 /** The steps a stopped fold waits for: that of the fact it stopped at, then those behind it. */

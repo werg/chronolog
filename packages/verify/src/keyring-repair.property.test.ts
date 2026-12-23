@@ -130,7 +130,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
             const wasMember = isMember()
             const lacking = !hasWrapKey() || (await boxes()).size < epochs()
             const res = await a.enrollKeyring(keyring, { scope: 'recovery' })
-            expect(res).toEqual({ created: !wasMember, repaired: wasMember && lacking })
+            expect(res).toEqual({ created: !wasMember, repaired: wasMember && lacking, accountId: 'acct:owner' })
           }
           await checkKept()
         }
@@ -147,7 +147,7 @@ describe('keyring enrollment repair (Layer 3)', () => {
         }
         // And then it is a no-op: no fact, no upload, nothing repaired
         const before = { ...io }
-        expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: false })
+        expect(await a.enrollKeyring(keyring, { scope: 'recovery' })).toEqual({ created: false, repaired: false, accountId: 'acct:owner' })
         expect(io).toEqual(before)
         await checkKept()
       } finally {

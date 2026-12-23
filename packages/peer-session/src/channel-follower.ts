@@ -5,8 +5,7 @@
  * - Shares ONE durable `BytesStore` + `ContentAddressedStore` and ONE checkpointed replica per
  *   `(sourceLogId, viewName)` across all N local pages and sessions on a device/profile.
  * - Supports both public channels and private (key-group encrypted) org channels (enforcing §4.1).
- * - Supports Standard `mode: 'push'` (Layer-1 export wakeup notices + untrusted `notifyHint()` +
- *   WebRTC `import-cut` gossip) AND Paranoid `mode: 'poll'` (zero host watches, zero host hints).
+ * - Supports Standard `mode: 'push'` (untrusted `notifyHint()` and WebRTC `import-cut` gossip) AND Paranoid `mode: 'poll'` (no hints taken).
  * - Enforces multi-hop chain depth (`MAX_CHANNEL_HOPS`) and cycle detection.
  * - Provides deterministic presence-ranked relay backoff (`computeRelayBackoffMs`) to avoid
  *   thundering-herd relays on popular pages, plus `channel_stale` diagnostics.
@@ -19,6 +18,7 @@ import {
   verifyExportedViewCutQuorum,
   type ExportedViewCut,
   type QuorumState,
+  briefCut,
 } from './log-signatures.js'
 import {
   deriveInitialQuorumFromGenesis, parseReleaseChannelEntry,
@@ -30,12 +30,11 @@ import {
 import { collectReleaseEvidence, verifyReleaseEvidence } from './release-observation.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { DomainLogGenesis } from './log-session-types.js'
-import { createLogIdentity, type LogPrincipalIdentity } from './log-session-identity.js'
 import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
 import { encodeLogWire, decodeLogWire } from './log-wire.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
 import type { LogApplicationSession } from './log-application.js'
-import { signHostRequest, domainPrivacyAt, type SourceGenesis } from './datalog-authority.js'
+import { domainPrivacyAt, importSigners, type SourceGenesis } from './datalog-authority.js'
 
 export interface PrivateChannelEpoch {
   readonly group: string
@@ -67,7 +66,7 @@ export interface ChannelFollowSpec {
   readonly host?: LogServiceApi
   /** Optional untrusted HTTPS CAS mirror URLs for verified artifact prefetch. */
   readonly mirrorUrls?: readonly string[]
-  /** `'push'` subscribes to Layer-1 notices & hints; `'poll'` is Paranoid (zero host watches/hints). */
+  /** `'push'` checks again on a hint; `'poll'` (Paranoid) takes no hints and checks by its own clock. */
   readonly mode: 'push' | 'poll' | 'manual'
   readonly pollIntervalMs?: number
   /** Keys/prefixes to prove from the view (`['std/*', 'advisory/*', 'template/notes']`). */
@@ -162,7 +161,6 @@ interface PoolEntry {
   ranges: Map<string, ReadonlyMap<string, Uint8Array>>
   checkedAtMs: number
   lastError: string | null
-  subscriptionId: string | null
   timer: ReturnType<typeof setInterval> | null
   inflight: Promise<ChannelCutSnapshot> | null
 }
@@ -175,7 +173,6 @@ interface PoolEntry {
 export class ChannelFollowerPool {
   readonly store: BytesStore
   readonly cas: ContentAddressedStore
-  readonly #identity: LogPrincipalIdentity
   readonly #now: () => number
   readonly #entries = new Map<string, PoolEntry>()
   #closed = false
@@ -186,12 +183,10 @@ export class ChannelFollowerPool {
   constructor(options: {
     readonly store?: BytesStore
     readonly cas?: ContentAddressedStore
-    readonly identity?: LogPrincipalIdentity
     readonly now?: () => number
   } = {}) {
     this.store = options.store ?? new MemoryBytesStore()
     this.cas = options.cas ?? new ContentAddressedStore({ store: this.store })
-    this.#identity = options.identity ?? createLogIdentity()
     this.#now = options.now ?? Date.now
   }
 
@@ -224,7 +219,6 @@ export class ChannelFollowerPool {
         ranges: new Map(),
         checkedAtMs: 0,
         lastError: null,
-        subscriptionId: null,
         timer: null,
         inflight: null,
       }
@@ -379,23 +373,6 @@ export class ChannelFollowerPool {
     }
   }
 
-  async #ensurePushWatch(entry: PoolEntry): Promise<void> {
-    // Strictly skipped in Paranoid `mode: 'poll'` or `mode: 'manual'`!
-    if (entry.spec.mode !== 'push' || entry.subscriptionId !== null || !entry.spec.host) return
-    try {
-      const sub = await entry.spec.host.registerSubscription(signHostRequest({
-        logId: entry.spec.sourceLogId,
-        action: 'subscribe',
-        body: { group: `export:${entry.spec.viewName}`, opaqueTags: [], layer1Wakeups: true },
-        signer: this.#identity,
-        issuedAtMs: this.#now(),
-      }))
-      entry.subscriptionId = sub.subscriptionId
-    } catch {
-      // Non-fatal: e.g. anonymous visitor on a host where Layer-1 subscribe requires membership
-    }
-  }
-
   async #openPrivate(entry: PoolEntry, payload: SealedChannelPayload, restoring = false): Promise<boolean> {
     const { privateEpoch, sourceLogId, viewName } = entry.spec
     if (!privateEpoch || payload.epoch !== privateEpoch.epoch) return false
@@ -445,7 +422,6 @@ export class ChannelFollowerPool {
           entry.genesis = genesis
           entry.quorumState = deriveInitialQuorumFromGenesis(entry.genesis, entry.spec.viewName)
         }
-        await this.#ensurePushWatch(entry)
 
         // Read the latest exported view cut and fetch selective proofs for all wanted keys/prefixes
         const page = await host.readExportedView(entry.spec.sourceLogId, entry.spec.viewName, { limit: 1 })
@@ -630,15 +606,6 @@ export class ChannelFollowerPool {
 
   #disposeEntry(entry: PoolEntry): void {
     if (entry.timer !== null) clearInterval(entry.timer)
-    if (entry.subscriptionId !== null && entry.spec.host) {
-      void entry.spec.host.unregisterSubscription(signHostRequest({
-        logId: entry.spec.sourceLogId,
-        action: 'unsubscribe',
-        body: { subscriptionId: entry.subscriptionId },
-        signer: this.#identity,
-        issuedAtMs: this.#now(),
-      })).catch(() => {})
-    }
     entry.listeners.clear()
     this.#entries.delete(entry.key)
   }
@@ -735,7 +702,8 @@ async function relayChannel(page: LogApplicationSession, id: string, entry: Pool
   }
   const result = await page.session.submitAuthority([{
     relation: 'import', alias: rule.alias, viewName: rule.viewName, sourceLogId: rule.sourceLogId,
-    sourceGenesis: genesis as unknown as SourceGenesis, cut,
+    sourceGenesis: genesis as unknown as SourceGenesis,
+    cut: briefCut(cut, importSigners(page.session.authority!.latest().registers, rule, genesis)!),
     proofs: group && sourceGroupId ? { opaquePrivateCommitment: { sourceGroupId } } : proofs,
   }])
   if (!result.ok) throw new Error(result.reason)

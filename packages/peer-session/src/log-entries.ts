@@ -66,7 +66,7 @@ export function entryFactId(e: Pick<StoredLogEntry, 'publicFact' | 'encryptedEnv
   if (e.publicFact !== undefined) return computeFactId(e.publicFact)
   const env = e.encryptedEnvelope
   if (env === undefined) return null
-  return env.outerNoticeHeader !== undefined ? env.outerNoticeHeader.factHash : bytesToHex(sha256Sync(encodeKernelCbor(env)))
+  return bytesToHex(sha256Sync(encodeKernelCbor(env)))
 }
 
 /**

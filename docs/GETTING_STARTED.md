@@ -12,7 +12,7 @@ Expect `Counter: 3`. [Browser playground](https://www.gabrielpickard.com/chronol
 
 The remaining commands run from a source checkout after `pnpm install --frozen-lockfile`.
 
-For an existing page, start with the [session read and write guide](../packages/peer-session/README.md#first-reads-and-writes). For a software update, check the [release channel and source policy](SOVEREIGN_UPDATES.md) and [format breaks](MIGRATION.md) before changing persisted data.
+For an existing page, start with the [session read and write guide](../packages/peer-session/README.md#first-reads-and-writes). For a software update, check the [release channel and source policy](SOVEREIGN_UPDATES.md) before changing persisted data.
 
 ## Try the browser playground
 
