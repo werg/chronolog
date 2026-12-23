@@ -129,10 +129,10 @@ Session to worker:
 - `open { sid, options }` / `close { sid }`: one sandbox per kernel (engine options only).
 - `invoke { id, sid, cid, input, topics, capTopics }`: the invocation input without its `cas`
   object and callbacks; `cid` names the session CAS it reads and writes. A callback the session
-  answers (`derive`, `localViewReader`) is named in `input.hostReads` instead (see below). Topic states are sent as a
+  answers (`derive`) is named in `input.hostReads` instead (see below). Topic states are sent as a
   delta against what this sandbox was last sent, compared by reference (kernel topic values are
   immutable, so an unchanged topic is the same object); `state` that is one of the topics is sent
-  as a reference to it. Live execution-state partitions are sent as a portable view (below).
+  as a reference to it.
   A topic still in storage, and every topic of a call that runs beside unfinished facts, is asked for
   when the program reads it (`topicState`): the fold then knows what the call rests on.
 - `job { id, sid, cid, job, hostReads, jets? }`: a derivation job (below): plain data, the session
@@ -174,8 +174,8 @@ concurrently, as a bare sandbox does). Errors cross by kind:
 
 ## Host reads: session callbacks on a worker
 
-An invocation can carry callbacks that read session state: `derive` (`chronolog:derive`, a
-`DeriveHost`) and `localViewReader` (`ctx.importLocalView`). Functions cannot be posted, so the
+An invocation can carry callbacks that read session state, such as `derive` (`chronolog:derive`, a
+`DeriveHost`). Functions cannot be posted, so the
 host strips them and names their kinds; the worker gives the sandbox proxies that ask the session
 over one generic channel (`HOST_READS` in `reducer-host.ts`, `HostReads` and `HOST_READ_PROXIES`
 in `reducer-worker.ts`):
@@ -183,20 +183,19 @@ in `reducer-worker.ts`):
 | Kind | Payload | The session answers |
 | --- | --- | --- |
 | `derive` | `{ request }` | `input.derive.resolve(request, view)`, then `input.derive.answer(request, view, input.tx?.factId)`, with `view` = `{ topics, topicBindings, imports }` |
-| `localView` | `{ domain, view, key }` | `input.localViewReader(domain, view, key)` |
+| `topicState` | `{ name }` | the state of the topic, loaded from storage when it is still there |
 | `topicQuery` | `{ topic, query }` | a job's `queryTopic(topic, query)` (`chronolog_proc.log_query` of a descriptor with `queriesLog`) |
 | `builtin` | `{ builtin: 'chronolog:machine' }` | `builtins.load(builtin, { logId })` on the session sandbox's runtime, answered `{ builtinId }` |
 
 - `derive`: the proxy's `answer` reads the call's answers; a miss ends the attempt with the
   sandbox's existing `DerivationPendingError`, whose retry calls the proxy's async `resolve`, which
   asks the session and keeps the answer.
-- `localView` is synchronous: a miss throws `HostReadPendingError` (uncatchable, latched like a
+- `topicState` is synchronous: a miss throws `HostReadPendingError` (uncatchable, latched like a
   pending derivation), the sandbox's retry loop awaits its `load()`, and the call runs again
   (`HOST_READ_LIMIT` after 1024 reads per call; each distinct key costs one attempt).
-- A session callback that throws (the kernel's `LOCAL_VIEW_IN_DURABLE_REDUCE` refusal) is replied
-  as its `WireError` and thrown by the proxy where the callback would have thrown, with the same
-  name, message and code. If that error ends the call, the host rethrows the session's own error
-  object (a `FoldInterruptedError` stays one).
+- A read the session cannot answer ends the call; the program never learns of it. The error
+  crosses as a `WireError`, and the host rethrows the session's own error object (a
+  `FoldInterruptedError` stays one).
 - `builtin`: a worker sandbox whose session sandbox has a `chronolog:machine` provider
   (`WireSandboxOptions.machine`) gets a provider of its own that asks the session, so the first
   import of the machine loads it through the session's runtime: its state and load progress

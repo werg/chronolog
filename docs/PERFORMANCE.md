@@ -63,7 +63,7 @@ signals and rendezvous for members no link reaches (one hibernating socket per p
 
 Per operation the kernel does O(changed state) work: copy-on-write topic record, per-topic content
 hashes (`stateRoot` over topic hashes), append-only idempotency/outcome logs truncated on rewind,
-lazy `ctx.topic()` / `ctx.opOutcome()` host calls instead of serializing all state into the VM,
+lazy `ctx.topic()` host calls instead of serializing all state into the VM,
 positional snapshots (shallow copies), and query/describe caches keyed by the exact state they
 observe. Session rematerialize reuses stable kernel inputs and diffs only the replayed suffix.
 
@@ -213,7 +213,7 @@ not change.
 
 ## What a page loads
 
-A page's tab starts with 38 KB of Chronolog and its worker with 664 KB (gzip). `page-size.check.ts` holds
+A page's tab starts with 39 KB of Chronolog and its worker with 662 KB (gzip). `page-size.check.ts` holds
 both to a limit and fails when something meant for later is in them:
 
 - **Standard programs.** Their texts (417 KB) are modules of their own. A program a log binds comes from

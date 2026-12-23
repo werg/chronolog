@@ -787,11 +787,8 @@ The 10k cold open gets a budget test against the numbers above.
   preset.
 - **Rotations** under this design are incremental deltas, where the jet is a full re-evaluation.
 
-So the jet is deleted, in its own commit: `wasm-jet.ts`, `loadAuthorityJetModule`, the CDLG
-compiler, their tests, `authority-jet.wasm` and its manifest, `tools/build-authority-jet.mjs` and
-the `rust/authority-jet` crate. The jet's delegation workload stays as `delegation-workload.ts`
-for the Reference vs SQL/DBSP differential tests and the benchmarks. The numbers are in
-[PERFORMANCE.md](PERFORMANCE.md#authority-jet-measured-and-deleted).
+So the authority fold has no jet. `delegation-workload.ts` is the workload of the Reference vs SQL/DBSP
+differential tests and the benchmarks.
 
 ## 11. Privacy: the roster and role definitions
 

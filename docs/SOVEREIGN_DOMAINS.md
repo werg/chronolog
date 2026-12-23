@@ -1,28 +1,9 @@
 # Sovereign domains: per-domain ordering, finality, privacy and authority, declared in the log
 
-Status: design approved, 2026-12-14. Branch `feat/ledger-cr1-cr8`, on Chronolog main `a20f857a`
-plus the CR-1 deletion. Sections 1 to 8 are implemented except where they say otherwise; the
-`settled-sequence` lane (§2, step 6 of §12) came last.
-
-## Why
-
-Under v2 a log defined its own admission and consensus rules as pinned programs. Main's page logs
-(v3) gained a much better core: `LogSession`, `DomainFoldEngine`, authored order and anchor
-finality without a notary. But they hard-wired four things the log used to choose for itself:
-
-| Concern | Main today | Where |
-| --- | --- | --- |
-| Order | Every domain folds in authored order `(authorTime, factId)` | `compareAuthored`, `DomainFoldEngine` |
-| Finality | Fixed TypeScript (`decideDomain`) evaluating one of the static genesis policies `none`, notary, owners/admins, committee | `log-anchors.ts`, `DomainLogGenesis.settlement`, `DomainSpec.settlement` |
-| Admission | Fixed Datalog engine with two presets (`attestedAdmission`, `openAdmission`) chosen in the genesis | `datalog/presets.ts`, `datalog-authority.ts` |
-| Proofs | One hard-coded verifier (`SEQUENCE_VERIFIER_CAS_REF`) | `sequence-proof-artifact.ts`, `log-observations.ts` |
-| Privacy | Per-domain content label (public or key group), but metadata hiding (`trustAxes.metadata`) and data-path hardening are log-wide and frozen in the genesis | `DomainSpec.label`, `TrustAxesConfig` |
-
-This design restores self-sovereignty on the v3 architecture without reviving v2. The log states,
-in its own authority domain, how each domain is ordered, what makes it final, who may write, which
-interpreters and proof verifiers it trusts, and what each domain exposes. On-log governance can
-rotate each of these at a cut. Native code may only *speed up* a pinned program it is proven
-equivalent to (a jet). It never adds a second semantics.
+The log states, in its own authority domain, how each domain is ordered, what makes it final, who
+may write, which interpreters and proof verifiers it trusts, and what each domain exposes. On-log
+governance can rotate each of these at a cut. Native code may only *speed up* a pinned program it is
+proven equivalent to (a jet). It never adds a second semantics.
 
 ## Principles
 
@@ -46,9 +27,7 @@ equivalent to (a jet). It never adds a second semantics.
 
 ## 1. The domain declaration
 
-Today a domain is a `DomainSpec` frozen in the genesis: `{ domain, label, isDefaultDomain, topics,
-settlement? }`. It becomes the *initial value* of a domain record that lives in the authority
-domain:
+A domain is a record in the authority domain. The genesis states its first value:
 
 ```ts
 interface DomainRecord {
@@ -61,7 +40,7 @@ interface DomainRecord {
 }
 ```
 
-New authority relations, each needing `govern` (docs/AUTHORITY_MODEL.md §2.3) and each sealable
+These authority relations change it, each needing `govern` (docs/AUTHORITY_MODEL.md §2.3) and each sealable
 (like `bind`) so a log can freeze a choice for good:
 
 | Relation | Sets | Seal action |
@@ -79,19 +58,16 @@ The genesis keeps only what must exist before the first authority fact:
 - the initial authority rule set (§5, a CAS ref);
 - the authority domain's own finality verifier binding.
 
-`DomainLogGenesis.settlement`, `admissionPreset` and `trustAxes` are removed. Their values become
-initial domain records and the initial rule set. This is a breaking change, and it is intended.
-
 ## 2. Ordering lanes
 
 A domain declares one lane.
 
-### `authored-order` (today)
+### `authored-order`
 
 The domain folds in `(authorTime, factId)`. Finality is a final cut `F` in author time: every fact
 with `t <= F` is decided (accepted or refused as `late`), and the fold of that prefix never changes.
-Above `F` the fold is provisional and eventually consistent. This is today's behaviour, bounded by
-anchor windows. Nothing changes for existing apps except that the policy is now a verifier binding.
+Above `F` the fold is provisional and eventually consistent. The anchor
+windows bound how far back a fact can arrive.
 
 ### `settled-sequence`
 
@@ -244,7 +220,7 @@ verifyFinality(verifierState, evidence, proposal) -> { verifierState', decision 
   verifiers that a finality verifier may call.
 - `proposal`: what the runtime asks it to decide, drawn from held facts only:
   - `authored-order`: the held facts' `(id, shownTime | null)` above the current cut, and the
-    signer or committee context the authority domain fixes at those times (today's segments);
+    signer or committee context the authority domain fixes at those times (its segments);
   - `settled-sequence`: the held facts of the batch at height `H + 1`, and those it leaves out that its
     window would refuse.
 - `decision`:
@@ -264,13 +240,13 @@ on that evidence.
 
 ### Standard verifiers
 
-The built-in policies become standard verifier programs behind the same interface, compiled from one
+The standard verifier programs are compiled from one
 Rust crate (`rust/finality-verifiers`) with the pinned toolchain and recorded in a manifest of
 source and artifact hashes (`--check`/`--update`), like `nanoda-lean4.wasm`:
 
-| Program | Replaces | Evidence |
+| Program | For | Evidence |
 | --- | --- | --- |
-| `chronolog/finality/none` | `'none'` | none (nothing is ever final) |
+| `chronolog/finality/none` | a domain nothing makes final | none |
 | `chronolog/finality/anchor-quorum` | notary, owners/admins, committee, weighted committee (`decideDomain`) | anchor statements; signer sets and their weights come from the authority context |
 | `bft-qc` | Malachite committees | a certified batch: precommits of more than two thirds of the weight, all in one round |
 | `crash-quorum` | Raft committees (one organization's servers) | a certified batch: signed commits of a majority of the named nodes |
@@ -340,8 +316,7 @@ devices. No extra bundle is added.
 `crash-quorum` suits a domain run by a few servers of one organization, where a Byzantine fault is
 out of scope but crash tolerance and a cheaper round matter. `bft-qc` suits mutually distrusting
 operators. Raft's read path (ReadIndex) is not used, because reads come from the log. Each node
-signs the batches it commits, so a Raft commit becomes verifiable evidence; v2's unsigned commits
-were not.
+signs the batches it commits, so a Raft commit is verifiable evidence.
 
 ### Jets
 
@@ -358,14 +333,14 @@ program always runs in the sandbox. Equivalence is shown two ways:
 - in production, the registry's deterministic audit sampling (`auditSampleRate`), which runs the
   pinned program beside the jet and quarantines a jet on divergence (`jetDiagnostics`).
 
-The authority fold runs the incremental Datalog engine with no jet. A measured Rust jet lost to it
-on every incremental case (docs/PERFORMANCE.md) and is deleted.
+The authority fold runs the incremental Datalog engine with no jet: a Rust jet was slower on
+every incremental case ([measured](AUTHORITY_MODEL.md#10-performance)).
 
 ### Malachite and Raft
 
-Malachite and Raft both stay. Raft runs exactly like the Malachite driver below, for domains bound to `crash-quorum`, each node signing its commits.
+Raft runs exactly like the Malachite driver below, for domains bound to `crash-quorum`, each node signing its commits.
 
-Malachite stays as agreed. The `LogSession` committee driver runs the step machine, the durable
+The `LogSession` committee driver runs the step machine, the durable
 journal and the WASI transport, lazily imported only for domains whose binding is `bft-qc` *and*
 whose local device is a committee member. It produces batch certificates as ordinary evidence and
 publishes them like anchor statements. Every replica, members included, accepts them only through
@@ -474,29 +449,19 @@ log can seal `authority_rules` to freeze its constitution.
 
 ## 6. Privacy per domain
 
-`DomainPrivacy` collects what is log-wide or scattered today into one record per domain:
+`DomainPrivacy` says what a domain exposes, one field per concern:
 
 ```ts
 interface DomainPrivacy {
-  readonly content: 'public' | { readonly group: string }  // today's DomainSpec.label
-  readonly authorTime: 'shown' | 'sealed'                   // today's log-wide trustAxes.metadata
-  readonly author: 'shown' | 'pseudonym'                    // today's hidden-sender pseudonyms, log-wide
-  readonly hostView: 'store-and-relay' | 'opaque'           // today's trustAxes.dataPath
+  readonly content: 'public' | { readonly group: string }  // a group: sealed under its ML-KEM-768 lockboxes
+  readonly authorTime: 'shown' | 'sealed'                   // sealed: sync items carry time 0, envelopes seal the time
+  readonly author: 'shown' | 'pseudonym'                    // pseudonym: the epoch's hidden-sender pseudonyms
+  readonly hostView: 'store-and-relay' | 'opaque'           // what the hosting service may do with the data
   readonly disclosure: { readonly exports: 'none' | 'consented' | 'public' }  // page observations
 }
 ```
 
-Main today:
-- `DomainSpec.label` already makes content per domain: `'public'` or a key-group label with
-  ML-KEM-768 lockboxes.
-- `trustAxes.metadata = 'hardened'` hides author times (negentropy items carry time 0; envelopes
-  seal the inner time) and enables pseudonymous senders. It is log-wide, frozen in the genesis, and
-  can only be hardened further locally.
-- `dataPath` is log-wide as well.
-- Exports and consent live in the page outbox program.
-
-The design moves each of these into `DomainPrivacy`, one field per concern. It removes `trustAxes`
-from the genesis and keeps no second switch.
+Exports and consent live in the page outbox program.
 
 ### What each party sees
 
@@ -508,7 +473,7 @@ from the genesis and keeps no second switch.
 
 ### Ordering and finality with hidden times
 
-- **`authored-order`, time sealed.** Blind signers list envelope ids with `null` times, as today.
+- **`authored-order`, time sealed.** Blind signers list envelope ids with `null` times.
   Readers decrypt and decide with the real time: a listing counts for the fact's window when the
   statement's `atMs <= t + slack`. Readers who hold the key all reach the same decision; blind
   replicas cannot decide private facts and do not need to. The backdating window still binds, since
@@ -526,7 +491,7 @@ from the genesis and keeps no second switch.
   holders of the key and a service only to readers it may serve, but the service itself sees it. A
   checkpoint's bundle is sealed; its claim shows the domain, `throughMs` and state root.
 - **Pseudonymous authors.** Anchors, rate limits and admission checks that need the principal run
-  over the pseudonym's registered epoch commitment, as today's hidden-sender scheme does.
+  over the pseudonym's registered epoch commitment.
 
 ### Changing privacy
 
@@ -536,7 +501,7 @@ A privacy change applies to facts authored after the governance cut. It never ap
 - **group → public:** future facts are public. Past facts stay sealed unless someone discloses them
   explicitly with an export or observation under the domain's disclosure rule. No automatic
   re-publication happens.
-- **group A → group B, or member removal:** a new epoch (today's rotation and rewrap). Old epochs
+- **group A → group B, or member removal:** a new epoch (rotation and rewrap). Old epochs
   stay readable to their holders, and the next epoch excludes removed members.
 - **time shown → sealed:** future facts only. The time of already-shown facts is public history.
 - **sealed → shown:** future facts only.
@@ -546,8 +511,8 @@ existence of a privacy change is never hidden.
 
 ## 7. Governance rotation
 
-Every declaration in §§1–6 can rotate. The rule generalizes today's signer segments, where an
-application domain's signer sets come from the authority domain's final cut:
+Every declaration in §§1–6 can rotate. An application domain's declarations
+come from the authority domain's final cut:
 - A rotation fact at author time `r` in the authority domain takes effect for the domain from
   `from = r + 1` (for `authored-order`), or from the next height after the batch that settles the
   rotation's authority cut (for `settled-sequence`).
@@ -560,14 +525,13 @@ application domain's signer sets come from the authority domain's final cut:
   adds its `registry_entry` and `domain_uses`, which may be in the same fact.
 - The authority domain itself always folds in authored order under an anchor quorum. That is what lets
   a rotation reach every other domain, whatever their lanes, at one position.
-- A segment is known only once the authority domain is final through it (`signersKnownThrough`
-  today). A domain's cut never passes the authority domain's final cut (`ceiling` today). So no
+- A segment is known only once the authority domain is final through it (`signersKnownThrough`). A domain's cut never passes the authority domain's final cut (`ceiling`). So no
   replica can apply a rotation another replica has not decided yet.
 - Evidence about times in a segment is judged by that segment's verifier. A statement covering facts
   on both sides of `from` is split by fact time; each side is judged by its own verifier and state.
 - The per-domain decision record lists, for each segment, the verifier ref and its state root. That
   record is what checkpoints, finality certificates and offline verifiers carry.
-- The authority domain's own finality is self-determined, as today (`selfDetermined`): a rotation of
+- The authority domain's own finality is self-determined (`selfDetermined`): a rotation of
   its verifier applies only after every earlier authority fact is final. So the signers it replaces
   accept or refuse the rotation itself, and the new ones decide nothing until that is done. A
   rotation that arrives behind the cut is refused as late, and nothing changes. The old signers must
@@ -647,7 +611,6 @@ application domain's signer sets come from the authority domain's final cut:
     it. This is the session's committed side (log-session.ts `#decidePublic`,
     specs/tla/GuestQuotaCuts.tla `CommittedInCut`): a refusal past the shared cut is provisional,
     since an earlier fact can still reach a lagging domain, and no certificate commits to it.
-    v1 counted every held fact and committed provisional refusals; it is not accepted.
 
   Facts authored before the genesis (`t < createdAtMs`) are refused as `before_genesis`, as on
   every replica.
@@ -663,91 +626,43 @@ application domain's signer sets come from the authority domain's final cut:
   - for `settled-sequence`, `sequence`: the height and head of the chain, its times and floor, and the
     settled facts dated after the checkpoint's `throughMs`, so none of them folds twice. A checkpoint
     in authored order has no such field.
-  A reader starting from a checkpoint resumes the verifier from the recorded state. The default
-  trust rule is unchanged: owners or admins claim checkpoints, and `checkpoints.trust = 'none'`
-  replays. The Codex worker's partial header (`inputCommitment`, frontier hashes) fits here and
-  is kept.
+  A reader starting from a checkpoint resumes the verifier from the recorded state. By default
+  owners or admins claim checkpoints, and `checkpoints.trust = 'none'`
+  replays.
 
 ## 9. Performance and UX budget
 
 | Path | Cost added | Guard |
 | --- | --- | --- |
 | Local write | none | the verifier is never called per write |
-| Receiving a fact | none beyond today (signature, fold) | finality is re-evaluated on evidence, debounced |
+| Receiving a fact | one signature check and the fold | finality is re-evaluated on evidence, debounced |
 | Evidence item | one verifier call, fuel-capped; jet when qualified | counter: `finality.verifierCalls`, `finality.fuel`, `finality.jetHits` |
 | Cut evaluation | one `decide` over held undecided facts | at most once per evidence batch per domain; counter `finality.evaluations` |
 | Program load | once per program per process, lazily, only for bound domains | counter `programs.loads`; test: a domain with no binding loads nothing |
 | Bundle | standard verifier wasm and Malachite are lazy chunks | bundle-size check in `pnpm package:all` |
 
-Counter tests assert exact numbers for a reference workload, as main's perf tests do. For example,
-1,000 writes and 20 statements should give 0 verifier calls on write, 20 on evidence, and at most 20
-evaluations. The numbers are reported in the PR.
+Counter tests assert exact numbers for a reference workload: 1,000 writes and 20 statements
+give 0 verifier calls on write, 20 on evidence, and at most 20 evaluations.
 
 No normal path waits for finality. `whenFinal`, `queryFinal`, `factStatus` and `op.finalized()`
 stay opt-in.
 
-## 10. TLA+ changes
+## 10. Models
 
-- `AnchorFinality.tla` becomes `VerifierFinality.tla`. An abstract verifier is any function from
-  (state, evidence) to a decision. The model checks that the runtime's guard preserves cut
-  monotonicity, that refused stays refused, and that rotations apply only behind the authority cut,
-  for an adversarial verifier that may propose anything. The anchor-quorum verifier is one instance,
-  which keeps today's safety properties as a refinement check.
+- `VerifierFinality.tla`: an abstract verifier is any function from (state, evidence) to a decision.
+  The model checks that the runtime's guard keeps the cut from moving back, that refused stays
+  refused, and that rotations apply only behind the authority cut, for an adversarial verifier that
+  may propose anything.
 - `SettledSequence.tla`: one settled history, extended only by certificates the binding in force
   accepts, a shown decision never taken back, only held facts, and nothing past the authority cut
   the batch names.
-- New `PrivacyRotation.tla`: a fact's exposure is fixed by the privacy segment at its author time,
+- `PrivacyRotation.tla`: a fact's exposure is fixed by the privacy segment at its author time,
   a later change never widens it, and an epoch rotation excludes removed members from later epochs.
-- `PageLogCheckpoint.tla` gains the decision record (verifier state root) in the checkpoint.
-
-## 11. Reconciling the stopped Codex work
-
-| Work | Fit | Action |
-| --- | --- | --- |
-| u64 weighted anchors (`log-anchors.ts`) | the weighting logic fits; the TypeScript policy shape does not | landed in `anchor-quorum` itself (one verifier, not a second): a policy key may be `{ key, weight }`, and every quorum counts weight ([FINALITY.md](FINALITY.md#weighted-signers)) |
-| `DomainReadEvidence`, `evidenceForDomain`, removal of `revision.basis` | fits; the owner's API mandate | kept; read evidence reads the per-domain decision record (§3) |
-| `chronolog-checkpoint/v4` header fields | fits | kept; the decision record added (§8) |
-| forbidFloats, proof-cert/v2, nanoda and `crl.rs` | independent | reviewed and committed separately; nanoda rebuilt with `build-lean-checker.mjs` |
-| protocols/ deletion | conflicts with keeping Malachite and Raft | protocols/ restored in full |
-
-## 12. Order of implementation
-
-1. Restore protocols/ (Malachite and Raft). Rebuild nanoda. Review and commit the CR-6 work.
-2. Domain records and authority relations (§1), seeded from the genesis. Delete
-   `settlement`, `admissionPreset` and `trustAxes` from the genesis.
-3. Verifier runtime: the sandbox profile, the decision record, the invariant guard and counters.
-   `anchor-quorum` as a pinned program with `decideDomain` as its jet, plus the differential.
-4. Registries (§4), with the sequence verifier and the nanoda checker as entries.
-5. Checkpoint/v3 with the decision record, and the CBOR finality certificate with its offline
-   verifier.
-6. The `settled-sequence` lane, with the `sequencer`, `crash-quorum` and `bft-qc` verifiers and the
-   Raft and Malachite drivers.
-7. The evidence framework (`AcceptancePolicy`) on the decision record. Port the five zk/observation
-   pieces (LEDGER_PORT.md).
-8. Programmable authority (§5).
-9. Per-domain privacy (§6).
-
-Each step adds regression and refusal tests, a test that fails without each new guard, and TLA+ updates.
-
-**Staffing.** Steps 1–7 share the verifier runtime and the engine, and need one implementer. Steps
-8 and 9 (programmable authority and per-domain privacy) touch `datalog-authority.ts`,
-the presets/analyzer, key groups and authoring. They depend only on step 2. They are a good
-fit for a second implementer working in parallel once step 2 lands.
-
-## Decisions (2026-12-14)
-
-The coordinator's defaults, pending the owner's review:
-
-1. Batch-atomic folding on `settled-sequence` is deferred. Atomicity comes from the fact (see §2).
-2. A domain may switch lanes by governance at a cut. The switch follows the rotation rule in §7: it
-   takes effect behind the authority domain's final cut, and the settled base continues from the
-   authored-order final fold.
-3. Hooks (§5) read authority registers only in v1, which keeps them deterministic, cheap and
-   analyzable. Widening them is possible later.
+- `PageLogCheckpoint.tla`: a checkpoint carries the decision record (verifier state root).
 
 ## Open points
 
-- **The state after a batch, sooner.** Today it is signed with the next batch, so it comes one
+- **The state after a batch, sooner.** It is signed with the next batch, so it comes one
   interval and one round later ([which state](#the-applications-state-in-a-batch)). A separate state
   vote could shorten that without a change to the header. Once a member has folded height `h`, it signs
   its committee's id, `h`, the batch's digest, the format and the root after it. A quorum of these

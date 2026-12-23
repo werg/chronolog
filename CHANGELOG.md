@@ -20,6 +20,13 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - *`@chronolog/crypto`:* the TreeKEM codec (`keytree.ts`), the chain from one epoch key back to the last, and the recipient and mailbox keys derived from an epoch key. A new reader is sealed every epoch's key.
   - *`@chronolog/protocol`:* `$reducers` configs, and control content roots. *`@chronolog/records`:* `writeRange` (`writeFrom` does it), `computePackageHash`, `encodeVerifyEngineDescriptor`. *Drive:* the query `list` (`readdir` does it).
   - *The IndexedDB store* has one schema and refuses a database in another when it opens it.
+  - *What a program is handed:* `ctx.views`, `ctx.opOutcome`, `ctx.importLocalView`, the hook `onConflict`, and of `tx` `request`, `requestKey`, `importedFrom`, `historyInclusion` and `attestation`; in SQL `chronolog_op` and `chronolog_history`. No page log ever filled them. `tx_visibility()` in a row policy answers `public` or `private` again; it was always null.
+  - *`@chronolog/materializer`:* the sandbox options `executionState`, `publicOnly`, `interpretationContext` and `publicInterpretationContext`, `makeAnonymousAuthor` and `isAnonymousAuthor`.
+  - *Claims:* derivations by replayed steps (`chronolog-replay-v1`, `payload.steps`, `stepsRef`), the kinds `state`, `control`, `checkpoint` and `verify`, and a claim fact's `height`. A claim is `build`, `publication` or `execution`; a checkpoint has its own signed form.
+  - *`@chronolog/derivations`:* `CheckpointLadder` and `computeCleanForkDerivationHash`. *`@chronolog/kernel`:* the record `chronolog-drv/v1` (`DerivationRecordV2` is `DerivationRecord` now) and the types `InvocationIntent`, `AttenuatedCapability` and `EvidenceRecord`. A fork's genesis no longer carries `bootstrapDerivationHash`; `origin.base` says what it started from.
+  - *`@chronolog/protocol`:* `signDomain`, `verifyDomain`, `signingDomainBytes` and `DOMAINS`; what is signed carries its own prefix. *`@chronolog/canonical`:* the hash domains nothing hashes under.
+
+- **A boot says which pages it carries.** Breaking. `BootResponse.firstPages` replaces `completePages` and `bootPages`.
 
 - **Opening a log is a signed request like any other.** Breaking. `boot` takes `reader: signHostRequest({ action: 'boot', … })` in place of `authProof`. `createBootAuthProof` and `verifyBootAuthProof` are gone, and the refusals `BOOT_AUTH_PROOF_*` are `REQUEST_*` like everywhere else.
 
