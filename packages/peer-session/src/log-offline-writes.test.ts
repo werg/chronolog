@@ -339,5 +339,57 @@ it('a device waiting for a decision goes on by itself, with its notices coming i
   expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
 }, 60_000)
 
+it.each(['visible', 'hidden'] as const)('a device behind dropped history asks less and less in a %s tab, and takes the checkpoint as soon as its wait ends', async tab => {
+  const p = await smallPage('public', 'one'), store = new MemoryBytesStore()
+  await p.owned.write('count', 'add', { id: 'before' })
+  await p.settle()
+  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  let app = await p.open(p.writer, store, p.pruning)
+  goOffline(app)
+  p.clock.t += 5
+  await app.write('count', 'add', { id: 'mine' })
+  await app.close()
+  p.clock.t += 5
+  await p.owned.write('count', 'add', { id: 'after' })
+  await p.settle()
+  p.link.dropped = new Set(p.read)
+  p.link.cut = p.owned.session.finality('app').finalThroughMs!
+  p.clock.t += 5
+  await p.owned.write('count', 'add', { id: 'last' })
+  await p.settle()
+  p.link.mute = true
+
+  const syncs: number[] = []
+  const metered = new Proxy(p.pruning, { get(target, name) {
+    const value = Reflect.get(target, name) as unknown
+    if (name === 'watchSignals') return async () => { throw new Error('SIGNAL_WATCH_UNAVAILABLE') }
+    if (typeof value !== 'function') return value
+    return (...args: unknown[]) => { syncs.push(p.clock.t); return (value as (...a: unknown[]) => unknown).apply(target, args) }
+  } })
+  vi.stubGlobal('document', Object.assign(new EventTarget(), { visibilityState: tab }))
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'Date'] })
+  onTestFinished(() => { vi.useRealTimers(); vi.unstubAllGlobals() })
+  const pass = async (ms: number) => { for (let gone = 0; gone < ms; gone += 500) { p.clock.t += 500; await vi.advanceTimersByTimeAsync(500) } }
+  // No checkpoint past its base is there: it can only wait for one
+  const opening = p.open(p.writer, store, metered, 2_000)
+  await pass(5_000)
+  app = await opening
+  expect(app.session.prunedBehind()).toEqual(['app'])
+  const from = p.clock.t
+  await pass(3_600_000)
+  expect(app.session.prunedBehind()).toEqual(['app'])
+  expect(new Set(syncs.filter(t => t > from)).size).toBeLessThanOrEqual(tab === 'hidden' ? 30 : 75)
+
+  // One comes. The device's write behind it stays open for a minute, then the device goes on
+  expect(await p.owned.publishCheckpoint('app')).toHaveLength(1)
+  for (let i = 0; app.session.ownWritesDueAt === null; i++) { expect(i).toBeLessThan(700); await pass(500) }
+  const due = app.session.ownWritesDueAt
+  await pass(due - p.clock.t - 1_000)
+  expect(app.session.prunedBehind()).toEqual(['app'])
+  await pass(3_000)
+  expect(app.session.prunedBehind()).toEqual([])
+  expect(await seen(app)).toEqual({ before: 1, after: 1, last: 1 })
+}, 120_000)
+
 /** The device writes, and sends nothing. */
 function goOffline(app: LogApplicationSession): void { app.session.setOnline(false) }

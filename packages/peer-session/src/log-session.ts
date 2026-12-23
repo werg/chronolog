@@ -6924,6 +6924,11 @@ export class LogSession {
     return this.#settlingSince.size > 0
   }
 
+  /** When (`now`) the next sync ends the longest of those waits, decided or not. Null: none waits. */
+  get ownWritesDueAt(): number | null {
+    return this.#settlingSince.size === 0 ? null : Math.min(...this.#settlingSince.values()) + OWN_WRITES_WAIT_MS
+  }
+
   #leaveOutbox(factId: string): void {
     const at = this.#pendingOutbox.findIndex(item => item.factId === factId)
     if (at < 0) return
