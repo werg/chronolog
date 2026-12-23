@@ -1,4 +1,4 @@
-import { utf8, setOwn } from '@chronolog/canonical'
+import { utf8 } from '@chronolog/canonical'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from './cas.js'
 import { casRef, parseCasRef } from './cas-objects.js'

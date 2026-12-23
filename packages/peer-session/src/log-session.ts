@@ -1,5 +1,5 @@
 import type { JsonValue } from '@chronolog/protocol'
-import { TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
+import { TopicPageMiss } from '@chronolog/kernel'
 import { DomainStates } from './log-session-states.js'
 import type { StateRef } from './domain-tree.js'
 import { openSealedContent, sealContent } from './log-sealed-content.js'
@@ -46,7 +46,7 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment } from '@chronolog/crypto'
