@@ -138,10 +138,11 @@ export class NativeBytesStore implements BytesStore {
     if (!(next instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_VALUE_TOO_LARGE'))
     return this.conditionalBatch({ key, expected }, [{ key, value: next }], options)
   }
-  conditionalBatch(condition: BytesStoreCondition, changes: readonly BytesStoreMutation[], _options?: BytesStoreWriteOptions): Promise<boolean> {
-    if (condition.expected !== null && !(condition.expected instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_COMPARE_INVALID'))
-    if (changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
-    const check = { key: condition.key, expected: condition.expected === null ? null : Uint8Array.from(condition.expected) }
+  conditionalBatch(condition: BytesStoreCondition | null, changes: readonly BytesStoreMutation[], _options?: BytesStoreWriteOptions): Promise<boolean> {
+    const expected = condition?.expected ?? null
+    if (expected !== null && !(expected instanceof Uint8Array)) return Promise.reject(new Error('BYTES_STORE_COMPARE_INVALID'))
+    if (condition !== null && changes.length > BYTES_STORE_CONDITIONAL_BATCH_LIMIT) return Promise.reject(new Error('BYTES_STORE_BATCH_LIMIT'))
+    const check = condition && { key: condition.key, expected: expected === null ? null : Uint8Array.from(expected) }
     const captured: BytesStoreMutation[] = [], seen = new Set<string>()
     for (const { key, value } of changes) {
       if (seen.has(key)) return Promise.reject(new Error('BYTES_STORE_DUPLICATE_KEY'))
