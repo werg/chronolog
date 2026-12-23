@@ -121,6 +121,16 @@ describe('fork', () => {
     await expect(compileWasmFork(wasm('(module (memory (export "memory") 1) (func (export "_start")))'))).rejects.toThrow('no_fork_import')
   })
 
+  it('builds a program that fills 16 bytes to one a run admits, and refuses one that uses vectors itself', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    // Binaryen writes a fill of 16 bytes as one vector store where it may
+    const fills = `(module ${PRELUDE} (func (export "_start")
+      (drop (call $dofork)) (memory.fill (i32.const 600) (i32.const 65) (i32.const 16)) (call $put (i32.const 1) (i32.const 600) (i32.const 16))))`
+    expect((await run(cas, await descriptorOf(cas, await compileWasmFork(wasm(fills))))).stdout).toBe('A'.repeat(32))
+    const vectors = wasm(fills.replace('(memory.fill (i32.const 600) (i32.const 65) (i32.const 16))', '(v128.store (i32.const 600) (i8x16.splat (i32.const 65)))'))
+    await expect(compileWasmFork(vectors)).rejects.toThrow('WASM_FORK_UNSUPPORTED')
+  })
+
   it('bounds processes by fuel: hundreds run, and a program that never stops forking runs out', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const many = await run(cas, await descriptorOf(cas, await compileWasmFork(wasm(repeat(300)))))

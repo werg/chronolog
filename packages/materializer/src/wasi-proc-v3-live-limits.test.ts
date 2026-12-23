@@ -119,9 +119,10 @@ describe('what the processes of a run may hold', () => {
   })
 
   // Every process recurses to about `depth` units of call depth, then runs the program again below that.
+  // Its locals are read before the call and used after it, which may change that memory: each is held.
   const nested = (depth: number, locals = 0): string => program(`
     (func $deep (param $n i32) (result i32) (local $errno i32) ${'(local i64)'.repeat(locals)}
-      ${Array.from({ length: locals }, (_, i) => `(local.set ${i + 2} (i64.extend_i32_u (i32.add (local.get $n) (i32.const ${i}))))`).join('')}
+      ${Array.from({ length: locals }, (_, i) => `(local.set ${i + 2} (i64.load (i32.const ${2000 + 8 * i})))`).join('')}
       (if (i32.eqz (local.get $n)) (then
         (local.set $errno (call $spawn (i32.const 64) (i32.const 6) (i32.const 80) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 36)))
         (if (local.get $errno) (then (call $num (local.get $errno))) (else (call $num (i32.const 0))))
@@ -147,7 +148,7 @@ describe('what the processes of a run may hold', () => {
       (if (local.tee $errno (call $fork (i32.const 1024) (i32.const 32))) (then (return (i32.sub (i32.const 0) (local.get $errno)))))
       (i32.load (i32.const 32)))
     (func $deep (param $n i32) (result i32) (local $errno i32) ${'(local i64)'.repeat(locals)}
-      ${Array.from({ length: locals }, (_, i) => `(local.set ${i + 2} (i64.extend_i32_u (i32.add (local.get $n) (i32.const ${i}))))`).join('')}
+      ${Array.from({ length: locals }, (_, i) => `(local.set ${i + 2} (i64.load (i32.const ${2000 + 8 * i})))`).join('')}
       (if (i32.eqz (local.get $n)) (then
         (loop $again
           (local.set $errno (call $deepfork))

@@ -105,6 +105,15 @@ export class WasmModuleRejectedError extends Error {
 //   (wasm-exception-lowering.ts). Default imports are limited to `chronolog.{sha256,cas_put,cas_get}`.
 // ---------------------------------------------------------------------------------------------
 
+/**
+ * The Wasm features admission accepts, by Binaryen's names: what a compiler here may use for a
+ * program it builds (`compileWasmFork`). With more, its optimizer writes instructions that no run
+ * admits (a 16 byte `memory.fill` as a `v128.store`).
+ */
+export const ADMITTED_WASM_FEATURES = [
+  'MutableGlobals', 'SignExt', 'NontrappingFPToInt', 'BulkMemory', 'BulkMemoryOpt', 'ReferenceTypes', 'CallIndirectOverlong', 'Multivalue',
+] as const
+
 /** 128 to the power of each LEB128 byte's place */
 const LEB_SCALE = [1, 2 ** 7, 2 ** 14, 2 ** 21, 2 ** 28]
 

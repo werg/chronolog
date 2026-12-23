@@ -6,7 +6,7 @@
  * ordinary program: it is stored, named and metered like any other, and a host needs no compiler
  * to run it. Pinned to the Binaryen the resumable compiler uses, which loads on first use.
  */
-import { WASI_EXT_IMPORT_MODULE } from './wasm-instrumentation.js'
+import { ADMITTED_WASM_FEATURES, WASI_EXT_IMPORT_MODULE } from './wasm-instrumentation.js'
 import { importsFork, isDynamicMain } from './wasm-dynamic-linking.js'
 import { lowerWasmExceptions } from './wasm-sandbox.js'
 
@@ -33,7 +33,9 @@ export async function compileWasmFork(source: Uint8Array): Promise<Uint8Array> {
     imports: binaryen.getPassArgument('asyncify-imports'),
   }
   try {
-    module.setFeatures(binaryen.Features.All)
+    // Binaryen's own types do not list all of them
+    const known: Readonly<Record<string, number | string | undefined>> = binaryen.Features
+    module.setFeatures(ADMITTED_WASM_FEATURES.reduce((all, name) => all | Number(known[name] ?? reject(`feature_${name}`)), 0))
     for (let i = 0; i < module.getNumExports(); i++) {
       const { name } = binaryen.getExportInfo(module.getExportByIndex(i))
       if (name.startsWith('asyncify_') || name.startsWith(WASM_FORK_GLOBAL_PREFIX)) reject('already_built')
