@@ -276,17 +276,17 @@ mod tests {
             };
             let (inv, module) = super::request_value(&input, &dir).unwrap();
             let result = chronolog_wasi_proof_core::reference::run(inv, &module);
-            match (case["journal"].as_str(), case["unprovable"].as_str(), result) {
+            match (case["journal"].as_str(), case["unprovable"].as_str().or(case["refused"].as_str()), result) {
                 (Some(journal), None, Ok(f)) if f.journal == journal.as_bytes() => {}
                 (Some(journal), None, Ok(f)) => failures.push(format!("{name}:\n  runtime   {journal}\n  reference {}", String::from_utf8_lossy(&f.journal))),
                 (Some(_), None, Err(e)) => failures.push(format!("{name}: reference failed: {e}")),
-                (None, Some(reason), Err(e)) => {
+                (_, Some(reason), Err(e)) => {
                     let import = reason.rsplit(':').next().unwrap();
                     if !e.contains(import) {
                         failures.push(format!("{name}: expected a refusal naming {import}, got {e}"));
                     }
                 }
-                (None, Some(_), Ok(_)) => failures.push(format!("{name}: reference proved an unprovable run")),
+                (_, Some(_), Ok(_)) => failures.push(format!("{name}: reference proved an unprovable run")),
                 _ => failures.push(format!("{name}: fixture needs journal or unprovable")),
             }
         }

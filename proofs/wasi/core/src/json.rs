@@ -109,6 +109,22 @@ pub enum Json {
     Object(Vec<(String, Json)>),
 }
 
+impl Json {
+    /// Whether the value has at most `nodes` values, none deeper than `depth` below it.
+    pub fn within(&self, nodes: &mut usize, depth: usize) -> bool {
+        if *nodes == 0 {
+            return false;
+        }
+        *nodes -= 1;
+        let mut inner = |v: &Json| depth > 0 && v.within(nodes, depth - 1);
+        match self {
+            Json::Array(items) => items.iter().all(inner),
+            Json::Object(fields) => fields.iter().all(|(_, v)| inner(v)),
+            _ => true,
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub enum ParseError {
     /// `JSON.parse` throws a `SyntaxError`.

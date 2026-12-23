@@ -1,9 +1,10 @@
-import { isModuleRejection } from './wasm-compile-budget.js'
+import { isModuleRejection, WASM_TOO_COMPLEX_REJECTION } from './wasm-compile-budget.js'
+import { isDynamicMain } from './wasm-dynamic-linking.js'
 import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, setOwn, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
-  casRef, computeCasHash, parseCasRef, putBlobDag, readMerklePageGraph,
+  CasContentInvalidError, casRef, computeCasHash, parseCasRef, putBlobDag, readMerklePageGraph,
   type CasPartition, type ChronologProgramLimits, type ContentAddressedStore,
 } from '@chronolog/records'
 import { readProofBlob } from './proof-blobs.js'
@@ -24,7 +25,7 @@ import {
   type WasiProcV3Reads,
 } from './wasi-proc-v3.js'
 import { wasiProcUsers } from './wasi-proc-v3-users.js'
-import { getCommittedVfsChildren, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
+import { getCommittedVfsChildren, INVALID_READ, wasiDriveRoot, type VfsEntry } from './wasi-proc-v3-vfs.js'
 import { WASI_PACKAGE_NAME_RE } from './wasi-ext.js'
 import { FuelMeter, WASM_FUEL_GLOBAL_EXPORT } from './wasm-sandbox.js'
 import { getProllyEntrySync } from '@chronolog/prolly'
@@ -52,7 +53,7 @@ export interface WasiProcessStatement {
   readonly io: typeof WASI_PROCESS_IO_PROFILE
   /** `cas:sha256-…` blob DAG root of the executed module bytes. */
   readonly module: string
-  /** SHA-256 hex of the metered module every engine ran; null when the rewriter rejected it. */
+  /** SHA-256 hex of the metered module every engine ran; null when none ran it (it was refused, or its segments do not fit). */
   readonly metered: string | null
   readonly maxMemoryBytes: number
   readonly preState: string
@@ -375,6 +376,7 @@ const EMPTY_READS: WasiProcV3Reads = { entries: {}, dirs: {}, log: [], pure: tru
 function entryWitness(raw: Uint8Array): JsonValue {
   const e = JSON.parse(decodeUtf8(raw)) as VfsEntry & Record<string, unknown>
   if (!isRecord(e) || !['file', 'dir', 'symlink'].includes(e.kind)) throw new Error('WASI_PROCESS_NOT_PROVABLE:drive_entry')
+  if (typeof e.ref === 'string' && !e.pageRoot) throw new Error('WASI_PROCESS_NOT_PROVABLE:file_by_reference')
   const out: Record<string, JsonValue> = { kind: e.kind }
   for (const k of ['ino', 'version', 'mode', 'size', 'pageSize', 'updatedAtMs'] as const) {
     const v = e[k]
@@ -477,6 +479,7 @@ export async function runWasiProcessForProof(
     result = { output: { rejected: 'wasi:trapped' }, reads: { entries: {}, dirs: {}, log: [], pure: false } }
   }
   if (captured.violations.length > 0) throw new Error(`WASI_PROCESS_NOT_PROVABLE:${captured.violations[0]!}`)
+  if ([...programs.values()].some(p => isDynamicMain(p.bytes))) throw new Error('WASI_PROCESS_NOT_PROVABLE:dynamic_linking')
   // posix/v1 records every write inline: a run whose output the runtime records otherwise
   // (files by reference, or refused as too large) is not provable under it.
   if ((result.output as { rejected?: string }).rejected === 'wasi:output_too_large' ||
@@ -489,6 +492,7 @@ export async function runWasiProcessForProof(
     if (JSON.stringify(ans) !== encoded) throw new Error(`WASI_PROCESS_NOT_PROVABLE:answer_order:${key}`)
   }
   const out = result.output as { rejected?: string }
+  if (out.rejected?.startsWith(`${WASM_TOO_COMPLEX_REJECTION}:`) === true) throw new Error('WASI_PROCESS_NOT_PROVABLE:module_too_complex')
   const executables: WasiProcessExecutable[] = [...programs.values()].map(p => ({
     package: p.ref, bin: p.bin, module: casRef(p.wasmHash), env: { ...p.toolEnv }, ...(p.limits === undefined ? {} : { limits: p.limits }),
   }))
@@ -507,8 +511,8 @@ export async function runWasiProcessForProof(
   const rootMaxFuel = invocation.programLimits?.maxFuel
   const rootFloor = rootMaxFuel !== undefined && rootMaxFuel < invocation.maxFuel ? invocation.maxFuel - rootMaxFuel : 0
   const fuelUsed = out.rejected === 'wasi:fuel_exhausted' ? invocation.maxFuel
-    : isModuleRejection(out.rejected) ? 0
-      : invocation.maxFuel - (Number(captured.fuel!.value as bigint) + rootFloor)
+    : isModuleRejection(out.rejected) || captured.fuel === undefined ? 0
+      : invocation.maxFuel - (Number(captured.fuel.value as bigint) + rootFloor)
   const journal = wasiProcessJournal({ module: moduleRef, metered, invocation, reads: observed, output: result.output, fuelUsed })
 
   // The witness: committed entries, listings and page files the run opened, answers and accounts.
@@ -517,13 +521,16 @@ export async function runWasiProcessForProof(
   const entries: Record<string, JsonValue> = {}
   const dirs: Record<string, readonly string[]> = {}
   const nodes = new Map<string, { bytesBase64: string; links: readonly string[] }>()
+  if ([...Object.values(observed.entries), ...Object.values(observed.dirs)].includes(INVALID_READ)) throw new Error('WASI_PROCESS_NOT_PROVABLE:broken_drive')
   if (treeRoot !== null) {
     for (const path of Object.keys(observed.entries).sort(jsCompare)) {
       const raw = getProllyEntrySync(cas, treeRoot, utf8(path), { partition, onMissingCas: onMissing })
       entries[path] = raw === null ? null : entryWitness(raw)
       const e = entries[path]
       if (isRecord(e) && e.kind === 'file' && typeof e.pageRoot === 'string' && e.pageRoot !== '' && typeof e.size === 'number' && e.size > 0) {
-        const graph = await readMerklePageGraph(cas, parseCasRef(e.pageRoot), partition, { maxBytes: 512 * 1024 * 1024 })
+        const graph = await readMerklePageGraph(cas, parseCasRef(e.pageRoot), partition, { maxBytes: 512 * 1024 * 1024 }).catch((error: unknown) => {
+          throw error instanceof CasContentInvalidError ? new Error('WASI_PROCESS_NOT_PROVABLE:broken_file', { cause: error }) : error
+        })
         for (const n of graph.nodes) nodes.set(n.hash, { bytesBase64: bytesToBase64(n.bytes), links: n.links })
       }
     }

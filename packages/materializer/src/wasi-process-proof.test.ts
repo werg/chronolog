@@ -51,6 +51,12 @@ describe('wasi-proc-v3 process proof statements', () => {
     }, 60_000)
   }
 
+  it('proves no run over a drive file that is stored by reference', async () => {
+    const cat = { ...scenario('drive-cat'), args: ['tool', 'cat', '/mnt/f'] }
+    expect((await runScenario({ ...cat, drive: { files: { '/f': 'text' } } })).statement.outcome).toBe('exit')
+    await expect(runScenario({ ...cat, drive: { files: {}, refs: { '/f': 'text' } } })).rejects.toThrow('WASI_PROCESS_NOT_PROVABLE:file_by_reference')
+  })
+
   it('charges the exact fuel the runtime meter consumed, across query restarts', async () => {
     for (const name of ['filter-count', 'reads-log-sql-user', 'pipe']) {
       const s = scenario(name)

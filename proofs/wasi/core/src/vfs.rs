@@ -30,6 +30,11 @@ pub const ERRNO_NOTEMPTY: u32 = 55;
 pub const ERRNO_ROFS: u32 = 69;
 pub const ERRNO_XDEV: u32 = 75;
 
+/// The largest drive file a proof reads or changes: a larger one is recorded by its pages.
+pub const PROVEN_FILE_BYTES: u64 = 16 << 20;
+/// `DRIVE_INLINE_WRITE_BYTES`: past it the runtime records files by reference, which a proof does not.
+const INLINE_WRITE_BYTES: usize = 16 * 1024;
+
 pub const DEVICE_NAMES: [&str; 6] = ["full", "null", "stderr", "stdin", "stdout", "zero"];
 
 /// A committed drive entry (`VfsEntry`), field for field; `None` is an absent JSON member.
@@ -120,6 +125,8 @@ pub struct OverlayNode {
     pub ino: i64,
     pub mode: i64,
     pub bytes: Rc<Vec<u8>>,
+    /// A drive file as the run found it, which no write has changed yet: `PagedFile`'s base.
+    pub base: bool,
     pub target: Option<String>,
     pub updated_at_ms: i64,
     /// The run's phase that wrote it on the drive (`rename`): only the current phase's nodes are
@@ -319,7 +326,7 @@ impl Default for Vfs {
 impl Vfs {
     pub fn new(drive: DriveWitness, packages: Vec<String>, path_inodes: bool, time_ms: i64) -> Vfs {
         let mut tmp_nodes = BTreeMap::new();
-        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: time_ms, phase: None });
+        tmp_nodes.insert(String::from("/"), OverlayNode { kind: NodeKind::Dir, ino: 2, mode: 0o777, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: time_ms, phase: None });
         Vfs {
             drive,
             packages,
@@ -415,9 +422,15 @@ impl Vfs {
         }
         let entry = self.record_mnt_read(&sub)?;
         let Some(e) = entry else { return Ok(None) };
-        let (Some(root), Some(size)) = (e.page_root.as_ref(), e.size) else { return Ok(None) };
-        if e.kind != "file" || root.is_empty() || size == 0 {
+        let size = e.size.unwrap_or(0);
+        if e.kind != "file" || size == 0 {
             return Ok(None);
+        }
+        let Some(root) = e.page_root.as_ref().filter(|root| !root.is_empty()) else {
+            return Err(Stop::Unsupported(alloc::format!("file_by_reference (the drive file {raw}, which is not in pages)")));
+        };
+        if size as u64 > PROVEN_FILE_BYTES {
+            return Err(Stop::Unsupported(alloc::format!("the drive file {raw}, which is larger than 16 MiB")));
         }
         let bytes = self.read_page_file(root, e.page_size)?;
         if bytes.len() as i64 != size {
@@ -467,8 +480,15 @@ impl Vfs {
         if page_count > 64u64.pow(6) || depth != required || (page_count == 0 && tree_root.is_some()) {
             return Err(corrupt("MERKLE_PAGE_MANIFEST_INVALID"));
         }
+        if byte_length as u64 > PROVEN_FILE_BYTES {
+            return Err(corrupt("MERKLE_PAGE_SIZE_MISMATCH"));
+        }
         let mut out = alloc::vec![0u8; byte_length as usize];
         let Some(tree_root) = tree_root else { return Ok(out) };
+        // What a node names must be among its links: only those are there on every device.
+        if !manifest.links.contains(&tree_root) {
+            return Err(corrupt("MERKLE_PAGE_LINK_MISSING"));
+        }
         for index in 0..page_count {
             let mut current = Some(tree_root);
             let mut d = depth;
@@ -482,6 +502,9 @@ impl Vfs {
                 }
                 let mut child = [0u8; 32];
                 child.copy_from_slice(&interior.bytes[slot * 32..slot * 32 + 32]);
+                if child != [0u8; 32] && !interior.links.contains(&child) {
+                    return Err(corrupt("MERKLE_PAGE_LINK_MISSING"));
+                }
                 current = if child == [0u8; 32] { None } else { Some(child) };
                 d -= 1;
             }
@@ -550,12 +573,14 @@ impl Vfs {
         })
     }
 
-    pub fn read_overlay(&self, raw: &str) -> Vec<u8> {
-        match split(raw) {
-            Some((Ns::Tmp, sub)) => self.tmp_nodes.get(&sub).map(|n| (*n.bytes).clone()).unwrap_or_default(),
-            Some((Ns::Mnt, sub)) => self.mnt_overlay.get(&sub).map(|n| (*n.bytes).clone()).unwrap_or_default(),
-            _ => Vec::new(),
-        }
+    /// A file the run put there, and its `base`.
+    pub fn read_overlay(&self, raw: &str) -> (Vec<u8>, bool) {
+        let node = match split(raw) {
+            Some((Ns::Tmp, sub)) => self.tmp_nodes.get(&sub),
+            Some((Ns::Mnt, sub)) => self.mnt_overlay.get(&sub),
+            _ => None,
+        };
+        node.map(|n| ((*n.bytes).clone(), n.base)).unwrap_or_default()
     }
 
     pub fn readdir(&mut self, raw: &str) -> Result<Option<Vec<DirItem>>, Stop> {
@@ -640,11 +665,11 @@ impl Vfs {
     }
 
     pub fn write_file(&mut self, raw: &str, bytes: Vec<u8>, mode: i64) -> Result<u32, Stop> {
-        self.write_file_shared(raw, Rc::new(bytes), mode)
+        self.write_file_shared(raw, Rc::new(bytes), false, mode)
     }
 
     /// `writeFile`, keeping a reference to the writer's buffer (the overlay stores the view).
-    pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, mode: i64) -> Result<u32, Stop> {
+    pub fn write_file_shared(&mut self, raw: &str, bytes: Rc<Vec<u8>>, base: bool, mode: i64) -> Result<u32, Stop> {
         let Some((ns, sub)) = split(raw) else { return Ok(ERRNO_INVAL) };
         if ns != Ns::Tmp && ns != Ns::Mnt {
             return Ok(ERRNO_ROFS);
@@ -668,7 +693,7 @@ impl Vfs {
             }
         };
         let phase = (ns == Ns::Mnt).then_some(self.phase);
-        let node = OverlayNode { kind: NodeKind::File, ino, mode: cur.as_ref().map(|c| c.mode).unwrap_or(mode), bytes, target: None, updated_at_ms: self.time_ms, phase };
+        let node = OverlayNode { kind: NodeKind::File, ino, mode: cur.as_ref().map(|c| c.mode).unwrap_or(mode), bytes, base, target: None, updated_at_ms: self.time_ms, phase };
         if ns == Ns::Tmp {
             self.tmp_nodes.insert(sub, node);
         } else {
@@ -699,7 +724,7 @@ impl Vfs {
         }
         self.next_ino += 1;
         let phase = (ns == Ns::Mnt).then_some(self.phase);
-        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), target: None, updated_at_ms: self.time_ms, phase };
+        let node = OverlayNode { kind: NodeKind::Dir, ino: self.next_ino - 1, mode, bytes: Rc::new(Vec::new()), base: false, target: None, updated_at_ms: self.time_ms, phase };
         if ns == Ns::Tmp {
             self.tmp_nodes.insert(sub, node);
         } else {
@@ -809,15 +834,15 @@ impl Vfs {
             self.moves.push((from, to));
             return Ok(ERRNO_SUCCESS);
         }
-        let bytes = match self.open_committed(from_raw)? {
+        let (bytes, base) = match self.open_committed(from_raw)? {
             // `readRange(0, st.size)`: zero-padded or cut to the stat size.
             Some(mut b) => {
                 b.resize(st.size.max(0) as usize, 0);
-                b
+                (b, true)
             }
             None => self.read_overlay(from_raw),
         };
-        let rc = self.write_file(to_raw, bytes, st.mode)?;
+        let rc = self.write_file_shared(to_raw, Rc::new(bytes), base, st.mode)?;
         if rc != ERRNO_SUCCESS {
             return Ok(rc);
         }
@@ -856,6 +881,9 @@ impl Vfs {
         }
         for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::Symlink) {
             cmds.push(cmd("symlink", alloc::vec![("path", Json::Str((*p).clone())), ("target", Json::Str(e.target.clone().unwrap_or_default()))]));
+        }
+        if entries.iter().filter(|(_, n)| n.kind == NodeKind::File).map(|(_, n)| n.bytes.len()).sum::<usize>() > INLINE_WRITE_BYTES {
+            return Err(Stop::Unsupported(String::from("large_output (more than 16 KiB written to the drive)")));
         }
         for (p, e) in entries.iter().filter(|(_, n)| n.kind == NodeKind::File) {
             cmds.push(cmd(
