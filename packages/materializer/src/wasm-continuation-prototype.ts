@@ -16,7 +16,7 @@ import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOB
 import { stripResidencyGuards } from './wasm-strip-residency.js'
 import {
   completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, isModuleRefusal,
-  type DynamicLinkState, type LinkedModule, type SideModule,
+  type DynamicLinkState, type LinkedModule, type SideModule, MAX_CACHED_LIBRARIES,
 } from './wasm-dynamic-linking.js'
 
 export const WASM_CONTINUATION_TRANSFORM = 'chronolog-asyncify-secondary-memory-prototype/v1' as const
@@ -963,7 +963,7 @@ async function hasIdentity(program: WasmContinuationProgram): Promise<boolean> {
 const compiledSides = new Map<string, WebAssembly.Module>()
 function keepSide(moduleHash: string, module: WebAssembly.Module): WebAssembly.Module {
   compiledSides.set(moduleHash, module)
-  if (compiledSides.size > 64) compiledSides.delete(compiledSides.keys().next().value!)
+  if (compiledSides.size > MAX_CACHED_LIBRARIES) compiledSides.delete(compiledSides.keys().next().value!)
   return module
 }
 const knownTransform = (format: string): boolean => format === WASM_CONTINUATION_TRANSFORM || format === WASM_CONTINUATION_RESIDENT_TRANSFORM

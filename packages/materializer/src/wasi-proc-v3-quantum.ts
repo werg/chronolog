@@ -71,7 +71,7 @@ import {
   type WasmContinuationTransform,
 } from './wasm-continuation-prototype.js'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, MAX_CACHED_LIBRARIES, MAX_LOADED_MODULES, type SideModule } from './wasm-dynamic-linking.js'
 import {
   compileWasmContinuation, compileWasmContinuationSide, loadWasmContinuationCompiler, wasmContinuationCompilerLoaded, sideCompileOptions, type WasmContinuationCompileOptions,
 } from './wasm-continuation-compiler.js'
@@ -976,7 +976,6 @@ const unkept = new Set<string>()
  * here, so a run gets one only when its own builds name that program again.
  */
 const takenSideBuilds = new Map<string, { readonly root: string; readonly program: WasmContinuationProgram }>()
-const MAX_SIDE_BUILDS = 64
 const NO_PINS: ReadonlyMap<string, string> = new Map()
 
 /** Forget the side module builds of this process (tests of `ProgramBuilds`). */
@@ -1035,7 +1034,7 @@ class StepSideBuilds {
       built = compileWasmContinuationSide(main, side.bytes)
       sideBuilds.set(key, built)
       unkept.add(key)
-      if (sideBuilds.size > MAX_SIDE_BUILDS) {
+      if (sideBuilds.size > MAX_CACHED_LIBRARIES) {
         const oldest = sideBuilds.keys().next().value!
         sideBuilds.delete(oldest)
         unkept.delete(oldest)
@@ -1068,7 +1067,7 @@ class StepSideBuilds {
     perfCount('wasm-continuation.side-build-taken')
     takenSideBuilds.delete(key)
     takenSideBuilds.set(key, { root, program })
-    if (takenSideBuilds.size > MAX_SIDE_BUILDS) takenSideBuilds.delete(takenSideBuilds.keys().next().value!)
+    if (takenSideBuilds.size > MAX_CACHED_LIBRARIES) takenSideBuilds.delete(takenSideBuilds.keys().next().value!)
     return program
   }
 

@@ -48,7 +48,7 @@ import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.js'
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
-import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFork, isDynamicMain, isProgramModule, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
+import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, importsFork, isDynamicMain, isProgramModule, MAX_CACHED_LIBRARIES, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
 import { CHRONOLOG_DEVICE, CHRONOLOG_DEVICE_INVALID, chronologDeviceWrite, PendingProcQueryError, sqlTopicQuery, type ChronologDeviceAnswer, type ChronologDeviceRequest } from './wasi-chronolog-device.js'
 import { ChronologFs, type ControlFile, type TopicWrite } from './wasi-chronolog-fs.js'
 import { chronologFileContent, dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, writeWasiFilestat } from './wasi-vfs-router.js'
@@ -610,8 +610,8 @@ const compiledSideCache = new Map<string, WebAssembly.Module>()
 const takenV3Cache = new Map<string, CompiledV3Module>()
 const takenSideCache = new Map<string, WebAssembly.Module>()
 
-function cacheSet<V>(cache: Map<string, V>, key: string, value: V): void {
-  if (cache.size >= MAX_COMPILED_CACHE && !cache.has(key)) cache.delete(cache.keys().next().value!)
+function cacheSet<V>(cache: Map<string, V>, key: string, value: V, limit = MAX_COMPILED_CACHE): void {
+  if (cache.size >= limit && !cache.has(key)) cache.delete(cache.keys().next().value!)
   cache.set(key, value)
 }
 
@@ -639,8 +639,8 @@ export function compileWasiSideModule(side: SideModule, maxMemoryBytes: number, 
   assertWasmCompilable(program)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
   const module = compileWasmSync(program, 'wasi-proc-v3.side')
-  if (stored?.bytes !== undefined) cacheSet(takenSideCache, stored.root!, module)
-  else cacheSet(compiledSideCache, key, module)
+  if (stored?.bytes !== undefined) cacheSet(takenSideCache, stored.root!, module, MAX_CACHED_LIBRARIES)
+  else cacheSet(compiledSideCache, key, module, MAX_CACHED_LIBRARIES)
   return module
 }
 
