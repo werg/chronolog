@@ -320,3 +320,18 @@ fn keys_have_one_spelling() {
         assert!(matches!(Keys::read(&bad), Err(Error::Edit(_))));
     }
 }
+
+/// Otherwise a map would hold a key that no reader can ask for, and that has no spelling in CBOR.
+#[test]
+fn a_step_that_is_none_is_refused_everywhere() {
+    let mut store = Store::new();
+    let tree = store.build(&[0xa0], Some(&mine())).unwrap();
+    let keys = Keys::root(mine());
+    for step in [vec![], vec![9, 1], vec![1, 0xff], vec![3, 1]] {
+        let path = [step];
+        assert!(matches!(store.get(tree, &path), Err(Error::Edit(_))));
+        assert!(matches!(store.edit(tree, &set(&path, ONE), Some(&keys)), Err(Error::Edit(_))));
+        assert!(matches!(store.covered(tree, &set(&path, ONE), Some(&keys)), Err(Error::Edit(_))));
+        assert!(matches!(store.keys_of_edit(tree, &set(&path, ONE), &mine()), Err(Error::Edit(_))));
+    }
+}

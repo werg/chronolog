@@ -309,8 +309,8 @@ with a load of 70, an earlier build took 1.05 to 1.6 times as long there as in C
 | Change 1, 100, 10,000 accounts | 0.0023 (0.0022), 0.076 (0.072), 7.8 (7.5) |
 
 - **The tables are for a public state,** and from before private ones got their blinds. Native, public building and changing are as fast as they were (best of 9 on the same machine:
-  208 ms and 0.0035 ms). In browsers and in Node nothing was measured again.
-- **A private state costs about a third more:** 276 to 281 ms to build, and for 1, 100 and 10,000 changes 0.0047, 0.16 and 33 to 35 ms (native, best of 9). It has 1.44 million nodes.
+  210 ms and 0.0035 ms). In browsers and in Node nothing was measured again.
+- **A private state costs about a third more:** 279 to 285 ms to build, and for 1, 100 and 10,000 changes 0.0047, 0.16 and 32 ms (native, best of 9). It has 1.44 million nodes.
 - **Memory:** a node takes 76 bytes: its digest (32), its parts (40) and how often it is used (4). 1 MB of CBOR with nothing but small numbers makes 2 million nodes and takes 235 MB in
   WebAssembly, or 538 MB if private. 830 KB of small objects take 59 MB and 134 MB. What is not nodes is rows that double when they are full, and lists for the change under way.
 - The witness for 5,000 changed entries is 1.4 MB and has 63,836 hashes. A judge in QuickJS took 15 to 19 s for one of that size with 24,000 hashes (on another, loaded machine). So
