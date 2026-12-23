@@ -807,11 +807,12 @@ export interface LogSessionOptions {
    */
   readonly store?: BytesStore
   /**
-   * What `orderingKey` signed, opened for this log and that key: a sequencer's batches are written
-   * there before anyone sees them, and none is signed that the journal can't answer for. A key found
-   * in use elsewhere, or a journal that is a copy from before, makes `publishBatches` throw
-   * (`CONSENSUS_SIGNED_ELSEWHERE`, `CONSENSUS_JOURNAL_BEHIND`), and nothing is signed. Without a
-   * journal only `store` remembers what was signed, so a copy of it that is started again can sign twice.
+   * What `orderingKey` signed, opened for this log and that key. A sequencer's batches and the votes in
+   * every committee are written there before anyone sees them, and none is signed that the journal can't
+   * answer for. `joinCommittee` needs it. A key found in use elsewhere, or a journal that is a copy from
+   * before, makes `publishBatches` throw (`CONSENSUS_SIGNED_ELSEWHERE`, `CONSENSUS_JOURNAL_BEHIND`), and
+   * nothing is signed. A sequencer without a journal has only `store` to remember what was signed, so a
+   * copy of it that is started again can sign twice.
    */
   readonly signing?: ProtocolStepJournal
   /**

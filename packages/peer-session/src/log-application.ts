@@ -858,7 +858,7 @@ export interface OpenLogApplicationOptions {
   readonly host?: LogServiceApi | null
   /** The device's store: session state and content (programs, SQLite pages). */
   readonly store: BytesStore
-  /** What `orderingKey` signed (`LogSessionOptions.signing`): give it wherever that key settles a domain's batches alone. */
+  /** What `orderingKey` signed (`LogSessionOptions.signing`): give it wherever that key settles a domain's batches, alone or in a committee. */
   readonly signing?: LogSessionOptions['signing']
   /** Content store (defaults to one over `store`). */
   readonly cas?: ContentAddressedStore

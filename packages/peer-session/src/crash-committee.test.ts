@@ -185,6 +185,20 @@ describe('a crash-tolerant committee orders a domain', () => {
     again.close()
     Object.assign(m, { store: new MemoryBytesStore() })
     await expect(net.start(0, {})).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
+    // Nor behind an entry of its own, as a bft-qc member would: it needs a new key
+    await expect(net.start(0, { create: 'lost' })).rejects.toThrow('CONSENSUS_SAFETY_STATE_MISSING')
+    net.close()
+  })
+
+  it('stops at once when the key learns in another domain that its journal is an old copy', async () => {
+    const net = await new Net(3).startAll(), [m, ...others] = net.members
+    net.fact(1); await net.run(10_000, net.settledBy(1))
+    await m!.journal!.lose()
+    const sent = net.sent.filter(s => s.from === 0).length
+    net.fact(2); await net.run(20_000, net.settledBy(2, others))
+    expect(net.sent.filter(s => s.from === 0).length).toBe(sent)
+    expect(m!.driver!.status()).toMatchObject({ phase: 'failed', error: 'CONSENSUS_SAFETY_STATE_MISSING' })
+    expect(others.map(o => o.chain.height >= 2)).toEqual([true, true])
     net.close()
   })
 

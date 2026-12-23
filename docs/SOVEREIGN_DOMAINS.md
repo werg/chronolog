@@ -389,8 +389,8 @@ every incremental case ([measured](AUTHORITY_MODEL.md#10-performance)).
 
 Raft runs exactly like the Malachite driver below, for domains bound to `crash-quorum`, each node signing its commits.
 
-The `LogSession` committee driver runs the step machine, the durable
-journal and the WASI transport, lazily imported only for domains whose binding is `bft-qc` *and*
+The `LogSession` committee driver runs the step machine over the session's `signing`
+journal, and the WASI transport, lazily imported only for domains whose binding is `bft-qc` *and*
 whose local device is a committee member. It produces batch certificates as ordinary evidence and
 publishes them like anchor statements. Every replica, members included, accepts them only through
 the `bft-qc` verifier. [Consensus engines](CONSENSUS_ENGINES.md#the-drivers) describes both drivers.
@@ -406,7 +406,8 @@ journal with the log. If the log holds something else by this key, or more than 
 the key is in use elsewhere or the journal is an old copy: `publishBatches` throws and signs nothing.
 A journal can't notice a copy that hears of nobody. So a sequencer started from a backup has to read
 the log from others first. Only the person who starts it can know that nothing else was signed, and
-says so for that one start (`fromLog`).
+says so for that one start (`fromLog`). The same journal holds the key's votes in committees
+([what the operator must keep](CONSENSUS_ENGINES.md#what-the-operator-must-keep)).
 Whoever replaces a sequencer names a new key, and that key starts with a new journal. If a policy
 names the same key again at an earlier height, the session signs nothing there.
 

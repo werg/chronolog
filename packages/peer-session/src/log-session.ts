@@ -1512,8 +1512,9 @@ export class LogSession {
         return true
       },
     })
-    this.#signing = options.signing ?? null
-    if (this.#signing !== null && this.orderingKey === null) throw new Error('ORDERING_KEY_MISSING: the journal is of what `orderingKey` signed')
+    this.signing = options.signing ?? null
+    if (this.signing !== null && this.orderingKey === null) throw new Error('ORDERING_KEY_MISSING: the journal is of what `orderingKey` signed')
+    if (this.signing !== null && !this.signing.isOf(this.logId, this.orderingKey!.publicKeyHex)) throw new Error('CONSENSUS_JOURNAL_IDENTITY: the journal is of another key or log')
     if (this.#genesis !== null) {
       this.#store?.putGenesis(this.#genesis)
       this.#ensureAuthorityView(this.#genesis)
@@ -8682,7 +8683,7 @@ export class LogSession {
       if (this.#signingBatch.has(domain)) continue
       this.#signingBatch.add(domain)
       try {
-        const before = this.#signing === null ? null : await this.#signedBefore(this.#signing, domain)
+        const before = this.signing === null ? null : await this.#signedBefore(this.signing, domain)
         if (before !== null) {
           // Stopped before anyone had it: the same bytes once more
           if (before !== 'missing' && (await this.ingestCertificates([before])).accepted.length > 0) signed.push(before)
@@ -8695,8 +8696,8 @@ export class LogSession {
         if (this.#signedBatches.has(place) || this.sequenceCertificates(domain).some(c => batchPlace(domain, c.batch) === place)) continue
         const digest = sequenceBatchDigest(this.logId, domain, batch)
         let certificate: SequenceCertificate
-        if (this.#signing !== null) {
-          const { bytes } = await this.#signing.sign({ domain, kind: 'batch', n: batch.height }, () =>
+        if (this.signing !== null) {
+          const { bytes } = await this.signing.sign({ domain, kind: 'batch', n: batch.height }, () =>
             ({ id: digest, bytes: encodeKernelCbor(packCertificate(signSequencerCertificate(this.orderingKey!, this.logId, domain, batch))) }))
           certificate = unpackCertificate(this.logId, domain, decodeKernelCbor(bytes))
         } else {
@@ -8743,7 +8744,7 @@ export class LogSession {
     return known.n === height + 1 && known.bytes !== null ? unpackCertificate(this.logId, domain, decodeKernelCbor(known.bytes)) : 'missing'
   }
   /** What `orderingKey` signed, where the host keeps a journal (`LogSessionOptions.signing`). */
-  readonly #signing: ProtocolStepJournal | null
+  readonly signing: ProtocolStepJournal | null
   /** The height up to which a domain's chain was compared with the journal. */
   readonly #comparedHeights = new Map<string, number>()
 
