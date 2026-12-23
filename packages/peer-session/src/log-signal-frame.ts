@@ -9,10 +9,9 @@
  * Wire (canonical CBOR array):
  *   [1, 'chronolog/log-signal/v1', logId, author, session (16 B), seq, issuedAtMs,
  *    expiresAtMs, topic, to (the recipient's key id, or null), body, signature]
- * with `author` the sender's key id (32 bytes) when the log's authority lists it, else the whole
- * ML-DSA-65 key (1952 B: a guest of an open log, or a device whose key the relay lacks). A receiver
- * looks an id up among the keys it has (`LogKeys`); a frame whose key is missing is held until that
- * key came, never trusted.
+ * with `author` the sender's key id (32 bytes), like the signer of an entry (`log-keys.ts`). A receiver
+ * looks it up among the keys it has; a frame whose key is missing is held until that key came, never
+ * trusted. A relay that lacks it says so, and gets the key beside the frame.
  * with `body` = [0, text] (clear, `encodeLogWire` of the payload) or
  * [1, group, epoch, nonce, ciphertext] (sealed under the log's signal key group). A presence frame
  * may add `[head, steps, stepMs]` before the signature: the presence hash chain it anchors, whose
@@ -25,8 +24,9 @@
  * is the linked device, its session must be the linked session, and the link transcript binds the
  * log. A link frame is not transferable: a receiver never forwards or re-shares one.
  */
-import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, principalIdHexSync, principalOf, sha256Sync, utf8, type CborValue, type KeyHex, type PrincipalId } from '@chronolog/canonical'
+import { assertCanonicalCbor, bytesToHex, encodeCanonicalCbor, hexToBytes, perfCount, sha256Sync, utf8, type CborValue, type PrincipalId } from '@chronolog/canonical'
 import { MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES, signMLDSA65Sync, verifyMLDSA65Sync } from '@chronolog/protocol'
+import type { KeyOf } from './log-keys.js'
 
 export const LOG_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal/v1'
 export const LOG_LINK_SIGNAL_FRAME_DOMAIN = 'chronolog/log-signal-link/v1'
@@ -122,9 +122,6 @@ export class LogSignalAuthorUnknownError extends LogSignalFrameError {
   constructor(readonly keyId: PrincipalId, readonly expiresAtMs: number) { super('SIGNAL_AUTHOR_UNKNOWN') }
 }
 
-/** The key of an id, or null where it isn't here (`LogKeys.get`). */
-export type SignalKeyResolver = (keyId: string) => KeyHex | null
-
 const KEY_ID_BYTES = 32
 
 function bodyCbor(body: LogSignalBody): CborValue {
@@ -139,15 +136,10 @@ function assertFields(fields: LogSignalFrameFields): void {
   }
 }
 
-/**
- * Sign a frame with the device's ML-DSA-65 seed. It names its author by id; `withKey` puts the whole key in the id's place, for
- * those who can't have it yet: a guest of an open log, or a device whose key the relay lacks.
- */
-export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFrameFields, withKey?: KeyHex): LogSignalFrame {
+/** Sign a frame with the device's ML-DSA-65 seed. */
+export function signLogSignalFrame(signingSeed: Uint8Array, fields: LogSignalFrameFields): LogSignalFrame {
   assertFields(fields)
-  if (withKey !== undefined && principalOf(withKey) !== fields.author) throw new LogSignalFrameError('SIGNAL_FRAME_FIELDS_INVALID')
-  const author = hexToBytes(withKey ?? fields.author)
-  const unsigned: CborValue[] = [1n, LOG_SIGNAL_FRAME_DOMAIN, fields.logId, author, hexToBytes(fields.session), BigInt(fields.seq),
+  const unsigned: CborValue[] = [1n, LOG_SIGNAL_FRAME_DOMAIN, fields.logId, hexToBytes(fields.author), hexToBytes(fields.session), BigInt(fields.seq),
     BigInt(fields.issuedAtMs), BigInt(fields.expiresAtMs), fields.topic, fields.to === null ? null : hexToBytes(fields.to), bodyCbor(fields.body)]
   if (fields.chain !== undefined) {
     assertChain(fields.chain, fields.issuedAtMs, fields.expiresAtMs)
@@ -279,18 +271,15 @@ export interface DecodedLogSignalFrame {
   readonly signed: Uint8Array
   readonly signature: Uint8Array
   readonly authorKey: Uint8Array
-  /** Whether the frame named its author by key id, and not by the key. */
-  readonly byKeyId: boolean
 }
 
 /**
  * Decode a frame and check its log binding, without its signature: a receiver drops what it
  * would drop anyway (a replay, an expired frame, one for another device) before paying for the
  * signature (`checkLogSignalFrame`). Throws `LogSignalFrameError` for a malformed or foreign frame,
- * and `LogSignalAuthorUnknownError` for an author key id `resolve` does not resolve (or resolves to
- * a key of another id). Nothing in the result may be acted on before the signature holds.
+ * and `LogSignalAuthorUnknownError` for an author whose key `keyOf` doesn't have. Nothing in the result may be acted on before the signature holds.
  */
-export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, resolve: SignalKeyResolver | null = null): DecodedLogSignalFrame {
+export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, keyOf: KeyOf): DecodedLogSignalFrame {
   if (!(bytes instanceof Uint8Array) || bytes.byteLength > LOG_SIGNAL_MAX_FRAME_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   let value: CborValue
   try { value = assertCanonicalCbor(bytes, LIMITS) } catch { throw new LogSignalFrameError('SIGNAL_FRAME_INVALID') }
@@ -300,7 +289,7 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, resolve: 
   if (f[2] !== logId) throw new LogSignalFrameError('SIGNAL_FRAME_FOREIGN')
   const last = f.length - 1
   const author = f[3], session = f[4], to = f[9], body = f[10], signature = f[last]
-  if (!(author instanceof Uint8Array) || (author.length !== MLDSA65_PUBLIC_KEY_BYTES && author.length !== KEY_ID_BYTES) || !(session instanceof Uint8Array) || session.length !== 16 ||
+  if (!(author instanceof Uint8Array) || author.length !== KEY_ID_BYTES || !(session instanceof Uint8Array) || session.length !== 16 ||
     typeof f[8] !== 'string' || !TOPIC.test(f[8]) || !(to === null || (to instanceof Uint8Array && to.length === 32)) ||
     !(signature instanceof Uint8Array) || signature.length !== MLDSA65_SIGNATURE_BYTES) throw new LogSignalFrameError('SIGNAL_FRAME_INVALID')
   const seq = safe(f[5]), issuedAtMs = safe(f[6]), expiresAtMs = safe(f[7])
@@ -315,21 +304,14 @@ export function decodeLogSignalFrame(bytes: Uint8Array, logId: string, resolve: 
     chain = { head: bytesToHex(head), steps: safe(steps), stepMs: safe(stepMs) }
     assertChain(chain, issuedAtMs, expiresAtMs)
   }
-  const byKeyId = author.length === KEY_ID_BYTES
-  let authorKey = author
-  if (byKeyId) {
-    const keyId = bytesToHex(author) as PrincipalId
-    const resolved = resolve?.(keyId) ?? null
-    // The key must be the one the id names: a resolver is a lookup, never trusted to hash
-    if (resolved === null || resolved.length !== MLDSA65_PUBLIC_KEY_BYTES * 2 || principalOf(resolved) !== keyId) throw new LogSignalAuthorUnknownError(keyId, expiresAtMs)
-    authorKey = hexToBytes(resolved)
-  }
-  const authorId = byKeyId ? bytesToHex(author) as PrincipalId : principalIdHexSync(authorKey), sessionHex = bytesToHex(session)
+  const authorId = bytesToHex(author) as PrincipalId, authorKey = keyOf(authorId)
+  if (authorKey === null) throw new LogSignalAuthorUnknownError(authorId, expiresAtMs)
+  const sessionHex = bytesToHex(session)
   const frame: LogSignalFrame = {
     logId, author: authorId, session: sessionHex, seq, issuedAtMs, expiresAtMs, topic: f[8], to: to === null ? null : bytesToHex(to),
     body: decoded, bytes: bytes.slice(), id: frameId(authorId, sessionHex, seq), signed: true, ...(chain !== undefined ? { chain } : {}),
   }
-  return { frame, signed: encodeCanonicalCbor(f.slice(0, last)), signature, authorKey, byKeyId }
+  return { frame, signed: encodeCanonicalCbor(f.slice(0, last)), signature, authorKey }
 }
 
 function decodeBody(body: CborValue | undefined): LogSignalBody {
@@ -386,6 +368,6 @@ export function checkLogSignalFrame(decoded: DecodedLogSignalFrame): LogSignalFr
  * malformed, foreign or forged frame. Freshness, replay and authorization are the receiver's
  * (`LogSignals`), against its own clock and the log's authority.
  */
-export function verifyLogSignalFrame(bytes: Uint8Array, logId: string, resolve: SignalKeyResolver | null = null): LogSignalFrame {
-  return checkLogSignalFrame(decodeLogSignalFrame(bytes, logId, resolve))
+export function verifyLogSignalFrame(bytes: Uint8Array, logId: string, keyOf: KeyOf): LogSignalFrame {
+  return checkLogSignalFrame(decodeLogSignalFrame(bytes, logId, keyOf))
 }

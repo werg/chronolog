@@ -154,7 +154,7 @@ export { LogDemand, type DemandHooks, type DemandLease, type DemandTarget, type 
 export { PREVIEW_MAX_BYTES, previewsOf, type LogPreview, type PreviewAttachment } from './log-previews.js'
 export { CONTENT_PROGRESS_INTERVAL_MS, type ContentProgress } from './log-content-progress.js'
 export { LogSignals, LogPresence, linkDigestOf, signalMember, signalMemberDevice, type LogSignalsHost, type LogSignalRoute, type LogPresenceMember } from './log-signals.js'
-export { signLogSignalFrame, verifyLogSignalFrame, decodeLogSignalFrame, LogSignalFrameError, LogSignalAuthorUnknownError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody, type SignalKeyResolver } from './log-signal-frame.js'
+export { signLogSignalFrame, verifyLogSignalFrame, decodeLogSignalFrame, LogSignalFrameError, LogSignalAuthorUnknownError, LOG_SIGNAL_FRAME_DOMAIN, LOG_SIGNAL_MAX_FRAME_BYTES, LOG_SIGNAL_MAX_TTL_MS, type LogSignalFrame, type LogSignalBody } from './log-signal-frame.js'
 export { LogPeerMesh, overlayDistances, DEFAULT_MAX_GROUP_NEIGHBOURS, DEFAULT_MAX_LINKS, DEFAULT_DIAL_CONCURRENCY, type LogPeerMeshHost } from './log-peer-mesh.js'
 export { reconcilePeerSessions, PeerFactLink, decodePeerFactMessage, encodePeerFactMessage, type PeerFactMessage, type PeerFactStats, type PeerFactLinkOptions } from './log-peer-facts.js'
 export * from './log-branch.js'
@@ -212,7 +212,7 @@ export { sequencerPolicy, bftPolicy, crashQuorumPolicy, isSequencePolicy, sequen
   packCertificate, unpackCertificate, MAX_BATCH_FACTS, MAX_CERTIFICATE_BYTES, MAX_SEQUENCE_MEMBERS,
   type BatchState, type SequencePolicy, type SequenceKind, type SequenceMember, type SequenceBatch, type SequenceHeader, type SequenceCertificate, type SequenceChain, type PackedCertificate, type MemberSignature } from './settled-sequence.js'
 export { AuthorityRoots, authorityRoot, programsRoot } from './authority-roots.js'
-export type { WholeKey } from './log-keys.js'
+export { idOfKey, keysBeside, type KeyOf, type WholeKey, wholeKeys } from './log-keys.js'
 export type { TakeOptions, WholeEntry } from './entry-log.js'
 export type { AudienceQuestion, AudienceRegister, CohortRegister, SeatRegister } from './authority-seats.js'
 export { checkNamedRight, signRight, type NamedRight } from './shown-rights.js'

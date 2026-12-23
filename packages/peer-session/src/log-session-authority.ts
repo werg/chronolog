@@ -14,6 +14,7 @@ import type { ServiceCursor } from './log-session-store.js'
 import { isGenesisOf } from './genesis-parts.js'
 
 export interface LogSessionAuthorityAccess {
+  passKeys(keys: readonly WholeKey[]): void
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
   pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
   takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
@@ -162,6 +163,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
 
     if (!isGenesisOf(response.genesis, session.logId)) throw new Error('SESSION_GENESIS_MISMATCH')
     repairServiceVotes(session, response)
+    session.passKeys(response.keys)
     // What is missing or wrong is fetched when it is read
     await session.takeCheckpointContent(content).catch(() => undefined)
     // Install an offered authority checkpoint before pulling authority so cold readers skip historical

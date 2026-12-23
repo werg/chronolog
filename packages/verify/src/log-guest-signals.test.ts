@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { KEY_SCHEME, utf8 } from '@chronolog/canonical'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import {
@@ -44,7 +44,7 @@ it('public guest signal writes, but not watches, follow policy changes made over
     const send = host.relaySignalFrame(logId, signLogSignalFrame(guest.signingSeed, {
       logId, author: guest.id, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
       topic: 'ping', to: null, body: { kind: 'clear', text: '0' },
-    }, guest.publicKeyHex).bytes, null)
+    }).bytes, null, [[KEY_SCHEME, guest.publicKey]])
     if (allowed) await expect(send).resolves.toHaveProperty('seq')
     else await expect(send).rejects.toThrow('SIGNAL_UNAUTHORIZED')
   }
@@ -81,7 +81,7 @@ it('a signed-in guest whose accepted fact carried a valid sign-in uses signals f
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
     logId, author: who.id, session: 'cd'.repeat(16), seq: ++seq, issuedAtMs: clock.t, expiresAtMs: clock.t + 30_000,
     topic: 'probe', to: null, body: { kind: 'clear', text: '0' },
-  }, who.publicKeyHex).bytes, null)
+  }).bytes, null, [[KEY_SCHEME, who.publicKey]])
   const signIn = (ttlMs: number) => guest.writeAsGuest({ accountId: 'acct:visitor',
     attestation: host.issueJoinAttestation(logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: clock.t, ttlMs }) })
 
@@ -139,7 +139,7 @@ it('a banned key sends no signals on a page anyone may write: the relay refuses 
   const relay = (who: LogPrincipalIdentity) => host.relaySignalFrame(logId, signLogSignalFrame(who.signingSeed, {
     logId, author: who.id, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs: Date.now(), expiresAtMs: Date.now() + 30_000,
     topic: 'probe', to: null, body: { kind: 'clear', text: '0' },
-  }, who.publicKeyHex).bytes, null)
+  }).bytes, null, [[KEY_SCHEME, who.publicKey]])
   const poll = (who: LogPrincipalIdentity) => host.authorizeSignalWatch(signHostRequest({ to: host.address, action: 'signal_poll', logId, signer: who, issuedAtMs: Date.now(), body: {} }))
 
   // Anyone may write, so an anonymous key signals, and a member's device holds its presence

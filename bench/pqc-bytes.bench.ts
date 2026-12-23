@@ -38,9 +38,9 @@ const rtc = frame('rtc', encodeLogWire(rtcPayload), 'aa'.repeat(32))
 const cursor = frame('cursor', encodeLogWire({ x: 120, y: 340 }), null)
 const relayRequest = (bytes: Uint8Array, to: string | null) => encodeLogWire([logId, bytes, to])
 const rows = {
-  entry: { binary: entryBin.byteLength, peerWireJson: factWire.length, keyAndSignature: 1952 + 3309 },
-  presenceFrame: { binary: presence.bytes.byteLength, keyAndSignature: 1952 + 3309 },
-  cursorFrame: { binary: cursor.bytes.byteLength, keyAndSignature: 1952 + 3309 },
-  rtcOfferFrame: { binary: rtc.bytes.byteLength, sdpBytes: sdp.length, fromToKeysHex: 2 * 3904, keyAndSignature: 1952 + 3309, relayRequestJson: relayRequest(rtc.bytes, peer.publicKeyHex).length },
+  entry: { binary: entryBin.byteLength, peerWireJson: factWire.length, idAndSignature: 32 + 3309 },
+  presenceFrame: { binary: presence.bytes.byteLength, idAndSignature: 32 + 3309 },
+  cursorFrame: { binary: cursor.bytes.byteLength, idAndSignature: 32 + 3309 },
+  rtcOfferFrame: { binary: rtc.bytes.byteLength, sdpBytes: sdp.length, fromToKeysHex: 2 * 3904, idAndSignature: 32 + 3309, relayRequestJson: relayRequest(rtc.bytes, peer.publicKeyHex).length },
 }
 console.log(`PQC_BYTES ${JSON.stringify(rows)}`)

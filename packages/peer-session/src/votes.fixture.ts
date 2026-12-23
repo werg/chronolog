@@ -26,7 +26,7 @@ export async function giveVotes(from: LogSession, to: LogSession, domains: reado
 }
 /** The votes for a certificate of `domain`. */
 export const votesFor = async (session: LogSession, domain: string) =>
-  ({ authorityVotes: await session.openedVotes(AUTHORITY_DOMAIN), votes: domain === AUTHORITY_DOMAIN ? [] : await session.openedVotes(domain) })
+  ({ authorityVotes: await session.openedVotes(AUTHORITY_DOMAIN), votes: domain === AUTHORITY_DOMAIN ? [] : await session.openedVotes(domain), keyOf: session.keyOf })
 /** A vote by `key` on `domain`, as somebody may sign it who follows no rule: `list` names copies in hex, `after` is the id of the vote before. */
 export async function signedVote({ publicKey, signingSeed }: Voter, { logId, domain, at, after = null, list = [], ...vote }: Partial<Omit<Vote, 'list'>> & { readonly logId: string; readonly domain: string; readonly at: number; readonly after?: string | null | undefined; readonly list?: readonly (readonly [string, number | null])[] }): Promise<GivenEntry & { readonly id: string; readonly at: number }> {
   const head = { log: hexToBytes(logId), domain: votesDomain(domain), by: principalIdSync(publicKey), at }
@@ -36,5 +36,5 @@ export async function signedVote({ publicKey, signingSeed }: Voter, { logId, dom
 /** A checkpoint with this root, said by `signer` alone, on its way to the service `to`: right in form, whoever signs and whatever the log holds. */
 export async function rootSaidBy(signer: Voter, to: string, { logId, domain, throughMs, root, now = throughMs, bundle }: { readonly logId: string; readonly domain: string; readonly throughMs: number; readonly root: string; readonly now?: number; readonly bundle?: LogCheckpoint['bundle'] }): Promise<SignedHostRequest<PublishedCheckpoint>> {
   const { entry } = await signedVote(signer, { logId, domain, at: now, root: { through: throughMs, authority: throughMs, root: hexToBytes(root) } })
-  return signHostRequest({ to, action: 'publish_checkpoint', logId, issuedAtMs: now, signer, body: { domain, throughMs, before: [], votes: [showRoot({ entry, sealing: null, key: signer.publicKey })], state: null, ...(bundle === undefined ? {} : { bundle }) } })
+  return signHostRequest({ to, action: 'publish_checkpoint', logId, issuedAtMs: now, signer, body: { domain, throughMs, before: [], votes: [showRoot({ entry, sealing: null })], state: null, ...(bundle === undefined ? {} : { bundle }) } })
 }

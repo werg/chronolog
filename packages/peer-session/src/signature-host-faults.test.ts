@@ -11,7 +11,8 @@ import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type * as Mldsa65 from '../../protocol/src/mldsa65.js'
 import { genesisRecordOf } from './log-session-genesis.js'
 import { admitAs, AUTHORITY_DOMAIN, createAuthorityEntry, signHostRequest, signJoinAttestation, verifyHostRequestSignature } from './datalog-authority.js'
-import { entryHolds, entryRow, keysById, votesRecord } from './entry-log.js'
+import { entryHolds, entryRow, votesRecord } from './entry-log.js'
+import { keysBeside } from './log-keys.js'
 import { checkedEntry } from './log-entries.js'
 import type { LogApplicationSession } from './log-application.js'
 import { LogAuthorityView } from './log-authority-view.js'
@@ -56,7 +57,7 @@ describe('a signature that this device could not check', () => {
     const askers: [string, () => unknown, unknown][] = [
       ['entry', () => entryHolds(vote, () => me.publicKey), true],
       ['request', () => verifyHostRequestSignature(request), true],
-      ['entry', () => checkedEntry(genesis, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry, keysById(entry.keys)) !== null, true],
+      ['entry', () => checkedEntry(genesis, genesisRecordOf(genesis, AUTHORITY_DOMAIN)!, entry.entry, keysBeside(entry.keys)) !== null, true],
       ['claim', () => verifyClaim(signed), false],
     ]
     for (const [name, ask, answer] of askers) {

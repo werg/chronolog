@@ -22,10 +22,10 @@ export interface WrongRoot {
 }
 
 /** The vote with its root and nothing else. */
-export function showRoot({ entry, sealing, key }: OpenedEntry): ShownEntry {
+export function showRoot({ entry, sealing }: OpenedEntry): ShownEntry {
   const { head, seed, parts, seal: { signatures, together } } = decodeEntry(entry)
   return {
-    head, key, parts: ['under', 'root'].map(name => showPart(seed, parts, parts.findIndex(p => p[0] === name))),
+    head, parts: ['under', 'root'].map(name => showPart(seed, parts, parts.findIndex(p => p[0] === name))),
     seal: { signatures: [signatures[0]!], ...(together === undefined ? {} : { together }) }, ...(sealing === null ? {} : { sealing }),
   }
 }

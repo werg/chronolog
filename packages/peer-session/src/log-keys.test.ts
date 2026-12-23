@@ -1,10 +1,10 @@
-import { KEY_SCHEME, bytesToHex, hexToBytes, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
 import { signHostRequest } from './datalog-authority.js'
 import { notaryPolicy } from './log-anchors.js'
 import { LogApplicationSession } from './log-application.js'
-import { LogKeys, MAX_KEYS_ASKED, idOfKey, type WholeKey } from './log-keys.js'
+import { LogKeys, MAX_KEYS_ASKED, idOfKey, keysBeside, wholeKeys, type WholeKey } from './log-keys.js'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 
@@ -17,34 +17,48 @@ describe('the keys a log keeps by their ids', () => {
     const kept: PrincipalId[] = [], keys = new LogKeys(id => { kept.push(id) })
     // The same first bytes, so that whoever is recognized by them is still told apart
     const [a, b, c] = [keyOf(1, 1), keyOf(1, 2), keyOf(3)]
-    for (const key of [a, b, a, a, b]) keys.learn(key)
-    expect(keys.add(bytesToHex(a))).toBe(idOf(a))
+    for (const key of [a, b, a, a, b]) expect(keys.add(key)).toBe(idOf(key))
     expect(kept).toEqual([idOf(a), idOf(b)])
-    expect([a, b, c].map(key => keys.get(idOf(key)))).toEqual([bytesToHex(a), bytesToHex(b), null])
+    expect([a, b, c].map(key => keys.get(idOf(key)))).toEqual([a, b, null])
     expect(keys.lacks([idOf(a), idOf(c), idOf(c)])).toEqual([idOf(c)])
     // An id is no key, and neither is anything of another length
-    keys.learn(new Uint8Array(32)); keys.add(idOf(c)); keys.add('00')
+    keys.add(new Uint8Array(32)); keys.pass(new Uint8Array(32))
     expect(kept).toHaveLength(2)
     // Restored without being written again
     const again = new LogKeys(id => { kept.push(id) })
     again.restore([whole(a), ['other', b], [KEY_SCHEME, new Uint8Array(5)]] as readonly WholeKey[])
-    expect([again.get(idOf(a)), again.get(idOf(b)), kept.length]).toEqual([bytesToHex(a), null, 2])
+    expect([again.get(idOf(a)), again.get(idOf(b)), kept.length]).toEqual([a, null, 2])
   })
 
   it('takes from an answer only what it asked for, by the hash of what came', () => {
     const keys = new LogKeys(), [a, b, c] = [keyOf(1), keyOf(2), keyOf(3)]
-    expect(keys.takeAnswer([idOf(a), idOf(b)], [whole(c), ['ml-dsa-44', a], whole(b), whole(b)] as readonly WholeKey[])).toBe(1)
+    expect(keys.takeAnswer([idOf(a), idOf(b)], [whole(c), ['ml-dsa-44', a], whole(b), whole(b)] as readonly WholeKey[])).toEqual([idOf(b)])
     expect([a, b, c].map(key => keys.get(idOf(key)) !== null)).toEqual([false, true, false])
-    expect(keys.takeAnswer([idOf(b)], [whole(b)])).toBe(0)
+    expect(keys.takeAnswer([idOf(b)], [whole(b)])).toEqual([idOf(b)])
+    expect(keys.takeAnswer([], [whole(a)])).toEqual([])
     for (const none of [null, [], [KEY_SCHEME], [KEY_SCHEME, a, 1], ['', a], [KEY_SCHEME, bytesToHex(a)], [KEY_SCHEME, a.slice(1)]]) expect(idOfKey(none)).toBeNull()
   })
 
   it('has keys that came beside something for that alone', () => {
     const keys = new LogKeys(), [a, b] = [keyOf(1), keyOf(2)]
-    keys.add(bytesToHex(a))
-    const beside = keys.beside([whole(b)])
-    expect([beside.get(idOf(a)), beside.get(idOf(b)), beside.get(idOf(keyOf(3)))]).toEqual([bytesToHex(a), bytesToHex(b), null])
+    keys.add(a)
+    const beside = keysBeside([whole(b)], keys.get)
+    expect([beside(idOf(a)), beside(idOf(b)), beside(idOf(keyOf(3)))]).toEqual([a, b, null])
     expect(keys.get(idOf(b))).toBeNull()
+    expect(wholeKeys([idOf(b), idOf(a), idOf(b), idOf(keyOf(3))], beside)).toEqual([whole(b), whole(a)])
+  })
+
+  it('keeps those of what is gone in a moment only for a while, and stores none of them', () => {
+    const stored: PrincipalId[] = [], keys = new LogKeys(id => { stored.push(id) }), nth = (i: number) => { const key = keyOf(4); key[0] = i & 255; key[1] = i >> 8; return key }
+    keys.add(keyOf(1))
+    for (let i = 0; i <= 4096; i++) keys.pass(nth(i))
+    expect([keys.get(idOf(nth(0))), keys.get(idOf(nth(1))), keys.get(idOf(nth(4096)))]).toEqual([null, nth(1), nth(4096)])
+    expect([keys.stays(idOf(nth(1))), keys.stays(idOf(keyOf(1)))]).toEqual([false, true])
+    // One that something kept was signed with stays after all
+    keys.add(nth(1))
+    for (let i = 5000; i < 9200; i++) keys.pass(nth(i))
+    expect(keys.get(idOf(nth(1)))).toEqual(nth(1))
+    expect(stored).toEqual([idOf(keyOf(1)), idOf(nth(1))])
   })
 })
 
@@ -68,8 +82,8 @@ describe('asking the service for keys', () => {
     expect(await ask(host, [member.id, owner.id])).toEqual([[KEY_SCHEME, member.id], [KEY_SCHEME, owner.id]])
     // A stranger's signal is refused, and its key is not remembered
     const issuedAtMs = Date.now()
-    const frame = signLogSignalFrame(stranger.signingSeed, { logId, author: stranger.id, session: 'ab'.repeat(16), seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 30_000, topic: 'x', to: null, body: { kind: 'clear', text: '1' } }, stranger.publicKeyHex)
-    await expect(host.relaySignalFrame(logId, frame.bytes)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    const frame = signLogSignalFrame(stranger.signingSeed, { logId, author: stranger.id, session: 'ab'.repeat(16), seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 30_000, topic: 'x', to: null, body: { kind: 'clear', text: '1' } })
+    await expect(host.relaySignalFrame(logId, frame.bytes, null, [whole(stranger.publicKey)])).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     expect(await ask(host, [stranger.id])).toEqual([])
     // They are stored: a service started anew has them
     expect(await ask(new LogService({ identity, store }), [member.id])).toEqual([[KEY_SCHEME, member.id]])
@@ -109,18 +123,18 @@ describe('a device that lacks a key', () => {
     const b = await open(member)
     await b.signals.send('hello', 'here I am')
     await vi.waitFor(() => expect(heard).toEqual([{ payload: 'here I am', authorId: member.id }]), { timeout: 10_000 })
-    expect(c.session.keys.get(member.id)).toBe(member.publicKeyHex)
+    expect(c.session.keys.get(member.id)).toEqual(member.publicKey)
     const [, ids] = asked.mock.calls.at(-1)!
     expect(ids).toEqual([member.id])
     // Nobody makes it ask for, or keep, the key of somebody who isn't on the log
     const calls = asked.mock.calls.length, nobody = createLogIdentity()
     await c.session.wantKeys([nobody.id])
-    c.session.takeKeys([whole(hexToBytes(nobody.publicKeyHex))])
+    c.session.takeKeys([whole(nobody.publicKey)])
     expect([asked.mock.calls.length, c.session.keys.get(nobody.id)]).toEqual([calls, null])
     // It is there after a restart, with no service
     await c.close()
     const offline = await LogApplicationSession.open({ genesis, identity: late, store, syncIntervalMs: 0 })
     context.onTestFinished(() => offline.close())
-    expect(offline.session.keys.get(member.id)).toBe(member.publicKeyHex)
+    expect(offline.session.keys.get(member.id)).toEqual(member.publicKey)
   }, 60_000)
 })

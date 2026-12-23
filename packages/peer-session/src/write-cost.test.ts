@@ -10,7 +10,7 @@ import { decodeLogValue, encodeLogValue } from './log-wire.js'
 const GROUP = 'c5'.repeat(32), KEY = new Uint8Array(32).fill(5)
 
 /** The bytes of a pull's answer but for what a domain's signers say of it: that comes with their next word, whoever wrote. */
-const withoutSigners = ({ down, answer }: { readonly down: number; readonly answer: unknown }) => down - encodeLogValue((answer as { result: { anchors: unknown } }).result.anchors).length
+const withoutSigners = ({ down, answer }: { readonly down: number; readonly answer: unknown }) => down - encodeLogValue((answer as { result: { votes: unknown } }).result.votes).length
 
 async function page() {
   const clock = { t: Date.now() }, now = () => clock.t
@@ -44,7 +44,7 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
   await writer.session.syncWithHost()
   const size = writer.session.heldEntries(domain)![0]!.entry.length, sent = writer.calls.filter(c => c.method === 'submitEntries'), pulled = writer.calls.filter(c => c.method === 'pullAfter')
   expect(size).toBeGreaterThan(5_000)
-  // Up: the entry's bytes, its author's key, and little else
+  // Up: the entry's bytes, its author's key since it is their first, and little else (`keys-beside.test.ts`)
   expect(sent).toHaveLength(1)
   expect(sent[0]!.up).toBeLessThan(size + 1_952 + 300)
   expect(sent[0]!.down).toBeLessThan(250)

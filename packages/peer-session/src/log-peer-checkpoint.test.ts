@@ -127,7 +127,7 @@ describe('checkpoints from peers', () => {
     const root = (ref as { hash: string }).hash
     const forgedNodes: { hash: string; encoded: Uint8Array; partition: 'public' }[] = []
     for (const hash of await owner.cas.reachableExcept([root], new Set())) forgedNodes.push({ hash, encoded: (await owner.cas.getTransferBody(hash, 'none'))!.body, partition: 'public' })
-    owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref] } }, nodes: forgedNodes } : null
+    owner.session.peerCheckpoint = async domain => domain === 'feed' ? { checkpoint: { ...real.checkpoint, bundle: { roots: [root], refs: [ref] } }, keys: real.keys, nodes: forgedNodes } : null
 
     const joiner = await coldJoin(page, { serviceWaitMs: 1_500 })
     await vi.waitFor(() => expect(joiner.checkpointNotes.get('feed')).toBe('CHECKPOINT_STATE_INVALID'), { timeout: 30_000, interval: 100 })

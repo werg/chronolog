@@ -1,7 +1,7 @@
 import { checkedEntry } from './log-entries.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { written, held } from './entries.fixture.js'
-import { keysById } from './entry-log.js'
+import { keysBeside } from './log-keys.js'
 import { perfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import type { DomainProgram } from '@chronolog/kernel'
@@ -30,7 +30,7 @@ describe('batch-signed writes', () => {
     expect(proofs.map(p => [p.together?.count, p.together?.index])).toEqual(burst.map((_, i) => [8, i]))
     expect(new Set(proofs.map(p => p.signatures[0]!.join())).size).toBe(1)
     // Alone, from its own bytes
-    for (const w of sent(burst)) expect(checkedEntry(genesis, genesis.domains.find(d => d.domain === 'notes')!, w.entry, keysById(w.keys))).not.toBeNull()
+    for (const w of sent(burst)) expect(checkedEntry(genesis, genesis.domains.find(d => d.domain === 'notes')!, w.entry, keysBeside(w.keys))).not.toBeNull()
     // A lone write; then two writes with an await between them: never held back for a batch
     const pending = append(9)
     // Signed within this turn's microtasks: no timer, no wait for more writes

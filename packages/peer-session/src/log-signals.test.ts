@@ -1,3 +1,4 @@
+import type { WholeKey } from './log-keys.js'
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -401,10 +402,10 @@ describe('signals on the mesh and the relay', () => {
     const refused = new Map<string, number>()
     const host = {
       address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
-      relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
-        const author = verifyLogSignalFrame(frame, logId, id => [owner, visitor].find(who => who.id === id)?.publicKeyHex ?? null).author
+      relaySignalFrame: async (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
+        const author = verifyLogSignalFrame(frame, logId, id => [owner, visitor].find(who => who.id === id)?.publicKey ?? null).author
         sent.set(author, (sent.get(author) ?? 0) + 1)
-        try { return await service.relaySignalFrame(logId, frame, to) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
+        try { return await service.relaySignalFrame(logId, frame, ...rest) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
       },
       watchSignals: service.watchSignals.bind(service),
     } as unknown as LogServiceApi

@@ -14,8 +14,8 @@ import type {GivenEntry,RestoreStep,StoredLogEntry} from './log-session-types.js
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
-import { asSent, keysById, shownOpenly, signerKeys, type EntryLogs, type KeptEntry, type KeyOf } from './entry-log.js'
-import type { WholeKey } from './log-keys.js'
+import { asSent, shownOpenly, signerKeys, type EntryLogs, type KeptEntry } from './entry-log.js'
+import { keysBeside, type KeyOf, type WholeKey } from './log-keys.js'
 
 export interface LogSessionRecoveryAccess {
   readonly store: LogSessionStore | null
@@ -96,7 +96,7 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
 export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[]; /** The votes on each domain, the earliest first. */ readonly votes?: ReadonlyMap<string, readonly Uint8Array[]>; /** The whole keys of who signed all of these. */ readonly keys: readonly WholeKey[] }
 export async function restoreLog(params:{service:LogServiceApi; history:LogHistorySource; signer:LogSession['identity']; now?:()=>number}) {
   const {service,history,signer} = params
-  const {logId} = history.genesis, keyOf = keysById(history.keys)
+  const {logId} = history.genesis, keyOf = keysBeside(history.keys)
   const req = async(step:RestoreStep) => signHostRequest({logId,to:service.address,action:'restore_log',body:{step},signer,issuedAtMs:params.now?.() ?? (await service.info()).nowMs})
   await service.beginRestore({genesis:history.genesis,request:await req('begin')})
   for (const domain of new Set(history.entries.map(e=>e.domain))) {
