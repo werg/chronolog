@@ -5,16 +5,6 @@ import { canonicalJson, type JsonValue } from './json.js'
 import { verifyMLDSA65Sync } from './primitives.js'
 
 /**
- * One derivation's exact identity and result: the `chronolog-drv/v2` node, the output it
- * yields, and the runtime that evaluates it. Hashes identify; recomputation verifies.
- */
-export interface ComputationResult {
-  readonly drvRef: string
-  readonly outputRef: string
-  readonly runtime: string
-}
-
-/**
  * Kinds of derivation claim. Every kind binds a deterministic, pinned derivation to its output,
  * so anyone who re-derives can check it:
  * - `build`: a reducer or library package (`chronolog-pkg/v1`) built from source;
@@ -125,13 +115,6 @@ export function claimId(claim: Pick<SignedClaim, 'payload' | 'signer'>): string 
   return bytesToHex(sha256Sync(utf8(`${CLAIM_ID_DOMAIN}${claim.signer}:${canonicalClaimMessage(claim.payload)}`)))
 }
 
-/** The computation a derivation claim asserts. */
-export function claimComputation(claim: SignedClaim): ComputationResult {
-  const { drvRef, outputRef, runtime } = claim.payload
-  if (drvRef === undefined || runtime === undefined) throw new Error('CLAIM_NOT_A_DERIVATION')
-  return { drvRef, outputRef, runtime }
-}
-
 /**
  * A challenge (the `$builders` `challenge` action): the challenger re-derived `drvRef` and got
  * `recomputedOutput`, not the claim's `claimedOutput`. The operation author is the challenger.
@@ -153,11 +136,4 @@ export function createDerivationChallenge(claim: SignedClaim, recomputedOutput: 
     action: 'challenge', drvRef: claim.payload.drvRef!, claimedOutput: claim.payload.outputRef, recomputedOutput, challenger,
     claim: structuredClone(claim),
   }
-}
-
-export type ReplayPartition = 'log' | 'public'
-
-/** Public replays certify control state. Whole-log replays certify application state. */
-export function replayClaimKind(partition: ReplayPartition): 'state' | 'control' {
-  return partition === 'public' ? 'control' : 'state'
 }

@@ -39,10 +39,8 @@ export type {
   ParsedSemver,
   RuntimeCompatibilityResult,
   EventPayload,
-  FuelPolicy,
   JsonValue,
   RuntimeManifest,
-  TopicBinding,
   TopicUpdate,
 } from '@chronolog/protocol'
 export { STANDARD_MODULE_SOURCES, STANDARD_MODULE_IMPORTS } from '@chronolog/materializer/std-modules'

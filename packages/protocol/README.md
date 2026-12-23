@@ -20,6 +20,6 @@ Shared primitives every Chronolog package decodes with the same code: ML-DSA-65 
 
 `standard-constants.ts` holds key and signature sizes and the hex patterns built on them. `std-program-refs.generated.ts` pins the standard programs' CAS refs (regenerate with `pnpm std:generate`). `keyed-map.ts` is the bounded map layout the standard programs share, and `branch-policy.ts` is the TypeScript twin of `chronolog/publications` branch reads.
 
-## JSON values and reducer bindings
+## JSON values and reducer limits
 
-`json.ts` holds bounded canonical JSON (`canonicalJson`, `normalizeJsonValue`) and its canonical CBOR bridge (`jsonToCbor`, `cborToJson`). `reducers.ts` holds the `$reducers` binding schema (`ReducersConfig`, `assertValidReducersConfig`), control topics, the reducer runtime manifest and per-call limits. The v2 operation and genesis codec (`chronolog/op/v1`) and fork lineages are gone with the v2 sequence-records proof: page logs prove over `SignedFact`s (`proofs/sequence/page`).
+`json.ts` holds bounded canonical JSON (`canonicalJson`, `normalizeJsonValue`) and its canonical CBOR bridge (`jsonToCbor`, `cborToJson`). `reducers.ts` holds the reducer runtime manifest and the per-call limits.

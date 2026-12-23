@@ -41,7 +41,6 @@ const PINNED_FILES: Readonly<Record<string, string>> = Object.freeze({
   'wasm_exec.js': '0c949f4996f9a89698e4b5c586de32249c3b69b7baadb64d220073cc04acba14',
   'wasm_exec_node.js': '86b8ce546ecaa462544f3736adc4c19264eedd257c2ec427c9abc6debc1ee184',
 })
-export const ESBUILD_BUILDER_ID = `esbuild-wasm@${ESBUILD_WASM_VERSION}`
 /** The builder descriptor: the drv `fn` of every packer build. */
 export const ESBUILD_BUILDER_DESCRIPTOR = utf8(canonicalJson({
   format: 'chronolog-builder/v1',

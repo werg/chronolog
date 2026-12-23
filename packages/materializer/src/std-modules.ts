@@ -66,19 +66,6 @@ export async function standardProgramStanding(host: StandardProgramHost, specifi
   return bound < release ? 'older' : bound > release ? 'newer' : 'differs'
 }
 
-// Exact standard-module refs which resolve no imports through the ambient map.
-const BUILTIN_ONLY_STD_REFS = new Set(
-  Object.entries(STANDARD_MODULE_SOURCES)
-    .filter(([, source]) => [...source.matchAll(/\bfrom\s+['"]([^'"]+)['"]|\bimport\s+['"]([^'"]+)['"]/gu)]
-      .every(match => (match[1] ?? match[2]!).startsWith('chronolog:')))
-    .map(([specifier]) => STANDARD_MODULE_IMPORTS[specifier]!),
-)
-
-/** Whether this exact shipped standard module is independent of the ambient import map. */
-export function isBuiltinOnlyStandardModule(ref: string): boolean {
-  return BUILTIN_ONLY_STD_REFS.has(ref)
-}
-
 /** Seed all standard audited ES modules into CAS (public partition) and return their pinned import map entries. */
 export async function seedStandardModules(cas: ContentAddressedStore): Promise<Record<string, string>> {
   // Persist the public leaves together. Even a warm seed must check

@@ -8,7 +8,7 @@
  *   another call: a call goes to a worker with nothing in flight, and when every worker is busy a
  *   fresh one starts. Where workers cannot run (no `spawn`, not started yet, failed to start) the
  *   same host runs its calls on an in-process endpoint: the same messages, proxies and host reads.
- * - `inProcessReducerHost`: a bare `QuickJsSandbox` per kernel (tests and explicit callers).
+ * - A caller may pass a bare `QuickJsSandbox` as `sandbox`.
  */
 import type { MachineWorkingSet } from './machine-bridge.js'
 import { CasMissingNodeError } from '@chronolog/records'

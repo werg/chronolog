@@ -63,10 +63,6 @@ export function qualifyProtocolEngineArtifact(manifest: ProtocolEngineManifest, 
   if (pinned.artifacts[target] !== sha256) throw new Error('PROTOCOL_ENGINE_ARTIFACT_MISMATCH')
   return Object.freeze({ target, sha256 })
 }
-export function singleProtocolEngineManifest(profile: ProtocolEngineProfile, target: string, sha256: string): ProtocolEngineManifest {
-  return immutableProtocolEngineManifest({ format: 'chronolog-protocol-engine/v1', profile, core: PROTOCOL_ENGINE_CORES[profile],
-    wire: PROTOCOL_ENGINE_WIRE, artifacts: { [target]: sha256 } })
-}
 export function encodeProtocolStep(input: ProtocolStepInput): Uint8Array {
   const bytes = new TextEncoder().encode(JSON.stringify(input))
   if (bytes.length < 1 || bytes.length > PROTOCOL_ENGINE_MAX_BYTES) throw new Error('PROTOCOL_ENGINE_WIRE_LIMIT')
