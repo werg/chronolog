@@ -136,7 +136,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
     clock.set(1_700_000_001_000)
     await ownerSession.syncWithHost()
     const pubCpRoot = await host.cas.put(utf8('public-cp-h1'), [], 'public')
-    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, stateRoot: pubCpRoot, content: [], signer: owner })
+    const publicCheckpoint = await publishCheckpointClaim(host, genesis.logId, { domain: 'public', throughMs: clock.ms, stateRoot: pubCpRoot, state: null, signer: owner })
 
     await ownerSession.authorCommand({ domain: 'public', topic: 'feed', command: 'add', input: { text: 'pub-2-delta' }, authorTimeMs: 1_700_000_002_000 })
     await ownerSession.authorCommand({ domain: 'private', topic: 'notes', command: 'add', input: { text: 'priv-secret' }, authorTimeMs: 1_700_000_002_500 })
@@ -687,7 +687,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
 
     const sharedLeaf = await host.cas.put(utf8('shared-repo-tree-blob'), [], 'public')
     const sharedCpRoot = await host.cas.put(utf8('shared-checkpoint-manifest'), [sharedLeaf], 'public')
-    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, stateRoot: sharedCpRoot, content: [], signer: alice })
+    await publishCheckpointClaim(host, parentGenesis.logId, { domain: 'repo', throughMs: clock.ms, stateRoot: sharedCpRoot, state: null, signer: alice })
 
     // Content of the parent alone
     const bytes = utf8('parent-only-ephemeral-artifact'), parentOnlyBlob = computeCasHash(bytes)

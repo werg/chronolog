@@ -324,7 +324,7 @@ export class DomainTree {
     if (this.#key === undefined ? !sameNames(names, places) : names.length !== places.length) throw damaged('a part that leads to other content than it names')
     if (this.#key === undefined || names.length === 0) return own
     // Before a private part's bytes stands for each name, in order, which of the places is its own
-    const at = names.map((_, i) => places[bytes[i]!])
+    const at = names.map((_, i) => places[bytes[i]!] ?? '')
     if (!sameNames([...at].sort(), places)) throw damaged('a part that leads to other content than it names')
     const sealed = new Set(sealedContentIds(valuesIn(own, true)))
     if (names.some((name, i) => sealed.has(name) && at[i] !== name)) throw damaged('sealed content lies under its own name')

@@ -118,7 +118,7 @@ export class DomainStates {
         if (!(error instanceof ContentPlaceMissing)) throw error
         const { places, nodes } = await this.#at.placeContent(tree.key!, error.hashes, hash => tree.placeOf(hash))
         const lacking = error.hashes.find(hash => !places.has(hash))
-        if (lacking !== undefined) throw new Error(`CONTENT_MISSING:${lacking}`)
+        if (lacking !== undefined) throw new Error(`CONTENT_MISSING:${lacking}`, { cause: error })
         // With nothing in between: a copy that no part names yet is one to throw away (`sweep`)
         this.parts(domain).put(nodes)
         tree.tell(places)

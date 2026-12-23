@@ -9274,7 +9274,7 @@ export class LogSession {
     }
   }
 
-  #saveFold(domain: string, authority: ReturnType<LogSession['#foldAuthority']>): void {
+  #saveFold(domain: string, authority: FoldAuthority | null): void {
     // Folding right now: the fold's end captures it again
     if (this.#folding.has(domain)) return
     const held = this.#liveFolds.get(domain)

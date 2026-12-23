@@ -425,6 +425,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const refs = []
     for (let at = 0; at < bytes.length; at += size) refs.push(await app.content.put(bytes.subarray(at, at + size), { visibility: 'public' }))
     const roots = refs.map(ref => 'hash' in ref ? ref.hash : ref.id)
+    await app.session.publishState('app', bundle.header.state!.hash)
     await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, state: bundle.header.state?.hash ?? null, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots, refs } })
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     context.onTestFinished(() => reader.close())
@@ -634,7 +635,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const states = await Promise.all([there, writer, later, replaying].map(app => app.query('who', {})))
     const expected = [true, true, true, true, true, true, false]
     expect(states).toEqual([expected, expected, expected, expected])
-    expect(new Set([there, writer, later, replaying].map(app => app.session.getEngine('app').computeStateRoot())).size).toBe(1)
+    expect(new Set([there, writer, later, replaying].map(app => stateRootOf(app.session.getEngine('app')))).size).toBe(1)
     for (const app of [there, writer, later, replaying]) await app.close()
     await setup.close()
   }, 120_000)
@@ -942,6 +943,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const root = (ref as { hash: string }).hash
     await app.session.publishContent([root])
     // Signed over the honest root, pointing at the lying bundle
+    await app.session.publishState('app', bundle.header.state!.hash)
     await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, state: bundle.header.state?.hash ?? null, stateRoot: bundle.stateRoot, signer: owner, bundle: { roots: [root], refs: [ref] } })
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await reader.caughtUp()
@@ -972,6 +974,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     const ref = await app.content.put(encodeCheckpointBundle({ ...bundle, header: other }), { visibility: 'public' })
     const root = (ref as { hash: string }).hash
     await app.session.publishContent([root])
+    await app.session.publishState('app', bundle.header.state!.hash)
     await publishCheckpointClaim(host, genesis.logId, { ...bundle.header, state: bundle.header.state?.hash ?? null, stateRoot: checkpointStateRoot(other), signer: owner, bundle: { roots: [root], refs: [ref] } })
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
     await reader.caughtUp()
@@ -1208,7 +1211,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     // The service has them under other names, and nothing that says which
     expect((await host.getContent(genesis.logId, hashes)).absent).toHaveLength(2)
     const { nodes } = await host.getContent(genesis.logId, top)
-    expect(nodes.map(node => node.hash)).toEqual(expect.arrayContaining(top))
+    expect(nodes.map(node => node.hash)).toEqual(expect.arrayContaining([...top]))
     for (const node of nodes) expect(new TextDecoder().decode(node.encoded)).not.toContain('aaaaaaaa')
 
     const reader = await open()

@@ -225,7 +225,7 @@ describe.each([['public', undefined], ['private', stateKeyOf(new Uint8Array(32).
     await (opened.topics.raw('files') as TopicPage).hydrate()
     if (key !== undefined) for (const hash of names) expect(reader.placeOf(hash)).toBe(hash === names[7] ? hash : sealedAt(hash))
     // It goes on without asking where they lie
-    const topics = new TopicState(opened.topics)
+    const topics = opened.topics.snapshot()
     topics.set('files', { ...opened.topics.get('files') as object, more: file(12) })
     const next = reader.save({ ...opened, topics })
     expect(next.nodes.length).toBeGreaterThan(0)

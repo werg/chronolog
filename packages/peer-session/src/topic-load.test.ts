@@ -1,6 +1,7 @@
 // A device whose page is still in the owner's checkpoint, and a connection that drops when a
 // program first reads one of its topics: the write waits, the rest of the page works, and the
 // device ends in the state every other one has.
+import { TopicPage } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, decodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it, vi } from 'vitest'
@@ -69,18 +70,22 @@ describe('a topic that is loaded when a program first reads it', () => {
     const { host, open, settle } = await page(done => { context.onTestFinished(async () => { await done() }) })
     const add = async (app: LogApplicationSession, topic: string, input: Record<string, unknown>) => app.submit({ updates: [{ topic, command: 'add', input }] })
     const texts = async (app: LogApplicationSession, topic: string) => (await app.query<Notes>(topic, null)).items.map(i => i.text.slice(0, 20))
-    const root = (app: LogApplicationSession) => stateRootOf(app.session.getEngine('app'))
+    const root = async (app: LogApplicationSession) => {
+      const rows = app.session.getEngine('app').rows()
+      for (const topic of rows.topics.keys()) for (const held of [rows.topics.raw(topic), rows.results.get(topic)]) if (held instanceof TopicPage) await held.hydrate()
+      return stateRootOf({ rows: () => rows })
+    }
 
     const desk = await open()
-    // More than comes along with a checkpoint
-    for (let i = 0; i < LARGE; i++) await (await add(desk, 'large', { text: `${i} ${String.fromCharCode(97 + i).repeat(20 * 1024)}` })).materialized()
+    // More than comes along with a checkpoint, and no piece of a text like another
+    for (let i = 0; i < LARGE; i++) await (await add(desk, 'large', { text: `${i} ${Array.from({ length: 2_500 }, (_, n) => String(i * 10_000 + n).padStart(8)).join('')}` })).materialized()
     await (await add(desk, 'notes', { text: 'first' })).materialized()
     await settle(desk)
     const { header, first } = (await desk.session.exportCheckpoint('app'))!
     await desk.publishCheckpoint('app')
     const lost = new Set<string>(), way = [header.state!.hash]
     while (way.length > 0) {
-      const hash = way.pop()!, { nodes } = await host.getContent(genesis.logId, [hash])
+      const hash = way.pop()!, { nodes } = await host.getContent(desk.logId, [hash])
       lost.add(hash)
       way.push(...decodeCasNode(nodes.find(node => node.hash === hash)!.encoded).links.filter(link => !lost.has(link)))
     }
@@ -120,15 +125,15 @@ describe('a topic that is loaded when a program first reads it', () => {
     expect(outcome).toBe('accepted')
     expect((await phone.query<Notes>('notes', null)).items).toEqual([{ text: 'first', counted: null }, { text: 'second', counted: LARGE }])
     await settle(desk, phone)
-    expect(root(phone)).toBe(root(desk))
+    expect(await root(phone)).toBe(await root(desk))
 
     // And what it keeps and signs is what the others have
     await phone.close()
     const reopened = await open(store)
-    expect(root(reopened)).toBe(root(desk))
+    expect(await root(reopened)).toBe(await root(desk))
     const [published] = await reopened.publishCheckpoint('app')
     const fresh = await open()
     expect(fresh.session.checkpointBaseOf('app')?.throughMs).toBe(published!.throughMs)
-    expect(root(fresh)).toBe(root(desk))
+    expect(await root(fresh)).toBe(await root(desk))
   }, 60_000)
 })

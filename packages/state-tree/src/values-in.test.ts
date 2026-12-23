@@ -5,7 +5,7 @@ const keys = { all: new Map([[1, keyOf(new Uint8Array(32).fill(7))]]), write: 1 
 let seed = 1
 const next = (n: number): number => { seed = (seed * 48271) % 2147483647; return seed % n }
 /** A value of some shape, with texts that are told apart, some of them long. */
-const some = (depth: number, name: () => string): unknown => {
+const some = (depth: number, name: () => unknown): unknown => {
   switch (depth === 0 ? next(3) : next(6)) {
     case 0: return name()
     case 1: return next(1000) - 500
