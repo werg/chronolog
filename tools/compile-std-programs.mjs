@@ -60,7 +60,8 @@ for (const commit of ['HEAD', 'MERGE_HEAD', 'HEAD^1', 'HEAD^2']) {
   const previous = {};
   for (const { name } of standard) {
     const shown = git('show', `${commit}:${PACKAGE}${module(name)}`);
-    if (shown.status === 0) previous[name] = JSON.parse(/^export default (".*")$/mu.exec(shown.stdout)[1]);
+    const text = shown.status === 0 ? /^export default (".*")$/mu.exec(shown.stdout)?.[1] : undefined;
+    if (text !== undefined) previous[name] = JSON.parse(text);
   }
   constants.checkStandardReleases(previous, next);
 }

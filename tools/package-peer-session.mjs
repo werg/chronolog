@@ -246,7 +246,8 @@ for (const entry of ['index', 'browser', 'worker', 'log-service', 'webrtc']) {
 // The tab's entry is one file, so a page's bundler drops only single statements from it. What is left when
 // a page uses nothing of it is what runs by itself, and every tab pays for that.
 if (browserBundled !== null) {
-  const whole = browserBundled.outputFiles.find(file => file.path.endsWith('browser.mjs')).text;
+  const whole = browserBundled.outputFiles.find(file => file.path.endsWith('browser.mjs'))?.text;
+  assert(whole, 'The browser entry was not bundled');
   const left = await build({
     stdin: { contents: whole.replace(/^export \{[^}]*\};?$/mu, ''), resolveDir: root }, bundle: true, minify: true, format: 'esm', write: false, external: pureExternals,
   });
@@ -270,7 +271,9 @@ for (const [entry, later] of Object.entries({
     for (const input of mod.inputs) assert(!later.test(input), `Entry ${entry} loads at once what it needs later: ${input}`);
     for (const dependency of mod.imports) if (!dependency.external && dependency.kind !== 'dynamic-import') inspect(dependency.path);
   };
-  inspect(outputName(Object.entries(allOutputs).find(([, value]) => value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'))[0]));
+  const output = Object.entries(allOutputs).find(([, value]) => value.entryPoint === relative(root, entries[entry]).replaceAll('\\', '/'));
+  assert(output, `No output for entry ${entry}`);
+  inspect(outputName(output[0]));
 }
 
 // One ML-DSA-65 module for every entry (shared chunks): a copy per entry would mean a page and its
