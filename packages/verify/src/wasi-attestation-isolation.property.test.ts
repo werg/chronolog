@@ -52,7 +52,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
       await writer.syncWithHost()
       const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
         modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
-          derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 } } } })
+          derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } } })
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)
       expect(await reader.query('process', 'process', null)).toEqual(await writer.query('process', 'process', null))
@@ -153,7 +153,7 @@ describe('Layer 3 — same-fact attestation isolation', () => {
         await writer.syncWithHost()
         const reader = new LogSession({ logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
           modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
-            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 } } } })
+            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } } })
         await reader.bootFromHost()
         expect(reader.interruptedFolds.size).toBe(0)
         for (const domain of domains) expect(await reader.query(domain, domain, null)).toEqual(await writer.query(domain, domain, null))

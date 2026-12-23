@@ -180,7 +180,7 @@ describe('hosted log service', () => {
     const early = Date.now()
     await new Promise(resolve => setTimeout(resolve, 5))
     for (let i = 0; i < 6; i++) await admitPrincipal(host, logId, { admitter: owner, principalHex: createLogIdentity().publicKeyHex, role: 'writer' })
-    const checks = () => { const c = perfCounters(); return (c['mldsa65.verify:chronolog/fact/v1'] ?? 0) + (c['mldsa65.memo:chronolog/fact/v1'] ?? 0) }
+    const checks = () => { const c = perfCounters(); return (c['mldsa65.verify:chronolog/entries/v2'] ?? 0) + (c['mldsa65.memo:chronolog/entries/v2'] ?? 0) }
     const authorityFacts = async () => Object.values((await host.boot({ logId })).deltaEntries).flat().filter(e => said(e.entry) !== undefined).length
     const held = await authorityFacts()
     clearMLDSA65Memo()
@@ -221,7 +221,7 @@ describe('hosted log service', () => {
     // holds for a fact at the tip, so it reads none of them back)
     const host = openLogServiceHost({ identity, store })
     await admitPrincipal(host, logId, { admitter: owner, principalHex: intact.id, role: 'writer' })
-    const write = (author: LogPrincipalIdentity) => host.submitEntries(logId, { domain: 'feed', items: [written(author, { logId, domain: 'authority', at: Date.now(), commands: [{ topic: 'feed', command: 'add', input: {} }] })] })
+    const write = (author: LogPrincipalIdentity) => host.submitEntries(logId, { domain: 'feed', items: [written(author, { logId, domain: 'feed', at: Date.now(), commands: [{ topic: 'feed', command: 'add', input: {} }] })] })
     expect((await write(intact))[0]).toMatchObject({ ok: true })
     expect((await write(corrupted))[0]).toMatchObject({ ok: false })
   })
@@ -716,7 +716,7 @@ describe('hosted log service', () => {
     }
     await vi.waitFor(() => { expect(app.status.pendingOperations).toBe(0) }, 10_000)
     // Once more to the running service, then from one that opens the store anew
-    expect(await host.submitEntries(logId, sent.at(-1)!)).toMatchObject([{ ok: true, entry: { factId } }])
+    expect(await host.submitEntries(logId, sent.at(-1)!)).toMatchObject([{ ok: true, entry: { id: factId } }])
     const fresh = openLogServiceHost({ identity, store })
     for (const service of [host, fresh]) expect((await stored(service)).filter(id => id === factId)).toEqual([factId])
     await app.close()
@@ -859,11 +859,11 @@ describe('hosted log service', () => {
   it('serves only the methods it is given, by POST, with argument lists', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { handler } = overHttp(host, { methods: ['info', 'boot'] })
-    const post = (path: string, body: string) => handler(new Request(spoken(`http://service.test${path}`), { method: 'POST', body }))
-    expect((await post('/log/info', '[]'))!.status).toBe(200)
-    expect((await post('/log/openLog', '[]'))!.status).toBe(404)
-    expect((await post('/log/issueJoinAttestation', '[]'))!.status).toBe(404)
-    expect((await post('/log/info', '{"a":1}'))!.status).toBe(400)
+    const post = (path: string, body: unknown) => handler(new Request(spoken(`http://service.test${path}`), { method: 'POST', headers: { 'content-type': LOG_WIRE_TYPE }, body: encodeLogValue(body) as BodyInit }))
+    expect((await post('/log/info', []))!.status).toBe(200)
+    expect((await post('/log/openLog', []))!.status).toBe(404)
+    expect((await post('/log/issueJoinAttestation', []))!.status).toBe(404)
+    expect((await post('/log/info', { a: 1 }))!.status).toBe(400)
     expect((await handler(new Request(spoken('http://service.test/log/info'))))!.status).toBe(405)
     expect(await handler(new Request('http://service.test/elsewhere'))).toBeNull()
   })
@@ -881,8 +881,8 @@ describe('hosted log service', () => {
 
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { handler } = overHttp(host, { maxBodyBytes: 64 })
-    const multiByteBody = JSON.stringify(['€'.repeat(30)]) // 30 chars -> 90 UTF-8 bytes (> 64)
-    const res = await handler(new Request(spoken('http://service.test/log/info'), { method: 'POST', body: multiByteBody }))
+    const multiByteBody = encodeLogValue(['€'.repeat(30)]) // 30 chars -> 90 UTF-8 bytes (> 64)
+    const res = await handler(new Request(spoken('http://service.test/log/info'), { method: 'POST', headers: { 'content-type': LOG_WIRE_TYPE }, body: multiByteBody as BodyInit }))
     expect(res!.status).toBe(413)
   })
 

@@ -327,16 +327,14 @@ describe('checkpoint claims: the fold cursor moves past a cut only with its veri
       expect((await device.query<{ n: number }>('counter', null)).n).toBe(45)
       expect(stateRootOf(device.session.getEngine('app'))).toBe(stateRootOf(app.session.getEngine('app')))
       const counted = perfCounters()
-      // Exactly the tail's work: five reductions; five envelopes and their inner facts checked,
-      // besides each authority fact and the one checkpoint claim (a replay: 45 reductions, and 45
-      // envelopes and inner facts)
+      // Exactly the tail's work: five reductions; five entries checked, besides each of the authority's
+      // and the one checkpoint claim (a replay: 45 reductions, and 45 entries)
       expect(reduces()).toBe(5)
-      expect(counted['mldsa65.verify:chronolog/enc-fact-outer/v1']).toBe(5)
-      expect(counted['mldsa65.verify:chronolog/fact/v1']).toBe(device.session.authority!.size + 5)
+      expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(device.session.authority!.size + 5)
       expect(counted['mldsa65.verify:chronolog/log-checkpoint/v1']).toBe(1)
       // Linked after the boot: the history behind the checkpoint is neither opened nor kept
       expect((await reconcilePeerSessions(app.session, device.session)).b.factsReceived).toBe(0)
-      expect(counted['mldsa65.verify:chronolog/fact/v1']).toBe(perfCounters()['mldsa65.verify:chronolog/fact/v1'])
+      expect(counted['mldsa65.verify:chronolog/entries/v2']).toBe(perfCounters()['mldsa65.verify:chronolog/entries/v2'])
       return device
     }
     const viaService = await fresh(false)

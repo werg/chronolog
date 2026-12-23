@@ -1318,7 +1318,7 @@ describe('guest limits across public domains whose cuts differ', () => {
     clock.t = Math.ceil((clock.t + 1) / WINDOW) * WINDOW + 100
     // One guest's facts, signed as its device would: G in `side` authored before F in `app`
     const visitor = createLogIdentity()
-    const guestFact = (topic: string, text: string, authorTime: number) => written(visitor, { logId: genesis.logId, domain: 'side', at: authorTime, commands: [{ topic, command: 'sign', input: text }], notes: [credentialNote('acct:visitor', host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: authorTime - 5 }))] })
+    const guestFact = (topic: string, text: string, authorTime: number) => written(visitor, { logId: genesis.logId, domain: topic === 'book' ? 'app' : 'side', at: authorTime, commands: [{ topic, command: 'sign', input: text }], notes: [credentialNote('acct:visitor', host.issueJoinAttestation(genesis.logId, { deviceHex: visitor.publicKeyHex, accountId: 'acct:visitor', issuedAtMs: authorTime - 5 }))] })
     const g = guestFact('note', 'g', clock.t + 10)
     const f = guestFact('book', 'f', clock.t + 20)
     clock.t += 30

@@ -1,5 +1,5 @@
 import { said, written, sealed } from './entries.fixture.js'
-import { principalOf, type PrincipalId, KEY_SCHEME } from '@chronolog/canonical'
+import { principalIdHexSync, principalOf, type PrincipalId, KEY_SCHEME } from '@chronolog/canonical'
 import { createHash } from 'node:crypto'
 import { evaluateLogAuthority } from './log-entries.js'
 import { signCheckpointClaim, verifyCheckpointClaim } from './log-signatures.js'
@@ -665,7 +665,7 @@ describe('authority facts on the service', () => {
     const last = entries.at(-1)!
     expect(last.at).toBe(admitted.authorityTimeMs)
     expect(last).not.toHaveProperty('receipt')
-    const { registers } = evaluateLogAuthority(genesis, entries.map(e => said(e.entry)))
+    const { registers } = evaluateLogAuthority(genesis, entries.map(e => said(e.entry!)))
     expect(registers.grants.get(grantKey(pidOf(writer), 'writer', PAGE))).toEqual({ subject: pidOf(writer), role: 'writer', target: PAGE })
     expect(registers.grants.has(grantKey(pidOf(writer), 'owner', PAGE))).toBe(false)
   })
@@ -749,7 +749,7 @@ describe('host intake of encrypted envelopes', () => {
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
     expect((await hiddenAs(writerPseudonym.seed)).ok).toBe(true)
     const third = await hiddenAs(writerPseudonym.seed)
-    if (!third.ok && third.code === 'INGRESS_RATE_LIMITED') expect(third.principalHex).toBe(`pseudonym:${writerPseudonym.hash}`)
+    if (!third.ok && third.code === 'INGRESS_RATE_LIMITED') expect(third.principalHex).toBe(principalIdHexSync(writerPseudonym.publicKey))
     else expect.fail('expected INGRESS_RATE_LIMITED')
     // Another member's pseudonym has its own budget
     expect((await hiddenAs(ownerPseudonym.seed)).ok).toBe(true)

@@ -736,7 +736,7 @@ describe('what entries that come too late cost a service that signs', () => {
       return Object.fromEntries(count)
     }
     // All dated an hour before, by a device with a wrong clock
-    const late = (i: number, domain: string) => host.submitEntry(genesis.logId, { domain, ...written(owner, { logId: genesis.logId, domain: 'app', at: genesis.createdAtMs + i, commands: [{ topic: domain, command: 'add', input: i }] }) })
+    const late = (i: number, domain: string) => host.submitEntry(genesis.logId, { domain, ...written(owner, { logId: genesis.logId, domain, at: genesis.createdAtMs + i, commands: [{ topic: domain, command: 'add', input: i }] }) })
     // The log was in use: every domain is sealed past what the late ones are dated at
     clock.t += 60 * MINUTE
     await late(clock.t - genesis.createdAtMs, 'd1')

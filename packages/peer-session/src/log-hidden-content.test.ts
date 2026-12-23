@@ -71,7 +71,7 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
 const SERVES = new Set(['boot', 'pullAfter', 'getEntriesByCopies'])
 /** `answer` without the entry `id`, in whichever of its lists. */
 const without = (answer: unknown, id: string): unknown =>
-  Array.isArray(answer) ? answer.filter(e => (e as { factId?: string } | null)?.factId !== id).map(e => without(e, id))
+  Array.isArray(answer) ? answer.filter(e => (e as { id?: string } | null)?.id !== id).map(e => without(e, id))
     : answer !== null && typeof answer === 'object' && Object.getPrototypeOf(answer) === Object.prototype ? Object.fromEntries(Object.entries(answer).map(([k, v]) => [k, without(v, id)]))
       : answer
 

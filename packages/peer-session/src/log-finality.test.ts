@@ -1168,8 +1168,8 @@ describe('finality a service signs', () => {
         if (typeof value !== 'function') return value
         const call = async (...args: unknown[]): Promise<unknown> => {
           const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
-          const entries = (answer as { entries?: readonly { factId: string }[] } | null)?.entries
-          return key === 'pullAfter' && entries !== undefined ? { ...answer as object, entries: entries.filter(e => e.factId !== lost) } : answer
+          const entries = (answer as { entries?: readonly { id: string }[] } | null)?.entries
+          return key === 'pullAfter' && entries !== undefined ? { ...answer as object, entries: entries.filter(e => e.id !== lost) } : answer
         }
         return call
       } })

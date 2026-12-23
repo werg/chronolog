@@ -2,7 +2,7 @@
  * A signature check that this device could not carry out is no answer: nothing is refused for it and nothing is recorded, what was taken
  * before it stays whole, and the same thing is taken when it comes again.
  */
-import { give, given, said } from './entries.fixture.js'
+import { give, given, said, written } from './entries.fixture.js'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
 import { CLAIM_FORMAT, clearMLDSA65Memo, DEFAULT_RUNTIME_MANIFEST, HostFaultError, verifyClaim, type SignedClaim } from '@chronolog/protocol'
@@ -49,14 +49,15 @@ describe('a signature that this device could not check', () => {
     const statement = signAnchorStatement(me, { logId, domain: 'feed', seq: 0, prev: null, atMs: now, covers: [] })
     const claim = signCheckpointClaim(signer, { logId, domain: 'feed', throughMs: now, stateRoot: 'cd'.repeat(32) })
     const request = signHostRequest({ action: 'pull', logId, body: {}, issuedAtMs: now, signer })
-    const { genesis, entries: [entry] } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: now })
+    const { genesis } = buildLogGenesis({ creator: me, creatorAccountId: 'me', createdAtMs: now })
+    const entry = written(me, { logId: genesis.logId, domain: AUTHORITY_DOMAIN, at: now, says: [{ relation: 'admit', value: {} }] })
     const signed: SignedClaim = { payload: { format: CLAIM_FORMAT, kind: 'audit', outputRef: `cas:sha256-${'ab'.repeat(32)}`, verdict: 'approved' }, signer: me.publicKeyHex, signature: '00'.repeat(3309) }
     const askers: [string, () => unknown, unknown][] = [
       ['anchor', () => verifyAnchorStatement(statement), true],
       ['anchor header', () => verifyAnchorHeader(anchorHeader(statement)), true],
       ['checkpoint', () => verifyCheckpointClaim(claim), true],
       ['request', () => verifyHostRequestSignature(request), true],
-      ['entry', () => checkedEntry(genesis, genesis.domains.find(d => d.domain === AUTHORITY_DOMAIN)!, entry!.entry, entry!.keys) !== null, true],
+      ['entry', () => checkedEntry(genesis, genesis.domains.find(d => d.domain === AUTHORITY_DOMAIN)!, entry.entry, entry.keys) !== null, true],
       ['claim', () => verifyClaim(signed), false],
     ]
     for (const [name, ask, answer] of askers) {

@@ -288,7 +288,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
   it('a service that leaves a fact out of the history: nothing that depends on it turns final', async () => {
     const l = await removedBetween('a')
     const hidden = (await l.host.pullAfter(l.genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1_000 })).entries
-      .find(e => said(e.entry).says.some(s => s.relation === 'admit' && bytesToHex((s.value as { key: Uint8Array }).key) === l.member.id))!
+      .find(e => said(e.entry!).says.some(s => s.relation === 'admit' && bytesToHex((s.value as { key: Uint8Array }).key) === l.member.id))!
     const lying = through(l.host, async (args, answer) => {
       const page = await answer()
       return args[1] !== AUTHORITY_DOMAIN ? page : { ...page, entries: page.entries.filter(e => e.id !== hidden.id) }
@@ -478,7 +478,7 @@ describe('a device that shows a domain keeps showing it and takes writes', () =>
       const left = new MemoryBytesStore()
       for (const [i, [key, bytes]] of ops.entries()) if (i < end || !ofLog(key)) await (bytes === null ? left.delete(key) : left.put(key, bytes))
       const stored = new Set(ops.slice(0, end).filter(([, bytes]) => bytes !== null).map(([key]) => key))
-      const facts = (d: Domain) => [...stored].filter(k => k.startsWith(`${log}${d}/`) && k.split('/')[4] === 'f').length + (stored.has(`${of}cb/${d}`) ? 1 : 0)
+      const facts = (d: Domain) => [...stored].filter(k => k.startsWith(`${log}${d}/`) && k.split('/')[4] === 'e').length + (stored.has(`${of}cb/${d}`) ? 1 : 0)
       if (!stored.has(`${of}cb/authority`)) { expect(facts('a') + facts('b'), `after ${end}`).toBe(0); continue }
       const again = await LogApplicationSession.open({ genesis: l.genesis, identity: l.admin, host: through(l.host, async () => { throw new Error('OFFLINE') }), store: left, syncIntervalMs: 0, now: l.now })
       again.setOnline(false)

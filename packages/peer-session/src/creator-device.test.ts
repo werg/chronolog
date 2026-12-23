@@ -322,7 +322,7 @@ describe('a list other pages follow', () => {
     await laptop.updateViewSigners(viewName); await h.follow()
     const taken = await last()
     // A signature is 3,309 bytes; whose keys they are is said by ids of 32 bytes
-    expect([change, out, taken].map(n => Math.ceil(n / 1_000))).toEqual([15, 20, 20])
+    expect([change, out, taken].map(n => Math.ceil(n / 1_000))).toEqual([13, 20, 20])
     // A host relays with no session: the same short entry, however many steps the source has had
     await laptop.publishDelegationView(list([ADA, 'admin'], [BEN, 'writer']), { viewName })
     const latest = await host.readExportedView(genesis.logId, viewName, { limit: 1 })

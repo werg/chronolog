@@ -65,7 +65,7 @@ it.each(['read', 'checkpoint'])('rebuilds the settled prefix after interrupted c
       return verify(input)
     })
     const reader = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
-      modules: { cas, sandbox: verifier, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.publicKeyHex]), threshold: 1 }, verify: 'always' } } })
+      modules: { cas, sandbox: verifier, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 }, verify: 'always' } } })
     await reader.bootFromHost()
     expect(await reader.query('d', 'calc', null)).toEqual([99, 2])
     expect(attempts).toBe(0)

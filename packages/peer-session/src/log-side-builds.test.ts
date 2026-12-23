@@ -133,7 +133,7 @@ describe('program builds as claimed derivations', () => {
     const right = await putWasmContinuationProgram(b.cas, buildOf('libb.so'), 'public')
     expect(b.session.derivationEvidence).toEqual([{
       kind: 'overturn', domain: 'd', topic: 'proc', drvHash: keyOf('libb.so'), claimedOutputRoot: wrong, executedOutputRoot: right,
-      claimers: [mallory.publicKeyHex],
+      claimers: [mallory.id],
     }])
   }, 120_000)
   it('takes no build from a signer it does not trust, short of its threshold, or one its trusted signers disagree on', async context => {
@@ -143,11 +143,11 @@ describe('program builds as claimed derivations', () => {
     const keys = [keyOf('liba.so'), keyOf('libb.so')].sort()
     const mallory = await writer()
     // B trusts only Mallory: the owner's builds, right as they are, are not taken
-    const b = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    const b = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 } })
     expect(await run(b.session, 'abXtsq')).toBe(done)
     expect(await b.kept()).toEqual(keys)
     // Two of two required: what the owner alone claimed is compiled; once Mallory claims liba alike, it is taken
-    const both = new Set([owner.publicKeyHex, mallory.publicKeyHex])
+    const both = new Set([owner.id, mallory.id])
     const f = await device(await writer(), { policy: { mode: 'trust', trustedSigners: both, threshold: 2 } })
     expect(await run(f.session, 'abXtsq')).toBe(done)
     expect(await f.kept()).toEqual(keys)
@@ -159,7 +159,7 @@ describe('program builds as claimed derivations', () => {
     const liba = buildOf('liba.so'), libb = buildOf('libb.so')
     await claim(mallory, keyOf('libb.so'), { ...libb, bytes: liba.bytes, moduleHash: liba.moduleHash })
     // C trusts both: it takes liba, which only the owner claimed, and compiles libb, which they dispute
-    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex, mallory.publicKeyHex]), threshold: 1 } })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([owner.id, mallory.id]), threshold: 1 } })
     expect(await run(c.session, 'abXtsq')).toBe(done)
     expect(await c.kept()).toEqual([keyOf('libb.so')])
     // Who claimed what, earliest first, whatever the device trusts: B, trusting only Mallory, lists the owner's claims too
@@ -167,7 +167,7 @@ describe('program builds as claimed derivations', () => {
       await s.syncWithHost()
       const builds = await s.programBuilds({ domain: 'd', topic: 'proc' })
       const libbClaims = builds.claims(keyOf('libb.so'))
-      expect(libbClaims.map(x => x.signerHex)).toEqual([owner.publicKeyHex, mallory.publicKeyHex])
+      expect(libbClaims.map(x => x.signerHex)).toEqual([owner.id, mallory.id])
       expect(libbClaims[0]!.outputRoot).not.toBe(libbClaims[1]!.outputRoot)
       expect(libbClaims[0]!.atMs).toBeLessThanOrEqual(libbClaims[1]!.atMs!)
       // liba: two signers, one build
@@ -202,20 +202,20 @@ describe('program builds as claimed derivations', () => {
     expect(fuel.key).not.toBe(first.key)
     // C does not attest, so it claims nothing: D, trusting C alone, compiles
     await c.session.syncWithHost()
-    const d = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([c.session.identity.publicKeyHex]), threshold: 1 } })
+    const d = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([c.session.identity.id]), threshold: 1 } })
     expect(await d.session.buildContinuation(at, source, io)).toMatchObject({ compiled: true })
     // C reopened from its stores takes its own build
     await c.session.flush()
-    const reopened = await device(c.session.identity, { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex]), threshold: 2 } }, c.stores)
+    const reopened = await device(c.session.identity, { policy: { mode: 'trust', trustedSigners: new Set([owner.id]), threshold: 2 } }, c.stores)
     expect(await reopened.session.buildContinuation(at, source, io)).toMatchObject({ compiled: false, programRef: first.programRef })
     // A claim of another build under this key (the fuel build) is not taken: E compiles and reports it
     const mallory = await writer()
     const wrong = await claim(mallory, first.key, fuel.program)
-    const e = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    const e = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 } })
     expect(await e.session.buildContinuation(at, source, io)).toMatchObject({ compiled: true, programRef: first.programRef })
     expect(e.session.derivationEvidence).toEqual([{
       kind: 'overturn', domain: 'd', topic: 'proc', drvHash: first.key, claimedOutputRoot: wrong, executedOutputRoot: first.programRef,
-      claimers: [mallory.publicKeyHex],
+      claimers: [mallory.id],
     }])
   }, 120_000)
 })

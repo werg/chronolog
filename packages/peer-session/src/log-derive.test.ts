@@ -89,7 +89,7 @@ describe('chronolog:derive in a log session', () => {
       expect(first.provisionalOutcome?.status).toBe('accepted')
       await submitter.s.syncWithHost()
 
-      const trusted = new Set([bytesToHex(alice.publicKey), bytesToHex(erin.publicKey)])
+      const trusted = new Set([alice.id, erin.id])
       const reader = await session(createLogIdentity(), { mode: 'claims-only', trustedSigners: trusted, threshold: 1 })
       expect(await out(reader.s)).toBe(3)
       expect(reader.s.interruptedFolds.size).toBe(0)

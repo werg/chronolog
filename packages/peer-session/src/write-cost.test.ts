@@ -46,6 +46,7 @@ it.each(['open', 'team'])('a write goes up once and the writer gets a receipt, a
   expect(sent[0]!.down).toBeLessThan(250)
   // Down: a pull a domain, none with the entry in it
   expect(pulled).toHaveLength(3)
+  for (const c of pulled) console.log(c.up, c.down, Object.entries((c.answer as { result: object }).result).map(([k, v]) => `${k}:${JSON.stringify(v, (_, x) => x instanceof Uint8Array ? `<${x.length}>` : x)?.slice(0, 1500)}`))
   for (const { down } of pulled) expect(down).toBeLessThan(700)
   expect(pulled.flatMap(c => (c.answer as { result: { entries: { copy: string; entry?: Uint8Array }[] } }).result.entries)).toEqual([expect.not.objectContaining({ entry: expect.anything() })])
   expect(writer.session.pendingCount).toBe(0)
@@ -81,5 +82,5 @@ it('nobody can make the service leave out more than it was asked for', async () 
   const host = writer.session.host!, logId = writer.session.logId
   for (const have of ['x', ['x'], [1], Array.from({ length: 129 }, (_, i) => i.toString(16).padStart(64, '0'))]) await expect(host.pullAfter(logId, 'open', '', { have: have as string[] })).rejects.toThrow('PULL_HAVE_INVALID')
   const page1 = await host.pullAfter(logId, 'open', '', { have: ['0'.repeat(64)] })
-  expect(said(page1.entries[0]!.entry).commands).toHaveLength(1)
+  expect(said(page1.entries[0]!.entry!).commands).toHaveLength(1)
 })

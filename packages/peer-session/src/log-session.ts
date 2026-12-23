@@ -58,7 +58,7 @@ import type { LogCheckpointBase } from './log-session-store.js'
 import { principalIdSync, assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, principalOf, type PrincipalId, hexToBytes, templateOf, sameStep, NO_STEP, type StepName } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
-import { epochKeyCommitment, hostFaultIn, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
+import { epochKeyCommitment, hostFaultIn, mldsa65PublicKeyFromSeedSync, throwHostFault, verifyMLDSA65Sync, type HostFaultError } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
 import { prewarmSignatures, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EntrySealing, type EntryCommand, type EntryExpectation, type EntryStatement, type NegentropyItem, type LogEntry, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -5671,10 +5671,19 @@ export class LogSession {
     return syncWithHostOnce(this.#syncAccess, published, caughtUp)
   }
 
-  #pseudonymFor(group: string, epoch: number): Uint8Array {
+  readonly #pseudonymIds = new WeakMap<Uint8Array, Uint8Array>()
+
+  /** The pseudonym this member hides behind in an epoch, or null: it was given none. Its key is learned here, since it goes out beside what it signs. */
+  #pseudonymFor(group: string, epoch: number): { readonly seed: Uint8Array; readonly by: Uint8Array } | null {
     const seed = this.#pseudonymSeeds.get(`${group}@${epoch}`)
-    if (seed === undefined) throw new Error(`HIDDEN_WRITE_NEEDS_PSEUDONYM:${group}@${epoch}`)
-    return seed
+    if (seed === undefined) return null
+    let by = this.#pseudonymIds.get(seed)
+    if (by === undefined) {
+      const key = mldsa65PublicKeyFromSeedSync(seed)
+      this.keys.learn(key)
+      this.#pseudonymIds.set(seed, by = principalIdSync(key))
+    }
+    return { seed, by }
   }
 
   /**
@@ -10116,7 +10125,7 @@ export class LogSession {
     const derive = this.#deriveOptions
     const policy = derive?.policy
     const trusted = policy === undefined || policy.mode === 'execute'
-      ? { trustedSigners: new Set([this.identity.publicKeyHex]), threshold: 1 }
+      ? { trustedSigners: new Set([this.identity.id]), threshold: 1 }
       : { trustedSigners: policy.trustedSigners, threshold: policy.threshold }
     const claims = this.#derivationClaims!
     this.#pastPrograms = new ModulePrograms({

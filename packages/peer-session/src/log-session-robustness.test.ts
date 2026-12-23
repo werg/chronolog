@@ -1,4 +1,5 @@
-import { give, written, badlySigned, sealed } from './entries.fixture.js'
+import { give, written, sealed } from './entries.fixture.js'
+import type { KeptEntry } from './entry-log.js'
 import { MemoryBytesStore } from '@chronolog/records'
 import { decodeAnyEntry, decodeKernelCbor, encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
@@ -185,13 +186,13 @@ describe('log session robustness', () => {
     expect((await tab.ownEntryFor('op-sibling-1'))?.entry.id).toBe(factId)
     await tab.flush()
     await sibling.syncFromStore()
-    expect(await sibling.ownEntryFor('op-sibling-1')).toMatchObject({ domain: 'team', factId })
+    expect(await sibling.ownEntryFor('op-sibling-1')).toMatchObject({ domain: 'team', entry: { id: factId } })
     // Nearest other: another command id is not this write
     expect(await sibling.ownEntryFor('op-sibling-2')).toBeNull()
     await Promise.all([tab.close(), sibling.close()])
   })
 
-  it('does not pull a domain again while it waits for the key the domain stopped at, and reads it once the key comes', async () => {
+  it('gets what it cannot read yet from the service once, and reads it when the key comes', async () => {
     const { host, owner, member, group, key, genesis, session } = await teamLog()
     const writer = session(member)
     await writer.bootFromHost()
@@ -200,12 +201,16 @@ describe('log session robustness', () => {
     // A member admitted without a lockbox: it holds no key for the domain yet
     const late = createLogIdentity()
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: late.id, role: 'reader' })
-    const pulls: string[] = []
+    let pulls = 0
     const counted = new Proxy(host, {
       get(target, prop) {
         const value = Reflect.get(target, prop, target) as unknown
         if (prop !== 'pullAfter' || typeof value !== 'function') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
-        return (...args: unknown[]) => { pulls.push(String(args[1])); return (value as (...a: unknown[]) => unknown).apply(target, args) }
+        return async (...args: unknown[]) => {
+          const page = await (value as (...a: unknown[]) => unknown).apply(target, args) as { entries: unknown[] }
+          if (args[1] === 'team') pulls += page.entries.length
+          return page
+        }
       },
     })
     const reader = new LogSession({
@@ -215,10 +220,9 @@ describe('log session robustness', () => {
     await reader.bootFromHost()
     await reader.syncWithHost()
     expect(reader.awaitingKeys.has('team')).toBe(true)
-    // Each later sync asks the service for the domain's page again only once the key it waits for is held
-    pulls.length = 0
+    // It has all of them, though it can read none: no later sync gets one again, nor does the key's coming
+    expect(pulls).toBe(20)
     for (let i = 0; i < 5; i++) await reader.syncWithHost()
-    expect(pulls.filter(d => d === 'team')).toEqual([])
     expect(texts(reader)).toEqual([])
     // The key comes (a lockbox an administrator delivers): the next sync reads the whole domain
     const admin = session(owner)
@@ -227,6 +231,7 @@ describe('log session robustness', () => {
     await admin.storeLockboxes([await sealGroupLockbox({ logId: genesis.logId, group, epoch: 1, epochKey: key, recipientHex: late.id, recipientWrapPublicKey: late.wrapPublicKey })])
     await reader.syncWithHost()
     expect(texts(reader)).toHaveLength(20)
+    expect(pulls).toBe(20)
     expect(reader.awaitingKeys.has('team')).toBe(false)
   })
 
@@ -236,7 +241,7 @@ describe('log session robustness', () => {
     await writer.bootFromHost()
     await expect(
       writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'x'.repeat(LOG_BATCH_BYTES + 1) } }),
-    ).rejects.toThrow('FACT_TOO_LARGE')
+    ).rejects.toThrow('ENTRY_TOO_LARGE')
     expect(writer.pendingCount).toBe(0)
     expect(texts(writer)).toEqual([])
     await writer.authorCommand({ domain: 'team', topic: 'notes', command: 'add', input: { text: 'small' } })
@@ -283,10 +288,10 @@ describe('log session robustness', () => {
     await reader.syncWithHost()
     expect(texts(reader)).toEqual(['n0', 'n1', 'n2'])
     await reader.flush()
-    // A stored fact misfiled under another id (one signature byte changed): its record no longer hashes to its key
-    const filed = (await store.keys()).find(key => key.startsWith(`le/${genesis.logId}/team/`) && key.includes('/f/'))!
-    const [entry, ...rest] = decodeKernelCbor((await store.get(filed))!) as [Uint8Array, ...unknown[]]
-    await store.put(`${filed.slice(0, -64)}${'0'.repeat(64)}`, encodeKernelCbor([badlySigned({ entry, keys: [] }).entry, ...rest]))
+    // A copy stored under another name than its own, with a byte of its head changed
+    const filed = (await store.keys()).find(key => key.startsWith(`le/${genesis.logId}/team/`) && key.includes('/e/'))!
+    const row = decodeKernelCbor((await store.get(filed))!) as KeptEntry
+    await store.put(`${filed.slice(0, -64)}${'0'.repeat(64)}`, encodeKernelCbor({ ...row, entry: row.entry!.map((b, i) => i === 40 ? b ^ 1 : b) }))
     clearMLDSA65Memo()
     const before = perfCounters()
     const reopened = await LogSession.open({

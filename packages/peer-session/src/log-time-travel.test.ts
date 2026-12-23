@@ -141,11 +141,11 @@ describe('reading the machine at a past moment', () => {
     // After reopening, and on a cold replica that takes the writer's claims: the same moments
     await writer.close()
     await expectMoments(await open(alice, { mode: 'execute' }, writerStore))
-    await expectMoments(await open(bob, { mode: 'claims-only', trustedSigners: new Set([alice.publicKeyHex]), threshold: 1 }))
+    await expectMoments(await open(bob, { mode: 'claims-only', trustedSigners: new Set([alice.id]), threshold: 1 }))
 
     // A replica that trusts no claim of this step never runs it: the step shows as pending, the
     // moment before it as it was
-    const stranger = createLogIdentity().publicKeyHex
+    const stranger = createLogIdentity().id
     const doubter = await open(bob, { mode: 'claims-only', trustedSigners: new Set([stranger]), threshold: 1 })
     const before = await doubter.readViewAt({ factId: moments[1]!.id })
     expect(before.at.pending).toEqual([])

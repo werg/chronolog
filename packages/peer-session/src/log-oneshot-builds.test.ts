@@ -125,12 +125,12 @@ describe('one-shot program builds', () => {
     expect(await run(b.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await b.kept()).toEqual([KEY])
     // C trusts Mallory alone, but verifies builds: it builds, keeps its own, and reports Mallory's claim
-    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 }, verify: 'always' })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 }, verify: 'always' })
     expect(await run(c.session, 'ab')).toEqual({ out, taken: 0 })
     expect(await c.kept()).toEqual([KEY])
     const right = casRef((await putBlobDag(new ContentAddressedStore({ store: new MemoryBytesStore() }), meter(lowerWasmExceptions(program), MEMORY), 'public')).hash)
     expect(c.session.derivationEvidence).toEqual([{
-      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.publicKeyHex],
+      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: KEY, claimedOutputRoot: wrong, executedOutputRoot: right, claimers: [mallory.id],
     }])
   }, 120_000)
 
@@ -141,7 +141,7 @@ describe('one-shot program builds', () => {
     const mallory = await writer()
     await claim(mallory, meter(lowerWasmExceptions(program), 2 * MEMORY))
     // C trusts Mallory and does not verify: it takes Mallory's build
-    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.publicKeyHex]), threshold: 1 } })
+    const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([mallory.id]), threshold: 1 } })
     expect((await run(c.session, 'ab')).taken).toBe(1)
     expect(await c.kept()).toEqual([])
     // B, in the same process with C's run still in memory, executes: it neither takes nor is served

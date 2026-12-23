@@ -3,8 +3,7 @@ import { domainLabel } from './domain-records.js'
 import { sealFor, type EntryLogs, type KeptEntry } from './entry-log.js'
 import { metadataHiddenAt } from './log-session-genesis.js'
 import type { FoldScratch } from './log-session-types.js'
-import { hexToBytes, bytesToHex, principalIdSync } from '@chronolog/canonical'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
+import { hexToBytes, bytesToHex } from '@chronolog/canonical'
 import {
   decodeAnyEntry, decodeEntry, decodeKernelCbor, draftParts, encodeEntry, encodeKernelCbor, encodeSentEntry, entryContents, entryCopy, entryFromPart, entryId, entryPart, entryRoot,
   MAX_ENTRIES_TOGETHER, MAX_ENTRY_CONTENT, readContents, readEntry, sealEntries, showPart,
@@ -91,7 +90,8 @@ export interface LogSessionAuthoringAccess {
   /** Entries held and not stored yet: links are not given them. */
   readonly storing: Set<string>
   readonly privacyAt: LogSession['privacyAt']
-  pseudonymFor(group: string, epoch: number): Uint8Array
+  /** The seed of this member's pseudonym, and its id; null: it was given none. */
+  pseudonymFor(group: string, epoch: number): { readonly seed: Uint8Array; readonly by: Uint8Array } | null
   readonly modulePrograms: ModulePrograms | null
   readonly hostHolds: Set<string>
   readonly publishContent: LogSession['publishContent']
@@ -280,19 +280,19 @@ export async function signOwn(session: Pick<LogSessionAuthoringAccess, 'domainSp
   const all = own.map((_, i) => i)
   if (label === 'public') return [...inClear(all, 'entry').values()]
 
-  const keys = own.map(({ epoch }) => session.getGroupKey(label, epoch))
+  const hides = own.map(({ domain, open }) => metadataHiddenAt(session, domain, open.head.at!))
+  // One who hides needs a pseudonym as much as the key
+  const keys = own.map(({ epoch }, i) => { const held = session.getGroupKey(label, epoch); return held !== null && hides[i] && session.pseudonymFor(label, held.epoch) === null ? null : held })
   const rows = inClear(all.filter(i => keys[i] === null), 'unsealed'), sealed = all.filter(i => keys[i] !== null)
-  const hidden = sealed.filter(i => metadataHiddenAt(session, own[i]!.domain, own[i]!.open.head.at!)), unsigned = hidden.filter(i => own[i]!.seal === undefined)
+  const hidden = sealed.filter(i => hides[i]), unsigned = hidden.filter(i => own[i]!.seal === undefined)
   const inner = new Map(hidden.map(i => [i, own[i]!.seal]))
   sealAll(unsigned.map(i => ids[i]!), signingSeed).forEach((seal, n) => { inner.set(unsigned[n]!, seal) })
   const bySigner = new Map<Uint8Array, { i: number; at: number; id: Uint8Array; copy: Uint8Array; sent: Omit<SentEntry, 'seal'>; contents: Uint8Array }[]>()
-  const pseudonyms = new Map<number, { seed: Uint8Array; by: Uint8Array }>()
   for (const i of sealed) {
     const { epoch, key } = keys[i]!, seal = inner.get(i)
     let { open } = own[i]!, seed = signingSeed
     if (seal !== undefined) {
-      let as = pseudonyms.get(epoch)
-      if (as === undefined) { const of = session.pseudonymFor(label, epoch); pseudonyms.set(epoch, as = { seed: of, by: principalIdSync(mldsa65PublicKeyFromSeedSync(of)) }) }
+      const as = session.pseudonymFor(label, epoch)!
       seed = as.seed
       open = hiddenAround({ ...open, seal }, as.by)
     }
@@ -519,7 +519,7 @@ export async function sealForNow(session: LogSessionAuthoringAccess, items: read
   const old = items.filter(({ row }) => {
     if (row.label === 'public') return false
     const newest = session.getGroupKey(row.label)
-    if (newest === null) return false
+    if (newest === null || (metadataHiddenAt(session, row.domain, row.at) && session.pseudonymFor(row.label, newest.epoch) === null)) return false
     const sent = row.entry === undefined ? null : decodeAnyEntry(row.entry)
     return sent === null || ('sealing' in sent && sent.sealing.epoch < newest.epoch)
   })

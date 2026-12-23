@@ -29,7 +29,7 @@ describe('a signed reducer command with a locally installed continuation adapter
       files: { 'index.mjs': reducer }, exports: { '.': 'index.mjs' }, builtins: ['chronolog:derive'] }, 'public')
     const sessions: LogApplicationSession[] = []
     const options = { genesis, host, syncIntervalMs: 0, checkpoints: { trust: 'none' as const, publishEvery: 0 } }
-    const trusted = { mode: 'trust' as const, trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 }
+    const trusted = { mode: 'trust' as const, trustedSigners: new Set([owner.id]), threshold: 1 }
     const reader = async (policy: DerivePolicy, execute?: ContinuationRunner) => {
       const app = await LogApplicationSession.open({ ...options, identity: createLogIdentity(), store: new MemoryBytesStore(),
         derive: { policy, ...(execute === undefined ? {} : { continuationRunners: { [e.fn]: execute } }) } })

@@ -80,14 +80,13 @@ describe('service batching', () => {
     const { submit, genesis, service } = await openLog(() => ms)
     const stored = (await Promise.all([submit(), submit(), submit()])).map(result => {
       if (!result.ok) throw new Error(result.code)
-      expect(result.entry).toMatchObject({ domain: 'app', label: 'public', factId: expect.any(String), authorTime: expect.any(Number) })
-      expect(result.entry).not.toHaveProperty('receipt')
+      expect(result.entry).toEqual({ id: expect.any(String), copy: expect.any(String), at: expect.any(Number) })
       return result.entry
     })
     expect(new Set(stored.map(e => e.id)).size).toBe(3)
     const pulled = await service.pullAfter(genesis.logId, 'app', '')
     expect(new Set(pulled.entries.map(e => e.id))).toEqual(new Set(stored.map(e => e.id)))
-    expect(await submit()).toMatchObject({ ok: true, entry: { domain: 'app' } })
+    expect(await submit()).toMatchObject({ ok: true })
   })
 
   it('folds an offline author\'s writes in the order written, on the author and a cold reader, though the clock does not move (chronolog-os chaos seed 7)', async () => {

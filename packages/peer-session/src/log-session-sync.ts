@@ -140,12 +140,13 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
             bytes += size
             batch.push(item)
           }
-          // An offline write made before a rotation this device already knows of goes out under the new key at once
-          await session.sealForNow(batch)
+          // A write nobody was given yet, made before a rotation this device knows of, goes out under the new key at once.
+          // One the service may have goes as it went: it answers for that copy, or asks for one under the new key
+          await session.sealForNow(batch.filter(({ row }) => row.entry === undefined || row.unsent === true))
           // Without a key it goes nowhere yet, and can still be moved
           const sendable = batch.filter(item => item.row.entry !== undefined)
           const moved = await session.handOut(domain, sendable.map(item => item.factId)), chunk = sendable.filter(item => !moved.has(item.factId))
-          for (const item of batch) if (item.row.entry === undefined) rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${domainLabel(spec)}` })
+          for (const item of batch) if (item.row.entry === undefined) rejected.push({ factId: item.factId, code: 'MISSING_GROUP_KEY', reason: `No key for ${domainLabel(spec)}, or no pseudonym in it` })
           if (chunk.length === 0) { if (agedMeanwhile) break; continue }
           const said = chunk.map(item => item.entry), submitItems = given(session, chunk)
           const prepared = await session.prepareInlineDeclaredContent(domain, said)

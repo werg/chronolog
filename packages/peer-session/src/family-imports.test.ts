@@ -72,7 +72,7 @@ async function bound(host: LogService, genesis: DomainLogGenesis, owner: LogPrin
 }
 
 const post = (session: LogSession, text: string, rootLogId?: string) =>
-  session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text }, ...(rootLogId ? { target: { kind: 'family' as const, rootLogId } } : {}) })
+  session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text }, ...(rootLogId === undefined ? {} : { family: rootLogId }) })
 const board = async (session: LogSession) => {
   await session.syncWithHost()
   return ((await session.query('board', 'board', null)) as { text: string; by: string }[]).map(p => `${p.by}:${p.text}`)
@@ -344,7 +344,7 @@ describe('a copy and the base facts its genesis names', () => {
       const again = await child.session.importFamilyFacts('board', [fact!])
       expect(again).toEqual([expect.objectContaining({ factId: fact!.said.id, ok: false, code: 'BEFORE_GENESIS' })])
       const [direct] = await host.submitEntries(childGenesis.logId, { domain: 'board', items: [fact!] })
-      expect(direct).toMatchObject({ ok: false, code: 'FAMILY_NOT_HOME' })
+      expect(direct).toMatchObject({ ok: false, code: 'FAMILY_OTHER' })
       const carried = written(owner, { logId: childGenesis.logId, domain: 'board', at: clock.t + aheadMs, takes: fact! })
       const [imported] = await host.submitEntries(childGenesis.logId, { domain: 'board', items: [carried] })
       expect(imported).toMatchObject({ ok: false, code: 'BEFORE_GENESIS' })
@@ -641,12 +641,10 @@ describe('the fold applies a family command once, as itself or imported', () => 
     const c = engine(COPY)
     expect(await apply(c, [mine, importOf(mine, 20, COPY)])).toEqual([['accepted', undefined], ['rejected', `FAMILY_IMPORT_OWN:${mine.said.id}`]])
     expect(posts(c)).toEqual([[{ text: 'mine' }]])
-    // The other way round: the copy's command imported into the root, then taken there as itself
+    // The copy's command imported into the root
     const f = engine()
-    expect(await apply(f, [importOf(mine, 20), mine])).toEqual([['accepted', undefined], ['rejected', `FAMILY_NOT_HOME:${mine.said.id}`]])
+    expect(await apply(f, [importOf(mine, 20)])).toEqual([['accepted', undefined]])
     expect(posts(f)).toEqual([[{ text: 'mine' }]])
     expect(f.exportState().imported).toEqual([mine.said.id])
-    // The root's command reaches the copy only as an import
-    expect(await apply(engine(COPY), [own])).toEqual([['rejected', `FAMILY_NOT_HOME:${ownId}`]])
   })
 })

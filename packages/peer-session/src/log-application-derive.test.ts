@@ -339,7 +339,7 @@ describe('application submissions with same-fact derivation claims', () => {
 
     const reader = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host,
       store: new MemoryBytesStore(), syncIntervalMs: 0,
-      derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 } },
+      derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } },
     })
     context.onTestFinished(() => reader.close())
     await reader.sync()
@@ -409,7 +409,7 @@ describe('application submissions with same-fact derivation claims', () => {
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
       prefetch: false,
-      derive: { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 } },
+      derive: { policy: { mode: 'trust', trustedSigners: new Set([owner.id]), threshold: 1 } },
     })
     context.onTestFinished(() => bob.close())
     await bob.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
@@ -475,7 +475,7 @@ describe('application submissions with same-fact derivation claims', () => {
       store: new MemoryBytesStore(),
       syncIntervalMs: 0,
       prefetch: false,
-      derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.publicKeyHex]), threshold: 1 } },
+      derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } },
     })
     context.onTestFinished(() => reader.close())
     await reader.session.fetchContent([descriptor.slice('cas:sha256-'.length)], undefined, { links: false })
@@ -706,7 +706,7 @@ describe('who decides derivations: the decide capability', () => {
     expect(await reader.cas.get(programHash, 'public')).toBeNull()
   }, 30_000)
 
-  it('keeps family-targeted attested writes valid by emitting execution claims as a companion log-targeted fact', async context => {
+  it('a write for the family carries its execution claims itself', async context => {
     const { genesis, host, owner, descriptor, programHash } = await setup(context, true)
 
     // Public pages default to writeTarget: 'family' so commands follow across forks.
@@ -728,9 +728,6 @@ describe('who decides derivations: the decide capability', () => {
       if (event.source === 'author' && event.domain === 'os') observed.push([event.copies.length, familyApp.session.pendingCount])
     })
 
-    // Inline assertions on a family-targeted fact would fail CODEC_ASSERTION_NON_LOG_TARGET.
-    // The session must keep the command fact cleanly family-targeted and queue its claims
-    // as a separate strictly log-targeted assertion fact in the same sync batch.
     let op: Awaited<ReturnType<typeof familyApp.submit>> | undefined
     let submitError: unknown = null
     try {
@@ -743,20 +740,18 @@ describe('who decides derivations: the decide capability', () => {
       submitError = err
     }
     expect(submitError).toBeNull()
-    // The companion claim is queued with the command, not left to the fold's later publication:
-    // a sync pushes both at once, so no reader sees the command without its claim
     stop()
-    expect(observed).toEqual([[2, 2]])
-    expect(batches.mock.calls.some(([rows]) => rows.some(r => r.key.includes('/own/')) && rows.some(r => r.key.includes('/fact-op/')) && rows.some(r => r.key.includes('/op/')))).toBe(true)
-    expect(batches.mock.calls.map(([rows]) => rows.filter(row => row.key.includes('/o/')).length)).toContain(2)
-    expect(familyApp.session.pendingCount).toBe(2)
+    expect(observed).toEqual([[1, 1]])
+    expect(batches.mock.calls.some(([rows]) => rows.some(r => r.key.includes('/e/')) && rows.some(r => r.key.includes('/fact-op/')) && rows.some(r => r.key.includes('/op/')))).toBe(true)
+    expect(batches.mock.calls.map(([rows]) => rows.filter(row => row.key.includes('/o/')).length)).toContain(1)
+    expect(familyApp.session.pendingCount).toBe(1)
     await familyApp.sync()
     expect((await op!.finalized()).outcome).toBe('accepted')
     expect(await familyApp.query('process', null)).toMatchObject({ count: 1, text: 'echo\0from family target' })
 
     const pulled = await host.pullAfter(genesis.logId, 'os', '')
     // The claim goes along in the entry with the command
-    const [cmdFact] = pulled.entries.map(e => said(e.entry)).filter(e => e.commands.some(c => c.topic === 'process'))
+    const [cmdFact] = pulled.entries.map(e => said(e.entry!)).filter(e => e.commands.some(c => c.topic === 'process'))
     expect(cmdFact!.family).toBe(genesis.logId)
     expect(claimsIn(cmdFact!)).toHaveLength(1)
 

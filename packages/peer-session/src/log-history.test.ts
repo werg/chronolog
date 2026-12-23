@@ -115,7 +115,7 @@ describe('exporting and verifying a log history', () => {
     const [fact] = blind.facts
     expect(fact!.factId).toBe(teamFact)
     expect(fact!.author).toBe(member.id)
-    expect(fact!.settlement).toMatchObject({ body: 'encrypted', entry: null, factId: teamFact })
+    expect(fact!.settlement).toMatchObject({ body: 'encrypted', entry: null, entryId: teamFact })
     const reader = await verifyLogHistory(history, { logId: genesis.logId, groupKey: (g, epoch) => (g === group && epoch === 1 ? key1 : null) })
     expect(reader.facts[0]!.settlement).toMatchObject({ factId: teamFact, entry: { commands: [{ topic: 'notes', input: { text: 'team-2' } }] } })
     // Another sealed write of the same author is not this fact

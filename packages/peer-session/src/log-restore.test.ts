@@ -470,9 +470,10 @@ describe('restoring a log onto its service', () => {
         i === 1 ? { ...e, entry: badlySigned({ entry: e.entry!, keys: [] }).entry } : e,
       )
       await expect(records(service, { domain: 'feed', entries, keys: feed().keys })).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
-      const entry = feed().entries[0]!
-      // An author time other than the one its author signed
-      await expect(records(service, {domain: 'feed', entries: [{ ...entry, at: entry.at + 1 }], keys: feed().keys })).rejects.toThrow(/RESTORE_ENTRY_INVALID/u)
+      // Its id, copy and time are read from its bytes, whatever stands beside them
+      await records(service, { domain: 'feed', entries: feed().entries.map(e => ({ ...e, id: 'ab'.repeat(32), copy: 'cd'.repeat(32), at: e.at + 1 })), keys: feed().keys })
+      await service.completeRestore(logId(), restoreRequest(logId(), 'complete'))
+      expect((await historyOf(service, genesis)).get('feed')!.entries).toEqual(feed().entries)
     })
 
     it('restores a presented subset without claiming completeness', async () => {

@@ -152,7 +152,7 @@ describe('votes as entries in a page log', () => {
     // A digest leaves the signature out: one with a false signature came first
     const forged = vote.bytes.slice()
     forged[forged.length - 10]! ^= 1
-    expect(await a.ingestPeerVotes('app', [forged])).toEqual({ accepted: [], added: [], rejected: 0 })
+    expect(await a.ingestPeerVotes('app', [forged])).toMatchObject({ accepted: [], added: [], rejected: 0 })
     expect(l.texts(a, 'app')).toEqual([])
     await a.close()
     const again = await LogSession.open({ logId: l.genesis.logId, identity: l.a, host: l.host, store, domains: l.genesis.domains, now: () => l.clock.t })

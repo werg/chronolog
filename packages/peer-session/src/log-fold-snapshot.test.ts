@@ -194,12 +194,12 @@ describe('a device keeps its own fold across reopen', () => {
     const pageReads = partReads(store)
 
     // One stored fact goes missing (a torn write, a cleared record): the kept fold covers a fact not held
-    const factKeys = keys.filter(k => /^le\/[^/]+\/app\/.*\/f\//u.test(k))
+    const factKeys = keys.filter(k => /^le\/[^/]+\/app\/.*\/e\//u.test(k))
     expect(factKeys.length).toBe(FACTS)
     // Held as stored and as received
-    const id = factKeys[17]!.split('/').at(-1)!
-    const missing = keys.filter(k => k.startsWith('le/') && k.endsWith(`/${id}`))
-    expect(missing.map(k => k.split('/').at(4)).sort()).toEqual(['f', 'origin', 'r'])
+    const id = factKeys[17]!.split('/').at(-2)!
+    const missing = keys.filter(k => k.startsWith('le/') && k.split('/').includes(id))
+    expect(missing.map(k => k.split('/').at(4)).sort()).toEqual(['e', 'origin'])
     const missingBytes = await Promise.all(missing.map(async k => (await store.get(k))!))
     for (const k of missing) await store.delete(k)
     const discardedBefore = counter('discarded'), reducesBefore = reduces()

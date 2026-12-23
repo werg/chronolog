@@ -21,8 +21,10 @@ function openly(entry: Uint8Array): Entry {
   return open
 }
 
-/** What an entry in clear says. */
-export const said = (entry: Uint8Array | undefined): LogEntry => readEntry(openly(entry!))
+/** What an entry in clear says; undefined where the log took its bytes back. */
+export function said(entry: Uint8Array): LogEntry
+export function said(entry: Uint8Array | undefined): LogEntry | undefined
+export function said(entry: Uint8Array | undefined): LogEntry | undefined { return entry && readEntry(openly(entry)) }
 
 /** `entry` with another signature than its author's. */
 export function badlySigned<E extends GivenEntry>(entry: E): E {

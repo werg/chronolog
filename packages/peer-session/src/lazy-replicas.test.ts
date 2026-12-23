@@ -192,7 +192,7 @@ describe('lazy against eager replicas', () => {
     expect(heldProgram[0]).toBe(false)
     // nor the input its steps read: forcing them fetches it, as content the run reaches for
     expect(heldInputs[0]).toBe(false)
-    expect(run.lazyAttestation).toMatchObject({ claimed: 3, executed: 0, verified: 0, claimers: [owner.publicKeyHex] })
+    expect(run.lazyAttestation).toMatchObject({ claimed: 3, executed: 0, verified: 0, claimers: [owner.id] })
     expect(run.forced).toMatchObject({ verified: 3, overturned: 0 })
     expect(run.forced.fuel).toBeGreaterThan(0)
     expect(run.mismatch).toBeNull()
@@ -525,6 +525,7 @@ describe('lazy against eager replicas', () => {
     expect(reader.costs().since(before).nodes).toBe(0)
     expect(await reader.previews.read(listed[0]!)).toEqual(thumbnail)
     // Never state
+    await app.sync()
     expect(await reader.query('windows', null)).toEqual([{ title: 'notes' }])
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
   }, 60_000)
@@ -712,7 +713,7 @@ describe('lazy against eager replicas', () => {
     const stop = serveLogApplication(lazy, port1, { access: 'read' })
     context.onTestFinished(() => { stop(); port1.close(); port2.close(); return lazy.close() })
     const remote = await connectLogApplication(port2)
-    expect(await remote.attestation({ factId: ids[0]! })).toMatchObject({ basis: 'claimed', claimers: [app.publicKeyHex] })
+    expect(await remote.attestation({ factId: ids[0]! })).toMatchObject({ basis: 'claimed', claimers: [app.id] })
     expect(await remote.attestation('process')).toMatchObject({ claimed: 2, pending: 0 })
     // One fact's Verify, through the client: it overturns the false claim, and reports its fuel
     const before = await remote.costs()
@@ -722,7 +723,7 @@ describe('lazy against eager replicas', () => {
     expect((await remote.costs()).since(before)).toMatchObject({ fuel: run.fuel, overturnedSteps: 1 })
     expect(await remote.attestation({ factId: ids[0]! })).toMatchObject({ basis: 'overturned' })
     expect(await remote.attestation({ factId: ids[1]! })).toMatchObject({ basis: 'claimed' })
-    expect(await remote.derivationEvidence()).toMatchObject([{ kind: 'overturn', topic: 'process', claimers: [app.publicKeyHex] }])
+    expect(await remote.derivationEvidence()).toMatchObject([{ kind: 'overturn', topic: 'process', claimers: [app.id] }])
     expect(await remote.query('process', null)).toEqual([1, 2])
     expect(await remote.demand.checkProof({ topic: 'process' })).toEqual({ checked: 0, failed: 0 })
     // Previews: listed for nothing, read while shown

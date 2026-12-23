@@ -54,7 +54,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         const session = new LogSession({
           logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
           modules: { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox,
-            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } } },
+            derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } },
         })
         await session.bootFromHost()
         await session.fetchContent([descriptor.slice('cas:sha256-'.length)])
@@ -141,7 +141,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
       const coldCas = new ContentAddressedStore({ store, maxCacheEntries: 1, maxCacheBytes: 1 })
       const reader = new LogSession({
         logId: genesis.logId, identity: createLogIdentity(), host, domains: genesis.domains,
-        modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } } },
+        modules: { cas: coldCas, sandbox, derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } } },
       })
       await reader.bootFromHost()
       expect(reader.interruptedFolds.size).toBe(0)
@@ -162,7 +162,7 @@ describe('bounded native Wasm commands as page-log reducers', () => {
         modules: {
           cas: new ContentAddressedStore({ store: new MemoryBytesStore() }),
           sandbox,
-          derive: { policy: { mode: 'claims-only', trustedSigners: new Set([bytesToHex(owner.publicKey)]), threshold: 1 } },
+          derive: { policy: { mode: 'claims-only', trustedSigners: new Set([owner.id]), threshold: 1 } },
         },
       })
       await latecomer.bootFromHost()

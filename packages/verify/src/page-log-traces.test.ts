@@ -314,7 +314,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     await host.anchor(logId)
 
     const truster = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
-      modules: { cas, sandbox: trusterBox, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.publicKeyHex]), threshold: 1 } } } })
+      modules: { cas, sandbox: trusterBox, derive: { policy: { mode: 'trust', trustedSigners: new Set([identity.id]), threshold: 1 } } } })
     const paranoid = new LogSession({ logId, domains, identity: createLogIdentity(), host, now,
       modules: { cas, sandbox: paranoidBox, derive: { policy: { mode: 'execute' } } } })
     // The command's outcome as the spec abstracts it: the executed output is the truth ("accept")

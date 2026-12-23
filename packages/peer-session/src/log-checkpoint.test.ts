@@ -1418,7 +1418,7 @@ describe('checkpoints with no service: peers only', () => {
     const module = `cas:sha256-${await bCas.put(new TextEncoder().encode(COUNTER.replace('n + 1', 'n + 2')), [], 'public')}`
     expect(await b.bindTopic({ domain: 'app', topic: 'counter', module, initialState: { n: 100 } }).catch((e: Error) => e.message)).toMatchObject({ ok: true })
     expect(b.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)
-    const fresh = b.heldEntries(AUTHORITY_DOMAIN)!.filter(f => !authority.includes(f))
+    const fresh = b.heldEntries(AUTHORITY_DOMAIN)!.filter(f => !authority.some(had => had.said.id === f.said.id))
     expect(fresh).toHaveLength(1)
     expect((await give(a, AUTHORITY_DOMAIN, fresh)).added).toHaveLength(1)
     expect(a.bindings().find(x => x.topics.includes('counter'))?.module).toBe(module)

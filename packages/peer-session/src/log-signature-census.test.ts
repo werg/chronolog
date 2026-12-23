@@ -206,7 +206,7 @@ describe('signature census of a page log', () => {
     const p = report.phases as Record<string, ReturnType<typeof snapshot> & Record<string, number>>
     expect(p.open!.missingPairs).toBe(0)
     // A write is one fact signature, whoever relays it
-    expect(p.write!.byPurpose['fact/v1']?.sign).toBe(1)
+    expect(p.write!.byPurpose['entries/v2']?.sign).toBe(1)
     expect(p.coldLoad!.facts).toBe(COLD_FACTS)
   }, 3_600_000)
 })
