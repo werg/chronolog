@@ -21,6 +21,7 @@
 //            `/sys/topics/<topic>/ctl` (stages `topic_write`), `/sys/topics/<name>.json` shorthand,
 //            and `/sys/cas/<sha256>` (admitted CAS blobs only).
 
+import { pushAll } from './push-all.js'
 import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, compareBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
@@ -1394,7 +1395,7 @@ export class ChronologFs {
     this.#srcDeleted.clear()
     if (root === undefined) return
 
-    blobs.push(...written)
+    pushAll(blobs, written)
     const sec = Math.max(0, Math.floor(this.#host.timeMs / 1000))
     const lines = [`tree ${root.sha}`]
     if (base.head !== null) lines.push(`parent ${base.head}`)

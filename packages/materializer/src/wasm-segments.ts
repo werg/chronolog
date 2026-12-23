@@ -1,3 +1,4 @@
+import { skipValType } from './wasm-compile-budget.js'
 import { WasmModuleRejectedError, WasmReader } from './wasm-instrumentation.js'
 
 /** What a module is instantiated with, as far as its segments need it. */
@@ -41,23 +42,30 @@ export function segmentsFit(bytes: Uint8Array, host: SegmentHost = {}): boolean 
       for (let n = r.u32(); n > 0; n--) {
         const module = r.name(), name = r.name(), kind = r.byte()
         if (kind === 0) r.u32()
-        else if (kind === 1) { r.byte(); limitsMin(); tables.push(host.tableLength ?? 0) }
+        else if (kind === 1) { skipValType(r); limitsMin(); tables.push(host.tableLength ?? 0) }
         else if (kind === 2) { limitsMin(); memories.push(host.memoryBytes ?? 0) }
-        else if (kind === 3) { r.skip(2); globals.push(host.global?.(module, name)) }
+        else if (kind === 3) { skipValType(r); r.byte(); globals.push(host.global?.(module, name)) }
         else throw new WasmModuleRejectedError('import_kind')
       }
     } else if (id === 4) {
-      for (let n = r.u32(); n > 0; n--) { r.byte(); tables.push(limitsMin()) }
+      for (let n = r.u32(); n > 0; n--) {
+        // 0x40 0x00: a table whose entries start with a value of their own
+        const filled = r.peek() === 0x40
+        if (filled) r.skip(2)
+        skipValType(r)
+        tables.push(limitsMin())
+        if (filled) constant(r, globals)
+      }
     } else if (id === 5) {
       for (let n = r.u32(); n > 0; n--) memories.push(limitsMin() * 65_536)
     } else if (id === 6) {
-      for (let n = r.u32(); n > 0; n--) { r.skip(2); globals.push(constant(r, globals)) }
+      for (let n = r.u32(); n > 0; n--) { skipValType(r); r.byte(); globals.push(constant(r, globals)) }
     } else if (id === 9) {
       for (let n = r.u32(); n > 0; n--) {
         const flags = r.u32(), active = (flags & 1) === 0
         const table = active && (flags & 2) !== 0 ? r.u32() : 0
         const at = active ? offset() : 0
-        if ((flags & 3) !== 0) r.byte()
+        if ((flags & 3) !== 0) { if ((flags & 4) !== 0) skipValType(r); else r.byte() }
         const length = r.u32()
         for (let i = 0; i < length; i++) if ((flags & 4) !== 0) constant(r, globals); else r.u32()
         if (active && !within(at, length, tables, table)) fit = false
@@ -89,7 +97,7 @@ function constant(r: WasmReader, globals: readonly (number | undefined)[]): numb
     else if (op === 0x44) { r.skip(8); stack.push(undefined) }
     else if (op === 0x23) stack.push(globals[r.u32()])
     else if (op === 0xd2) { r.u32(); stack.push(undefined) }
-    else if (op === 0xd0) { r.byte(); stack.push(undefined) }
+    else if (op === 0xd0) { r.skipSleb(5); stack.push(undefined) }
     else if (op === 0x6a || op === 0x6b || op === 0x6c) {
       const b = stack.pop(), a = stack.pop()
       stack.push(a === undefined || b === undefined ? undefined : op === 0x6a ? (a + b) | 0 : op === 0x6b ? (a - b) | 0 : Math.imul(a, b))

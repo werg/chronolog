@@ -4,15 +4,18 @@
  * The offline compiler in tools/prototypes creates the trusted program description below.
  */
 import { assertWasmCompilable } from './wasm-compile-budget.js'
+import { assertCallsOffered, type DeclaredCalls, declaredCalls, offersModule } from './wasm-call-types.js'
+import { WasmModuleRejectedError } from './wasm-instrumentation.js'
+import { segmentsFit } from './wasm-segments.js'
 import {
-  assertCanonicalCbor, bytesToHex, canonicalCborSize, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, perfCount,
-  equalBytes, sha256Sync, type CborValue,
+  assertCanonicalCbor, bytesToHex, CanonicalError, canonicalCborSize, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor,
+  equalBytes, perfCount, sha256Sync, type CborValue,
 } from '@chronolog/canonical'
 import { HostFaultError, MissingDependencyError, PendingWasmCompileError, programErrorText } from './sandbox-errors.js'
 import { HOST_CALL_FUEL, hostBytesFuel, WASM_DEPTH_GLOBAL_EXPORT, WASM_FUEL_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH } from './wasm-sandbox.js'
 import { stripResidencyGuards } from './wasm-strip-residency.js'
 import {
-  completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isModuleRefusal,
+  completeWasiImports, deferredDynamicLinkImports, DYNAMIC_LINK_FUNCTIONS, DynamicLinker, DynamicLinkError, emptyDynamicLinkState, isDynamicMain, isModuleRefusal,
   type DynamicLinkState, type LinkedModule, type SideModule,
 } from './wasm-dynamic-linking.js'
 
@@ -686,6 +689,22 @@ function buildSlotImports(
   }
   return out
 }
+
+/** Refuses a module one of whose imports nobody gives, before an engine does so in its own words. */
+function assertImportsGiven(module: WebAssembly.Module, imports: WebAssembly.Imports): void {
+  for (const { module: from, name, kind } of inspectModuleImports(module).imports) {
+    const given = Object.hasOwn(imports, from) && Object.hasOwn(imports[from]!, name) ? imports[from]![name] : undefined
+    if (kind === 'function' ? typeof given !== 'function' : given === undefined) throw new WasmModuleRejectedError(`import_missing:${from}.${name}`)
+  }
+}
+
+/** Instantiates a module nothing of which can fail here (`assertContinuationAdmitted`, `assertImportsGiven`): what fails is the device. */
+function instantiateAdmitted(module: WebAssembly.Module, imports: WebAssembly.Imports): WebAssembly.Instance {
+  try { return new WebAssembly.Instance(module, imports) } catch (error) {
+    throw new HostFaultError('wasm continuation: the engine could not instantiate a program', { cause: error })
+  }
+}
+
 interface Checkpoint {
   readonly index: bigint
   readonly cumulativeFuelUsed: bigint
@@ -858,12 +877,38 @@ function compileUnguarded(program: WasmContinuationProgram): Promise<WebAssembly
   return pending
 }
 
-// Prewarming and execution share the same budget check and in-flight work.
+/**
+ * Refuses a main module by its bytes, before any engine compiles it: over the compile budget, with a
+ * call the host does not have or has with another type, or with a segment outside its memory or
+ * tables, which would crash it as it starts. Only a module that passes is ever kept compiled.
+ */
+function assertContinuationAdmitted(bytes: Uint8Array): void {
+  assertWasmCompilable(bytes)
+  let calls: DeclaredCalls
+  try { calls = declaredCalls(bytes, '_start') } catch (error) {
+    if (error instanceof CanonicalError) throw new WasmModuleRejectedError('name_not_utf8')
+    throw error
+  }
+  // What another module name offers is the caller's (`extraImports`): see `assertImportsGiven`.
+  assertCallsOffered({ imports: calls.imports.filter(call => offersModule(call.module)) }, 'resident', isDynamicMain(bytes))
+  if (!segmentsFit(bytes)) fail('GUEST_TRAP')
+}
+
+/** Whether a main module would be run at all; one that would not is refused by the step that runs it. */
+export function isContinuationAdmitted(bytes: Uint8Array): boolean {
+  try { assertContinuationAdmitted(bytes) } catch (error) {
+    if (error instanceof WasmModuleRejectedError || error instanceof WasmContinuationFailure) return false
+    throw error
+  }
+  return true
+}
+
+// Prewarming and execution share the same check and in-flight work.
 function compileVerified(program: WasmContinuationProgram): Promise<WebAssembly.Module> {
   const hash = program.moduleHash
   const cached = compiled.get(hash)
   if (cached) return cached
-  assertWasmCompilable(program.bytes)
+  assertContinuationAdmitted(program.bytes)
   const pending = WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>).then(module => {
     try { onCompiledModule?.(hash, module) } catch { /* sharing is optional */ }
     return module
@@ -1163,7 +1208,7 @@ export async function runContinuationParts(
   } else if (canUseWarmCache) {
     slot = { current: { extraImports: options.extraImports, poll, miss } }
     dl = deferredDynamicLinkImports()
-    instance = new WebAssembly.Instance(activeModule, buildSlotImports(inspectModuleImports(activeModule), slot, dl))
+    instance = instantiateAdmitted(activeModule, buildSlotImports(inspectModuleImports(activeModule), slot, dl))
     memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
     stack = memoryExport(instance, WASM_CONTINUATION_STACK)
   } else {
@@ -1173,7 +1218,9 @@ export async function runContinuationParts(
       [WASM_CONTINUATION_IMPORT_MODULE]: continuationImports,
       ...(linking === undefined ? {} : { env: dl.env }),
     }
-    instance = new WebAssembly.Instance(activeModule, linking === undefined ? imports : completeWasiImports(activeModule, imports))
+    const given = linking === undefined ? imports : completeWasiImports(activeModule, imports)
+    assertImportsGiven(activeModule, given)
+    instance = instantiateAdmitted(activeModule, given)
     memory = memoryExport(instance, WASM_CONTINUATION_MEMORY)
     stack = memoryExport(instance, WASM_CONTINUATION_STACK)
   }

@@ -1,3 +1,4 @@
+import { pushAll } from './push-all.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { moduleRejection } from './wasm-compile-budget.js'
 import { posixStatImports, writePosixMode, ExtDescriptors, FIRST_PASSED_FD, MAX_PASSED_FDS, packageCommand, SHARED_PIPE_CAPACITY, SIGXCPU, WasiExt, type SharedPipeReport, type SharedPipeState, type SharedStdio, type StoredWasiExt } from './wasi-ext.js'
@@ -6,7 +7,7 @@ import {
   HOST_CALL_FUEL, hostBytesFuel, isHostStackOverflow, WASM_FUEL_GLOBAL_EXPORT, WASM_DEPTH_GLOBAL_EXPORT, WASM_GROW_REFUSED_GLOBAL_EXPORT, WASM_MAX_CALL_DEPTH,
 } from './wasm-sandbox.js'
 import { userLookupDigest, userLookupKey, wasiProcUsers } from './wasi-proc-v3-users.js'
-import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, CanonicalError, compileWasm, compileWasmStreaming, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
+import { assertCanonicalCbor, canonicalCborSize, canonicalInvariant, base64ToBytes, perfCount, bytesToBase64, bytesToHex, CanonicalError, compileWasm, compileWasmStreaming, concatBytes, decodeUtf8, DEFAULT_DECODE_LIMITS, encodeCanonicalCbor, equalBytes, joinBytes, sha256Sync, utf8, instantiateWasm, type CborValue } from '@chronolog/canonical'
 import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -47,7 +48,7 @@ import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
   freezeContinuationProgram,
   hasCompiledWasmContinuation,
-  installCompiledWasmContinuation,
+  installCompiledWasmContinuation, isContinuationAdmitted,
   markPrecompiledContinuationProgram,
   peekWarmContinuationSnapshot,
   precompileWasmContinuation,
@@ -574,6 +575,7 @@ export async function warmWasiContinuationProgramFromStream(
 
   const cachedBytes = streamedBlobBytes.get(moduleCasHash)
   if (cachedBytes !== undefined) {
+    if (!isContinuationAdmitted(cachedBytes)) return null
     const mod = await compileWasm(cachedBytes, 'wasi-continuation-stream-cached')
     installCompiledWasmContinuation(expectedModuleHash, mod)
     const entries = await readBlobDag(cas, entriesHash, partition).catch(() => null)
@@ -591,6 +593,7 @@ export async function warmWasiContinuationProgramFromStream(
       if (response === null) return null
       const contentType = response.headers.get('content-type') ?? ''
       let fullBytes: Uint8Array
+      let admitted: boolean
       if (response.body !== null && contentType.includes('application/wasm')) {
         const [compileStream, hashStream] = response.body.tee()
         const compileRes = new Response(compileStream, { headers: { 'content-type': 'application/wasm' } })
@@ -604,9 +607,10 @@ export async function warmWasiContinuationProgramFromStream(
         if (actualHash !== expectedModuleHash) {
           throw new Error(`CAS_HASH_MISMATCH:${expectedModuleHash}`)
         }
+        admitted = isContinuationAdmitted(fullBytes)
         if (compileResult.status === 'fulfilled') {
           compiledModule = compileResult.value
-        } else {
+        } else if (admitted) {
           compiledModule = await compileWasm(fullBytes, 'wasi-continuation-stream-fallback')
         }
       } else {
@@ -615,10 +619,12 @@ export async function warmWasiContinuationProgramFromStream(
         if (actualHash !== expectedModuleHash) {
           throw new Error(`CAS_HASH_MISMATCH:${expectedModuleHash}`)
         }
-        compiledModule = await compileWasm(fullBytes, 'wasi-continuation-stream-buffer')
+        admitted = isContinuationAdmitted(fullBytes)
+        if (admitted) compiledModule = await compileWasm(fullBytes, 'wasi-continuation-stream-buffer')
       }
       rememberStreamedBlob(moduleCasHash, fullBytes)
-      installCompiledWasmContinuation(expectedModuleHash, compiledModule)
+      // A module that is not admitted never counts as compiled: the step that runs it refuses it
+      if (admitted && compiledModule !== null) installCompiledWasmContinuation(expectedModuleHash, compiledModule)
       return fullBytes
     })()
     const cleanup = (): void => {
@@ -635,6 +641,7 @@ export async function warmWasiContinuationProgramFromStream(
   if (entries !== null) {
     keepProgram(cas, programRef, partition, continuationProgram(parsed, bytes, continuationEntries(entries)))
   }
+  if (!isContinuationAdmitted(bytes)) return null
   const module = compiledModule ?? await compileWasm(bytes, 'wasi-continuation-stream-join')
   installCompiledWasmContinuation(expectedModuleHash, module)
   return { moduleHash: expectedModuleHash, module, entriesHash }
@@ -1468,7 +1475,7 @@ function mountPath(sub: string): string {
  * Unless the text `ended`, a character still incomplete is left to the step that completes it.
  */
 function terminalText(chunks: readonly Uint8Array[], from: number, ended: boolean): string {
-  const [before, added] = [concatBytes(...chunks.slice(0, from)), concatBytes(...chunks.slice(from))]
+  const [before, added] = [joinBytes(chunks.slice(0, from)), joinBytes(chunks.slice(from))]
   try {
     decodeUtf8(before)
     return decodeUtf8(added)
@@ -1516,7 +1523,7 @@ class StepStream {
 
   #hold(): Uint8Array {
     if (this.#step.length === 1 && this.#held <= MAX_STDIO_BYTES) return this.#step[0]!
-    const all = concatBytes(...this.#step), held = all.byteLength > MAX_STDIO_BYTES ? lastBytes(all, MAX_STDIO_BYTES).slice() : all
+    const all = joinBytes(this.#step), held = all.byteLength > MAX_STDIO_BYTES ? lastBytes(all, MAX_STDIO_BYTES).slice() : all
     this.#step = [held]
     this.#held = held.byteLength
     return held
@@ -1534,7 +1541,7 @@ class StepStream {
 
   /** For the checkpoint: the last KEPT_STDIO_BYTES, and how many bytes came before them. */
   kept(): { readonly bytes: Uint8Array; readonly dropped: number } {
-    const bytes = lastBytes(concatBytes(...this.chunks()), KEPT_STDIO_BYTES)
+    const bytes = lastBytes(joinBytes(this.chunks()), KEPT_STDIO_BYTES)
     return { bytes, dropped: this.total() - bytes.byteLength }
   }
 }
@@ -1798,14 +1805,16 @@ function buildQuantumWasiHost(init: {
     }
     const base = stdinBuf.length - stdinOff
     appendInput(result.readable)
-    eofs.push(...result.eofs.map(at => at + base))
-    breaks.push(...result.breaks.map(at => at + base))
+    pushAll(eofs, result.eofs.map(at => at + base))
+    pushAll(breaks, result.breaks.map(at => at + base))
     line = result.line
     if (result.echo.length) {
       stdout.push(result.echo)
     }
     // Terminal-generated signals are interrupts, ahead of queued events like proc-tree signals.
-    inbox.unshift(...result.signals.map(signo => ({ kind: 'signal' as const, signo })))
+    const queued = inbox.splice(0)
+    pushAll(inbox, result.signals.map(signo => ({ kind: 'signal' as const, signo })))
+    pushAll(inbox, queued)
     ttySignals = result.signals
   }
   // Bytes a terminal read may return now: a canonical read ends at a line end or an EOF mark.
@@ -2141,18 +2150,19 @@ function buildQuantumWasiHost(init: {
     // A writeTree makes the directories above its files: a mkdir of one of them is not staged.
     const made = driveTreeDirs([...linkTrees, ...trees])
     for (const p of [...quantumDirs].sort()) if (!made.has(p)) cmds.push({ command: 'mkdir', arguments: { path: p } })
-    cmds.push(...driveTreeCommands([...linkTrees, ...trees], blobs), ...writes)
+    pushAll(cmds, driveTreeCommands([...linkTrees, ...trees], blobs))
+    pushAll(cmds, writes)
     return cmds
   }
   const holdsInline = (commands: readonly DriveCommand[]): boolean => commands.some(c => c.arguments.base64 !== undefined)
   /** Stage the phase's commands, and begin the next phase on the drive they leave. */
   const seal = (): void => {
     const blobs: StagedContent[] = [], commands = phaseCommands(blobs)
-    sealed.push(...commands)
-    sealedBlobs.push(...blobs)
+    pushAll(sealed, commands)
+    pushAll(sealedBlobs, blobs)
     const inline = holdsInline(commands)
-    sealedByReference.push(...(inline ? phaseCommands(sealedByReferenceBlobs, 0) : commands))
-    if (!inline) sealedByReferenceBlobs.push(...blobs)
+    pushAll(sealedByReference, inline ? phaseCommands(sealedByReferenceBlobs, 0) : commands)
+    if (!inline) pushAll(sealedByReferenceBlobs, blobs)
     for (const p of quantumDeleted) { sealedGone.add(p); sealedPresent.delete(p) }
     const phaseLinked = [...linked].filter(([p, link]) => link.group >= phaseLinks && !quantumWritten.has(p)).map(([p]) => p)
     for (const p of [...quantumDirs, ...linkedDirs, ...phaseLinked, ...quantumWritten.keys()]) { sealedPresent.add(p); sealedGone.delete(p) }
@@ -3976,7 +3986,7 @@ async function runQuantum(
         inbox: nextInbox,
         ...(nextTty !== undefined ? { tty: nextTty } : {}),
       },
-      input: concatBytes(...extraStdin),
+      input: joinBytes(extraStdin),
       packages: new PackageMounts({ cas, partition: readPart, packages: options.packages ?? {}, pathInodes: true }),
       // `/tmp` holds at most what the process's memory may: the descriptor's cap
       tmp: prevTmp ?? emptyTmp(),
@@ -3985,7 +3995,7 @@ async function runQuantum(
       fuel: { policy: fuelPolicy, maxFuel, used: prevFuelUsed },
       get intentId() { observed.intent = true; return options.intentId ?? '0'.repeat(64) },
       ...(program.profile?.polls === 'io+fuel' && options.commandBuild !== undefined ? { processes: options.commandBuild } : {}),
-      childOutput: { stdout: concatBytes(...childOutput.stdout), stderr: concatBytes(...childOutput.stderr) },
+      childOutput: { stdout: joinBytes(childOutput.stdout), stderr: joinBytes(childOutput.stderr) },
       ...await sharedPipeInputs(quantum, prevWasiState === undefined, cas, readPart),
       ...procIdsInput(quantum),
     })
@@ -4172,7 +4182,7 @@ async function runQuantum(
     const links = [parseCasRef(memoryRoot), stackHash, ...(linkHash !== undefined ? [linkHash] : []), ...(tmpRoot !== undefined ? [parseCasRef(tmpRoot)] : [])]
     const kept = wasiHost?.stateContent()
     for (const blob of kept?.blobs ?? []) await putStagedContent(cas, blob, partition)
-    links.push(...kept?.links ?? [])
+    pushAll(links, kept?.links ?? [])
     let encoded = utf8(canonicalJson(stored as unknown as JsonValue, {
       maxBytes: HOST_STATE_LIMITS.maxBytes + 65_536, maxNodes: HOST_STATE_LIMITS.maxNodes + 64, maxDepth: 32,
     }))
