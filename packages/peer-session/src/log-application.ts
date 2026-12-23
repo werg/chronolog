@@ -30,13 +30,13 @@ import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, Fol
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
 import { assertKnownOptions, bytesToHex, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
-import { decryptEpochPayload, encryptEpochPayload } from '@chronolog/crypto'
+import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
 import type { ApplicationContent, ContentGetOptions } from './content.js'
 import type { casMirrorContentSource as casMirrorContentSourceFn } from './content-mirror.js'
 import { PREVIEW_MAX_BYTES, type LogPreview, type PreviewAttachment } from './log-previews.js'
 import type { DerivationAttestation } from '@chronolog/materializer/derivation-table'
 import type { ContentProgress } from './log-content-progress.js'
-import { isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
+import { ContentBrokenError, isPrivateContentReference, type BlobReference, type ContentPutInput, type ContentPutOptions } from './content-bytes.js'
 import { normalizeVerifiedCasNode, type CasMirrorClient, type MirrorCasNode } from './cas-mirror.js'
 import { AUTHORITY_DOMAIN, DEFAULT_HISTORY_RETENTION, MAX_WITHDRAW_FACTS, historyRetentionOf, epochReaderExpired, guestLimitsOf, guestMaySignal, opensWrites, type GuestLimits, type HistoryRetention, admitAs, admitKeyringAs, isKeyringScope, deviceSubjectOf, pageOpensTo, pageRoleOf, displayNameKey, validDisplayName, recoveryShareCount, groupAdmits, inviteAccountDigest, inviteIdOf, isProposable, proposalEndorsements, proposalIdOf, quorumApproverAccounts, signInviteRedeem, type DelegationGrant, type DelegationRegister, type DelegationViewChanges, type GrantRegister, type GroupMemberRegister, type QuorumConfig, type ProposalRegister, type BranchPolicy, type AdmissionMode, type ApprovalScope, type AuthorityAssertion, type InviteRegister, type JoinAttestation, type JoinRequest, type ReleaseFile, type ReleaseRegister } from './datalog-authority.js'
 import { authorityGenesisOf, familyTarget } from './log-session-genesis.js'
@@ -1207,6 +1207,10 @@ export class LogApplicationSession {
           const held = this.session.getGroupKey(g, epoch)
           return held !== null && held.epoch === epoch ? held.key : null
         },
+        isEpochKey: (key, epoch, group) => {
+          const g = group ?? defaultGroup()
+          return g !== undefined && this.session.authority?.latest().registers.groups.get(g)?.commitments.get(epoch) === epochKeyCommitment(key)
+        },
       },
     })
     const logId = options.genesis.logId
@@ -1286,7 +1290,10 @@ export class LogApplicationSession {
           getOptions?.signal?.throwIfAborted()
           // The content store can have another source. A transport failure
           // is not evidence that the object is absent.
-          const recovered = await store.get(target, getOptions ?? {})
+          const recovered = await store.get(target, getOptions ?? {}).catch((other: unknown) => {
+            // What the log answered says more than that this device lacks the content
+            throw other instanceof ContentBrokenError || (error instanceof Error && error.message.startsWith('CONTENT_MISSING:')) ? other : error
+          })
           if (recovered !== null || (error instanceof Error && error.message.startsWith('CONTENT_MISSING:'))) return recovered
           throw error
         }
@@ -1314,8 +1321,10 @@ export class LogApplicationSession {
     const publishCount = () => this.#unpublished.size
     this.session.setPrivateContentBridge({
       get: async ref => {
-        if (!ref || typeof ref !== 'object' || Array.isArray(ref)) return null
-        return this.content.get(ref as unknown as Parameters<LogContent['get']>[0])
+        const target = ref as unknown as Parameters<LogContent['get']>[0]
+        // Nothing a reference can be: the same on every device
+        if (target === null || typeof target !== 'object' || !/^[0-9a-f]{64}$/u.test(String(rootOf(target)))) throw new ContentBrokenError(new Error('CONTENT_REFERENCE_INVALID'))
+        return this.content.get(target)
       },
       seal: async (bytes, mediaType, group, epoch) => {
         const ref = await this.content.put(bytes, {

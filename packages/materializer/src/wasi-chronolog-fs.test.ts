@@ -2,8 +2,10 @@ import { describe, expect, it } from 'vitest'
 import { base64ToBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
 import type { JsonValue } from '@chronolog/protocol'
 import {
-  casRef, ContentAddressedStore, encodeTreeNode, MemoryBytesStore, MerklePageFile, putBlobDag, readBlobDag,
+  CasContentInvalidError, casRef, ContentAddressedStore, encodeTreeNode, MemoryBytesStore, MerklePageFile, putBlobDag, readBlobDag,
 } from '@chronolog/records'
+import { parseJson } from './guest-memory.js'
+import { chronologDeviceWrite, type ChronologDeviceFd } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
 import { executeWasiProcV3, validateWasiProcV3Reads, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE, type WasiProcV3Descriptor } from './wasi-proc-v3.js'
 
@@ -52,6 +54,8 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
               value: {
                 commits: [{
                   sha: headSha,
+                  files: 1,
+                  bytes: helloBytes.byteLength,
                   treeHash: initialTreeBlob.hash,
                   treeRef: {
                     profile: 'chronolog-blob-v2',
@@ -69,6 +73,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
       },
       canWrite: t => t === 'source',
       stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      charge: () => {},
       isAdmittedCas: () => false,
     })
 
@@ -90,7 +95,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(fs.writeFile('/src/index.mjs', utf8('import { x } from "./lib/util.mjs"; console.log(x);\n'))).toBe(0)
 
     const blobs: Uint8Array[] = []
-    fs.flushWrites(blobs)
+    await fs.flushWrites(blobs)
     expect(staged['source']?.length).toBe(1)
     const push = staged['source']![0]!
     expect(push.command).toBe('push')
@@ -160,6 +165,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
       },
       canWrite: t => t === 'db',
       stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      charge: () => {},
       isAdmittedCas: () => false,
     })
 
@@ -231,6 +237,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
       },
       canWrite: t => t === 'wm',
       stageWrite: (topic, command, args) => { (staged[topic] ??= []).push({ command, arguments: args }) },
+      charge: () => {},
       isAdmittedCas: h => admitted.has(h),
     })
 
@@ -395,6 +402,7 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
       },
       canWrite: topic => topic === 'source',
       stageWrite: (topic, command, args) => { staged.push({ topic, command, args }) },
+      charge: () => {},
       isAdmittedCas: () => false,
     })
 
@@ -406,8 +414,122 @@ describe('ChronologFs unified POSIX / Plan 9 namespace', () => {
     expect(fs.writeFile('/src/temp.txt', utf8('scratch'))).toBe(0)
     expect(fs.unlink('/src/temp.txt')).toBe(0)
     const blobs: Uint8Array[] = []
-    fs.flushWrites(blobs)
+    await fs.flushWrites(blobs)
     expect(staged).toHaveLength(0)
     expect(blobs).toHaveLength(0)
   })
+})
+
+describe('a repository in /src', () => {
+  const HEAD = '1'.repeat(40)
+  type Entry = [name: string, mode: string, sha: string, ref: JsonValue]
+  const open = async (make: (put: (bytes: Uint8Array) => Promise<JsonValue>, tree: (entries: Entry[]) => Promise<JsonValue>) => Promise<JsonValue>, files = 0) => {
+    const cas = createMemoryCas()
+    const put = async (bytes: Uint8Array): Promise<JsonValue> => ({ profile: 'chronolog-blob-v2', visibility: 'public', hash: (await putBlobDag(cas, bytes, 'public')).hash, bytes: bytes.byteLength, mediaType: 'x/y' })
+    const treeRef = await make(put, entries => put(utf8(JSON.stringify({ format: 'chronolog-source-tree/v1', entries }))))
+    const pushes: { commits: [{ treeRef: { hash: string }; files: number; bytes: number }] }[] = []
+    let charged = 0
+    const fs = new ChronologFs({
+      cas, partition: 'public', timeMs: 0, queriesLog: true, charge: bytes => { charged += bytes }, canWrite: () => true, isAdmittedCas: () => false,
+      askTopic: (topic, query) => ({ value: topic === '$topics' ? ['source'] : (query as { kind: string }).kind === 'summary' ? { defaultBranch: 'main', head: HEAD } : { commits: [{ sha: HEAD, treeRef, files, bytes: 10 }] } }),
+      stageWrite: (_topic, _command, args) => { pushes.push(args as never) },
+    })
+    /** The commit of what was written: its totals, and the entries of each of its directories that is a tree. */
+    const commit = async () => {
+      const blobs: Uint8Array[] = []
+      await fs.flushWrites(blobs)
+      for (const blob of blobs) await putBlobDag(cas, blob, 'public')
+      const made = pushes.pop()?.commits[0]
+      if (made === undefined) return undefined
+      const dirs: Record<string, Entry[]> = {}
+      const walk = async (ref: { hash: string }, path: string): Promise<void> => {
+        dirs[path] = (JSON.parse(decodeUtf8((await readBlobDag(cas, ref.hash, 'public'))!)) as { entries: Entry[] }).entries
+        for (const [name, mode, , child] of dirs[path]) if (mode === '40000') await walk(child as { hash: string }, `${path}${name}/`)
+      }
+      await walk(made.treeRef, '/')
+      return { files: made.files, bytes: made.bytes, dirs, stored: blobs.length }
+    }
+    return { fs, commit, charged: () => charged }
+  }
+  const SHA = 'a'.repeat(40)
+
+  it('writes directories as Git does, keeps a submodule, and counts its files', async () => {
+    const { fs, commit } = await open(async (put, tree) => tree([
+      ['a', '40000', SHA, await tree([['one', '100644', SHA, await put(utf8('1234'))], ['two', '100755', SHA, await put(utf8('123456'))]])], ['sub', '160000', SHA, null],
+    ]), 2)
+    expect(fs.readdir('/src/sub')).toEqual([])
+    expect(fs.writeFile('/src/a.x', utf8('xyz'))).toBe(0)
+    expect(fs.mkdir('/src/new')).toBe(0)
+    expect(fs.writeFile('/src/new/f', utf8('f'))).toBe(0)
+    expect(fs.unlink('/src/a/one')).toBe(0)
+    const made = (await commit())!
+    // `a` sorts as `a/`, after `a.x`
+    expect(made.dirs['/']!.map(([name, mode]) => [name, mode])).toEqual([['a.x', '100644'], ['a', '40000'], ['new', '40000'], ['sub', '160000']])
+    expect(made.dirs['/']![3]).toEqual(['sub', '160000', SHA, null])
+    expect(made.dirs['/a/']!.map(([name]) => name)).toEqual(['two'])
+    expect(made).toMatchObject({ files: 3, bytes: 10 - 4 + 3 + 1 })
+  })
+
+  it('stores only the directories on the way to a change, and nothing for none', async () => {
+    const { fs, commit, charged } = await open(async (put, tree) => tree(await Promise.all(Array.from({ length: 50 }, async (_, i): Promise<Entry> =>
+      [`d${i}`, '40000', SHA, await tree([['deep', '40000', SHA, await tree([['f', '100644', SHA, await put(utf8(`${i}`))]])]])]))), 50)
+    expect(fs.writeFile('/src/d7/deep/tmp', utf8('t'))).toBe(0)
+    expect(fs.unlink('/src/d7/deep/tmp')).toBe(0)
+    expect(await commit()).toBeUndefined()
+    const read = charged()
+    expect(fs.writeFile('/src/d7/deep/g', utf8('g'))).toBe(0)
+    const made = (await commit())!
+    // The file, and /, /d7 and /d7/deep
+    expect([made.files, made.stored, charged()]).toEqual([51, 4, read])
+  })
+
+  it('a directory that contradicts itself fails to be read, and can be removed and made again', async () => {
+    for (const bad of ['no tree', '{"format":"other"}', `{"format":"chronolog-source-tree/v1","entries":[["..","100644","${SHA}",{"hash":"${'0'.repeat(64)}"}]]}`,
+      `{"format":"chronolog-source-tree/v1","entries":[["a","100644","${SHA}",null]]}`, `{"format":"chronolog-source-tree/v1","entries":[["a","040000","${SHA}",{"hash":"${'0'.repeat(64)}"}]]}`]) {
+      const { fs, commit } = await open(async (put, tree) => tree([['bad', '40000', SHA, await put(utf8(bad))], ['good', '100644', SHA, await put(utf8('ok'))]]), 1)
+      expect(() => fs.readdir('/src/bad')).toThrow(CasContentInvalidError)
+      expect(() => fs.stat('/src/bad/a')).toThrow(CasContentInvalidError)
+      expect(fs.readdir('/src')!.map(e => e.name)).toContain('good')
+      expect(fs.rmdir('/src/bad')).toBe(0)
+      expect(fs.mkdir('/src/bad')).toBe(0)
+      expect(fs.writeFile('/src/bad/again', utf8('now'))).toBe(0)
+      const { dirs } = (await commit())!
+      expect(Object.entries(dirs).map(([dir, entries]) => [dir, entries.map(([name, mode]) => `${mode} ${name}`)])).toEqual([['/', ['40000 bad', '100644 good']], ['/bad/', ['100644 again']]])
+    }
+  })
+
+  it('a repository that answers with an error is no empty one', async () => {
+    const pushed: JsonValue[] = []
+    const fs = new ChronologFs({
+      cas: createMemoryCas(), partition: 'public', timeMs: 0, queriesLog: true, charge: () => {}, canWrite: () => true, isAdmittedCas: () => false,
+      askTopic: topic => topic === '$topics' ? { value: ['source'] } : { error: 'vm:fuel_exhausted' }, stageWrite: (_topic, _command, args) => { pushed.push(args) },
+    })
+    expect(fs.stat('/src')?.kind).toBe('dir')
+    expect(() => fs.readdir('/src')).toThrow(CasContentInvalidError)
+    expect(() => fs.writeFile('/src/new', utf8('x'))).toThrow(CasContentInvalidError)
+    await fs.flushWrites([])
+    expect(pushed).toEqual([])
+  })
+
+  it('a commit the log names and does not have is no empty repository', async () => {
+    const { fs } = await open(() => Promise.resolve(null))
+    expect(() => fs.writeFile('/src/new', utf8('x'))).toThrow(CasContentInvalidError)
+  })
+})
+
+it('JSON of 100,000 levels is JSON no program passes, wherever it is written', () => {
+  const deep = '['.repeat(100_000) + ']'.repeat(100_000)
+  expect(() => parseJson(deep)).toThrow(SyntaxError)
+  expect(parseJson('['.repeat(33) + ']'.repeat(33))).toHaveLength(1)
+  expect(() => parseJson('['.repeat(34) + ']'.repeat(34))).toThrow(SyntaxError)
+  expect(parseJson(JSON.stringify({ a: '['.repeat(100), b: '\\"[[' }))).toEqual({ a: '['.repeat(100), b: '\\"[[' })
+  const fs = new ChronologFs({
+    cas: createMemoryCas(), partition: 'public', timeMs: 0, queriesLog: true, charge: () => {}, canWrite: () => true, isAdmittedCas: () => false,
+    askTopic: () => ({ value: ['db', 'wm'] }), stageWrite: () => { throw new Error('nothing to write') },
+  })
+  expect(fs.writeFile('/sys/topics/wm/ctl', utf8(`{"command":"set","arguments":${deep}}`))).toBe(28)
+  expect(fs.writeFile('/db/db/exec', utf8(`{"statements":${deep}}`))).toBe(28)
+  const fd: ChronologDeviceFd = { data: new Uint8Array(0), offset: 0 }
+  chronologDeviceWrite(fd, utf8(`{"call":"log_query","topic":"wm","request":${'['.repeat(20_000)}${']'.repeat(20_000)}}\n`), () => { throw new Error('nothing to ask') })
+  expect(decodeUtf8(fd.data)).toBe('{"error":"chronolog:invalid_request"}\n')
 })

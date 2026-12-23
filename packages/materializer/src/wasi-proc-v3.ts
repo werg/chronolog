@@ -28,7 +28,7 @@ import {
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  committedPathOf, digestStr, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, isWasmMagic, loadWasiFault,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readCommittedVfsFile, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, FileTooLargeError, WHOLE_FILE_MAX_BYTES, wholeFileBytes,
   type CommittedVfsFile, type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -37,8 +37,9 @@ import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, SIGXC
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
-import { GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, refusingCalls } from './guest-memory.js'
+import { GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, parseJson, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
+import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
 import { callFits, declaredCalls, startFits, type DeclaredCalls } from './wasm-call-types.js'
 import { segmentsFit } from './wasm-segments.js'
@@ -942,8 +943,8 @@ export class DemandVfs {
     return this.#chronologFs
   }
 
-  flushChronologWrites(blobs: Uint8Array[]): void {
-    this.#chronologFs?.flushWrites(blobs)
+  async flushChronologWrites(blobs: Uint8Array[]): Promise<void> {
+    await this.#chronologFs?.flushWrites(blobs)
   }
 
   #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
@@ -1493,25 +1494,13 @@ export interface WasiProcV3Observer {
 
 /**
  * What the attempt has read so far, its children included: found or missing drive entries,
- * directories, log queries and accounts. `pure` when that is nothing at all, so a set that is empty
- * and not `pure` never says what a run read (`namesNoReads`).
+ * directories, log queries and accounts. `pure` when that is nothing at all.
  */
 function readsSoFar(vfs: DemandVfs, shared: SharedProcState): WasiProcV3Reads {
   const snap = vfs.snapshotReads()
-  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && !shared.contentReads && shared.userReads.size === 0
+  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
   return { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
     ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }) }
-}
-
-/**
- * A read set that is empty and yet not `pure`: the run read something it does not name, or nobody
- * knows. Chronolog 0.3.5 and before recorded every one-shot refusal with it, whatever the run had
- * read, so a refusal with it holds for no other context.
- */
-export function namesNoReads(reads: JsonValue): boolean {
-  if (!isRecord(reads) || reads.pure === true || reads.drive !== undefined) return false
-  const empty = (v: unknown): boolean => v === undefined || (typeof v === 'object' && v !== null && Object.keys(v).length === 0)
-  return empty(reads.entries) && empty(reads.dirs) && empty(reads.log) && empty(reads.users)
 }
 
 /** The most a stored read set holds: what any device reads of one, in bytes and values. */
@@ -1527,7 +1516,7 @@ export type WasiProcV3DriveReads = Omit<WasiProcV3Reads, 'entries' | 'dirs'> & {
 /**
  * `reads` as they are stored: whole, else naming the drive (`WasiProcV3DriveReads`), else, where the
  * queries and accounts alone are too many, `{ pure: false }`, which holds nowhere else: the run has
- * its outcome, and runs again in another context. Chronolog 0.3.5 takes neither of the last two.
+ * its outcome, and runs again in another context.
  */
 export function storedWasiProcV3Reads(reads: JsonValue, context: JsonValue): JsonValue {
   const fits = (value: JsonValue): boolean => {
@@ -1538,11 +1527,6 @@ export function storedWasiProcV3Reads(reads: JsonValue, context: JsonValue): Jso
   const { entries: _entries, dirs: _dirs, ...rest } = reads
   const drive = { ...rest, drive: wasiDriveRoot(context), pure: false } as JsonValue
   return fits(drive) ? drive : { pure: false }
-}
-
-/** Whether a one-shot output is a refusal: the run has no result, only the code it ended with. */
-export function isWasiProcV3Refusal(output: JsonValue): boolean {
-  return isRecord(output) && typeof output.rejected === 'string'
 }
 
 export interface ExecuteWasiProcV3Options {
@@ -1643,14 +1627,16 @@ interface SharedProcState {
   readonly userReads: Map<string, string>
   readonly logReads: { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
   readonly logReadSeen: Set<string>
-  /** The run asked a private domain's `$content` bridge (`askSharedTopic`): its output is not pure. */
-  contentReads: boolean
   /** The answers the run has, and what this attempt asked beyond them (`QueriesAhead`). */
   readonly ahead: AheadAttempt
+  /** What it reads and writes of a private domain's sealed content. */
+  readonly content: RunContent | undefined
   /** Fuel an attempt that goes on past a question without an answer leaves in the meter. */
   aheadFloor: number
   /** Put what is left of the fuel into the counter of the instance that runs now. */
   syncFuel: () => void
+  /** Charge the instance that runs now for host work on `bytes`. */
+  charge: (bytes: number) => void
   /** The distinct log queries the run asked, and the work they repeat. */
   readonly queries: RepeatedQueries
   readonly admittedCas: Set<string>
@@ -1696,9 +1682,8 @@ function recordedText(bytes: Uint8Array): string | undefined {
   }
 }
 
-/** The key of a query: what no log can record is the program's mistake. What a private domain's `$content` is asked is recorded nowhere. */
-function recordableQuery(topic: string, query: JsonValue, bridged: boolean): string {
-  if (bridged) return digestStr(JSON.stringify([topic, query]))
+/** The key of a query: what no log can record is the program's mistake. */
+function recordableQuery(topic: string, query: JsonValue): string {
   try { return topicQueryKey(topic, query) } catch (error) {
     if (error instanceof ProtocolError) throw new GuestCallError(ERRNO_ILSEQ)
     throw error
@@ -1708,9 +1693,10 @@ function recordableQuery(topic: string, query: JsonValue, bridged: boolean): str
 function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } {
   if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
   if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
-  const bridged = topic === '$content' && shared.partition !== 'public'
-  const key = recordableQuery(topic, query, bridged)
-  if (!bridged) shared.queries.ask(key)
+  // The sealed content of a private domain is for `/src` to read and write (`RunContent`)
+  if (topic === '$content' && shared.content !== undefined) return { error: 'content:unavailable' }
+  const key = recordableQuery(topic, query)
+  shared.queries.ask(key)
   let ans = shared.ahead.held(key)
   if (ans === undefined) {
     ans = shared.ahead.goOn(key, topic, query)
@@ -1720,16 +1706,13 @@ function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue
       shared.syncFuel()
     }
   }
-  // A private domain's `$content` bridge (sealed `/src` bytes, convergent seals) answers by content
-  // reference, outside the log's read set. Its answer depends on this replica's keys, so the run is
-  // never pure (never memoized). On a public domain `$content` is an ordinary topic read.
-  if (bridged) shared.contentReads = true
-  else if (!shared.logReadSeen.has(key)) {
+  if (!shared.logReadSeen.has(key)) {
     shared.logReadSeen.add(key)
     shared.logReads.push({ topic, query, answer: topicAnswerDigest(ans) })
   }
   if (ans.value !== undefined) {
     for (const h of contentResourceHashes([ans.value])) shared.admittedCas.add(h)
+    shared.content?.named(ans.value)
   }
   return ans
 }
@@ -2497,7 +2480,7 @@ function runSingleWasmInstance(
       const topic = readStr(topicPtr, topicLen)
       if (!shared.writesAllowed.has(topic)) return -3
       let req: unknown
-      try { req = JSON.parse(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
+      try { req = parseJson(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
       if (!isRecord(req) || typeof req['command'] !== 'string' || req['command'].length === 0 || !Object.hasOwn(req, 'arguments')) return -2
       ;(shared.stagedWrites[topic] ??= []).push({ command: req['command'], arguments: req['arguments'] as JsonValue })
       return 0
@@ -2623,8 +2606,9 @@ function runSingleWasmInstance(
   runtime.fuelGlobal = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
   runtime.depthGlobal = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
   syncFuelToWasm()
-  const parentSync = shared.syncFuel
+  const parentSync = shared.syncFuel, parentCharge = shared.charge
   shared.syncFuel = syncFuelToWasm
+  shared.charge = chargeHost
   runtime.depthGlobal.value = 0
   if (mod.dynamic) {
     const linker = new DynamicLinker({
@@ -2683,7 +2667,7 @@ function runSingleWasmInstance(
     // its parent goes on. A budget it shares with its parent is the parent's to end.
     if (!(err instanceof ProgramFuelLimitError) || !budget.own) throw err
     signal = SIGXCPU
-  } finally { shared.syncFuel = parentSync }
+  } finally { shared.syncFuel = parentSync; shared.charge = parentCharge }
   for (const entry of fds.values()) flushControl(entry)
   return {
     exitCode, ...(signal === undefined ? {} : { signal }),
@@ -2817,6 +2801,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // The program runs (a jet's engine or the canonical one): counted on the thread that runs it
     perfCount(instantiate === undefined ? 'wasi-proc-v3.run.canonical' : 'wasi-proc-v3.run.engine')
     const queries = new QueriesAhead()
+    const contentAhead = new ContentAhead()
     let attempt = queries.attempt(false)
     const treeRoot = wasiDriveRoot(context)
 
@@ -2862,6 +2847,11 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         const fuel = new FuelMeter(maxFuel)
         // A proof's witness is what one attempt read: none goes on past a question then
         const ahead = attempt = queries.attempt(options.observer === undefined)
+        const repeated = new RepeatedQueries(fuel)
+        const content = partition === 'public' ? undefined : new RunContent(contentAhead, repeated, async query => {
+          if (queryTopic === undefined) throw new Error('PROC_TOPIC_QUERY_UNAVAILABLE:$content')
+          return queryTopic('$content', query)
+        })
         const admittedCas = new Set<string>([
           ...contentResourceHashes([inputs, context, descriptor]),
         ])
@@ -2885,11 +2875,12 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           userReads: new Map(),
           logReads: [],
           logReadSeen: new Set(),
-          contentReads: false,
           ahead,
           aheadFloor: 0,
+          content,
           syncFuel: () => {},
-          queries: new RepeatedQueries(fuel),
+          charge: () => {},
+          queries: repeated,
           admittedCas,
           cas,
           partition,
@@ -2908,7 +2899,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           vfs.setChronologFs(new ChronologFs({
             cas,
             partition: readPart,
-            isPrivate: partition !== 'public',
+            content,
+            charge: bytes => { shared.charge(bytes) },
             timeMs,
             queriesLog: true,
             askTopic: (topic, query) => askSharedTopic(shared, topic, query),
@@ -2939,7 +2931,6 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             throw error
           }
           if (ahead.past) { await answer(); continue }
-          ahead.ended = true
           // The program used the budget its package sets: the run ends as when the run's fuel is out.
           if (res.signal !== undefined) {
             const reads = readsSoFar(vfs, shared)
@@ -2949,8 +2940,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const blobs: Uint8Array[] = []
           let drive: Uint8Array[] = []
           const commands = vfs.stagedVfsCommands(drive)
-          vfs.flushChronologWrites(blobs)
-          if (ahead.past) { await answer(); continue }
+          await vfs.flushChronologWrites(blobs)
           const reads = readsSoFar(vfs, shared)
           const cwdNode = vfs.tmpNodes.get('/.chronolog_cwd')
           const rawCwd = cwdNode !== undefined && cwdNode.kind === 'file' ? (recordedText(cwdNode.bytes) ?? '').trim() : ''
@@ -2991,6 +2981,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         } catch (err) {
           // Whatever became of an attempt that went on past a question, it is not the run's
           if (ahead.past) { await answer(); continue }
+          if (err instanceof PendingContentError) { await err.fetch(); continue }
           if (err instanceof MissingDependencyError) {
             lost = { hash: err.hash, times: err.hash === lost.hash ? lost.times + 1 : 1 }
             if (lost.times > MAX_LOSSES || !await loadWasiFault(cas, err, readPart, hydrated)) throw err

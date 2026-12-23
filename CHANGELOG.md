@@ -11,6 +11,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **Breaking: `chronolog-wasi-process-descriptor/v3`.** What a `wasi-proc-v3` run does with wrong calls, many questions and many files changes, so results of older versions are not found again and descriptors of the older format are refused. A call with wrong arguments gets an error where it stopped the log, a program no device can run is refused by name, a run can ask the log more than 255 questions and write thousands of small files. [What a run refuses](docs/WASI_PROCESSES.md#what-a-run-refuses) lists the outcomes.
 - **Commands that ask the log often are faster.** A one-shot run gets the answers it will need next in one round, and no longer starts again for each. A `grep -r` over 250 topics takes about a tenth of the time. What is recorded stays the same.
 - **An authority hook or finality verifier this device fails to compile is this device's failure,** never a refusal of the hook. One no engine can compile is refused before an engine sees it.
+- **A run waits for source it cannot read yet.** Only directories with a change below them are read and written, so a write in a large repository takes a fraction of the time. Source that contradicts itself answers an I/O error, and can be removed.
+- **Breaking: directories a run writes to `/src` have Git's mode `40000`,** as those of every other client. Submodules stay in the commit. A tree with the mode `040000` is not read.
+- **Breaking: a program in a private domain no longer asks `$content` itself.** `/src` reads and writes sealed source.
+- **A reducer that asks for a refused run's reads gets them** (`reads: true`).
 
 ### On-log modules
 

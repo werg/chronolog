@@ -497,11 +497,18 @@ of its own:
 - **A run that asks the log too often is refused.** The first 255 different questions are free.
   After that the fuel a run had used at each new question, which is what starting again costs, may
   add up to 4 times its fuel limit and 100,000,000,000 more; then it ends with
-  `wasi:too_many_queries`. The same holds for a resident process's step.
+  `wasi:too_many_queries`. The same holds for a resident process's step. Sealed content that `/src`
+  of a private domain reads counts once for each directory in a directory, and for many files of one
+  a few times more: tens of thousands of files, or directories 1,000 deep, are no question of it.
+- **Source that contradicts itself cannot be read.** A directory in `/src` that is no source tree, or
+  content that is not what its reference says, answers `IO` (29); `rmdir` removes such a directory.
+  Content that is not on the device yet is no such thing: the run waits for it.
+- **JSON deeper than the log takes (32 levels in a value) is no JSON,** wherever a program passes it.
 
 An error of the device (a store that fails, an engine without memory) is never an outcome: the run
 is tried again later. A release that changes what a run records changes the descriptor's format, so
-that no result of the older one is taken for a result of the newer.
+that no result of the older one is taken for a result of the newer. A new host call does so too: an
+older device would refuse the program, so it must not know the descriptor, and waits for an update.
 
 ### How a one-shot run asks the log
 
@@ -516,8 +523,7 @@ What is asked ahead goes the way of the run's own questions, with their rights, 
 shown to the program only if it asks. In vain, a run asks at most 32 questions and as many as it did
 need, and waits for them at most a second in each round, or as long as the one under way takes. An
 attempt goes on for at most as much fuel as it had used and 200,000,000 more; after three rounds
-that brought nothing, only every 16th tries. Files of a private domain are sealed ahead only once
-the program has ended. A run whose reads are recorded for a proof never asks ahead, nor does a
+that brought nothing, only every 16th tries. A run whose reads are recorded for a proof never asks ahead, nor does a
 resident process.
 
 ## Drive files in wasi-proc-v3

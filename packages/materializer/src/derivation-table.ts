@@ -13,7 +13,7 @@ import type { MachineWorkingSet } from './machine-bridge.js'
 import { encodeMachineHotPages, parseMachineHotPages } from './machine-hot-pages.js'
 import { readWasiProcessDescriptor, WASI_PROCESS_PROFILE, type WasiProcessDescriptor } from './wasi-process-derivation.js'
 import {
-  describeWasiProcV3Reads, fitsWasiProcV3Output, isWasiProcV3Refusal, namesNoReads, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
+  describeWasiProcV3Reads, fitsWasiProcV3Output, readWasiProcV3Descriptor, validateWasiProcV3Reads, wasiProcV3Packages,
   storedWasiProcV3Reads, WASI_PROC_V3_PROFILE, WASI_PROC_V3_READ_SET_LIMITS, type ProcTopicQueryFn, type WasiProcV3Descriptor,
 } from './wasi-proc-v3.js'
 import { runDerivationJob, type DerivationJob, type DerivationJobEnv, type DerivationJobResult } from './derivation-job.js'
@@ -400,11 +400,6 @@ function doesQueryLog(d: DerivationDescriptor): boolean {
   return (d.profile === MACHINE_PROFILE || d.profile === WASI_PROC_V3_PROFILE) && d.queriesLog === true
 }
 
-/** A `wasi-proc-v3` run from start to end, as opposed to a step of a resident process. */
-function isOneShot(d: DerivationDescriptor, request: DeriveRequest): boolean {
-  return d.profile === WASI_PROC_V3_PROFILE && !isWasiQuantum(request.inputs)
-}
-
 function descriptorLimits(d: DerivationDescriptor) {
   return { profile: d.profile, maxMemoryBytes: d.profile === MACHINE_PROFILE ? d.maxRamBytes : d.maxMemoryBytes, maxFuel: d.maxFuel }
 }
@@ -443,33 +438,26 @@ const READ_SET_LIMITS = WASI_PROC_V3_READ_SET_LIMITS
  * the descriptor. Answers are kept per (derivation, context), so a fold that re-runs a reducer, or a
  * later part of the same fact asking the same question, gets the same answer without new work.
  */
-/**
- * Errors of a private content read or seal that come from this device rather than from the
- * reference or bytes the guest named: an epoch key it does not hold (yet), a session that is no
- * reader or is closing, an aborted read. Any other error is the same on every replica.
- */
-const DEVICE_CONTENT_ERRORS = new Set(['CONTENT_KEY_MISSING', 'CONTENT_READER_REQUIRED', 'CONTENT_CLOSED'])
-/** Of those, the ones that wait for access (an epoch key another member shares): `key-missing`. */
+/** Errors of private content that wait for access (an epoch key another member shares): `key-missing`. */
 const KEY_CONTENT_ERRORS = new Set(['CONTENT_KEY_MISSING', 'CONTENT_READER_REQUIRED'])
+/** Content that is not here, or not yet: `missing-content`. */
+const CONTENT_MISSING = /^CONTENT_(?:MANIFEST_|CHUNK_)?MISSING\b/u
 
 /**
- * A device fault of a `$content` bridge call stops the fold before its fact; anything else answers
- * null. A missing key is `key-missing` (naming the group and epoch when known), so the page shows
- * it as waiting for access rather than as a fault.
+ * The interruption for private content this device could not read or seal: the fold stops before its
+ * fact. A missing key is `key-missing` (naming the group and epoch when known), so the page shows it
+ * as waiting for access rather than as a fault.
  */
-function contentFault(error: unknown, action: 'get' | 'seal', group: string, epoch: unknown): null {
-  if (error instanceof FoldInterruptedError) throw error
-  const code = error instanceof Error ? ((error as { code?: unknown }).code ?? error.message) : undefined
-  if (error instanceof Error && (error.name === 'AbortError' || (typeof code === 'string' && DEVICE_CONTENT_ERRORS.has(code)))) {
-    const codeStr = typeof code === 'string' ? code : error.name
-    const detail = `PRIVATE_CONTENT_${action.toUpperCase()}:${codeStr}`
-    if (typeof code === 'string' && KEY_CONTENT_ERRORS.has(code)) {
-      const key = Number.isSafeInteger(epoch) ? { key: { group, epoch: epoch as number } } : {}
-      throw new FoldInterruptedError({ reason: 'key-missing', ...key, detail, cause: error })
-    }
-    throw new FoldInterruptedError({ reason: 'host-fault', detail, cause: error })
+function contentFault(error: unknown, action: 'get' | 'seal', group: string, { id, epoch }: { readonly id?: unknown; readonly epoch?: unknown }): FoldInterruptedError {
+  if (error instanceof FoldInterruptedError) return error
+  const code = error instanceof Error ? (error as { code?: unknown }).code ?? error.message : undefined
+  const detail = `PRIVATE_CONTENT_${action.toUpperCase()}:${typeof code === 'string' ? code : 'UNKNOWN'}`
+  if (typeof code === 'string' && KEY_CONTENT_ERRORS.has(code)) {
+    const key = Number.isSafeInteger(epoch) ? { key: { group, epoch: epoch as number } } : {}
+    return new FoldInterruptedError({ reason: 'key-missing', ...key, detail, cause: error })
   }
-  return null
+  if (typeof id === 'string' && typeof code === 'string' && CONTENT_MISSING.test(code)) return new FoldInterruptedError({ reason: 'missing-content', missing: [id], detail, cause: error })
+  return new FoldInterruptedError({ reason: 'host-fault', detail, cause: error })
 }
 
 export class DerivationTable implements DeriveHost {
@@ -644,12 +632,8 @@ export class DerivationTable implements DeriveHost {
     const d = await this.#descriptor(request.fn)
     const a = this.#answers.get(this.#keys(request, d).execKey)
     if (a === undefined || this.#readSets.has(a)) return
-    // A reducer can keep this in its state, so of a refusal it is told what Chronolog 0.3.5 told it:
-    // nothing it read, except of a run whose output was too large
-    const unread = isOneShot(d, request) && isWasiProcV3Refusal(a.output) && (a.output as { rejected: string }).rejected !== 'wasi:output_too_large'
     const reads = d.profile !== WASI_PROC_V3_PROFILE ? null
-      : unread ? { entries: {}, pure: false }
-        : await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
+      : await describeWasiProcV3Reads(this.#options.cas, this.#readPartition, request.context, a.reads)
     this.#readSets.set(a, reads)
   }
 
@@ -772,7 +756,7 @@ export class DerivationTable implements DeriveHost {
       if (view === undefined) throw new Error('DERIVE_VIEW_REQUIRED')
       const programs = queryPrograms(view)
       if (this.#validIn.get(keys.execKey)?.get(view.topics) === programs) return
-      const valid = await this.#holds(d, request, known, view, run)
+      const valid = await this.#valid(d, request, known.reads, view, run)
       // A concurrent fold may have installed another answer while the query was running.
       if (this.#answers.get(keys.execKey) !== known) continue
       if (valid) {
@@ -796,7 +780,7 @@ export class DerivationTable implements DeriveHost {
     }
     const recorded = this.#options.recorded?.(keys.execKey)
     if (recorded !== undefined && recorded.basis !== 'claimed' && recorded.keys.drvHash === keys.drvHash &&
-        (!doesQueryLog(d) || await this.#holds(d, request, recorded, view))) {
+        (!doesQueryLog(d) || await this.#valid(d, request, recorded.reads, view))) {
       this.#learn(doesQueryLog(d) ? { ...recorded, view } : recorded)
       return
     }
@@ -1463,15 +1447,9 @@ export class DerivationTable implements DeriveHost {
       if (enough.length === 0) continue
       const reads = await this.#readJson(readsRoot, strict, true)
       if (reads === undefined || !(await this.#valid(d, request, reads, view, run))) continue
-      const unnamed = isOneShot(d, request) && namesNoReads(reads)
       for (const [outputRoot, signers] of enough) {
         const key = claimKey(keys, readsRoot, outputRoot)
         if (this.#disproved.has(key) || this.#options.isDisproved?.(key) === true) continue
-        // Claims of Chronolog 0.3.5 and before: the refusal may be of another drive's files
-        if (unnamed) {
-          const output = await this.#readJson(outputRoot, strict)
-          if (output === undefined || isWasiProcV3Refusal(output)) continue
-        }
         qualifying.push({ outputRoot, readsRoot, reads, signers: [...signers].sort() })
       }
     }
@@ -1515,7 +1493,7 @@ export class DerivationTable implements DeriveHost {
     for (let i = earlier.length - 1; i >= 0; i--) {
       const a = earlier[i]!
       if (a.keys.execKey === keys.execKey || this.#disprovedSince(a)) continue
-      if (!(await this.#holds(d, request, a, view, run))) continue
+      if (!(await this.#valid(d, request, a.reads, view, run))) continue
       return { ...a, request, keys, view: doesQueryLog(d) ? view : undefined }
     }
     return null
@@ -1737,33 +1715,33 @@ export class DerivationTable implements DeriveHost {
       }
       if (topicName === '$content' && partition !== 'public') {
         const bridge = this.#options.privateContent
-        if (bridge === undefined || query === null || typeof query !== 'object' || Array.isArray(query)) {
-          return { error: 'content:unavailable' }
-        }
+        if (bridge === undefined || query === null || typeof query !== 'object' || Array.isArray(query)) throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
         const q = query as Record<string, JsonValue>
         if (q.action === 'get' && q.ref !== undefined) {
           // Only this domain's group: another group's content (which this replica may or may not
           // decrypt) would leak into this partition and make its state depend on local keys.
           if (!this.#contentInScope(q.ref)) return { error: 'content:out_of_scope' }
-          // Content of this group that is here but whose epoch key this device does not hold (yet) is
-          // a fault of the device: the fold waits for the key. A reference nobody holds, a malformed
-          // or foreign one answers `content:not_found` alike on every replica.
-          const group = this.#options.memoScope ?? 'default'
-          const bytes = await bridge.get(q.ref).catch((error: unknown) => contentFault(error, 'get', group, (q.ref as Record<string, JsonValue>).epoch))
-          return bytes !== null ? { value: bytesToBase64(bytes) } : { error: 'content:not_found' }
+          try {
+            const bytes = await bridge.get(q.ref)
+            if (bytes === null) throw new Error('CONTENT_MISSING')
+            return { value: bytesToBase64(bytes) }
+          } catch (error) {
+            // Its bytes are here and contradict themselves: the same on every device
+            if (error instanceof Error && (error as { code?: unknown }).code === 'CONTENT_BROKEN') return { error: 'content:broken' }
+            // Not here, or not readable yet: the fold waits, and goes on once it is
+            throw contentFault(error, 'get', this.#options.memoScope ?? 'default', q.ref as Record<string, JsonValue>)
+          }
         }
         if (q.action === 'seal' && typeof q.base64 === 'string' && typeof q.mediaType === 'string') {
-          if (bridge.seal === undefined) return { error: 'content:seal_unavailable' }
           const epoch = this.#options.epochForFact?.(factId)
           // Convergent: the same bytes, media type, group and epoch give the same reference on every
           // replica (its id commits to the epoch key and the plaintext digest), so a run seals
-          // identically wherever it runs and a repeated seal stores nothing new. A device fault (an
-          // epoch it cannot name, a key it lacks) stops the run, never answers the guest differently:
-          // `content:seal_unavailable` then would make it write an unsealed tree instead.
-          const ref = await bridge.seal(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => contentFault(error, 'seal', this.#options.memoScope ?? 'default', epoch))
-          return ref !== null ? { value: ref } : { error: 'content:seal_unavailable' }
+          // identically wherever it runs and a repeated seal stores nothing new. One that fails is a
+          // fault of the device (an epoch it cannot name, a key it lacks), and stops the run.
+          const ref = await bridge.seal?.(base64ToBytes(q.base64), q.mediaType, epoch).catch((error: unknown) => { throw contentFault(error, 'seal', this.#options.memoScope ?? 'default', { epoch }) })
+          if (ref !== undefined && ref !== null) return { value: ref }
         }
-        return { error: 'content:invalid_request' }
+        throw new FoldInterruptedError({ reason: 'host-fault', detail: 'PRIVATE_CONTENT_UNAVAILABLE' })
       }
       const topicState: JsonValue = Object.hasOwn(view.topics, topicName) ? view.topics[topicName]! : null
       const binding = view.topicBindings?.[topicName]
@@ -1797,15 +1775,6 @@ export class DerivationTable implements DeriveHost {
       })
       return res.ok ? { value: res.value } : { error: `${res.code}${res.detail ? `:${res.detail}` : ''}` }
     }
-  }
-
-  /**
-   * Whether `answer`, of this request's derivation in some context, is its answer in this one
-   * (`#valid`). A one-shot refusal that does not name what it read (`namesNoReads`) never is.
-   */
-  async #holds(d: DerivationDescriptor, request: DeriveRequest, answer: Pick<DerivationAnswer, 'output' | 'reads'>, view?: DeriveView, run?: DeriveScheduling): Promise<boolean> {
-    if (isOneShot(d, request) && isWasiProcV3Refusal(answer.output) && namesNoReads(answer.reads)) return false
-    return this.#valid(d, request, answer.reads, view, run)
   }
 
   /**

@@ -6,7 +6,7 @@
  * run unrecorded.
  */
 import { CanonicalError, decodeUtf8, utf8 } from '@chronolog/canonical'
-import type { JsonValue } from '@chronolog/protocol'
+import { JSON_VALUE_LIMITS, type JsonValue } from '@chronolog/protocol'
 import { WasmModuleRejectedError } from './wasm-instrumentation.js'
 
 const ERRNO_FAULT = 21
@@ -89,9 +89,33 @@ export function guestObject(text: string): Record<string, JsonValue> {
   return value as Record<string, JsonValue>
 }
 
+/** Whether arrays and objects in the JSON `text` lie no deeper than the log takes them. */
+function jsonWithinDepth(text: string): boolean {
+  let depth = 0, quoted = false
+  for (let i = 0; i < text.length; i++) {
+    const c = text.charCodeAt(i)
+    if (quoted) {
+      if (c === 0x5c) i++
+      else if (c === 0x22) quoted = false
+    } else if (c === 0x22) quoted = true
+    else if (c === 0x5b || c === 0x7b) { if (++depth > JSON_VALUE_LIMITS.maxDepth + 1) return false }
+    else if (c === 0x5d || c === 0x7d) depth--
+  }
+  return true
+}
+
+/**
+ * The value of JSON a program or a repository wrote. Text deeper than the log takes is a
+ * `SyntaxError` before a parser sees it: how deep a parser can go is another number in each engine.
+ */
+export function parseJson(text: string): JsonValue {
+  if (!jsonWithinDepth(text)) throw new SyntaxError('JSON_TOO_DEEP')
+  return JSON.parse(text) as JsonValue
+}
+
 /** The value of JSON text the program passed. */
 export function guestJson(text: string): JsonValue {
-  try { return JSON.parse(text) as JsonValue } catch (error) {
+  try { return parseJson(text) } catch (error) {
     if (error instanceof SyntaxError) throw new GuestCallError(ERRNO_ILSEQ, text.length)
     throw error
   }

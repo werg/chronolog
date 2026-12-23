@@ -87,7 +87,7 @@ it('a process that prints more in all than an output holds goes on, and each ste
   expect(all.length).toBeGreaterThan(65_544)
 })
 
-it('what 0.3.5 is given to resume such a process from is still too much for its output', async () => {
+it('the checkpoint of such a process keeps the last 64 KiB, from the start of a character', async () => {
   const d = await device()
   const step = await cat(d)
   await step()
@@ -97,7 +97,8 @@ it('what 0.3.5 is given to resume such a process from is still too much for its 
   const checkpoint = JSON.parse(decodeUtf8((await d.cas.get(parseCasRef(out!.checkpointRoot!), 'public'))!.bytes)) as { wasiStateRoot: string }
   const state = JSON.parse(decodeUtf8((await readBlobDag(d.cas, parseCasRef(checkpoint.wasiStateRoot), 'public', { canonical: true, maxBytes: 1 << 20 }))!)) as { stdoutBase64: string; stdoutDropped: number }
   const kept = base64ToBytes(state.stdoutBase64)
-  expect(kept.byteLength).toBeGreaterThan(65_536)
+  expect(kept.byteLength).toBeLessThanOrEqual(65_536)
+  expect(kept.byteLength).toBeGreaterThan(65_532)
   expect(kept.byteLength + state.stdoutDropped).toBe(5 * 21_003 + 10)
   expect(decodeUtf8(kept).startsWith('\u20ac')).toBe(true)
 })

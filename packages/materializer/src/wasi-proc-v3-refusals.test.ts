@@ -83,6 +83,8 @@ const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
   ['a buffer outside memory', () => answer('(block (result i32) (i32.store (i32.const 0) (i32.const -8)) (i32.store (i32.const 4) (i32.const 4)) (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))'), 21, 0, 0],
   ['a query that is no JSON', () => answer('(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 3) (i32.const 1024) (i32.const 64))', 'vfs{x}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a query no log can record', () => answer(`(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 80) (i32.const 1024) (i32.const 64))`, `vfs${'['.repeat(40)}${']'.repeat(40)}`), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
+  ['a query of 100,000 levels', () => program(`(memory.fill (i32.const 4096) (i32.const 91) (i32.const 100000)) (memory.fill (i32.const 104096) (i32.const 93) (i32.const 100000))
+    (call $exit (call $query (i32.const 64) (i32.const 3) (i32.const 4096) (i32.const 200000) (i32.const 1024) (i32.const 64)))`, 'vfs', '(memory (export "memory") 8 64)'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['SQL that is no text', () => answer('(call $sql (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 22) (i32.const 1024) (i32.const 64))', '{"sql":{"toString":1}}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a child asked for with null', () => answer('(call $spawn (i32.const 64) (i32.const 4) (i32.const 1024) (i32.const 64))', 'null'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a child whose input is no base64', () => answer('(call $spawn (i32.const 64) (i32.const 36) (i32.const 1024) (i32.const 64))', '{"package":"p","stdinBase64":"!!!!"}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
@@ -123,13 +125,16 @@ describe('what a program passes wrongly', () => {
     const nothing = program(''), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
     const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 1_000_000, program: await put(nothing) } as const
-    const execute = (image: string) => executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: {}, descriptor: { ...descriptor, image } })
-    for (const image of [await put(nothing), await put(new TextEncoder().encode('{"format":"chronolog-wasi-image/v1"}'))]) {
-      expect((await execute(image)).output).toEqual({ rejected: 'wasi:module_rejected' })
+    const resident = await putWasmContinuationProgram(cas, await compileWasmContinuation(nothing, { ...limits, allowWasi: true }), 'public')
+    for (const [program, inputs] of [[descriptor.program, {}], [resident, { quantum: { entry: '_start' } }]] as const) {
+      const execute = (image: string) => executeWasiProcV3({ cas, partition: 'public', context: {}, inputs, descriptor: { ...descriptor, program, image } })
+      for (const image of [await put(nothing), await put(new TextEncoder().encode('{"format":"chronolog-wasi-image/v1"}'))]) {
+        expect((await execute(image)).output).toEqual({ rejected: 'wasi:module_rejected' })
+      }
+      // An image this device does not hold is fetched, not refused
+      await expect(execute(casRef('0'.repeat(64)))).rejects.toThrow(MissingContentNodesError)
+      expect((await execute(await putWasiImage(cas, {}, 'public'))).output).toMatchObject({ exitCode: 0 })
     }
-    // An image this device does not hold is fetched, not refused
-    await expect(execute(casRef('0'.repeat(64)))).rejects.toThrow(MissingContentNodesError)
-    expect((await execute(await putWasiImage(cas, {}, 'public'))).output).toMatchObject({ exitCode: 0 })
   })
 
   it('never makes an outcome of a device that fails', async () => {

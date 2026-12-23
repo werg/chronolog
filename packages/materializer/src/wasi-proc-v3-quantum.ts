@@ -11,6 +11,7 @@ import type { UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
   CAS_BLOB_ENCODING_HEADER,
+  CasContentInvalidError,
   CasMissingNodeError,
   casRef,
   computeBlobDagHash,
@@ -38,6 +39,8 @@ import {
   chronologDeviceWrite, PendingProcQueryError, type ChronologDeviceReply, type ChronologDeviceRequest,
 } from './wasi-chronolog-device.js'
 import { ChronologFs } from './wasi-chronolog-fs.js'
+import { parseJson } from './guest-memory.js'
+import { ContentAhead, PendingContentError, RunContent, type ContentQuery } from './content-names.js'
 import { dispatchChronologDevice, flushChronologControlFd, normalizePosixPath, openChronologVirtualPath, SOURCE_TOPIC_RE, SQL_TOPIC_RE, wasiFileType, writeWasiFilestat } from './wasi-vfs-router.js'
 import {
   clearWarmContinuationInstances as clearWarmContinuationInstancesCore,
@@ -101,13 +104,10 @@ const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 /** The most of one step's output to a stream that the step holds: of more, the last part. */
 const MAX_STDIO_BYTES = 4 * 1024 * 1024
 /**
- * What a checkpoint keeps of a stream. Always more than an output holds (`WASI_PROC_V3_OUTPUT_LIMITS`),
- * also after a cut at a character: Chronolog 0.3.5, which records no output that is cut, then has
- * none for the next step either, so it never goes on from such a checkpoint to another outcome.
- * The 8 bytes over the limit are for that: a cut at a character takes up to 3 of them, and the text
- * of what is kept is up to 3 bytes shorter than it, where it begins with a byte order mark.
+ * What a checkpoint keeps of a stream: as much as an output holds (`WASI_PROC_V3_OUTPUT_LIMITS`),
+ * less where that would begin inside a character.
  */
-const KEPT_STDIO_BYTES = 65_536 + 8
+const KEPT_STDIO_BYTES = 65_536
 /** The longest part of a text that an output too large for its limits keeps (`fitStepOutput`), in UTF-16 units. */
 const STEP_TEXT_TAIL = 32_768
 /** Signals whose default action does not end a process: SIGCHLD, SIGCONT, the stops, SIGURG, SIGWINCH. */
@@ -1340,6 +1340,8 @@ const ERRNO_NOSPC = 51
 const ERRNO_NOTEMPTY = 55
 const ERRNO_XDEV = 75
 
+const ERRNO_IO = 29
+
 /** A call's answer, or `refused` where it would have to hold more of a file than a run holds. */
 function holding<T, R>(call: () => T, refused: () => R): T | R {
   try { return call() } catch (error) {
@@ -1347,10 +1349,15 @@ function holding<T, R>(call: () => T, refused: () => R): T | R {
     throw error
   }
 }
-/** Host calls that answer FBIG there, as a one-shot run's do. */
+/** Host calls that answer FBIG there, and EIO for content that contradicts itself, as a one-shot run's do. */
 function answering(calls: WebAssembly.ModuleImports): WebAssembly.ModuleImports {
   return Object.fromEntries(Object.entries(calls).map(([name, call]) => [name, typeof call !== 'function' ? call
-    : (...args: unknown[]): unknown => holding(() => (call as (...args: unknown[]) => unknown)(...args), () => ERRNO_FBIG)]))
+    : (...args: unknown[]): unknown => {
+      try { return holding(() => (call as (...args: unknown[]) => unknown)(...args), () => ERRNO_FBIG) } catch (error) {
+        if (error instanceof CasContentInvalidError) return ERRNO_IO
+        throw error
+      }
+    }]))
 }
 
 /**
@@ -1596,8 +1603,7 @@ function buildQuantumWasiHost(init: {
   readonly vfs: QuantumVfs
   readonly vfsAllow: readonly string[] | undefined
   readonly topicWrites: readonly string[]
-  /** Topic queries: whether the descriptor may make them, and the answers fetched for this step. */
-  readonly queries: { readonly allowed: boolean; readonly answers: ReadonlyMap<string, TopicAnswer> }
+  readonly queries: StepQueries
   /** Optional ChronologFS mount hints (`sourceTopic`, `dbTopic`, `wwwRoot`). */
   readonly chronologFsHints?: { readonly sourceTopic?: string; readonly dbTopic?: string; readonly wwwRoot?: string }
   /** The read-only `/pkg` view, fixed by the run's descriptor and input packages. */
@@ -1652,9 +1658,9 @@ function buildQuantumWasiHost(init: {
   /** The process's `/tmp` now, for its checkpoint. */
   readonly tmp: () => ProcTmp
   readonly flushOpenFiles: () => void
-  readonly flushChronologWrites: (blobs: Uint8Array[]) => void
+  readonly flushChronologWrites: (blobs: Uint8Array[]) => Promise<void>
   /** The drive writes of this step, with the blobs they name that the answer stores. */
-  readonly stagedCommands: () => StagedStep
+  readonly stagedCommands: (source: readonly Uint8Array[]) => StagedStep
   readonly streams: { readonly stdout: StepStream; readonly stderr: StepStream }
   /** The process's output as text (`terminalText`): all of it, and what this step added to stdout. */
   readonly outputText: (ended: boolean) => { readonly stdout: string; readonly stdoutDelta: string; readonly stderr: string }
@@ -1941,31 +1947,32 @@ function buildQuantumWasiHost(init: {
   const logSeen = new Set<string>()
   const admittedCas = new Set<string>()
   const queries = new RepeatedQueries({ limit: init.fuel.maxFuel, get used() { return Number(stepFuel()) } })
+  const content = init.queries.content === undefined ? undefined : new RunContent(init.queries.content.ahead, queries, init.queries.content.ask)
   const askTopic = (topic: string, query: JsonValue): TopicAnswer => {
     if (!init.queries.allowed) return { error: CHRONOLOG_DEVICE_UNAUTHORIZED }
     if (writes[topic] !== undefined) return { error: 'vm:read_after_write' }
+    // The sealed content of a private domain is for `/src` to read and write (`RunContent`)
+    if (topic === '$content' && content !== undefined) return { error: 'content:unavailable' }
     const key = topicQueryKey(topic, query)
-    if (topic !== '$content' || partition === 'public') queries.ask(key)
+    queries.ask(key)
     const answer = init.queries.answers.get(key)
     if (answer === undefined) throw new PendingProcQueryError(topic, query)
-    // A private domain's `$content` bridge answers outside the read set, with this replica's keys:
-    // never pure. On a public domain `$content` is an ordinary topic read.
     reads.pure = false
-    if (topic !== '$content' || partition === 'public') {
-      if (!logSeen.has(key)) {
-        logSeen.add(key)
-        reads.log.push({ topic, query, answer: topicAnswerDigest(answer) })
-      }
+    if (!logSeen.has(key)) {
+      logSeen.add(key)
+      reads.log.push({ topic, query, answer: topicAnswerDigest(answer) })
     }
     if (answer.value !== undefined) {
       for (const h of contentResourceHashes([answer.value])) admittedCas.add(h)
+      content?.named(answer.value)
     }
     return answer
   }
   const chronologFs: ChronologFs | null = init.queries.allowed ? new ChronologFs({
     cas,
     partition: partition === 'public' ? 'public' : 'any',
-    isPrivate: partition !== 'public',
+    content,
+    charge: bytes => { charge(bytes) },
     timeMs: init.timeMs,
     queriesLog: true,
     askTopic,
@@ -3258,7 +3265,7 @@ function buildQuantumWasiHost(init: {
   }
   const stage = (kind: 'db' | 'source') => (tp: number, tl: number, rp: number, rl: number) => {
     if ((tl >>> 0) > 128 || (rl >>> 0) > 8192 || (tp >>> 0) + tl > u8().length || (rp >>> 0) + rl > u8().length) return -1
-    return stageWrite(kind, readStr(tp, tl) || kind, () => JSON.parse(readStr(rp, rl)))
+    return stageWrite(kind, readStr(tp, tl) || kind, () => parseJson(readStr(rp, rl)))
   }
   // The owner's receipt for an HTTP wait, taken from the inbox once.
   const takeHttpReceipt = (id: string): string | null => {
@@ -3387,7 +3394,7 @@ function buildQuantumWasiHost(init: {
     await_http: (ptr: number, len: number) => {
       if (len < 1 || len > 8192 || (ptr >>> 0) + len > u8().length) return -1
       let request: ReturnType<typeof httpWaitRequest>
-      try { request = httpWaitRequest(JSON.parse(readStr(ptr, len))) } catch { return -1 }
+      try { request = httpWaitRequest(parseJson(readStr(ptr, len))) } catch { return -1 }
       if (request === null) return -1
       const receipt = takeHttpReceipt(request.id)
       if (receipt === null) {
@@ -3410,7 +3417,7 @@ function buildQuantumWasiHost(init: {
       const n = len >>> 0
       if (n === 0 || n > 256 * 1024) return -1
       try {
-        latestFrame = JSON.parse(readStr(ptr, n)) as JsonValue
+        latestFrame = parseJson(readStr(ptr, n))
         return n
       } catch {
         return -1
@@ -3501,10 +3508,8 @@ function buildQuantumWasiHost(init: {
       }
     },
     flushOpenFiles: () => { for (const entry of fds.values()) flush(entry) },
-    flushChronologWrites: (blobs: Uint8Array[]) => { chronologFs?.flushWrites(blobs) },
-    stagedCommands: () => {
-      const source: Uint8Array[] = []
-      chronologFs?.flushWrites(source)
+    flushChronologWrites: async (blobs: Uint8Array[]) => { await chronologFs?.flushWrites(blobs) },
+    stagedCommands: (source: readonly Uint8Array[]) => {
       const blobs = [...source, ...sealedBlobs]
       const last = phaseCommands(blobs)
       const commands = [...sealed, ...last]
@@ -3625,6 +3630,13 @@ export function continuationRejection(err: unknown): string {
   return 'wasi:run_failed'
 }
 
+/** Topic queries: whether the descriptor may make them, the answers fetched for this step, and a private domain's sealed content. */
+interface StepQueries {
+  readonly allowed: boolean
+  readonly answers: ReadonlyMap<string, TopicAnswer>
+  readonly content?: { readonly ahead: ContentAhead; readonly ask: (query: ContentQuery) => Promise<TopicAnswer> }
+}
+
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
   lazyRestarts: number
@@ -3636,7 +3648,11 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
   const treeRoot = wasiDriveRoot(options.context)
   const release = cas.retainReads({ wholeTrees: true })
   const hydrated = new Set<string>()
-  const answers = new Map<string, TopicAnswer>()
+  const { queryTopic } = options
+  const queries: StepQueries & { readonly answers: Map<string, TopicAnswer> } = {
+    allowed: options.queriesLog === true, answers: new Map(),
+    ...(partition === 'public' || queryTopic === undefined ? {} : { content: { ahead: new ContentAhead(), ask: async (query: ContentQuery) => queryTopic('$content', query) } }),
+  }
   const attempts: QuantumAttempts = { lazyRestarts: 0 }
   try {
     // What a step stops for says what this device holds. Content it lacked is progress each time; a
@@ -3644,14 +3660,15 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     let lost = { hash: '', times: 0 }
     for (let stops = 0; stops < 256;) {
       try {
-        return await runQuantum(options, { cas, partition: readPart, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, answers, attempts)
+        return await runQuantum(options, { cas, partition: readPart, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, queries, attempts)
       } catch (error) {
+        if (error instanceof PendingContentError) { await error.fetch(); continue }
         if (error instanceof PendingWasmCompileError) { perfCount('wasi-proc-v3.compile-restart'); await error.compile(); stops++; continue }
         // runQuantum fetched the pages already: run the quantum again from its checkpoint
         if (error instanceof WasmContinuationPagesMissingError) { attempts.lazyRestarts++; stops++; continue }
         if (error instanceof PendingProcQueryError) {
-          if (options.queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
-          answers.set(topicQueryKey(error.topic, error.query), await options.queryTopic(error.topic, error.query))
+          if (queryTopic === undefined) throw new Error(`PROC_TOPIC_QUERY_UNAVAILABLE:${error.topic}`, { cause: error })
+          queries.answers.set(topicQueryKey(error.topic, error.query), await queryTopic(error.topic, error.query))
           continue
         }
         if (!(error instanceof MissingDependencyError)) throw error
@@ -3739,7 +3756,7 @@ function processOutput(host: { readonly spawned: readonly WasiProcV3QuantumSpawn
 }
 
 async function runQuantum(
-  options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs, answers: ReadonlyMap<string, TopicAnswer>, attempts: QuantumAttempts,
+  options: ExecuteWasiProcV3QuantumOptions, vfs: QuantumVfs, queries: StepQueries, attempts: QuantumAttempts,
 ): Promise<QuantumResult> {
   const { cas, programRef, descriptorMaxFuel, quantum, partition } = options
   const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
@@ -3958,7 +3975,7 @@ async function runQuantum(
       context: options.context ?? null,
       vfsAllow: quantum.vfsAllow === undefined ? undefined : Array.isArray(quantum.vfsAllow) ? quantum.vfsAllow as string[] : [],
       topicWrites: Array.isArray(quantum.topicWrites) ? quantum.topicWrites as string[] : [],
-      queries: { allowed: options.queriesLog === true, answers },
+      queries,
       ...(quantum.chronologFs && typeof quantum.chronologFs === 'object' && !Array.isArray(quantum.chronologFs)
         ? {
             chronologFsHints: {
@@ -4151,7 +4168,7 @@ async function runQuantum(
     // Flush any `/src` edits BEFORE snapshotting `wasiState` so staged `source.push` writes survive
     // quantum suspension and their CAS blobs are linked by the checkpoint.
     const chronologBlobs: Uint8Array[] = []
-    wasiHost?.flushChronologWrites(chronologBlobs)
+    await wasiHost?.flushChronologWrites(chronologBlobs)
     const chronologBlobHashes: string[] = []
     for (const blob of chronologBlobs) {
       chronologBlobHashes.push((await putBlobDag(cas, blob, partition)).hash)
@@ -4187,7 +4204,7 @@ async function runQuantum(
       encoded = utf8(canonicalJson({ ...header, format: WASM_LINKED_HOST_CHECKPOINT_FORMAT, wasiStateRoot: casRef(hash) }))
     }
     const ckptHash = await cas.put(encoded, links, partition)
-    const staged = wasiHost?.stagedCommands()
+    const staged = wasiHost?.stagedCommands([])
     const commands = staged?.commands ?? []
     const output: WasiProcV3QuantumOutput = {
       status: 'suspended',
@@ -4221,7 +4238,9 @@ async function runQuantum(
   }
 
   wasiHost?.flushOpenFiles()
-  const staged = wasiHost?.stagedCommands()
+  const source: Uint8Array[] = []
+  await wasiHost?.flushChronologWrites(source)
+  const staged = wasiHost?.stagedCommands(source)
   const commands = staged?.commands ?? []
   const exitCode = useWasi && typeof res.value === 'number' ? res.value : 0
   const output: WasiProcV3QuantumOutput = {

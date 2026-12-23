@@ -24,14 +24,19 @@ export class TooManyQueriesError extends Error {
 /** The work one attempt's questions repeat. It depends on the run alone: their order, and the fuel used before each. */
 export class RepeatedQueries {
   readonly #keys = new Set<string>()
+  #count = 0
   #repeated = 0
   /** `fuel`: what the run may use, and has used when it asks. */
   constructor(private readonly fuel: { readonly limit: number; readonly used: number }) {}
   /** Count the question `key` the first time it is asked. */
   ask(key: string): void {
     if (this.#keys.has(key)) return
-    this.#repeated += this.fuel.used + RESTART_FUEL + this.#keys.size * REPEATED_QUERY_FUEL
     this.#keys.add(key)
-    if (this.#keys.size > FREE_QUERIES && this.#repeated > this.fuel.limit * REPEATED_WORK + REPEATED_WORK_BASE) throw new TooManyQueriesError()
+    this.stop()
+  }
+  /** Count one stop of the run that is no question of its own: content of a private domain (`ContentNames`). */
+  stop(): void {
+    this.#repeated += this.fuel.used + RESTART_FUEL + this.#count++ * REPEATED_QUERY_FUEL
+    if (this.#count > FREE_QUERIES && this.#repeated > this.fuel.limit * REPEATED_WORK + REPEATED_WORK_BASE) throw new TooManyQueriesError()
   }
 }
