@@ -1265,6 +1265,7 @@ export const procTreeComponent = {
       /** @type {({ type: string, payload: Record<string, unknown> } | undefined)[]} */
       const events = [{ type: 'proc.spawned', payload: { pid, parentPid, lifecycle, haltMode: halt.mode } }];
       const runFirst = input.runFirstQuantum !== false;
+      /** @type {ReturnType<typeof runOneQuantum> | null} */
       let ran = null;
       if (runFirst) {
         ran = runOneQuantum(cur, proc, tx, ctx, input);
@@ -1477,6 +1478,7 @@ export const procTreeComponent = {
       let source = existing;
       if (historical) {
         const records = existing.stepHistory;
+        /** @type {typeof existing | null} */
         let selected = null;
         for (let i = records.length - 1; i >= 0; i--) {
           const record = records[i];

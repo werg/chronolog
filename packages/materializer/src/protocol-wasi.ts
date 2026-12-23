@@ -51,7 +51,7 @@ class WasiProtocolStep implements ProtocolStepEngine {
     if (!(host.#exports.memory instanceof WebAssembly.Memory) || host.#exports.chronolog_init(profile === 'raft-cft' ? 0 : 1) !== 1) throw new Error('PROTOCOL_WASI_ABI')
     return host
   }
-  #bytes(pointer: number, length: number): Uint8Array {
+  #bytes(pointer: number, length: number): Uint8Array<ArrayBuffer> {
     const memory = this.#exports.memory.buffer
     if (memory.byteLength > MAX_MEMORY || !Number.isInteger(pointer) || !Number.isInteger(length) || pointer < 0 || length < 0 || pointer + length > memory.byteLength) throw new Error('PROTOCOL_WASI_MEMORY')
     return new Uint8Array(memory, pointer, length)

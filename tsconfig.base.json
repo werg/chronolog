@@ -18,235 +18,234 @@
     "skipLibCheck": true,
     "resolveJsonModule": true,
     "forceConsistentCasingInFileNames": true,
-    "baseUrl": ".",
     "paths": {
       "@chronolog/canonical": [
-        "packages/canonical/src/index.ts"
+        "./packages/canonical/src/index.ts"
       ],
       "@chronolog/prolly": [
-        "packages/prolly/src/index.ts"
+        "./packages/prolly/src/index.ts"
       ],
       "@chronolog/prolly/proof": [
-        "packages/prolly/src/proof.ts"
+        "./packages/prolly/src/proof.ts"
       ],
       "@chronolog/datalog": [
-        "packages/datalog/src/index.ts"
+        "./packages/datalog/src/index.ts"
       ],
       "@chronolog/kernel": [
-        "packages/kernel/src/index.ts"
+        "./packages/kernel/src/index.ts"
       ],
       "@chronolog/derivations": [
-        "packages/derivations/src/index.ts"
+        "./packages/derivations/src/index.ts"
       ],
       "@chronolog/protocol": [
-        "packages/protocol/src/index.ts"
+        "./packages/protocol/src/index.ts"
       ],
       "@chronolog/protocol/primitives": [
-        "packages/protocol/src/primitives.ts"
+        "./packages/protocol/src/primitives.ts"
       ],
       "@chronolog/crypto": [
-        "packages/crypto/src/index.ts"
+        "./packages/crypto/src/index.ts"
       ],
       "@chronolog/materializer": [
-        "packages/materializer/src/index.ts"
+        "./packages/materializer/src/index.ts"
       ],
       "@chronolog/materializer/fork-bootstrap": [
-        "packages/materializer/src/fork-bootstrap.ts"
+        "./packages/materializer/src/fork-bootstrap.ts"
       ],
       "@chronolog/materializer/derivation-table": [
-        "packages/materializer/src/derivation-table.ts"
+        "./packages/materializer/src/derivation-table.ts"
       ],
       "@chronolog/materializer/builtin-runtime": [
-        "packages/materializer/src/builtin-runtime.ts"
+        "./packages/materializer/src/builtin-runtime.ts"
       ],
       "@chronolog/materializer/std-modules": [
-        "packages/materializer/src/std-modules.ts"
+        "./packages/materializer/src/std-modules.ts"
       ],
       "@chronolog/materializer/reducer-host-local": [
-        "packages/materializer/src/reducer-host-local.ts"
+        "./packages/materializer/src/reducer-host-local.ts"
       ],
       "@chronolog/materializer/quickjs-sandbox": [
-        "packages/materializer/src/quickjs-sandbox.ts"
+        "./packages/materializer/src/quickjs-sandbox.ts"
       ],
       "@chronolog/materializer/attest-quorum": [
-        "packages/materializer/src/attest-quorum.ts"
+        "./packages/materializer/src/attest-quorum.ts"
       ],
       "@chronolog/materializer/attest-quorum-artifact": [
-        "packages/materializer/src/attest-quorum-artifact.ts"
+        "./packages/materializer/src/attest-quorum-artifact.ts"
       ],
       "@chronolog/materializer/observation-projection": [
-        "packages/materializer/src/observation-projection.ts"
+        "./packages/materializer/src/observation-projection.ts"
       ],
       "@chronolog/materializer/page-replay-artifact": [
-        "packages/materializer/src/page-replay-artifact.ts"
+        "./packages/materializer/src/page-replay-artifact.ts"
       ],
       "@chronolog/materializer/page-sequence-replay": [
-        "packages/materializer/src/page-sequence-replay.ts"
+        "./packages/materializer/src/page-sequence-replay.ts"
       ],
       "@chronolog/materializer/page-signature-rows": [
-        "packages/materializer/src/page-signature-rows.ts"
+        "./packages/materializer/src/page-signature-rows.ts"
       ],
       "@chronolog/materializer/sandbox-errors": [
-        "packages/materializer/src/sandbox-errors.ts"
+        "./packages/materializer/src/sandbox-errors.ts"
       ],
       "@chronolog/materializer/sequence-proof-artifact": [
-        "packages/materializer/src/sequence-proof-artifact.ts"
+        "./packages/materializer/src/sequence-proof-artifact.ts"
       ],
       "@chronolog/materializer/machine-bridge": [
-        "packages/materializer/src/machine-bridge.ts"
+        "./packages/materializer/src/machine-bridge.ts"
       ],
       "@chronolog/materializer/derivation": [
-        "packages/materializer/src/derivation.ts"
+        "./packages/materializer/src/derivation.ts"
       ],
       "@chronolog/materializer/wasi-proc-v3": [
-        "packages/materializer/src/wasi-proc-v3.ts"
+        "./packages/materializer/src/wasi-proc-v3.ts"
       ],
       "@chronolog/materializer/reducer-worker": [
-        "packages/materializer/src/reducer-worker.ts"
+        "./packages/materializer/src/reducer-worker.ts"
       ],
       "@chronolog/materializer/wasi-run-lane": [
-        "packages/materializer/src/wasi-run-lane.ts"
+        "./packages/materializer/src/wasi-run-lane.ts"
       ],
       "@chronolog/materializer/reducer-host": [
-        "packages/materializer/src/reducer-host.ts"
+        "./packages/materializer/src/reducer-host.ts"
       ],
       "@chronolog/materializer/protocol-engine": [
-        "packages/materializer/src/protocol-engine.ts"
+        "./packages/materializer/src/protocol-engine.ts"
       ],
       "@chronolog/materializer/protocol-wasi": [
-        "packages/materializer/src/protocol-wasi.ts"
+        "./packages/materializer/src/protocol-wasi.ts"
       ],
       "@chronolog/materializer/protocol-step-controller": [
-        "packages/materializer/src/protocol-step-controller.ts"
+        "./packages/materializer/src/protocol-step-controller.ts"
       ],
       "@chronolog/materializer/protocol-step-journal": [
-        "packages/materializer/src/protocol-step-journal.ts"
+        "./packages/materializer/src/protocol-step-journal.ts"
       ],
       "@chronolog/materializer/protocol-artifacts": [
-        "packages/materializer/src/protocol-artifacts.generated.ts"
+        "./packages/materializer/src/protocol-artifacts.generated.ts"
       ],
       "@chronolog/materializer/reducer-types": [
-        "packages/materializer/src/reducer-types.ts"
+        "./packages/materializer/src/reducer-types.ts"
       ],
       "@chronolog/materializer/pinned-wasm": [
-        "packages/materializer/src/pinned-wasm.ts"
+        "./packages/materializer/src/pinned-wasm.ts"
       ],
       "@chronolog/materializer/page-sequence-proof": [
-        "packages/materializer/src/page-sequence-proof.ts"
+        "./packages/materializer/src/page-sequence-proof.ts"
       ],
       "@chronolog/materializer/fuel": [
-        "packages/materializer/src/fuel.ts"
+        "./packages/materializer/src/fuel.ts"
       ],
       "@chronolog/materializer/sqlite-driver": [
-        "packages/materializer/src/sqlite-driver.ts"
+        "./packages/materializer/src/sqlite-driver.ts"
       ],
       "chronolog-db": [
-        "packages/sqlite-cas/src/index.ts"
+        "./packages/sqlite-cas/src/index.ts"
       ],
       "@chronolog/records": [
-        "packages/records/src/index.ts"
+        "./packages/records/src/index.ts"
       ],
       "@chronolog/records/native": [
-        "packages/records/src/native.ts"
+        "./packages/records/src/native.ts"
       ],
       "@chronolog/records/browser": [
-        "packages/records/src/browser.ts"
+        "./packages/records/src/browser.ts"
       ],
       "@chronolog/records/indexeddb-browser": [
-        "packages/records/src/indexeddb-bytes-store.ts"
+        "./packages/records/src/indexeddb-bytes-store.ts"
       ],
       "@chronolog/transport-webrtc": [
-        "packages/transport-webrtc/src/index.ts"
+        "./packages/transport-webrtc/src/index.ts"
       ],
       "@chronolog/transport-webrtc/native": [
-        "packages/transport-webrtc/src/native.ts"
+        "./packages/transport-webrtc/src/native.ts"
       ],
       "@chronolog/state-tree": [
-        "packages/state-tree/src/index.ts"
+        "./packages/state-tree/src/index.ts"
       ],
       "@chronolog/state-tree/check": [
-        "packages/state-tree/src/check.ts"
+        "./packages/state-tree/src/check.ts"
       ],
       "@chronolog/state-tree/rights": [
-        "packages/state-tree/src/rights.ts"
+        "./packages/state-tree/src/rights.ts"
       ],
       "@chronolog/authority": [
-        "packages/authority/src/index.ts"
+        "./packages/authority/src/index.ts"
       ],
       "@chronolog/authority/codec": [
-        "packages/authority/src/codec.ts"
+        "./packages/authority/src/codec.ts"
       ],
       "@chronolog/authority/definition": [
-        "packages/authority/src/definition.ts"
+        "./packages/authority/src/definition.ts"
       ],
       "@chronolog/peer-session": [
-        "packages/peer-session/src/index.ts"
+        "./packages/peer-session/src/index.ts"
       ],
       "@chronolog/peer-session/native": [
-        "packages/peer-session/src/native.ts"
+        "./packages/peer-session/src/native.ts"
       ],
       "@chronolog/peer-session/browser": [
-        "packages/peer-session/src/browser.ts"
+        "./packages/peer-session/src/browser.ts"
       ],
       "@chronolog/peer-session/worker": [
-        "packages/peer-session/src/worker.ts"
+        "./packages/peer-session/src/worker.ts"
       ],
       "@chronolog/peer-session/webrtc": [
-        "packages/peer-session/src/webrtc.ts"
+        "./packages/peer-session/src/webrtc.ts"
       ],
       "@chronolog/peer-session/webrtc-native": [
-        "packages/peer-session/src/webrtc-native.ts"
+        "./packages/peer-session/src/webrtc-native.ts"
       ],
       "@chronolog/peer-session/kernel": [
-        "packages/peer-session/src/kernel.ts"
+        "./packages/peer-session/src/kernel.ts"
       ],
       "@chronolog/peer-session/mirror": [
-        "packages/peer-session/src/mirror.ts"
+        "./packages/peer-session/src/mirror.ts"
       ],
       "@chronolog/peer-session/workerd-plugin": [
-        "packages/peer-session/src/workerd-plugin.ts"
+        "./packages/peer-session/src/workerd-plugin.ts"
       ],
       "@chronolog/peer-session/effects": [
-        "packages/peer-session/src/effects.ts"
+        "./packages/peer-session/src/effects.ts"
       ],
       "@chronolog/peer-session/consensus": [
-        "packages/peer-session/src/consensus.ts"
+        "./packages/peer-session/src/consensus.ts"
       ],
       "@chronolog/peer-session/proofs": [
-        "packages/peer-session/src/proofs.ts"
+        "./packages/peer-session/src/proofs.ts"
       ],
       "@chronolog/peer-session/canonical": [
-        "packages/peer-session/src/canonical.ts"
+        "./packages/peer-session/src/canonical.ts"
       ],
       "@chronolog/peer-session/settlement": [
-        "packages/peer-session/src/settlement.ts"
+        "./packages/peer-session/src/settlement.ts"
       ],
       "@chronolog/peer-session/reducer-types": [
-        "packages/peer-session/src/reducer-types.ts"
+        "./packages/peer-session/src/reducer-types.ts"
       ],
       "@chronolog/peer-session/testing": [
-        "packages/peer-session/src/testing.ts"
+        "./packages/peer-session/src/testing.ts"
       ],
       "@chronolog/pack": [
-        "packages/pack/src/index.ts"
+        "./packages/pack/src/index.ts"
       ],
       "@chronolog/pack/reducer-types": [
-        "packages/pack/src/reducer-types.ts"
+        "./packages/pack/src/reducer-types.ts"
       ],
       "@chronolog/verify": [
-        "packages/verify/src/index.ts"
+        "./packages/verify/src/index.ts"
       ],
       "@chronolog/verify/reducer": [
-        "packages/verify/src/reducer.ts"
+        "./packages/verify/src/reducer.ts"
       ],
       "@chronolog/verify/tla": [
-        "packages/verify/src/tla.ts"
+        "./packages/verify/src/tla.ts"
       ],
       "@chronolog/verify/dst": [
-        "packages/verify/src/dst.ts"
+        "./packages/verify/src/dst.ts"
       ],
       "@chronolog/verify/lean": [
-        "packages/verify/src/lean.ts"
+        "./packages/verify/src/lean.ts"
       ]
     }
   }
