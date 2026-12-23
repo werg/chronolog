@@ -170,9 +170,9 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       ...(Object.keys(anchorsFrom).length > 0 ? { anchorsFrom } : {}),
     })
   }
-  const response = await session.withHostClock(bootOnce)
-  // What came along is kept in the store and not here
-  session.lastBootResponse = { ...response, content: [] }
+  // What came along is kept in the store and not with the answer
+  const { content, ...answer } = await session.withHostClock(bootOnce), response: BootResponse = { ...answer, content: [] }
+  session.lastBootResponse = response
   // Anonymous boot answers can spend minutes in an edge cache. Keep the
   // current clock estimate until a fresh signed boot or clock sync updates it.
   if (wantAuth && Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
@@ -184,7 +184,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
     await repairServiceAnchors(session, response)
     // What is missing or wrong is fetched when it is read
-    await session.takeCheckpointContent(response.content).catch(() => undefined)
+    await session.takeCheckpointContent(content).catch(() => undefined)
     // Install an offered authority checkpoint before pulling authority so cold readers skip historical
     // release/rebind entries and anchors in O(1). If absent or refused, full authority pull runs below.
     if (options?.checkpoints !== false && response.bestCheckpoints[AUTHORITY_DOMAIN] != null) {
