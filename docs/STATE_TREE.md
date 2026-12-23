@@ -44,9 +44,16 @@ Its depth follows from its length. Appending touches only the right edge.
 canonical CBOR. A number that is no whole number, or too large for one, is a CBOR double of eight bytes, so nobody has to print numbers alike. There is no size limit below which an object stays whole: one rule, and a path
 to one member shows no other. A string or byte value over 4 KB is a list of 4 KB pieces.
 
-**`history`** is a list too, with one item for each batch that had facts: the root of its entries, as in the header, and the root of a list
-of outcomes in the same order. An outcome is a small map: accepted or why not, author, topic, command, input. So one field can be shown
-without the others. A list finds an entry by number, so whoever shows an outcome must know its place.
+**`history`** is a list with one item for each entry that folded, in the order of the fold, those included that the program refused. Not in it: what the signers refused as
+late, what a guest's limit refused, what was withdrawn, and any further sealing of an entry that is there already. A device may never have received those, so two honest
+ones would have two roots.
+
+- An item is a small map: the entry's id, who signed it, and the outcome of each part: topic, command, input, and the answer or why it was refused. So one field can be shown
+  without the others. A list finds an item by its number, so whoever shows an outcome must know its place.
+- Whoever goes on with the list needs only its right edge, one digest a level. The state holds that beside the list's root, 100 to 300 bytes, and not the items. Payer and payee
+  keep the path of their own entry; whoever has the entries can make any path.
+- A path stays good under later closed roots only in a domain without `withdraw`. A path from an early root is good for that root alone, because an entry with an earlier date
+  moves all items behind it.
 
 **The authority state** is a tree of the same kind. Its registers map onto maps and lists with two small changes, and the
 kernel adds maps with what each key holds and where, so that a permission is a few short paths. See
