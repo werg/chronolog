@@ -59,6 +59,7 @@ import {
   subjectsOf,
   sv,
   targetParent,
+  asksForItself,
   topicTarget,
   undominated,
   type AuthorityInputData,
@@ -4774,6 +4775,10 @@ export function applyAuthorityFact(
         }
         case 'signers_ask':
         case 'signers_say': {
+          if (a.relation === 'signers_ask' && !(author in next.signers.devices) && asksForItself(a.changes, author)) {
+            const refused = need('govern', PAGE, 'signing for the log')
+            if (refused !== null) return refused
+          }
           const out = applySigners(genesis.logId, next, factId ?? computeFactId(fact), me.slice(4), a, nowMs)
           if (typeof out === 'string') break
           if ('code' in out) return reject(out.code, out.reason)

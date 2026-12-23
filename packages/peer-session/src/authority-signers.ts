@@ -46,18 +46,24 @@ export interface GenesisSigners {
   readonly waitMs: number
   /** Null: one owner has the log. A number: a group has it, and as many of `devices` make a step at once (`Signers.need`). Then there are no proofs, no helpers and nobody who counts days. */
   readonly need: number | null
-  /** Who signs the roots of its state, and how many of them are needed: each key counts once. The creator alone, unless something else is said. */
+  /** Who signs the roots of its state, and how many of them are needed: each key counts once. Unless something else is said it is the creator alone, and in a log of a group `need` of its devices. */
   readonly roots: { readonly keys: readonly string[]; readonly quorum: SignerList['settings']['quorum'] }
-  /** Home's list of its owners' keys; empty: the log has none. */
-  readonly list: readonly string[]
+  /** Who signs the views it exports, such as Home's list, and how many of them. The same, unless something else is said; no keys: it exports none. */
+  readonly list: { readonly keys: readonly string[]; readonly quorum: SignerList['settings']['quorum'] }
 }
 
 export type SignersAssertion =
   | { readonly relation: 'signers_ask'; readonly changes: readonly SignerChange[]; readonly step: StepName }
   | { readonly relation: 'signers_say'; readonly ask: string; readonly word: SignersWord; readonly step: StepName }
 
+/** Roots and views are signed by the creator, and any one signer they get later is enough. In a log of a group they take what a step takes. */
+const firstLists = (creatorKeyHex: string, { devices = [principalOf(creatorKeyHex)], need = null }: Partial<GenesisSigners>): Pick<GenesisSigners, 'roots' | 'list'> => {
+  const first = need === null ? { keys: [principalOf(creatorKeyHex)], quorum: 'any' as const } : { keys: devices, quorum: need }
+  return { roots: first, list: first }
+}
+
 export const genesisSigners = (creatorKeyHex: string, hostKeyHex?: string, given: Partial<GenesisSigners> = {}): GenesisSigners => ({
-  devices: [principalOf(creatorKeyHex)], proofs: {}, helpers: null, by: hostKeyHex === undefined || typeof given.need === 'number' ? null : principalOf(hostKeyHex), waitMs: USUAL_WAIT_MS, need: null, roots: { keys: [principalOf(creatorKeyHex)], quorum: USUAL_LIST.quorum }, list: [], ...given,
+  devices: [principalOf(creatorKeyHex)], proofs: {}, helpers: null, by: hostKeyHex === undefined || typeof given.need === 'number' ? null : principalOf(hostKeyHex), waitMs: USUAL_WAIT_MS, need: null, ...firstLists(creatorKeyHex, given), ...given,
 })
 
 /** Why a log can't begin with these, or null. */
@@ -65,11 +71,15 @@ export function genesisSignersProblem(v: unknown): string | null {
   const keys = (list: unknown): boolean => Array.isArray(list) && list.length <= MAX_SIGNERS && list.every((k, i) => isSignerKey(k) && list.indexOf(k) === i)
   if (v === null || typeof v !== 'object' || Object.keys(v).sort().join() !== 'by,devices,helpers,list,need,proofs,roots,waitMs') return 'devices, proofs, helpers, by, waitMs, need, roots and list'
   const { devices, proofs, helpers, by, waitMs, need, roots, list } = v as Record<keyof GenesisSigners, unknown>
-  if (roots === null || typeof roots !== 'object' || Object.keys(roots).sort().join() !== 'keys,quorum') return 'roots are signed by keys, of which a quorum is needed'
-  const signing = roots as GenesisSigners['roots']
-  if (!keys(devices) || !keys(signing.keys) || !keys(list) || !areSignerChanges([{ proofs, helpers }, { by, waitMs }, { need }, { list: 'roots', settings: { ...USUAL_LIST, quorum: signing.quorum } }])) return 'keys are named by their ids, the wait is a number of milliseconds, need a number or null, and a quorum all, any, the majority or a number'
-  if (signing.keys.length === 0 || (typeof signing.quorum === 'number' && signing.quorum > signing.keys.length)) return 'too few keys sign the roots'
-  return signersProblem({ devices: Object.fromEntries((devices as string[]).map(key => [key, 0])), proofs, helpers, by, waitMs, need } as Omit<Signers, 'step' | 'former'>, new Map([['roots', equals('roots', signing.keys, signing.quorum)]]))
+  const signs = (v: unknown): v is GenesisSigners['roots'] => {
+    if (v === null || typeof v !== 'object' || Object.keys(v).sort().join() !== 'keys,quorum') return false
+    const { keys: by, quorum } = v as GenesisSigners['roots']
+    return keys(by) && areSignerChanges([{ list: 'roots', settings: { ...USUAL_LIST, quorum } }]) && (typeof quorum !== 'number' || by.length === 0 || quorum <= by.length)
+  }
+  if (!signs(roots) || !signs(list)) return 'roots and list are { keys, quorum }: keys by their ids, and all, any, the majority or as many of them'
+  if (!keys(devices) || !areSignerChanges([{ proofs, helpers }, { by, waitMs }, { need }])) return 'keys are named by their ids, the wait is a number of milliseconds, and need a number or null'
+  if (roots.keys.length === 0) return 'somebody signs the roots'
+  return signersProblem({ devices: Object.fromEntries((devices as string[]).map(key => [key, 0])), proofs, helpers, by, waitMs, need } as Omit<Signers, 'step' | 'former'>, new Map([['roots', equals('roots', roots.keys, roots.quorum)]]))
 }
 
 const sameBytes = (a: unknown, b: unknown): boolean => bytesToHex(encodeKernelCbor(a)) === bytesToHex(encodeKernelCbor(b))
@@ -110,7 +120,7 @@ export function seedSigners(regs: AuthorityRegisters, genesis: { readonly creato
     const closers = firstClosers(finality, creator)
     if (closers !== null) lists.push([domain === first!.domain ? 'closings' : `closings:${domain}`, closers])
   }
-  if (list.length > 0) lists.push(['list', equals('list', list, 'any')])
+  if (list.keys.length > 0) lists.push(['list', equals('list', list.keys, list.quorum)])
   regs.signers = firstSigners({ devices: Object.fromEntries(devices.map(key => [key, 0])), proofs, helpers, by, waitMs, need }, lists, { lists: regs.signerLists })
 }
 
@@ -125,7 +135,7 @@ export function applySigners(log: string, regs: AuthorityRegisters, id: string, 
   }
   const out = a.relation === 'signers_ask'
     ? askSigners(log, state, id, author, a.changes, a.step, at, kindOf)
-    : saySigners(log, state, a.ask, author, a.word, a.step, at, kindOf)
+    : saySigners(log, state, a.ask, id, author, a.word, a.step, at, kindOf)
   regs.signers = state.signers
   return out
 }

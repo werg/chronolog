@@ -148,6 +148,8 @@ export interface SignersAsk {
   readonly at: number
   /** Who said yes, with the votes they brought, and who said no. Nobody takes a yes back: else whoever has a copy of the passkey ends what its owner asked for. */
   readonly yes: Readonly<Record<string, Extract<SignersWord, { yes: unknown }>['yes']>>
+  /** The facts that said yes after the one that asked, in their order. */
+  readonly words: readonly string[]
   readonly no: readonly string[]
   /** Since when one of the owner's keys stands behind it (ms); from then on the days count. */
   readonly since: number | null
@@ -156,8 +158,9 @@ export interface SignersAsk {
 /** What a step was made of. With these a reader who sees one list goes from step to step by the hashes of the others. */
 export interface StepRecord {
   readonly hash: string
-  /** The fact that asked for it, and when it came into force (ms). Not in the hash: the same changes after the same list are one step, whoever asked and signed. */
+  /** The fact that asked for it, those that said yes, the one that made it last, and when it came into force (ms). Not in the hash: the same changes after the same list are one step, whoever asked and signed. */
   readonly ask: string
+  readonly words: readonly string[]
   readonly at: number
   /** The hash of the changes. */
   readonly changes: string
@@ -360,6 +363,11 @@ function changed(state: SignersState, changes: readonly SignerChange[], kindOf: 
     } else if ('waitMs' in c) {
       ({ by, waitMs } = c)
     } else if ('need' in c) {
+      // Roots and views take what a step takes, unless somebody set another number
+      for (const purpose of ['roots', 'list']) {
+        const d = drafts.get(purpose)
+        if (d?.settings.quorum === (need ?? 'any')) d.settings = { ...d.settings, quorum: c.need ?? 'any' }
+      }
       ({ need } = c)
     } else if ('list' in c) {
       const d = drafts.get(c.list)
@@ -390,22 +398,41 @@ export type SignersOutcome = 'waits' | 'stopped' | { readonly step: StepName; re
 const refuse = (code: SignersRefusal['code'], reason: string): SignersRefusal => ({ code, reason })
 const NO_WORD = refuse('SIGNERS_UNAUTHORIZED', "only the owner's proofs, their helpers and the devices that stand decide who signs")
 
+/** Whether these changes only let `author` in. A device that signs nothing yet may ask for that; the caller says which device may. */
+export const asksForItself = (changes: readonly SignerChange[], author: string): boolean => changes.length === 1 && 'admit' in changes[0]! && changes[0].admit === author
+
+/** How far something asked for is: the step it goes on from, the owner's keys behind it, and from when it holds if nobody stops it (null: more keys have to say yes). */
+export function askNow({ signers, before }: Pick<SignersState, 'signers' | 'before'>, ask: SignersAsk): { readonly step: StepName; readonly keys: OwnerKeys; readonly dueMs: number | null } {
+  const last = ask.after === signers.step.number, by = last ? signers : before.get(String(ask.after + 1))!.signers, { count: _count, ...keys } = keysOf(Object.keys(ask.yes), by)
+  const waits = last && by.need === null && by.by !== null && howMany(keys) === 1 && ask.since !== null
+  return { step: { number: by.step.number, hash: by.step.hash }, keys, dueMs: waits ? ask.since + by.waitMs : null }
+}
+
+/**
+ * `device` let in where the devices that stand sign, each list with as much weight as it gives one of them; a keyring signs only what the log
+ * exports. What somebody asks for when a device of the owner comes along.
+ */
+export function letsIn({ signers, lists }: Pick<SignersState, 'signers' | 'lists'>, device: string, keyring = false): SignerChange {
+  const weight = (l: SignerList): number => Math.max(0, ...Object.keys(signers.devices).map(d => l.signers[d]?.weight ?? 0))
+  return { admit: device, lists: Object.fromEntries([...lists].flatMap(([purpose, l]) => (weight(l) === 0 || (keyring && purpose !== 'list') ? [] : [[purpose, weight(l)] as const]))) }
+}
+
 /** `author` asks for changes with the fact `id`, which is its own yes too. */
 export function askSigners(log: string, state: SignersState, id: string, author: string, changes: readonly SignerChange[], named: StepName, at: number, kindOf: KeyKind): SignersOutcome | SignersRefusal {
   return under(state, author, named, at, s => {
-    if (!hasWord(author, s.signers)) return NO_WORD
+    if (!hasWord(author, s.signers) && !(asksForItself(changes, author) && kindOf(author) === 'device')) return NO_WORD
     const problem = changed(s, changes, kindOf), after = s.signers.step.number
     if (typeof problem === 'string') return refuse('SIGNERS_INVALID', problem)
     // Of each author one proposal
     for (const [old, a] of s.asks) if (a.author === author && a.since === null) s.asks.delete(old)
-    s.asks.set(id, { after, changes, author, at, yes: {}, no: [], since: null })
-    return say(log, s, id, author, { yes: {} }, at, kindOf)
+    s.asks.set(id, { after, changes, author, at, yes: {}, words: [], no: [], since: null })
+    return say(log, s, id, id, author, { yes: {} }, at, kindOf)
   })
 }
 
-/** `author` says a word to an ask. `state` is the caller's own copy: on a refusal it is thrown away. */
-export function saySigners(log: string, state: SignersState, id: string, author: string, word: SignersWord, named: StepName, at: number, kindOf: KeyKind): SignersOutcome | SignersRefusal {
-  return under(state, author, named, at, s => say(log, s, id, author, word, at, kindOf))
+/** `author` says a word to the ask `id`, with the fact `fact`. `state` is the caller's own copy: on a refusal it is thrown away. */
+export function saySigners(log: string, state: SignersState, id: string, fact: string, author: string, word: SignersWord, named: StepName, at: number, kindOf: KeyKind): SignersOutcome | SignersRefusal {
+  return under(state, author, named, at, s => say(log, s, id, fact, author, word, at, kindOf))
 }
 
 /**
@@ -459,19 +486,22 @@ function become<T>(map: Map<string, T>, other: ReadonlyMap<string, T>): void {
   for (const [key, value] of other) if (map.get(key) !== value) map.set(key, value)
 }
 
-function say(log: string, state: SignersState, id: string, author: string, word: SignersWord, at: number, kindOf: KeyKind): SignersOutcome | SignersRefusal {
+function say(log: string, state: SignersState, id: string, fact: string, author: string, word: SignersWord, at: number, kindOf: KeyKind): SignersOutcome | SignersRefusal {
   const { signers } = state, number = signers.step.number + 1, ask = state.asks.get(id), counts = 'to' in word
   if (counts && author !== signers.by) return refuse('SIGNERS_UNAUTHORIZED', 'only whoever the log names counts the days')
-  if (!counts && !hasWord(author, signers)) return NO_WORD
+  // Whoever asked for themselves has said so, and it is no yes of an owner's key
+  if (!counts && fact !== id && !hasWord(author, signers)) return NO_WORD
   if (ask?.after !== signers.step.number) return refuse('SIGNERS_ASK_UNKNOWN', 'nothing with this id waits')
   const no = 'no' in word ? [...new Set([...ask.no, author])].sort() : ask.no
   if (mayStop(keysOf(no, signers), signers)) {
     state.asks.delete(id)
     return 'stopped'
   }
-  const yes = 'yes' in word ? { ...ask.yes, [author]: word.yes } : ask.yes
+  // Said once is said
+  if ('yes' in word && author in ask.yes) return 'waits'
+  const yes = 'yes' in word ? { ...ask.yes, [author]: word.yes } : ask.yes, words = 'no' in word || fact === id ? ask.words : [...ask.words, fact]
   const { count, ...keys } = keysOf(Object.keys(yes), signers)
-  const now: SignersAsk = { ...ask, yes, no, since: howMany(keys) === 0 ? null : ask.since ?? at }
+  const now: SignersAsk = { ...ask, yes, words, no, since: howMany(keys) === 0 ? null : ask.since ?? at }
   if (counts && (now.since === null || word.from < now.since || word.to > at || word.to - word.from < signers.waitMs)) return refuse('SIGNERS_UNAUTHORIZED', 'the days begin with the first key and are over')
   if (signerChange(keys, at, counts ? word : null, signers) === null) {
     // One waits under each key. Whoever could stop the others puts theirs in their place, in one act: else somebody with the same passkey got in between
@@ -493,7 +523,7 @@ function say(log: string, state: SignersState, id: string, author: string, word:
   if (after.signers.waitMs < signers.waitMs && !mayWeaken(keys, counts, former.length, signers)) {
     return refuse('SIGNERS_INVALID', 'a shorter wait takes passkey and code, or a change that waited, and no former step that can be gone back over')
   }
-  const record = { ask: id, at, changes: signerChangesHash(ask.changes), lists: { '': hashed('signers', after.signers), ...Object.fromEntries([...after.lists].map(([purpose, l]) => [purpose, signerListHash(l)])) } }
+  const record = { ask: id, words, at, changes: signerChangesHash(ask.changes), lists: { '': hashed('signers', after.signers), ...Object.fromEntries([...after.lists].map(([purpose, l]) => [purpose, signerListHash(l)])) } }
   const step = { number, hash: stepHash(log, number, signers.step.hash, record) }
   const lists: Record<string, SignerList> = {}, ended: Record<string, SignersBefore['ended'][string]> = {}
   const ends = (key: string, votes: Readonly<Record<string, readonly string[]>> | null): void => {

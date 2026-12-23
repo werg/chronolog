@@ -538,6 +538,9 @@ The first lists come from the genesis. `closings` is whom the finality names. **
 a service that signs roots could show it anything. `createLog` never puts one there by itself. The list counts for every domain, also for one with an order: whoever orders says which batches count, and `roots` what the state is
 after them. A key that orders is on no list, so a validator has a second key there. A list that nobody is on is refused.
 
+**One signature is enough for `roots` and `list`, also when more devices are on them.** How many are needed is a setting of the list that a step changes (`quorum`: `'any'`, `'majority'` or a number). In a log of a group it is as many as a step takes. `signers.list`
+names the first keys of `list` in the same way, and with `keys: []` the log never exports anything.
+
 After that three keys of the owner count: **the passkey, the recovery code, and more than half of the standing devices.**
 
 - **Two make a step at once. One alone waits** until whoever the log names (`signers.by`) has counted the days (`waitMs`, 7 days by default). It counts by its own clock, from when it saw a key behind the change, and gives
@@ -552,6 +555,16 @@ Every yes and every no is a fact of its own (`signers_ask`, `signers_say`), and 
   passkey would get in between.
 - **Nobody takes a yes back** with the same key, for the same reason.
 - **A step ends all that waits.** Whoever still wants it asks again, and the days begin again.
+
+**What devices do by themselves.** A person has several devices, and nobody should have to think of the lists.
+
+- **A device that governs the log and signs nothing asks to be let in,** with its own key alone (`{ admit }` of itself). That is no key's yes, so it holds nothing up and never happens by itself. Whoever lets such a device in with `admitMember` or `approveJoin`,
+  and is one of the owner's devices, asks along or says yes to it.
+- **No device says yes unasked** to what another one asked for.
+- `letSign(device, { proofs })` is for the dialog that adds a device: with passkey and code it signs at once, with one of them after the days. Nobody has to come back for it.
+- `removeDevice(device, { proofs })` and `removePerson` remove and make the step in one act. The service refuses what the removed device sends from then on. Everybody else does once the step holds, and `refusedFromMs` says when: now, a day to come, or
+  `null` if these keys are not enough. A device that signs nothing yet and removes another takes its place in the same step.
+- `whoSigns()`, `signersWaiting()`, `changeSigners(changes, { with, insteadOf })` and `answerSigners(ask, { no, with })` are for everything else.
 
 **Who orders a domain** is changed by a step too (`orders`), and by nothing else: the change has the domain's whole new finality in canonical bytes. One step can name several domains. A key that ordered here and was
 replaced never comes back, and a device of the log never orders. Refused is also a domain whose orderer stays the same, and one whose finality is sealed. Every step, whatever it changes, begins a new segment of the finality

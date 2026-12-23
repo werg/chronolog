@@ -151,7 +151,7 @@ function after({ log, signers, lists, before }: LogSigners, { ask, words, kinds 
       out = askSigners(log, state, id, author, said.changes, said.step, at, kindOf)
     } else {
       if (said.ask !== asked) throw no('a word is about something else')
-      out = saySigners(log, state, asked, author, said.word, said.step, at, kindOf)
+      out = saySigners(log, state, asked, id, author, said.word, said.step, at, kindOf)
     }
     if (typeof out === 'object' && 'code' in out) throw no(`${out.code}, ${out.reason}`)
     if (out === 'stopped') throw no('it was stopped')

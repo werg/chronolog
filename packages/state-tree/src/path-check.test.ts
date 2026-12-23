@@ -149,7 +149,7 @@ describe('steps', () => {
   function took(start: LogSigners, changes: readonly SignerChange[], kind: 'device' | 'keyring' = 'device'): LogSigners {
     const state: SignersState = { signers: start.signers, lists: new Map(start.lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(start.before) }
     askSigners(start.log, state, 'ask', passkey.id, changes, start.signers.step, AT, () => kind)
-    expect(saySigners(start.log, state, 'ask', code.id, { yes: {} }, start.signers.step, AT, () => kind)).toMatchObject({ step: { number: start.signers.step.number + 1 } })
+    expect(saySigners(start.log, state, 'ask', 'word', code.id, { yes: {} }, start.signers.step, AT, () => kind)).toMatchObject({ step: { number: start.signers.step.number + 1 } })
     return { log: start.log, signers: state.signers, lists: state.lists, before: state.before }
   }
   const one = took(from, swap), two = took(one, again), first = madeStep(swap, NO_STEP, { kinds }), second = madeStep(again, one.signers.step)

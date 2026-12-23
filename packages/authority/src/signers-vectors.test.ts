@@ -63,7 +63,7 @@ function make(): Vectors {
     const before = { number: state.signers.step.number, hash: state.signers.step.hash }, ask = id(`ask ${i}`)
     const kindOf = (key: string) => key === orderer ? 'orders' as const : [phone, laptop, tablet, desk].includes(key) ? 'device' as const : null
     let out = askSigners(LOG, state, ask, first!, changes, before, 1000 + 10 * i, kindOf)
-    for (const [j, key] of others.entries()) if (out === 'waits') out = saySigners(LOG, state, ask, key, { yes: {} }, before, 1001 + 10 * i + j, kindOf)
+    for (const [j, key] of others.entries()) if (out === 'waits') out = saySigners(LOG, state, ask, id(`word ${i} ${j}`), key, { yes: {} }, before, 1001 + 10 * i + j, kindOf)
     if (typeof out === 'string' || 'code' in out) throw new Error(`step ${i + 1}: ${JSON.stringify(out)}`)
     const row = state.steps.get(String(i + 1))!
     const step = { changes: hashed('signer-changes', changes), ...now(), step: hashed('signers-step', { log: LOG, number: i + 1, before: before.hash, changes: row.changes, lists: row.lists }) }
