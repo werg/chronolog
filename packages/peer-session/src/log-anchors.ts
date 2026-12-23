@@ -570,6 +570,16 @@ export class AnchorBook {
     return lo < length ? lo : null
   }
 
+  /** The earliest time a usable chain lists `id` at; null where none does, or only with its time hidden. */
+  listedAt(id: string): number | null {
+    let first: number | null = null
+    for (const signer of this.#chains.keys()) {
+      const u = this.#usable(signer)!, at = u.c.listed.get(id)
+      if (at !== undefined && at.seq < u.length && at.t !== null && (first === null || at.t < first)) first = at.t
+    }
+    return first
+  }
+
   /** Every id any usable chain lists, with the times listed for it. */
   listed(): Map<string, Set<number | null>> {
     const out = new Map<string, Set<number | null>>()

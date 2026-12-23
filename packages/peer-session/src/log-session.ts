@@ -1696,7 +1696,9 @@ export class LogSession {
    * factId)` places), at most `limit`: who wrote each, when, its command parts (decrypted, for a
    * private domain this session holds the key of) and each part's outcome in the final fold (absent
    * until folded). `last`: the last `limit` of them rather than the first (a tail). Places are found
-   * by bisection, so a page costs its own commands, not the history before it.
+   * by bisection, so a page costs its own commands, not the history before it. One the log withdrew
+   * stays listed on a device that holds it, marked `withdrawn` and with no outcome: leave it out of
+   * what you show or copy, and take it back out of a copy made before.
    */
   finalCommands(
     domain: string,
@@ -6558,6 +6560,13 @@ export class LogSession {
       if (segment !== undefined && (t < segment.from || t > segment.until)) continue
       facts.push({ id, aliases: this.#aliases(domain, id), t })
     }
+    const book = this.#anchorBook(domain)
+    // A withdrawn fact this replica lacks never comes: nobody hands it out. It is put to the same
+    // votes, at the time its signers name, as where it is held, so the cut is the same on both
+    for (const { id, t } of this.#withdrawnListed(domain, book, authorityFinal)) {
+      if ((base && t <= base.throughMs) || (segment !== undefined && (t < segment.from || t > segment.until))) continue
+      facts.push({ id, aliases: [id], t })
+    }
     // The facts the checkpoint names settled past its heads: held as decided (never proposed), so a
     // listing of one holds nothing, as for a replica holding it. Only the checkpoint's signed set
     // says so; an id a fact held past the cut is known by stays that fact's
@@ -6568,7 +6577,6 @@ export class LogSession {
       for (const id of settled) facts.push({ id, aliases: [id], t: base.throughMs })
       decidedHere = new Set([...(excluded ?? []), ...settled])
     }
-    const book = this.#anchorBook(domain)
     // A segment after another lane's has a verifier instance of its own, seeded from the one book
     const instance = segment === undefined || !Number.isFinite(segment.from) ? domain : `${domain}\0${segment.from}`
     if (instance !== domain && this.#segmentSeeds.get(instance) !== book.version) {
@@ -6597,6 +6605,27 @@ export class LogSession {
     }
     const finalThroughMs = base !== undefined && (result.finalThroughMs === null || result.finalThroughMs < base.throughMs) ? base.throughMs : result.finalThroughMs
     return { ...result, decisions, finalThroughMs }
+  }
+
+  /** Per domain, `#withdrawnListed` before the facts held are left out, and what it was read from. */
+  readonly #withdrawnIn = new Map<string, { readonly version: number; readonly book: AnchorBook; readonly withdrawn: ReadonlySet<string>; readonly listed: readonly { readonly id: string; readonly t: number }[] }>()
+
+  /**
+   * The facts `domain`'s signers list, with their times, that the log withdrew and this replica
+   * lacks. Only withdrawals final in the authority: one that may still be refused moves no cut.
+   */
+  #withdrawnListed(domain: string, book: AnchorBook, authorityFinal: number): { readonly id: string; readonly t: number }[] {
+    const view = this.#authorityView
+    if (view === null || view.latest().registers.withdrawn.size === 0) return []
+    const { withdrawn } = view.atTime(authorityFinal).registers
+    if (withdrawn.size === 0) return []
+    let known = this.#withdrawnIn.get(domain)
+    if (known === undefined || known.book !== book || known.version !== book.version || known.withdrawn !== withdrawn) {
+      const listed = [...withdrawn].flatMap(id => { const t = book.listedAt(id); return t === null ? [] : [{ id, t }] })
+      this.#withdrawnIn.set(domain, known = { version: book.version, book, withdrawn, listed })
+    }
+    const held = this.#knownFacts.get(domain)
+    return known.listed.filter(f => held?.has(f.id) !== true)
   }
 
   /** The highest cut each domain reached in this session (`#ratchet`). */

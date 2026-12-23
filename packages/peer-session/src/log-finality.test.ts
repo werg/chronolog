@@ -860,6 +860,17 @@ describe('the cut and equivocating signers', () => {
     expect(a.factStatus('notes', id)).toBe('provisional')
     expect(liveState(a)).toEqual(['p'])
     expect(a.finality('notes').finalThroughMs ?? Number.NEGATIVE_INFINITY).toBeLessThan(clock.t - SLACK - 10)
+    // Withdrawn, it is in no state; the cut stays the same with it and without
+    expect(await a.submitAuthority([{ relation: 'withdraw', factIds: [id] }])).toMatchObject({ ok: true })
+    await gossip(a, s1!, s2!, s3!, s4!)
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a, s1!, s2!, s3!, s4!)
+    const without = open(genesis, createLogIdentity(), clock)
+    await without.ingestPeerFacts('authority', [...a.authority!.facts().values()])
+    for (const domain of ['authority', 'notes']) await without.ingestPeerAnchors(domain, a.anchorStatements(domain))
+    expect(without.knownFact('notes', id)).toBeUndefined()
+    expect([liveState(a), liveState(without)]).toEqual([[], []])
+    expect(a.finality('authority').finalThroughMs!).toBeGreaterThan(clock.t - 3 * SLACK)
+    expect(without.finality('notes').finalThroughMs).toBe(a.finality('notes').finalThroughMs)
   }, 120_000)
 })
 
@@ -1048,6 +1059,58 @@ describe('finality a service signs', () => {
     for (let i = 0; i < 3; i++) { await settled(); await signs() }
     await settled()
     expect([finalTexts(session).length, finalTexts(session).includes('now')]).toEqual([41, true])
+  }, 60_000)
+
+  it('a device that starts after a withdrawal has the same final cut as those that held the fact, and a fact it lacks otherwise still holds it', async () => {
+    const { clock, service, genesis, session, settled } = await hosted({ authority: WINDOW, notes: WINDOW })
+    const ids: string[] = []
+    for (const text of ['w', 'x', 'y']) { clock.t += 10; ids.push(await write(session, text)) }
+    await session.syncWithHost()
+    await settled()
+    clock.t += 2 * WINDOW
+    await settled()
+    expect(finalTexts(session)).toEqual(['w', 'x', 'y'])
+    /** A new device; the service's answers to it leave out `lost`. */
+    const joins = async (lost?: string) => {
+      const host = new Proxy(service, { get(target, key) {
+        const value = Reflect.get(target, key) as unknown
+        if (typeof value !== 'function') return value
+        const call = async (...args: unknown[]): Promise<unknown> => {
+          const answer = await (value as (...a: unknown[]) => unknown).apply(target, args)
+          const entries = (answer as { entries?: readonly { factId: string }[] } | null)?.entries
+          return key === 'pullAfter' && entries !== undefined ? { ...answer as object, entries: entries.filter(e => e.factId !== lost) } : answer
+        }
+        return call
+      } })
+      const s = open(genesis, createLogIdentity(), clock, { host: host as unknown as LogServiceApi })
+      await s.syncWithHost()
+      return s
+    }
+    const cut = (s: LogSession) => s.finality('notes').finalThroughMs
+    // Not withdrawn: the fact it lacks is waited for
+    const lacks = await joins(ids[1])
+    expect(liveState(lacks)).toEqual(['w', 'y'])
+    expect(finalTexts(lacks)).toEqual(['w'])
+    expect(await session.submitAuthority([{ relation: 'withdraw', factIds: [ids[1]!] }])).toMatchObject({ ok: true })
+    await session.syncWithHost()
+    // Withdrawn, but the authority is not final there yet
+    const early = await joins()
+    expect(liveState(early)).toEqual(['w', 'y'])
+    expect(cut(early)!).toBeLessThan(cut(session)!)
+    for (let i = 0; i < 2; i++) { clock.t += 2 * WINDOW; await settled() }
+    clock.t += 10
+    await write(session, 'z')
+    await session.syncWithHost()
+    await settled()
+    for (let i = 0; i < 2; i++) { clock.t += 2 * WINDOW; await settled() }
+    const late = await joins()
+    for (const s of [lacks, early]) await s.syncWithHost()
+    for (const s of [lacks, early, late]) {
+      expect(s.knownFact('notes', ids[1]!)).toBeUndefined()
+      expect([liveState(s), finalTexts(s), cut(s)]).toEqual([['w', 'y', 'z'], ['w', 'y', 'z'], cut(session)])
+    }
+    // Where the fact is held it stays listed, marked: a reader's place in the list goes on, and it learns of the withdrawal
+    expect(session.finalCommands('notes').map(c => [c.withdrawn === true, c.parts[0]?.outcome])).toEqual([[false, 'accepted'], [true, undefined], [false, 'accepted'], [false, 'accepted']])
   }, 60_000)
 
   it('signs a domain at most once per interval while writes go on: one statement lists the new ones and seals what has passed', async () => {
