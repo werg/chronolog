@@ -109,23 +109,24 @@ export function wasiProcV3BuildKey(source: string, options: { readonly maxMemory
 }
 
 /**
- * One-shot builds kept beyond one run (`WASI_PROC_V3_BUILD_FORMAT`, `wasiProcV3BuildKey`), under
- * the session's `ProgramBuilds` rules: `find` gives only this device's own build, or, under a
+ * The builds a WASI run takes and makes, kept beyond it: one-shot builds (`WASI_PROC_V3_BUILD_FORMAT`,
+ * `wasiProcV3BuildKey`) and the side modules a process loads (`WASM_CONTINUATION_BUILD_FORMAT`,
+ * `sideBuildKey`), under the session's `ProgramBuilds` rules: `find` gives only this device's own build, or, under a
  * trusting policy, the one enough trusted signers claimed alike (never another peer's otherwise),
  * and `built` keeps, and may claim, one made here. On a reducer worker both ask the session.
  */
 export interface WasiProgramBuilds {
   /**
-   * The stored build (its blob root hash) for a build key, when one may be taken; `pinned` as for
+   * The stored build (a one-shot build's blob root hash, a continuation program's manifest hash) for a build key, when one may be taken; `pinned` as for
    * `ProgramBuilds.find`.
    */
   find(key: string, pinned?: string): string | undefined | Promise<string | undefined>
-  /** The run built `key`, stored as `programRef` (`cas:sha256-<root>`). */
-  built(key: string, programRef: string): void | Promise<void>
+  /** The run built `key` (of `format`), stored as `programRef` (`cas:sha256-<root>`). */
+  built(key: string, programRef: string, format: string): void | Promise<void>
 }
 
 /**
- * `builds`' one-shot builds (`WasiProgramBuilds`). `fetch`: fetch a build to take, with what it
+ * `builds` as a run asks for them (`WasiProgramBuilds`). `fetch`: fetch a build to take, with what it
  * links, when this device lacks it; only a build a run takes is fetched (a pinned build is not a
  * link of its package, so nothing else fetches it).
  */
@@ -136,7 +137,7 @@ export function wasiProgramBuilds(builds: ProgramBuilds, fetch?: (hashes: readon
       if (root !== undefined && fetch !== undefined) await fetch([root]).catch(() => undefined)
       return root
     },
-    built: (key, programRef) => builds.built(key, programRef, WASI_PROC_V3_BUILD_FORMAT),
+    built: (key, programRef, format) => builds.built(key, programRef, format),
   }
 }
 

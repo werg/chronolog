@@ -347,7 +347,7 @@ export interface DerivationTableOptions {
    * the fold. Default: every failure is a fault.
    */
   readonly isDeterministicCode?: (code: string) => boolean
-  /** Side module builds kept beyond one run (`ProgramBuilds`): a continuation's `dlopen` takes one instead of compiling. */
+  /** Builds kept beyond one run (`ProgramBuilds`): a run takes one instead of building its program or a side module it loads. */
   readonly builds?: ProgramBuilds
   /**
    * The signal that may abort what the fold of `factId` runs here: a write this device prepares
@@ -1871,14 +1871,13 @@ export class DerivationTable implements DeriveHost {
    */
   async #runJob(job: DerivationJob, queryTopic?: ProcTopicQueryFn, run?: DeriveScheduling): Promise<DerivationJobResult> {
     const sb = this.#options.sandbox as DerivationTableOptions['sandbox'] & { readonly jetRegistry?: JetRegistry; readonly jetRunsOnWorkers?: (jet: ChronologJet) => boolean }
-    // One-shot builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
+    // Builds go with the run, to a worker too (as host reads): kept here, by the session's rules.
     const env = { cas: this.#options.cas, ...(queryTopic === undefined ? {} : { queryTopic }), ...scheduled(run),
       ...(this.#zkVerifier === undefined ? {} : { zkVerifier: this.#zkVerifier }),
       ...(this.#options.builds === undefined ? {} : { programBuilds: wasiProgramBuilds(this.#options.builds, this.#options.prefetchRun) }) }
     if (sb.runJob !== undefined && !jetStaysHere(job, sb.jetRegistry, jet => sb.jetRunsOnWorkers?.(jet) ?? jetRunsOnWorkers(jet))) return sb.runJob(job, env)
     return runDerivationJob(job, {
       ...env, ...(sb.jetRegistry === undefined ? {} : { jetRegistry: sb.jetRegistry }),
-      ...(this.#options.builds === undefined ? {} : { builds: this.#options.builds }),
       // A lazy resume brings the pages it misses without ending the run (public checkpoints only)
       ...(this.partition === 'public' && this.#options.fetchClaimNodes !== undefined ? { fetchNodes: this.#options.fetchClaimNodes } : {}),
     })

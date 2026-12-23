@@ -10,7 +10,7 @@ import { readFileSync } from 'node:fs'
 import { bytesToHex, perfCounters, resetPerfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
 import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, putBlobDag, putPackageDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { WASI_PROC_V3_BUILD_FORMAT, wasiProcV3BuildKey, wasiProcV3BuildSource, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
+import { WASI_PROC_V3_BUILD_FORMAT, WASM_CONTINUATION_BUILD_FORMAT, wasiProcV3BuildKey, wasiProcV3BuildSource, wasiProgramBuilds, type ProgramBuilds, type WasiProgramBuilds } from './program-builds.js'
 import { HOST_READS } from './reducer-host.js'
 import { HostReads, JOB_READ_PROXIES } from './reducer-worker.js'
 import { instrumentWasmModule } from './wasm-instrumentation.js'
@@ -283,10 +283,10 @@ describe('one-shot builds', () => {
 
   it('asks the session from a reducer worker: find, then built, under the session\'s rules', async () => {
     const kept = new Map<string, string>()
-    const pins: (string | undefined)[] = []
+    const pins: (string | undefined)[] = [], formats: string[] = []
     const session: ProgramBuilds = {
       find: (key, pinned) => { pins.push(pinned); return kept.get(key)?.slice('cas:sha256-'.length) },
-      built: (key, programRef, format) => { expect(format).toBe(WASI_PROC_V3_BUILD_FORMAT); kept.set(key, programRef) },
+      built: (key, programRef, format) => { formats.push(format); kept.set(key, programRef) },
       claims: () => [],
     }
     const job = { cas: new ContentAddressedStore({ store: new MemoryBytesStore() }), programBuilds: wasiProgramBuilds(session) }
@@ -296,7 +296,10 @@ describe('one-shot builds', () => {
     const worker = JOB_READ_PROXIES.programBuild(reads).programBuilds!
     const key = 'c'.repeat(64)
     expect(await worker.find(key)).toBeUndefined()
-    await worker.built(key, `cas:sha256-${'d'.repeat(64)}`)
+    await worker.built(key, `cas:sha256-${'d'.repeat(64)}`, WASI_PROC_V3_BUILD_FORMAT)
+    // A side module a process compiled is kept from a worker too, as what it is
+    await worker.built('f'.repeat(64), `cas:sha256-${'d'.repeat(64)}`, WASM_CONTINUATION_BUILD_FORMAT)
+    expect(formats).toEqual([WASI_PROC_V3_BUILD_FORMAT, WASM_CONTINUATION_BUILD_FORMAT])
     expect(kept.get(key)).toBe(`cas:sha256-${'d'.repeat(64)}`)
     expect(await worker.find(key)).toBe('d'.repeat(64))
     // The build the run's packages pin reaches the session's `find`.

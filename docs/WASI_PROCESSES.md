@@ -911,7 +911,8 @@ not held whole: each fault in it loads the node with read-ahead, which may fill 
 bound, so the nodes the run reads stay held. A run that keeps faulting (many small files, one after
 another) also reads ahead: from its fifth stop on, each loads twice as much as the one before (256 KiB
 first) of the drive's index and of the files after the one it faulted on, or of the rest of its package
-or tree. 600 files of a cold drive are some ten stops (`wasi-proc-v3-repeated-work.test.ts`). A run whose reads alone exceed the bound (and the
+or tree. 600 files of a cold drive are some ten stops (`wasi-proc-v3-repeated-work.test.ts`; for a
+resident process's step, `wasi-proc-v3-read-ahead.test.ts`). A run whose reads alone exceed the bound (and the
 cache) cannot finish and fails with `WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED`, on every device with that
 bound. Loading only changes what is in memory: output, reads and fuel are the same however warm
 the store is (`wasi-proc-v3-run-io.test.ts` compares a run through a 256 KiB cache with a warm

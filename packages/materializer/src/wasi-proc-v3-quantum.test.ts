@@ -813,6 +813,24 @@ it('links a package directory onto the drive by reference: readable at once, sta
     .toMatchObject({ exitCode: 0, stdout: `${JSON.stringify({ error: 'chronolog:unavailable' })}\n` })
 })
 
+it('a link starts its step again as often for a hundred directories as for one', async () => {
+  const store = new MemoryBytesStore(), cas = new ContentAddressedStore({ store })
+  const { drive } = await fixture('', 'public', cas)
+  const { resident } = await deviceDescriptors(cas, linkGuest(`${JSON.stringify({ call: 'link', request: { from: '/pkg/wheels/pkg', to: '/mnt/note/site' } })}\n`, null), { maxFuel: 10_000_000 })
+  const link = async (directories: number) => {
+    const files = Object.fromEntries(Array.from({ length: directories }, (_, i) => [`pkg/${i}/f`, utf8(`${directories}:${i}`)]))
+    const packages = { wheels: (await putTreeDag(cas, files, 'public')).ref }
+    resetPerfCounters()
+    const { output } = await executeWasiProcV3({
+      cas: new ContentAddressedStore({ store }), descriptor: { ...resident, packages }, context: { drive: drive('A') }, partition: 'public',
+      inputs: { quantum: { entry: '_start', quantumFuel: 5_000_000 } },
+    })
+    expect(output).toMatchObject({ status: 'suspended', stdout: `{"value":{"files":${directories}}}\n` })
+    return perfCounters()['wasi-proc-v3.fault-restart']
+  }
+  expect(await link(100)).toBe(await link(1))
+})
+
 it('renames a linked file, counts linked files as a directory\'s entries, and links into a directory removed in the step', async () => {
   // pip's atomic install (a temporary name renamed over a file in a directory a link made) and its
   // rmtree, removedirs and rollback, on files linked in the same step

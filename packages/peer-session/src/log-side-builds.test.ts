@@ -4,8 +4,11 @@
 // A device whose policy verifies builds compiles them anyway and compares. A claimed build that is
 // not the build its key names is never run: the device compiles and reports the claim. Claims from
 // signers it does not trust, or that its trusted signers dispute, are not taken. A main or job
-// program (here an `io` build) goes through the same rules with `buildContinuation`.
+// program (here an `io` build) goes through the same rules with `buildContinuation`. A build that a
+// package of the process's descriptor pins (`tool.builds`), as an image pins those of its extension
+// modules, is taken by an executing device too; one that verifies builds it and reports a wrong pin.
 import { readFileSync } from 'node:fs'
+import { perfCounters, resetPerfCounters } from '@chronolog/canonical'
 import { signFact } from '@chronolog/kernel'
 import { buildClaimPart } from '@chronolog/derivations'
 import {
@@ -33,7 +36,7 @@ export default {
 type Derive = { policy: { mode: 'execute' } | { mode: 'trust'; trustedSigners: '*' | ReadonlySet<string>; threshold: number }; attest?: boolean; verify?: VerifySetting }
 const TRUST = { mode: 'trust', trustedSigners: '*', threshold: 1 } as const
 
-async function page(context: TestContext) {
+async function page(context: TestContext, pins?: (main: WasmContinuationProgram) => Record<string, WasmContinuationProgram>) {
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
   const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'd', isDefaultDomain: true, topics: ['proc'] }] })
@@ -63,8 +66,17 @@ async function page(context: TestContext) {
   const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
   const main = await compileWasmContinuation(fixture('main.wasm'), { ...limits, allowWasi: true })
   const lib = (await putTreeDag(a.cas, Object.fromEntries(['liba.so', 'libb.so'].map(n => [n, fixture(n)])), 'public')).ref
+  // The programs `pins` names by key, pinned by a package of the descriptor's: content of the host's, not links of it
+  const pinned: Record<string, string> = {}
+  for (const [key, program] of Object.entries(pins?.(main) ?? {})) {
+    pinned[key] = await putWasmContinuationProgram(a.cas, program, 'public')
+    await a.session.publishContent([pinned[key].slice('cas:sha256-'.length)])
+  }
+  const pinning = pins === undefined ? {} : { image: (await putPackageDag(a.cas, {
+    runtime: 'wasi-proc-v3', files: { 'manifest.json': '{}' }, tool: { libRoot: lib, builds: pinned },
+  }, 'public')).ref }
   const descriptor = await putWasiProcV3Descriptor(a.cas, {
-    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib },
+    format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, packages: { lib, ...pinning },
     program: await putWasmContinuationProgram(a.cas, main, 'public'), maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 20_000_000,
   }, 'public')
   const reducer = await putPackageDag(a.cas, { name: 'test/side-builds', version: '1.0.0', runtime: 'esm-quickjs', exports: { '.': 'index.mjs' },
@@ -73,9 +85,10 @@ async function page(context: TestContext) {
   await a.session.syncWithHost()
   let runs = 0
   /** Run the process on `s` with `stdin` (a step of its own: no claim answers it), as a fresh process would (no build in memory, no result memo) */
-  const run = async (s: LogSession, stdin: string) => {
-    clearSideBuilds()
+  const run = async (s: LogSession, stdin: string, { warm = false } = {}) => {
+    if (!warm) clearSideBuilds()
     clearPureWasiProcV3Memo()
+    resetPerfCounters()
     await s.authorCommand({ domain: 'd', topic: 'proc', command: 'run', input: { stdin, run: String(++runs) } })
     await s.syncWithHost()
     return (await s.query('d', 'proc', null) as string[]).at(-1)
@@ -94,8 +107,10 @@ async function page(context: TestContext) {
     expect(await host.submitEntry(logId, { domain: 'd', publicFact: fact })).toMatchObject({ ok: true })
     return ref
   }
-  return { host, logId, owner, main, a, device, writer, run, buildOf, keyOf, claim }
+  return { host, logId, owner, main, a, device, writer, run, buildOf, keyOf, claim, pinned }
 }
+/** Side modules the last run compiled, and builds it took instead */
+const counted = () => [perfCounters()['wasm-continuation.side-build'] ?? 0, perfCounters()['wasm-continuation.side-build-taken'] ?? 0]
 
 describe('program builds as claimed derivations', () => {
   it('keeps and claims a build, and a trusting device takes it instead of compiling', async context => {
@@ -166,6 +181,44 @@ describe('program builds as claimed derivations', () => {
     const c = await device(await writer(), { policy: { mode: 'trust', trustedSigners: new Set([owner.publicKeyHex, mallory.publicKeyHex]), threshold: 1 } })
     expect(await run(c.session, 'abXtsq')).toBe(done)
     expect(await c.kept()).toEqual([keyOf('libb.so')])
+  }, 120_000)
+
+  it('takes the builds the image pins, on an executing device too, and compiles without them, against a wrong pin or for a run that pins none', async context => {
+    const side = (main: WasmContinuationProgram, name: string) => compileWasmContinuationSide(main, fixture(name))
+    const pinsOf = (main: WasmContinuationProgram, liba: WasmContinuationProgram) => ({
+      [sideBuildKey(main, side(main, 'liba.so').sourceHash)]: liba, [sideBuildKey(main, side(main, 'libb.so').sourceHash)]: side(main, 'libb.so'),
+    })
+    const { a, device, writer, run } = await page(context, main => pinsOf(main, side(main, 'liba.so')))
+    const done = await run(a.session, 'abXtsq')
+    expect(done).toMatch(/^start\na: liba count=1007/u)
+    expect(counted()).toEqual([0, 2])
+    // B has a store of its own: it fetches the two builds and compiles nothing; what it took serves its next process
+    const b = await device(await writer(), { policy: { mode: 'execute' } })
+    expect(await run(b.session, 'abXtsq')).toBe(done)
+    expect(counted()).toEqual([0, 2])
+    expect(await run(b.session, 'abXtsq', { warm: true })).toBe(done)
+    expect(counted()).toEqual([0, 0])
+    expect(await b.kept()).toEqual([])
+
+    // Another page in the same process pins nothing: its run is not served what the pin vouched for
+    const plain = await page(context)
+    expect(await plain.run(plain.a.session, 'abXtsq', { warm: true })).toBe(done)
+    expect(counted()).toEqual([2, 0])
+    expect(await plain.a.kept()).toEqual([plain.keyOf('liba.so'), plain.keyOf('libb.so')].sort())
+
+    // A pin that lies (libb's code as the build of liba): a device that verifies builds its own and reports the pin
+    const liar = await page(context, main => {
+      const { bytes, moduleHash } = side(main, 'libb.so')
+      return pinsOf(main, { ...side(main, 'liba.so'), bytes, moduleHash })
+    })
+    const c = await liar.device(await liar.writer(), { policy: { mode: 'execute' }, verify: 'always' })
+    expect(await liar.run(c.session, 'abXtsq')).toBe(done)
+    expect(counted()).toEqual([2, 0])
+    const key = liar.keyOf('liba.so')
+    expect(c.session.derivationEvidence).toEqual([{
+      kind: 'overturn', domain: 'd', topic: 'proc', drvHash: key, claimedOutputRoot: liar.pinned[key],
+      executedOutputRoot: await putWasmContinuationProgram(c.cas, liar.buildOf('liba.so'), 'public'), claimers: [], pinned: true,
+    }])
   }, 120_000)
 
   it('builds a main program through the session: own build, then trusted claims, verified or reopened', async context => {

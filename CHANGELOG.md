@@ -8,6 +8,10 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A process takes the builds a package pins of the libraries it loads (`tool.builds`), as a one-shot run does.** Until now a notebook kernel compiled each extension module on its first import, for minutes. The builds are asked for on reducer workers too: `executeWasiProcV3` and a derivation table take one option, `programBuilds`, for both kinds of run; `builds` is gone.
+- **A process's step that reads many files starts again a few times, not once for each directory.** It reads ahead as a one-shot run does, across the libraries on a search path too, and linking a package directory loads the sizes of all its files at once. The same step run after its preview first loads what the preview stopped for.
+- **After a run that read more than a store's read cache holds, the cache keeps the smallest nodes, up to half its bound,** where it kept none of them.
+
 ### On-log modules
 
 ## [0.3.9] - 2026-12-23

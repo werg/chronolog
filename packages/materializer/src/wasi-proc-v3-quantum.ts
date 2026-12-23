@@ -24,13 +24,12 @@ import {
   putBlobDag,
   readBlobDag,
   reconstructMerklePageTree,
-  readBlobDagSync,
   sha1Hex,
   type CasPartition,
   type ContentAddressedStore,
 } from '@chronolog/records'
 import {
-  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, getCommittedVfsChildren, getCommittedVfsEntry,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_FILE_LIST_MAX_FILES, driveTreeCommands, driveTreeDirs, entryTime, FaultReadAhead, getCommittedVfsChildren, getCommittedVfsEntry,
   isWasmMagic, loadWasiFault, missingInTree, movedInNames, moveKeys, openCommittedVfsFile, PackageMounts, type DriveCommand, type DriveMove,
   isStoredContent, keepContent, keptFile, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -52,6 +51,7 @@ import {
   installCompiledWasmContinuation, isContinuationAdmitted,
   markPrecompiledContinuationProgram,
   peekWarmContinuationSnapshot,
+  precompileSideModule,
   precompileWasmContinuation,
   residentBytes,
   residentDataView,
@@ -76,7 +76,7 @@ import {
   compileWasmContinuation, compileWasmContinuationSide, loadWasmContinuationCompiler, wasmContinuationCompilerLoaded, sideCompileOptions, type WasmContinuationCompileOptions,
 } from './wasm-continuation-compiler.js'
 import {
-  continuationBuildKey, isContinuationBuildOf, sideBuildKey, WASM_CONTINUATION_BUILD_FORMAT, type ProgramBuilds,
+  continuationBuildKey, isContinuationBuildOf, sideBuildKey, WASM_CONTINUATION_BUILD_FORMAT, type ProgramBuilds, type WasiProgramBuilds,
 } from './program-builds.js'
 
 /**
@@ -387,10 +387,12 @@ export async function putWasmContinuationProgram(
 /**
  * Programs read from each store, by partition and ref: a resident process resumes the same
  * program at every step and restarts a step after each fault, and a large one (CPython's is
- * 24 MiB) is read and reassembled from its blob only once. Scoped to the store, which already
- * holds the bytes under the same access, and to its last four programs.
+ * 24 MiB) is read and reassembled from its blob only once. So is each library it loaded: a step reads
+ * them all, dozens for one that imports scipy, so the bound is their bytes. Scoped to the store, which
+ * already holds the bytes under the same access.
  */
 const readPrograms = new WeakMap<ContentAddressedStore, Map<string, WasmContinuationProgram>>()
+const READ_PROGRAM_BYTES = 256 * 1024 * 1024
 
 function readProgram(cas: ContentAddressedStore, programRef: string, partition: CasPartition | 'any'): WasmContinuationProgram | undefined {
   const key = `${partition}:${programRef}`
@@ -408,7 +410,13 @@ function keepProgram(cas: ContentAddressedStore, programRef: string, partition: 
   let programs = readPrograms.get(cas)
   if (programs === undefined) readPrograms.set(cas, programs = new Map<string, WasmContinuationProgram>())
   programs.set(`${partition}:${programRef}`, program)
-  if (programs.size > 8) programs.delete(programs.keys().next().value!)
+  let bytes = 0
+  for (const kept of programs.values()) bytes += kept.bytes.byteLength
+  for (const [key, kept] of programs) {
+    if (bytes <= READ_PROGRAM_BYTES || kept === program) break
+    programs.delete(key)
+    bytes -= kept.bytes.byteLength
+  }
   return program
 }
 
@@ -915,15 +923,6 @@ function continuationProfile(value: unknown): ContinuationProfile {
   return { compiler: p.compiler, polls: p.polls, optimize: p.optimize }
 }
 
-/** A stored side module build, read synchronously inside `dlopen`: a missing node interrupts the step, which runs again once it is fetched. */
-function storedSideBuild(cas: ContentAddressedStore, manifestHash: string, partition: CasPartition | 'any'): WasmContinuationProgram {
-  const missing = (hash: string): never => { throw new MissingDependencyError(hash, 'cas') }
-  const node = cas.getSync(manifestHash, partition) ?? missing(manifestHash)
-  const parsed = continuationManifest(node)
-  const entries = continuationEntries(readBlobDagSync(cas, parseCasRef(parsed.entriesRef!), partition, missing))
-  return continuationProgram(parsed, readBlobDagSync(cas, parseCasRef(parsed.moduleRef!), partition, missing), entries)
-}
-
 /**
  * The continuation program `compileWasmContinuation(source, options)` gives, without compiling it
  * when `builds` holds it (`ProgramBuilds`: this device's builds, the claims it trusts): a found
@@ -965,33 +964,64 @@ export async function buildContinuationProgram(options: {
 }
 
 /**
- * Side module builds by key (`sideBuildKey`), in memory: every executing replica derives the same
- * program from the same bytes, so a build is made once per replica, and once per device across
- * runs when `builds` keeps it.
+ * Side module builds this process compiled, by key (`sideBuildKey`), in memory: every executing
+ * replica derives the same program from the same bytes, so a build is made once per replica, and
+ * once per device across runs when `builds` keeps it.
  */
 const sideBuilds = new Map<string, WasmContinuationProgram>()
 /** Builds compiled here that no run has kept yet (one that compiled it was interrupted): the next run keeps them. */
 const unkept = new Set<string>()
+/**
+ * Builds taken instead of compiled, with the stored program each came from: apart from those made
+ * here, so a run gets one only when its own builds name that program again.
+ */
+const takenSideBuilds = new Map<string, { readonly root: string; readonly program: WasmContinuationProgram }>()
+const MAX_SIDE_BUILDS = 64
+const NO_PINS: ReadonlyMap<string, string> = new Map()
 
-/** Forget the side module builds made in this process (tests of `ProgramBuilds`). */
+/** Forget the side module builds of this process (tests of `ProgramBuilds`). */
 export function clearSideBuilds(): void {
   sideBuilds.clear()
   unkept.clear()
+  takenSideBuilds.clear()
 }
-function buildSide(main: WasmContinuationProgram, side: SideModule, cas: ContentAddressedStore, partition: CasPartition,
-  builds: ProgramBuilds | undefined, compiled: Map<string, WasmContinuationProgram>): WasmContinuationProgram {
-  const key = sideBuildKey(main, side.hash)
-  let built = sideBuilds.get(key)
-  if (built === undefined) {
-    const stored = builds?.find(key)
-    if (stored !== undefined) {
-      // A stored build that does not parse, or is another build, is not taken: it never fails the
-      // dlopen or stalls the step. Only a node this device has not fetched yet stops it.
-      let taken: WasmContinuationProgram | undefined
-      try { taken = storedSideBuild(cas, stored, partition === 'public' ? 'public' : 'any') } catch (error) { if (error instanceof MissingDependencyError) throw error }
-      if (taken !== undefined && isContinuationBuildOf(taken, side.hash, sideCompileOptions(main))) built = taken
-    }
+
+/**
+ * The side module builds of one step, over its attempts. A `dlopen` cannot wait, so the first one
+ * that needs a build nothing here holds stops the step, which asks `builds` for it (the build the
+ * run's packages pin, `pinned`, this device's own, or a claimed one it trusts), fetches it whole,
+ * and starts again. Without one it compiles the module, which takes minutes for a large one.
+ */
+class StepSideBuilds {
+  /** What was asked for: the build to take, or null for one to compile. */
+  readonly #answers = new Map<string, WasmContinuationProgram | null>()
+  /** Compiled here and not kept yet, by build key. */
+  readonly #made = new Map<string, WasmContinuationProgram>()
+  readonly #readPart: CasPartition | 'any'
+  constructor(
+    readonly builds: WasiProgramBuilds | undefined, readonly pinned: ReadonlyMap<string, string>,
+    readonly cas: ContentAddressedStore, readonly partition: CasPartition,
+  ) { this.#readPart = partition === 'public' ? 'public' : 'any' }
+
+  /** Before the step's first attempt: the builds earlier steps took that this one may take too, so its `dlopen`s need not stop it. */
+  async prepare(): Promise<void> {
+    if (this.builds === undefined && this.pinned.size === 0) return
+    await Promise.all([...takenSideBuilds].map(async ([key, { root, program }]) => {
+      if (await this.#find(key) === root) this.#answers.set(key, program)
+    }))
+  }
+
+  take(main: WasmContinuationProgram, side: SideModule): WasmContinuationProgram {
+    const key = sideBuildKey(main, side.hash)
+    let built = sideBuilds.get(key)
     if (built === undefined) {
+      if (this.builds !== undefined || this.pinned.has(key)) {
+        const answer = this.#answers.get(key)
+        if (answer === undefined) {
+          throw new PendingWasmCompileError(async () => { this.#answers.set(key, await this.#load(key, main, side.hash)) }, () => { this.#answers.set(key, null) })
+        }
+        if (answer !== null) return answer
+      }
       // Browsers can run dynamic programs without shipping Binaryen. Only a genuine build
       // miss needs it. Restart from the same checkpoint and meter after the async import.
       if (!wasmContinuationCompilerLoaded()) {
@@ -1001,18 +1031,55 @@ function buildSide(main: WasmContinuationProgram, side: SideModule, cas: Content
           }
         }, () => { throw new HostFaultError('side module compiler requires asynchronous loading') })
       }
+      perfCount('wasm-continuation.side-build')
       built = compileWasmContinuationSide(main, side.bytes)
+      sideBuilds.set(key, built)
       unkept.add(key)
+      if (sideBuilds.size > MAX_SIDE_BUILDS) {
+        const oldest = sideBuilds.keys().next().value!
+        sideBuilds.delete(oldest)
+        unkept.delete(oldest)
+      }
     }
-    sideBuilds.set(key, built)
-    if (sideBuilds.size > 64) {
-      const oldest = sideBuilds.keys().next().value!
-      sideBuilds.delete(oldest)
-      unkept.delete(oldest)
+    if (unkept.has(key)) this.#made.set(key, built)
+    return built
+  }
+
+  async #find(key: string): Promise<string | undefined> {
+    const pinned = this.pinned.get(key), ref = this.builds === undefined ? pinned : await this.builds.find(key, pinned)
+    return ref === undefined ? undefined : CAS_REF_RE.test(ref) ? parseCasRef(ref) : ref
+  }
+
+  /**
+   * The build to take for `key`, compiled by the engine: none when there is none, or it is another
+   * build than the key names. A claimed build is on the log, so one that is not here yet stops the
+   * step until it is. A pinned one is only its image's promise: a host that lacks it costs a compile.
+   */
+  async #load(key: string, main: WasmContinuationProgram, sideHash: string): Promise<WasmContinuationProgram | null> {
+    const root = await this.#find(key)
+    if (root === undefined) return null
+    let program: WasmContinuationProgram
+    try { program = await readContinuationProgram(this.cas, casRef(root), this.#readPart) } catch (error) {
+      if (error instanceof MissingDependencyError && this.pinned.get(key) !== casRef(root)) throw error
+      return null
+    }
+    if (!isContinuationBuildOf(program, sideHash, sideCompileOptions(main))) return null
+    await precompileSideModule(program)
+    perfCount('wasm-continuation.side-build-taken')
+    takenSideBuilds.delete(key)
+    takenSideBuilds.set(key, { root, program })
+    if (takenSideBuilds.size > MAX_SIDE_BUILDS) takenSideBuilds.delete(takenSideBuilds.keys().next().value!)
+    return program
+  }
+
+  /** What the step compiled outlives it: the next `dlopen` of the same build, here or elsewhere, takes it. */
+  async keep(): Promise<void> {
+    if (this.builds === undefined) return
+    for (const [key, side] of this.#made) {
+      await this.builds.built(key, await putWasmContinuationProgram(this.cas, side, this.partition), WASM_CONTINUATION_BUILD_FORMAT)
+      unkept.delete(key)
     }
   }
-  if (unkept.has(key)) compiled.set(key, built)
-  return built
 }
 
 /**
@@ -3588,8 +3655,10 @@ interface ExecuteWasiProcV3QuantumOptions {
   readonly queriesLog?: boolean
   /** Answers a topic query in the view the step runs in, as for a one-shot run. */
   readonly queryTopic?: (topic: string, query: JsonValue) => Promise<TopicAnswer>
-  /** Side module builds kept beyond this run (`ProgramBuilds`). */
-  readonly builds?: ProgramBuilds
+  /** Side module builds kept beyond this run (`WasiProgramBuilds`). */
+  readonly builds?: WasiProgramBuilds
+  /** The builds the descriptor's packages pin (`tool.builds`), by build key. */
+  readonly pinnedBuilds?: ReadonlyMap<string, string>
   /**
    * How a resident program (`residency: true`) resumes from its checkpoint's memory: `lazy` (the
    * default) fills each page when the run first touches it, `eager` loads the whole image first.
@@ -3646,9 +3715,18 @@ interface StepQueries {
   readonly content?: { readonly ahead: ContentAhead; readonly ask: (query: ContentQuery) => Promise<TopicAnswer> }
 }
 
+/**
+ * What the last steps stopped for, by the process's state and packages before them. A step is previewed, then run
+ * for its operation: the second run loads what the first one stopped for before it begins, since a
+ * large step's content does not all stay in memory between the two (`retainReads`).
+ */
+const stepStops = new Map<string, readonly MissingDependencyError[]>()
+const STEPS_REMEMBERED = 16
+
 /** One step's attempts: absent pages met where the run cannot stop and go on end an attempt. */
 interface QuantumAttempts {
   lazyRestarts: number
+  readonly sides: StepSideBuilds
 }
 
 export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3QuantumOptions): Promise<QuantumResult> {
@@ -3662,11 +3740,27 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
     allowed: options.queriesLog === true, answers: new Map(),
     ...(partition === 'public' || queryTopic === undefined ? {} : { content: { ahead: new ContentAhead(cas), ask: async (query: ContentQuery) => queryTopic('$content', query) } }),
   }
-  const attempts: QuantumAttempts = { lazyRestarts: 0 }
+  const attempts: QuantumAttempts = { lazyRestarts: 0, sides: new StepSideBuilds(options.builds, options.pinnedBuilds ?? NO_PINS, cas, partition) }
+  const faults = new FaultReadAhead(cas, readPart, treeRoot, options.packages ?? {})
+  const stopsKey = JSON.stringify([readPart, options.programRef, treeRoot, options.quantum.checkpointRoot ?? null, options.packages ?? {}])
+  const load = async (error: MissingDependencyError): Promise<boolean> => {
+    if (!await loadWasiFault(cas, error, readPart, hydrated)) return false
+    await faults.after(error)
+    return true
+  }
+  const stoppedFor: MissingDependencyError[] = []
   try {
+    const before = stepStops.get(stopsKey) ?? []
+    // What a stop reads ahead is found through the packages
+    if (before.length > 0) await cas.ensureLoadedMany(Object.values(options.packages ?? {}).map(ref => parseCasRef(ref)), readPart).catch(() => undefined)
+    for (const error of before) {
+      // What cannot be loaded now, the step stops for again if it reads it
+      if (await load(error).catch(() => false)) stoppedFor.push(error)
+    }
     // What a step stops for says what this device holds. Content it lacked is progress each time; a
     // compile or a page may be missing again. Its queries are counted by the step.
     let lost = { hash: '', times: 0 }
+    await attempts.sides.prepare()
     for (let stops = 0; stops < 256;) {
       try {
         return await runQuantum(options, { cas, partition: readPart, treeRoot, reads: { entries: {}, dirs: {}, log: [], pure: true } }, queries, attempts)
@@ -3682,12 +3776,17 @@ export async function executeWasiProcV3Quantum(options: ExecuteWasiProcV3Quantum
         }
         if (!(error instanceof MissingDependencyError)) throw error
         lost = { hash: error.hash, times: error.hash === lost.hash ? lost.times + 1 : 1 }
-        if (lost.times > 8 || !await loadWasiFault(cas, error, readPart, hydrated)) throw error
+        if (lost.times > 8 || !await load(error)) throw error
+        perfCount('wasi-proc-v3.fault-restart')
+        stoppedFor.push(error)
       }
     }
     throw new Error('WASI_PROC_V3_MAX_ATTEMPTS_EXCEEDED')
   } finally {
     release()
+    stepStops.delete(stopsKey)
+    if (stoppedFor.length > 0) stepStops.set(stopsKey, stoppedFor)
+    if (stepStops.size > STEPS_REMEMBERED) stepStops.delete(stepStops.keys().next().value!)
   }
 }
 
@@ -3802,8 +3901,6 @@ async function runQuantum(
   /** After a lazy resume: the pages the run never touched (`absent` of the runtime's result). */
   const untouched: { pages?: Uint8Array | undefined } = {}
   const storedLibraries = new Map<string, WasmContinuationProgram>()
-  /** Side modules this run compiled, by build key: kept (`ProgramBuilds.built`) once the run ends. */
-  const compiledSides = new Map<string, WasmContinuationProgram>()
   let prevMemoryRoot: string | null = null
   let prevMemory: PreviousMemory | null = null
   let lazyMemory: ReturnType<typeof lazyMerkleMemory> | undefined
@@ -3914,6 +4011,7 @@ async function runQuantum(
       link = (row as CborValue[])[0] as Uint8Array
       for (const ref of refs as string[]) {
         const side = await readContinuationProgram(cas, ref, readPart)
+        await precompileSideModule(side)
         storedLibraries.set(side.sourceHash, side)
       }
     }
@@ -4044,7 +4142,7 @@ async function runQuantum(
             readFile: wasiHost.readFile,
             cwd: wasiHost.cwd,
             libraryPath: wasiHost.libraryPath,
-            build: side => buildSide(program, side, cas, partition, options.builds, compiledSides),
+            build: side => attempts.sides.take(program, side),
             stored: hash => storedLibraries.get(hash),
           },
         } : {}),
@@ -4135,13 +4233,7 @@ async function runQuantum(
     keepCachedMemoryImage(cas, `${partition}:${parseCasRef(memoryRoot)}:${res.memory.byteLength}`, res.memory.slice())
   }
   const dirtyPages = dirty.length
-  // What it compiled outlives the run: the next dlopen of the same build, here or elsewhere, takes it
-  if (options.builds !== undefined) {
-    for (const [key, side] of compiledSides) {
-      options.builds.built(key, await putWasmContinuationProgram(cas, side, partition), WASM_CONTINUATION_BUILD_FORMAT)
-      unkept.delete(key)
-    }
-  }
+  await attempts.sides.keep()
   // What a resident program touched, for prefetching a later resume: pages filled, then pages written
   let workingSet: QuantumWorkingSet | undefined
   if (resident) {

@@ -959,19 +959,36 @@ async function hasIdentity(program: WasmContinuationProgram): Promise<boolean> {
   return true
 }
 
-/** Side modules compile while the main runs, inside its `dlopen`. */
+/** Side modules compile while the main runs, inside its `dlopen`, unless `precompileSideModule` compiled them before. */
 const compiledSides = new Map<string, WebAssembly.Module>()
+function keepSide(moduleHash: string, module: WebAssembly.Module): WebAssembly.Module {
+  compiledSides.set(moduleHash, module)
+  if (compiledSides.size > 64) compiledSides.delete(compiledSides.keys().next().value!)
+  return module
+}
 const knownTransform = (format: string): boolean => format === WASM_CONTINUATION_TRANSFORM || format === WASM_CONTINUATION_RESIDENT_TRANSFORM
 function compileSide(program: WasmContinuationProgram): WebAssembly.Module {
-  let module = compiledSides.get(program.moduleHash)
-  if (module === undefined) {
-    if (!knownTransform(program.format) || digest(program.bytes) !== program.moduleHash) fail('PROGRAM_IDENTITY')
-    assertWasmCompilable(program.bytes)
-    module = new WebAssembly.Module(program.bytes as Uint8Array<ArrayBuffer>)
-    compiledSides.set(program.moduleHash, module)
-    if (compiledSides.size > 64) compiledSides.delete(compiledSides.keys().next().value!)
+  const known = compiledSides.get(program.moduleHash)
+  if (known !== undefined) return known
+  if (!knownTransform(program.format) || digest(program.bytes) !== program.moduleHash) fail('PROGRAM_IDENTITY')
+  assertWasmCompilable(program.bytes)
+  try { return keepSide(program.moduleHash, new WebAssembly.Module(program.bytes as Uint8Array<ArrayBuffer>)) } catch (error) {
+    // A page's main thread compiles only small modules in a call
+    if (!(error instanceof RangeError)) throw error
+    throw new PendingWasmCompileError(() => precompileSideModule(program), () => { throw error })
   }
-  return module
+}
+
+/**
+ * Compile a side module off the calling thread before a run loads it. One that is not the program its
+ * hash names, or that the engine or its budget refuses, is left for the `dlopen` to refuse.
+ */
+export async function precompileSideModule(program: WasmContinuationProgram): Promise<void> {
+  if (compiledSides.has(program.moduleHash) || !knownTransform(program.format) || await digestAsync(program.bytes) !== program.moduleHash) return
+  try {
+    assertWasmCompilable(program.bytes)
+    keepSide(program.moduleHash, await WebAssembly.compile(program.bytes as Uint8Array<ArrayBuffer>))
+  } catch { /* the `dlopen` reports it */ }
 }
 
 /**

@@ -130,8 +130,8 @@ export const JOB_READ_PROXIES: { readonly [K in 'topicQuery' | 'programBuild' | 
         if ('error' in reply) throw fromWireError(reply.error)
         return typeof reply.value === 'string' ? reply.value : undefined
       },
-      built: async (key: string, programRef: string) => {
-        const reply = await reads.load({ kind: 'programBuild', payload: { key, programRef } })
+      built: async (key: string, programRef: string, format: string) => {
+        const reply = await reads.load({ kind: 'programBuild', payload: { key, programRef, format } })
         if ('error' in reply) throw fromWireError(reply.error)
       },
     },
