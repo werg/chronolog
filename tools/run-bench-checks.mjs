@@ -14,6 +14,7 @@ const floors = {
   'bench/checks/no-finality-wait.check.ts': 1,
   'bench/checks/op-costs.check.ts': 4,
   'bench/checks/page-log.check.ts': 1,
+  'bench/checks/saved-log.check.ts': 1,
   // One test per member count; BENCH_LOAD_SIZES changes how many
   'bench/checks/server-load.check.ts': 1,
 }

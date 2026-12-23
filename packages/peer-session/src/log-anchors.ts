@@ -617,15 +617,6 @@ export class AnchorBook {
   /** Whether a statement held waits for one before it. */
   hasGap(): boolean { return [...this.#chains.values()].some(c => c.waiting.size > 0) }
 
-  /** Every statement held, by its hash (`anchorStatementHash`). */
-  held(): ReadonlyMap<string, AnchorStatement> { return this.#held }
-
-  /** The hashes of statements held that were taken after the first `at` ones, and the `at` to go on from. */
-  heldSince(at: number): { readonly hashes: readonly string[]; readonly at: number } {
-    // A chain started again takes its statements once more (`restartAt`)
-    return { hashes: [...new Set(this.#taken.slice(at))].filter(h => this.#held.has(h)), at: this.#taken.length }
-  }
-
   /**
    * How many statements dated after `afterMs` and at or before `throughMs` a checkpoint at
    * `throughMs` leaves behind (`anchorHeadsAt`; a forked chain is read whole), counted up to `limit`.
