@@ -1,8 +1,8 @@
 import { utf8 } from '@chronolog/canonical'
-import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore, computeCasHash, encodeCasNode, parseCasRef } from '@chronolog/records'
 import { afterEach, describe, expect, it } from 'vitest'
+import { genesisBytes, readGenesis } from './genesis-parts.js'
 import { LogApplicationSession } from './log-application.js'
 import { LogService, LogSession, admitPrincipal, createLog, createLogIdentity, generateEpochKey, groupEpoch } from './log-session.js'
 import { PAGE_OUTBOX_TOPIC, pageConsentProjection } from './log-observations.js'
@@ -124,11 +124,11 @@ describe('verified observations between page logs', () => {
     flipped[flipped.length - 10]! ^= 1
     await expect(verifyPageObservation(replaceNode(packet, factNode.hash, flipped))).rejects.toThrow(/CAS_NODE_HASH_MISMATCH/u)
     const other = target.genesis
-    const otherGenesis = encodeCasNode(encodeKernelCbor(other), [])
-    const swapped = { ...packet, nodes: [...packet.nodes, { hash: computeCasHash(encodeKernelCbor(other), []), bytes: otherGenesis }],
-      certificate: { ...certificate, page: { ...certificate.page, genesisRef: `cas:sha256-${computeCasHash(encodeKernelCbor(other), [])}` } } }
+    const otherBytes = genesisBytes(other), otherHash = computeCasHash(otherBytes, [])
+    const swapped = { ...packet, nodes: [...packet.nodes, { hash: otherHash, bytes: encodeCasNode(otherBytes, []) }],
+      certificate: { ...certificate, page: { ...certificate.page, genesisRef: `cas:sha256-${otherHash}` } } }
     await expect(verifyPageObservation(swapped)).rejects.toThrow('PAGE_OBSERVATION_SOURCE_MISMATCH')
-    expect((decodeKernelCbor(encodeKernelCbor(source.genesis)) as { logId: string }).logId).toBe(source.genesis.logId)
+    expect(readGenesis(genesisBytes(source.genesis))).toEqual(source.genesis)
 
     // A certificate over fewer facts: verified, but behind what the target knows, and its result
     // can't be passed off as the full set's
