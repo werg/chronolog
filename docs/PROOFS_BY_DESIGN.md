@@ -277,6 +277,43 @@ a first visit with nobody else there. For each new key of the page that is one b
 | A newcomer to Home | Opens boxes made for older keys of Home, since newcomers get those keys too |
 | Only some of Home may read the page | Home needs a key group for them. A page for one person outside seals to that person, as today |
 
+### 5.1 The group's secret never gets into a page
+
+Pages run other people's code, each on an origin of its own. The secret part of a group's key opens **every** page that sealed to it. So, as today, only Home or the host's own frame has it, and a page gets the key of that one page:
+
+1. The box is sealed with **what it is for** as its associated data: Home's log, group and key number, the *page's log*, the page's key number and the hash of the page's key. Moved into another page's place it does not open.
+2. The frame does not take the log's id from the page that asks. **It knows the asker by its origin** (the browser says it), and looks the origin up in the list of pages in Home's own state, which only Home's members write. The host is not asked which page belongs where.
+3. It opens only the box that lies in *that* log, checks the hash of the key, and posts the key to exactly that origin.
+4. A page may ask for its own older keys by number. That is all it can choose.
+
+| A bad page of the same Home tries | What happens |
+|---|---|
+| To hand in another page's box | It is not taken from the asker. Copied into its own log, it does not open: the associated data names another log |
+| To say it is another log | Its origin decides |
+| To name another log in its own genesis or settings | Home's list counts, not the page's word |
+| To frame Home or the host's frame and read its memory | Another origin; the browser forbids it |
+
+### 5.2 Which keys stay around Home
+
+Proposal; the ecosystem session has not read it yet.
+
+| Key today | Afterwards | Who does its work |
+|---|---|---|
+| Extra signature on Home's list (`publishHomeDelegation`) | **Goes** | Home's root covers `seats` |
+| `creator` key that signs a roster's view and its rotation | **Goes** | The same |
+| Signer of Home's state | **No key of Home's own.** Home and rosters are closed and signed by the host's key for that log, which every page has already. A paranoid Home: the owner's devices | Automatic |
+| `keyring:home` on each page, and its sealed secret at the host | **Goes** | The page's box for a group of Home |
+| Home's inbox key | **Goes** | The group's public key |
+| Passkey keyrings on single pages (`keyring:account`, `keyring:page`) | **Go**, if every account has a Home. *Open: pages of people who never open theirs* | Passkey opens Home, Home opens the page |
+| `keyring:central` on each page | **Goes, both parts.** It gave keys to new devices of the owner, to invited people and to open joiners | Owner and team: the group's box. A person let in by name: a box for the key group of their account (0.4.0), so each new device of theirs opens it too. Invited by link: the link carries the key, as today |
+| Secret for helping others recover (`guardian`) | **Goes as a stored entry** | Derived from the person's secret (§3.2) |
+| `keyring:recovery` of Home: code, passkey, contacts | **Stays** | |
+| Link keyring (`keyring:invite`) | **Stays**, ends with the link | |
+
+So a person sets up one thing, as today: how they get back into Home. The host then holds no key that opens a private page, unless the owner leaves Home's recovery with the account. Today it holds one for each page by default.
+
+**What is lost with `keyring:central`:** somebody who joins a private page through an open role, with neither link nor invitation by name, waits until a member is there. Hosted assistants that read a page (hosted MCP) need to be let in as a reader of their own, which the page then shows.
+
 ## 6. Namlu
 
 ### 6.1 What a developer writes
