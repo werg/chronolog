@@ -1,5 +1,5 @@
 import { assertWasmCompilable } from './wasm-compile-budget.js'
-import { assertKnownOptions, bytesToHex, concatBytes, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync, setOwn } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, getOwn, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync, setOwn } from '@chronolog/canonical'
 import { isJetOutcome, USAGE_COUNTER_KINDS, type HostCapabilityProfile, type JetRegistry, type MeteringPolicy, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -142,12 +142,13 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
 
       // Builder can be a raw .wasm blob OR a chronolog-pkg/v1 with `wasm.entry`
       try {
-        const pkg = decodePackageNode(builderNode.bytes)
+        const pkg = decodePackageNode(builderNode.bytes, builderNode.links)
         const entryPath = pkg.wasm?.entry ?? pkg.exports['.']
-        if (entryPath === undefined || pkg.files[entryPath] === undefined) {
+        const entryRef = entryPath === undefined ? undefined : getOwn(pkg.files, entryPath)
+        if (entryRef === undefined) {
           throw new Error(`WASI_BUILDER_ENTRY_MISSING:${drv.fn}`)
         }
-        wasmHash = parseCasRef(pkg.files[entryPath])
+        wasmHash = parseCasRef(entryRef)
         if (!compiledCache.has(cacheKeyOf(wasmHash))) {
           wasmBytes = await readBlobDag(cas, wasmHash, partition)
         }
@@ -168,7 +169,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
       if (node === null) throw new Error(`WASI_INPUT_MISSING:${inputName}:${ref}`)
       let loadedTree = false
       try {
-        const tree = decodeTreeNode(node.bytes)
+        const tree = decodeTreeNode(node.bytes, node.links)
         for (const [relPath, fileRef] of Object.entries(tree.entries)) {
           const fBytes = await readBlobDag(cas, parseCasRef(fileRef), partition)
           if (fBytes === null) throw new Error(`WASI_INPUT_FILE_MISSING:${relPath}`)

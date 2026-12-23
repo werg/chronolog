@@ -350,6 +350,38 @@ describe('chronolog:derive', () => {
     sandbox.dispose()
   })
 
+  it('refuses content that is no descriptor in any version, as an error the guest sees', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    for (const content of ['no JSON', '', '{"format":', 'null', '7', '[{"profile":"machine-v1"}]']) {
+      const fn = `cas:sha256-${await env.cas.put(utf8(content), [], 'public')}`
+      const { t, counts } = table(env, sandbox, { mode: 'execute' }, [], [fn])
+      const req = { fn, inputs: {}, context: null }
+      // Asked for again, now that the table knows: the same outcome, for the same fuel
+      const [first, again] = [await sandbox.invoke(call(env, t, { req, swallow: true })), await sandbox.invoke(call(env, t, { req, swallow: true }))]
+      expect(value(first), content).toEqual({ caught: 'DERIVE_DESCRIPTOR_INVALID' })
+      expect(again).toEqual(first)
+      const { t: trusting } = table(env, sandbox, { mode: 'trust', trustedSigners: '*', threshold: 1 }, [], [fn])
+      expect(value(await sandbox.invoke(call(env, trusting, { req, swallow: true })))).toEqual({ caught: 'DERIVE_DESCRIPTOR_INVALID' })
+      expect(counts.runs).toBe(0)
+      // Uncaught, it is the program's own refusal
+      expect(await sandbox.invoke(call(env, t, { req }))).toMatchObject({ ok: false, code: 'reducer:crash', detail: expect.stringContaining('DERIVE_DESCRIPTOR_INVALID') as string })
+    }
+    sandbox.dispose()
+  })
+
+  it('stops at a descriptor a later version may know, whatever the guest catches', async () => {
+    const env = await setup()
+    const sandbox = new QuickJsSandbox()
+    const known = JSON.parse(new TextDecoder().decode((await env.cas.get(env.fn.slice('cas:sha256-'.length), 'public'))!.bytes)) as Record<string, JsonValue>
+    for (const later of [{}, { ...known, profile: 'machine-v9' }, { ...known, aLaterField: true }, { ...known, maxFuel: 'unlimited' }]) {
+      const fn = await put(env, later)
+      const { t } = table(env, sandbox, { mode: 'execute' }, [], [fn])
+      await expect(sandbox.invoke(call(env, t, { req: { fn, inputs: {}, context: null }, swallow: true })), canonicalJson(later)).rejects.toThrow()
+    }
+    sandbox.dispose()
+  })
+
   it('is only granted by the invocation', async () => {
     const env = await setup()
     const sandbox = new QuickJsSandbox()

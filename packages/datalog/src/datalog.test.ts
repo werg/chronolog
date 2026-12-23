@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 
+import { FUEL_AND_NOTIFICATIONS_RULES } from './fuel-notifications.js'
 import {
   DATALOG_DEFAULT_COST_SCHEDULE,
   DatalogParseError,
-  FUEL_AND_NOTIFICATIONS_RULES,
   FuelExhaustedError,
   IngressProfileError,
   STANDARD_AUTHORITY_RULES,

@@ -133,13 +133,65 @@ the signer signs no statement that would pass its window. The next statement aft
 it, so a signer never vetoes its own write. A device's write that reached the signers after its
 window (the device was offline, or its upload was slow) is refused as `late` like any other.
 Unless it was dated at a time the caller asked for (`authorTimeMs`), the device writes it again
-in the open window, as a new fact with the same command id, at most three times. It stays refused
-where it would undo a newer write of the same device: the session tries it on a copy of the state,
-then that device's newer writes to the topic on top, and each must be accepted and change nothing.
-So a late edit of one record returns beside newer edits of others, and never over a newer edit of
-its own. The app's outcome
+in the open window, as a new fact with the same command id, at most three times. The app's outcome
 follows the new fact (`LogSession.revisedWrite`). A write refused for good reads as refused
 (`refusalOf`) and is counted as `session.ownWrite.refused:<code>`.
+
+**Late writes keep their order.** Someone offline for hours writes twice to one list, and only the
+second write is still in time when the device is back. The first alone, written again now, would come
+after the second. So the device reads what the signers said before it sends anything, and tries the
+late write on a copy of the state, then its own newer writes to those topics on top:
+
+- Each is accepted and changes nothing (two notes on one topic): only the late write is written
+  again. The newer ones keep their dates.
+- One would change something (a second entry of a list, a newer edit of the same record): the late
+  write and the newer ones are written again now, in their old order. "Newer" is followed from write
+  to write: one that writes topics `a` and `b` brings the later ones on `b`. What a write assumed of
+  another that moves (`assumes`) names the new one. Nothing limits how many move. With more than 256
+  newer ones the device doesn't try first whether the late one disturbs them: they all move.
+- One would change something and has to keep its place: it is in the log, or its date was asked for.
+  Then the late write stays refused, and `refusals()` names it with what it wrote, so the page can
+  offer to send it again. One in its place that the moved writes leave as it is holds up nothing.
+
+After such a move the person's writes stand behind what others wrote meanwhile, also where one of
+them was still in time under its old date. `tx.opId`, `tx.factId` and `tx.authorTimestampMs` are those
+of the new fact, while `tx.operationId` stays. A program that names a record by `tx.opId` gives it another name
+then, so take record names from the input or from `tx.operationId`. `op.inspect().revisions` lists the
+old fact with the code `late`, or `moved` where it was in time.
+
+**No write counts twice.** A write moves only when no copy of it can count any more: the signers
+refused it, or it never left the device. The store marks a write made offline as unsent
+(`StoredOutboxItem.unsent`) and takes the mark off, durably, before the write goes to a link or the
+service or into an exported history. Anything without the mark may be with somebody. The old facts
+go and the new ones come in one step (`LogSessionStore.moveAuthored`): they are stored apart first, in
+parts of about 1 MiB, then one small record makes them valid, and the next session finishes what is
+left if the page dies in it. Two tabs over one store never both move a write.
+
+**A reader who holds both copies shows one.** The new fact carries the id of the request, its author
+and its commands, so a device that gets it before the signers' statement leaves the old copy out of what it
+shows (`LogSession.#writtenAgain`). This decides nothing: which of them counts is up to the signers, and
+the same on every device. Somebody else's write under the same id takes nothing out.
+
+**The wait.** A newer write that was handed to a link, or sent without an answer, may still count.
+Until its signers decide it, the late write waits, and with it everything newer on those topics: it
+shows on the device, counts in `status.pendingOperations`, and is given to nobody. Other topics are
+not held up.
+
+- The signers refuse it: all go out in their old order.
+- They accept it, or it comes back from the service or a link in time: somebody had it. The late
+  write stays refused, and the others go out at once.
+- Nobody says anything until its window and two statement intervals have passed: the signers are
+  away. All go out as they are, and the late write is refused and named.
+
+Signers state something only when there is something new. So where nobody else writes, the device
+sends the late write itself once the newer ones' windows are over. It is refused already and counts
+nowhere, but a service that signs lists it, seals the authority domain as far as that statement
+reaches, and so decides the newer ones. In two cases the wait still runs to its end in such a log, and
+the late write stays refused and named: the service holds it already, so there is nothing new to
+state, or the device was asleep until the wait was over.
+
+A log where that takes longer than 30 minutes (`LATE_HOLD_MAX_MS`) never waits: the others go out at
+once and the late write is named. With the default settings it takes 12 minutes.
 
 ### Votes and decisions
 
@@ -545,6 +597,8 @@ Server load is at most one statement per domain per `intervalMs`, only while the
 one closing statement, not one signature per fact. A statement that lists new writes also seals the
 windows that have passed. A domain without writes of its own costs a service that signs for it about
 eight statements per `slackMs` while the log's other domains are written to.
+Entries that come after their window cost at most one more statement of the authority domain per
+`intervalMs`, however many there are and however many domains the log has. The other domains get none.
 A host with its own alarm (`autoAnchor: false`) runs `anchor(logId)` after a write and again at
 `await nextAnchorAt(logId)`. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
@@ -829,8 +883,7 @@ Each feature, the clock it read before, and what it needs now. "Fold" means ever
 | Checkpoint claims | `log-service-runtime.ts` | Watermark | Fold-relevant | The final cut `F`. When to publish stays local |
 | Pruning (`HISTORY_PRUNED`) | `log-service-runtime.ts` | Service clock and watermark | Local | Behind a checkpoint at a final cut. The age floor stays local |
 | Exported view cuts, foreign import staleness | `log-service-runtime.ts`, `log-session-foreign.ts` | Notary-signed service time | Fold | Exporter-signed cut at `F` |
-| Notices | `log-session-notices.ts` | Service clock | Local | Unsigned hint |
-| Request freshness, boot proofs, signal nonces | `log-service-runtime.ts`, `log-session-identity.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
+| Request freshness, signal nonces | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its own API) |
 | Ingress rate limit | `log-service-runtime.ts` | Service clock | Local | Unchanged (a service guarding its storage) |
 | Guest limits on facts | `log-guest-quota.ts`, `log-session.ts`, `log-service-runtime.ts` | Service clock (in-memory windows) | Local | Author-time windows in authored order, decided in the fold; refused as `quota` ([guest limits](#guest-limits)) |
 | Guest limits on content uploads | `log-service-runtime.ts` | Service clock | Local | Unchanged, with the window's guest facts counted |

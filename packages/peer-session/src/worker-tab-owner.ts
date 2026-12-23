@@ -5,6 +5,7 @@ import type { ReducerWorkerScope } from './reducer-worker-serve.js'
 import type { LogApplicationSession, LogChange } from './log-application.js'
 import { serveLogApplication, type LogOwnerAccess, type LogOwnerExtensions } from './log-owner.js'
 import { TAB_OWNER_PROTOCOL } from './browser-tab-owner.js'
+import { otherBuild } from './port-protocol.js'
 
 /** The Worker's served session, as the tab owner keeps it. */
 export interface TabWorkerSessionOwner {
@@ -253,7 +254,10 @@ export function serveTabWorkerOwner<C extends object = object>(options: ServeTab
   const onMessage = (event: Event): void => {
     const me = event as MessageEvent
     const data = me.data as Record<string, unknown> | null
-    if (closed || data === null || data.protocol !== protocol) return
+    if (closed || data === null) return
+    const mismatch = otherBuild(data.protocol, protocol)
+    if (mismatch !== null) { fail(data.id, mismatch); return }
+    if (data.protocol !== protocol) return
     void handleControl(data, me.ports ?? [])
   }
   scope.addEventListener('message', onMessage)

@@ -18,7 +18,7 @@ Shared primitives every Chronolog package decodes with the same code: ML-DSA-65 
 
 ## Standard constants and helpers
 
-`standard-constants.ts` holds key and signature sizes and the hex patterns built on them. `std-program-refs.generated.ts` pins the standard programs' CAS refs (regenerate with `pnpm std:generate`). `keyed-map.ts` is the bounded map layout the standard programs share, and `branch-policy.ts` is the TypeScript twin of `chronolog/publications` branch reads.
+`standard-constants.ts` holds key and signature sizes and the hex patterns built on them. `std-program-refs.generated.ts` pins the standard programs' CAS refs (regenerate with `pnpm std:generate`). `branch-policy.ts` is the TypeScript twin of `chronolog/publications` branch reads.
 
 ## JSON values and reducer limits
 

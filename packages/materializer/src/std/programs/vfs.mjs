@@ -169,7 +169,7 @@ function inputData(input) {
   return null;
 }
 
-// The explicit assertion fails closed: every name and token must be well formed.
+// `assertReads` takes only a read set that names what it checks, well formed.
 function validAssertion(reads) {
   if (!reads || typeof reads !== 'object' || Array.isArray(reads)) return false;
   const paths = Object.keys(reads);
@@ -325,7 +325,7 @@ export const vfsComponent = {
       // insertion without QuickJS per-file bytecode overhead (so 1,000-10,000+ file installs
       // commit in 1 fact well within the default 1M fuel budget).
       const path = normalizePath(input.path);
-      if (!path || path === '/') return { ok: false, code: 'vfs:invalid_path' };
+      if (!path) return { ok: false, code: 'vfs:invalid_path' };
       if (typeof input.tree !== 'string' || !TREE_ROOT_REF.test(input.tree)) return { ok: false, code: 'vfs:invalid_ref' };
       const refusal = denied(path);
       if (refusal) return refusal;
@@ -440,7 +440,7 @@ export const vfsComponent = {
         if (policy.max !== undefined && size > policy.max) return { ok: false, code: 'vfs:file_too_large' };
         pageRoot = input.pageRoot;
       } else if (action === 'writeFile' && ref !== undefined && data === null) {
-        // An external `ref`, or paged binary contents via `chronolog:pages`
+        // Contents by reference (`ref`), or in pages (`chronolog:pages`)
         pageRoot = null;
         size = Number.isSafeInteger(input.size) ? input.size : (Number.isSafeInteger(input.bytes) ? input.bytes : 0);
         if (typeof ref === 'string' && TREE_ROOT_REF.test(ref) && (policy.max !== undefined || input.casRef !== undefined)) size = blobSize(ref) ?? size;
@@ -756,7 +756,7 @@ export const vfsComponent = {
         { name: 'writeRange', description: 'Write a sparse byte range (base64, text or bytes) into a Merkle-paged file', input: anyObj },
         { name: 'append', description: 'Atomically append bytes to EOF of a Merkle-paged file', input: anyObj },
         { name: 'truncate', description: 'Truncate or extend a Merkle-paged file', input: anyObj },
-        { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the chronolog-file-list/v1 blob `tree` below path', input: anyObj },
+        { name: 'writeTree', description: 'Write many files by reference: { path, tree } puts each file of the content list `tree` (chronolog-file-list/v1) below path', input: anyObj },
         { name: 'symlink', description: 'Create a symbolic link', input: anyObj },
         { name: 'chmod', description: 'Update POSIX mode bits (metadata only: projected to Git and guests, never enforced)', input: anyObj },
         { name: 'move', description: 'Cycle-checked move/rename of file or directory (overwrite: true replaces a file or empty directory, never a non-empty one)', input: anyObj },

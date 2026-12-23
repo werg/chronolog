@@ -1,29 +1,24 @@
-import { bytesToHex, equalBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, equalBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   decryptEpochPayload,
   encryptEpochPayload,
   epochKeyCommitment,
   generateMlKemKeyPair,
   hkdfSha256,
-  hmacSha256Sync,
   KEY_BOX_SUITE_MLKEM,
   mldsa65PublicKeyFromSeedSync,
   mlkemOpenBase,
   mlkemSealBase,
   signMLDSA65Sync,
-  verifyMLDSA65Sync,
 } from '@chronolog/crypto'
 import {
-  computeFactId,
   decodeKernelCbor,
   decodeSignedFact,
   encodeEnvelopeOuterPayload,
   encodeKernelCbor,
   encodeSignedFact,
-  signOuterNoticeHeader,
   verifySignedFact,
   type EncryptedFactEnvelope,
-  type OuterNoticeHeader,
   type SignedFact,
 } from '@chronolog/kernel'
 
@@ -81,57 +76,6 @@ export function deriveLogPrincipal(
     seed.fill(0)
     signingSeed.fill(0)
     wrapSeed.fill(0)
-  }
-}
-
-export interface BootAuthProof {
-  readonly principal: Uint8Array
-  readonly nonce: string
-  readonly issuedAtMs: number
-  readonly signature: Uint8Array
-}
-
-const BOOT_AUTH_DOMAIN = utf8('chronolog/boot-auth/v3')
-
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length)
-  out.set(a, 0)
-  out.set(b, a.length)
-  return out
-}
-
-export function createBootAuthProof(
-  identity: LogPrincipalIdentity,
-  logId: string,
-  nonce: string,
-  issuedAtMs: number,
-): BootAuthProof {
-  const body = encodeKernelCbor({
-    logId,
-    principal: identity.publicKey,
-    nonce,
-    issuedAtMs,
-  })
-  const signature = signMLDSA65Sync(identity.signingSeed, concatBytes(BOOT_AUTH_DOMAIN, body))
-  return {
-    principal: identity.publicKey,
-    nonce,
-    issuedAtMs,
-    signature,
-  }
-}
-
-export function verifyBootAuthProof(logId: string, proof: BootAuthProof): boolean {
-  try {
-    const body = encodeKernelCbor({
-      logId,
-      principal: proof.principal,
-      nonce: proof.nonce,
-      issuedAtMs: proof.issuedAtMs,
-    })
-    return verifyMLDSA65Sync(proof.principal, concatBytes(BOOT_AUTH_DOMAIN, body), proof.signature)
-  } catch {
-    return false
   }
 }
 
@@ -232,67 +176,6 @@ export function pseudonymHash(publicKey: Uint8Array): string {
   return bytesToHex(sha256Sync(concatBytes(utf8('chronolog/pseudonym/v3:'), publicKey)))
 }
 
-/**
- * The id of the notice subscription a device holds for `group` (`registerSubscription` with
- * `device`): the same on every reopen of that device, different for another device of the signer.
- */
-export function deviceSubscriptionId(subscriberHex: string, logId: string, group: string, device: string): string {
-  return `sub-${bytesToHex(sha256Sync(utf8(`device-subscription:${subscriberHex}:${logId}:${group}:${device}`))).slice(0, 32)}`
-}
-
-export function deriveNotifyKey(epochKey: Uint8Array, group: string, epoch: number): Uint8Array {
-  return hmacSha256Sync(epochKey, utf8(`chronolog/notify-key/v1:${group}:${epoch}`))
-}
-
-export function computeOpaqueNoticeTag(notifyKey: Uint8Array, selector: string): string {
-  return bytesToHex(hmacSha256Sync(notifyKey, utf8(selector)))
-}
-
-export interface NotificationViewSpec {
-  readonly viewHash: string
-  readonly version: string
-  extractSelectors(fact: SignedFact): readonly string[]
-}
-
-export function createNotificationView(
-  version: string,
-  extractSelectors: (fact: SignedFact) => readonly string[],
-): NotificationViewSpec {
-  const viewHash = bytesToHex(sha256Sync(utf8(`chronolog/notify-view/v1:${version}`)))
-  return { viewHash, version, extractSelectors }
-}
-
-export function buildSignedOuterNoticeHeader(params: {
-  readonly fact: SignedFact
-  readonly group: string
-  readonly epoch: number
-  readonly epochKey: Uint8Array
-  readonly view: NotificationViewSpec
-  readonly signer: LogPrincipalIdentity
-  readonly overrideTags?: readonly string[]
-}): OuterNoticeHeader {
-  const factHash = computeFactId(params.fact)
-  const tags = params.overrideTags
-    ? [...params.overrideTags]
-    : (() => {
-        const notifyKey = deriveNotifyKey(params.epochKey, params.group, params.epoch)
-        const selectors = params.view.extractSelectors(params.fact)
-        return [...new Set(selectors.map(s => computeOpaqueNoticeTag(notifyKey, s)))].sort()
-      })()
-  return signOuterNoticeHeader(
-    {
-      v: 1,
-      factHash,
-      group: params.group,
-      epoch: params.epoch,
-      viewHash: params.view.viewHash,
-      tags,
-      signer: params.signer.publicKey,
-    },
-    params.signer.signingSeed,
-  )
-}
-
 export async function encryptFactForGroup(params: {
   readonly fact: SignedFact
   /** The author's signing seed, for the outer signature of a named-author envelope. */
@@ -307,7 +190,6 @@ export async function encryptFactForGroup(params: {
   /** The sender's pseudonym seed for this epoch; signs a hidden-author envelope. */
   readonly pseudonymSeed?: Uint8Array
   readonly paddingBucketBytes?: number
-  readonly outerNoticeHeader?: OuterNoticeHeader
 }): Promise<EncryptedFactEnvelope> {
   const plaintext = encodeSignedFact(params.fact)
   const aad = encodeKernelCbor({
@@ -337,7 +219,6 @@ export async function encryptFactForGroup(params: {
     author: hide ? null : params.fact.author,
     authorTime: hide ? null : params.fact.authorTime,
     ciphertext: packedCiphertext,
-    ...(!hide && params.outerNoticeHeader !== undefined ? { outerNoticeHeader: params.outerNoticeHeader } : {}),
     // What the sealed fact declares, in clear: the service holds it before it settles the envelope
     ...(params.fact.content !== undefined ? { content: params.fact.content } : {}),
   }
@@ -400,14 +281,6 @@ export async function decryptFactFromGroup(
   // The service checked the envelope's declarations: the fold reads the fact's, so they are one list
   if (!equalBytes(encodeKernelCbor(fact.content ?? null), encodeKernelCbor(envelope.content ?? null))) {
     throw new Error('DECRYPTED_FACT_CONTENT_MISMATCH')
-  }
-  if (envelope.outerNoticeHeader !== undefined) {
-    if (envelope.outerNoticeHeader.group !== envelope.label) {
-      throw new Error('DECRYPTED_FACT_NOTICE_GROUP_MISMATCH')
-    }
-    if (envelope.outerNoticeHeader.factHash !== computeFactId(fact)) {
-      throw new Error('DECRYPTED_FACT_NOTICE_HASH_MISMATCH')
-    }
   }
   return fact
 }

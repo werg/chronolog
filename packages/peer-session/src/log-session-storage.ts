@@ -1,3 +1,4 @@
+import { protocolMismatch } from '@chronolog/protocol'
 import type { AuthorityRegisters } from './datalog-authority.js'
 import type { RegisterRowOrder } from './authority-index.js'
 import { decodeLogValue, encodeLogValue } from './log-wire.js'
@@ -31,10 +32,6 @@ export const LogStoreKeys = {
     `log/${logId}/lbr/${recipientHex}/${seg(group)}/${pad(epoch)}`,
   view: (logId: string, viewName: string, cutTimeMs: number) => `log/${logId}/xv/${seg(viewName)}/${pad(cutTimeMs)}`,
   latestView: (logId: string, viewName: string) => `log/${logId}/xvl/${seg(viewName)}`,
-  subscriptions: (logId: string) => `log/${logId}/sub/`,
-  subscription: (logId: string, subscriptionId: string) => `log/${logId}/sub/${seg(subscriptionId)}`,
-  notices: (subscriberHex: string, logId: string) => `notice/${subscriberHex}/${logId}/`,
-  notice: (subscriberHex: string, logId: string, seq: number) => `notice/${subscriberHex}/${logId}/${pad(seq)}`,
   nonce: (key: string) => `nonce/${seg(key)}`,
   nonceExpiry: (staleAt: number, key: string) => `nonce-expiry/${pad(staleAt)}/${seg(key)}`,
   /** A public content node a log holds (`ContentMark`): served to anyone who reads the log. By node first, so the logs holding one stand together. */
@@ -68,7 +65,19 @@ export const ContentState = { NONE: 0, NODE: 1, WHOLE: 2, LEAF: 3 } as const
  */
 export type ContentMark = readonly [state: number, uses: number, kept: 0 | 1]
 
-export interface StoredRestore { readonly genesis: DomainLogGenesis }
+/** What stands first of a log in a store: the number of the build that wrote it (`CHRONOLOG_PROTOCOL`), beside its genesis. */
+export interface StoredGenesis {
+  readonly protocol: number
+  readonly genesis: DomainLogGenesis
+}
+
+/** The record as read, or null when there is none. One of another build throws `PROTOCOL_MISMATCH`: such a log is neither read nor taken for a missing one. */
+export function ofThisBuild<T extends { readonly protocol: number }>(record: T | null): T | null {
+  const protocol: unknown = record?.protocol
+  const mismatch = record === null ? null : protocolMismatch(typeof protocol === 'number' ? String(protocol) : null)
+  if (mismatch !== null) throw mismatch
+  return record
+}
 
 export const encodeRecord = encodeLogValue
 
@@ -91,7 +100,6 @@ export interface StoredRegisters {
   readonly order: RegisterRowOrder
 }
 
-export interface StoredLogMeta {
-  readonly genesis: DomainLogGenesis
+export interface StoredLogMeta extends StoredGenesis {
   readonly deleted: boolean
 }

@@ -13,6 +13,7 @@ import {
   utf8,
 } from '@chronolog/canonical'
 import type { CborMapKey, CborValue } from '@chronolog/canonical'
+import { CasContentInvalidError } from '@chronolog/records'
 
 export const PROLLY_NODE_FORMAT = 'chronolog-prolly-node/v1' as const
 
@@ -131,19 +132,25 @@ const decodedNodeCaches = new WeakMap<object, Map<string, DecodedProllyNode>>()
 /**
  * Decode an immutable Prolly CAS node with a bounded per-store cache keyed by CAS hash.
  * Callers MUST still fetch through `store.get(hash, partition)` first so partition checks
- * and missing-node errors are preserved identically.
+ * and missing-node errors are preserved identically. A node that is none, or names one its `links`
+ * leave out (which would not arrive with it), is a `CasContentInvalidError`.
  */
 export function decodeProllyNodeCached(
   storeKey: object,
   casHash: string,
-  bytes: Uint8Array,
+  node: { readonly bytes: Uint8Array; readonly links: readonly string[] },
 ): DecodedProllyNode {
   let cache = decodedNodeCaches.get(storeKey)
   if (cache !== undefined) {
     const hit = cache.get(casHash)
     if (hit !== undefined) return hit
   }
-  const decoded = decodeProllyNode(bytes)
+  let decoded: DecodedProllyNode
+  try { decoded = decodeProllyNode(node.bytes) } catch (error) {
+    throw new CasContentInvalidError(error instanceof Error ? error.message : 'PROLLY_NODE_INVALID', { cause: error })
+  }
+  const links = new Set(node.links)
+  if (!namedNodes(decoded).every(hash => links.has(hash))) throw new CasContentInvalidError('PROLLY_LINKS_INVALID')
   if (cache === undefined) {
     cache = new Map()
     decodedNodeCaches.set(storeKey, cache)
@@ -153,6 +160,12 @@ export function decodeProllyNodeCached(
   }
   cache.set(casHash, decoded)
   return decoded
+}
+
+function namedNodes(node: DecodedProllyNode): readonly string[] {
+  if (node.kind === 'leaf') return node.entries.map(entry => entry.valueHash)
+  if (node.kind === 'branch') return node.children.map(child => child.casHash)
+  return node.count === 0 ? [] : [node.nodeCasHash]
 }
 
 /** Canonical Merkle root hash of an empty prolly tree. */

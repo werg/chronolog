@@ -95,9 +95,9 @@ describe('what a refused one-shot run read', () => {
     expect(await d.table(fn, [await d.claim(refused.known.output, refused.known.reads)])(other)).toMatchObject({ outcome: code, ran: false })
   })
 
-  it('a reducer is told what a refused run read, as of any other', async () => {
+  it('a reducer is told what a refused run read', async () => {
     const d = await device()
-    const fn = await d.describeProgram(CRASH_IF_MISSING)
-    expect((await d.table(fn)(await d.drive({}))).described).toEqual({ entries: { '/ok': null }, pure: false })
+    const { described } = await d.table(await d.describeProgram(CRASH_IF_MISSING))(await d.drive({}))
+    expect(described).toEqual({ entries: { '/ok': null }, pure: false })
   })
 })

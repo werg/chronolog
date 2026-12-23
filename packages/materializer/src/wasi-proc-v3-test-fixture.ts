@@ -17,6 +17,9 @@ export function wat(text: string): Uint8Array {
   return bytes
 }
 
+/** The links of a node that names what `text` does, in order. */
+export const linksIn = (text: string): string[] => [...new Set([...text.matchAll(/cas:sha256-([0-9a-f]{64})/gu)].map(match => match[1]!))].sort()
+
 export async function device() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)

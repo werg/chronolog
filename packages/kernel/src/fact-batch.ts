@@ -1,5 +1,5 @@
 /**
- * Batch-signed facts (docs/PQC_AT_SCALE.md, item 6): one ML-DSA-65 signature over the Merkle root of
+ * Batch-signed facts (docs/PQC_AT_SCALE.md): one ML-DSA-65 signature over the Merkle root of
  * an author's batch of facts, in place of one per fact. Each fact keeps its whole signed payload and
  * carries, in its `signature` field, a batch proof: the batch size, its index, its inclusion path
  * and the root's signature. It verifies alone and is re-shared alone; the root's signature is the

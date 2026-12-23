@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest'
 import { decodeRecord, encodeRecord, verifyRecord } from '@chronolog/authority'
-import { ApplicationContent, CONTENT_CHUNK_BYTES, CONTENT_CHUNK_HEADER_BYTES, CONTENT_CHUNK_OVERHEAD_BYTES, MAX_CONTENT_CHUNKS, assertContentManifest } from './content.js'
+import { ApplicationContent, ContentBrokenError, CONTENT_CHUNK_BYTES, CONTENT_CHUNK_HEADER_BYTES, CONTENT_CHUNK_OVERHEAD_BYTES, MAX_CONTENT_CHUNKS, assertContentManifest } from './content.js'
 import { contentFixture, deferred, payload } from './content-test-fixture.js'
 
 const cleanup: Array<() => Promise<unknown>> = []
@@ -112,6 +112,25 @@ describe('encrypted resumable content', () => {
     await expect(c!.verifyRetention(reference, { ...receipt, signature: '00'.repeat(3309) })).rejects.toThrow('AUTHORITY_SIGNATURE_INVALID')
     expect(() => assertContentManifest({ ...manifest, chunks: new Array(MAX_CONTENT_CHUNKS + 1).fill(manifest.chunks[0]) })).toThrow('CONTENT_MANIFEST_INVALID')
     await expect(c!.get({ ...reference, applicationId: 'cd'.repeat(32) }, { maxBytes: 9 })).rejects.toThrow('CONTENT_SCOPE_INVALID')
+  })
+
+  it('tells content that contradicts itself from content that is not here, or not readable yet', async () => {
+    const f = await contentFixture(); cleanup.push(f.close)
+    const [a, b] = f.contents, reference = await a!.put(payload(9))
+    expect(await b!.get(reference, { maxBytes: 9 })).toBeNull()
+    const detach = b!.attachSource('offline', { manifest: async () => { throw new TypeError('fetch failed') }, chunk: async () => null })
+    await expect(b!.get(reference, { maxBytes: 9 })).rejects.not.toBeInstanceOf(ContentBrokenError)
+    detach()
+    await expect(a!.get({ ...reference, bytes: 8 }, { maxBytes: 9 })).rejects.toBeInstanceOf(ContentBrokenError)
+    await expect(a!.get({ ...reference, id: 'none' }, { maxBytes: 9 })).rejects.toBeInstanceOf(ContentBrokenError)
+    // Another key than the one it is sealed with: its own fault, unless the log names that key
+    const right = f.epochKey.slice()
+    f.epochKey.set(right.map(byte => byte ^ 1))
+    await expect(a!.get(reference, { maxBytes: 9 })).rejects.not.toBeInstanceOf(ContentBrokenError)
+    f.authorities[0]!.isEpochKey = () => true
+    await expect(a!.get(reference, { maxBytes: 9 })).rejects.toBeInstanceOf(ContentBrokenError)
+    f.epochKey.set(right)
+    expect(await a!.get(reference, { maxBytes: 9 })).toEqual(payload(9))
   })
 
   it('fences stale upload handles durably on stores without delete and handles zero-byte objects', async () => {

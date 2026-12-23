@@ -3,10 +3,12 @@
 // write that asked for it. Each case runs in every way a program can run.
 import binaryen from 'binaryen'
 import { expect, it } from 'vitest'
+import { pushAll } from './push-all.js'
+import { linksIn } from './wasi-proc-v3-test-fixture.js'
 import { MissingDependencyError } from './sandbox-errors.js'
 import { encodeU32 } from './wasm-instrumentation.js'
-import { encodeCanonicalCbor } from '@chronolog/canonical'
-import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag, putTreeDag } from '@chronolog/records'
+import { encodeCanonicalCbor, joinBytes } from '@chronolog/canonical'
+import { casRef, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, putPackageDag, putTreeDag, readBlobDag } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE } from './wasi-proc-v3.js'
@@ -60,7 +62,7 @@ const POSIX_SPAWN = wat(`(module (import "wasi_ext" "posix_spawn" (func $spawn (
   (memory (export "memory") 1 64) (data (i32.const 64) "/pkg/p") (data (i32.const 96) "p\\00")
   (func (export "_start") (if (call $spawn (i32.const 64) (i32.const 6) (i32.const 96) (i32.const 2) (i32.const 0) (i32.const 0) (i32.const 1024)) (then (unreachable)))))`)
 
-interface Outcome { readonly rejected?: string; readonly exitCode?: number; readonly stdout?: string; readonly stderr?: string; readonly stdoutRef?: string; readonly stderrRef?: string }
+interface Outcome { readonly rejected?: string; readonly exitCode?: number; readonly stdout?: string; readonly stderr?: string; readonly stdoutRef?: string; readonly stdoutDeltaRef?: string; readonly stderrRef?: string }
 
 async function execute(root: Uint8Array, way: { readonly exceptions?: boolean; readonly resident?: boolean } = {}, child: Uint8Array = root) {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
@@ -110,6 +112,11 @@ it('records output that is no UTF-8 text as a blob, each stream for itself, and 
   expect(output).not.toHaveProperty('stdoutRef')
 })
 
+/** A program that writes `count` letters to its output, one at a time. */
+const small = (count: number): Uint8Array => run(`(local $i i32) (i32.store (i32.const 0) (i32.const 64)) (i32.store (i32.const 4) (i32.const 1))
+  (loop $next (drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))
+    (br_if $next (i32.lt_u (local.tee $i (i32.add (local.get $i) (i32.const 1))) (i32.const ${count}))))`, '(data (i32.const 64) "a")')
+
 /** A program that writes `length` bytes of `bytes` to `fd`, one at a time. */
 const dribble = (bytes: string, length: number, fd: number): Uint8Array => wat(`(module ${WRITE} (memory (export "memory") 1 64) (data (i32.const 64) "${bytes}")
   (func (export "_start") (local $i i32) (i32.store (i32.const 4) (i32.const 1))
@@ -129,8 +136,8 @@ it('shows what a resident process writes that is no text as a terminal does, the
       (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', ...quantum } } })).output as unknown as Step
     const [stdout, stderr] = fd === 1 ? [shown, ''] : ['', shown]
     expect(await step({})).toMatchObject({ status: 'exited', stdout, stdoutDelta: stdout, stderr })
-    const steps = [await step({ quantumFuel: 20 })]
-    for (let last = steps[0]!; last.status === 'suspended'; last = steps.at(-1)!) steps.push(await step({ quantumFuel: 20, checkpointRoot: last.checkpointRoot! }))
+    const steps = [await step({ quantumFuel: 50 })]
+    for (let last = steps[0]!; last.status === 'suspended'; last = steps.at(-1)!) steps.push(await step({ quantumFuel: 50, checkpointRoot: last.checkpointRoot! }))
     expect(steps.at(-1)).toMatchObject({ status: 'exited', stdout, stderr })
     // What each step added makes the whole. A process stopped inside the character shows one U+FFFD for it.
     expect(steps.map(s => s.stdoutDelta).join('')).toBe(stdout)
@@ -172,7 +179,7 @@ const file = async (cas: ContentAddressedStore, bytes: Uint8Array) => casRef((aw
 const manifest = async (cas: ContentAddressedStore, files: Readonly<Record<string, string>>, entry?: string) => casRef(await cas.put(encodeCanonicalCbor(new Map<string, unknown>([
   ['format', 'chronolog-pkg/v1'], ['name', 'p'], ['version', '1'], ['runtime', 'wasi-proc-v3'], ['files', new Map(Object.entries(files))], ['exports', new Map()], ['dependencies', new Map()], ['builtins', []],
   ...(entry === undefined ? [] : [['wasm', new Map([['entry', entry], ['abi', 'wasi-proc-v3']])] as const]),
-]) as Parameters<typeof encodeCanonicalCbor>[0]), [], 'public'))
+]) as Parameters<typeof encodeCanonicalCbor>[0]), linksIn(Object.values(files).join()), 'public'))
 
 /** `ref`, which `cas` holds as far as it does, run as the program and as a child in each way. */
 async function reference(cas: ContentAddressedStore, ref: string) {
@@ -227,4 +234,23 @@ it('a program of which a part is not here yet has no outcome, and runs once it i
     expect(await ways.root()).toMatchObject(root)
     expect(await ways.posixSpawn()).toMatchObject(child)
   }
+})
+
+it('keeps output written in any number of pieces', async () => {
+  const count = 300_000
+  for (const resident of [false, true]) {
+    const { output, cas } = await execute(small(count), { resident })
+    expect(output).toMatchObject({ exitCode: 0 })
+    // A long output is a blob: all of it, or, of a resident process, what this step added
+    const ref = output.stdoutRef ?? output.stdoutDeltaRef
+    const text = ref === undefined ? output.stdout! : Buffer.from((await readBlobDag(cas, parseCasRef(ref), 'public'))!).toString()
+    expect([text.length, /^a+$/u.test(text)]).toEqual([count, true])
+  }
+})
+
+it('joins and appends lists of any length', () => {
+  const from: number[] = [], many = Array.from({ length: 300_000 }, (_, i) => i)
+  pushAll(from, many)
+  expect(from).toEqual(many)
+  expect(joinBytes(many.map(i => Uint8Array.of(i & 0xff)))).toHaveLength(300_000)
 })

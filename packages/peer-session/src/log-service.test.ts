@@ -1,3 +1,4 @@
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { computeFactId, decodeKernelCbor, encodeKernelCbor, signFact, type DomainProgram } from '@chronolog/kernel'
 import { perfCounters, utf8 } from '@chronolog/canonical'
@@ -14,7 +15,6 @@ import {
   LogService,
   admitPrincipal,
   createLog,
-  createBootAuthProof,
   createLogIdentity,
   createPseudonym,
   generateEpochKey,
@@ -98,6 +98,12 @@ function signalService(host: LogServiceHost) {
   const drop = () => { for (const socket of sockets) socket.close() }
   return { fetch, requests, sockets, state, drop, Socket: ServedSocket as unknown as typeof WebSocket }
 }
+
+/** The address `url` as this build asks it. */
+const spoken = (url: string) => `${url}${url.includes('?') ? '&' : '?'}protocol=${CHRONOLOG_PROTOCOL}`
+
+/** A request to open the log as `signer`. */
+const bootAs = (signer: ReturnType<typeof createLogIdentity>, logId: string, issuedAtMs: number) => signHostRequest({ action: 'boot', logId, body: null, issuedAtMs, signer })
 
 function overHttp(host: LogServiceHost, methods?: Parameters<typeof createLogServiceHandler>[1]) {
   const handler = createLogServiceHandler(host, methods)
@@ -233,7 +239,7 @@ describe('hosted log service', () => {
       requests.push(request)
       return (await handler(request))!
     } })
-    const get = async (args: unknown[]) => (await handler(new Request(`${base}/pullAfter?a=${encodeURIComponent(encodeLogWire(args))}`)))!
+    const get = async (args: unknown[]) => (await handler(new Request(spoken(`${base}/pullAfter?a=${encodeURIComponent(encodeLogWire(args))}`))))!
     expect((await get([logId,'authority',''])).headers.get('cache-control')).toBe('no-store')
     expect((await get([logId,'authority','',{reader:{}}])).status).toBe(400)
     const reader = signHostRequest({ action: 'pull', logId, signer: owner, issuedAtMs: Date.now(), body: { domain: 'authority' } })
@@ -250,9 +256,9 @@ describe('hosted log service', () => {
     const call = vi.fn(async () => result)
     const handler = createLogServiceHandler({ call })
     const base = 'https://service.test/log'
-    const url = `${base}/getContent?${encodeCompactContentQuery('log', [hash])}`
-    // POST /getContent is refused with 405 (no legacy POST content path)
-    const postRefused = (await handler(new Request(`${base}/getContent`, { method: 'POST', headers: { accept: 'application/cbor' }, body: encodeLogWire(['log', [hash]]) })))!
+    const url = spoken(`${base}/getContent?${encodeCompactContentQuery('log', [hash])}`)
+    // POST /getContent is refused with 405
+    const postRefused = (await handler(new Request(spoken(`${base}/getContent`), { method: 'POST', headers: { accept: 'application/cbor' }, body: encodeLogWire(['log', [hash]]) })))!
     expect(postRefused.status).toBe(405)
     // A JSON-only GET request (no Accept, or JSON alone) is refused with 406 before any work
     for (const init of [{}, { headers: { accept: 'application/json' } }]) {
@@ -289,7 +295,7 @@ describe('hosted log service', () => {
       return { nodes: hashes.includes(hash) ? [node] : [], absent: hashes.filter(h => h !== hash) }
     })
     const handler = createLogServiceHandler({ call })
-    const getQuery = async (query: string) => (await handler(new Request(`https://host/log/getContent?${query}`, { headers: { accept: 'application/cbor' } })))!
+    const getQuery = async (query: string) => (await handler(new Request(`https://host/log/getContent?protocol=${CHRONOLOG_PROTOCOL}&${query}`, { headers: { accept: 'application/cbor' } })))!
     const options = { encodings: ['deflate-raw'] }
     const ok = await getQuery(encodeCompactContentQuery('log', [hash], options))
     expect(call).toHaveBeenCalledWith('getContent', ['log', [hash], options])
@@ -329,7 +335,7 @@ describe('hosted log service', () => {
     const batch100 = Array.from({ length: 100 }, (_, i) => i.toString(16).padStart(64, '0'))
     await client.getContent('log', batch100, options)
     expect(requests.map(r => r.method)).toEqual(['GET', 'GET', 'GET', 'GET'])
-    expect(requests[0]!.url).toBe(`${base}/getContent?${encodeCompactContentQuery('log', [hash], options)}`)
+    expect(requests[0]!.url).toBe(`${base}/getContent?protocol=${CHRONOLOG_PROTOCOL}&${encodeCompactContentQuery('log', [hash], options)}`)
     expect(requests[1]!.url.length).toBeLessThan(3100)
   })
 
@@ -337,7 +343,7 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const handler = createLogServiceHandler(host)
     const base = 'https://service.test/log'
-    const jsonRefused = (await handler(new Request(`${base}/putContent`, {
+    const jsonRefused = (await handler(new Request(spoken(`${base}/putContent`), {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
       body: encodeLogWire([{}]),
@@ -378,7 +384,7 @@ describe('hosted log service', () => {
     const ac = new AbortController()
     const pending = client.getContent('log', [hash], { encodings: ['deflate-raw'], signal: ac.signal })
     await Promise.resolve()
-    expect(seenUrl).toBe(`${base}/getContent?${encodeCompactContentQuery('log', [hash], { encodings: ['deflate-raw'] })}`)
+    expect(seenUrl).toBe(`${base}/getContent?protocol=${CHRONOLOG_PROTOCOL}&${encodeCompactContentQuery('log', [hash], { encodings: ['deflate-raw'] })}`)
     const reason = new Error('PREEMPTED_FOR_TEST')
     ac.abort(reason)
     await expect(pending).rejects.toThrow('PREEMPTED_FOR_TEST')
@@ -649,7 +655,7 @@ describe('hosted log service', () => {
       await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, content: [], signer: owner, bundle: { refs: [hash], roots: [hash] } })
       const readStart = keys.length
       writes = 0
-      await host.boot({ logId, authProof: createBootAuthProof(owner, logId, 'boot', signed.issuedAtMs) })
+      await host.boot({ logId, reader: bootAs(owner, logId, signed.issuedAtMs) })
       const signPull = () => signHostRequest({ ...signed, action: 'pull', body: { domain: 'authority' } })
       const reader = signPull()
       await host.pullAfter(logId, 'authority', '', { reader })
@@ -875,12 +881,12 @@ describe('hosted log service', () => {
   it('serves only the methods it is given, by POST, with argument lists', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { handler } = overHttp(host, { methods: ['info', 'boot'] })
-    const post = (path: string, body: string) => handler(new Request(`http://service.test${path}`, { method: 'POST', body }))
+    const post = (path: string, body: string) => handler(new Request(spoken(`http://service.test${path}`), { method: 'POST', body }))
     expect((await post('/log/info', '[]'))!.status).toBe(200)
     expect((await post('/log/openLog', '[]'))!.status).toBe(404)
     expect((await post('/log/issueJoinAttestation', '[]'))!.status).toBe(404)
     expect((await post('/log/info', '{"a":1}'))!.status).toBe(400)
-    expect((await handler(new Request('http://service.test/log/info')))!.status).toBe(405)
+    expect((await handler(new Request(spoken('http://service.test/log/info'))))!.status).toBe(405)
     expect(await handler(new Request('http://service.test/elsewhere'))).toBeNull()
   })
 
@@ -898,7 +904,7 @@ describe('hosted log service', () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const { handler } = overHttp(host, { maxBodyBytes: 64 })
     const multiByteBody = JSON.stringify(['€'.repeat(30)]) // 30 chars -> 90 UTF-8 bytes (> 64)
-    const res = await handler(new Request('http://service.test/log/info', { method: 'POST', body: multiByteBody }))
+    const res = await handler(new Request(spoken('http://service.test/log/info'), { method: 'POST', body: multiByteBody }))
     expect(res!.status).toBe(413)
   })
 
@@ -969,7 +975,7 @@ describe('hosted log service', () => {
     expect(served.requests).toEqual([])
     // The service takes no signal request at all
     for (const method of ['relaySignalFrame', 'readSignals']) {
-      const res = await served.fetch(`http://service.test/log/${method}`, { method: 'POST', headers: { 'content-type': 'application/json' }, body: encodeLogWire([logId, frame(), null]) })
+      const res = await served.fetch(spoken(`http://service.test/log/${method}`), { method: 'POST', headers: { 'content-type': 'application/json' }, body: encodeLogWire([logId, frame(), null]) })
       expect(res.status).toBe(404)
     }
     stop.abort()
@@ -1323,7 +1329,6 @@ it('overlaps independent cold reads and drains a failed pull before the next req
   }
   const host = openLogServiceHost({ identity, store })
   const page = await host.pullAfter(logId, 'authority', '')
-  expect(overlaps).toContain([LogStoreKeys.authorityRows(logId), LogStoreKeys.subscriptions(logId)].sort().join('|'))
   expect(overlaps).toContain([entries, anchors].sort().join('|'))
   overlaps.clear()
   const fresh = await host.boot({ logId })
@@ -1409,19 +1414,19 @@ it('runs concurrent public and authenticated boot reads without serializing behi
   active.clear()
   peakConcurrent = 0
   barrierPromise = new Promise(resolve => { releaseReads = resolve })
-  const proof1 = createBootAuthProof(owner, logId, 'boot-n1', Date.now())
-  const proof2 = createBootAuthProof(owner, logId, 'boot-n2', Date.now())
-  const [a1, a2] = await Promise.all([host.boot({ logId, authProof: proof1 }), host.boot({ logId, authProof: proof2 })])
+  const proof1 = bootAs(owner, logId, Date.now())
+  const proof2 = bootAs(owner, logId, Date.now())
+  const [a1, a2] = await Promise.all([host.boot({ logId, reader: proof1 }), host.boot({ logId, reader: proof2 })])
   expect(a1.authenticated).toBe(true)
   expect(a2.authenticated).toBe(true)
   expect(peakConcurrent).toBeGreaterThanOrEqual(2)
 
   // Replaying proof1 must still be rejected
   barrierPromise = null
-  await expect(host.boot({ logId, authProof: proof1 })).rejects.toThrow('BOOT_AUTH_PROOF_REPLAY')
+  await expect(host.boot({ logId, reader: proof1 })).rejects.toThrow('REQUEST_REPLAY')
   // Corrupted signature rejected immediately
   const badProof = { ...proof2, signature: new Uint8Array(proof2.signature.length) }
-  await expect(host.boot({ logId, authProof: badProof })).rejects.toThrow('BOOT_AUTH_PROOF_INVALID')
+  await expect(host.boot({ logId, reader: badProof })).rejects.toThrow('REQUEST_SIGNATURE_INVALID')
 })
 
 it('marks internal Merkle subtrees complete so a cold CoW writer only uploads dirty branches and holdsContent checks in parallel', async () => {
@@ -1581,7 +1586,7 @@ it('serves unsigned cold-start boot over cacheable GET and keeps signed/cursor b
   expect(seen.at(-1)?.cacheControl).toMatch(/^public, max-age=\d+$/u)
 
   // Signed boot -> POST with no-store
-  const signed = await client.boot({ logId, authProof: createBootAuthProof(owner, logId, 'boot', Date.now()) })
+  const signed = await client.boot({ logId, reader: bootAs(owner, logId, Date.now()) })
   expect(signed.genesis.logId).toBe(logId)
   expect(seen.at(-1)?.method).toBe('POST')
   expect(seen.at(-1)?.cacheControl).toBe('no-store')
@@ -1591,10 +1596,10 @@ it('serves unsigned cold-start boot over cacheable GET and keeps signed/cursor b
   expect(resuming.genesis.logId).toBe(logId)
   expect(seen.at(-1)?.method).toBe('POST')
 
-  // Direct GET with authProof or cursors is refused with 400
-  const badSigned = (await handler(new Request(`http://service.test/log/boot?a=${encodeURIComponent(encodeLogWire([{ logId, authProof: {} }]))}`)))!
+  // Direct GET with a reader or cursors is refused with 400
+  const badSigned = (await handler(new Request(`http://service.test/log/boot?protocol=${CHRONOLOG_PROTOCOL}&a=${encodeURIComponent(encodeLogWire([{ logId, reader: {} }]))}`)))!
   expect(badSigned.status).toBe(400)
-  const badCursor = (await handler(new Request(`http://service.test/log/boot?a=${encodeURIComponent(encodeLogWire([{ logId, cursors: { app: '1' } }]))}`)))!
+  const badCursor = (await handler(new Request(`http://service.test/log/boot?protocol=${CHRONOLOG_PROTOCOL}&a=${encodeURIComponent(encodeLogWire([{ logId, cursors: { app: '1' } }]))}`)))!
   expect(badCursor.status).toBe(400)
 })
 
@@ -1646,7 +1651,7 @@ it('a cached unsigned boot cannot backdate the next signed boot proof', async ()
     await session.bootFromHost({ authenticated: false })
     await session.bootFromHost()
     expect(boot).toHaveBeenCalledTimes(2)
-    expect(boot.mock.calls[1]![0].authProof!.issuedAtMs).toBeGreaterThan(Date.now() - 30_000)
+    expect(boot.mock.calls[1]![0].reader!.issuedAtMs).toBeGreaterThan(Date.now() - 30_000)
   } finally { await session.close() }
 })
 

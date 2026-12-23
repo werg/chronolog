@@ -1,9 +1,9 @@
 import { describe, expect, it } from 'vitest'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 
+import { FUEL_AND_NOTIFICATIONS_RULES } from './fuel-notifications.js'
 import {
   AuthoritySnapshotStore,
-  FUEL_AND_NOTIFICATIONS_RULES,
   FuelExhaustedError,
   analyzeProgram,
   commitAuthorityToProlly,

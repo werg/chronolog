@@ -216,11 +216,9 @@ FIPS validation or a guarantee about external infrastructure.
 
 ## Sequence proofs
 
-The backend verifies original
-ML-DSA-65 operation sequences with reusable private authentication or disclosed
-external-mu authentication, then computes bounded attributes or closed-profile records
-snapshot commitments. See [sequence proofs](SEQUENCE_PROOFS.md)
-and the [current qualification status](../proofs/sequence/README.md).
+The backend verifies a page's original ML-DSA-65 signed facts, with their signatures private or
+disclosed, then computes bounded attributes or snapshot commitments of a records topic. See
+[page observations](PAGE_OBSERVATIONS.md#proof-evidence) and the [current qualification status](../proofs/sequence/README.md).
 
 Only resolved transparent succinct STARKs are accepted. Fake/dev, composite,
 Groth16, unresolved assumptions, publisher-selected image IDs and unsupported

@@ -1,4 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 function hasCap(ctx, cap, author) {
   return ctx.can(cap, author);
 }
@@ -49,7 +50,7 @@ export const stateMachineComponent = {
     if (action === 'create') {
       if (tx.guest === undefined && !isWriter) return { ok: false, code: 'writer_required' };
       const id = typeof input.id === 'string' && input.id.length > 0 ? input.id : tx.opId;
-      if (cur.items[id]) return { ok: false, code: 'workflow:item_exists' };
+      if (Object.hasOwn(cur.items, id)) return { ok: false, code: 'workflow:item_exists' };
       const initialState = (isAdmin && typeof input.initialState === 'string') ? input.initialState : cur.definition.initialState;
       if (!cur.definition.states.includes(initialState)) return { ok: false, code: 'workflow:invalid_state' };
       cur.items[id] = {
@@ -68,7 +69,7 @@ export const stateMachineComponent = {
 
     if (action === 'transition') {
       const id = typeof input.id === 'string' ? input.id : '';
-      const item = cur.items[id];
+      const item = getOwn(cur.items, id);
       if (!item) return { ok: false, code: 'workflow:item_not_found' };
       const tName = typeof input.transition === 'string' ? input.transition : '';
       const rule = cur.definition.transitions.find(r =>
@@ -92,7 +93,7 @@ export const stateMachineComponent = {
 
       const required = Number.isSafeInteger(rule.requiredApprovals) && rule.requiredApprovals > 0 ? rule.requiredApprovals : 1;
       const nextApprovals = { ...(item.approvals || {}) };
-      const currentSigners = Array.isArray(nextApprovals[tName]) ? nextApprovals[tName].slice() : [];
+      const currentSigners = Array.isArray(getOwn(nextApprovals, tName)) ? nextApprovals[tName].slice() : [];
       if (!currentSigners.includes(tx.author)) currentSigners.push(tx.author);
       currentSigners.sort();
       nextApprovals[tName] = currentSigners;
@@ -132,7 +133,7 @@ export const stateMachineComponent = {
 
     if (action === 'expire') {
       const id = typeof input.id === 'string' ? input.id : '';
-      const item = cur.items[id];
+      const item = getOwn(cur.items, id);
       if (!item) return { ok: false, code: 'workflow:item_not_found' };
       const rule = cur.definition.transitions.find(r =>
         r.slaMs !== undefined && r.slaMs !== null && r.expiredTo &&
@@ -158,7 +159,7 @@ export const stateMachineComponent = {
     const q = input && typeof input === 'object' ? input : {};
     const kind = q.query || 'list';
     if (kind === 'config') return cur.definition;
-    if (kind === 'item' && typeof q.id === 'string') return cur.items[q.id] || null;
+    if (kind === 'item' && typeof q.id === 'string') return getOwn(cur.items, q.id) || null;
     const all = Object.values(cur.items);
     const filtered = typeof q.state === 'string' ? all.filter(i => i.state === q.state) : all;
     filtered.sort((a, b) => (a.createdAtMs !== b.createdAtMs ? a.createdAtMs - b.createdAtMs : (a.id < b.id ? -1 : 1)));

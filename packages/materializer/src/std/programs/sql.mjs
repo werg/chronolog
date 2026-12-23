@@ -2,6 +2,7 @@ import { componentProgram } from 'chronolog/reducer';
 import { openDb } from 'chronolog:sqlite';
 import { rowsToObjects } from './shared/sqlite-db.mjs';
 import { applyRls, enableAuditLog, ensureConflictsTable, getOwnedTables, queryAuditHistory, recordConflict, recordTableOwners, stampRowOp } from 'chronolog/rls';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 
 function extractTouchedTables(sql) {
   const out = [];
@@ -205,7 +206,7 @@ function mergeRlsPolicies(existing, incoming) {
     if (!rule || typeof rule !== 'object' || Array.isArray(rule)) {
       throw new Error('RLS_POLICIES_INVALID');
     }
-    const merged = { ...(existing[table] || {}), ...rule };
+    const merged = { ...getOwn(existing, table), ...rule };
     const clean = {};
     for (const op of ['insert', 'update', 'delete']) {
       if (merged[op] !== undefined && merged[op] !== null) clean[op] = merged[op];

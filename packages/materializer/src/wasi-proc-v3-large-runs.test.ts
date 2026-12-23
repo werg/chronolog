@@ -84,7 +84,7 @@ it('a read set keeps its form while it fits; queries alone past the limit hold f
   const stored = storedWasiProcV3Reads({ ...small, log }, context)
   expect(stored).toEqual({ pure: false })
   expect(await validateWasiProcV3Reads(d.cas, 'public', context, stored)).toBe(false)
-  // Never both forms at once
+  // Never both forms
   const { treeRoot } = (context as { drive: { treeRoot: string } }).drive
   const drive = treeRoot.slice('cas:sha256-'.length)
   expect(await validateWasiProcV3Reads(d.cas, 'public', context, { drive, log: [], pure: false })).toBe(true)
@@ -98,7 +98,7 @@ it.each([
   ['3 MB of output', print(30, 100_000), 0, 0],
   ['9 MB of output', print(90, 100_000), 'wasi:output_too_large', 0],
   ['1,000 new files', `(i32.store (i32.const 0) (i32.const 2048)) (i32.store (i32.const 4) (i32.const 1)) ${times(1000, `(i32.store8 (i32.const 2061) (i32.add (i32.const 65) (i32.div_u (local.get $i) (i32.const 676))))
-    ${must(open(14, 1, 66))} ${must('(call $write (i32.load (i32.const 8)) (i32.const 0) (i32.const 1) (i32.const 12))')} (drop (call $close (i32.load (i32.const 8))))`)}`, 'wasi:output_too_large', 0],
+    ${must(open(14, 1, 66))} ${must('(call $write (i32.load (i32.const 8)) (i32.const 0) (i32.const 1) (i32.const 12))')} (drop (call $close (i32.load (i32.const 8))))`)}`, 0, 0],
 ] as const)('%s has an outcome, in a one-shot run and in a resident process', async (_name, body, oneShot, resident) => {
   const d = await device()
   const bytes = program(body), context = await d.drive({ ...files(10_000), '/a/b/c': null })

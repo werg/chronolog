@@ -24,6 +24,7 @@ import {
 import { DEFAULT_DOMAIN_PRIVACY, DEFAULT_FACT_FUEL, GENESIS_POSITION, MAX_FACT_FUEL, domainRecordOf, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy } from './log-anchors.js'
 import { LogAuthorityView } from './log-authority-view.js'
+import { logSignalDomain } from './log-signals.js'
 import { authorityGenesisOf, computeGenesisLogId, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
 import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, metadataHiddenAt } from './log-session.js'
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
@@ -170,6 +171,21 @@ describe('genesis v2', () => {
     const unknownRules = { ...genesis, authorityRules: programRef(utf8(RULES_SOURCE)) }
     await expect(service.openLog({ genesis: { ...unknownRules, logId: computeGenesisLogId(unknownRules) } })).rejects.toThrow('AUTHORITY_RULES_UNKNOWN')
     await expect(service.openLog({ genesis: forge({}) })).resolves.toMatchObject({ v: 2 })
+  })
+
+  it('names the domain its signals go by, one of its own, and a hand-built genesis that names none is refused', async () => {
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+    const domains = [{ domain: 'a', topics: ['x'] }, { domain: 'b', topics: ['y'], isDefaultDomain: true }, { domain: 'c', topics: ['z'], privacy: { content: { group: 'a'.repeat(64) } } }]
+    const made = (signals?: string) => buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: 1000, domains, ...(signals !== undefined ? { signals } : {}) }).genesis
+    expect(made().signals).toBe('b')
+    expect(logSignalDomain(made('c'))).toMatchObject({ domain: 'c' })
+    for (const signals of ['nope', 'authority', '']) expect(() => made(signals)).toThrow('GENESIS_SIGNALS_INVALID')
+    const { signals: _, ...without } = made()
+    for (const body of [without, { ...without, signals: 'nope' }]) {
+      const genesis = { ...body, logId: computeGenesisLogId(body as unknown as DomainLogGenesis) } as unknown as DomainLogGenesis
+      await expect(service.openLog({ genesis })).rejects.toThrow('GENESIS_SIGNALS_INVALID')
+      expect(() => new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains })).toThrow('GENESIS_INVALID')
+    }
   })
 
   it('refuses two domains marked default, at creation and when a service opens a hand-built genesis', async () => {

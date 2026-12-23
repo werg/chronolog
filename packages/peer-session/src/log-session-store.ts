@@ -1,20 +1,47 @@
 import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
 import { FoldPages } from './log-fold-pages.js'
 import type { FoldSnapshotPart, FoldWrite, LogFoldSnapshot } from './log-session-fold-snapshot.js'
-import type { LogCheckpoint, StoredLogEntry } from './log-session-types.js'
+import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
+import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { SequenceCertificate } from './settled-sequence.js'
 import type { SettledBatch } from './sequence-runtime.js'
 /** Durable device state: genesis, entries as received and bodies, anchor statements, checkpoints, service cursors, unsent facts and private keys. */
 import type { EncryptedFactEnvelope, SignedFact, TopicPage } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
-import { writeBytesMany, type BytesStore } from '@chronolog/records'
+import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 
 const seg = (s: string): string => encodeURIComponent(s)
 const pad = (n: number): string => String(n).padStart(15, '0')
 /** A short key part distinguishing two statements at one place of a chain (an equivocation keeps both). */
 const bytesKey = (b: Uint8Array): string => Array.from(b.subarray(0, 8), x => x.toString(16).padStart(2, '0')).join('')
+const writeFailure = (err: unknown): Error => err instanceof Error ? err : new Error('LOG_SESSION_STORE_WRITE_FAILED', { cause: err })
+
+/** Marks taken off in one change (`handOut`), within a store's conditional batch. */
+const HAND_OUT_ROWS = 100
+
+/** Bytes of one stored part of a move (`moveAuthored`), about: no row and no transaction grows with how much moves. */
+const MOVE_PART_BYTES = 1024 * 1024
+
+/** How old parts of a move that never came to be are when they are cleared away: another tab may still be writing younger ones. */
+const MOVE_PARTS_KEPT_MS = 24 * 60 * 60_000
+
+type RowChange = readonly [key: string, value: Uint8Array | null]
+
+/** `changes` in parts that each fit a store's conditional batch with the part's own removal. */
+function moveParts(changes: readonly RowChange[]): RowChange[][] {
+  const parts: RowChange[][] = []
+  let bytes = Number.POSITIVE_INFINITY
+  for (const change of changes) {
+    const size = change[0].length + (change[1]?.byteLength ?? 0)
+    if (bytes + size > MOVE_PART_BYTES || parts.at(-1)!.length === BYTES_STORE_CONDITIONAL_BATCH_LIMIT - 1) { parts.push([]); bytes = 0 }
+    parts.at(-1)!.push(change)
+    bytes += size
+  }
+  return parts
+}
 export interface StoredOutboxItem {
   readonly seq: number
   readonly domain: string
@@ -28,6 +55,26 @@ export interface StoredOutboxItem {
    */
   readonly envelope?: EncryptedFactEnvelope
   readonly envelopeDigest?: string
+  /**
+   * No link and no service was ever given it, so it can still be written again at another time.
+   * Taken off, durably, before it first goes anywhere (`handOut`). Without the mark somebody may hold it.
+   */
+  readonly unsent?: true
+}
+
+/** A write of this device written again as `to` (`moveAuthored`). */
+export interface OwnMove {
+  readonly domain: string
+  readonly from: string
+  readonly fact: SignedFact
+  /** Only while nobody was given it: the signers have not refused it. */
+  readonly onlyUnsent: boolean
+  /** Facts that serve `from` alone (its previews, its claims): dropped with it while unsent. */
+  readonly serving: readonly string[]
+  readonly to: readonly Omit<StoredOutboxItem, 'seq'>[]
+  readonly origin: number | null
+  readonly code: string
+  readonly reason: string
 }
 
 /** The digest a stored outbox envelope is read back against (`StoredOutboxItem.envelopeDigest`). */
@@ -48,6 +95,8 @@ export interface StoredQuotaRefusal {
   /** Another refusal than the guest limits', kept because a later checkpoint took the fact's place (`LogSession.settleOwnWrites`). */
   readonly code?: string
   readonly reason?: string
+  /** The facts it was written again as (`LogSessionStore.moveAuthored`). */
+  readonly movedTo?: readonly string[]
 }
 
 /** A claim this device disproved by running it: never taken again, also after a reopen. */
@@ -84,7 +133,7 @@ export interface LoadedSessionState {
   /** This device's own folds, by domain (`log-session-fold-snapshot.ts`). */
   readonly foldSnapshots: ReadonlyMap<string, LogFoldSnapshot>
   readonly serviceCursors: ReadonlyMap<string, ServiceCursor>
-  readonly genesis: unknown
+  readonly genesis: DomainLogGenesis
   readonly facts: ReadonlyMap<string, ReadonlyMap<string, SignedFact>>
   readonly outbox: readonly StoredOutboxItem[]
   readonly quotaRefusals: readonly StoredQuotaRefusal[]
@@ -140,13 +189,21 @@ export class LogSessionStore {
     this.#write(() => store.delete!(this.#prefix + key))
   }
 
+  /** `op` in its place among the writes, and its answer. */
+  #run<T>(op: () => Promise<T>): Promise<T> {
+    const run = this.#chain.then(() => {
+      if (this.#closed) throw new Error('LOG_SESSION_STORE_CLOSED')
+      if (this.#failure !== null) throw writeFailure(this.#failure)
+      return op()
+    })
+    this.#chain = run.then(() => undefined, err => { if (!this.#closed) this.#failure ??= err })
+    return run
+  }
+
   /** Resolve once every write so far is durable; reject with the first failed write. */
   async flush(): Promise<void> {
     await this.#chain
-    if (this.#failure !== null) {
-      const err = this.#failure
-      throw err instanceof Error ? err : new Error('LOG_SESSION_STORE_WRITE_FAILED', { cause: err })
-    }
+    if (this.#failure !== null) throw writeFailure(this.#failure)
   }
 
   #closed = false
@@ -161,28 +218,12 @@ export class LogSessionStore {
     await this.flush()
   }
 
-  #deviceId: Promise<string> | null = null
-
-  /**
-   * This device's own id for the log: 128 random bits made on first use and kept in the store, so
-   * every reopen of the store answers the same, another store (another device or browser profile)
-   * its own, and two logs on one device ids no service can link.
-   */
-  deviceId(): Promise<string> {
-    return this.#deviceId ??= (async () => {
-      await this.flush()
-      const held = await this.#store.get(this.#prefix + 'd')
-      const id = held === null ? null : decodeKernelCbor(held)
-      if (typeof id === 'string' && /^[0-9a-f]{32}$/u.test(id)) return id
-      const made = Array.from(globalThis.crypto.getRandomValues(new Uint8Array(16)), b => b.toString(16).padStart(2, '0')).join('')
-      this.#put('d', made)
-      await this.flush()
-      return made
-    })()
-  }
-
-  putGenesis(genesis: unknown): void {
-    this.#put('g', genesis)
+  /** Kept once: a store that has one keeps it, with the number of the build that wrote it, for `load` to judge. */
+  putGenesis(genesis: DomainLogGenesis): void {
+    const key = this.#prefix + 'g'
+    this.#write(async () => {
+      if (await this.#store.get(key) === null) await this.#store.put(key, encodeKernelCbor({ protocol: CHRONOLOG_PROTOCOL, genesis } satisfies StoredGenesis))
+    })
   }
 
   putFact(domain: string, factId: string, fact: SignedFact): void {
@@ -261,19 +302,143 @@ export class LogSessionStore {
    */
   putAuthored(items: readonly Omit<StoredOutboxItem, 'seq'>[], origin: number | null): number[] {
     const seqs: number[] = []
-    const entries = items.flatMap(({ domain, factId, fact, authoredEpoch }) => {
-      const seq = (this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000))
+    const entries = items.flatMap(item => {
+      const seq = this.#nextSeq()
       seqs.push(seq)
-      const signed = encodeSignedFact(fact)
-      const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}) }
-      return [
-        { key: this.#prefix + `f/${seg(domain)}/${factId}`, value: encodeKernelCbor(signed) },
-        { key: this.#prefix + `o/${factId}`, value: encodeKernelCbor(item) },
-        ...(fact.parts.some(p => p.kind === 'command') ? [{ key: this.#prefix + `origin/${factId}`, value: encodeKernelCbor(origin) }] : []),
-      ]
+      return this.#authoredRows(item, seq, origin)
     })
     this.#write(() => writeBytesMany(this.#store, entries))
     return seqs
+  }
+
+  #nextSeq(): number {
+    return this.#outboxSeq = Math.max(this.#outboxSeq + 1, Date.now() * 1000)
+  }
+
+  #authoredRows({ domain, factId, fact, authoredEpoch, unsent }: Omit<StoredOutboxItem, 'seq'>, seq: number, origin: number | null): BytesStoreEntry[] {
+    const signed = encodeSignedFact(fact)
+    const item = { domain, factId, fact: signed, seq, ...(authoredEpoch !== undefined ? { authoredEpoch } : {}), ...(unsent ? { unsent } : {}) }
+    return [
+      { key: this.#prefix + `f/${seg(domain)}/${factId}`, value: encodeKernelCbor(signed) },
+      { key: this.#prefix + `o/${factId}`, value: encodeKernelCbor(item) },
+      ...(fact.parts.some(p => p.kind === 'command') ? [{ key: this.#prefix + `origin/${factId}`, value: encodeKernelCbor(origin) }] : []),
+    ]
+  }
+
+  /**
+   * `change` alone among all sessions over this store (a profile's tabs) that hand out or move
+   * unsent writes: each such change counts one number up, and one made on an old count is made again.
+   * A move another session left unfinished is finished first.
+   */
+  #alone<T>(change: () => Promise<{ readonly put: readonly BytesStoreEntry[]; readonly answer: T }>): Promise<T> {
+    const store = this.#store, key = this.#prefix + 'og'
+    return this.#run(async () => {
+      for (;;) {
+        await this.#finishMove()
+        const before = await store.get(key)
+        const { put, answer } = await change()
+        if (put.length === 0) return answer
+        const count = { key, value: encodeKernelCbor((before === null ? 0 : decodeKernelCbor(before) as number) + 1) }
+        if (store.conditionalBatch === undefined) await writeBytesMany(store, [...put, count])
+        else if (!await store.conditionalBatch({ key, expected: before }, [...put, count])) continue
+        await this.#finishMove()
+        return answer
+      }
+    })
+  }
+
+  /** `factIds` are about to be given to a link or the service: take their `unsent` marks off first. Answers those moved away meanwhile, which must not go. */
+  async handOut(factIds: readonly string[]): Promise<ReadonlySet<string>> {
+    const moved = new Set<string>()
+    for (let at = 0; at < factIds.length; at += HAND_OUT_ROWS) {
+      const ids = factIds.slice(at, at + HAND_OUT_ROWS)
+      for (const id of await this.#alone(async () => {
+        const put: BytesStoreEntry[] = [], gone: string[] = []
+        for (const id of ids) {
+          const key = this.#prefix + `o/${id}`
+          const row = await this.#store.get(key)
+          if (row === null) { if (await this.#movedTo(id)) gone.push(id); continue }
+          const { unsent, ...rest } = decodeKernelCbor(row) as StoredOutboxItem
+          if (unsent) put.push({ key, value: encodeKernelCbor(rest) })
+        }
+        return { put, answer: gone }
+      })) moved.add(id)
+    }
+    return moved
+  }
+
+  async #movedTo(factId: string): Promise<boolean> {
+    const row = await this.#store.get(this.#prefix + `q/${factId}`)
+    return row !== null && (decodeKernelCbor(row) as StoredQuotaRefusal).movedTo !== undefined
+  }
+
+  /**
+   * Put writes of this device in the place of old ones, however many, all or none, also through a
+   * crash: the whole change is stored apart first, in parts (`mp/`), then in one step the record that
+   * names them (`mv`), and whoever opens the store next finishes it. Answers the
+   * new rows' `seq`s and the old facts forgotten (nobody was given them), or null, with nothing
+   * changed: one was handed out meanwhile, or another session moved it.
+   */
+  moveAuthored(moves: readonly OwnMove[]): Promise<{ readonly seqs: readonly number[]; readonly forgotten: ReadonlySet<string> } | null> {
+    let made: string[] = []
+    return this.#alone(async () => {
+      // Another session was faster: these are of the attempt before
+      if (made.length > 0) await deleteBytesMany(this.#store, made.map(k => this.#prefix + k))
+      made = []
+      const forgotten = new Set<string>(), seqs: number[] = []
+      const isUnsent = async (id: string) => {
+        const row = await this.#store.get(this.#prefix + `o/${id}`)
+        return row !== null && (decodeKernelCbor(row) as StoredOutboxItem).unsent === true
+      }
+      const put: { key: string; value: Uint8Array }[] = [], drop: string[] = []
+      for (const move of moves) {
+        const unsent = await isUnsent(move.from)
+        if (await this.#movedTo(move.from) || (move.onlyUnsent && !unsent)) return { put: [], answer: null }
+        if (unsent) forgotten.add(move.from)
+        for (const id of move.serving) if (await isUnsent(id)) forgotten.add(id)
+        drop.push(`o/${move.from}`)
+        for (const item of move.to) {
+          const seq = this.#nextSeq()
+          seqs.push(seq)
+          put.push(...this.#authoredRows(item, seq, move.origin))
+        }
+        const record = { domain: move.domain, factId: move.from, fact: encodeSignedFact(move.fact), requeued: true, code: move.code, reason: move.reason, movedTo: move.to.map(i => i.factId) }
+        put.push({ key: this.#prefix + `q/${move.from}`, value: encodeKernelCbor(record) })
+      }
+      const domain = moves[0]?.domain ?? ''
+      for (const id of forgotten) drop.push(`f/${seg(domain)}/${id}`, `o/${id}`, `origin/${id}`)
+      const id = `${pad(Date.now())}-${bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(8)))}`
+      const parts = moveParts([...put.map((e): RowChange => [e.key, e.value]), ...[...new Set(drop)].map((k): RowChange => [this.#prefix + k, null])])
+      for (const [i, changes] of parts.entries()) {
+        made.push(`mp/${id}/${i}`)
+        await this.#store.put(this.#prefix + made.at(-1)!, encodeKernelCbor({ changes }))
+      }
+      return { put: [{ key: this.#prefix + 'mv', value: encodeKernelCbor({ id, parts: parts.length }) }], answer: { seqs, forgotten } }
+    })
+  }
+
+  /**
+   * Carry out what is left of a stored move (`moveAuthored`), and forget it: each part goes with its
+   * changes. Several sessions may do so at once: a part is written only while the move is still
+   * stored, so none lands on what became of the new rows after it.
+   */
+  async #finishMove(): Promise<void> {
+    const store = this.#store, key = this.#prefix + 'mv'
+    const move = await store.get(key)
+    if (move === null) return
+    const { id, parts } = decodeKernelCbor(move) as { readonly id: string; readonly parts: number }
+    for (let i = 0; i <= parts; i++) {
+      const partKey = i === parts ? key : this.#prefix + `mp/${id}/${i}`
+      const part = i === parts ? null : await store.get(partKey)
+      if (part === null && i < parts) continue
+      const changes = part === null ? [] : (decodeKernelCbor(part) as { readonly changes: readonly RowChange[] }).changes.map(([k, value]) => ({ key: k, value }))
+      if (store.conditionalBatch !== undefined) {
+        if (!await store.conditionalBatch({ key, expected: move }, [...changes, { key: partKey, value: null }])) return
+        continue
+      }
+      await writeBytesMany(store, changes.flatMap(({ key: k, value }) => value === null ? [] : [{ key: k, value }]))
+      await deleteBytesMany(store, [...changes.flatMap(({ key: k, value }) => value === null ? [k] : []), partKey])
+    }
   }
 
   /** Record a quota refusal (written before the refused fact leaves the outbox, so a crash keeps the write). */
@@ -318,8 +483,11 @@ export class LogSessionStore {
 
   async load(): Promise<LoadedSessionState | null> {
     await this.flush()
+    if (!this.#closed) await this.#run(() => this.#finishMove())
     const genesisBytes = await this.#store.get(this.#prefix + 'g')
     if (genesisBytes === null) return null
+    // Before anything else is read: the rest of another build's store may not even decode here
+    const { genesis } = ofThisBuild(decodeKernelCbor(genesisBytes) as StoredGenesis)!
     const facts = new Map<string, Map<string, SignedFact>>()
     const received: StoredLogEntry[] = []
     const anchors: AnchorStatement[] = []
@@ -337,10 +505,12 @@ export class LogSessionStore {
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const builds = new Map<string, string>()
+    const oldParts: string[] = [], partsUntil = pad(Date.now() - MOVE_PARTS_KEPT_MS)
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
       const rest = e.key.slice(this.#prefix.length)
-      const value = decodeKernelCbor(e.value)
       const parts = rest.split('/')
+      if (parts[0] === 'mp') { if (parts[1]! < partsUntil) oldParts.push(e.key); continue }
+      const value = decodeKernelCbor(e.value)
       switch (parts[0]) {
         case 'r': received.push(value as StoredLogEntry); break
         case 'a': anchors.push(value as AnchorStatement); break
@@ -397,11 +567,12 @@ export class LogSessionStore {
           break
       }
     }
+    if (oldParts.length > 0 && !this.#closed) await this.#run(() => deleteBytesMany(this.#store, oldParts))
     outbox.sort((a, b) => a.seq - b.seq)
     this.#outboxSeq = Math.max(this.#outboxSeq, outbox.at(-1)?.seq ?? 0)
     return {
       received, anchors, certificates, batches, voidEntries, checkpointBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors,
-      genesis: decodeKernelCbor(genesisBytes),
+      genesis,
       facts,
       outbox,
       quotaRefusals,

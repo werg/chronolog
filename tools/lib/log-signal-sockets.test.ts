@@ -1,6 +1,7 @@
 import { once } from 'node:events'
 import { createServer } from 'node:http'
 
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { expect, it, vi } from 'vitest'
 
 import {
@@ -50,9 +51,14 @@ it('relays signals between two sessions over real WebSockets, and refuses after 
     await vi.waitFor(() => expect(b.presence.get(owner.publicKeyHex)?.state).toEqual({ name: 'ada' }), { timeout: 10_000, interval: 20 })
     expect(sockets.stats.sockets).toBeGreaterThanOrEqual(2)
     expect(sockets.stats.relayed).toBeGreaterThan(0)
+    // Another protocol number, or none: taken, and closed with the reason a page can read
+    for (const query of ['?protocol=3', '']) {
+      const [other] = await once(new WebSocket(base.replace(/^http/u, 'ws') + '/signals' + query, LOG_SIGNAL_PROTOCOL), 'close') as [CloseEvent]
+      expect(other).toMatchObject({ code: 4009, reason: 'PROTOCOL_MISMATCH' })
+    }
     // Once closed, the host takes no new stream
     sockets.close()
-    const refused = new WebSocket(base.replace(/^http/u, 'ws') + '/signals', LOG_SIGNAL_PROTOCOL)
+    const refused = new WebSocket(base.replace(/^http/u, 'ws') + `/signals?protocol=${CHRONOLOG_PROTOCOL}`, LOG_SIGNAL_PROTOCOL)
     const [event] = await once(refused, 'close') as [CloseEvent]
     expect(event.wasClean).toBe(false)
   } finally {

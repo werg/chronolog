@@ -1,4 +1,5 @@
 import { componentProgram } from 'chronolog/reducer';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 function canWrite(ctx, tx) {
   if (tx.guest !== undefined) return true;
   const cfg = ctx.config && typeof ctx.config === 'object' ? ctx.config : {};
@@ -23,8 +24,8 @@ function linearize(nodes) {
   const byParent = {};
   for (const id of Object.keys(nodes)) {
     const n = nodes[id];
-    const parent = n.afterId && nodes[n.afterId] ? n.afterId : '__root__';
-    if (!byParent[parent]) byParent[parent] = [];
+    const parent = n.afterId && getOwn(nodes, n.afterId) ? n.afterId : '__root__';
+    if (!Object.hasOwn(byParent, parent)) byParent[parent] = [];
     byParent[parent].push(n);
   }
   for (const key of Object.keys(byParent)) {
@@ -42,7 +43,7 @@ function linearize(nodes) {
     if (visited[child.id]) continue;
     visited[child.id] = true;
     ordered.push(child);
-    const next = byParent[child.id];
+    const next = getOwn(byParent, child.id);
     if (next) {
       for (let i = next.length - 1; i >= 0; i--) stack.push(next[i]);
     }
@@ -113,7 +114,7 @@ export const collaborativeTextComponent = {
       if (!Array.isArray(input.ids) || input.ids.length === 0) return { ok: false, code: 'text:ids_required' };
       let deletedCount = 0;
       for (const id of input.ids) {
-        if (typeof id === 'string' && nextNodes[id] && !nextNodes[id].deleted) {
+        if (typeof id === 'string' && getOwn(nextNodes, id)?.deleted === false) {
           nextNodes[id] = { ...nextNodes[id], deleted: true };
           deletedCount++;
         }

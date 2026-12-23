@@ -293,7 +293,7 @@ function runVectorCase(c: VectorCase) {
   function opAnswer(op: string, a?: string, b?: string): JsonValue {
     switch (op) {
       case 'mkdir': return vfs.mkdir(a!)
-      case 'write': return vfs.writeFile(a!, utf8(b!))
+      case 'write': return vfs.writeFile(a!, vfs.file(utf8(b!)))
       case 'rename': return vfs.rename(a!, b!)
       case 'unlink': return vfs.unlink(a!, false)
       case 'rmdir': return vfs.unlink(a!, true)

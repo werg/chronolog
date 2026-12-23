@@ -25,6 +25,8 @@ export interface LogSessionRecoveryAccess {
   logGenesis(): Promise<DomainLogGenesis>
   readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
+  /** Note durably that somebody gets these. */
+  handOut(domain: string, factIds: readonly string[]): Promise<ReadonlySet<string>>
   readonly logId: LogSession['logId']
   unrestorable(): string | null
   syncClock(): Promise<void>
@@ -62,6 +64,7 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
       for (const [domain,known] of session.knownFacts) {
         const fact = known.get(id)
         if (!fact || session.contentGone(domain, id)) continue
+        await session.handOut(domain, [id])
         const entryId = session.aliases(domain, id).find(alias => received.some(e => e.domain === domain && e.factId === alias)) ?? (received.some(e => e.domain === domain && e.factId === id) ? id : undefined)
         facts.push({domain, fact, settled: entryId !== undefined ? {entryId} : null})
         if (entryId !== undefined) wanted.add(`${domain}:${entryId}`)

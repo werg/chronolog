@@ -208,7 +208,6 @@ describe('Workstream B: Broadcast outbox, shared durable ChannelFollowerPool, an
     expect(await offlineHandle.ingestGossipedCut(cut)).toBe(false)
     const stdRange = await host.proveExportedViewRange(channelGenesis.logId, 'channel/production', { prefix: utf8('std/') })
     const gossipWire = encodePeerFactMessage({
-      v: 2,
       t: 'import-cut',
       alias: 'release',
       sourceLogId: channelGenesis.logId,

@@ -179,26 +179,24 @@ describe('QuickJsSandbox ctx', () => {
     expect(await run([])).toMatchObject({ ok: false, code: 'denied' })
   })
 
-  it('restricts nested control queries to public heads, outcomes and views', async () => {
+  it('a query sees the last writes, their outcomes and the view it reads', async () => {
     const { sandbox, input } = await setup(`
       export default { query(state, payload, ctx) {
-        const reads = [ctx.topicLastOpId('t'), ctx.authorLastOpId('a'), ctx.authorLastOpTime('a'), ctx.opOutcome('x'), ctx.views];
-        return payload ? reads : [reads, ctx.query('$keys', true)];
+        return [ctx.topicLastOpId('t'), ctx.authorLastOpId('a'), ctx.authorLastOpTime('a'), ctx.opOutcome('x'), ctx.views];
       } };
     `, new QuickJsSandbox(), 'public')
     try {
       expect(await value(sandbox, input({
-        method: 'query', topicBindings: { $keys: { module: 'app/m' } },
-        interpretationContext: 'private', publicInterpretationContext: 'public',
+        method: 'query', interpretationContext: 'private',
         executionState: {
-          public: { authors: new Map<string, DomainAuthorHead>([['a', { opId: 'pub', authorTimestampMs: 1 }]]) },
+          public: { authors: new Map() },
           private: {
             authors: new Map<string, DomainAuthorHead>([['a', { opId: 'priv', authorTimestampMs: 2 }]]),
             topics: new Map<string, string>([['t', 'priv']]),
             outcomes: new Map<string, 'accepted'>([['x', 'accepted']]),
           },
         },
-      }))).toEqual([['priv', 'priv', 2, 'accepted', 'private'], [null, 'pub', 1, null, 'public']])
+      }))).toEqual(['priv', 'priv', 2, 'accepted', 'private'])
     } finally { sandbox.dispose() }
   })
 

@@ -84,7 +84,7 @@ describe('a bft-qc member that dates its batches ahead', () => {
 
   it('is a matter of the policy, which only a bft-qc one states', () => {
     const plain = bftPolicy(['a'.repeat(3904)])
-    // One that does not say has the safe default, a policy made before it existed too
+    // One that does not say has the safe default
     expect([plain.maxLeadMs, maxLeadOf(plain), sequencePolicyProblem(plain)]).toEqual([undefined, DEFAULT_MAX_LEAD_MS, null])
     expect(maxLeadOf(bftPolicy(['a'.repeat(3904)], { maxLeadMs: 2_000 }))).toBe(2_000)
     expect(maxLeadOf(bftPolicy(['a'.repeat(3904)], { maxFutureSkewMs: 5 }))).toBe(5)

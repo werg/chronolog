@@ -1,7 +1,8 @@
 import { SessionError } from './operation-error.js'
 import { connectLogApplication, type RemoteLogApplication } from './log-owner.js'
+import { otherBuild, portProtocol } from './port-protocol.js'
 
-export const TAB_OWNER_PROTOCOL = 'chronolog/tab-owner/v1'
+export const TAB_OWNER_PROTOCOL = portProtocol('chronolog/tab-owner')
 
 /**
  * Tab-side services bound to the owner Worker (for example an in-tab WebRTC host the Worker
@@ -79,6 +80,8 @@ function waitForWorker<T>(worker: Worker, protocol: string, predicate: (data: Re
     }
     const onMsg = (ev: MessageEvent): void => {
       const data = ev.data as Record<string, unknown> | null
+      const mismatch = otherBuild(data?.protocol, protocol)
+      if (mismatch !== null) { finish(new SessionError(mismatch.code, mismatch.message)); return }
       if (data?.protocol !== protocol) return
       if (data.type === 'failure') {
         const code = typeof data.code === 'string' ? data.code : 'OWNER_UNREACHABLE'

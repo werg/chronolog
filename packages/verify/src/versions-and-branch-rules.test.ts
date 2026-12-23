@@ -81,7 +81,7 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
     )
   })
 
-  it('QuickJS string bridge preserves UTF-16 code units including U+0000 and lone surrogates', async () => {
+  it('a program gets each UTF-16 code unit, U+0000 and lone surrogates included', async () => {
     const sandbox = new QuickJsSandbox()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const echoSrc = 'export default { reduce(_s, tx) { return { ok: true, state: { s: tx.payload.s, len: tx.payload.s.length } }; } }'
@@ -135,7 +135,8 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
           const out = res.value as { readonly ok: boolean; readonly state: { readonly s: string; readonly len: number } }
           expect(out.ok).toBe(true)
           expect(out.state.len).toBe(sample.length)
-          expect(out.state.s).toBe(sample)
+          // What is recorded is well-formed text
+          expect(out.state.s).toBe(sample.toWellFormed())
         }),
         { numRuns: 25 },
       )

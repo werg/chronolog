@@ -38,6 +38,7 @@
  */
 import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import type { DomainLogGenesis, DomainRecord } from './log-session-types.js'
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
 import {
   LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LOG_SIGNAL_MAX_SKEW_MS, LOG_SIGNAL_MAX_TTL_MS, LogSignalAuthorUnknownError, atReceiverClock, signalClockOffset, LogSignalFrameError, checkLogSignalFrame, decodeLinkSignalFrame, decodeLogSignalFrame, encodeLinkSignalFrame,
@@ -46,9 +47,10 @@ import {
   type DecodedLogSignalFrame, type PresenceChain, type PresenceTick, type LogSignalBody, type LogSignalFrame, type LogSignalFrameFields,
 } from './log-signal-frame.js'
 
-/** Relay admission and signal sealing use the same domain, even on a mixed public/private log. */
-export function logSignalDomain(genesis: DomainLogGenesis): DomainRecord | undefined {
-  return genesis.domains.find(d => d.isDefaultDomain) ?? genesis.domains[0]
+/** The record of the domain the genesis names for signals: who may listen, and which group they are sealed for. */
+export function logSignalDomain(genesis: Pick<DomainLogGenesis, 'domains' | 'signals'>): DomainRecord {
+  // `genesisRecordsProblem` refuses a genesis that names none of its domains
+  return genesis.domains.find(d => d.domain === genesis.signals)!
 }
 
 /** The live-signal topic page-log WebRTC signalling uses (the rendezvous: always through the relay). */
@@ -301,7 +303,7 @@ export class LogSignals {
       channel.onmessage = event => this.#fromSibling(event.data)
       host.lifetime.addEventListener('abort', () => { channel.onmessage = null; channel.close() }, { once: true })
       // A session that opens asks the device's other sessions for their presence
-      channel.postMessage({ v: 1, hello: this.#session })
+      channel.postMessage({ protocol: CHRONOLOG_PROTOCOL, hello: this.#session })
     }
   }
 
@@ -323,8 +325,8 @@ export class LogSignals {
 
   /** A sibling session's message: its own frame, or a newly opened session asking for presence. */
   #fromSibling(data: unknown): void {
-    const message = data as { v?: unknown; f?: unknown; hello?: unknown } | null
-    if (message === null || typeof message !== 'object' || message.v !== 1) { this.#diag.dropped.invalid += 1; return }
+    const message = data as { protocol?: unknown; f?: unknown; hello?: unknown } | null
+    if (message === null || typeof message !== 'object' || message.protocol !== CHRONOLOG_PROTOCOL) { this.#diag.dropped.invalid += 1; return }
     if (typeof message.hello === 'string') {
       this.#siblingsHeard = true
       // Frames a sibling can check: the chain's anchor and newest tick, or the last signed frame.
@@ -353,7 +355,7 @@ export class LogSignals {
   }
 
   #postSiblings(bytes: Uint8Array): void {
-    try { this.#siblings?.postMessage({ v: 1, f: bytes }) } catch { /* A closed channel: the session is closing */ }
+    try { this.#siblings?.postMessage({ protocol: CHRONOLOG_PROTOCOL, f: bytes }) } catch { /* A closed channel: the session is closing */ }
   }
 
   /**
@@ -1174,7 +1176,7 @@ export class LogPresence {
   #payload(online: boolean): unknown {
     const extra = this.#host.affinityTopics?.() ?? []
     const topics = extra.length === 0 ? this.#signals.joined() : [...new Set([...this.#signals.joined(), ...extra])].sort()
-    return { v: 1, online, state: this.#state, topics, links: this.#signals.linkDigests() }
+    return { online, state: this.#state, topics, links: this.#signals.linkDigests() }
   }
 
   #schedule(): void {
@@ -1408,8 +1410,8 @@ function mergePresence(sessions: readonly LogPresenceMember[]): LogPresenceEntry
 }
 
 function presenceEntry(frame: LogSignalFrame, value: unknown): LogPresenceMember | null {
-  const v = value as { v?: unknown; online?: unknown; state?: unknown; topics?: unknown; links?: unknown } | null
-  if (v === null || typeof v !== 'object' || v.v !== 1 || typeof v.online !== 'boolean') return null
+  const v = value as { online?: unknown; state?: unknown; topics?: unknown; links?: unknown } | null
+  if (v === null || typeof v !== 'object' || typeof v.online !== 'boolean') return null
   if (!Array.isArray(v.topics) || v.topics.length > MAX_PRESENCE_TOPICS || !v.topics.every(t => typeof t === 'string' && t.length <= 160)) return null
   if (!Array.isArray(v.links) || v.links.length > MAX_PRESENCE_LINKS || !v.links.every(l => typeof l === 'string' && /^[0-9a-f]{16}$/u.test(l))) return null
   if (new TextEncoder().encode(encodeLogWire(v.state ?? null)).byteLength > MAX_PRESENCE_STATE_BYTES) return null

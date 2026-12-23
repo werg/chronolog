@@ -4,8 +4,6 @@
 // makes the run throw the same failure in each engine's words and requires one outcome.
 import { readFileSync } from 'node:fs'
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
-import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore, putPackageDag } from '@chronolog/records'
 import { HostFaultError } from './sandbox-errors.js'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
@@ -44,8 +42,6 @@ const WORDINGS = {
   ],
 } as const
 
-const digest = (value: JsonValue): string => bytesToHex(sha256Sync(utf8(canonicalJson(value))))
-
 /** Make every instantiation throw `error` while `run` runs. */
 async function throwing<T>(error: () => Error, run: () => Promise<T> | T): Promise<T> {
   const spy = vi.spyOn(WebAssembly, 'Instance').mockImplementation(() => { throw error() })
@@ -64,7 +60,7 @@ describe('engine-neutral failure outcomes', () => {
     expect(continuationRejection(new Error('WASM_CONTINUATION_FUEL_EXHAUSTED'))).toBe('wasi:run_failed')
   })
 
-  it('records one outcome and digest for a continuation step whatever engine words its failure, and leaves the engine\'s stack to the device', async () => {
+  it('leaves a program the engine cannot instantiate to the device, whatever the engine says: what the program decides is checked before', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const limits = { maxMemoryBytes: 4 * 1024 * 1024, stackMemoryBytes: 64 * 1024 }
     const main = await compileWasmContinuation(new Uint8Array(readFileSync(new URL('./fixtures/dynamic-linking/main.wasm', import.meta.url))), { ...limits, allowWasi: true })
@@ -76,14 +72,10 @@ describe('engine-neutral failure outcomes', () => {
       clearPureWasiProcV3Memo()
       return (await executeWasiProcV3({ cas, descriptor, partition: 'public', context: {}, inputs: { quantum: { entry: '_start', stdin: 'q' } } })).output
     }
-    for (const [kind, rejected] of [['trap', 'wasi:wasm_continuation_guest_trap'], ['hostError', 'wasi:run_failed'], ['link', 'wasi:module_rejected']] as const) {
-      const outputs = []
-      for (const make of WORDINGS[kind]) outputs.push(await throwing(make, step))
-      expect(outputs[0]).toEqual({ rejected })
-      expect(new Set(outputs.map(digest)).size).toBe(1)
+    for (const kind of ['trap', 'hostError', 'link', 'stack'] as const) {
+      for (const make of WORDINGS[kind]) await expect(throwing(make, step)).rejects.toBeInstanceOf(HostFaultError)
     }
-    // The engine's own stack is the device's: the step stops and runs again, never an outcome
-    for (const make of WORDINGS.stack) await expect(throwing(make, step)).rejects.toBeInstanceOf(HostFaultError)
+    expect(await step()).not.toHaveProperty('rejected')
   })
 
   it('records one outcome for a pure Wasm reducer whatever engine words its failure, and leaves the engine\'s stack to the device', async () => {
