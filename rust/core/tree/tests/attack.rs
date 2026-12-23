@@ -368,3 +368,40 @@ fn large_trees_too() {
         }
     }
 }
+
+/// Second spellings of one value. Bytes changed at random hardly ever hit these, and no test noticed when the checks were taken out.
+#[test]
+fn there_is_no_second_spelling() {
+    let nine = [7u8; 9];
+    let forms: Vec<(&str, Vec<u8>)> = vec![
+        ("a byte string with a long head", vec![0x58, 1, 7]),
+        ("a text with a long head", vec![0x78, 1, b'a']),
+        ("a text with a head of eight bytes", [&[0x7b][..], &[0; 7], &[1, b'a']].concat()),
+        ("a list with a long head", vec![0x98, 1, 1]),
+        ("a map with a long head", vec![0xb8, 1, 0x61, b'a', 1]),
+        ("a key with a long head", vec![0xa1, 0x78, 1, b'a', 1]),
+        ("a list without a length", vec![0x9f, 1, 0xff]),
+        ("a big number whose tag has a long head", [&[0xd8, 2, 0x49][..], &nine].concat()),
+        ("a big number that starts with zeros", [&[0xc2, 0x4a, 0][..], &nine].concat()),
+        ("a big number that is none", vec![0xc2, 0x41, 7]),
+        ("another tag", vec![0xc1, 7]),
+        ("a text that is no UTF-8", vec![0x61, 0xff]),
+        ("a surrogate as UTF-8", vec![0x63, 0xed, 0xa0, 0x80]),
+        ("a key that is no UTF-8", vec![0xa1, 0x61, 0xff, 1]),
+        ("a key that is a double", vec![0xa1, 0xfb, 0x3f, 0xf8, 0, 0, 0, 0, 0, 0, 1]),
+        ("a key beyond 64 bits with sign", [&[0xa1, 0x1b, 0x80][..], &[0; 7], &[1]].concat()),
+    ];
+    for (why, bytes) in forms {
+        let mut store = Store::new();
+        assert!(store.build(&bytes, None).is_err(), "{why}");
+        if bytes[0] >> 5 != 4 && bytes[0] >> 5 != 5 {
+            let witness = [&[0, 1][..], &(bytes.len() as u32).to_le_bytes(), &bytes].concat();
+            assert!(store.open_witness(&h("value", &[&bytes]), &witness, WIDE).is_err(), "{why}, in a witness");
+        }
+    }
+    let mut store = Store::new();
+    let tree = store.build(&[0xa0], None).unwrap();
+    for step in [&[][..], &[1, 0xff], &[3, 1], &[3, 0, 0, 0, 0, 0, 0, 0, 0, 0], &[4, 1], &[0]] {
+        assert!(store.get(tree, &[step.to_vec()]).is_err(), "{step:?}");
+    }
+}
