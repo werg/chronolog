@@ -368,11 +368,14 @@ function chargeSequence(fuelGlobal: number, cost: number, poll: NativeWasmPollHo
   ]
 }
 
-/** The memory an instruction names: any but the first only where a module may have several (`fixedMemories`). */
+/**
+ * The memory an instruction names, in a module that has several (`fixedMemories`). In any other the
+ * place holds one zero byte: an engine that runs one memory only knows no other form of it.
+ */
 function memoryIndex(r: WasmReader, policy: InstrumentationPolicy): number {
-  const index = r.u32()
-  if (index !== 0 && policy.fixedMemories !== true) throw new WasmModuleRejectedError('multi_memory')
-  return index
+  if (policy.fixedMemories === true) return r.u32()
+  if (r.byte() !== 0x00) throw new WasmModuleRejectedError('multi_memory')
+  return 0
 }
 
 /** Stack-neutral dynamic charge for bulk memory ops (the i32 length is on top of the stack). */
@@ -430,7 +433,10 @@ export function skipImmediates(r: WasmReader, op: number, policy: Instrumentatio
   }
   if (op >= 0x28 && op <= 0x3e) {
     const align = r.u32()
-    if ((align & 0x40) !== 0) memoryIndex(r, policy)
+    if ((align & 0x40) !== 0) {
+      if (policy.fixedMemories !== true) throw new WasmModuleRejectedError('multi_memory')
+      r.u32()
+    }
     r.u32()
     return -1
   }
@@ -758,8 +764,9 @@ function shiftExports(body: Uint8Array, globalIndex: (index: number) => number):
 function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy): NativeInstrumentedWasm
 function rewriteWasm(bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, validateOutput: true): void
 function rewriteWasm(
-  bytes: Uint8Array, options: InstrumentWasmOptions, policy: InstrumentationPolicy, validateOutput = false,
+  bytes: Uint8Array, options: InstrumentWasmOptions, allowed: InstrumentationPolicy, validateOutput = false,
 ): NativeInstrumentedWasm | void {
+  let policy = allowed
   const allowWasiImports = options.allowWasiImports === true
   const allowPagesImports = options.allowPagesImports === true
   const allowProcImports = options.allowProcImports === true
@@ -779,6 +786,7 @@ function rewriteWasm(
     }
     throw new WasmModuleRejectedError('invalid_module')
   }
+  if (policy.fixedMemories === true && !declaresSeveralMemories(bytes)) policy = { ...policy, fixedMemories: false }
   const sections: { readonly id: number; readonly body: Uint8Array }[] = []
   const top = new WasmReader(bytes)
   top.pos = 8
