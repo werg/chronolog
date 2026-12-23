@@ -89,7 +89,8 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 - `history` starts at genesis. It shows what came of any fact, but not that a fact was *never* made. A device keeps only its edge.
   The authority domain has the same tree, with its rows in place of topics.
 - The root is computed only at positions that somebody signs or asks about, never per fact.
-- Entries of private domains are salted, so that a path does not let anyone guess its neighbours.
+- What private domains hold is blinded, so that a path does not let anyone guess the values beside it. That a key is *not* there can show
+  a neighbour's key to who guesses it ([State tree §1](STATE_TREE.md#1-two-shapes)).
 - **Maps have no order.** Reducers and queries notice nothing. But "all payments in June" can be shown to be
   complete only if the page exports them by month, or in order. Asking without that gives a clear error.
 - **A topic that keeps a database is one hash here.** Its rows can be shown only through an export ([State tree §5](STATE_TREE.md#5-what-a-page-author-or-an-agent-notices)).
@@ -98,7 +99,7 @@ part of a path often comes from a stranger. This text writes `topic/results/tota
 
 A log has **one chain of headers and one set of signers**, for all its domains. A domain that needs other signers is a log of its
 own, and its answers come with evidence like any other's. The header is designed in chronolog-ledger
-(`docs/specs/09-LEAST-WORK.md`, not merged yet): height, previous header, time, and `domains`, the root of a salted map:
+(`docs/specs/09-LEAST-WORK.md`, not merged yet): height, previous header, time, and `domains`, the root of a private map (its entries blinded):
 
 `domain → { entries, count, through, state before the batch: format and root, or "none" }`
 

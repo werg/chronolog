@@ -7,6 +7,7 @@ recommendation of this design and the study of fast proofs in chronolog-ledger.
 
 **One implementation.** The tree is the Rust crate `rust/core/tree`, for the ledger, for pages (as WebAssembly) and for the circuits.
 `packages/state-tree` has the rules once more in TypeScript, slow and plain, as the oracle of its tests; both read `vectors/tree-v1.json`.
+[§8](#8-the-format-byte-by-byte) has everything that one needs to write another.
 
 **One entry point for whoever holds only some nodes.** `open_witness` takes a root and nodes as bytes, within limits on bytes and nodes, and refuses them
 unless they make that root. After that, reading a path, showing that nothing is there and changing many entries work as on the whole tree. What
@@ -22,9 +23,10 @@ of its own (written `K_…`), so no node can pass for one of another use. Any BL
 |---|---|
 | Inner node of a map or a list | left, right |
 | Map leaf | hash of the key, digest of the value |
-| `K_top`: closes each map and list | root of its tree, then kind, count and salt |
+| `K_top`: closes each map, list and long text | root of its tree, then kind, count and zeros |
 | `K_record`: a fixed record, such as a ledger account | the record |
-| `K_value`: a plain value | salt in private domains, then the bytes (more steps when longer) |
+| `K_salt`, `K_blind`: only in private domains, over whatever stands at a place | secret, digest; then salt, digest |
+| `K_value`: a plain value | its bytes (more steps when longer) |
 
 **A map** places an entry by the hash of its key, one bit a level.
 - A key is hashed with its kind (text, bytes, whole number), so `1` and `"1"` are two keys.
@@ -50,10 +52,34 @@ without the others. A list finds an entry by number, so whoever shows an outcome
 kernel adds maps with what each key holds and where, so that a permission is a few short paths. See
 [Between a log and Namlu's Postgres, §2](LOGS_AND_POSTGRES.md#2-permissions-as-paths).
 
-**Private domains** put a salt into every value and every `K_top`. It comes from a key that every reader has and
-from the entry's path. Without it, anyone shown a path could guess the neighbours: a "yes" or an amount is
-easy to try out. The person who shows a value hands over its salt. The key does not change when a member
-leaves, since that would rewrite the tree. A former reader can still guess neighbours in paths they are shown later.
+**Private domains.** Without more, anyone shown a path could guess the neighbours: a "yes" or an amount is easy to try out. So in a private state every *place* (the
+root itself, each member of a map, each item of a list) holds a **blind** node over what stands there, be it a value, a record, a map, a list or a long text:
+
+- `salt = K_SALT(secret of the place ‖ digest)`, and `blind = K_BLIND(salt ‖ digest)`.
+- The secret of a member or an item is `K_SECRET(secret of its map or list ‖ its place or number)`, and the one of the root comes from a key that every reader has.
+
+Everything below a blind is built as in a public state, so a public and a private tree have the same kinds of nodes, and only the places differ. Whoever shows a value
+shows its salt with it. A private state never passes for a public one or the reverse: the one's root is a `K_BLIND` node, the other's never.
+
+What this hides, and what it does not:
+
+| Who | Learns |
+|---|---|
+| Someone shown a path | Of the parts beside it: digests that nobody can try guesses on. Of the maps and lists on the way: how many entries they have |
+| Someone shown a value once, and later only its neighbour | Nothing about a new value there, since the salt changes with the content. They recognise the value if exactly it comes back |
+| Someone who sees two roots with paths | Which of the parts beside changed, and which went back to what they were before. A root that follows from the content alone cannot avoid it |
+| Someone shown that a key is **not** there | Often the **neighbour's place**, the hash of its key. It has no secret in it, so keys that can be guessed (names, addresses, small numbers) are found by trying. See below |
+| Someone shown a long text without its bytes, by count and digest | Enough to try a guess at the whole text. Whoever gets the path to it may read the text, so this is accepted |
+| Someone given the secret of a place | All of it, **now and later**, and nothing beside it. So it is for those who may read that place for good. Anyone else gets a witness, which shows one state |
+| A former reader | They still have the key, which does not change when a member leaves, since that would rewrite the tree. So they can go on trying guesses at what they are shown paths beside |
+
+**"Not there" shows a neighbour.** The path to a missing key ends in another key's leaf or in an empty part, and a checker who can compute the place of "bob" can
+compute that of "alice". Putting a key in and taking one away open neighbours too. So a private state gives such a witness only to a caller who says that neighbours may be shown (§8.8).
+Do not ask outsiders to check that something is missing from a private map whose keys are a secret; publish an export, or a list.
+(What would hide it is a place that only readers can compute and anyone can check, a verifiable random function, as key directories have. It costs an
+operation on an elliptic curve for each key put in or checked, hundreds of times a hash (not measured here), and is one more thing to trust. Not taken.)
+
+**Whoever changes a private state needs the secret of the root**, because the root's own salt changes. So a judge who runs a private step again must be a reader of that domain.
 
 The top map of a domain is listed in [PROVEN_LOGS.md §4.1](PROVEN_LOGS.md#41-one-state-tree-per-domain).
 
@@ -64,22 +90,24 @@ crowd a place until the proof of an exit is too large to be accepted. It holds f
 removing:
 
 - A key is asked for by its hash, so a path through a map has at most 256 levels, however the neighbours' keys were chosen. A neighbour adds one
-  digest a level (34 bytes) and never its key or its value.
+  digest a level (34 bytes), and at the end of the path at most its place and one digest more. Its value is never in it.
 - A path into a list has exactly as many levels as the count needs. Nobody can make it longer, except by adding items.
-- A plain value is at most 4 KB in a proof. A longer text shows its digest and size (at most 58 bytes); whoever asks for the text gets it beside the proof.
+- A plain value is at most 4 KB in a proof. A longer text shows its digest and size (at most 73 bytes); whoever asks for the text gets it beside the proof.
 
-| One request, everything included but the value itself | Bytes at most |
+`Limits::of` in the crate has the formula (§8.7), one for private and public states. In a public one a proof is 32 bytes shorter for each place it opens.
+
+| One request in a private state, everything included but a plain value itself | Bytes at most |
 |---|---|
-| A record or value in a list with 30 levels (a billion items) | 1,136 |
-| The same with 32 levels | 1,204 |
-| A key in a map, present or not, if its path has 30 levels | 1,270 |
-| The same with 32 levels | 1,338 |
-| The same if somebody tried 2^64 keys to crowd it (about 64 levels) | 2,426 |
-| **A key in a map, the hard bound (256 levels)** | **8,954** |
-| How many entries a map or list has | 58 more than the path to it |
+| A record or value in a list with 30 levels (a billion items) | 1,159 |
+| The same with 32 levels | 1,227 |
+| A key in a map, present or not, if its path has 30 levels | 1,225 |
+| The same with 32 levels | 1,293 |
+| The same if somebody tried 2^64 keys to crowd it (about 64 levels) | 2,381 |
+| **A key in a map, the hard bound (256 levels)** | **8,909** |
+| How many entries a map or list has | 74 more than the path to it |
 
 **Each operation touches one path.** With `D` levels, reading, inserting, deleting or showing that nothing is there opens at most `D` inner nodes, the map itself, an entry
-with its value, and for a deletion one entry beside it; inserting or deleting makes at most `D` + 3 new nodes. No keys that others chose make an operation walk along a row of entries,
+with its value, and for a deletion one part beside it; inserting or deleting makes at most `D` + 3 new nodes, and in a private state a blind for each place on the way. No keys that others chose make an operation walk along a row of entries,
 as runs in `@chronolog/prolly` do.
 
 **What a longer path costs an attacker.** To share `k` bits with a chosen key takes about 2^k hashes, so each further level costs twice as much, and one stored entry. It adds
@@ -89,18 +117,18 @@ An exit on a ledger inserts 3 rows and touches 9 more keys. The paths for all 12
 
 | Levels | 12 keys | With 66 KiB of programs and 6.5 KiB for the exit itself |
 |---|---|---|
-| 30 | 12,388 (14,148) | 84.6 KiB (86.3) |
-| 32 | 13,204 (14,964) | 85.4 KiB (87.1) |
-| 96 | 39,316 (41,076) | 110.9 KiB (112.6) |
-| 256, the hard bound | 104,596 (106,356) | 174.6 KiB (176.4) |
+| 30 | 12,753 (14,689) | 85.0 KiB (86.8) |
+| 32 | 13,569 (15,505) | 85.8 KiB (87.6) |
+| 96 | 39,681 (41,617) | 111.3 KiB (113.1) |
+| 256, the hard bound | 104,961 (106,897) | 175.0 KiB (176.9) |
 
-Even with every key three maps deep, all three crowded to the last bit, and twelve values of 4 KB, it is 433 KiB, less than 512 KiB. That counts one value for each key. A
+Even with every key three maps deep, all three crowded to the last bit, and twelve values of 4 KB, it is 432 KiB, less than 512 KiB. That counts one value for each key. A
 ledger whose rows have several large fields must count them all, in a test of its own.
 
 **Who keeps values small.** Two limits, and both are needed:
 
 - *The tree.* A plain value in a node has at most 4 KB. Whoever builds the tree cuts a longer text into pieces, and every reader refuses a proof with a longer plain value. So a
-  large value never makes a path to something else longer, and a path to the large value itself ends in 58 bytes.
+  large value never makes a path to something else longer, and a path to the large value itself ends in 73 bytes.
 - *The ledger.* A step that has to **read** a long text needs all its pieces, and the tree cannot help there. So the program's kernel refuses, when a row is *written*, any field over
   its limit. chronolog-ledger does this today: 4,096 bytes for an object's data, 16 resources an object. An account is a record of 64 bytes, which cannot grow at all. An exit
   may read only rows whose every field has such a limit, whoever writes them. Then nobody can make a row large that somebody else's exit has to show.
@@ -120,8 +148,8 @@ chooses it. That fits a ledger: accounts are found by number (below). Where a pr
 - *Running out must hurt newcomers only.* When a circuit's depth is used up, no account can be opened, but those that exist can pay and leave. So an exit must not need a new number: the
   rows it puts in (exit, receipt, request) go into maps by their hash, where there is always room.
 
-So 512 KiB is always enough for 58 keys of maps, or for about 435 places in lists of 32 levels. A ledger's accounts are a list for this
-reason too. `Limits::of` in the crate computes the bound, and whoever checks a request takes its limits from there. Nobody may refuse a proof within them.
+So 512 KiB is always enough for 58 keys of maps, or for about 427 places in lists of 32 levels. A ledger's accounts are a list for this
+reason too. Whoever checks a request takes its limits from `Limits::of`. Nobody may refuse a proof within them.
 
 **No such bound:** "all entries of a map" and "everything between A and B". They are as large as what others wrote. A
 stretch of `n` items of a list has one: `n` items, and two digests a level beside them.
@@ -204,6 +232,7 @@ Checkpoints v3 and v4 go in the same commit that brings this form, with their re
 | The kernel looks for what changed | Nothing on small pages. A topic of many MB makes the moments when a root is needed slower, not each write | Split large topics, as today |
 | A reducer still gets the whole topic | Lazy loading helps views that read by path. The first write to a topic loads all of it | Keep hot and old data in separate topics |
 | Values over 4 KB are cut up | Nothing | |
+| A state is at most 256 steps deep, as in the kernel's encoder | An error where such a state is made | |
 | The count is visible | Whoever gets a path learns how many entries that map or list has | Do not show a path into a map whose size is a secret; publish an export |
 | The tree is a WebAssembly module | 138 KB (46 KB compressed) where trees are made, 63 KB (21 KB) for a page that only checks paths | Such a page imports `@chronolog/state-tree/check` |
 
@@ -243,7 +272,11 @@ Tables in a Space, SQLite in a page and the authority's own queries are not affe
 | A path for another topic or log | The path names every key from the top. The header names log and domain |
 | A key that contains a separator (`p1/note`), to reach inside another entry | Paths are lists of keys. Nothing splits a string, and a step that is not text, bytes or a whole number is refused |
 | A host returns a wrong page | The address does not match |
-| Guessing neighbours | Salts, except by former readers |
+| Guessing neighbours | Blinds, except by former readers. A neighbour's *key* can be guessed from a proof that something is missing (§1) |
+| A witness that hands over the bare digest under a blind, so that short values can be tried out | It cannot be written: a place is open with all that stands there, or it is the blind's digest and nothing else (§8.7) |
+| A public state shown as a private one, so that an honest edit is refused, or the reverse | Their roots are nodes of two uses. An edit with a wrong, a missing or a needless secret is refused |
+| A state so deep or so large that it has a root and no proof | One limit on depth for building, changing and reading (§8.5), and one on counts |
+| A value that fills a device's memory | An error of that device (`Memory`), never a verdict about the state. Nothing is left behind |
 
 ## 7. Measured
 
@@ -294,3 +327,204 @@ The state today is the checkpoint's header with its topics; it also has what a d
 - **The tree is no smaller than the plain state**: 17 % larger for the wall. It wins by what does not change. So an extra rule that keeps small objects whole is not worth it.
 - **Objects and requests:** one write makes 10 to 17 objects if each page and node is one, and one object as a bundle. So bundles stay.
 - The databases reach many more nodes than their rows need (5 MB for 200 bins). Whether old nodes are kept alive there was not looked into.
+
+## 8. The format, byte by byte
+
+All that another implementation needs. `‖` puts bytes one after the other. Numbers are little-endian, except inside CBOR, which has its own rule. Bit 0 of a digest is the
+highest bit of its first byte, bit 255 the lowest of its last.
+
+### 8.1 The hash and its keys
+
+Every hash is standard BLAKE3 `keyed_hash(key, input)` with 32 bytes of output, nothing cut off. The key of a use is `BLAKE3("chronolog/state-tree/v1/" ‖ use)`, the plain hash of ASCII text.
+
+| Use | Input | Bytes | Key |
+|---|---|---|---|
+| `key` | a step (§8.2) | any | `77a93bfee13332db891d4e2534b35092d65f84f2e5a5b206fe4daef85d4dea71` |
+| `map-inner` | left ‖ right | 64 | `95470b282274ea5c4a7bc8a4ba7fb38d8ad5a8f0654afec3a712717275edf780` |
+| `map-leaf` | place ‖ what stands there | 64 | `9024609ad1006dfa1b505198b00692b442cfcc79f57fcbc9b29b5cb93eac0eb0` |
+| `list-inner` | left ‖ right | 64 | `13885f3b2680ed731f90147fce849652895e6946791b9d8afc51ace705d130bc` |
+| `top` | root (32) ‖ kind (1) ‖ count (8) ‖ zeros (23) | 64 | `6ffcfe883cec401808bacfb1199ba7267cc2c785c946b147d271102dc7789401` |
+| `value` | a plain value in CBOR (§8.4) | 1 to 4,099 | `2021d1e1d7efbfd0b54f5a406269b96b49c687aa6a0f140436e07c52e4cb0a73` |
+| `piece` | one piece of a long text or byte string | 1 to 4,096 | `94132aaa0d05af389cfdf7ee196615807ad6360e21d9fd19197aa70f9d2514ce` |
+| `record` | the record | 64 | `d473ca7c1a292d625f5f933c1964ca857c390fad8c262aa4e40042f3e0ac584d` |
+| `secret` | the state key, or a secret ‖ place or number (§8.6) | 32 or 64 | `fbd6f750870c241ac1c5fa94d7db50caf52d503cb4fb9dc0b523d68c5e802f99` |
+| `salt` | secret ‖ digest | 64 | `7a78aba08534ffee4df5d56aa8efb68f8dcea7334628e560af4876970dd7e94c` |
+| `blind` | salt ‖ digest | 64 | `d470e2fa242586636b8da1197755aedb4a7539a1d574f248a990ab8fc85b0c7e` |
+| `commitment` | an unnamed member's secret | 32 | `156a3ca03a9aec11ec0421a8df0239ffa4ca6dc5df5639b534d84441893ed536` |
+| `tag` | that secret ‖ hash of the log and the purpose | 64 | `6a4fbd7cc0051aa777563e8562a042052edb1ba4ecf3f88ad4fac803b7d1b4ed` |
+
+The last two are no part of the tree ([Between a log and Namlu's Postgres, §3](LOGS_AND_POSTGRES.md)). `EMPTY` is 32 zeros and no hash.
+
+### 8.2 Steps and places
+
+A **step** names a member or an item. As bytes it is one byte for its kind, then:
+
+| Kind | Then |
+|---|---|
+| 1 text | well-formed UTF-8, of any length. Nothing is normalised and nothing is dropped, so U+FEFF at the start stays |
+| 2 bytes | the bytes, of any length |
+| 3 whole number | 8 bytes, signed, from −2^63 to 2^63 − 1 |
+
+Any other bytes are no step. The **place** of a member is `key(its step)`. A **path** is a list of steps, and the empty path is the state itself.
+
+### 8.3 Maps and lists
+
+**The part of a map** below `d` turns, for the entries whose places agree with those turns:
+
+- no entry: `EMPTY`
+- one entry: `map-leaf(place ‖ what stands there)`, however small `d` is
+- more: `map-inner(L ‖ R)`, where `L` is the part with bit `d` of the place 0, and `R` the one with bit `d` 1
+
+The map's digest is `top(the part below no turns, kind 1, number of entries)`.
+
+**A list** of `n` items has depth `D`, the smallest with `2^D ≥ n` (0 for no item and for one). Its row 0 has the items' digests, filled up to `2^D` with `EMPTY`; each next row has
+`list-inner(left ‖ right)` of two neighbours; the last has one digest, the root. So one item is its own root, and the root of no item is `EMPTY`. (An empty part `l` levels high is a constant: `E_0 = EMPTY`, `E_{l+1} = list-inner(E_l ‖ E_l)`.)
+The digest is `top(root, kind 2, n)`.
+
+A count is at most 2^53 − 1, since JavaScript counts no further. An edit that would pass it is refused.
+
+### 8.4 Values
+
+**A state** is one of: a plain value, a record, a map, a list. Its digest, in a public state:
+
+| What | Digest |
+|---|---|
+| Plain value | `value(its CBOR)` |
+| Text of more than 4,096 bytes in UTF-8 | `top(root, kind 3, number of bytes)`, over a list (§8.3) of `piece(bytes)`: pieces of 4,096 bytes, the last with what is left. A piece may end inside a character |
+| Byte string of more than 4,096 bytes | the same with kind 4 |
+| Record | `record(its 64 bytes)`. Never equal to the byte string with the same bytes |
+| Map, list | §8.3 |
+
+**A plain value has one spelling in CBOR.** Every head is as short as it can be, and no length is left open:
+
+| Value | Bytes |
+|---|---|
+| null, false, true | `f6`, `f4`, `f5` |
+| whole number from −2^64 to 2^64 − 1 | major type 0, or 1 for `−1 − n` |
+| larger whole number | `c2`, or `c3` for `−1 − n`, then a byte string of 9 to 1,024 bytes, the highest first, that does not start with 0. The kernel's decoder has the same limit |
+| any other number | `fb` and the 8 bytes of a double, the highest first. Not allowed: infinities, what is no number, and a whole number between −(2^53 − 1) and 2^53 − 1, zeros of both signs included |
+| text of at most 4,096 bytes | major type 3, well-formed UTF-8 |
+| byte string of at most 4,096 bytes | major type 2 |
+
+**A whole state in CBOR** is what `build` and an edit's value take: plain values as above, longer texts and byte strings the same way, a list as major type 4, a map as major type 5. A map's keys are
+text, byte strings, or whole numbers from −2^63 to 2^63 − 1, each once, the shorter encoding first and those of one length by their bytes. Nothing may follow the end. Anything else is `Value` (§8.9). A record has no CBOR; it comes in by an edit.
+
+**From JavaScript.** `null`, `boolean`, `string`, `number`, `bigint`, `Uint8Array`, arrays, `Map`, and objects whose prototype is `Object.prototype` or `null`. −0 is 0. `undefined` as an object's member is no member; in an array or a `Map` it is null.
+An object and a `Map` with the same members are one state. All else is refused: a `Date`, a `Set`, an instance of a class, a function, a symbol, a text with a lone surrogate.
+
+### 8.5 Depth
+
+Every value lies at most 256 steps below the root, as in the kernel's encoder. A map or list may stand 256 steps deep if it is empty. A long text counts like any plain value, wherever it stands. This holds for
+`build`, for edits, and for what a witness shows, and it has nothing to do with the 256 levels inside one map. A path of more than 256 steps leads nowhere: reading it says that nothing is there, without looking.
+
+### 8.6 Private states
+
+The **places** of a state are its root, the value of each entry of a map, and each item of a list. In a private state each place has a secret and stands under a blind:
+
+```text
+secret of the root          = secret(state key)                                     the state key has 32 bytes
+secret of a map's member    = secret(secret of the map's place  ‖ place of its key)
+secret of a list's item     = secret(secret of the list's place ‖ its number as 32 bytes)
+
+salt of a place             = salt(its secret ‖ digest of what stands there)
+what stands there, blinded  = blind(salt ‖ digest of what stands there)
+```
+
+- "Digest of what stands there" is made as in §8.3 and §8.4, with the *blinded* digests of the members and items inside.
+- Secrets and salts have 32 bytes. An item's number has 32 bytes too, the lowest first, so that input always has 64.
+- The pieces of a long text are no places. They have no secret and no blind.
+- The root of a private state is the blind of its root place.
+
+### 8.7 Witnesses
+
+A witness has the state's nodes as far as somebody opened them. Its first byte says the form: 0 public, 1 private. Then the root's place, and every part before what is inside it. Nothing follows.
+
+```text
+place:            0 ‖ digest (32)                              closed: what stands there, blinded in a private state
+                  1 ‖ [salt] ‖ length (4) ‖ plain value in CBOR
+                  2 ‖ [salt] ‖ record (64)
+                  3 ‖ [salt] ‖ count (8) ‖ part of a map
+                  4 ‖ [salt] ‖ count (8) ‖ part of a list      nothing after the count if it is 0
+                  5 ‖ [salt] ‖ count (8) ‖ root (32)           long text
+                  6 ‖ [salt] ‖ count (8) ‖ root (32)           long byte string
+[salt]            32 bytes in form 1, nothing in form 0
+part of a map:    0 ‖ digest (32)                              closed
+                  7                                            empty
+                  8 ‖ place (32) ‖ place:                      an entry: the hash of its key, then its place as above
+                  9 ‖ left part ‖ right part
+part of a list,   0 ‖ digest (32)                              closed
+l > 0 levels up:  9 ‖ left part ‖ right part                   without the right part if it starts at or past the count
+at level 0:       place
+```
+
+**A reader takes it exactly if all of this holds:**
+
+1. The first byte is 0 or 1, every part begins with a byte allowed there, and the bytes end where the root's place ends.
+2. It has no more bytes and nodes than the reader's limits. Each byte that begins a place or a part is one node.
+3. No closed part is 32 zeros.
+4. A plain value is one, in its one spelling, with at most 4,096 bytes of text or byte string.
+5. Every count is at most 2^53 − 1, and that of a long text or byte string more than 4,096.
+6. No map goes below 256 turns. An entry's place agrees with the turns that lead to it.
+7. Beside an empty part of a map stands an inner node, opened. (An entry alone in its part would have to stand higher, and both sides empty would be one empty part.)
+8. A map's count is the number of its entries if no part is closed, and at least the number of entries and closed parts otherwise.
+9. No place lies more than 256 steps below the root.
+10. The digests made from it by §8.3 to §8.6, with the salts it brings, lead to the root that the reader has.
+
+The reader cannot check a salt without the secret. Whoever has the secret does, with each edit (§8.8). **The bare digest under a blind has no form here**: a closed place shows the blind's digest, and an open one shows the salt together
+with what stands there. No read and no edit needs the bare digest, and with it anyone could try guesses at a short value. An edited place whose old content nobody looks at stays closed.
+
+**The witness for what somebody looked at** has these parts open and all others closed. So two implementations make the same bytes.
+
+- *Reading a path:* the root's place; then for each step the inner nodes on the way and, in a map, the entry they end in, also another key's; and the place that is there.
+- *An edit:* for each map or list it goes through, its place, and in it:
+  - in a map, for each key changed or gone through, the inner nodes on the way to it and the entry they end in; and where the change leaves one side of an inner node empty, the top node of the other side;
+  - in a list whose count goes from `c` to `c'`, each inner node over the items `s` to `s + 2^l − 1` that has a changed item which stays or is gone through, or, if the count changes, with `s < min(c, c') < s + 2^l`. If `c'` is 0, none.
+- *An edit at the empty path:* the root's place and nothing in it.
+- An inner node of a map beside an empty part is open always (rule 7).
+
+A witness can be made from a witness, by anybody who holds one, without a secret: it closes parts, and shows salts it was given.
+
+**Limits that follow from a request.** With `k` lookups of a key in a map, `i` of an item in a list, `L` levels of those lists together, `p` paths, and `v` bytes of plain values read, an honest witness has at most
+
+```text
+bytes  1 + k · (41 + 256 · 34 + 66) + 41 · i + 34 · L + 97 · p + v
+nodes  516 · k + i + 2 · L + 2 · p
+```
+
+A reader who does not know the lists' lengths counts every step as a lookup in a map, which is always more (a list has at most 53 levels), and takes 4,099 for `v`.
+
+### 8.8 Reading and changing
+
+**Reading** a path gives nothing, or what is there with its digest (blinded in a private state): a plain value, a record, or a map, list or long text with its count. A map has nothing at a step whose place it does not have. A list has something only at a whole number from 0 to its count − 1.
+Nothing is below a plain value, a record or a long text. Whatever would have to be opened and is closed is `Missing`, never "nothing".
+
+**An edit** is a set of changes, made all at once, whose order says nothing. Each has a path and sets a state in CBOR there, sets a record, or takes away what is there. It is refused (`Edit`) if:
+
+- a step is no step, or a path has more than 256;
+- one path is another's, or its beginning;
+- something is taken away at the empty path;
+- without its last step, a path does not lead to a map or a list in the *old* state;
+- in a list, a last step is no whole number from 0 up. With `c` items before: if any are taken away, they must be exactly the last ones, `f` to `c − 1`, and none may be set from `f` on; if none are, those set from `c` on must be `c`, `c + 1` and so on without a gap;
+- a map or list would have more than 2^53 − 1 entries.
+
+Taking away a key that a map does not have changes nothing. A set that would lie deeper than 256 steps is `Value`. No changes at all give the same state, and nothing is looked at.
+
+**Secrets.** An edit of a private state needs the secret of its root. At the root's place and at every place it goes through, `salt(secret ‖ digest)` must be the salt that stands there. A wrong secret, none, or one for a public state is refused (`Edit`).
+An edit at the empty path looks at the root before anything else, by the same rule. If the root is closed, that is `Missing`, for a public state too. So a private state stays private and a public one public. For every private state and edit, the result is
+the private form, under the same secret, of what the edit makes of the public state.
+
+**Neighbours.** In a private state, a witness that shows neighbours is made only if the caller says that it may be (`Neighbour` otherwise). That is one for which, in some map, a key was found missing, put in or taken away
+while the map had, before, more entries than those that this read or edit asked for. The rule goes by counts and not by what happens to stand there, so that a program does not work by luck.
+
+### 8.9 What an error means
+
+| Error | Meaning | Whose doing |
+|---|---|---|
+| `Missing`, with the digest of the closed part | The answer lies in a part that was not handed over. An answer, neither yes nor no | Whoever brought the witness |
+| `Witness` | The bytes are no witness for this root within the limits | Whoever brought it |
+| `Edit` | The change makes no sense in this state, or the secret is not this state's | Whoever asked for the change, or gave the secret |
+| `Value` | The bytes are no state in its one spelling, or it would lie too deep | Whoever made them |
+| `Neighbour` | The witness would show other entries' places, and the caller did not allow it | The caller. The state is as it was |
+| `Memory` | This device has no room. **Never a verdict**: another device may well do it | The device |
+
+A judge gives a verdict on a step only by `Edit` and `Value`, and only with a witness that was taken and a secret that the root's salt confirms. After any error the state is as it was. If several errors apply to one call, which of them comes is not fixed.

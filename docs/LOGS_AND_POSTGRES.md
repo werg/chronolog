@@ -7,7 +7,7 @@ replaces that. It adds questions and a second, smaller form of evidence.
 
 ## 1. What a log can show Namlu
 
-"Now" is branch `answers`. "Path" is a signed header and salted paths in the [state tree](STATE_TREE.md); no proof
+"Now" is branch `answers`. "Path" is a signed header and paths in the [state tree](STATE_TREE.md); no proof
 system. "Hidden" needs a proof that hides. Path sizes are estimates for one to three signers.
 
 | Question | Now | Path | Hidden |
@@ -90,15 +90,15 @@ Showing the raw rows would take a dozen paths and reveal much of the group. So t
   entry, that end would have to be rewritten up to 100,000 times whenever the source speaks. So such a way names its
   delegation, and the end stands once, in `word/<alias>`. It takes two paths, and it also runs out by itself. A delegation
   without `maxStalenessMs` never does. A reader can ask for a limit of its own on `word/<alias>`.
-- **The authority domain is not secret from the log's own service**, which needs it to check writes. So its salts protect
-  against Namlu and other readers, and the service gets the salt key. In a private log the app's domains
+- **The authority domain is not secret from the log's own service**, which needs it to check writes. So its blinds protect
+  against Namlu and other readers, and the service gets the state key. In a private log the app's domains
   stay closed to the service, as now.
 
 ## 3. Hiding who
 
 These are two levels, and an app should say which one it needs.
 
-**(a) One value and nothing else.** Salted paths. Works as soon as the tree exists.
+**(a) One value and nothing else.** Paths in a private state. Works as soon as the tree exists.
 
 **(b) Some member with role R, unnamed.** The obvious way is a signature inside a hiding proof: 76 to 93 s and about 1.4 MB
 for one ML-DSA signature, measured. There is a much cheaper way:
