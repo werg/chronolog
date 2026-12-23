@@ -149,6 +149,12 @@ export class SeatSecrets {
     this.#keep({ ...lasting, keyrings: [...keyrings] })
   }
 
+  /** The groups of this person's secrets that the log names. */
+  groups(): string[] {
+    const seat = this.#seat()
+    return [seat?.changing, seat?.lasting].flatMap(digest => (digest === undefined ? [] : [SEAT_GROUP + bytesToHex(digest)]))
+  }
+
   /** Whether `group` is one of this person's secrets on the log. */
   names(group: string): boolean {
     const seat = this.#seat()

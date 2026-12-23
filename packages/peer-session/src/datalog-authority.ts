@@ -6349,12 +6349,11 @@ export function replayAuthority(
 
 export type HostRequestAction =
   | 'store_lockboxes'
-  | 'pull'
+  | 'read'
   | 'publish_export'
   | 'delete_log'
   | 'restore_log'
   | 'put_content'
-  | 'boot'
   | 'signal_poll'
   | 'fetch_lockbox'
   | 'list_lockboxes'

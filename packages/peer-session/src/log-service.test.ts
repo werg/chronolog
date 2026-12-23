@@ -106,7 +106,7 @@ const spoken = (url: string) => `${url}${url.includes('?') ? '&' : '?'}protocol=
 const HERE = 'http://service.test'
 
 /** A request to open the log as `signer`. */
-const bootAs = (signer: ReturnType<typeof createLogIdentity>, logId: string, issuedAtMs: number) => signHostRequest({ to: HERE, action: 'boot', logId, body: null, issuedAtMs, signer })
+const bootAs = (signer: ReturnType<typeof createLogIdentity>, logId: string, issuedAtMs: number) => signHostRequest({ to: HERE, action: 'read', logId, body: null, issuedAtMs, signer })
 
 function overHttp(host: LogServiceHost, methods?: Parameters<typeof createLogServiceHandler>[1]) {
   const handler = createLogServiceHandler(host, methods)
@@ -245,7 +245,7 @@ describe('hosted log service', () => {
     const get = async (args: unknown[]) => (await handler(new Request(spoken(`${base}/pullAfter?a=${encodeURIComponent(encodeLogWire(args))}`))))!
     expect((await get([logId,'authority',''])).headers.get('cache-control')).toBe('no-store')
     expect((await get([logId,'authority','',{reader:{}}])).status).toBe(400)
-    const reader = signHostRequest({ to: HERE, action: 'pull', logId, signer: owner, issuedAtMs: Date.now(), body: { domain: 'authority' } })
+    const reader = signHostRequest({ to: HERE, action: 'read', logId, signer: owner, issuedAtMs: Date.now(), body: null })
     expect((await client.pullAfter(logId,'authority','')).entries).toEqual([])
     expect((await client.pullAfter(logId,'authority','',{reader})).entries).toEqual([])
     expect(requests.map(r => r.method)).toEqual(['GET', 'POST'])
@@ -475,7 +475,7 @@ describe('hosted log service', () => {
     await expect(first.service.getEntriesByFactIds(genesis.logId, 'team', [])).rejects.toThrow('PULL_UNAUTHORIZED')
     expect(
       await first.service.getEntriesByFactIds(genesis.logId, 'team', [], {
-        reader: signHostRequest({ to: HERE, action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: member }),
+        reader: signHostRequest({ to: HERE, action: 'read', logId: genesis.logId, body: null, issuedAtMs: Date.now(), signer: member }),
       }),
     ).toEqual([])
 
@@ -660,7 +660,7 @@ describe('hosted log service', () => {
       const readStart = keys.length
       writes = 0
       await host.boot({ logId, reader: bootAs(owner, logId, signed.issuedAtMs) })
-      const signPull = () => signHostRequest({ to: HERE, ...signed, action: 'pull', body: { domain: 'inner' } })
+      const signPull = () => signHostRequest({ to: HERE, ...signed, action: 'read', body: null })
       const reader = signPull()
       await host.pullAfter(logId, 'inner', '', { reader })
       await host.pullAfter(logId, 'inner', '', { reader })
@@ -923,7 +923,7 @@ describe('hosted log service', () => {
     })
     const emptyMsg = { v: 1 as const, ranges: [] }
     await expect(host.reconcileUnsequenced(genesis.logId, 'priv', emptyMsg)).rejects.toThrow('PULL_UNAUTHORIZED')
-    const reader = signHostRequest({ to: HERE, action: 'pull', logId: genesis.logId, body: { domain: 'priv' }, issuedAtMs: Date.now(), signer: owner })
+    const reader = signHostRequest({ to: HERE, action: 'read', logId: genesis.logId, body: null, issuedAtMs: Date.now(), signer: owner })
     const rec = await host.reconcileUnsequenced(genesis.logId, 'priv', emptyMsg, { reader })
     expect(rec.haveIds).toEqual([])
 
@@ -1271,7 +1271,7 @@ describe('hosted log service', () => {
     })
     const pull = () =>
       host.service.pullAfter(genesis.logId, 'team', '', {
-        reader: signHostRequest({ to: HERE, action: 'pull', logId: genesis.logId, body: { domain: 'team' }, issuedAtMs: Date.now(), signer: owner }),
+        reader: signHostRequest({ to: HERE, action: 'read', logId: genesis.logId, body: null, issuedAtMs: Date.now(), signer: owner }),
       })
     await expect(pull()).resolves.toBeDefined()
     suspended.add('agent:a1')

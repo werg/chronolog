@@ -325,7 +325,7 @@ describe.each(Object.keys(STORES))('content goes with the entries that name it (
     expect(await t.host.submitTogether(logId, { entries })).toEqual(done)
     expect(await rows()).toEqual(after)
     for (const domain of ['app', 'inner']) expect((await t.open().getEntriesByFactIds(logId, domain, [], domain === 'app' ? undefined : {
-      reader: signHostRequest({ to: t.host.address, action: 'pull', logId, signer: t.owner, issuedAtMs: clock.ms, body: { domain } }) }))).toBeDefined()
+      reader: signHostRequest({ to: t.host.address, action: 'read', logId, signer: t.owner, issuedAtMs: clock.ms, body: null }) }))).toBeDefined()
     expect(await epochs(t.open())).toMatchObject({ [group]: { currentEpoch: 1 } })
   })
 })

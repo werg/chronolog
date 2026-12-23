@@ -54,7 +54,7 @@ async function page({ sealed = false, asked = ASKED }: { readonly sealed?: boole
     for (const app of [a, ...apps]) await app.sync()
   }
   const add = async (title: string) => { const op = await a.write('notes', 'add', { title }); await settle(); return op.id }
-  const latest = async () => (await host.getLatestCheckpoint(genesis.logId, 'app', { reader: signHostRequest({ action: 'pull', to: host.address, logId: genesis.logId, body: { domain: 'app' }, issuedAtMs: clock.t, signer: owner }) }))!
+  const latest = async () => (await host.getLatestCheckpoint(genesis.logId, 'app', { reader: signHostRequest({ action: 'read', to: host.address, logId: genesis.logId, body: null, issuedAtMs: clock.t, signer: owner }) }))!
   return { clock, now, owner, admin, reader, kept, host, genesis, key, a, open, settle, add, latest }
 }
 
@@ -79,6 +79,8 @@ function slow(host: LogServiceApi) {
 describe('the picture beside a checkpoint', () => {
   it.each([{ sealed: false }, { sealed: true }])('comes with the first answer and costs no request: sealed $sealed', async ({ sealed }) => {
     const p = await page({ sealed })
+    // The first time a member opens the page it stores its person's secret, whatever it asks for
+    await (await p.open(p.reader)).caughtUp()
     for (const title of ['one', 'two', 'three']) await p.add(title)
     await p.a.publishCheckpoint()
     expect(p.a.pictureGaps.size).toBe(0)
@@ -105,7 +107,7 @@ describe('the picture beside a checkpoint', () => {
     const without = await p.open(p.reader, { at: plain.at })
     await without.caughtUp()
     await without.query('notes', { all: false })
-    expect(calls.length).toBeLessThanOrEqual(plain.calls.length)
+    expect(calls).toEqual(plain.calls)
   })
 
   it('is sealed like its domain, and whoever does not read the domain gets none', async () => {

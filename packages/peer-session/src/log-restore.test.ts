@@ -81,7 +81,7 @@ function deviceSession(host: LogServiceApi, genesis: DomainLogGenesis, who: LogP
 /** Where these services are reached: what their requests are made out to. */
 const HERE = 'http://service.test'
 const pullRequest = (logId: string, domain: string, signer: LogPrincipalIdentity = owner) =>
-  signHostRequest({ to: HERE, action: 'pull', logId, body: { domain }, issuedAtMs: now(), signer })
+  signHostRequest({ to: HERE, action: 'read', logId, body: null, issuedAtMs: now(), signer })
 const restoreRequest = (logId: string, step: RestoreStep, signer: LogPrincipalIdentity = owner) =>
   signHostRequest({ to: HERE, action: 'restore_log', logId, body: { step }, issuedAtMs: now(), signer })
 

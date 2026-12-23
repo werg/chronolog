@@ -887,7 +887,7 @@ describe('host actions need signed facts or signed requests', () => {
 
   it('accepts a signed boot only while fresh', async () => {
     const { host, clock, writer, genesis } = await teamLog()
-    const bootAs = (issuedAtMs: number) => signHostRequest({ to: host.address, action: 'boot', logId: genesis.logId, body: null, issuedAtMs, signer: writer })
+    const bootAs = (issuedAtMs: number) => signHostRequest({ to: host.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs, signer: writer })
     const proof = bootAs(clock.ms)
     expect((await host.boot({ logId: genesis.logId, reader: proof })).authenticated).toBe(true)
     expect((await host.boot({ logId: genesis.logId, reader: proof })).authenticated).toBe(true)

@@ -1,5 +1,5 @@
 import { NegentropyReconciler, type NegentropyMessage } from '@chronolog/kernel'
-import type { HostRequestAction, SignedHostRequest } from './datalog-authority.js'
+import type { SignedHostRequest } from './datalog-authority.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { LogSession } from './log-session.js'
 
@@ -11,7 +11,7 @@ export interface LogSessionReconcileAccess {
   readonly host: LogSession['host']
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   readonly logId: LogSession['logId']
-  request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
+  readRequest(): SignedHostRequest<null>
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   rebuildDomainEngine(domain: string): Promise<void>
 }
@@ -31,7 +31,7 @@ export async function reconcileWithHost(session: LogSessionReconcileAccess,
     rounds += 1
     const sent = msg
     const hostRes = await session.withHostClock(() => session.host!.reconcileUnsequenced(session.logId, domain, sent, {
-      reader: session.request('pull', session.logId, { domain }),
+      reader: session.readRequest(),
     }))
     for (const id of hostRes.haveIds) needFromHost.add(id)
     for (const id of hostRes.needIds) hostNeeds.add(id)
@@ -49,7 +49,7 @@ export async function reconcileWithHost(session: LogSessionReconcileAccess,
     needFromHost.size === 0
       ? []
       : await session.withHostClock(() => session.host!.getEntriesByFactIds(session.logId, domain, [...needFromHost], {
-          reader: session.request('pull', session.logId, { domain }),
+          reader: session.readRequest(),
         }))
   const {added:downloaded} = await session.ingestEntries(domain,missingEntries)
   if (downloaded > 0) {

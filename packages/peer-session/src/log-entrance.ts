@@ -7,7 +7,7 @@ import { bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { importSigningPrivateKey } from '@chronolog/protocol'
 import type { LogStanding } from './authority-standing.js'
 import {
-  AUTHORITY_DOMAIN, createAuthorityFact, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
+  createAuthorityFact, inviteIdOf, PROPOSAL_TTL_MS, signHostRequest, signInviteRedeem, validDisplayName,
   type AuthorityAssertion, type HostRequestAction, type JoinAttestation,
 } from './datalog-authority.js'
 import { openRecoveryShare, rebuildRecoveryKeyring, recoveryMatchCode, sealRecoveryShare } from './log-recovery.js'
@@ -41,9 +41,10 @@ export type LogJoin = (
   readonly displayName?: string
 }
 
-/** What a join brought: `genesis` opens the log, or is null while somebody has to let the device in. */
+/** What a join brought: `genesis` opens the log. While somebody has to let the device in it is null, and `standing` says how it stands. */
 export interface LogEntered {
   readonly genesis: DomainLogGenesis | null
+  readonly standing: LogStanding | null
   readonly entry: StoredLogEntry
   readonly lockboxes: readonly GroupLockbox[]
 }
@@ -76,7 +77,7 @@ export class LogEntrance {
 
   /** The genesis, which opens the log, for a key that reads it. */
   async genesis(): Promise<DomainLogGenesis> {
-    return this.#checked(await this.#inTime(() => this.#o.host.genesisOf(this.#o.logId, { reader: this.#request('pull', { domain: AUTHORITY_DOMAIN }) })))
+    return this.#checked(await this.#inTime(() => this.#o.host.genesisOf(this.#o.logId, { reader: this.#request('read', null) })))
   }
 
   /**
@@ -99,7 +100,7 @@ export class LogEntrance {
     const res = await this.#inTime(() => host.selfAdmit(logId, { joinFact: this.#fact(identity, assertions, issuedAt(how)), ...(how.lockboxes !== undefined ? { lockboxes: how.lockboxes } : {}) }))
     if (!res.ok) throw Object.assign(new Error(`JOIN_REJECTED: ${res.code}`), { code: res.code })
     if (res.genesis !== null) this.#checked(res.genesis)
-    return { genesis: res.genesis, entry: res.entry, lockboxes: res.lockboxes }
+    return { genesis: res.genesis, standing: res.standing, entry: res.entry, lockboxes: res.lockboxes }
   }
 
   async #admission(how: LogJoin): Promise<AuthorityAssertion[]> {
@@ -142,12 +143,12 @@ export class LogEntrance {
    */
   async requestRecovery(options: { readonly label?: string; readonly attestation?: JoinAttestation } = {}): Promise<{ readonly matchCode: string; readonly readyAtMs: number; readonly standing: LogStanding }> {
     const { logId, identity } = this.#o
-    await this.#settle(identity, () => [{
+    const answered = await this.#settle(identity, () => [{
       relation: 'recovery_request', wrapKeyHex: bytesToHex(identity.wrapPublicKey),
       ...(options.label !== undefined ? { label: options.label } : {}),
       ...(options.attestation !== undefined ? { attestation: options.attestation } : {}),
     }], options.attestation?.issuedAtMs)
-    const standing = await this.standing(), { recovery } = standing
+    const standing = answered ?? await this.standing(), { recovery } = standing
     if (recovery === null) throw refused('AUTHORITY_RECOVERY_REQUEST_UNKNOWN')
     return { matchCode: recoveryMatchCode(logId, identity.publicKeyHex), readyAtMs: recovery.readyAtMs, standing }
   }
@@ -191,9 +192,11 @@ export class LogEntrance {
     return keyring
   }
 
-  async #settle(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<void> {
+  /** How `author` stands after it, where it does not read the log. */
+  async #settle(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<LogStanding | undefined> {
     const res = await this.#submit(author, assertions, notBefore)
     if (!res.ok) throw refused(res.code, res.reason)
+    return res.standing
   }
 
   #submit(author: LogPrincipalIdentity, assertions: (atMs: number) => readonly AuthorityAssertion[], notBefore?: number): Promise<AuthorityFactResult> {

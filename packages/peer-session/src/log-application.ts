@@ -4350,11 +4350,10 @@ export class LogApplicationSession {
   async join(how: LogJoin): Promise<void> {
     this.#joining++
     try {
-      const { genesis, lockboxes } = await this.session.entrance.join(how, this.session.seatSecrets)
+      const { standing, lockboxes } = await this.session.entrance.join(how, this.session.seatSecrets)
       // The sync brings the rights; keys the service sealed in its answer wait for them
       await this.session.ingestPeerLockboxes(lockboxes)
-      if (genesis === null) await this.session.standing()
-      else this.session.takeStanding(null)
+      this.session.takeStanding(standing)
     } finally { this.#joining-- }
     await this.#hear()
   }
@@ -5655,7 +5654,7 @@ export class LogApplicationSession {
   /** The service has new boxes: whether one may be for this device, for a group's key or its person's secrets. */
   #lacksKeys(): boolean {
     this.#sharedKeys = null
-    this.session.seatSecrets.boxesCame()
+    this.session.boxesCame()
     return this.#missingKeys().length > 0 || this.session.seatSecrets.waits
   }
 

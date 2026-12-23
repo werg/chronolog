@@ -1,5 +1,6 @@
 import type { defaultTrackRule } from './release-track.js'
 import type { BlobReference } from './content-bytes.js'
+import type { LogStanding } from './authority-standing.js'
 import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-signatures.js'
 import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
@@ -482,7 +483,8 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
+  /** `standing`: how the author stands now, where it has no right to read the log (`LogService.standing`). */
+  | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean; readonly standing?: LogStanding }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
   /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */

@@ -250,7 +250,7 @@ function anchorsFromOf(given: unknown): ReadonlyMap<string, number> | undefined 
 }
 /** The requests that only read. */
 const READS: Readonly<Record<HostRequestAction, boolean>> = {
-  pull: true, boot: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
+  read: true, standing: true, fetch_lockbox: true, list_lockboxes: true, lockbox_presence: true,
   // It opens a stream, and its relay remembers it (`#checkSignalRequest`)
   signal_poll: false,
   store_lockboxes: false, publish_export: false, delete_log: false, restore_log: false, put_content: false,
@@ -273,11 +273,11 @@ interface SubmitWaiter {
 }
 
 /**
- * Who asks for entries of a domain that is not open to anybody (`isOpen`): a signed `pull` request by a reader of the log.
- * It serves for every read of that domain until it is `REQUEST_FRESHNESS_MS` old; each read asks anew whether its signer may.
+ * Who asks for what is not open to anybody (`isOpen`): a signed `read` request by a reader of the log. One serves for every
+ * read of the log until it is `REQUEST_FRESHNESS_MS` old. Each read asks anew whether its signer may read that domain.
  */
-export interface DomainReader {
-  readonly reader?: SignedHostRequest<{ readonly domain: string }>
+export interface LogReader {
+  readonly reader?: SignedHostRequest<null>
 }
 
 /** `new LogService(options)`. An unknown key is refused (`OPTION_UNKNOWN:<key>`). */
@@ -1236,10 +1236,14 @@ export class LogService {
       const log = await this.#getLog(logId)
       const checked = await this.#checkRequest(log, request, 'standing', null)
       if (!checked.ok) throw new Error(checked.reason)
-      const standing = standingOf(authorityGenesisOf(log.genesis), log.authority, checked.signerHex, this.#now())
-      const reads = standing.reads || isOpen(log.genesis)
-      return { ...standing, reads, nowMs: this.#now(), removal: standing.removed && !reads ? await this.#removalOf(log, checked.signerHex, request.body.sinceMs ?? 0) : [] }
+      const standing = this.#standing(log, checked.signerHex)
+      return { ...standing, nowMs: this.#now(), removal: standing.removed && !standing.reads ? await this.#removalOf(log, checked.signerHex, request.body.sinceMs ?? 0) : [] }
     })
+  }
+
+  #standing(log: HostLogState, principalHex: string): LogStanding {
+    const standing = standingOf(authorityGenesisOf(log.genesis), log.authority, principalHex, this.#now())
+    return { ...standing, reads: standing.reads || isOpen(log.genesis) }
   }
 
   /** The rights' entries dated from `sinceMs` through the fact that removed `principalHex`, the last page of them, where it read them until then. */
@@ -1263,7 +1267,7 @@ export class LogService {
       /** Lockboxes of epochs the fact starts or lists; kept only if the fact settles, and it settles only if they are all kept. */
       readonly lockboxes?: readonly GroupLockbox[]
       /** Entry and statement cursors for an optional authority pull in the same round trip. */
-      readonly catchUp?: { readonly entries: string; readonly anchors: string; readonly votes: string; readonly reader?: SignedHostRequest<{ readonly domain: string }> }
+      readonly catchUp?: { readonly entries: string; readonly anchors: string; readonly votes: string } & LogReader
     },
   ): Promise<AuthorityFactResult> {
     const result = await this.#run(() => this.#submitAuthorityFact(logId, fact, options))
@@ -1672,8 +1676,11 @@ export class LogService {
 
   async #submitAuthorityFact(logId: string, fact: SignedFact, options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
     const log = await this.#getLog(logId), result = await this.#judgeAuthorityFact(log, fact, options)
+    const authorHex = bytesToHex(fact.author)
+    if (this.#allows(log, authorHex, 'read', logId)) return result
+    if (result.ok) return { ...result, standing: this.#standing(log, authorHex) }
     // Why, in words, is for those who read the log
-    return result.ok || isOpen(log.genesis) || this.#allows(log, bytesToHex(fact.author), 'read', logId) ? result : { ...result, reason: result.code }
+    return isOpen(log.genesis) ? result : { ...result, reason: result.code }
   }
 
   async #judgeAuthorityFact(log: HostLogState, fact: SignedFact, options?: { readonly lockboxes?: readonly GroupLockbox[] }): Promise<AuthorityFactResult> {
@@ -1821,7 +1828,7 @@ export class LogService {
    * RTT #2 for brand-new devices: the device's signed `join` fact, carrying an issuer attestation,
    * is checked by the authority fold at the authority clock (§1.1, §11.2). What the device then
    * holds comes from the page's grants (to its account, `@signed-in`, its org groups), never from the device.
-   * The answer has what it opens the log with: `genesis`, or null while it does not read the log.
+   * The answer has what it opens the log with: `genesis`. While it does not read the log that is null, and `standing` says how it stands.
    */
   selfAdmit(
     logId: string,
@@ -1830,7 +1837,7 @@ export class LogService {
       readonly lockboxes?: readonly GroupLockbox[]
     },
   ): Promise<
-    | { readonly ok: true; readonly entry: StoredLogEntry; readonly lockboxes: readonly GroupLockbox[]; readonly genesis: DomainLogGenesis | null }
+    | { readonly ok: true; readonly entry: StoredLogEntry; readonly lockboxes: readonly GroupLockbox[]; readonly genesis: DomainLogGenesis | null; readonly standing: LogStanding | null }
     | Extract<AuthorityFactResult, { readonly ok: false }>
   > {
     return this.#run(async () => {
@@ -1838,7 +1845,7 @@ export class LogService {
       const res = await this.#submitAuthorityFact(logId, params.joinFact, params.lockboxes ? { lockboxes: params.lockboxes } : undefined)
       if (!res.ok) return res
       const log = await this.#getLog(logId)
-      return { ok: true, entry: res.entry, lockboxes: await this.#lockboxesFor(log, deviceHex), genesis: this.#reads(log, deviceHex) ? log.genesis : null }
+      return { ok: true, entry: res.entry, lockboxes: await this.#lockboxesFor(log, deviceHex), ...(this.#reads(log, deviceHex) ? { genesis: log.genesis, standing: null } : { genesis: null, standing: this.#standing(log, deviceHex) }) }
     })
   }
 
@@ -1850,7 +1857,7 @@ export class LogService {
   async boot(request: BootRequest): Promise<BootResponse> {
     const { reader } = request
     // The signature is checked outside the write queue: it takes time and changes nothing
-    const problem = reader === undefined ? null : this.#requestProblem(reader, 'boot', request.logId)
+    const problem = reader === undefined ? null : this.#requestProblem(reader, 'read', request.logId)
     if (problem !== null) throw new Error(problem)
     return await (async () => {
       let log: HostLogState
@@ -2539,7 +2546,7 @@ export class LogService {
     return pendingEntry
   }
 
-  getLatestCheckpoint(logId: string, domain: string, options?: DomainReader): Promise<BootCheckpoint | null> {
+  getLatestCheckpoint(logId: string, domain: string, options?: LogReader): Promise<BootCheckpoint | null> {
     return this.#run(async () => {
       await this.#checkDomainRead(await this.#getLog(logId), domain, options?.reader)
       return this.#get<LogCheckpoint>(EntryKeys.checkpoint(logId, domain))
@@ -2608,12 +2615,12 @@ export class LogService {
     })
   }
 
-  /** Check a read of `domain`: open to anybody (`isOpen`), or a signed `pull` request by a reader of the log. */
-  async #checkDomainRead(log: HostLogState, domain: string, reader: SignedHostRequest<{ readonly domain: string }> | undefined): Promise<DomainRecord> {
+  /** Check a read of `domain`: open to anybody (`isOpen`), or a signed `read` request by a reader of the log. */
+  async #checkDomainRead(log: HostLogState, domain: string, reader: SignedHostRequest<null> | undefined): Promise<DomainRecord> {
     const spec = genesisRecordOf(log.genesis, domain)
     if (spec === undefined ? !isOpen(log.genesis) : !isOpen(log.genesis, domain)) {
-      if (reader === undefined || reader.body.domain !== domain) throw new Error('PULL_UNAUTHORIZED')
-      const checked = await this.#checkRequest(log, reader, 'pull', 'read')
+      if (reader === undefined) throw new Error('PULL_UNAUTHORIZED')
+      const checked = await this.#checkRequest(log, reader, 'read', 'read')
       if (!checked.ok) throw new Error(`PULL_UNAUTHORIZED:${checked.reason}`)
     }
     // Which domains a private log has is its readers' to know
@@ -2659,7 +2666,7 @@ export class LogService {
     logId: string,
     domain: string,
     cursor: string,
-    options?: DomainReader & {
+    options?: LogReader & {
       /** The statement cursor (`nextAnchors` of the last page); '' or absent from the first. */
       readonly anchorsAfter?: string
       /**
@@ -2723,7 +2730,7 @@ export class LogService {
     logId: string,
     domain: string,
     cursor: string,
-    options?: DomainReader & { readonly limit?: number },
+    options?: LogReader & { readonly limit?: number },
   ): Promise<{ readonly anchors: readonly AnchorStatement[]; readonly next: string; readonly more: boolean }> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
@@ -2883,7 +2890,7 @@ export class LogService {
     logId: string,
     domain: string,
     height: number,
-    options?: DomainReader,
+    options?: LogReader,
   ): Promise<CertificatePage> {
     return this.#run(async () => {
       if (!Number.isSafeInteger(height) || height < 0) throw new Error('CERTIFICATE_HEIGHT_INVALID')
@@ -3210,7 +3217,7 @@ export class LogService {
     logId: string,
     domain: string,
     incoming: NegentropyMessage,
-    options?: DomainReader,
+    options?: LogReader,
   ): Promise<{
     readonly nextMessage: NegentropyMessage | null
     readonly haveIds: readonly string[]
@@ -3227,7 +3234,7 @@ export class LogService {
     logId: string,
     domain: string,
     factIds: readonly string[],
-    options?: DomainReader,
+    options?: LogReader,
   ): Promise<readonly StoredLogEntry[]> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
@@ -3458,7 +3465,7 @@ export class LogService {
   }
 
   /** A log's genesis, as part of its rights: anyone checks it against the log id with `computeGenesisLogId`. */
-  genesisOf(logId: string, options?: DomainReader): Promise<DomainLogGenesis> {
+  genesisOf(logId: string, options?: LogReader): Promise<DomainLogGenesis> {
     return this.#run(async () => {
       const log = await this.#getLog(logId)
       await this.#checkDomainRead(log, AUTHORITY_DOMAIN, options?.reader)

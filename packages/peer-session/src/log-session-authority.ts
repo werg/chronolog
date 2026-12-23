@@ -1,6 +1,6 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
-import { factsNamedIn, AUTHORITY_DOMAIN, signHostRequest } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, type SignedHostRequest } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { AnchorStatement } from './log-anchors.js'
 import type { LogEntrance, LogJoin } from './log-entrance.js'
@@ -52,6 +52,8 @@ export interface LogSessionAuthorityAccess {
   takeCheckpointContent(nodes: readonly TransferredCasNode[]): Promise<void>
   skewMs: number
   openLockbox(lb: GroupLockbox, group: string, epoch: number): Promise<Uint8Array>
+  readRequest(): SignedHostRequest<null>
+  boxesListed(boxes: readonly GroupLockbox[]): void
   readonly entrance: LogEntrance
   readonly seatSecrets: LogSession['seatSecrets']
   pullAuthority(reply?: { readonly from: ServiceCursor; readonly page: PullAfterResponse }): Promise<number>
@@ -164,7 +166,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   for (const [d, from] of session.anchorsFrom) if (from.size > 0) anchorsFrom[d] = [...from]
 
   const bootOnce = (): Promise<BootResponse> => {
-    const reader = wantAuth ? signHostRequest({ action: 'boot', to: session.host!.address, logId: session.logId, body: null, issuedAtMs: session.hostNow(), signer: session.identity }) : undefined
+    const reader = wantAuth ? session.readRequest() : undefined
     return session.host!.boot({
       logId: session.logId,
       ...(reader !== undefined ? { reader } : {}),
@@ -233,6 +235,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     for (const lb of response.lockboxes) {
       try { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ } catch { /* not our lockbox */ }
     }
+    if (wantAuth) session.boxesListed(response.lockboxes)
     let installing: Promise<void> | undefined
     try {
       installing = (await options?.beforeCatchUp?.(response))?.installing

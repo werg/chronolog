@@ -32,6 +32,7 @@ export interface LogSessionRecoveryAccess {
   syncClock(): Promise<void>
   withHostClock<T>(call: () => Promise<T>): Promise<T>
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
+  readRequest(): SignedHostRequest<null>
   readonly identity: LogSession['identity']
   hostNow(): number
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
@@ -152,7 +153,7 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   const host = session.host
   if (host === null) throw new Error('SESSION_NO_HOST')
   try {
-    await session.withHostClock(() => host.genesisOf(session.logId, { reader: session.request('pull', session.logId, { domain: AUTHORITY_DOMAIN }) }))
+    await session.withHostClock(() => host.genesisOf(session.logId, { reader: session.readRequest() }))
     return { restored: false, entries: 0, lockboxes: 0 }
   } catch (err) {
     if (!errorMessage(err).startsWith('LOG_NOT_FOUND')) throw err

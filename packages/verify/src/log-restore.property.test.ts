@@ -69,7 +69,7 @@ async function served(service: LogService, genesis: DomainLogGenesis, reader: Lo
     for (;;) {
       const page = await service.pullAfter(genesis.logId, domain, cursor, {
         limit: 2, anchorsAfter,
-        ...(privateDomain ? { reader: signHostRequest({ to: service.address, action: 'pull', logId: genesis.logId, body: { domain }, issuedAtMs: now(), signer: reader }) } : {}),
+        ...(privateDomain ? { reader: signHostRequest({ to: service.address, action: 'read', logId: genesis.logId, body: null, issuedAtMs: now(), signer: reader }) } : {}),
       })
       expect(page.entries.length).toBeLessThanOrEqual(2)
       entries.push(...page.entries)

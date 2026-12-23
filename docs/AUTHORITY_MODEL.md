@@ -1097,7 +1097,7 @@ and whom it is made out to (`to`): the web origin the service was reached at, or
 service's key. A service takes only what is made out to it (`REQUEST_ELSEWHERE`), so nobody who gets a request can use it
 at another. A host that serves over a network says where it is reached: `openLogServiceHost({ origins: ['https://…'] })`.
 
-A request to read serves one domain of one log for `REQUEST_FRESHNESS_MS` (five minutes). A session signs one per domain,
+A request to read serves one log for `REQUEST_FRESHNESS_MS` (five minutes). A session signs one,
 keeps it in memory only and uses it until shortly before it ends. What changes something is taken once. Each read is
 checked against the rights as they are at that moment, so a device that is removed reads nothing more, whatever it signed.
 

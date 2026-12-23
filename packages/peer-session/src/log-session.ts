@@ -281,7 +281,7 @@ import {
   noticeTag,
 } from './log-session-wire-limits.js'
 import { type LogCheckpointBundle, checkpointBaseRecord, checkpointStateRoot, encodeCheckpointHeader, readCheckpointBaseRecord, sameCheckpointBase } from './log-session-checkpoint-format.js'
-import type { DomainReader, LogServiceApi } from './log-service-runtime.js'
+import type { LogReader, LogServiceApi } from './log-service-runtime.js'
 import { LogEntrance, type LogJoin } from './log-entrance.js'
 import type { LogStanding } from './authority-standing.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
@@ -1509,7 +1509,7 @@ export class LogSession {
       logId: options.logId, identity: options.identity, store: this.#store,
       registers: () => this.#authorityView?.latest().registers,
       submit: async digests => (await this.submitAuthority([{ relation: 'seat_secret', ...digests }])).ok,
-      fetch: group => this.fetchLockbox(group, 1, options.identity.publicKeyHex),
+      fetch: group => this.#ownLockbox(group, 1),
       keep: async boxes => {
         if (!this.host) return false
         await this.storeLockboxes(boxes)
@@ -2559,7 +2559,7 @@ export class LogSession {
     await this.#authorityPull
   }
 
-  #authorityCursor(): ServiceCursor & DomainReader {
+  #authorityCursor(): ServiceCursor & LogReader {
     return { ...this.#authorityPosition(), ...this.#reader(AUTHORITY_DOMAIN) }
   }
 
@@ -4864,7 +4864,7 @@ export class LogSession {
     const held = this.getGroupKey(group, epoch)
     if (held !== null) return held.key
     if (!this.host) return null
-    const lb = await this.fetchLockbox(group, epoch, this.identity.publicKeyHex)
+    const lb = await this.#ownLockbox(group, epoch)
     if (lb === null) return null
     // A rotation notice or a stale-epoch write can arrive before this replica has pulled
     // the authority receipt that commits the new key. Verify that cut before opening the box.
@@ -5370,7 +5370,7 @@ export class LogSession {
       if (at === undefined) throw err
       // The refusal tells the service's time: signed anew by that, once
       this.#skewMs = Number(at) - this.#now()
-      this.#readers.clear()
+      this.#reading = null
       return call()
     }
   }
@@ -5384,6 +5384,27 @@ export class LogSession {
     return this.#withHostClock(() => this.host!.fetchLockbox(this.logId, signHostRequest({
       action: 'fetch_lockbox', to: this.host!.address, logId: this.logId, body: { group, epoch, recipientHex }, issuedAtMs: this.#hostNow(), signer,
     })))
+  }
+
+  /** This device's boxes that the log named and the service did not have, as `group@epoch`, when it last sent them all (`boot`). */
+  readonly #boxless = new Set<string>()
+
+  /** `boxes` are all the service has for this device. Until a sync without that answer, or word of new ones, nobody asks for the others. */
+  #boxesListed(boxes: readonly GroupLockbox[]): void {
+    this.#boxless.clear()
+    const has = new Set(boxes.map(lb => `${lb.group}@${lb.epoch}`)), lacks = (group: string, epoch: number): void => { if (!has.has(`${group}@${epoch}`)) this.#boxless.add(`${group}@${epoch}`) }
+    for (const group of this.seatSecrets.groups()) lacks(group, 1)
+    for (const [group, { commitments }] of this.#authorityView?.latest().registers.groups ?? []) for (const epoch of commitments.keys()) lacks(group, epoch)
+  }
+
+  /** The service has new boxes: ask it again. */
+  boxesCame(): void {
+    this.#boxless.clear()
+    this.seatSecrets.boxesCame()
+  }
+
+  #ownLockbox(group: string, epoch: number): Promise<GroupLockbox | null> {
+    return this.#boxless.has(`${group}@${epoch}`) ? Promise.resolve(null) : this.fetchLockbox(group, epoch, this.identity.publicKeyHex)
   }
 
   /** Every lockbox sealed to `recipientHex`, asked as `signer` (this device by default). */
@@ -5435,19 +5456,20 @@ export class LogSession {
   }
 
   /** Who asks for `domain`, where not anybody may read it (`isOpen`). */
-  reader(domain: string): DomainReader { return this.#reader(domain) }
+  reader(domain: string): LogReader { return this.#reader(domain) }
 
-  /** The signed read requests in use, by domain: only here, never in the store or in a message. */
-  readonly #readers = new Map<string, SignedHostRequest<{ readonly domain: string }>>()
+  /** The signed read request in use: only here, never in the store or in a message. */
+  #reading: SignedHostRequest<null> | null = null
 
-  #reader(domain: string): DomainReader {
-    if (this.#genesis !== null && isOpen(this.#genesis, domain)) return {}
-    const held = this.#readers.get(domain), age = this.#hostNow() - (held?.issuedAtMs ?? 0)
-    // Signed anew a little before the service would refuse it
-    if (held !== undefined && held.to === this.host?.address && age >= 0 && age < REQUEST_FRESHNESS_MS * 0.9) return { reader: held }
-    const reader = this.#request('pull', this.logId, { domain })
-    this.#readers.set(domain, reader)
-    return { reader }
+  #reader(domain: string): LogReader {
+    return this.#genesis !== null && isOpen(this.#genesis, domain) ? {} : { reader: this.#readRequest() }
+  }
+
+  /** What this device reads the log with, signed anew a little before the service would refuse it. */
+  #readRequest(): SignedHostRequest<null> {
+    const age = this.#hostNow() - (this.#reading?.issuedAtMs ?? 0)
+    if (this.#reading === null || this.#reading.to !== this.host?.address || age < 0 || age >= REQUEST_FRESHNESS_MS * 0.9) this.#reading = this.#request('read', this.logId, null)
+    return this.#reading
   }
 
   #request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B> {
@@ -5792,6 +5814,7 @@ export class LogSession {
    */
   async syncWithHost(afterBoot?: BootResponse): Promise<SessionSyncResult> {
     this.#assertOpen()
+    if (afterBoot === undefined) this.#boxless.clear()
     return this.#requested(async () => {
       const first = await this.#syncWithHostOnce(afterBoot === this.#lastBootResponse ? afterBoot : undefined)
       // Steps left pending past `deferUnclaimedMs` run here now
@@ -11766,6 +11789,8 @@ export class LogSession {
       get skewMs() { return session.#skewMs },
       set skewMs(value) { session.#skewMs = value },
       openLockbox: (...args) => this.#openLockbox(...args),
+      readRequest: () => this.#readRequest(),
+      boxesListed: boxes => { this.#boxesListed(boxes) },
       get entrance() { return session.entrance },
       seatSecrets: this.seatSecrets,
       takeGenesis: genesis => { this.#takeGenesis(genesis) },
@@ -11798,6 +11823,7 @@ export class LogSession {
       syncClock: (...args) => this.#syncClock(...args),
       withHostClock: (...args) => this.#withHostClock(...args),
       request: (action, logId, body) => this.#request(action, logId, body),
+      readRequest: () => this.#readRequest(),
       identity: this.identity,
       hostNow: (...args) => this.#hostNow(...args),
       groupKeys: this.#groupKeys,
@@ -11976,7 +12002,7 @@ export class LogSession {
       get host() { return session.host },
       withHostClock: (...args) => this.#withHostClock(...args),
       logId: this.logId,
-      request: (...args) => this.#request(...args),
+      readRequest: () => this.#readRequest(),
       ingestEntries: (domain, entries) => this.#ingestEntries(domain, entries),
       rebuildDomainEngine: (...args) => this.#rebuildDomainEngine(...args),
     }

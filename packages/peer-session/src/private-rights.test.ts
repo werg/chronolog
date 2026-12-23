@@ -85,7 +85,7 @@ const tells = (answer: string, text: string): boolean => answer.includes(text) |
 function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, domain: string, about: string): Record<LogServiceMethod, (host: LogServiceApi) => unknown> {
   const { logId } = p, at = Date.now()
   const req = <B>(action: HostRequestAction, body: B) => signHostRequest({ to: p.service.address, action, logId, body, issuedAtMs: at, signer: who })
-  const reader = () => ({ reader: req('pull', { domain }) })
+  const reader = () => ({ reader: req('read', null) })
   const authority = (assertions: readonly AuthorityAssertion[]) => createAuthorityFact({ logId, author: who, authorTimeMs: at, assertions })
   const note = signFact({ v: 1, author: who.publicKey, authorTime: at, target: { kind: 'log', logId }, label: GROUP, parts: [{ kind: 'command', topic: 'salaries', command: 'add', input: 1 }] } as never, who.signingSeed)
   const node = { hash: computeCasHash(utf8('mine')), encoded: encodeCasNode(utf8('mine')), partition: 'public' as const }
@@ -94,7 +94,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     info: host => host.info(),
     // Its own log, under the one name it knows
     openLog: host => host.openLog({ genesis: { v: 2, logId } } as never),
-    boot: host => host.boot({ logId, reader: req('boot', null) }),
+    boot: host => host.boot({ logId, reader: req('read', null) }),
     submitAuthorityFact: host => host.submitAuthorityFact(logId, authority([{ relation: 'grant', subject: deviceSubjectOf(who.publicKeyHex), role: 'owner', target: 'page' }])),
     selfAdmit: host => host.selfAdmit(logId, { joinFact: authority([{ relation: 'open_join' }]) }),
     storeLockboxes: host => host.storeLockboxes(logId, req('store_lockboxes', { lockboxes: [] })),
@@ -119,7 +119,7 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     proveExportedViewLookup: host => host.proveExportedViewLookup(logId, 'v', utf8('k')),
     proveExportedViewRange: host => host.proveExportedViewRange(logId, 'v', {}),
     readExportedView: host => host.readExportedView(logId, 'v'),
-    genesisOf: host => host.genesisOf(logId, { reader: req('pull', { domain: 'authority' }) }),
+    genesisOf: host => host.genesisOf(logId, { reader: req('read', null) }),
     beginRestore: host => host.beginRestore({ genesis: { v: 2, logId } } as never),
     restoreRecords: host => host.restoreRecords(logId, {} as never, req('restore_log', { step: {} as never })),
     completeRestore: host => host.completeRestore(logId, req('restore_log', { step: {} as never })),
@@ -172,7 +172,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
     expect(Object.values(secrets)).toContain(p.circle)
     expect(Object.keys(secrets).filter(k => k.startsWith('key ')).length).toBeGreaterThanOrEqual(4)
     // The search finds them where they are: a member's boot holds most, and none of this is vacuous
-    const told = textOf(await p.host.boot({ logId: p.logId, reader: signHostRequest({ to: p.host.address, action: 'boot', logId: p.logId, body: null, issuedAtMs: Date.now(), signer: p.owner }) }))
+    const told = textOf(await p.host.boot({ logId: p.logId, reader: signHostRequest({ to: p.host.address, action: 'read', logId: p.logId, body: null, issuedAtMs: Date.now(), signer: p.owner }) }))
     expect(['ada', 'ben', 'name', 'helper', 'helper key', 'topic', 'nonce'].filter(k => !tells(told, secrets[k]!))).toEqual([])
     for (const [as, who] of [['a stranger', p.stranger], ['one that waits', p.waiting]] as const) {
       const own = await rightsOf(p, [who.publicKeyHex])
@@ -386,7 +386,41 @@ describe('a private page is joined first and read then, with everybody else gone
   }, 60_000)
 })
 
-describe('one signed read request serves for a domain until it is five minutes old', () => {
+describe('a way in asks for nothing the service has just said', () => {
+  /** `p.host`, and which calls it answered. */
+  const counted = (p: Page) => {
+    const calls: string[] = []
+    const host = new Proxy(p.host, { get(target, name) {
+      const value = Reflect.get(target, name, target) as unknown
+      return typeof value !== 'function' ? value : (...args: unknown[]) => { calls.push(String(name)); return (value as (...a: unknown[]) => unknown).apply(target, args) }
+    } })
+    return { host, calls }
+  }
+
+  it('hears with its join how it stands, and only of itself', async () => {
+    const p = await page({ grants: [] }), { host, calls } = counted(p), device = createLogIdentity()
+    const entered = await new LogEntrance({ host, logId: p.logId, identity: device }).join(p.attest(device, 'acct:new'), seatSecretsIn(new MemoryBytesStore(), p.logId, device))
+    expect(entered).toMatchObject({ genesis: null, standing: { reads: false, waits: true, removed: false } })
+    const { nowMs: _, removal: __, ...asked } = await p.host.standing(p.logId, signHostRequest({ action: 'standing', to: p.host.address, logId: p.logId, body: {}, issuedAtMs: Date.now(), signer: device }))
+    expect(entered.standing).toEqual(asked)
+    expect(calls).toEqual(['selfAdmit'])
+  })
+
+  it('asks for no box that did not come with the first answer, until there is word of new ones', async () => {
+    const p = await page(), { host, calls } = counted(p), device = createLogIdentity(), store = new MemoryBytesStore()
+    const entered = await new LogEntrance({ host, logId: p.logId, identity: device }).join(p.attest(device, 'acct:new'), seatSecretsIn(store, p.logId, device))
+    const app = await LogApplicationSession.open({ genesis: entered.genesis!, lockboxes: entered.lockboxes, identity: device, host, store, syncIntervalMs: 0 })
+    opened.push(app)
+    await app.caughtUp()
+    // The service has no key for it yet, and said so
+    expect([calls.filter(name => name === 'fetchLockbox'), app.status.awaitingKeys]).toEqual([[], true])
+    await p.a.sync()
+    await app.sync()
+    expect([app.status.awaitingKeys, (app.topic('salaries') as readonly unknown[]).length]).toEqual([false, 1])
+  })
+})
+
+describe('one signed read request serves for the log until it is five minutes old', () => {
   /** `host` as a device reaches it, with the read requests it was shown and how often each call came. */
   function watched(host: LogServiceApi, answer?: (name: string) => unknown) {
     const shown: SignedHostRequest[] = [], calls: string[] = []
@@ -395,24 +429,24 @@ describe('one signed read request serves for a domain until it is five minutes o
       if (typeof value !== 'function') return value
       return async (...args: unknown[]) => {
         calls.push(String(name))
-        for (const a of args) if (a !== null && typeof a === 'object' && 'reader' in a && (a.reader as SignedHostRequest).action === 'pull') shown.push(a.reader as SignedHostRequest)
+        for (const a of args) if (a !== null && typeof a === 'object' && 'reader' in a && (a.reader as SignedHostRequest).action === 'read') shown.push(a.reader as SignedHostRequest)
         answer?.(String(name))
         return await (value as (...a: unknown[]) => unknown).apply(target, args)
       }
     } })
     return { api, shown, calls }
   }
-  const pull = (p: Page, who: LogPrincipalIdentity, domain = DOMAIN, to = p.host.address, at = Date.now()) =>
-    signHostRequest({ action: 'pull', to, logId: p.logId, body: { domain }, issuedAtMs: at, signer: who })
+  const pull = (p: Page, who: LogPrincipalIdentity) =>
+    signHostRequest({ action: 'read', to: p.host.address, logId: p.logId, body: null, issuedAtMs: Date.now(), signer: who })
 
   it('is signed once, and kept nowhere but in memory', async () => {
-    const p = await page(), { api, shown } = watched(p.host), store = new MemoryBytesStore()
+    const p = await page(), { api, shown, calls } = watched(p.host), store = new MemoryBytesStore()
     const app = await LogApplicationSession.open({ genesis: p.genesis, identity: p.ben, host: api, store, syncIntervalMs: 0 })
     opened.push(app)
     for (let i = 0; i < 4; i++) await app.sync()
-    const signatures = new Set(shown.map(r => `${(r.body as { domain: string }).domain} ${bytesToHex(r.signature)}`))
-    expect([...signatures].map(x => x.split(' ')[0]).sort()).toEqual(['authority', DOMAIN])
-    expect(shown.length).toBeGreaterThan(signatures.size)
+    expect(calls).toContain('boot')
+    expect(new Set(shown.map(r => bytesToHex(r.signature))).size).toBe(1)
+    expect(shown.length).toBeGreaterThan(4)
     const kept = textOf(await Promise.all((await store.keys('')).map(key => store.get(key))))
     for (const r of shown) expect(kept).not.toContain(bytesToHex(r.signature).slice(0, 64))
   })
@@ -431,7 +465,7 @@ describe('one signed read request serves for a domain until it is five minutes o
     const [here, there] = [HERE, THERE].map(origin => new LogService({ identity: createLogIdentity(), store, origins: [origin] })) as [LogService, LogService]
     const { logId } = await createLog(here, { creator: owner, domains: [{ domain: DOMAIN, privacy: { content: { group: GROUP } }, isDefaultDomain: true, topics: ['salaries'] }] })
     const ask = (service: LogService, to: string, change: Partial<SignedHostRequest> = {}) =>
-      answerOf(() => service.pullAfter(logId, DOMAIN, '', { reader: { ...signHostRequest({ action: 'pull', to, logId, body: { domain: DOMAIN }, issuedAtMs: Date.now(), signer: owner }), ...change } as never }))
+      answerOf(() => service.pullAfter(logId, DOMAIN, '', { reader: { ...signHostRequest({ action: 'read', to, logId, body: null, issuedAtMs: Date.now(), signer: owner }), ...change } as never }))
     expect(await ask(here, HERE)).toMatch(/^answered/u)
     expect(await ask(here, here.address)).toMatch(/^answered/u)
     expect(await ask(there, THERE)).toMatch(/^answered/u)
@@ -440,13 +474,16 @@ describe('one signed read request serves for a domain until it is five minutes o
     expect(await ask(there, HERE, { to: THERE })).toContain('refused PULL_UNAUTHORIZED:REQUEST_SIGNATURE_INVALID')
   })
 
-  it('reads that domain of that log, and does nothing else', async () => {
+  it('reads that log, each domain as its signer may, and does nothing else', async () => {
     const p = await page(), other = await page(), reader = pull(p, p.owner)
-    await expect(p.host.pullAfter(p.logId, 'authority', '', { reader })).rejects.toThrow('PULL_UNAUTHORIZED')
+    for (const domain of ['authority', DOMAIN]) {
+      expect((await p.host.pullAfter(p.logId, domain, '', { reader })).entries.length).toBeGreaterThan(0)
+      await expect(p.host.pullAfter(p.logId, domain, '', { reader: pull(p, createLogIdentity()) })).rejects.toThrow('PULL_UNAUTHORIZED:REQUEST_UNAUTHORIZED:read')
+    }
     await expect(other.host.pullAfter(other.logId, DOMAIN, '', { reader })).rejects.toThrow('PULL_UNAUTHORIZED:REQUEST_MISMATCH')
     const taken = reader as never
     for (const call of [
-      () => p.host.boot({ logId: p.logId, reader: taken }), () => p.host.standing(p.logId, taken), () => p.host.fetchLockbox(p.logId, taken), () => p.host.listLockboxes(p.logId, taken),
+      () => p.host.standing(p.logId, taken), () => p.host.fetchLockbox(p.logId, taken), () => p.host.listLockboxes(p.logId, taken),
       () => p.host.lockboxPresence(p.logId, taken), () => p.host.storeLockboxes(p.logId, taken), () => p.host.putContent(taken), () => p.host.deleteLog(taken),
       () => p.host.publishExportedView(p.logId, taken), () => p.host.draftExportedView(p.logId, taken), () => p.service.authorizeSignalWatch(taken),
       () => p.host.restoreRecords(p.logId, {} as never, taken), () => p.host.completeRestore(p.logId, taken), () => p.host.abortRestore(p.logId, taken),
