@@ -235,20 +235,23 @@ segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is 
 ### Histories by topic
 
 `topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
-history of each topic an entry writes, each for the earliest entry it holds. More than `(n + 3 L) / 2` of
+history of each topic an entry writes, each for the first entry it holds. A change of who may write comes
+first, a strong one (two keys) before one by a single key, and then the date decides. More than `(n + 3 L) / 2` of
 `n` make it final at once, in one exchange. Only an entry that writes the topic and is dated after the last
 one there can come next. An entry counts when it is final in every topic it writes. It is out as soon as
-one of them has gone past its date without it, and is then dated anew. A closing is an ordinary entry
+one of them has gone past its date without it, and is then dated anew. An ordinary entry may be dated up to
+now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing is an ordinary entry
 that writes every topic: once it is final, everything dated before it is in or out.
 
 If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
 just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
-the entry with more than `(n - L) / 2` of them, else the earliest one they name. So whatever is final by
+the entry with more than `(n - L) / 2` of them, else the first one they name that isn't dated too far ahead by the clock of whoever checks it. So whatever is final by
 votes is all that can be proposed, and a proposer that lies cannot prefer a later entry. Both steps
 together are Bosco (Song and van Renesse, 2008).
 
 One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
-results, however late votes are, since nothing that keeps them apart goes by time. **Not wired yet,** and the
+results, however late votes are, since nothing that keeps them apart goes by time. Clocks only say from
+when an entry may be voted for. **Not wired yet,** and the
 second step has no driver yet. A domain that takes entries written long ago keeps its windows, since a
 history does not go back.
 
