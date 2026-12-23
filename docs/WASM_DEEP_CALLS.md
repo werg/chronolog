@@ -1,0 +1,48 @@
+# Programs whose calls nest deeply
+
+An engine's stack holds about a megabyte, and how many calls that is differs between engines. So Chronolog ends a program at a counted depth (`WASM_MAX_CALL_DEPTH`), long before. Compilers and proof checkers need more. `compileDeepCalls` (`packages/materializer/src/wasm-deep-calls.ts`) gives them as much as their memory holds.
+
+**It is a build step.** It takes a finished module and returns another, with a hash of its own. Nothing about running it is special.
+
+```ts
+const { bytes, deepFunctions } = await compileDeepCalls(module, { frameMemoryBytes: 64 << 20 })
+```
+
+## How it works
+
+1. Exceptions become plain code (`lowerWasmExceptions`), as for programs that can be stopped.
+2. Every function that can call itself, directly or by way of others, is there twice. Calls through the table count by their signature. A module in which nothing calls itself comes back as it was.
+3. The first copy runs for the first `shallowDepth` units (200) and only counts how deep it is.
+4. Past that the second copy runs, in chunks of `chunkDepth` units (350). Two chunks fit on the engine's stack. When both are full, Asyncify (Binaryen 123) writes their frames to a second memory, and the next call starts on an empty stack.
+5. When that call returns, only the innermost chunk comes back. A program that goes up and down by less than a chunk moves nothing.
+
+A frame saves only locals that are read again. All depths are counted in the program, so frames move at the same call on every device.
+
+**Metering comes last.** What moves frames is code of the module and is paid for like the rest. So the fuel a program uses depends on this compiler's version, which is part of the build.
+
+## What it promises
+
+A run of the new module does one of two things:
+
+- what the old one does on a stack without end: the same calls to the host in the same order, the same result, trap or exit, the same globals and the same first memory. If it does not end, neither would the old one;
+- it stops because the memory for frames is full. Then the export `chronolog_out_of_frames` is 1, and runners report `stack_exhausted`.
+
+This is tested, not proved: random programs, chunks that end after every few calls, crashes far down, half a million nested calls.
+
+## What it costs
+
+| | |
+|---|---|
+| Size | The functions that can call themselves three times over or more, since the second copy also has the code that saves it |
+| Calls within the first 200 units | One comparison and two additions each |
+| Deeper calls, nothing moved | About twice the time |
+| Frames that move | About 0.3 microseconds each, there and back |
+| Building | About two minutes for a checker of 1.3 MB |
+
+Measured with a proof checker on a busy machine. A term nested 100 deep cost nothing measurable, one nested 1,000 deep six times as much.
+
+## Limits
+
+- Programs that are stopped and resumed (`wasi-proc-v3`) refuse a second memory: they save the first only. They have their own stack in memory (`WASM_CONTINUATIONS.md`).
+- Tail calls, tables that change while running, and functions of more than one result among those that call themselves are refused (`WASM_DEEP_CALLS_UNSUPPORTED`), as are functions with more than several hundred locals.
+- The memory for frames has a fixed size and counts towards the program's limit, whether it is used or not.
