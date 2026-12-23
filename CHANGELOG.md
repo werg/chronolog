@@ -8,7 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A program asks for up to 64 addresses of a site at once** (`also` in a `chronolog-http/v2` request). One wait and one signed receipt answer all of them, in the order they were named, so an install that needs hundreds of files takes a few steps. `accept` sets the request's `Accept` header. See `docs/PROC_HTTP.md`.
+- **A checkpoint made in the middle of an HTTP answer names its body** and no longer carries a copy of up to 11 MB.
+
 ### On-log modules
+
+- `chronolog/proc-tree` takes a receipt with `parts` for such a request, and the error `undeliverable`, with which a device ends a wait whose response the process cannot take in.
 
 ## [0.3.9] - 2026-12-23
 
