@@ -69,7 +69,7 @@ export interface ReducerTx<TPayload extends ReducerJsonValue = ReducerJsonValue>
 export interface ReducerContext<TConfig extends ReducerJsonValue = ReducerJsonValue> {
   /** Lowercase-hex log ID (`null` only for log-independent derivations). */
   readonly logId: string | null
-  /** Deep-frozen topic binding configuration from `$reducers.topics[topic].config`. */
+  /** The topic's binding configuration, deep-frozen. */
   readonly config: TConfig
   /** Deep-frozen immutable views/context produced by the pinned interpretation program. */
   readonly views: ReducerJsonValue

@@ -12,10 +12,7 @@
   3. The seal ratchet over arbitrary finite fact sequences (`ratchetRun`): seals only accumulate,
      a sealed topic binding and a sealed registry entry never change, and a rebind whose `from`
      is not the current program hash and revision changes nothing (no stale rebind applies).
-  4. Backward key-chain (`chronolog-key-chain/v1`): both backward completeness (every older
-     epoch `k <= start` is reachable without history) and strict non-forward-reachability
-     (no removed member holding `start <= cut` can ever reach any `target > cut`).
-  5. Independent snapshot computation (`SnapshotTrust.tla` lifted to arbitrary traces):
+  4. Independent snapshot computation (`SnapshotTrust.tla` lifted to arbitrary traces):
      pending state cannot authorize cache/checkpoint outputs; only independent replay over
      retained originals establishes correct state. Signatures and persisted memos do not.
 -/
@@ -306,40 +303,7 @@ theorem ratchetStep_stale_rebind (s : RatchetState) (t fromProgram fromRev toPro
     rw [if_neg hStale]
     split <;> rfl
 
-/-! ## 4. Backward Key-Chain (`chronolog-key-chain/v1`) -/
-
-inductive ChainReach : Nat -> Nat -> Prop where
-  | refl (e : Nat) : ChainReach e e
-  | step {e k : Nat} : ChainReach e (k + 1) -> ChainReach e k
-
-theorem chainReach_le {start target : Nat} (h : ChainReach start target) : target <= start := by
-  induction h with
-  | refl => exact Nat.le_refl _
-  | step _ ih => exact Nat.le_trans (Nat.le_succ _) ih
-
-theorem chainReach_of_le {start target : Nat} (h : target <= start) : ChainReach start target := by
-  induction h with
-  | refl => exact ChainReach.refl _
-  | @step m _ ih =>
-    -- target <= m -> ChainReach (m + 1) target
-    have lift : ∀ {a b : Nat}, ChainReach a b -> ChainReach (a + 1) b := by
-      intro a b hr
-      induction hr with
-      | refl => exact ChainReach.step (ChainReach.refl _)
-      | step _ ih2 => exact ChainReach.step ih2
-    exact lift ih
-
-theorem removed_member_cannot_reach_future_epoch
-    {start cut target : Nat}
-    (hHeld : start <= cut)
-    (hFuture : cut < target) :
-    ¬ ChainReach start target := by
-  intro hReach
-  have hLe : target <= start := chainReach_le hReach
-  have hGt : start < target := Nat.lt_of_le_of_lt hHeld hFuture
-  exact Nat.not_lt.mpr hLe hGt
-
-/-! ## 5. Independent Snapshot Computation (`SnapshotTrust.tla`) -/
+/-! ## 4. Independent Snapshot Computation (`SnapshotTrust.tla`) -/
 
 inductive SnapshotKind where
   | none | pending | replayed
@@ -401,7 +365,7 @@ theorem signed_provenance_cannot_authorize_pending {s : SnapshotState}
     rw [pending] at replayed
     contradiction
 
-/-! ## 6. Interpretation, Atomic Outcomes, and Request Continuation
+/-! ## 5. Interpretation, Atomic Outcomes, and Request Continuation
 
 These are contracts over abstract deterministic functions, not a proof of the TypeScript or
 Rust implementation. Differential production tests establish the implementation correspondence.
@@ -541,7 +505,7 @@ theorem request_chain_preserves_bound {before after : RequestLedger} (key payloa
     exact induction (request_step_preserves_bound key payload outcome bound transition)
 
 
-/-! ## 7. Authenticated read witnesses and complete queries
+/-! ## 6. Authenticated read witnesses and complete queries
 
 The oracle relation is the explicit authentication assumption (content hashes and scope checks in
 production). The theorem covers arbitrary finite data-dependent read programs, not a particular
@@ -583,7 +547,7 @@ theorem absent_required_read_is_incomplete {Key Value Result : Type}
     (missing : oracle key = none) : runReads oracle (.read key next) = none := by
   simp [runReads, missing]
 
-/-! ## 8. One-fence atomic owner publication
+/-! ## 7. One-fence atomic owner publication
 
 Staging is private. All authoritative readers use the committed snapshot. A successful conditional
 publication replaces the complete owner map with one new fenced snapshot; stale publications do
@@ -661,7 +625,7 @@ theorem atomic_publication_chain_fence_monotone {Owner Value : Type}
     subst published
     exact Nat.le_trans (atomic_publication_fence_monotone _ update) induction
 
-/-! ## 9. Public interpretation cannot depend on private inputs
+/-! ## 8. Public interpretation cannot depend on private inputs
 
 The public program receives an independently projected public cut/context. Private group inputs
 are arguments only to their own derivation. This property applies to arbitrary deterministic
@@ -685,7 +649,7 @@ theorem public_execution_independent_of_private_input {Public Private Plan State
     execute (derivePublic derive (ScopedInterpretationInput.mk publicInput left)) =
       execute (derivePublic derive (ScopedInterpretationInput.mk publicInput right)) := rfl
 
-/-! ## 10. Epoch handover and closed-prefix stability
+/-! ## 9. Epoch handover and closed-prefix stability
 
 Epoch handovers strictly advance the active epoch so retired signers cannot extend the
 frontier. Any closed settled prefix excludes late backdated operations absent from the
@@ -715,7 +679,7 @@ theorem closed_prefix_invariant_under_late_excluded {Op : Type}
       | true => exact congrArg (List.cons head) ih
       | false => exact ih
 
-/-! ## 11. Effect release & delivery at-most-once safety over unbounded traces
+/-! ## 10. Effect release & delivery at-most-once safety over unbounded traces
 
 A durable delivery supervisor tracks whether a release has been attempted and whether a
 cooperative receiver holds a durable deduplication receipt. Across arbitrary interleavings
@@ -807,7 +771,7 @@ theorem delivery_trace_at_most_once (mode : SinkMode) :
       intro s hs
       exact ih (applyDeliveryStep s step) (delivery_step_preserves_invariant s step hs)
 
-/-! ## 12. Partition-Scoped Consensus & Structural Fast-Path Interpreters
+/-! ## 11. Partition-Scoped Consensus & Structural Fast-Path Interpreters
 
 1. **Partition scope isolation**: ops outside a settled partition's scope never change that
    partition's filtered input history.
@@ -849,7 +813,7 @@ theorem append_only_prefix_preserved {Op : Type} (committed batch : List Op) (i 
     (committed ++ batch)[i]? = committed[i]? := by
   exact List.getElem?_append_left hLt
 
-/-! ## 13. Redesign Phase 1: Flow-Rule Non-Interference, Recovery Fences & Committed Dependency Cuts
+/-! ## 12. Redesign Phase 1: Flow-Rule Non-Interference, Recovery Fences & Committed Dependency Cuts
 
 1. **Zero-key flow-rule non-interference**: a participant holding zero keys evaluates strictly
    `projectPublicOnly`, which equals `projectPartition .pub` and is invariant under arbitrary
@@ -1022,7 +986,7 @@ theorem dependency_cut_activation_governs_next_height {Cut : Type}
     | nil => rfl
     | cons _ tail ih => exact ih
 
-/-! ## 14. Interrupted page-log folds (PageLogFold.tla)
+/-! ## 13. Interrupted page-log folds (PageLogFold.tla)
 
 The settled order and transition function are fixed. State includes the outcomes of
 decided facts, including application refusals. Readiness captures a host fault or

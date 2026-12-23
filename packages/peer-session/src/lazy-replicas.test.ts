@@ -1,20 +1,22 @@
 import { describe, expect, it, vi, type TestContext } from 'vitest'
-import { utf8 } from '@chronolog/canonical'
+import { perfCounters, resetPerfCounters, utf8 } from '@chronolog/canonical'
 import {
   MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE, QuickJsSandbox,
   WASI_PROCESS_DESCRIPTOR_FORMAT, WASI_PROCESS_PROFILE, putMachineDescriptor, putWasiProcessDescriptor,
 } from '@chronolog/materializer'
-import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, type BytesStore } from '@chronolog/records'
+import { MemoryBytesStore, casRef, putBlobDag, putPackageDag, readBlobDag, type BytesStore } from '@chronolog/records'
 import * as persistence from './log-session-persistence.js'
 import { DerivationTable } from '../../materializer/src/derivation-table.js'
 import { buildInvocationWasiProcWasm } from '../../materializer/src/wasi-process-test-fixture.js'
 import { compareLazyEager, digestReplica, digestMismatch, heldFactIds } from './lazy-replica-harness.js'
+import { IDLE_CONTENT_LIMIT } from './idle-prefetch.js'
 import { createLiveView } from './live-view.js'
 import { PREVIEW_MAX_BYTES, previewsOf, previewsOfWrites } from './log-previews.js'
 import { computeFactId, computeIntentId, decodeFactBatchProof, signFact, type FactPart, type SignedFact, type UnsignedFact } from '@chronolog/kernel'
 import { LogApplicationSession } from './log-application.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
 import { notaryPolicy } from './log-anchors.js'
+import { connectLogService, createLogServiceHandler, type LogServiceApi } from './log-service.js'
 
 // Lazy against eager (docs/LAZY_REPLICAS.md#verification): a replica that trusts claims and
 // observes nothing pays for none of the steps others ran, and once forced reaches exactly the state
@@ -104,8 +106,55 @@ function gatedHost(host: LogService) {
   return { host: gated, arm: () => { armed = true }, get held() { return held }, release: () => release() }
 }
 
+/**
+ * A host over a slow line: a content answer takes 400 ms, a pack comes in pieces of 256 KiB, one in
+ * 100 ms. `sent` counts the bytes of large answers that went out, also of those cancelled on the way.
+ */
+function slowHost(host: LogService) {
+  const counts = { sent: 0, cancelled: 0, packs: 0 }
+  const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+  const handle = createLogServiceHandler({ call: async (method, args) => (host[method] as (...a: unknown[]) => unknown).apply(host, [...args]) })
+  const client = connectLogService('https://example.test/log', { signals: false, fetch: async (input, init) => (await handle(new Request(input, init)))! })
+  const fetchBlob: NonNullable<LogServiceApi['fetchBlob']> = async (logId, root, options) => {
+    const { signal, ...rest } = options ?? {}
+    const response = await client.fetchBlob!(logId, root, rest)
+    if (response === null) return null
+    const pack = new Uint8Array(await response.arrayBuffer())
+    let at = 0
+    counts.packs++
+    const body = new ReadableStream<Uint8Array>({
+      async pull(controller) {
+        await wait(100)
+        if (signal?.aborted === true) { counts.cancelled++; controller.error(signal.reason); return }
+        const piece = pack.slice(at, at += 256 * 1024)
+        counts.sent += piece.byteLength
+        controller.enqueue(piece)
+        if (at >= pack.byteLength) controller.close()
+      },
+    }, { highWaterMark: 0 })
+    return new Response(body, { headers: response.headers })
+  }
+  const slow = new Proxy(host, {
+    get(target, key) {
+      if (key === 'fetchBlob') return fetchBlob
+      const value = Reflect.get(target, key) as unknown
+      if (key !== 'getContent') return typeof value === 'function' ? (value as (...a: unknown[]) => unknown).bind(target) : value
+      return async (logId: string, hashes: readonly string[], options?: Parameters<LogService['getContent']>[2]) => {
+        const { signal, ...rest } = options ?? {}
+        const answer = await target.getContent(logId, hashes, rest)
+        counts.sent += answer.nodes.reduce((sum, node) => sum + node.encoded.byteLength, 0)
+        await wait(400)
+        if (signal?.aborted === true) { counts.cancelled++; throw signal.reason }
+        return answer
+      }
+    },
+  })
+  return { host: slow, counts }
+}
+
 describe('lazy against eager replicas', () => {
   it('a lazy replica takes the submitter\'s claims without running or fetching the program, and once forced matches an eager replica, also after reopening', async context => {
+    resetPerfCounters()
     let programHash = ''
     const { app, owner, open } = await pageLog(context, WASI_REDUCER, async a => {
       const wasm = await putBlobDag(a.cas, buildInvocationWasiProcWasm(), 'public')
@@ -122,7 +171,8 @@ describe('lazy against eager replicas', () => {
       expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdinRef } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
     }
     await app.sync()
-    expect(app.costs().executedSteps).toBe(3)
+    // A write that took longer than its window to arrive is written again, and its step runs again
+    expect(app.costs().executedSteps).toBe(3 + (perfCounters()['session.ownWrite.rewritten:late'] ?? 0))
 
     const lazyIdentity = createLogIdentity(), eagerIdentity = createLogIdentity()
     const heldProgram: boolean[] = []
@@ -499,7 +549,7 @@ describe('lazy against eager replicas', () => {
     expect(reader.session.computeStateRoot()).toBe(app.session.computeStateRoot())
   }, 60_000)
 
-  it('writes a late edit again beside newer writes to other records, and never over a newer one of its own', async context => {
+  it('writes a late edit again beside newer writes to other records, and before a newer one of its own to the same record', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
@@ -530,8 +580,9 @@ describe('lazy against eager replicas', () => {
     await app.caughtUp()
     for (const op of recent) expect((await op.finalized()).outcome).toBe('accepted')
     expect(await free.finalized()).toMatchObject({ outcome: 'accepted' })
-    expect(await taken.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
-    expect(await gone.finalized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    // The newer ones were written again after them
+    expect(await taken.finalized()).toMatchObject({ outcome: 'accepted' })
+    expect(await gone.finalized()).toMatchObject({ outcome: 'accepted' })
     const notes = { barrier: 'x', free: 'late', recent: 'new', taken: 'new' }
     expect(await app.query('notes', null)).toEqual(notes)
     await other.caughtUp()
@@ -544,7 +595,7 @@ describe('lazy against eager replicas', () => {
     expect(await reopened.query('notes', null)).toEqual(notes)
   }, 60_000)
 
-  it('never retries an older offline edit over a newer on-time write on the same topic', async context => {
+  it('an older offline edit comes before a newer write of its own that was in time, on the same topic', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
     const genesis = await createLog(host, { finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
@@ -573,13 +624,13 @@ describe('lazy against eager replicas', () => {
     expect((await recent.finalized()).outcome).toBe('accepted')
     const result = await old.finalized()
     expect((await note.finalized()).outcome).toBe('accepted')
-    expect(await app.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'new' }])
-    expect(result).toMatchObject({ outcome: 'rejected', rejectionCode: 'late' })
+    expect(await app.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'old' }, { title: 'new' }])
+    expect(result).toMatchObject({ outcome: 'accepted' })
     await app.close()
     const reopened = await LogApplicationSession.open({ genesis, identity: owner, host, store, syncIntervalMs: 0, writeTarget: 'family' })
     context.onTestFinished(() => reopened.close())
     await reopened.caughtUp()
-    expect(await reopened.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'new' }])
+    expect(await reopened.query('windows', null)).toEqual([{ title: 'barrier' }, { title: 'old' }, { title: 'new' }])
     expect(await reopened.query('notes', null)).toEqual([{ text: 'keep' }])
   }, 60_000)
 
@@ -718,14 +769,18 @@ describe('lazy against eager replicas', () => {
 })
 
 describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
-  async function processLog(context: TestContext) {
+  /** `padding`: random bytes the program carries in a custom section. */
+  async function processLog(context: TestContext, padding = 0) {
     let programHash = ''
     const log = await pageLog(context, WASI_REDUCER, async a => {
-      const wasm = await putBlobDag(a.cas, buildInvocationWasiProcWasm(), 'public')
+      const size = padding + 1, section = new Uint8Array(padding === 0 ? 0 : 5 + size)
+      if (padding > 0) section.set([0, 0x80 | (size & 127), 0x80 | ((size >> 7) & 127), 0x80 | ((size >> 14) & 127), size >> 21])
+      for (let at = 6; at < section.length; at += 65_536) crypto.getRandomValues(section.subarray(at, at + 65_536))
+      const wasm = await putBlobDag(a.cas, new Uint8Array(Buffer.concat([buildInvocationWasiProcWasm(), section])), 'public')
       programHash = wasm.hash
       return putWasiProcessDescriptor(a.cas, {
         format: WASI_PROCESS_DESCRIPTOR_FORMAT, profile: WASI_PROCESS_PROFILE, program: casRef(wasm.hash),
-        maxMemoryBytes: 1024 * 1024, maxFuel: 1_000_000,
+        maxMemoryBytes: 1024 * 1024 + 2 * padding, maxFuel: 1_000_000,
       })
     })
     // A fact naming content beside its input: what a replica following the topic may read next
@@ -773,6 +828,87 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     expect(executing.idle.costs().executedSteps).toBe(2)
     expect(digestMismatch(digestReplica(executing.plain, facts), digestReplica(executing.idle, facts))).toBeNull()
   }, 60_000)
+
+  it('an idle replica takes only the start of large content a fact names, and a read of it still brings all', async context => {
+    const { app, genesis, host } = await processLog(context)
+    const bytes = new Uint8Array(12 * 1024 * 1024)
+    for (let at = 0; at < bytes.length; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
+    const { hash } = await putBlobDag(app.cas, bytes, 'public')
+    expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+    await app.sync()
+    const replica = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: TRUST,
+      idlePrefetch: { schedule: work => { setTimeout(work, 0) }, saveData: false } })
+    context.onTestFinished(() => replica.close())
+    await replica.sync()
+    let fetched = -1
+    await vi.waitFor(() => {
+      const last = fetched
+      fetched = replica.costs().idleFetchedBytes
+      expect(fetched).toBeGreaterThan(IDLE_CONTENT_LIMIT)
+      expect(fetched).toBe(last)
+    }, { timeout: 20_000, interval: 500 })
+    expect(fetched).toBeLessThan(2 * IDLE_CONTENT_LIMIT)
+    await replica.session.fetchContent([hash])
+    expect(Buffer.compare((await readBlobDag(replica.cas, hash, 'public'))!, bytes)).toBe(0)
+  }, 60_000)
+
+  it.for(['content', 'program'] as const)('a download in flight (%s) goes on across syncs: its bytes come once, also when it takes longer than the time between them', { timeout: 60_000 }, async (way, context) => {
+    // What a fact names comes by content requests, a large program as one pack
+    const size = (way === 'program' ? 12 : 3) * 1024 * 1024
+    const { app, genesis, host, programHash } = await processLog(context, way === 'program' ? size : 0)
+    let hash = programHash
+    if (way === 'content') {
+      const bytes = new Uint8Array(size)
+      for (let at = 0; at < size; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
+      hash = (await putBlobDag(app.cas, bytes, 'public')).hash
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin: 'three', attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      await app.sync()
+    }
+    const slow = slowHost(host)
+    const replica = await LogApplicationSession.open({ genesis, identity: createLogIdentity(), host: slow.host, store: new MemoryBytesStore(), syncIntervalMs: 0, derive: TRUST,
+      idlePrefetch: { schedule: work => { setTimeout(work, 0) }, saveData: false } })
+    context.onTestFinished(() => replica.close())
+    let syncs = 0
+    const whole = async () => (await readBlobDag(replica.cas, hash, 'public').catch(() => null)) !== null
+    for (const end = Date.now() + 20_000; !(await whole()) && Date.now() < end; syncs++) {
+      await replica.sync()
+      await new Promise(resolve => setTimeout(resolve, 150))
+    }
+    expect(await whole()).toBe(true)
+    expect(syncs).toBeGreaterThan(3)
+    expect(slow.counts.packs).toBe(way === 'program' ? 1 : 0)
+    expect(slow.counts.cancelled).toBe(0)
+    expect(slow.counts.sent).toBeLessThan(1.5 * size)
+  })
+
+  it('what the store holds of large content counts towards its limit: a page opened three times takes its start once', async context => {
+    const { app, genesis, host } = await processLog(context)
+    const bytes = new Uint8Array(24 * 1024 * 1024)
+    for (let at = 0; at < bytes.length; at += 65_536) crypto.getRandomValues(bytes.subarray(at, at + 65_536))
+    const { hash } = await putBlobDag(app.cas, bytes, 'public')
+    const run = async (stdin: string) => {
+      expect(await (await app.submit({ updates: [{ topic: 'process', command: 'run', input: { stdin, attachment: casRef(hash) } }], attest: true })).finalized()).toMatchObject({ outcome: 'accepted' })
+      await app.sync()
+    }
+    const store = new MemoryBytesStore(), identity = createLogIdentity(), fetched: number[] = []
+    for (const stdin of ['three', 'four', 'five']) {
+      // Each time a new write names the content again
+      await run(stdin)
+      const replica = await LogApplicationSession.open({ genesis, identity, host, store, syncIntervalMs: 0, derive: TRUST,
+        idlePrefetch: { schedule: work => { setTimeout(work, 0) }, saveData: false } })
+      await replica.sync()
+      let last = -1
+      await vi.waitFor(() => {
+        const now = replica.costs().idleFetchedBytes, before = last
+        last = now
+        expect(now).toBe(before)
+      }, { timeout: 20_000, interval: 700 })
+      fetched.push(last)
+      await replica.close()
+    }
+    expect(fetched[0]).toBeGreaterThan(IDLE_CONTENT_LIMIT)
+    expect(fetched.reduce((sum, n) => sum + n, 0)).toBeLessThan(2 * IDLE_CONTENT_LIMIT)
+  }, 90_000)
 
   it('a demand read stops the idle fetch in flight, which goes on once the session is idle again; data saver, a hidden page and prefetch: false fetch nothing', async context => {
     const { genesis, host, programHash, attachmentHash } = await processLog(context)

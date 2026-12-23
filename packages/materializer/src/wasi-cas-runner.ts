@@ -142,7 +142,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
 
       // Builder can be a raw .wasm blob OR a chronolog-pkg/v1 with `wasm.entry`
       try {
-        const pkg = decodePackageNode(builderNode.bytes)
+        const pkg = decodePackageNode(builderNode.bytes, builderNode.links)
         const entryPath = pkg.wasm?.entry ?? pkg.exports['.']
         const entryRef = entryPath === undefined ? undefined : getOwn(pkg.files, entryPath)
         if (entryRef === undefined) {
@@ -169,7 +169,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
       if (node === null) throw new Error(`WASI_INPUT_MISSING:${inputName}:${ref}`)
       let loadedTree = false
       try {
-        const tree = decodeTreeNode(node.bytes)
+        const tree = decodeTreeNode(node.bytes, node.links)
         for (const [relPath, fileRef] of Object.entries(tree.entries)) {
           const fBytes = await readBlobDag(cas, parseCasRef(fileRef), partition)
           if (fBytes === null) throw new Error(`WASI_INPUT_FILE_MISSING:${relPath}`)

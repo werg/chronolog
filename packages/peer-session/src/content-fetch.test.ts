@@ -93,9 +93,9 @@ describe('bounded public content retrieval', () => {
     expect(await reader.fetchContent([source.root], limits({ maxRoots: 1, maxNodes: 3, maxBytes: source.bytes, maxEdges: 2 }))).toBe(0)
     const partial = fresh()
     await partial.putRaw(source.root, source.encoded.get(source.root)!, 'public')
-    const legacy = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains,
+    const partly = new LogSession({ logId: genesis.logId, identity, host, domains: genesis.domains,
       modules: { cas: partial, sandbox: new QuickJsSandbox() } })
-    expect(await legacy.fetchContent([source.root])).toBe(2)
+    expect(await partly.fetchContent([source.root])).toBe(2)
     expect(await partial.getRaw(source.left, 'public')).toEqual(source.encoded.get(source.left))
     // Cached data consumes the same closure budget as a cold transfer.
     await expect(reader.fetchContent([source.root], limits({ maxBytes: source.bytes - 1 })))

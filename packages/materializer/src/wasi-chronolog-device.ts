@@ -1,4 +1,5 @@
 import { base64ToBytes, decodeUtf8, utf8 } from '@chronolog/canonical'
+import { parseJson } from './guest-memory.js'
 import type { JsonValue } from '@chronolog/protocol'
 
 /**
@@ -83,7 +84,7 @@ export function sqlTopicQuery(request: { readonly sql?: string; readonly params?
 
 function parseRequest(line: Uint8Array): ChronologDeviceRequest | { readonly error: string } {
   let raw: unknown
-  try { raw = JSON.parse(decodeUtf8(line)) } catch { return { error: CHRONOLOG_DEVICE_INVALID } }
+  try { raw = parseJson(decodeUtf8(line)) } catch { return { error: CHRONOLOG_DEVICE_INVALID } }
   if (!isObject(raw) || Object.keys(raw).some(k => k !== 'call' && k !== 'topic' && k !== 'request')) return { error: CHRONOLOG_DEVICE_INVALID }
   const call = raw.call
   if (typeof call !== 'string' || !CALLS.includes(call)) return { error: 'chronolog:unknown_call' }
@@ -99,7 +100,7 @@ function wholeObject(bytes: Uint8Array): boolean {
   let end = bytes.byteLength
   while (end > 0 && isSpace(bytes[end - 1]!)) end--
   if (end === 0 || bytes[end - 1] !== 0x7d) return false
-  try { return isObject(JSON.parse(decodeUtf8(bytes))) } catch { return false }
+  try { return isObject(parseJson(decodeUtf8(bytes))) } catch { return false }
 }
 
 /**
@@ -143,14 +144,6 @@ export function chronologDeviceWrite(fd: ChronologDeviceFd, chunk: Uint8Array, a
 function requestAnswer(line: Uint8Array, answer: (request: ChronologDeviceRequest) => ChronologDeviceReply): ChronologDeviceReply {
   const request = parseRequest(line)
   return 'error' in request ? request : answer(request)
-}
-
-/** Read the answer into `out`: the bytes copied, 0 once it has all been read. */
-export function chronologDeviceRead(fd: ChronologDeviceFd, out: Uint8Array): number {
-  const take = Math.min(out.byteLength, Math.max(0, fd.data.byteLength - fd.offset))
-  out.set(fd.data.subarray(fd.offset, fd.offset + take))
-  fd.offset += take
-  return take
 }
 
 /** The largest response body an `http` answer carries, as the gateway's response limit. */

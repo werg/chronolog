@@ -1,6 +1,6 @@
 # Chronolog Unified CAS, Packages, Derivations & Registry
 
-Chronolog keeps all content-addressed data (code packages, build derivations, SQLite-CAS pages, release trees, TreeKEM key trees, and public or encrypted blobs) in one Merkle-DAG hash space:
+Chronolog keeps all content-addressed data (code packages, build derivations, SQLite-CAS pages, release trees, and public or encrypted blobs) in one Merkle-DAG hash space:
 
 ```text
 cas:sha256-<64-hex>  =  hashDomain('cas', canonicalCbor([bytes, sortedUniqueLinks]))
@@ -22,7 +22,6 @@ Every structured node is canonical CBOR (or canonical JSON for nodes reducers pa
 | `chronolog-tree/v1` | Canonical sorted directory tree: source trees, npm/JSR tarball ingestion, and release roots (`treeRoot`). A release names each file twice, each for one job: `files[].hash` is the SHA-256 of the bytes (what a host stores and HTTP readers verify), and `treeRoot` maps each path to its `chronolog-blob/v1` ref (how peers and CAS mirrors address it). Every release carries a `treeRoot` (`publication_tree_root_required`): without it no peer could address, retain or recover the files once a host drops them; `publishRelease` computes it from bytes and requires the signed one for files given by hash only. |
 | `chronolog-drv/v2` | Derivation: `profile` (`'quickjs-inline' \| 'wasi-cas-v1' \| 'wasi-proc-v2' \| 'wasi-proc-v3' \| 'chronolog-replay-v1' \| 'external'`), pinned `fn`, `inputs[]` (private inputs salted; see [Derivations](DERIVATIONS.md#salted-private-inputs)), canonical `params`, memory/fuel `limits`, and `verifiable`. |
 | `chronolog-attestation/v1` | The claim envelope: ML-DSA-65-signed `drvRef -> outputRef` for `kind` `build`, `publication`, `state`, `control` or `checkpoint`, or an `audit` verdict on an `outputRef`. See [Derivations](DERIVATIONS.md#claims). |
-| `chronolog-keytree-dag/v1` | TreeKEM epoch root, with `chronolog-keytree-subtree/v1` and `chronolog-keytree-leaves/v1` children ([group rotation](SUBLINEAR_GROUP_ROTATION.md)). |
 
 ### Local retention and publication
 

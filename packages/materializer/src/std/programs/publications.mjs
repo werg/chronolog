@@ -12,14 +12,10 @@ const SCOPE_NAME = /^[a-zA-Z0-9_.:-]{1,128}$/;
 const OPAQUE_ID = /^[A-Za-z0-9_.:-]{1,128}$/;
 // An org group a host attests (e.g. `github-team:acme/infra`, `google-domain:acme.com`); lowercase.
 const GROUP_ID = /^[a-z0-9][a-z0-9_.:/-]{0,191}$/;
-const FORMAT_V2 = 'chronolog-publications/v2';
 const MAX_BRANCHES = 64;
 const MAX_ROUTES = 512;
 const MAX_HISTORY_DEFAULT = 128;
 const MAX_HISTORY_BRANCH = 32;
-const RETAIN_KEYS = 32;
-const RETAIN_ROOTS = 1024;
-const RETAIN_SETS = 3;
 const CONTENT_REF_KEYS = new Set(['profile', 'applicationId', 'id', 'epoch', 'bytes', 'mediaType', 'group', 'releaseKey']);
 
 function buildersPolicy(ctx) {
@@ -145,36 +141,22 @@ function canWriteBranch(ctx, author, policy) {
 }
 
 /**
- * The stored state: `{ format, defaultBranch, branches: { [name]: { name, revision, current,
- * history, policy } }, routes }`. Each release lives once, under its branch; `query` derives the
- * default branch's `revision` / `current` / `history` view from it.
+ * The stored state: `{ defaultBranch, branches: { [name]: { name, revision, current, history,
+ * policy } }, routes }`. Each release lives once, under its branch; `query` derives the default
+ * branch's `revision` / `current` / `history` view from it.
  */
-function normalizeState(state) {
-  if (state && typeof state === 'object' && state.format === FORMAT_V2 && state.branches && typeof state.branches === 'object' && !Array.isArray(state.branches)) {
-    const defaultBranch = typeof state.defaultBranch === 'string' && BRANCH_NAME.test(state.defaultBranch) ? state.defaultBranch : 'main';
-    const routes = state.routes && typeof state.routes === 'object' && !Array.isArray(state.routes) ? state.routes : {};
-    const retained = state.retained && typeof state.retained === 'object' && !Array.isArray(state.retained) ? state.retained : {};
-    return { defaultBranch, branches: state.branches, routes, retained };
-  }
-  return { defaultBranch: 'main', branches: {}, routes: {}, retained: {} };
-}
-
-function buildState(defaultBranch, branches, routes, retained) {
-  return { format: FORMAT_V2, defaultBranch, branches, routes, ...(retained && Object.keys(retained).length > 0 ? { retained } : {}) };
-}
+const EMPTY = { defaultBranch: 'main', branches: {}, routes: {} };
 
 /** The default branch's release view over the whole state (what `query()` answers). */
 function stateView(cur) {
   const def = branchOwn(cur.branches, cur.defaultBranch) || null;
   return {
-    format: FORMAT_V2,
     defaultBranch: cur.defaultBranch,
     revision: def ? def.revision : 0,
     current: def ? def.current : null,
     history: def && Array.isArray(def.history) ? def.history : [],
     branches: cur.branches,
     routes: cur.routes,
-    ...(Object.keys(cur.retained).length > 0 ? { retained: cur.retained } : {}),
   };
 }
 
@@ -195,7 +177,7 @@ export const signedReleases = {
     if (builders.distrusted && typeof builders.distrusted === 'object' && Object.prototype.hasOwnProperty.call(builders.distrusted, tx.author)) {
       return { ok: false, code: 'publisher_distrusted' };
     }
-    const cur = normalizeState(state);
+    const cur = state ?? EMPTY;
     const input = tx.payload;
     if (!input || typeof input !== 'object' || Array.isArray(input)) return { ok: false, code: 'invalid_publication' };
     // Bound on a group's encrypted `chronolog.publications.<group>` (config.contentGroup): every
@@ -216,7 +198,7 @@ export const signedReleases = {
         const branches = { ...cur.branches, [input.branch]: { ...existing, policy: merged } };
         return {
           ok: true,
-          state: buildState(cur.defaultBranch, branches, cur.routes, cur.retained),
+          state: { defaultBranch: cur.defaultBranch, branches, routes: cur.routes },
           events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
         };
       }
@@ -229,7 +211,7 @@ export const signedReleases = {
       const branches = { ...cur.branches, [input.branch]: nextEntry };
       return {
         ok: true,
-        state: buildState(cur.defaultBranch, branches, cur.routes, cur.retained),
+        state: { defaultBranch: cur.defaultBranch, branches, routes: cur.routes },
         events: [{ topic: '$publications.branch_configured', payload: { branch: input.branch } }],
       };
     }
@@ -245,7 +227,7 @@ export const signedReleases = {
       for (const k of Object.keys(cur.routes)) if (cur.routes[k] !== input.branch) routes[k] = cur.routes[k];
       return {
         ok: true,
-        state: buildState(cur.defaultBranch, branches, routes, cur.retained),
+        state: { defaultBranch: cur.defaultBranch, branches, routes },
         events: [{ topic: '$publications.branch_deleted', payload: { branch: input.branch } }],
       };
     }
@@ -256,7 +238,7 @@ export const signedReleases = {
       if (!Object.prototype.hasOwnProperty.call(cur.branches, input.branch)) return { ok: false, code: 'branch_not_found' };
       return {
         ok: true,
-        state: buildState(input.branch, cur.branches, cur.routes, cur.retained),
+        state: { defaultBranch: input.branch, branches: cur.branches, routes: cur.routes },
         events: [{ topic: '$publications.default_branch', payload: { branch: input.branch } }],
       };
     }
@@ -269,7 +251,7 @@ export const signedReleases = {
         for (const k of Object.keys(cur.routes)) if (k !== input.target) routes[k] = cur.routes[k];
         return {
           ok: true,
-          state: buildState(cur.defaultBranch, cur.branches, routes, cur.retained),
+          state: { defaultBranch: cur.defaultBranch, branches: cur.branches, routes },
           events: [{ topic: '$publications.route_updated', payload: { target: input.target, branch: null } }],
         };
       }
@@ -281,44 +263,8 @@ export const signedReleases = {
       const routes = { ...cur.routes, [input.target]: input.branch };
       return {
         ok: true,
-        state: buildState(cur.defaultBranch, cur.branches, routes, cur.retained),
+        state: { defaultBranch: cur.defaultBranch, branches: cur.branches, routes },
         events: [{ topic: '$publications.route_updated', payload: { target: input.target, branch: input.branch } }],
-      };
-    }
-
-    if (input.action === 'retain') {
-      // Opaque retention: a publisher names CAS roots (e.g. the ciphertext of a group's private
-      // release) the host keeps with their closure. Bounded: RETAIN_KEYS keys, RETAIN_ROOTS roots
-      // per set, the current set and RETAIN_SETS - 1 earlier ones per key; roots: null drops a key.
-      if (contentGroup !== null) return { ok: false, code: 'retain_public_only' };
-      if (!ctx.can('publisher', tx.author) && !ctx.can('administrator', tx.author)) return { ok: false, code: 'publisher_required' };
-      if (typeof input.key !== 'string' || !HEX32.test(input.key)) return { ok: false, code: 'invalid_retain_key' };
-      const retained = { ...cur.retained };
-      if (input.roots === null) {
-        delete retained[input.key];
-      } else {
-        if (!Array.isArray(input.roots) || input.roots.length > RETAIN_ROOTS) return { ok: false, code: 'invalid_retain_roots' };
-        const roots = [];
-        const seen = new Set();
-        for (const r of input.roots) {
-          if (typeof r !== 'string' || !HEX32.test(r)) return { ok: false, code: 'invalid_retain_roots' };
-          if (!seen.has(r)) { seen.add(r); roots.push(r); }
-        }
-        roots.sort();
-        const prev = Object.prototype.hasOwnProperty.call(retained, input.key) ? retained[input.key] : null;
-        if (!prev && Object.keys(retained).length >= RETAIN_KEYS) return { ok: false, code: 'too_many_retain_keys' };
-        const sets = (prev && Array.isArray(prev.sets) ? prev.sets : []).concat([roots]).slice(-RETAIN_SETS);
-        const release = input.release;
-        if (release !== undefined && (!release || typeof release !== 'object' || Object.keys(release).sort().join(',') !== 'epoch,group,id' ||
-            !HEX32.test(release.id || '') || !Number.isSafeInteger(release.epoch) || release.epoch < 0 ||
-            (release.group !== 'default' && !HEX32.test(release.group || '')) ||
-            !ctx.query('$keys', {kind:'releaseKeyAvailable', ...release}))) return {ok:false, code:'release_epoch_changed'};
-        retained[input.key] = { sets, ...(release ? {release} : {}) };
-      }
-      return {
-        ok: true,
-        state: buildState(cur.defaultBranch, cur.branches, cur.routes, retained),
-        events: [{ topic: '$publications.retained', payload: { key: input.key, roots: input.roots === null ? 0 : input.roots.length } }],
       };
     }
 
@@ -356,7 +302,7 @@ export const signedReleases = {
       const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };
       return {
         ok: true,
-        state: buildState(cur.defaultBranch, branches, cur.routes, cur.retained),
+        state: { defaultBranch: cur.defaultBranch, branches, routes: cur.routes },
         events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId, rollbackOf: target.revision } }],
       };
     }
@@ -380,9 +326,7 @@ export const signedReleases = {
       if (input.derivation === undefined) return { ok: false, code: 'publication_derivation_required' };
       if (!derivationVerifiable(input.derivation)) return { ok: false, code: 'publication_derivation_not_verifiable' };
     }
-    // A group-private release follows the same host routing policy as a public release.
-    const publicBinding = contentGroup === null ? null : ctx.topic('$reducers')?.topics?.$publications;
-    const reservedRoots = (contentGroup === null ? ctx.config : publicBinding?.config)?.reservedPathRoots ?? [];
+    const reservedRoots = ctx.config?.reservedPathRoots ?? [];
     if (!Array.isArray(reservedRoots) || reservedRoots.some(rule => typeof rule !== 'string' || !rule.length || rule.includes('/') || rule.slice(0, -1).includes('*'))) {
       return { ok: false, code: 'invalid_publication_path_policy' };
     }
@@ -426,16 +370,13 @@ export const signedReleases = {
     const branches = { ...cur.branches, [branch]: { ...branchEntry, revision, current: release, history } };
     return {
       ok: true,
-      state: buildState(cur.defaultBranch, branches, cur.routes, cur.retained),
+      state: { defaultBranch: cur.defaultBranch, branches, routes: cur.routes },
       events: [{ topic: '$publications.published', payload: { branch, revision, opId: tx.opId } }],
     };
   },
   query(state, input, ctx) {
-    const cur = normalizeState(state);
+    const cur = state ?? EMPTY;
     if (input && typeof input === 'object') {
-      if (input.kind === 'retainedReleaseKeys') {
-        return Object.values(cur.retained).map(r => r.release).filter(r => r && r.group === input.group);
-      }
       if (input.kind === 'canRead') {
         if (typeof input.branch !== 'string') return { allowed: false, hidden: true };
         return evaluateBranchRead(cur, input.branch, input.principal, branchAdmissionOf(ctx));

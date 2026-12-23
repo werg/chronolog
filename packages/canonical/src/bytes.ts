@@ -36,6 +36,11 @@ export function decodeUtf8(value: Uint8Array): string {
 }
 
 export function concatBytes(...parts: readonly Uint8Array[]): Uint8Array {
+  return joinBytes(parts)
+}
+
+/** `concatBytes` of a list of any length: an engine takes only so many arguments in a call, each another number. */
+export function joinBytes(parts: readonly Uint8Array[]): Uint8Array {
   const size = parts.reduce((sum, part) => sum + part.length, 0)
   const result = new Uint8Array(size)
   let offset = 0

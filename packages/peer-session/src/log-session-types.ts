@@ -5,7 +5,7 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
-import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, OuterNoticeHeader, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
+import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
 import type { ContentAddressedStore } from '@chronolog/records'
@@ -17,9 +17,8 @@ import type { ModuleProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
   LogPrincipalIdentity,
-  BootAuthProof,
+  OrderingKey,
   GroupLockbox,
-  NotificationViewSpec,
 } from './log-session-identity.js'
 import type { GroupEpochSpec } from './log-session-genesis.js'
 import type { LogServiceApi } from './log-service-runtime.js'
@@ -161,7 +160,8 @@ export interface DomainLogGenesis {
   readonly authorityFinality: AnchorBinding
   /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
   readonly domains: readonly DomainRecord[]
-  readonly badNoticeThreshold: number
+  /** The domain whose readers get the log's live signals, sealed under its key group when it has one. */
+  readonly signals: string
   readonly trustedIssuers: readonly string[]
   readonly creatorAccountId?: string
   readonly maxAttestationSkewMs: number
@@ -185,7 +185,8 @@ export interface CreateDomainLogOptions {
   readonly createdAtMs?: number
   /** Default: one public domain `public` with topic `app`. */
   readonly domains?: readonly DomainOptions[]
-  readonly badNoticeThreshold?: number
+  /** The domain whose readers get the log's live signals (default: the default domain, else the first). */
+  readonly signals?: string
   readonly trustedIssuers?: readonly string[]
   /**
    * What the page grants from its start, besides the creator's `owner` grant (default: `writer` to
@@ -238,7 +239,8 @@ export interface PeerIngestResult {
 
 export interface BootRequest {
   readonly logId: string
-  readonly authProof?: BootAuthProof
+  /** Who asks, signed for this request alone (`boot`): a member's answer holds what it may read. Without it, or from someone who may read nothing, the public part. */
+  readonly reader?: SignedHostRequest<null>
   readonly trustedClaimers?: ReadonlySet<string>
   /** The service cursor this device holds per domain: the answer's delta starts after it. */
   readonly cursors?: Readonly<Record<string, string>>
@@ -297,43 +299,6 @@ export interface BootResponse {
   readonly prefetch?: readonly string[]
 }
 
-export interface NoticeSubscription {
-  readonly subscriptionId: string
-  readonly logId: string
-  readonly subscriberHex: string
-  readonly group: string
-  readonly opaqueTags: readonly string[]
-  readonly layer1Wakeups: boolean
-}
-
-export type DeliveredNotice =
-  | {
-      readonly layer: 1
-      readonly kind: 'receipt' | 'epoch_rotation'
-      readonly logId: string
-      readonly group: string
-      /** The service's clock when it took the fact: an unsigned wake-up hint. */
-      readonly atMs: number
-      readonly newEpoch?: number
-      /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
-      readonly id?: string
-    }
-  | {
-      readonly layer: 2
-      readonly kind: 'opaque_tag'
-      readonly logId: string
-      readonly group: string
-      readonly epoch: number
-      readonly factHash: string
-      readonly viewHash: string
-      readonly senderHex: string
-      readonly matchedTags: readonly string[]
-      /** The service's clock when it took the fact: an unsigned wake-up hint. */
-      readonly atMs: number
-      /** Set on delivery: acknowledge it by this (`LogService.ackNotices`). */
-      readonly id?: string
-    }
-
 export interface PublishedExportView {
   readonly logId: string
   readonly domain: string
@@ -366,7 +331,6 @@ export type SubmitEntryResult =
       readonly code: 'INGRESS_RATE_LIMITED'
       readonly principalHex: string
       readonly bucket: bigint
-      readonly expiredTuples: number
     }
   | {
       readonly ok: false
@@ -431,8 +395,6 @@ export interface PendingEntry {
   readonly factId: string
   readonly label: FactLabel
   readonly authorTime: number
-  readonly senderHex: string
-  readonly outerNoticeHeader: OuterNoticeHeader | undefined
   readonly publicFact?: SignedFact
   readonly encryptedEnvelope?: EncryptedFactEnvelope
 }
@@ -488,7 +450,7 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry; readonly epochWakeups: number; readonly authorityRoot: string; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
+  | { readonly ok: true; readonly entry: StoredLogEntry; readonly authorityRoot: string; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
   | { readonly ok: false; readonly code: AuthorityRejection | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 
@@ -674,7 +636,7 @@ export interface FoldedCommand {
   readonly factId: string
   readonly authorHex: string
   readonly authorTimeMs: number | null
-  /** The request it carries: the fact's signed command id, else its fact id. */
+  /** The request it carries, as programs see it (`tx.operationId`): the fact's signed command id, else its intent id. */
   readonly operationId: string
   /** The log hid its content (`SettledCommand.hidden`). */
   readonly hidden?: true
@@ -709,6 +671,13 @@ export type VerifySetting = VerificationPolicy | {
 export interface LogSessionOptions {
   readonly logId: string
   readonly identity: LogPrincipalIdentity
+  /**
+   * The key this session orders with, when a domain's sequence policy names it: it signs the batches of
+   * a sequencer, or a committee member's votes, and nothing else. It is no device of the log and holds
+   * no role (`ORDERING_KEY_IN_USE`). `identity` signs everything else and reads the facts, so in a
+   * private domain it has to be a member that holds the group's key.
+   */
+  readonly orderingKey?: OrderingKey
   readonly host?: LogServiceApi | null
   /**
    * The log's genesis (checked against `logId`). Without a service the session needs it here; with
@@ -863,35 +832,6 @@ export interface SessionSyncResult {
   readonly rejected: readonly { readonly factId: string; readonly code: string; readonly reason?: string }[]
 }
 
-export interface ProcessedNoticeReport {
-  readonly epochRotationsHandled: number
-  readonly acceptedNotices: readonly { readonly factHash: string; readonly viewHash: string; readonly matchedTags: readonly string[] }[]
-  readonly flaggedBadNotices: readonly { readonly factHash: string; readonly senderHex: string; readonly viewHash: string }[]
-  readonly layer1ReceiptTimes: readonly number[]
-  /** Notices whose processing failed: they stay queued on the service and come again next poll. */
-  readonly failedNotices: readonly { readonly id: string | null; readonly reason: string }[]
-}
-
-export interface ForeignExportSubscription {
-  readonly sourceHost: LogServiceApi
-  readonly sourceLogId: string
-  readonly sourceDomain: string
-  readonly viewName: string
-  readonly localAlias: string
-  readonly trustedClaimers?: ReadonlySet<string>
-  readonly subscriptionId: string
-  /** The source genesis, checked against the source log id. */
-  readonly sourceGenesis: DomainLogGenesis
-}
-
-export interface ForeignImportActivationResult {
-  readonly localAlias: string
-  readonly sourceCutTimeMs: number
-  readonly sourceViewRoot: string
-  readonly keyIncluded: boolean
-  readonly targetAuthorityTimeMs: number
-}
-
 /**
  * How long a fork lives: `in-memory` in the returned engine only, `ephemeral` and `persistent` as a
  * log of its own on the session's service.
@@ -944,10 +884,6 @@ export interface PendingOutboxItem {
   readonly factId: string
   /** Optional explicit epoch override (used to simulate offline authoring before a rotation). */
   readonly authoredEpoch?: number
-  /** Optional explicit notice view used at authoring time (preserves older viewHash offline!). */
-  readonly authoredView?: NotificationViewSpec
-  /** Optional override tags (for testing forged/bad notice detection). */
-  readonly overrideNoticeTags?: readonly string[]
   /** Its key in the session's store, when it has one. */
   readonly seq?: number
   /**

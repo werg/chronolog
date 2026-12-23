@@ -20,6 +20,7 @@ import {
   type BytesStoreEntry,
 } from '@chronolog/records'
 import { decodeKernelCbor, encodeKernelCbor, verifyEnvelopeOuter, verifySignedFact, type EncryptedFactEnvelope, type SignedFact } from '@chronolog/kernel'
+import { CHRONOLOG_PROTOCOL, PROTOCOL_MISMATCH_CLOSE, protocolMismatch } from '@chronolog/protocol'
 import { acceptMLDSA65Receipts, collectMLDSA65Receipts } from '@chronolog/protocol/primitives'
 import {
   LOG_CHANGED_SIGNAL,
@@ -82,7 +83,6 @@ export {
   activateForeignImport,
   addGroupPseudonyms,
   admitPrincipal,
-  confirmBadNotice,
   createLog,
   createLogIdentity,
   deriveLogPrincipal,
@@ -100,7 +100,6 @@ export {
   type LogCheckpointBundle,
   type LogCheckpointBase,
   removeMemberAndRotateGroup,
-  reportBadNotice,
   rotateGroupEpoch,
   // What a page needs beside the service: sessions, keys, groups and thin-client checks
   LogSession,
@@ -275,7 +274,7 @@ export function edgeCheckLogCall(method: string, args: readonly unknown[], optio
   } else if (method === 'submitAuthorityFact') {
     if (args[1] !== null && typeof args[1] === 'object') facts.push(args[1] as SignedFact)
   } else return []
-  const count = facts.reduce((n, f) => n + (f.outerNoticeHeader !== undefined ? 2 : 1), 0) + envelopes.length
+  const count = facts.length + envelopes.length
   if (count === 0 || count > max) return []
   return collectMLDSA65Receipts(() => {
     for (const f of facts) verifySignedFact(f)
@@ -501,7 +500,7 @@ export function decodeCompactContentQuery(
   url: URL,
 ): [string, string[]] | [string, string[], { readonly encodings?: string[]; readonly closure?: boolean }] | null {
   for (const key of url.searchParams.keys()) {
-    if (key !== 'l' && key !== 'h' && key !== 'e' && key !== 'c') return null
+    if (key !== 'l' && key !== 'h' && key !== 'e' && key !== 'c' && key !== 'protocol') return null
   }
   const logId = url.searchParams.get('l')
   if (logId === null || logId.length === 0 || logId.length > 256) return null
@@ -557,7 +556,7 @@ export function decodeCompactBlobQuery(
   readonly encoding?: CompactBlobEncoding
 } | null {
   for (const key of url.searchParams.keys()) {
-    if (key !== 'l' && key !== 'h' && key !== 't' && key !== 'e') return null
+    if (key !== 'l' && key !== 'h' && key !== 't' && key !== 'e' && key !== 'protocol') return null
   }
   const logId = url.searchParams.get('l')
   if (logId === null || logId.length === 0 || logId.length > 256) return null
@@ -595,6 +594,7 @@ const LOG_SERVICE_HANDLER_OPTIONS = optionKeys<LogServiceHandlerOptions>()(['pre
  * Serve `POST {prefix}/{method}` for each allowed method: CBOR binary (`application/cbor`) for
  * `putContent` (required) and `submitEntries`, wire JSON otherwise. `getContent` is compact `GET`-only
  * (`Accept: application/cbor`, immutable edge/browser cacheable); public `pullAfter` also accepts `GET`.
+ * Every request names its protocol (`?protocol=<CHRONOLOG_PROTOCOL>`); another one is answered 409 `PROTOCOL_MISMATCH`.
  * Unmatched paths return `null`.
  */
 export function createLogServiceHandler(
@@ -605,8 +605,11 @@ export function createLogServiceHandler(
   const prefix = (options?.prefix ?? '/log').replace(/\/$/u, '')
   const allowed = new Set<string>(options?.methods ?? LOG_SERVICE_METHODS)
   return async request => {
-    const path = new URL(request.url).pathname
+    const { pathname: path, searchParams } = new URL(request.url)
     if (path !== prefix && !path.startsWith(`${prefix}/`)) return null
+    // Before anything is read: what another protocol means by its bytes nobody here knows
+    const mismatch = protocolMismatch(searchParams.get('protocol'))
+    if (mismatch !== null) return reply(409, { error: mismatch.message })
     const method = path.slice(prefix.length + 1)
     if (method === 'getBlob' && allowed.has('getContent')) {
       if (request.method !== 'GET') return reply(405, { error: 'LOG_METHOD_NOT_ALLOWED: getBlob uses GET' })
@@ -1051,11 +1054,11 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
 async function bootByGet(host: { call(method: LogServiceMethod, args: readonly unknown[]): Promise<unknown> }, url: URL): Promise<Response> {
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length !== 1) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET boot carries its arguments in a' })
-  const req = args[0] as { authProof?: unknown; reader?: unknown; cursors?: unknown } | null
+  const req = args[0] as { reader?: unknown; cursors?: unknown } | null
   if (req === null || typeof req !== 'object' || Array.isArray(req)) {
     return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET boot requires a boot request object' })
   }
-  if (req.authProof !== undefined || req.reader !== undefined) {
+  if (req.reader !== undefined) {
     return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed boot is a POST' })
   }
   if (req.cursors !== undefined && (typeof req.cursors !== 'object' || req.cursors === null || Array.isArray(req.cursors) || Object.keys(req.cursors).length > 0)) {
@@ -1151,9 +1154,9 @@ export function connectLogService(
     const options3 = args[3] as { reader?: unknown } | undefined
     const unsigned = options3 === undefined || (options3 !== null && typeof options3 === 'object' && options3.reader === undefined)
     const publicPull = method === 'pullAfter' && unsigned
-    const bootArg = method === 'boot' && trimmed === 1 ? args[0] as { authProof?: unknown; reader?: unknown; cursors?: unknown } | null : null
+    const bootArg = method === 'boot' && trimmed === 1 ? args[0] as { reader?: unknown; cursors?: unknown } | null : null
     const publicColdBoot = bootArg !== null && typeof bootArg === 'object' && !Array.isArray(bootArg)
-      && bootArg.authProof === undefined && bootArg.reader === undefined
+      && bootArg.reader === undefined
       && (bootArg.cursors === undefined || (typeof bootArg.cursors === 'object' && bootArg.cursors !== null && !Array.isArray(bootArg.cursors) && Object.keys(bootArg.cursors).length === 0))
     let callerSignal: AbortSignal | undefined
     const wireArgs = args.slice(0, trimmed)
@@ -1201,7 +1204,7 @@ export function connectLogService(
         const query = encodeCompactContentQuery(logId, Array.isArray(hashes) ? hashes : [], contentOpts)
         // Cloudflare Workers' Request constructor rejects `cache: 'default'` (omitting `cache` uses default).
         const isWorkersRuntime = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
-        response = await doFetch(`${base}/getContent?${query}`, {
+        response = await doFetch(`${base}/getContent?protocol=${CHRONOLOG_PROTOCOL}&${query}`, {
           method: 'GET',
           ...(isWorkersRuntime ? {} : { cache: 'default' }),
           headers: { accept: 'application/cbor' },
@@ -1239,7 +1242,7 @@ export function connectLogService(
     try {
       const cborPost = method === 'putContent' || method === 'submitEntries'
       if (cborPost) {
-        response = await doFetch(`${base}/${method}`, {
+        response = await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}`, {
           method: 'POST', cache: 'no-store',
           headers: { 'content-type': 'application/cbor' },
           body: encodeKernelCbor(wireArgs) as BodyInit,
@@ -1248,10 +1251,10 @@ export function connectLogService(
       } else {
         const encoded = encodeLogWire(wireArgs)
         response = publicPull && encoded.length <= 2048
-          ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}${notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
+          ? await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}&a=${encodeURIComponent(encoded)}${notice !== null ? `&s=${encodeURIComponent(`${notice}.${writes}`)}` : ''}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
           : publicColdBoot && encoded.length <= 2048
-            ? await doFetch(`${base}/${method}?a=${encodeURIComponent(encoded)}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
-            : await doFetch(`${base}/${method}`, {
+            ? await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}&a=${encodeURIComponent(encoded)}`, { method: 'GET', cache: 'no-store', signal: controller.signal })
+            : await doFetch(`${base}/${method}?protocol=${CHRONOLOG_PROTOCOL}`, {
               method: 'POST', cache: 'no-store',
               headers: { 'content-type': 'application/json' },
               body: encoded,
@@ -1287,7 +1290,7 @@ export function connectLogService(
     if (signal?.aborted) throw signal.reason ?? new DOMException('The operation was aborted.', 'AbortError')
     const query = encodeCompactBlobQuery(logId, rootHash, blobOptions)
     const isWorkersRuntime = typeof navigator !== 'undefined' && navigator.userAgent === 'Cloudflare-Workers'
-    const response = await doFetch(`${base}/getBlob?${query}`, {
+    const response = await doFetch(`${base}/getBlob?protocol=${CHRONOLOG_PROTOCOL}&${query}`, {
       method: 'GET',
       ...(isWorkersRuntime ? {} : { cache: 'default' }),
       ...(signal !== undefined ? { signal } : {}),
@@ -1358,7 +1361,7 @@ export function connectLogService(
   const watchSignals: NonNullable<LogServiceApi['watchSignals']> = (request, onSignals, signal) =>
     new Promise<void>((resolve, reject) => {
       if (signal.aborted) return resolve()
-      const ws = new Socket(`${base.replace(/^http/u, 'ws')}/signals`, LOG_SIGNAL_PROTOCOL)
+      const ws = new Socket(`${base.replace(/^http/u, 'ws')}/signals?protocol=${CHRONOLOG_PROTOCOL}`, LOG_SIGNAL_PROTOCOL)
       let opened = false
       const stream: SignalStream = { logId: request.logId, ws, answered: false, pending: new Map() }
       streams.add(stream)
@@ -1402,10 +1405,11 @@ export function connectLogService(
           // A malformed frame is skipped
         }
       })
-      ws.addEventListener('close', () => {
+      ws.addEventListener('close', event => {
         signal.removeEventListener('abort', stop)
         ended()
-        if (opened) resolve()
+        if (event.code === PROTOCOL_MISMATCH_CLOSE) reject(Object.assign(new Error(`PROTOCOL_MISMATCH: this build speaks protocol ${CHRONOLOG_PROTOCOL} and no other`), { code: 'PROTOCOL_MISMATCH' }))
+        else if (opened) resolve()
         else reject(new Error('SIGNAL_WATCH_UNAVAILABLE'))
       })
       ws.addEventListener('error', () => {
@@ -1432,7 +1436,7 @@ const SIGNAL_STREAM_WAIT_MS = 5_000
 export const LOG_SIGNAL_PROTOCOL = 'chronolog-log-signals.v1'
 export { LOG_OWNER_PROTOCOL, connectLogApplication, serveLogApplication, type ConnectLogApplicationOptions, type LogOwnerAccess, type LogOwnerPort, type RemoteLogApplication, type RemoteLogBranch, type RemoteLogOperation } from './log-owner.js'
 // What a page's Worker or a native owner needs to open a log application session
-export { QuickJsSandbox, seedStandardModules, STANDARD_MODULE_SUPERSEDED, supersededStandardModule } from '@chronolog/materializer'
+export { QuickJsSandbox, seedStandardModules, standardProgramStanding, type StandardProgramHost, type StandardProgramStanding } from '@chronolog/materializer'
 export { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 export { IndexedDbBytesStore } from '@chronolog/records/indexeddb-browser'
 export { createBuiltinRuntime, fetchWasmModule, sqliteProvider, SQLITE_PROVIDER_ID, type CreateBuiltinRuntimeOptions, type SqliteProviderSource } from './builtin-providers.js'

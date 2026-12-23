@@ -185,10 +185,10 @@ describe('checkpoints on a link', () => {
       const [mine, theirs] = memoryFrameLanePair()
       const client = link(mine)
       const fetched = client.link.fetchCheckpoint('feed')
-      expect(await next(theirs)).toEqual({ v: 2, t: 'ckpt-want', d: 'feed' })
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
+      expect(await next(theirs)).toEqual({ t: 'ckpt-want', d: 'feed' })
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
       const bytes = new Uint8Array([1, 2, 3, 4])
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'ckpt-nodes', d: 'feed', nodes: [{ hash: 'ee'.repeat(32), at: 0, total: bytes.byteLength, bytes }] }))
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt-nodes', d: 'feed', nodes: [{ hash: 'ee'.repeat(32), at: 0, total: bytes.byteLength, bytes }] }))
       expect(await fetched).toBeNull()
       await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_CHECKPOINT_MISMATCH'])
       expect(await b.cas.get('ee'.repeat(32), 'public')).toBeNull()
@@ -196,7 +196,7 @@ describe('checkpoints on a link', () => {
     {
       const [mine, theirs] = memoryFrameLanePair()
       const client = link(mine)
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt', d: 'feed', cp: checkpoint, count: 1 }))
       await expect.poll(() => client.violations, { timeout: 5_000 }).toEqual(['PEER_FACT_CHECKPOINT_UNASKED'])
     }
     {
@@ -205,7 +205,7 @@ describe('checkpoints on a link', () => {
       const client = link(mine)
       const fetched = client.link.fetchCheckpoint('feed', { idleMs: 600_000 })
       await next(theirs)
-      await theirs.send(encodePeerFactMessage({ v: 2, t: 'ckpt-none', d: 'feed' }))
+      await theirs.send(encodePeerFactMessage({ t: 'ckpt-none', d: 'feed' }))
       expect(await fetched).toBeNull()
       expect(client.violations).toEqual([])
     }

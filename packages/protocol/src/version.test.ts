@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import {
-  CHRONOLOG_PROTOCOL_VERSIONS,
+  CHRONOLOG_PROTOCOL,
   CHRONOLOG_RUNTIME_INFO,
   CHRONOLOG_VERSION,
   checkRuntimeManifestCompatibility,
@@ -10,6 +10,7 @@ import {
   DEFAULT_RUNTIME_MANIFEST,
   isValidSemver,
   parseSemver,
+  protocolMismatch,
 } from './index.js'
 
 describe('version and runtime compatibility', () => {
@@ -18,8 +19,17 @@ describe('version and runtime compatibility', () => {
     expect(isValidSemver(CHRONOLOG_VERSION)).toBe(true)
     expect(CHRONOLOG_VERSION).toBe(rootPkg.version)
     expect(CHRONOLOG_RUNTIME_INFO.version).toBe(CHRONOLOG_VERSION)
-    expect(CHRONOLOG_RUNTIME_INFO.protocol).toEqual(CHRONOLOG_PROTOCOL_VERSIONS)
+    expect(CHRONOLOG_RUNTIME_INFO.protocol).toBe(CHRONOLOG_PROTOCOL)
     expect(CHRONOLOG_RUNTIME_INFO.runtime).toEqual(DEFAULT_RUNTIME_MANIFEST)
+  })
+
+  it('takes its own protocol number and refuses everything else', () => {
+    expect(protocolMismatch(String(CHRONOLOG_PROTOCOL))).toBeNull()
+    for (const value of [null, '', String(CHRONOLOG_PROTOCOL + 1), String(CHRONOLOG_PROTOCOL - 1), `0${CHRONOLOG_PROTOCOL}`, `${CHRONOLOG_PROTOCOL}.0`, ` ${CHRONOLOG_PROTOCOL}`, 'x'.repeat(5000)]) {
+      const refused = protocolMismatch(value)
+      expect(refused?.code).toBe('PROTOCOL_MISMATCH')
+      expect(refused?.message).toMatch(/^PROTOCOL_MISMATCH: this build speaks protocol \d+ and no other$/u)
+    }
   })
 
   it('validates and compares SemVer 2.0.0 strings', () => {

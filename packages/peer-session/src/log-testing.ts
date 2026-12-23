@@ -18,6 +18,9 @@ import {
 /** Two ends of an in-memory lane, for a `PeerFactLink` on each: what a data channel between two peers carries, in one process. */
 export { memoryFrameLanePair } from './log-peer-facts.js'
 
+/** Make a standard program of any release (0 is older than all that shipped), to test what a device does with a bound one. */
+export { releaseStandardProgram } from '@chronolog/materializer/std-modules'
+
 export interface LogSessionTestBinding {
   readonly domain: string
   readonly topic: string

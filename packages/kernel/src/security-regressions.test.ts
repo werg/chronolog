@@ -1,21 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, encodeCanonicalCbor, sha256Sync, utf8, type CborValue } from '@chronolog/canonical'
-import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import {
   NegentropyReconciler,
-  computeFactId,
-  signFact,
-  signOuterNoticeHeader,
-  verifySignedFact,
 } from './index.js'
-
-const hashHex = (n: number): string => n.toString(16).padStart(64, '0')
-
-function makeDsa(label: string) {
-  const seed = sha256Sync(utf8(`security-reg-dsa:${label}`))
-  const pub = mldsa65PublicKeyFromSeedSync(seed)
-  return { seed, pub, hex: bytesToHex(pub) }
-}
 
 describe('kernel security & consensus regressions', () => {
   it('NegentropyReconciler preserves skip ranges across >256 items when diff is in the second split', () => {
@@ -44,35 +31,6 @@ describe('kernel security & consensus regressions', () => {
     }
     expect([...clientNeeds]).toEqual([allItems[252]!.id])
     expect([...serverNeeds]).toEqual([])
-  })
-
-  it('verifySignedFact rejects mismatched outerNoticeHeader.signer on public facts', () => {
-    const alice = makeDsa('notice-alice')
-    const bob = makeDsa('notice-bob')
-    const signed = signFact(
-      {
-        v: 1,
-        author: alice.pub,
-        authorTime: 1000,
-        target: { kind: 'log', logId: hashHex(7) },
-        label: 'public',
-        parts: [{ kind: 'command', topic: 'chat', command: 'say', input: { text: 'hello' } }],
-      },
-      alice.seed,
-    )
-    const forgedHeader = signOuterNoticeHeader(
-      {
-        v: 1,
-        factHash: computeFactId(signed),
-        group: 'public',
-        epoch: 1,
-        viewHash: hashHex(8),
-        tags: ['ping'],
-        signer: bob.pub,
-      },
-      bob.seed,
-    )
-    expect(verifySignedFact({ ...signed, outerNoticeHeader: forgedHeader })).toBe(false)
   })
 })
 

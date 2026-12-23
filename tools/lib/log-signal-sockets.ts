@@ -3,6 +3,7 @@ import type { IncomingMessage, Server } from 'node:http'
 import type { Duplex } from 'node:stream'
 
 import { decodeLogWire, encodeLogWire, LOG_SIGNAL_PROTOCOL, type LogServiceHost } from '../../packages/peer-session/src/log-service.js'
+import { PROTOCOL_MISMATCH_CLOSE, protocolMismatch } from '../../packages/protocol/src/index.js'
 
 /** What a served signal socket did, for a test's accounting. */
 export interface SignalSocketStats {
@@ -24,7 +25,8 @@ const GUID = '258EAFA5-E914-47DA-95CA-C5AB0DC85B11'
  * does: the socket's first message is the signed watch request, answered with signal batches; each
  * later `{ relay, args }` message is a frame to relay, answered `{ relayed, result | error }`. A
  * minimal RFC 6455 server (text messages, fragments, ping, close), since a session sends its frames
- * on this stream only. `close()` drops every socket from the host's side.
+ * on this stream only. A socket whose URL names another `protocol` is taken and closed at once with
+ * `PROTOCOL_MISMATCH_CLOSE`, since a browser shows a page no status of a refused upgrade. `close()` drops every socket from the host's side.
  */
 export function serveLogSignalSockets(server: Server, path: string, host: LogServiceHost): { readonly stats: SignalSocketStats; close(): void } {
   const stats: SignalSocketStats = { sockets: 0, relayed: 0, receivedBytes: 0, sentBytes: 0 }
@@ -32,8 +34,9 @@ export function serveLogSignalSockets(server: Server, path: string, host: LogSer
   let closed = false
   server.on('upgrade', (request: IncomingMessage, socket: Duplex) => {
     const key = request.headers['sec-websocket-key']
+    const url = new URL(request.url ?? '/', 'http://localhost')
     const protocols = String(request.headers['sec-websocket-protocol'] ?? '').split(',').map(p => p.trim())
-    if (closed || new URL(request.url ?? '/', 'http://localhost').pathname !== path || typeof key !== 'string' || !protocols.includes(LOG_SIGNAL_PROTOCOL)) {
+    if (closed || url.pathname !== path || typeof key !== 'string' || !protocols.includes(LOG_SIGNAL_PROTOCOL)) {
       socket.end('HTTP/1.1 404 Not Found\r\nConnection: close\r\nContent-Length: 0\r\n\r\n')
       return
     }
@@ -83,6 +86,15 @@ export function serveLogSignalSockets(server: Server, path: string, host: LogSer
         result => reply({ relayed: message.relay, result }),
         (error: unknown) => reply({ relayed: message.relay, error: error instanceof Error ? error.message : String(error) }),
       )
+    }
+    const mismatch = protocolMismatch(url.searchParams.get('protocol'))
+    if (mismatch !== null) {
+      send(0x8, Buffer.concat([Buffer.from([PROTOCOL_MISMATCH_CLOSE >> 8, PROTOCOL_MISMATCH_CLOSE & 0xff]), Buffer.from(mismatch.code)]))
+      open.delete(socket)
+      ended = true
+      socket.on('error', () => socket.destroy())
+      socket.end()
+      return
     }
     let buffered = Buffer.alloc(0)
     let fragments: Buffer[] = []

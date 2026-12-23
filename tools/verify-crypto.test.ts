@@ -7,11 +7,7 @@ import { expect, it } from 'vitest'
 // Samples of ProVerif's printed forms, including the variable renames and [] suffixes.
 const proofs = {
   'anonymous_envelopes.pv': ['Observational equivalence'],
-  'key_exposure.pv': [
-    'event(Accepted(log_1,group_1,epoch_1,recipient_2)) ==> event(Issued(log_1,group_1,epoch_1,recipient_2)) || event(Compromised(epoch_1))',
-  ],
   'mlkem_secrecy.pv': ['not attacker(epochkey[])'],
-  'group_recipient.pv': ['not attacker(newEpoch[])', 'not attacker(message[])'],
   'opaque_partition_settlement.pv': [
     'not attacker(secretPayload[])',
     'event(DigestAccepted(groupId[],ct_2)) ==> event(Settled(groupId[],ct_2))',
@@ -44,7 +40,7 @@ if (path.endsWith('.spthy')) {
   if (mode === 'stderr-warning') console.error('WARNING: 1 wellformedness check failed!');
 } else {
   const queries = ${JSON.stringify(proofs)}[require('node:path').basename(path)];
-  if (path.endsWith('group_recipient.pv')) {
+  if (path.endsWith('link_key.pv')) {
     if (mode === 'missing-query') queries.pop();
     if (mode === 'duplicate') queries[1] = queries[0];
     if (mode === 'wrong-query') queries[1] = 'not attacker(unrelated[])';
@@ -70,7 +66,7 @@ if (mode === 'exit-error') process.exit(1);
 it.skipIf(process.platform === 'win32')('requires every native verdict and every negative control', () => {
   const success = run('true')
   expect(success.status, success.stdout + success.stderr).toBe(0)
-  expect(success.stdout).toContain('COMPLETE: 10 proof files verified; 0 skipped; 0 failed.')
+  expect(success.stdout).toContain('COMPLETE: 6 proof files verified; 0 skipped; 0 failed.')
 })
 
 it.skipIf(process.platform === 'win32').each(Object.entries({
@@ -80,7 +76,7 @@ it.skipIf(process.platform === 'win32').each(Object.entries({
   'stderr-warning': 'wellformedness check failed',
   'unknown': 'inconclusive',
   'missing-lemma': 'missing proof results',
-  'missing-query': 'missing proof results: notattacker(message)',
+  'missing-query': 'missing proof results: event(AnswererConfirms(',
   'duplicate': 'duplicate result',
   'wrong-query': 'unexpected or duplicate result',
   'wrong-kind': 'unexpected or duplicate result',
@@ -108,8 +104,8 @@ it('detects missing and unregistered models even in diagnostic mode', () => {
     writeFileSync(extra, 'query attacker(ignored).')
     expect(runDiagnostic().stderr).toContain('Unregistered proof file: new.pv')
     rmSync(extra)
-    rmSync(join(dir, 'specs/crypto/treekem_epochs.spthy'))
-    expect(runDiagnostic().stderr).toContain('Missing proof file: treekem_epochs.spthy')
+    rmSync(join(dir, 'specs/crypto/mlkem_secrecy.pv'))
+    expect(runDiagnostic().stderr).toContain('Missing proof file: mlkem_secrecy.pv')
   } finally { rmSync(dir, { recursive: true, force: true }) }
 })
 
@@ -119,7 +115,7 @@ it('requires native tools by default and labels an explicitly partial run incomp
       env: { ...process.env, PATH: '' }, encoding: 'utf8',
     })
     expect(result.status).toBe(flags.includes('--allow-missing-tools') ? 0 : 1)
-    expect(result.stdout).toContain('INCOMPLETE: 0 proof files verified; 10 skipped')
+    expect(result.stdout).toContain('INCOMPLETE: 0 proof files verified; 6 skipped')
     expect(result.stdout).not.toContain('[verify:crypto] COMPLETE:')
   }
 })

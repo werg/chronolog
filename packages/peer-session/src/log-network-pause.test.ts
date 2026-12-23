@@ -1,4 +1,5 @@
 import { isDeepStrictEqual } from 'node:util'
+import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { describe, expect, it } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { closePagesAfterEach, meshPage, query } from './log-peer-mesh-fixture.js'
@@ -76,9 +77,9 @@ describe('a device\'s tabs on one machine', () => {
       })
       const altered = frame.bytes.slice()
       altered[altered.length - 100]! ^= 1
-      channel.postMessage({ v: 1, f: altered })
+      channel.postMessage({ protocol: CHRONOLOG_PROTOCOL, f: altered })
       await settle(() => app.signals.diagnostics().dropped.forged, 1, 5_000)
-      channel.postMessage({ v: 1, f: frame.bytes })
+      channel.postMessage({ protocol: CHRONOLOG_PROTOCOL, f: frame.bytes })
       await settle(() => got, [['from a tab', 'tab']], 5_000)
     } finally {
       channel.close()

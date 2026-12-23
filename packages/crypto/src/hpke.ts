@@ -1,8 +1,6 @@
 import { ml_kem768 } from '@noble/post-quantum/ml-kem.js'
 import { ProtocolError, concatBytes, equalBytes, protocolInvariant, utf8 } from '@chronolog/protocol'
 
-export const HPKE_SUITE = 'ML-KEM-768/HKDF-SHA256/AES-256-GCM' as const
-
 const KEM_ID = Uint8Array.of(0x00, 0x41)
 const KDF_ID = Uint8Array.of(0x00, 0x01)
 const AEAD_ID = Uint8Array.of(0x00, 0x02)

@@ -350,6 +350,9 @@ importers:
       '@chronolog/crypto':
         specifier: workspace:*
         version: link:../crypto
+      '@chronolog/kernel':
+        specifier: workspace:*
+        version: link:../kernel
       '@chronolog/materializer':
         specifier: workspace:*
         version: link:../materializer
@@ -362,6 +365,9 @@ importers:
       '@chronolog/records':
         specifier: workspace:*
         version: link:../records
+      '@noble/hashes':
+        specifier: 1.8.0
+        version: 1.8.0
       fast-check:
         specifier: 4.11.0
         version: 4.11.0

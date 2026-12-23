@@ -91,7 +91,7 @@ Object codecs (`cas-objects.ts`):
 | --- | --- |
 | `chronolog-blob/v1` (64 KiB leaves, 64-way fanout) | `putBlobDag`, `readBlobDag`, `readBlobDagSync`, `statBlobDag`, `blobDagIndex`, `verifyBlobDagIndex`, `computeBlobDagHash` |
 | `chronolog-enc-blob/v1` (epoch-encrypted chunks) | `encodeEncBlobManifest`, `decodeEncBlobManifest` |
-| `chronolog-pkg/v1` | `putPackageDag`, `encodePackageNode`, `decodePackageNode`, `tryDecodePackageNode`, `assertValidPackageNode`, `computePackageHash`, `resolvePackageRelativePath` |
+| `chronolog-pkg/v1` | `putPackageDag`, `encodePackageNode`, `decodePackageNode`, `tryDecodePackageNode`, `assertValidPackageNode`, `resolvePackageRelativePath` |
 | `chronolog-tree/v1` | `putTreeDag`, `encodeTreeNode`, `decodeTreeNode`, `normalizePosixPath` |
 | `chronolog-drv/v2` | `putDerivationNode` (refuses unsalted private inputs in a public node), `encodeDerivationNode`, `decodeDerivationNode`, `assertValidDerivationNode`, `derivationInput`, `derivationInputRefs` |
 

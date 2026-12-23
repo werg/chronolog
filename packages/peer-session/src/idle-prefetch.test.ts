@@ -129,6 +129,18 @@ describe('idle prefetch (docs/LAZY_MEMORY.md#idle-prefetch)', () => {
     expect(h.prefetcher.queued).toEqual([])
   })
 
+  it('stops a job at its limit over all the times it ran, and goes on with the next', async () => {
+    const h = harness()
+    h.state.onRequest = () => { if (h.requests.length === 2) h.prefetcher.preempt() }
+    h.prefetcher.enqueue({ ...h.job('tree', 'content', 50), limit: 500 })
+    h.prefetcher.enqueue(h.job('small', 'content', 2))
+    await h.settle()
+    expect(h.state.preempted).toBe(1)
+    expect(h.requests.filter(r => r[0]!.startsWith('tree:'))).toHaveLength(5)
+    expect(h.requests.filter(r => r[0]!.startsWith('small:'))).toHaveLength(2)
+    expect(h.prefetcher.queued).toEqual([])
+  })
+
   it('holds to its ceiling: the session total, lowered to the store\'s free space, at most one request over', async () => {
     const h = harness({ budget: { totalBytes: 2500 }, bytesPerRequest: 600 })
     h.prefetcher.enqueue(h.job('a', 'advice', 10))
