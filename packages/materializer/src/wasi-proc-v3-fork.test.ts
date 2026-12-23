@@ -237,6 +237,22 @@ describe('the processes profile', () => {
     expect((await run(cas, plain)).stdout).toBe('52 00 52 00 ')
   })
 
+  it('has no second name for a file, and says so (ENOTSUP)', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+    const descriptor = await descriptorOf(cas, wasm(`(module ${NO_FORK}
+      (import "wasi_snapshot_preview1" "path_open" (func $open (param i32 i32 i32 i32 i32 i64 i64 i32 i32) (result i32)))
+      (import "wasi_snapshot_preview1" "path_link" (func $link (param i32 i32 i32 i32 i32 i32 i32) (result i32)))
+      (data (i32.const 96) "/tmp/a") (data (i32.const 104) "/tmp/b")
+      (func (export "_start")
+        (drop (call $open (i32.const 3) (i32.const 0) (i32.const 96) (i32.const 6) (i32.const 9) (i64.const 66) (i64.const 66) (i32.const 0) (i32.const 40)))
+        (call $num (call $link (i32.const 3) (i32.const 0) (i32.const 96) (i32.const 6) (i32.const 3) (i32.const 104) (i32.const 6)))
+        ;; Nothing was made
+        (call $num (call $open (i32.const 3) (i32.const 0) (i32.const 104) (i32.const 6) (i32.const 0) (i64.const 2) (i64.const 2) (i32.const 0) (i32.const 40)))))`))
+    expect((await run(cas, descriptor)).stdout).toBe('58 44 ')
+    const { processes: _, ...plain } = descriptor
+    expect((await run(cas, plain)).stdout).toBe('52 44 ')
+  })
+
   it('starts more than 128 children, which a run without it does not', async () => {
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const child = await putPackageDag(cas, { name: 'nop', runtime: 'wasi-proc-v3', tool: { bin: { nop: 'bin/nop.wasm' } },

@@ -494,6 +494,9 @@ there `fork`, `path_chmod` and `fd_chmod` answer `ENOSYS`.
   them than for its own.
 - **Commands as files.** `/bin` and `/usr/bin` hold the run's commands as read-only executable files,
   so a `PATH` search and `test -x` find them. Spawning `/bin/<name>` is spawning `/pkg/<name>`.
+- **Hard links.** `path_link` is `ENOTSUP`. A drive keeps a file under its path, so a second name
+  would be a second file, and a write to one would not show in the other. Git then renames, and an
+  archiver has to copy. (Without the field it is `ENOSYS`.)
 - **Modes and times.** `path_chmod(dirfd, path, len, mode)` and `fd_chmod(fd, mode)` set a mode, and
   `fd_filestat_set_times` and `path_filestat_set_times` a modification time (an access time reads as
   the modification time). A linked program (a module that exports `_start`) is executable until its

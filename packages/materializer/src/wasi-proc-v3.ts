@@ -208,6 +208,7 @@ const ERRNO_NOSPC = 51
 const ERRNO_NOSYS = 52
 const ERRNO_NOTDIR = 54
 const ERRNO_NOTEMPTY = 55
+const ERRNO_NOTSUP = 58
 const ERRNO_ROFS = 69
 const ERRNO_XDEV = 75
 
@@ -2759,7 +2760,9 @@ function runSingleWasmInstance(
       return ERRNO_SUCCESS
     },
     path_symlink: () => ERRNO_NOSYS,
-    path_link: () => ERRNO_NOSYS,
+    // A file is its path, on the drive as in /tmp: two names for one file would be two files, and a
+    // write to one would not show in the other
+    path_link: () => posixProcesses ? ERRNO_NOTSUP : ERRNO_NOSYS,
     // Without `posix-processes-v1` these change nothing, and always answered success.
     path_filestat_set_times: (dirFd: number, _lookup: number, pathPtr: number, pathLen: number, _atim: bigint, mtim: bigint, flags: number) => {
       if (!posixProcesses) return ERRNO_SUCCESS
