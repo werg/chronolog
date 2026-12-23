@@ -3,8 +3,10 @@ pub mod circuit;
 pub mod ffi;
 pub mod list;
 pub mod plan;
+pub mod purse;
 pub mod sample;
 pub mod seat;
+pub mod thin;
 
 pub use circuit::{Opened, Secret, ShownAir, WIDTH, trace};
 use p3_baby_bear::BabyBear;
@@ -57,11 +59,13 @@ pub fn fri(params: Params) -> FriParameters<ExtensionMmcs<Val, Ch, Mmcs>> {
     }
 }
 pub fn config(params: Params, shape: Shape, public: &Public) -> Config {
+    // shape and purpose go first, so a proof of one shape or for one purpose is none of another
+    config_from(params, format!("chronolog/shown/v0 {shape:?} ").into_bytes(), &public.purpose)
+}
+fn config_from(params: Params, mut start: Vec<u8>, purpose: &[u8; 32]) -> Config {
     let mmcs = Mmcs::new(FH::new(Blake3), Cmp::new(Blake3), 3, os_rng());
     let pcs = Pcs::new(Dft::default(), mmcs, fri(params), 4, os_rng());
-    // shape and purpose go first, so a proof of one shape or for one purpose is none of another
-    let mut start = format!("chronolog/shown/v0 {shape:?} ").into_bytes();
-    start.extend(public.purpose);
+    start.extend(purpose);
     StarkConfig::new(pcs, Chal::new(HashChallenger::new(start, Blake3)))
 }
 fn values(public: &Public) -> Vec<Val> {

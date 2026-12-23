@@ -26,6 +26,7 @@ fn main() {
             for what in 0..3 { for n in [1000, 10_000, 100_000] { println!("{n} seats, {}: {:.1} ms", ["only the unnamed half", "4 slots anew", "8 slots anew"][what as usize], shown::seat::bulk(n, what)); } }
             return;
         }
+        "purse" => { purse(&a); return; }
         _ => {}
     }
     let depth: usize = a[2].parse().unwrap();
@@ -61,4 +62,34 @@ fn main() {
     vs.sort_by(f64::total_cmp);
     println!("{shape:?}, {params:?}: {} steps; {runs} runs: prove median {:.0} ms ({:.0} to {:.0}), check {:.1} ms ({:.1} to {:.1}), {size} bytes, peak {:.0} MB",
         shape.plan().len(), ps[runs / 2], ps[0], ps[runs - 1], vs[runs / 2], vs[0], vs[runs - 1], peak_mb());
+}
+
+/// shown purse <coins> <seats> <small> <large> <log blowup> <places> <work> <runs>
+fn purse(a: &[String]) {
+    use shown::purse::*;
+    let n = |i: usize| a[i].parse::<usize>().unwrap();
+    let form = Form { coins: n(1), seats: n(2), small: n(3), large: n(4) };
+    let params = Params { log_blowup: n(5), queries: n(6), work: n(7) };
+    let (public, secret) = sample(form);
+    let air = PurseAir::<Val>::new(form, &public);
+    let hf = shown::fri(params);
+    let p = StarkSecurityParams::from_air::<Val, Ch, _>(hf.security_regime(), &air, AirLayout::from_air::<Val>(&air),
+        TwoAdicMultiplicativeCoset::new(Val::ONE, (shown::thin::ROWS * form.steps()).ilog2() as usize).unwrap(), 123, 128, 2, OpeningShape::hiding(4), hf.grinding_sites());
+    let bits = ProvenSecurity::compute_from_proof((shown::thin::ROWS * form.steps()).ilog2() as usize + 1, &p).security_bits();
+    let runs = n(8);
+    if runs > 0 { assert_eq!(broken(form, &public, &table(form, &public, &secret)), Vec::<usize>::new(), "rows that an honest table breaks"); }
+    let (mut ps, mut vs, mut size) = (vec![0.], vec![0.], 0);
+    for i in 0..runs {
+        if i == 0 { ps.clear(); vs.clear(); }
+        let t = Instant::now();
+        let proof = prove_table(params, form, &public, table(form, &public, &secret));
+        ps.push(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        assert!(verify_with(params, form, &public, &proof), "an honest proof is refused");
+        vs.push(t.elapsed().as_secs_f64() * 1e3);
+        size = proof.len();
+    }
+    ps.sort_by(f64::total_cmp); vs.sort_by(f64::total_cmp);
+    println!("{form:?} blowup 2^{} places {} work {}: {} of {} steps, {} columns, {} constraints of degree {}, {bits} bits; {runs} runs: prove median {:.0} ms ({:.0} to {:.0}), check {:.1} ms, {size} bytes, peak {:.0} MB",
+        params.log_blowup, params.queries, params.work, form.used(), form.steps(), WIDTH, p.num_constraints, p.air_max_constraint_degree, ps[ps.len() / 2], ps[0], ps[ps.len() - 1], vs[vs.len() / 2], peak_mb());
 }

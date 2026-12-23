@@ -95,3 +95,20 @@ pub extern "C" fn shown_sample(kind: u32, depth: usize, private: u32) -> usize {
     BUFFER.set(b);
     size
 }
+
+thread_local!(static PURSE: RefCell<Option<(crate::purse::Form, crate::purse::Public, Vec<u8>)>> = const { RefCell::new(None) });
+/// Makes a made-up purse ready (purse.rs) and gives the proof's length.
+#[unsafe(no_mangle)]
+pub extern "C" fn purse_prove(coins: usize, seats: usize, small: usize, large: usize) -> usize {
+    let form = crate::purse::Form { coins, seats, small, large };
+    let (public, secret) = crate::purse::sample(form);
+    let proof = crate::purse::prove(form, &public, &secret);
+    let size = proof.len();
+    PURSE.set(Some((form, public, proof)));
+    size
+}
+/// Checks the last one: 1 if it holds, else 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn purse_check() -> u32 {
+    PURSE.with_borrow(|c| { let (form, public, proof) = c.as_ref().unwrap(); crate::purse::verify(*form, public, proof) as u32 })
+}

@@ -1257,6 +1257,31 @@ From Namlu's code as of `8b8256b`, by reading. **An account is a real person und
 | Removing a lost device | All names change at once | Names with money at once; the others with their next proof. The person is told that the first group can be linked |
 | Backups and logs | Ubicloud keeps deleted rows 7 more days, the log journal 35, the container's logs up to 250 MB | Nothing to change once no row names both. Requests of names are logged without address. *Not checked:* how long the limits on network addresses in the identity service keep them, and what Ubicloud itself logs |
 
+**Nobody may see that an account has names, how many, or since when.** By default Namlu shows its people the real name of an account (the user, 2026-12-23). So whatever an account does in the open belongs to a legal person, and every sign counts. **The rule: whatever a name needs, every account has, from its first day, of the same size, and touches it at the same times.**
+
+| Sign | What has to be done |
+|---|---|
+| The seat in the list | Every account gets both secrets when it is admitted, and never only when it makes a name. *Late admission says nothing then,* and accounts from before get theirs all on one day |
+| The box with the names (which places, which labels) | It exists from the first day, always 4 KB, and every device writes it anew once a day at a random time, also without a change. Otherwise its first write is the date of the first name, and its size their number |
+| Fetching the path after the roll | Every device, every week, at a random time |
+| Showing a proof again | Under the name's address alone, spread over the whole last week of the season, never when the account signs in |
+| Starting over, or a removed device | The leaf in the list changes for accounts with and without names alike |
+| **"Online", "last seen", "is typing"** | Not shown for accounts at all, or as a day at most. A name that writes whenever a person is shown as online is found within days |
+| Namlu's own pages: number of aliases, "your names", storage, notices, export, support | The names' screen is worked out on the device from the box, and no server gets to know that it was opened. The export says "This box may contain names. We can't tell." |
+| The app or extension that names need | Offered to everybody for signing in too. Otherwise having it is the sign |
+| Members of a place | If a person is there under both, they say so themselves by where and when they write. The screen warns before the first name in a place where one's own account is a member |
+
+*What stays:* Namlu sees that a device talks to it at all, and a name that appears only after an account was admitted can't be older than that. In a place with few people both tell something.
+
+**No flows of money at a real person, not even totals** (a question of the user's; this is my advice). Somebody who paid a name 137.50 only has to look who cashes out 137.50 in the days after. If flows are shown, everybody can do that. If they aren't, only the desk can that pays out. *Totals are no better:* whoever looks twice has the flow between the two looks. Balances neither, and "has paid" or "supports" only if the person shows that single payment themselves. The sum over all people may be shown, once a week and rounded.
+
+**Validators** (Spec 10 §5; the ecosystem session's questions, 2026-12-23). Everybody sees who is there in which hour, so a person validates under a name used for nothing else.
+- *From a phone or laptop it is matched with the owner's other names within days.* Each sign of life of a name in an hour in which the validator is absent rules that pair out. With 10 such hours a day, one right name is left out of 10,000 after 3 to 6 days, with 3 a day after 10 to 20 (c; assumes the validator is absent 30 to 50% of the time, and that half of that is the night everybody shares).
+- *Promising presence for a whole day ahead doesn't help by itself:* votes are signed as well, and whoever is drawn and doesn't vote is seen to be missing.
+- **What helps:** a machine that stays on; that is the advice for everybody who uses names. For people with only a phone: **fixed watches,** such as four hours each evening while it charges, chosen from six a day and kept for the whole season. Then the pattern says which watch, and hardly anything about the day. A missed watch still shows. The ledger has to bear that some who promised aren't there; how many is for Spec 10 to say.
+- *The place needs a proof* with the mark for good, "one place for each human". **It is shown once a season, like a name's,** at a random time in the last week, over a connection of its own. All places end at the same moment. So whoever was taken off the list is out after 29 days at most, and nobody can tell them from those who gave up by themselves. Whoever cheats is put out by the others' votes and not by this.
+- *If the list's keeper closes no new roll, the places go on.* Otherwise whoever keeps the list could stop the ledger by doing nothing.
+
 **What can't be hidden**
 - **The network address,** as long as the device talks to Namlu itself. Two relays help:
   - A relay that *somebody else* runs: it sees the address and only sealed content, and Namlu sees the content and only the relay. It helps as long as the two don't compare. Who runs it is a question of money and trust, for the user.
@@ -1324,7 +1349,7 @@ With money the client says it once more before the first payment to the name, wi
 
 ### 10.6 Money under a name: private payments as the usual ones
 
-*The user, 2026-12-23: private payments on by default. The form is the ledger's (Spec 13 §10.1): money is made ready beforehand with a proof, and paying is a signature. Here is what the proof has to say for it, what it costs, and what I found when I attacked it.* As of 2026-12-23. A trial circuit is written, and its figures are not in yet. What is marked (c) is computed.
+*The user, 2026-12-23: private payments on by default. The form is the ledger's (Spec 13 §10.1): money is made ready beforehand with a proof, and paying is a signature. Here is what the proof has to say for it, what it costs, and what I found when I attacked it.* As of 2026-12-23. A trial payment and then the form below, on a narrower table, were built, measured and attacked. (m) is measured on one loaded core of a server, (c) is computed.
 
 **What the proof must say as well, or a stolen phone empties everything**
 1. **Rest and way back belong to the person who spends.** `rest.to` and `purse.back` are sealed names of the same person as the coins. Otherwise a thief puts their own name there, and the limit is worth nothing: all the money goes out as "rest". Two steps.
@@ -1360,7 +1385,33 @@ With money the client says it once more before the first payment to the name, wi
 - *Somebody who is paid often* makes ready more often, also with an empty purse. That looks like any other. Each one turns two large coins into one small one, so 100 payments received are some 50 proofs, a minute or two in the background.
 - *A small coin fits into a large place* if the ledger fills up the list of values in front with zeros. The small place then starts from a constant.
 - **Without the empty values** the purse has 16 steps less and its row 0.5 KB less. The table stays at 256, so the proof has the same size, and everybody would see how many parts somebody got. **So they stay.**
-- **The proof has 0.40 to 0.44 MB** (c). Its size hardly depends on the steps: most of it are 45 places that are opened, each with its row and its paths. *So a split into a large and a small proof wins nothing:* one about the sum alone would still have some 0.3 MB (c).
+- **Its size hardly depends on the steps:** most of it are the places that are opened, each with its row and its paths. The trial payment had 354 KB at 64 steps and 384 KB at 512 (m).
+- **100 bits take more than 45 places:** 46 to 48 with the trial payment, whose 45 gave 98 and 99. Each circuit gets as many as the library's own computation asks for, and the checker insists on that number.
+- *A small proof beside the large one,* about the sum alone, would have 53 to 164 KB (m, 4 to 400 columns). So a split still wins nothing.
+
+**The table: narrower and longer** (m, with empty tables of that shape, 100 bits)
+
+| Columns × rows, blowup | Size | Time | Memory |
+|---|---|---|---|
+| 1,255 × 2,048, 2^4: as the seats' circuit | 384 KB | 2.9 s | 371 MB |
+| 720 × 4,096, 2^4 | 276 KB | 3.7 s | 455 MB |
+| 720 × 4,096, 2^3 | 330 KB | 1.8 s | 230 MB |
+| **420 × 8,192, 2^3** | **270 KB** | 3.0 s | 298 MB |
+| 420 × 8,192, 2^4 | 391 KB, since it needs 93 places | 4.5 s | 592 MB |
+
+**The last but one is the form for payments,** and it is built (`spikes/shown/src/purse.rs` on `thin.rs`): 445 columns, 243 of 256 steps, 64 places, 100 bits. One half round of the hash stands on each row, 32 rows a step.
+
+| The real purse (m, busy machine) | Time | Size | Memory |
+|---|---|---|---|
+| Native, one core | 5.3 s, check 18 ms | 287 KB | 343 MB |
+| Chromium, WebKit, Firefox | 13.5, 13.9, 12.2 s | 290 to 292 KB | 335 MB |
+| *Trial payment on the wide table, 256 steps, the same browsers, somewhat less load* | 7.1, 11.1, 7.4 s | 375 KB | 381 MB |
+
+**It is smaller, and slower than the empty table let expect.** Not looked into yet. First guess: some 80 public columns that the prover extends as well. No phone has been measured; a page for that is ready. A larger blowup than 2^4 makes nothing smaller: our field is too small for the proof to count it.
+
+**Tampering** (m, trial payment). 1.94 million changed cells, none wrongly accepted; 16 ways to make money from nothing, 9 to spend somebody else's, every byte of what is shown. *The circuit says nothing about the same coin twice in one payment;* the checker compares the marks, and a test holds that. It is my test of my own circuit and no review.
+
+**Tampering with the purse itself** (m). 3.6 million changed cells. Accepted were only those that nothing reads: free bits, turns and marks of steps that don't use them, and the state's bits on the last two rows of each step. `free` in the code names each kind with its reason. 31 false purses, 9 things shown that belong to somebody else, and 1,859 changed statements were refused, each beside the honest one that is taken.
 
 **The limit**
 - *One hidden number j for each purse* is sound, and costs the same for 8, 32 or 60,000 payments a day. **So the ledger needs no number for all:** the person's hidden limit can hold "how many a day" beside "how much each". Somebody at a market has 200, most people five. What a thief can take falls with it.
@@ -1374,33 +1425,46 @@ With money the client says it once more before the first payment to the name, wi
 - *Several purses sent back at once* after a theft are seen to belong together. That can't be helped.
 - *Who took a purse in for combining* knows the connection. So each goes over one of its own, through a relay, without the account. *Hiding it among a hundred* would need a proof with the payment, another 0.3 MB. **Not worth it.**
 - *The payer can't see* when a coin is spent. I found no way around that. *Whoever gets the lasting secret* and knows a coin can.
-- **Open: the notes.** If each device has to try all notes, it has to fetch them all: at ten payments a second 1.6 GB a day (c). That is too much for a phone. One byte that the payee chooses would make it 6 MB, and shrink the crowd of payees to a 256th. The ecosystem session has to decide on that.
+- **Buying and paying out** (Spec 13 §10.1, part 3; attacked 2026-12-23). The desk knows who bought how much and when. A shop that works with it compares amount and time (c, by a small simulation; the wait is random with that mean):
 
-**Combining**
-- *Is it feasible for our hash?* **Yes, by computing; nobody has built it here.** Checking one of our proofs takes about 11,000 hash steps (c, from the 45 places). The library we use proves 5,900 a second on one core of an M4 Max and 45,900 on ten, at 100 proven bits (measured by the authors of Flock, their table 3). That is 1.9 s on one core and 0.24 s on ten for each payment. On top come the arithmetic and the rounds that bring the result down to a small size.
-- *One hundred* then take about **one minute on a fast laptop and two to four on an ordinary one** (c, may be off by a factor of three). An ordinary laptop keeps up with about half a payment a second. Ten a second need some twenty of them, each with a part, or two servers with 64 cores. **So a small ledger can live from its members' devices. A busy ku leans on servers for speed, though not for safety.**
-- *How many until it pays?* For the members' lines already from two on. From about 50 on the shared proof is smaller for each payment than the payment itself.
-- *How large is the combined one?* About as large as a single one of ours, 0.4 to 0.5 MB (c), whether for ten or for a thousand. It would just fit into the 524,288 bytes of a step that can be disputed. The last round decides that, and it is the first thing to try.
-- *Flock* proves the same hash 14 times as fast and hides nothing, which it needn't here. A proof about Flock proofs had 140 KiB, but took 9 to 105 s and 5 to 16 GB for each round (measured by others in a trial that was never merged). Whether it can carry the arithmetic of our field is open.
-- *If nobody combines:* the payer sends the whole proof for a higher fee, and the members take as many as they have room for.
+| The same amount is bought | Paid after an hour | After a day | After three days | After a week |
+|---|---|---|---|---|
+| Practically never (137.50) | 100% found | 99% | 97% | 93% |
+| 2 times a day | 93% | 34% | 14% | 7% |
+| 20 times a day | 56% | 4% | 2% | 1% |
+| 200 times a day | 12% | 0.5% | 0.2% | 0.1% |
 
-**What the voters fetch, for each payment** (c; 1.5 proofs a payment)
+  - **Fixed amounts are what helps; waiting without them doesn't.** The crowd is about "how often this amount is bought a day" times "days of waiting". So few amounts, such as 10, 50 and 200, and none that is bought less than some 20 times a day.
+  - **Neither helps against repetition.** If a name pays the same shop each week, and each time a purchase came some days before, each round leaves about a quarter of the accounts. Of 10,000 there are 10 left after five weeks and none but the right one after seven (c). What helps is a stock: buy rarely and much, spend often and little. The app says so and proposes the next purchase by the calendar, never because something was paid.
+  - *Paying out* is the same the other way round: fixed amounts at set times, and the rest stays in. "Pay out everything" is the worst case.
+  - *The desk must not be who combines* or runs the relay, or it also knows the connection of the purse.
+- **Finding notes by a few bits of `H(person, day)`** (attacked 2026-12-23):
+  1. **The bits belong only into a sealed name that somebody else makes for a person unasked.** What a device makes for itself, rest, way back, and *the name it gives the desk*, has random bits. Otherwise the desk sees 8 bits a purchase of the person that belongs to a name, and two purchases are enough to find it among 10,000 names. And all purses of a person would show the same bits.
+  2. **Whoever asks for the money gives a fresh sealed name with the bill.** Then nobody needs bits: the payee knows what to look for. So a shop never stands out. The payer sends the note back the way the bill came. If that fails, the payee asks the relay for this one name. *That gives away* that somebody who expects this payment is awake, and nothing of who: the payment stands in the ledger anyway. Three rules: one name for each connection, since two on one belong together from then on; ask at random times and at most once a day, or the asking shows when somebody is awake; and never from a connection that also fetches something for an account.
+  3. *Payments nobody asked for:* whoever knows the person's id can count the group. In 2,500 chance alone makes 50 more or less, so on one day some 100 payments show. **A new group each day is no help against that,** since the group can be worked out for each day: over a month 18 a day show, over a year 5 a day (c). For most people that is far off. Somebody who gets many gifts should have a name for them.
+  4. **Fetching gives away more than the notes do.** Whoever serves the notes sees which group a connection fetches, 8 bits a day, and after two days knows the person. So each day's group is fetched through the relay over a connection of its own that nothing else uses.
+- *Why bits at all:* if each device had to try all notes, it would fetch 1.6 GB a day at ten payments a second. With groups of 2,500 it is some 5 MB (c).
 
-| | Whole proofs | Combined by the hundred |
-|---|---|---|
-| Payment: signature and key 5.3 KB, note 1.9, pass 0.2 | 7.5 KB | 7.5 KB |
-| `Ready` without its proof, 1.4 KB each | 2 KB | 2 KB |
-| Proofs | 630 KB | 7 KB |
-| **Together** | **0.64 MB** | **about 17 KB** |
-| Payments a second at 10 Mbit/s | 2 | 75 |
-| A day at ten a second | 550 GB | 15 GB |
+**Combining many proofs into one: not worth it** (tried 2026-12-23; the parts are measured, no combined proof was built)
+- Nobody has published it for our hash. Checking one payment takes 7,000 hash steps (m), and these would have to be proven.
+- *With the library's hash table* a proof about 65,536 steps, eight or nine payments, took 71 s and had 7.9 MB. Checking *that* takes 133,000 steps (m). So it shrinks only from 18 payments on, and slowly.
+- *With a narrow table* it gets down to some 0.35 MB (c, from 318 KB for 65,536 rows). For two payments that is a minute and 10 GB of memory, and saves a third. For eight it is several minutes, and 40 GB or pair by pair. The arithmetic comes on top. No phone and no ordinary laptop can do it, so a few strong machines would have to, and the ledger would hang on them.
+- **Instead each proof is checked only by the group drawn for it,** and the others go by the group's signatures. With ten payments a member a day a member fetches 2 to 4 GB a day, at 1,000 as at 10,000 members (c, from the ledger's Spec 10; its authors have to confirm that). That suits a laptop or a small box at home, and no phone.
+- *Flock* proves the same hash 14 times as fast, and hides nothing. The arithmetic of our field seems heavier in it than the hashing (estimated).
 
-The combined proof, the `Ready` rows and the payments are all that members fetch. Whoever decides only for a shard fetches what touches its rows: up to three marks, the purse, the pass. **A phone that votes can't bear whole proofs, at any useful rate.** Combined, one payment a second is 1.5 GB a day.
+**What whoever checks a payment fetches** (c; 1.5 proofs a payment)
+
+| | |
+|---|---|
+| Payment: signature and key 5.3 KB, note 1.9, pass 0.2 | 7.5 KB |
+| `Ready` without its proof, 1.4 KB each | 2 KB |
+| Proofs | 0.4 MB |
+| **At 10 Mbit/s** | 3 payments a second |
 
 **The hash is BLAKE3, keyed by use, as in the state tree.** Chronolog has it in Rust and JavaScript, and the ledger has it in Lean for its own tree (`Blake3.lean`). What is missing are the new uses and the padding of the list, with vectors for all three.
 
 **Smaller proofs, and other systems**
-- *Other settings of ours:* being measured.
+- *Other settings and shapes of ours:* the table above.
 - *A hash made for proofs* (Poseidon2) would make circuit and combining many times cheaper. **I advise against it for money.** In 2026 attacks on its forerunner Poseidon reached 28 of 31 rounds in one setting (eprint 2026/1692, by its summary), and BLAKE3 is all we rest on today.
 - *Lattices:* 50 to 115 KB are reported (Lether, eprint 2026/076: 51 KB, but hiding among 16 only). They are held to withstand quantum computers and need no trusted set-up, but rest on another assumption than our hash. I found none that is ready, hides, and has been reviewed.
 - *Proofs of a few hundred bytes* need a trusted set-up or fall to quantum computers, mostly both.
@@ -1420,7 +1484,6 @@ The combined proof, the `Ready` rows and the payments are all that members fetch
 | 9 | Screens of §10.4, the crowd, the warning about money and files | `affc`, Namlu | 6, 7 |
 | 10 | Names on the ledger: allowance for a month, a validator's place by a mark for good | ecosystem session, `afcb` | 3, 5 |
 | 11 | Hidden payments: purses, limit, paying by signature (§10.6) | me the circuit, ecosystem session the form, `afcb` the ledger | 3 |
-| 11a | Combining a hundred proofs into one; **before ku has private payments on** | me the trial; who builds it is open | 11 |
 | 12 | Relay | whoever the user chooses | the user |
 | 13 | **Search for links:** 100 made-up accounts with 100 names use everything for two seasons of made-up time. Then a program gets all databases, logs and backups and looks for any value that stands on both sides | me with the identity service | 7 to 9 |
 | 14 | Review from outside, of circuit, hiding and of steps 6 to 9 | the user | 13 |
@@ -1428,3 +1491,40 @@ The combined proof, the `Ready` rows and the payments are all that members fetch
 **Until 14 is done nothing is called private in public,** and hidden names stay switched off. Steps 1 and 2 are the only ones that 0.4.0's formats have to wait for.
 
 **For the user to decide:** whether hidden names are offered in a plain browser tab at all, where Namlu's page has to be trusted, or only in the app and the extension (my advice: only there); who runs a relay; how often somebody may start over with a new seat (my advice: once a year).
+
+### 10.8 Settled, and open: where to go on
+
+As of 2026-12-23, when this work was set down. Whoever takes it up begins here.
+
+**Settled**
+
+| | Where |
+|---|---|
+| The circuit for the purse exists, measured and attacked by its author only. **Nothing may rely on it before a review** | `spikes/shown/src/purse.rs` |
+| Private payments are purses: made ready with a proof, paid with a signature. One form for all, one small coin and two large ones, empty values stay in | §10.6 |
+| "How many a day" and "how much" are a person's hidden limit. One hidden number for each purse, its passes last seven days | §10.6 |
+| Rest and way back go to the same person, the fee is the ledger's price, a purse can be sent back without its key | §10.6 |
+| No proof about many proofs. Each is checked by the group drawn for it | §10.6 |
+| The same coin twice in one `Ready` is refused by the checker, not by the circuit | §10.6 |
+| The seat's number goes into every mark, two secrets for every account, names end with the season of four weeks | §3.1, §10.1 |
+| All devices of a name write with one key, and the same request from two of them counts once (tested by `ae12`, branch `once-plain`) | §10.1 |
+| No totals and no flows at a real person, no sign that an account has names | §10.3 |
+| The general prover's proofs of page observations go in 0.4.0. A path under a signed root says more. *What is lost:* one has to believe those who sign the root, and a question the program didn't foresee can't be answered over hidden contents | main and `a11b` |
+
+**Open, and not begun**
+
+| | What is known | What to do first |
+|---|---|---|
+| **Matching at the desk** (buying and paying out) | Fixed amounts help, waiting alone doesn't, and repetition beats both: of 10,000 accounts 10 are left after five weekly purchases (§10.6, simulated) | Fix the amounts, and write the app's advice to buy a stock. Then run the simulation with real numbers of purchases |
+| **Groups for finding notes** | Bits only in names that others make unasked; fetching goes through the relay (§10.6) | Decide how many bits at how much traffic, and none while there is little. Needs the relay |
+| **Renewing a validator's place** | Once a season, last week, random time, own connection; places go on if no new roll is closed (§10.3) | The ledger has to say how many who promised to be there may be missing. Then the statement: the seats' circuit with the mark for good and another purpose |
+| **Time to make a purse ready** | 12 to 14 s in a browser on a busy machine (§10.6), against 7 to 11 s with the wide table | The phone's figure. Then fewer public columns: most of them say only what kind a step is |
+| **Hidden numbers** ("sum at least N") | The seats' prototype proves it for a list with running totals: 46 steps, 0.35 s (§2.2) | After payments, on their narrower table and not with a circuit of its own. Missing: short map paths have to be filled up, or their length says whose they are |
+| **Who checks hidden payments** | 2 to 4 GB a day for a member (c). If only devices that declare themselves are drawn, an attacker declares all of theirs. With a tenth dishonest and a fifth of the honest declared, 36% of the pool is dishonest. **Invented money would never be seen,** so the group must not be smaller than others | The ledger reckons its groups over the pool and not over all members. Proofs are kept until nothing can be disputed any more, then deleted |
+| **The seats' circuit** | Works for a seat with one secret in the marks' old form; forgeries tested (§8.1) | Two digests of §3.1 and the seat's number in marks, against `seats-v1.json` of `a1d0`; then all forgeries again; then the narrower table. At least 46 places, for 100 bits |
+| **Sealed pages in the session** | Plan §5.5 | After the seats are merged |
+| **Search for links** | §10.7, step 13 | When names exist |
+
+**For the user:** the review from outside and its price; who runs a relay; hidden names in a plain browser tab or only in app and extension; how often somebody may start over; a lawyer for payments under a name.
+
+**What could still be simpler:** two tables for one hash. The seats' circuit has the wide one and payments the narrow one, each with its own rules for joining steps. The narrow table can carry both, and then there is one circuit to review and not two.
