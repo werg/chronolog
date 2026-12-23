@@ -925,7 +925,7 @@ describe('host actions need signed facts or signed requests', () => {
       lockboxes: [await seal(key1, pseudonym.seed)],
     })
     const notes: DomainProgram = {
-      hash: 'n'.repeat(64),
+      hash: 'd'.repeat(64),
       reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
     }
     const session = () =>

@@ -24,7 +24,7 @@ import {
  * sequencer without the device (`verifyLogHistory`), and it verifies exactly while untampered.
  */
 const notes: DomainProgram = {
-  hash: 'n'.repeat(64),
+  hash: 'd'.repeat(64),
   reduce: (state, _command, input) => ({ state: [...(Array.isArray(state) ? state : []), input] }),
 }
 

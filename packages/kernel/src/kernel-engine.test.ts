@@ -142,6 +142,11 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
     expect(engine.exportState()).toEqual(before)
   })
 
+  it('refuses a program whose hash is none, before anything names it', () => {
+    const engine = new DomainFoldEngine({ domain: 'app', topics: ['notes'], logId: LOG_ID })
+    for (const hash of ['notes/v1', 'n'.repeat(64), 'A'.repeat(64), 'a'.repeat(63)]) expect(() => { engine.registerProgram({ hash, reduce: state => ({ state }) }) }, hash).toThrow('PROGRAM_HASH_INVALID')
+  })
+
   it('reconciles sets with content-intrinsic Negentropy (converging with hidden authorTime=0)', () => {
     const shared: NegentropyItem[] = Array.from({ length: 40 }, (_, i) => ({
       timestamp: 0, // hidden authorTime under Hardened Metadata

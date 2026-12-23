@@ -19,7 +19,7 @@ import {
 } from './log-session.js'
 
 const notes: DomainProgram = {
-  hash: 'n'.repeat(64),
+  hash: 'd'.repeat(64),
   reduce: state => ({ state: Number(state) + 1 }),
 }
 

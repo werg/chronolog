@@ -690,6 +690,8 @@ export class DomainFoldEngine {
   }
 
   registerProgram(program: DomainProgram): void {
+    // It stands in the state's root as bytes
+    if (!/^[0-9a-f]{64}$/u.test(program.hash)) throw new Error(`PROGRAM_HASH_INVALID: ${program.hash}`)
     this.#programs.set(program.hash, program)
   }
 

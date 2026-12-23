@@ -201,8 +201,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     time += 10
     await app.write('counter', 'add', 5)
     expect(stateRootOf(app.session.getEngine('app'))).not.toBe(stateRootOf(replay))
-    const state = replay.exportState()
-    expect((await app.session.exportCheckpoint('app'))?.header.state).toEqual(state)
+    expect((await app.session.exportCheckpoint('app'))?.header.state?.root).toBe(stateRootOf(replay))
     await cold.close()
     await app.close()
   })
