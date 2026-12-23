@@ -1331,7 +1331,7 @@ it('overlaps independent cold reads and drains a failed pull before the next req
     } finally { active.delete(prefix) }
   }
   const host = openLogServiceHost({ identity, store })
-  const page = await host.pullAfter(logId, 'authority', '')
+  const page = await host.pullAfter(logId, 'authority', '', { votesAfter: '' })
   expect(overlaps).toContain([entries, votes].sort().join('|'))
   overlaps.clear()
   const fresh = await host.boot({ logId })
@@ -1342,10 +1342,10 @@ it('overlaps independent cold reads and drains a failed pull before the next req
   fail = true
   await expect(host.boot({ logId })).rejects.toThrow('entry read interrupted')
   expect(active.size).toBe(0)
-  await expect(host.pullAfter(logId, 'authority', '')).rejects.toThrow('entry read interrupted')
+  await expect(host.pullAfter(logId, 'authority', '', { votesAfter: '' })).rejects.toThrow('entry read interrupted')
   expect(active.size).toBe(0)
   fail = false
-  expect(await host.pullAfter(logId, 'authority', '')).toEqual(page)
+  expect(await host.pullAfter(logId, 'authority', '', { votesAfter: '' })).toEqual(page)
 })
 
 it('marks complete explicitly retained roots in putContent so holdsContent reports them immediately, and omits incomplete roots', async () => {

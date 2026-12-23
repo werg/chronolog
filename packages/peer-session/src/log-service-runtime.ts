@@ -3456,8 +3456,8 @@ export class LogService {
   }
 
   /**
-   * Verify every presented entry (`validLogEntry`) before staging it at a fresh storage position;
-   * repeating a page is idempotent. Votes go back with `submitEntries` once the log opens.
+   * Verify every presented entry (`validLogEntry`) and vote before staging it at a fresh storage position;
+   * repeating a page is idempotent. One sealed for an epoch that is over by now was given in time: it goes back as it is.
    */
   restoreRecords(logId: string, page: RestorePage, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<RestoreProgress> {
     return this.#run(async () => {
@@ -3465,11 +3465,23 @@ export class LogService {
       const staged = await this.#restoring(logId)
       if (!staged) throw new Error('RESTORE_NOT_BEGUN')
       const spec = logRecordsOf(staged.genesis).find(d=>d.domain===page.domain)
-      if (!spec || page.entries.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
-      for (const entry of page.entries) {
+      const entries = page.entries ?? [], votes = page.votes ?? []
+      if (!spec || !Array.isArray(entries) || !Array.isArray(votes) || entries.length + votes.length > RESTORE_PAGE_ENTRIES) throw new Error('RESTORE_PAGE_INVALID')
+      const skew = this.#maxFutureSkewMs(staged.genesis, page.domain), records = votesRecord(spec)
+      for (const { entry, key } of votes as readonly GivenEntry[]) {
+        let read: ReturnType<typeof entryRow>
+        try { read = entryRow(logId, records, entry) } catch (err) { throwHostFault(err); throw new Error('RESTORE_ENTRY_INVALID') }
+        const { row, outer } = read
+        if (!(key instanceof Uint8Array) || !entryHolds(outer, key)) throw new Error('RESTORE_ENTRY_INVALID')
+        if (await this.#stored(logId, records.domain, row.factId)) continue
+        await this.#keepKey(logId, key)
+        await this.#storeEntry(logId, row, skew)
+        await this.#negentropy(logId, records.domain).insert({ timestamp: row.authorTime, id: row.factId })
+      }
+      for (const entry of entries as readonly StoredLogEntry[]) {
         if (entry?.domain !== page.domain || !validLogEntry(staged.genesis,spec,entry)) throw new Error('RESTORE_ENTRY_INVALID')
         if (await this.#stored(logId,page.domain,entry.factId)) continue
-        await this.#storeEntry(logId, entry, this.#maxFutureSkewMs(staged.genesis, page.domain))
+        await this.#storeEntry(logId, entry, skew)
         await this.#negentropy(logId,page.domain).insert({timestamp:entry.authorTime,id:entry.factId})
       }
       return this.#restoreProgress(staged.genesis)
@@ -3477,13 +3489,10 @@ export class LogService {
   }
 
   /**
-   * Open the staged log. `votes` are some the restoring device holds (at most `SUBMIT_BATCH_ENTRIES`;
-   * the rest go to `submitEntries` after): they are kept as the log opens, before this service votes
-   * in it, so its own chain goes on after its last vote there rather than anew (which replicas would
-   * take as a lie).
+   * Open the staged log. This service's own votes among the staged ones are taken up as it opens, so its
+   * chain goes on after its last one rather than anew (which replicas would take as a lie).
    */
-  completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>, votes: readonly GivenEntry[] = []): Promise<DomainLogGenesis> {
-    if (!Array.isArray(votes) || votes.length > SUBMIT_BATCH_ENTRIES) return Promise.reject(new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} votes`))
+  completeRestore(logId: string, request: SignedHostRequest<{ readonly step: RestoreStep }>): Promise<DomainLogGenesis> {
     return this.#run(async () => {
       const staged = await this.#restoring(logId)
       if (staged === null) throw new Error('RESTORE_NOT_BEGUN: call beginRestore first')
@@ -3531,9 +3540,12 @@ export class LogService {
           }
         }
       }
-      for (const domain of [AUTHORITY_DOMAIN, ...genesis.domains.map(d => d.domain)].map(votesDomain)) {
-        const items = (votes as readonly GivenEntry[]).filter(({ entry }) => decodeAnyEntry(entry).head.domain === domain)
-        if (items.length > 0) await this.#submitEntries(logId, domain, items)
+      for (const spec of logRecordsOf(genesis)) {
+        const records = votesRecord(spec)
+        for (const row of await this.#scan(EntryKeys.entries(logId, records.domain))) {
+          const { outer } = entryRow(logId, records, decodeRecord<StoredLogEntry>(row.value).entry!)
+          if (bytesToHex(outer.entry.head.by) === this.identity.id) await this.#adoptOwnVote(logId, spec.domain, outer)
+        }
       }
       return genesis
     })

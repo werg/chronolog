@@ -125,8 +125,8 @@ describe('the peer mesh of a page log', () => {
     expect(sent() - before).toBe(0)
   }, 120_000)
 
-  it('a member sends no anchor statement back over the link it came by', async () => {
-    // The service signs the statements: neither member is their signer
+  it('a member sends no vote back over the link it came by', async () => {
+    // The service votes: neither member does
     const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links(), { timeout: 30_000, interval: 100 }).toEqual(['0|1'])
     const [owner, reader] = page.apps as [LogApplicationSession, LogApplicationSession]

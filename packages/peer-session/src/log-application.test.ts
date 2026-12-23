@@ -717,13 +717,13 @@ describe('background sync scheduling', () => {
   })
 
   it('gates automatic checkpoints by elapsed time as well as facts final', async () => {
-    // The owner's device anchors alone on its own (injected) clock: its writes are final once it passes their window
+    // The owner's device votes alone on its own clock, which runs ahead: its writes are final once it closed their time
     const SLACK = 1_000
     const host = new LogService(), owner = createLogIdentity()
     const genesis = await createLog(host, { finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 }, creator: owner })
-    let now = Date.now()
+    let ahead = 0
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      now: () => now, checkpoints: { publishEvery: 1, minIntervalMs: 30_000 } })
+      now: () => Date.now() + ahead, checkpoints: { publishEvery: 1, minIntervalMs: 30_000 } })
     try {
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s + 1 } } }'), [], 'public')}`
@@ -731,7 +731,7 @@ describe('background sync scheduling', () => {
       await app.write('app', 'inc', {})
       await app.sync()
       expect(await host.getLatestCheckpoint(genesis.logId, 'public')).toBeNull() // not final yet
-      now += SLACK + 10 // past the write's window (its author time is clamped above the device's latest statement)
+      ahead += SLACK + 10 // past the write's window (its date is above all that the device has closed)
       await app.sync()
       await app.sync()
       const first = await host.getLatestCheckpoint(genesis.logId, 'public')
@@ -740,12 +740,12 @@ describe('background sync scheduling', () => {
       expect(await host.getLatestCheckpoint(genesis.logId, AUTHORITY_DOMAIN)).not.toBeNull()
       const second = await app.write('app', 'inc', {})
       await app.sync() // the device lists it while its window is open
-      now += 29_999
+      ahead += 25_000
       await app.sync()
       await app.sync()
       expect(app.session.factStatus('public', second.id)).toBe('final')
       expect((await host.getLatestCheckpoint(genesis.logId, 'public'))?.throughMs).toBe(first!.throughMs)
-      now++
+      ahead += 5_000
       await app.sync()
       expect((await host.getLatestCheckpoint(genesis.logId, 'public'))!.throughMs).toBeGreaterThan(first!.throughMs)
     } finally { await app.close() }
@@ -755,10 +755,10 @@ describe('background sync scheduling', () => {
     const SLACK = 1_000
     const host = new LogService(), owner = createLogIdentity()
     const genesis = await createLog(host, { finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 }, creator: owner })
-    let now = Date.now()
+    let ahead = 0
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
-      now: () => now, checkpoints: { publishEvery: 2, minIntervalMs: 3_600_000 } })
-    const settle = async () => { await app.sync(); now += SLACK + 10; await app.sync(); await app.sync() }
+      now: () => Date.now() + ahead, checkpoints: { publishEvery: 2, minIntervalMs: 3_600_000 } })
+    const settle = async () => { await app.sync(); ahead += SLACK + 10; await app.sync(); await app.sync() }
     try {
       await app.sync()
       const module = `cas:sha256-${await app.cas.put(new TextEncoder().encode('export default { reduce(s) { return { ok: true, state: s + 1 } } }'), [], 'public')}`

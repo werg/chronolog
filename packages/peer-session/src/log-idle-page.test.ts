@@ -132,7 +132,7 @@ describe('an idle page', () => {
     }
     expect(settled).toBe(true)
     // The setup window did cost the closing vote (the meter sees it)
-    expect(hostCalls.get('putAnchors') ?? 0).toBeGreaterThanOrEqual(1)
+    expect(hostCalls.get('submitEntries') ?? 0).toBeGreaterThanOrEqual(1)
 
     // Idle: nothing written or sent. No request, no store access; each member keeps its one socket
     hostCalls.clear()

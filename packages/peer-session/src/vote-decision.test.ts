@@ -68,7 +68,7 @@ describe('what votes decide', () => {
     const other = outcome(forks[1]!)
     expect(other.decisions.get(id(1))).toBe('undecided')
     // Undecided, it holds the cut before it (a pending fact, never a refusal)
-    expect(other.finalThroughMs).toBeLessThan(10)
+    expect(other.finalThroughMs ?? Number.NEGATIVE_INFINITY).toBeLessThan(10)
   })
 
   it('weighted signers: a fact is accepted at weight q, not one below it, and refused by weight, not by members; an unknown or repeated signer adds nothing', () => {

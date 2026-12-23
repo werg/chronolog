@@ -1,16 +1,15 @@
-import { bytesToHex } from '@chronolog/canonical'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { declaredContent } from './log-programs.js'
 import { decodeAnyEntry, type SignedFact } from '@chronolog/kernel'
 import { domainFactKey, AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
-import { votesDomain, type KeptEntry } from './entry-log.js'
+import type { KeptEntry } from './entry-log.js'
 import type { LogSessionStore } from './log-session-store.js'
 import { type GroupLockbox, sealGroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import {signHostRequest} from './datalog-authority.js'
-import {SUBMIT_BATCH_ENTRIES,RESTORE_PAGE_ENTRIES} from './log-session-wire-limits.js'
+import {RESTORE_PAGE_ENTRIES} from './log-session-wire-limits.js'
 import type {LogServiceApi} from './log-service-runtime.js'
 import type {GivenEntry,RestoreStep,StoredLogEntry} from './log-session-types.js'
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
@@ -113,18 +112,11 @@ export async function restoreLog(params:{service:LogServiceApi; history:LogHisto
     const rows = history.entries.filter(e=>e.domain===domain)
     for(let i=0;i<rows.length;i+=RESTORE_PAGE_ENTRIES) await service.restoreRecords(logId,{domain,entries:rows.slice(i,i+RESTORE_PAGE_ENTRIES)},await req('records'))
   }
-  // Each voter's last vote on a domain goes with the opening, before the service signs anything: one
-  // that votes itself goes on after its own, which it no longer knows of. The rest follow.
-  const votes = [...history.votes ?? []].map(([domain, given]) => {
-    const last = new Map(given.map(vote => [bytesToHex(vote.key), vote]))
-    return { domain, last: [...last.values()], rest: given.filter(vote => last.get(bytesToHex(vote.key)) !== vote) }
-  })
-  const opening = votes.flatMap(v => v.last).slice(0, SUBMIT_BATCH_ENTRIES), sent = new Set(opening)
-  await service.completeRestore(logId, await req('complete'), opening)
-  for (const { domain, last, rest } of votes) {
-    const items = [...rest, ...last.filter(vote => !sent.has(vote))]
-    for (let i = 0; i < items.length; i += 64) await service.submitEntries(logId, { domain: votesDomain(domain), items: items.slice(i, i + 64) })
+  // Before it opens: a service that votes itself goes on after its own last vote, which it no longer knows of
+  for (const [domain, votes] of history.votes ?? []) {
+    for (let i = 0; i < votes.length; i += RESTORE_PAGE_ENTRIES) await service.restoreRecords(logId, { domain, votes: votes.slice(i, i + RESTORE_PAGE_ENTRIES) }, await req('records'))
   }
+  await service.completeRestore(logId, await req('complete'))
   return {entries:history.entries.length}
 }
 

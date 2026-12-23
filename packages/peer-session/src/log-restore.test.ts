@@ -85,19 +85,21 @@ const restoreRequest = (logId: string, step: RestoreStep, signer: LogPrincipalId
 
 /** Every entry of every domain a service holds, as its readers get them, in authored order. */
 async function historyOf(service: Pick<LogServiceApi,'pullAfter'>, genesis: DomainLogGenesis) {
-  const out = new Map<string,{entries: StoredLogEntry[]}>()
+  const out = new Map<string,{entries: StoredLogEntry[], votes: StoredLogEntry[]}>()
   for (const domain of ['authority', ...genesis.domains.map(d => d.domain)]) {
-    const entries: StoredLogEntry[] = []
-    let cursor = ''
+    const entries: StoredLogEntry[] = [], votes: StoredLogEntry[] = []
+    let cursor = '', votesAfter = ''
     for (;;) {
-      const page = await service.pullAfter(genesis.logId, domain, cursor, domain === 'team' ? { reader: pullRequest(genesis.logId,domain) } : {})
+      const page = await service.pullAfter(genesis.logId, domain, cursor, { votesAfter, ...(domain === 'team' ? { reader: pullRequest(genesis.logId,domain) } : {}) })
       entries.push(...page.entries)
+      votes.push(...page.votes)
       if (!page.more) break
       cursor = page.next
+      votesAfter = page.nextVotes
     }
     // The service's own cursor is no order of the log: compare in authored order
     entries.sort((a, b) => a.authorTime - b.authorTime || (a.factId < b.factId ? -1 : a.factId > b.factId ? 1 : 0))
-    out.set(domain,{entries})
+    out.set(domain,{entries, votes})
   }
   return out
 }
@@ -174,12 +176,13 @@ describe('restoring a log onto its service', () => {
     const res = await ownerSession.restoreHost()
     expect(res.restored).toBe(true)
     expect(res.entries).toBe([...before.values()].reduce((n, d) => n + d.entries.length, 0))
-    // The same statements and entries in every domain, the same authority root
-    const after = await historyOf(restored, genesis)
+    // The same entries and votes in every domain, also those sealed for the epoch that is over
+    const after = await historyOf(restored, genesis), ids = (votes: readonly StoredLogEntry[]) => new Set(votes.map(v => v.factId))
     for (const [domain, h] of before) {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
-      expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
+      expect([...ids(h.votes)].filter(id => !ids(after.get(domain)!.votes).has(id))).toEqual([])
     }
+    expect(before.get('team')!.votes.length).toBeGreaterThan(0)
     // The owner's own lockboxes are stored again
     expect(await restored.fetchLockbox(genesis.logId, group, 2, owner.id)).not.toBeNull()
     // Again: the service holds the log now
@@ -460,7 +463,7 @@ describe('restoring a log onto its service', () => {
       await service.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })
       if (stageAuthority) {
         const auth = before.get('authority')!
-        await service.restoreRecords(logId(), { domain: 'authority', ...auth }, restoreRequest(logId(), 'records'))
+        await service.restoreRecords(logId(), { domain: 'authority', entries: auth.entries }, restoreRequest(logId(), 'records'))
       }
       return service
     }

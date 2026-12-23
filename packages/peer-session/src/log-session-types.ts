@@ -380,7 +380,9 @@ export type RestoreStep = 'begin' | 'records' | 'complete' | 'abort'
 export type RestoreProgress = Readonly<Record<string, number>>
 export interface RestorePage {
   readonly domain: string
-  readonly entries: readonly StoredLogEntry[]
+  readonly entries?: readonly StoredLogEntry[]
+  /** Votes on `domain`. */
+  readonly votes?: readonly GivenEntry[]
 }
 
 /** A CAS node in transit between services. */

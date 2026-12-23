@@ -1213,7 +1213,7 @@ describe('finality a service votes for', () => {
     for (const s of [lacks, early, late]) expect([listed(s), s.finality('notes').finalCount]).toEqual([listed(session), session.finality('notes').finalCount])
   }, 60_000)
 
-  it('signs a domain at most once per interval while writes go on: one statement lists the new ones and seals what has passed', async () => {
+  it('votes on a domain at most once per interval while writes go on: one vote lists the new ones and closes what has passed', async () => {
     const clock = { t: 10_000 }, notary = createLogIdentity(), owner = createLogIdentity(), slackMs = 5_000, intervalMs = 1_000
     const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const finality = notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs })
@@ -1243,9 +1243,9 @@ describe('finality a service votes for', () => {
     await session.syncWithHost()
     expect(finalTexts(session)).toHaveLength(12)
     for (const domain of ['authority', 'notes']) {
-      const at = (await service.pullAfter(genesis.logId, domain, '')).votes.map(v => v.authorTime)
+      const at = (await service.pullAfter(genesis.logId, domain, '', { votesAfter: '' })).votes.map(v => v.authorTime)
       expect(at.every((t, i) => i === 0 || t - at[i - 1]! >= intervalMs), `${domain} ${at.join()}`).toBe(true)
-      // The last seals the last write, and none follows it
+      // The last closes over the last write, and none follows it
       expect(at.at(-1)! - (10_000 + 12 * 1_250)).toBeLessThanOrEqual(slackMs + intervalMs)
     }
     expect(runs).toBeLessThanOrEqual(25)

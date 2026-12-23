@@ -61,7 +61,7 @@ import { RESULT_BYTES, RESULT_COUNT, type ResultNode } from './log-result-nodes.
 import { KEY_SCHEME, bytesToHex, hexToBytes, principalIdHexSync, principalOf, isPrincipalId, type PrincipalId } from '@chronolog/canonical'
 import { domainLabel } from './domain-records.js'
 import { MAX_KEYS_ASKED, idOfKey, type WholeKey } from './log-keys.js'
-import { decodeKernelCbor, encodeKernelCbor, NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
+import { decodeAnyEntry, decodeKernelCbor, encodeKernelCbor, NegentropyReconciler, type EncryptedFactEnvelope, type NegentropyMessage, type SignedFact } from '@chronolog/kernel'
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
@@ -1055,7 +1055,7 @@ export class PeerFactLink {
   pushVotes(domain: string, copies: readonly string[]): void {
     if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
     const lacks = copies.filter(copy => !this.#peerHas.has(`v:${copy}`))
-    if (lacks.length > 0) void this.#sendItems(domain, 'v', lacks)
+    if (lacks.length > 0) void this.#sendItems(domain, 'v', lacks, true)
   }
 
   /** Hand the peer group keys sealed to it (the caller picks those whose recipient is the peer). */
@@ -1126,6 +1126,7 @@ export class PeerFactLink {
       if (set === 'v') {
         const earlier = this.#earlier.get(`v:${domain}`)?.votes
         const votes = [...ids.flatMap(id => earlier?.get(id)?.entry ?? []), ...session.peerVotes(domain, ids)]
+          .filter(vote => !skipOwnAuthor || this.#o.peer === undefined || bytesToHex(decodeAnyEntry(vote).head.by) !== this.#o.peer)
         for (const copy of ids) this.#peerHas.add(`v:${copy}`)
         this.#votesSent += votes.length
         for (const batch of batches(votes)) this.#send({ t: 'votes', d: domain, votes: batch })
@@ -1136,7 +1137,7 @@ export class PeerFactLink {
         const held = earlier?.held.get(id)
         if (held !== undefined) (earlier!.isPublic ? rawFacts : envelopes as unknown[]).push(held)
       }
-      // On unsolicited live push, never echo a peer's own signed fact back to it (e.g. learned via
+      // On unsolicited live push, never echo a peer's own signed fact (nor its vote, above) back to it (e.g. learned via
       // host `$log` notice). Explicit `neg`/`want` reconciliation still restores a peer's own facts.
       const facts = skipOwnAuthor && this.#o.peer !== undefined ? rawFacts.filter(f => principalOf(bytesToHex(f.author)) !== this.#o.peer) : rawFacts
       for (const id of ids) if (keptBack?.has(id) !== true) this.#peerHas.add(`f:${id}`)
