@@ -410,6 +410,21 @@ it('writes 3,000 new files at the root within the fuel a fact has by default', a
   } finally { h.sandbox.dispose() }
 })
 
+it('reads what a directory holds once, also where files replace the directories in it', async () => {
+  const h = await vfsHarness({ maxFuel: 2_000_000 })
+  try {
+    const blob = casRef((await putBlobDag(h.cas, utf8('payload'), 'public')).hash)
+    const list = async (names: readonly string[]) => casRef((await putBlobDag(h.cas, driveFileList(names.map(name => [name, blob, 7] as const)), 'public')).hash)
+    const names = Array.from({ length: 60 }, (_, i) => `d-${String(i).padStart(2, '0')}`)
+    expect(await h.run('writeTree', { path: '/at', tree: await list(names.map(name => name + '/x')) })).toMatchObject({ ok: true })
+    const out = await h.run('writeTree', { path: '/at', tree: await list(names) })
+    expect(out).toMatchObject({ ok: true })
+    expect(out.usage!.pageReads).toBeLessThan(200)
+    expect(await h.query('stat', { path: '/at/d-59' })).toMatchObject({ kind: 'file', ref: blob })
+    expect(await h.query('stat', { path: '/at/d-59/x' })).toBeNull()
+  } finally { h.sandbox.dispose() }
+})
+
 it('writes a 300-file nested tree well within the default QuickJS fuel budget', async () => {
   const h = await vfsHarness()
   try {

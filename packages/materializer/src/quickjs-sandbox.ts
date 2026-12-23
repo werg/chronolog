@@ -2735,7 +2735,9 @@ export class QuickJsSandbox {
                     const code = checkDenial(target, true)
                     if (code !== null) return ctx.newString(JSON.stringify({ ok: false, code }))
                   }
-                  for (const { key } of entriesBelow(target)) muts.push({ type: 'delete', key })
+                  const below = atRoot ? entriesBelow(target).map(e => e.key)
+                    : [...existingRaw.keys()].filter(key => key.startsWith(target + '/')).map(utf8)
+                  for (const key of below) muts.push({ type: 'delete', key })
                   existing = null
                 } else if (hasSubtreeRule) {
                   const code = checkDenial(target, false)
