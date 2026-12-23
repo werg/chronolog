@@ -10,6 +10,7 @@ import { admitAs } from './datalog-authority.js'
 import { LogApplicationSession } from './log-application.js'
 import { memoryFrameLanePair, PeerFactLink } from './log-peer-facts.js'
 import { createLog, createLogIdentity, LogService } from './log-session.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { joinCommittee } from './sequence-member.js'
 import { bftPolicy } from './settled-sequence.js'
 
@@ -25,7 +26,7 @@ it.for([
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now })
   const genesis = await createLog(host, {
     creator: ids[0]!, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
-    domains: [{ domain: 'pay', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['pay'], finality: bftPolicy(members.map(i => i.publicKeyHex), { windowMs: 1_500, intervalMs: 0 }) }],
+    domains: [{ domain: 'pay', isDefaultDomain: true, privacy: { content: 'public' }, topics: ['pay'], finality: bftPolicy(members.map(i => orderingKeyOf(i).publicKeyHex), { windowMs: 1_500, intervalMs: 0 }) }],
     initialAuthority: ids.slice(1).flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
   const apps: LogApplicationSession[] = []
@@ -35,7 +36,7 @@ it.for([
     return typeof value !== 'function' ? value : (...args: unknown[]) => cut ? Promise.reject(new Error('fetch failed')) : (value as (...a: unknown[]) => unknown).apply(target, args)
   } })
   for (const [i, identity] of ids.entries()) {
-    const app = await LogApplicationSession.open({ genesis, identity, host: away && i === 1 ? unreachable : host, store: new MemoryBytesStore(), now })
+    const app = await LogApplicationSession.open({ genesis, identity, orderingKey: orderingKeyOf(identity), host: away && i === 1 ? unreachable : host, store: new MemoryBytesStore(), now })
     context.onTestFinished(() => app.close())
     await app.caughtUp()
     apps.push(app)

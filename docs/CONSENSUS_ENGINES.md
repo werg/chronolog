@@ -128,6 +128,11 @@ import { loadCommitteeEngine } from '@chronolog/peer-session/native'
 await joinCommittee(session, { domain: 'pay', engine: loadCommitteeEngine, store, owner: 'server-1' })
 ```
 
+The session votes with its `orderingKey`, which is no device of the log
+([the key that orders](SOVEREIGN_DOMAINS.md#the-key-that-orders)). Without one `joinCommittee` refuses
+(`ORDERING_KEY_MISSING`). A device tells its peers which domains it takes committee frames of, and
+gets only those.
+
 `@chronolog/materializer` ships it as `./engine.wasm` too, for other hosts of the step machine.
 Nothing imports it eagerly: a caller reads the bytes and asks for an engine.
 

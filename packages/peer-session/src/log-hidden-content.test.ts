@@ -6,6 +6,7 @@ import { admitAs, createAuthorityFact, domainFactKey, signHostRequest } from './
 import { LogApplicationSession } from './log-application.js'
 import { LogService, createLog, createLogIdentity, generateEpochKey, groupEpoch, type DomainLogGenesis, type LogPrincipalIdentity, type LogServiceApi } from './log-session.js'
 import type { DomainOptions } from './log-session-types.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
 
 /**
@@ -33,12 +34,12 @@ async function page(domain: Partial<DomainOptions> | 'authored' = {}) {
     ...(sealed ? { initialGroups: [groupEpoch(GROUP, KEY)] } : {}),
     domains: [{
       domain: 'notes', isDefaultDomain: true, topics: ['list'],
-      ...(domain === 'authored' ? {} : { finality: sequencerPolicy(owner.publicKeyHex, { windowMs: WINDOW, intervalMs: 0 }), ...domain }),
+      ...(domain === 'authored' ? {} : { finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, { windowMs: WINDOW, intervalMs: 0 }), ...domain }),
     }],
   })
   const open = async (identity: LogPrincipalIdentity, extra: { host?: LogServiceApi; trust?: 'none' } = {}) => {
     const a = await LogApplicationSession.open({
-      genesis, identity, host: extra.host ?? service, store: new MemoryBytesStore(), now, syncIntervalMs: 0,
+      genesis, identity, orderingKey: orderingKeyOf(identity), host: extra.host ?? service, store: new MemoryBytesStore(), now, syncIntervalMs: 0,
       ...(extra.trust !== undefined ? { checkpoints: { trust: extra.trust } } : {}),
     })
     if (sealed) a.session.setGroupKey(GROUP, 1, KEY)

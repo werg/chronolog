@@ -6,9 +6,10 @@ import { anchorBinding, finalityBinding } from './domain-records.js'
 import { committeePolicy, notaryPolicy, type SettlementPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
 
-/** What is left of a log when the one key that orders it is gone or stolen, by who makes its authority final. */
+/** What is left of a log when the one machine that orders it is gone or stolen, by who makes its authority final. */
 
 const LIST: DomainProgram = {
   hash: bytesToHex(sha256Sync(utf8('test/list/v1'))),
@@ -18,17 +19,17 @@ const TIMES = { slackMs: 200, intervalMs: 0 } as const
 const BATCHES = { windowMs: 10_000, intervalMs: 0 } as const
 
 interface Keys { readonly orderer: string; readonly owner: string; readonly second: string }
-/** An owner, a writer, an orderer and a second machine that only closes; `authority` names who makes the authority final. */
+/** An owner, a writer, an orderer (a device that also holds the key that orders) and a second machine that only closes; `authority` names who makes the authority final. */
 async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
   const clock = { t: 1_000_000 }
   const [owner, writer, orderer, next, second] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const { genesis, facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: authority({ orderer: orderer.publicKeyHex, owner: owner.publicKeyHex, second: second.publicKeyHex }),
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderer.publicKeyHex, BATCHES) }],
+    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(orderingKeyOf(orderer).publicKeyHex, BATCHES) }],
     initialAuthority: [writer, orderer, next, second].flatMap(i => admitAs(i.publicKeyHex, 'writer')),
   })
   const open = (identity: ReturnType<typeof createLogIdentity>) => new LogSession({
-    logId: genesis.logId, genesis, identity, domains: genesis.domains, programs: [LIST],
+    logId: genesis.logId, genesis, identity, orderingKey: orderingKeyOf(identity), domains: genesis.domains, programs: [LIST],
     initialBindings: [{ domain: 'notes', topic: 'list', programHash: LIST.hash, initialState: [] }], now: () => clock.t,
   })
   const [a, w, q, n, s2] = [open(owner), open(writer), open(orderer), open(next), open(second)]
@@ -52,14 +53,14 @@ async function orderedLog(authority: (keys: Keys) => SettlementPolicy) {
     clock.t += 10
     const change: AuthorityAssertion[] = [
       ...(closes ? [{ relation: 'domain_finality' as const, domain: AUTHORITY_DOMAIN, verifier: anchorBinding(notaryPolicy(next.publicKeyHex, TIMES)) }] : []),
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(next.publicKeyHex, { ...BATCHES, start: { height, head } })) },
+      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(next).publicKeyHex, { ...BATCHES, start: { height, head } })) },
     ]
     return a.submitAuthority(change)
   }
   return { clock, a, w, q, n, s2, write, gossip, settle, replace }
 }
 
-describe('the one key that orders a log is gone', () => {
+describe('the one machine that orders a log is gone', () => {
   it('and made the authority final too: the owner can name another, and nothing turns final any more', async () => {
     const { clock, a, w, q, n, write, gossip, settle, replace } = await orderedLog(({ orderer }) => notaryPolicy(orderer, TIMES))
     const before = await write(w, 'before')
@@ -67,7 +68,7 @@ describe('the one key that orders a log is gone', () => {
     await settle(a, w, q, n)
     expect([a, w, n].map(s => s.factStatus('notes', before))).toEqual(['final', 'final', 'final'])
 
-    // The orderer's key is lost here
+    // The orderer is lost here
     const cut = a.finality(AUTHORITY_DOMAIN).finalThroughMs, { height } = a.finality('notes').sequence!
     expect(await replace(true)).toMatchObject({ ok: true })
     const after = await write(w, 'after')
@@ -113,7 +114,7 @@ describe('the one key that orders a log is gone', () => {
     await settle(w, q, s2)
     expect([w, q, s2].map(s => s.factStatus('notes', before))).toEqual(['final', 'final', 'final'])
 
-    // The orderer's key is lost here; the owner comes back
+    // The orderer is lost here; the owner comes back
     await gossip(a, w, n, s2)
     await settle(a, w, n, s2)
     expect(await replace(false)).toMatchObject({ ok: true })

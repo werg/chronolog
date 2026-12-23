@@ -28,6 +28,7 @@ import { authorityGenesisOf, computeGenesisLogId, finalityOf, genesisRegistersOf
 import { buildLogGenesis, createLog, createLogIdentity, LogService, LogSession, metadataHiddenAt } from './log-session.js'
 import type { DomainLogGenesis, DomainPrivacy, VerifierBinding } from './log-session-types.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
+import { orderingKeyOf } from './ordering-key.fixture.js'
 import { PROGRAM_INLINE_MAX_BYTES, programRef } from './program-bodies.js'
 import { ANCHOR_QUORUM_PROFILE, DEFAULT_INTERPRETER, QUICKJS_INTERPRETER_REF, REDUCER_SANDBOX_PROFILE, SEQUENCE_REGISTRY, STANDARD_REGISTRY, STANDARD_USES } from './program-registry.js'
 import { sequencerPolicy } from './settled-sequence.js'
@@ -148,7 +149,7 @@ describe('genesis v2', () => {
     const base = { creator: owner, creatorAccountId: 'owner', domains: [{ domain: 'app', topics: ['t'], isDefaultDomain: true }] }
     await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'sideways' as never }] })).rejects.toThrow('DOMAIN_LANE_INVALID')
     await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'settled-sequence' }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
-    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'authored-order', finality: sequencerPolicy(owner.publicKeyHex) }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
+    await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], lane: 'authored-order', finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex) }] })).rejects.toThrow('DOMAIN_LANE_FINALITY_MISMATCH')
     for (const factFuel of [0, -5, 1.5, MAX_FACT_FUEL + 1]) {
       await expect(createLog(service, { ...base, domains: [{ domain: 'app', topics: ['t'], factFuel }] })).rejects.toThrow('DOMAIN_FACT_FUEL_INVALID')
     }
@@ -357,7 +358,7 @@ describe('domain relations', () => {
     const sequenced = [
       { relation: 'registry_entry', name: 'sequencer', ...SEQUENCE_REGISTRY.get('sequencer')! },
       { relation: 'domain_uses', domain: 'notes', uses: [...STANDARD_USES, 'sequencer'].sort() },
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(owner.publicKeyHex)) },
+      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(orderingKeyOf(owner).publicKeyHex)) },
     ] as const
     expect(refused(apply(owner, t, [...sequenced]))).toBe('DOMAIN_LANE_FINALITY_MISMATCH')
     const both = ok(apply(owner, t, [...sequenced, { relation: 'domain_lane', domain: 'notes', lane: 'settled-sequence' }]))

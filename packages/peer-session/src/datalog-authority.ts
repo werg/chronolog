@@ -72,11 +72,12 @@ import {
   RULE_SOURCE_MAX_BYTES,
   segmentAt,
   usesProblem,
+  orderingKeyProblem,
   verifierBindingProblem,
 } from './domain-records.js'
 import { checkInlineProgram, PROGRAM_INLINE_MAX_BYTES } from './program-bodies.js'
 import { DEFAULT_INTERPRETER, REGISTRY_NAME, registryEntryAt, SEQUENCE_REGISTRY, sequenceProfile, STANDARD_REGISTRY, type RegistryKind, type RegistrySegment } from './program-registry.js'
-import { isSequencePolicy, SEQUENCE_KINDS } from './settled-sequence.js'
+import { isSequencePolicy, SEQUENCE_KINDS, sequenceMembers } from './settled-sequence.js'
 import { compileAuthorityHook, compileAuthorityHookAsync, hookAcceptsPost, hookAuthorizes, type AuthorityHookKind } from './authority-hooks.js'
 import type { PinnedWasm } from '@chronolog/materializer/pinned-wasm'
 import type { DomainPrivacy, DomainRecord, OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -2379,18 +2380,19 @@ export function parseDelegationViewEntries(entries: Iterable<{ readonly key: Uin
  * The grants delegations give on this page now (`[subject, role, target, until]`): each entry of a
  * delegated import's current cut holds `map[its source role]` on the page, as long as that role is
  * defined and the delegation's `max` dominates it. An account entry grants the account, a key entry
- * the device. Expiry is compared at lookup, like every grant's.
+ * the device, unless that key orders a domain here (`ordersDomain`). Expiry is compared at lookup,
+ * like every grant's.
  */
-export function delegatedGrants(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs'>): readonly (readonly [string, string, string, number])[] {
+export function delegatedGrants(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>): readonly (readonly [string, string, string, number])[] {
   return delegated(regs).grants
 }
 
 /** The device keys delegations list (key entries whose mapped role the delegation's `max` dominates): members like joined devices. */
-export function delegatedDevices(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs'>): ReadonlySet<string> {
+export function delegatedDevices(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>): ReadonlySet<string> {
   return delegated(regs).devices
 }
 
-function delegated(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs'>): Delegated {
+function delegated(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>): Delegated {
   const cached = DELEGATED.get(regs)
   if (cached !== undefined) return cached
   const out: [string, string, string, number][] = []
@@ -2403,8 +2405,11 @@ function delegated(regs: Pick<AuthorityRegistersRecord, 'delegations' | 'imports
       const role = d.map[g.role]
       const caps = role === undefined ? undefined : regs.roleDefs?.get(role)?.caps
       if (caps === undefined || !caps.every(c => max.caps.includes(c))) continue
-      if (g.accountId === undefined) devices.add(g.deviceHex)
       const subject = g.accountId !== undefined ? `acct:${g.accountId}` : deviceSubjectOf(g.deviceHex)
+      if (g.accountId === undefined) {
+        if (ordersDomain(regs, subject)) continue
+        devices.add(g.deviceHex)
+      }
       // A delegation older than its staleness bound holds nothing: its grants expire with it
       const stale = d.maxStalenessMs !== undefined ? regs.imports.get(alias)!.cutTimeMs + d.maxStalenessMs : NEVER
       out.push([subject, role!, PAGE, Math.min(g.expiresAtMs ?? NEVER, stale)])
@@ -2881,7 +2886,7 @@ export function admitAs(
 }
 
 /** Every device key the page knows (admitted, joined or recovered) and has not removed. */
-export function authorityPrincipals(regs: Pick<AuthorityRegistersRecord, 'devices' | 'revoked' | 'delegations' | 'imports' | 'roleDefs'>): Set<string> {
+export function authorityPrincipals(regs: Pick<AuthorityRegistersRecord, 'devices' | 'revoked' | 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>): Set<string> {
   const out = new Set<string>()
   for (const hex of regs.devices.values()) if (!regs.revoked.has(hex)) out.add(hex)
   for (const hex of delegatedDevices(regs)) if (!regs.revoked.has(hex)) out.add(hex)
@@ -2892,7 +2897,7 @@ export function authorityPrincipals(regs: Pick<AuthorityRegistersRecord, 'device
  * Whether device `principalHex` has joined the page: admitted (or listed by a delegation) and not
  * removed. A key that has not joined writes only as a guest, even where `@anyone` holds `write`.
  */
-export function isJoined(regs: Pick<AuthorityRegistersRecord, 'devices' | 'revoked' | 'delegations' | 'imports' | 'roleDefs'>, principalHex: string): boolean {
+export function isJoined(regs: Pick<AuthorityRegistersRecord, 'devices' | 'revoked' | 'delegations' | 'imports' | 'roleDefs' | 'domainFinality'>, principalHex: string): boolean {
   return !regs.revoked.has(principalHex) && (regs.devices.has(deviceSubjectOf(principalHex)) || delegatedDevices(regs).has(principalHex))
 }
 
@@ -3676,6 +3681,8 @@ export type AuthorityRejection =
   | 'AUTHORITY_UNKNOWN_DOMAIN'
   /** A lane and a finality verifier that do not go together (one fact changes both). */
   | 'DOMAIN_LANE_FINALITY_MISMATCH'
+  /** A key that orders a domain, or did, would be a device, hold a role or a group, or sign something else. */
+  | 'ORDERING_KEY_IN_USE'
   /** A rule set or hook named by ref only: the authority fold evaluates nothing it does not hold. */
   | 'PROGRAM_BODY_NOT_INLINE'
   /** An inline program body that does not hash to the ref its fact names. */
@@ -3944,6 +3951,29 @@ function installTrackedEntry(regs: AuthorityRegisters, tr: TrackRegister, name: 
   return true
 }
 
+const ORDERING_SUBJECTS = new WeakMap<readonly FinalitySegment[], ReadonlySet<string>>()
+/** Whether `subject` is a key that orders a domain, or did. */
+function ordersDomain(regs: Pick<AuthorityRegistersRecord, 'domainFinality'>, subject: string): boolean {
+  for (const segments of regs.domainFinality.values()) {
+    let subjects = ORDERING_SUBJECTS.get(segments)
+    if (subjects === undefined) {
+      subjects = new Set(segments.flatMap(({ verifier: { policy } }) => isSequencePolicy(policy) ? sequenceMembers(policy).map(m => deviceSubjectOf(m.key)) : []))
+      ORDERING_SUBJECTS.set(segments, subjects)
+    }
+    if (subjects.has(subject)) return true
+  }
+  return false
+}
+
+/** Refuse `regs`, which a fact made of `before`, where a key that orders a domain, or did, is or was a device, holds a role or a group, or signs anything else. */
+function orderingKeyRefusal(genesis: AuthorityGenesis, before: AuthorityRegisters, regs: AuthorityRegisters): AuthorityRejected | null {
+  const policies = [...regs.domainFinality.values()].flatMap(segments => segments.map(s => s.verifier.policy))
+  const held = new Set([...[...regs.grants.values()].map(g => g.subject), ...[...regs.groupMembers.values()].map(m => m.member)])
+  const problem = orderingKeyProblem(policies, key => regs.devices.has(deviceSubjectOf(key)) || delegatedDevices(before).has(key) ? 'is or was a device of this log'
+    : genesis.trustedIssuers.includes(key) ? 'signs guests in' : held.has(deviceSubjectOf(key)) ? 'holds a role or a group' : null)
+  return problem === null ? null : reject('ORDERING_KEY_IN_USE', problem.slice('ORDERING_KEY_IN_USE: '.length))
+}
+
 export function applyAuthorityFact(
   genesis: AuthorityGenesis,
   regs: AuthorityRegisters,
@@ -4012,6 +4042,13 @@ export function applyAuthorityFact(
   let appliedProposal = false
   // Devices this fact recovered (`recover`): the guardians the page set decided their identity
   const recovered = new Set<string>()
+  // Who got a key, a grant or a group in this fact, and whether it changed a finality: no key that orders may be among them
+  const enrolled = new Set<string>()
+  let refinalized = false
+  const enrol = (subject: string, device: string): void => {
+    next.devices.set(subject, device)
+    enrolled.add(subject)
+  }
   const removeDevice = (device: string): void => {
     const subject = deviceSubjectOf(device)
     next.devices.set(subject, device)
@@ -4040,6 +4077,7 @@ export function applyAuthorityFact(
     const k = grantKey(subject, role, target)
     next.grants.set(k, { subject, role, target, ...(untilMs !== undefined ? { untilMs } : {}) })
     touchedGrants.add(k)
+    enrolled.add(subject)
   }
 
   /** How one run checks: the state it judges by, and the capability check (quorum-gated for a fact's own assertions). */
@@ -4115,7 +4153,7 @@ export function applyAuthorityFact(
             if (undom !== null) return undom
           }
           const request = next.joinRequests.get(a.principalHex)
-          next.devices.set(deviceSubjectOf(a.principalHex), a.principalHex)
+          enrol(deviceSubjectOf(a.principalHex), a.principalHex)
           next.revoked.delete(a.principalHex)
           next.joinRequests.delete(a.principalHex)
           if (a.accountId !== undefined) next.accounts.set(a.principalHex, a.accountId)
@@ -4211,6 +4249,7 @@ export function applyAuthorityFact(
           const problem = groupNestingProblem(next.groupMembers, a.group, a.member)
           if (problem !== null) return reject('AUTHORITY_MALFORMED', problem)
           next.groupMembers.set(key, { group: a.group, member: a.member, ...(a.untilMs !== undefined ? { untilMs: a.untilMs } : {}) })
+          enrolled.add(a.member)
           touchedMembers.add(key)
           break
         }
@@ -4262,7 +4301,7 @@ export function applyAuthorityFact(
           if (refused === null && role !== undefined) refused = grantable({ subject, role, target: PAGE }, `approving a join as ${role}`)
           if (refused !== null) return refused
           next.joinRequests.delete(a.principalHex)
-          next.devices.set(subject, a.principalHex)
+          enrol(subject, a.principalHex)
           if (request.accountId !== undefined) {
             next.settledJoins.set(a.principalHex, request.accountId)
             next.accounts.set(a.principalHex, request.accountId)
@@ -4328,7 +4367,7 @@ export function applyAuthorityFact(
             queueJoinRequest(next.joinRequests, author, { requestedAtMs: nowMs })
             break
           }
-          next.devices.set(me, author)
+          enrol(me, author)
           break
         }
         case 'group_epoch': {
@@ -4829,7 +4868,7 @@ export function applyAuthorityFact(
             queueJoinRequest(next.joinRequests, author, { inviteId: a.inviteId, role: inv.role, requestedAtMs: nowMs })
             break
           }
-          next.devices.set(me, author)
+          enrol(me, author)
           putGrant(me, inv.role, PAGE)
           break
         }
@@ -4943,7 +4982,7 @@ export function applyAuthorityFact(
             return reject('AUTHORITY_MALFORMED', 'a recovery keyring is a fresh key')
           }
           const keyring = deviceSubjectOf(k)
-          next.devices.set(keyring, k)
+          enrol(keyring, k)
           putGrant(keyring, 'reader', PAGE)
           next.wrapKeys.set(k, a.guardians.keyringWrapKeyHex)
           // Guardians recover the setter's identity: its account, or (a key without one) its grants
@@ -5009,7 +5048,7 @@ export function applyAuthorityFact(
           const shares = recoveryShareCount(g, request)
           if (shares < g.threshold) return reject('AUTHORITY_RECOVERY_BELOW_THRESHOLD', `${shares} of ${g.threshold} guardians answered`)
           const device = deviceSubjectOf(a.principalHex)
-          next.devices.set(device, a.principalHex)
+          enrol(device, a.principalHex)
           // The recovered device takes the guarded identity: the account's grants through the
           // account, a key-only setter's grants copied to the new key
           if (g.accountId !== undefined && !next.accounts.has(a.principalHex)) next.accounts.set(a.principalHex, g.accountId)
@@ -5060,6 +5099,7 @@ export function applyAuthorityFact(
           }
           laned.add(a.domain)
           next.domainFinality.set(a.domain, withSegment(segments, { from: nowMs + 1, verifier: a.verifier }))
+          refinalized = true
           break
         }
         case 'domain_uses': {
@@ -5209,7 +5249,7 @@ export function applyAuthorityFact(
         ...(join.groups.length > 0 ? { groups: join.groups } : {}),
       })
     } else {
-      next.devices.set(me, author)
+      enrol(me, author)
       next.settledJoins.set(author, join.account)
       next.accounts.set(author, join.account)
       if (join.groups.length > 0) next.joinGroups.set(author, join.groups)
@@ -5217,6 +5257,9 @@ export function applyAuthorityFact(
       if (boundInvite?.grants === true) putGrant(me, boundInvite.role, PAGE)
     }
   }
+
+  const shared = refinalized || [...enrolled].some(s => ordersDomain(next, s)) ? orderingKeyRefusal(genesis, regs, next) : null
+  if (shared !== null) return shared
 
   // Precompute pre-advance `before` queries while `fold.liveLookup` still reflects `regs`.
   const wasGovernable = !governSealed() && governable(before)
