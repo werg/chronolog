@@ -51,7 +51,7 @@ export function modelWritten(value: unknown, keys: readonly ModelKey[] | undefin
 }
 
 function content(value: unknown, inner: (value: unknown, step: unknown, member: Uint8Array) => Uint8Array): Uint8Array {
-  if (Array.isArray(value)) return modelTop(modelList(value.map((v, i) => inner(v, i, number(i, 32)))), 2, value.length)
+  if (Array.isArray(value)) return modelTop(modelList(value.map((v, i) => inner(v, i, number(i, 8)))), 2, value.length)
   const bytes = typeof value === 'string' ? text.encode(value) : value
   if (bytes instanceof Uint8Array && bytes.length > 4096) {
     const pieces: Uint8Array[] = []

@@ -479,7 +479,7 @@ mod tests {
                 }
                 entries.sort_by_key(|e| e.place);
                 for e in &mut entries {
-                    e.value = s.blinded(e.value, inside.map(|i| layout::secret(&i, &e.place)).as_ref())?;
+                    e.value = s.blinded(e.value, inside.map(|i| layout::secret(&i, &layout::At::Member(e.place))).as_ref())?;
                 }
                 let root = s.map_of(0, &entries)?;
                 let map = s.add(Body::Map { root, count: entries.len() as u64 })?;

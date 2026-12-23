@@ -2,7 +2,7 @@
 //! version uses any more. A change first builds the new nodes without hashing them, then `commit` hashes them level by level, side by
 //! side. If it fails half way, also for want of memory, nothing of it stays.
 
-use crate::layout::{self, Key, Kind, MAX_COUNT, MAX_DEPTH, PIECE};
+use crate::layout::{self, At, Key, Kind, MAX_COUNT, MAX_DEPTH, PIECE};
 use crate::{cbor, hash, keys, push, room, Digest, Error, Result, EMPTY};
 use alloc::boxed::Box;
 use alloc::vec::Vec;
@@ -231,7 +231,7 @@ pub enum Keys<'a> {
 enum Inside {
     Known(Digest),
     /// The inside around it, and its own place or number.
-    Of(Digest, Digest),
+    Of(Digest, At),
     /// Nobody gave it.
     Unknown,
 }
@@ -250,7 +250,7 @@ impl Inside {
 struct Within<'u, 'a> {
     keys: Keys<'a>,
     /// The place around it, and its own place or number in that.
-    up: Option<(&'u Within<'u, 'a>, Digest)>,
+    up: Option<(&'u Within<'u, 'a>, At)>,
     /// Both of the key that the edit writes with.
     secret: Digest,
     inside: Inside,
@@ -269,7 +269,7 @@ impl<'a> Within<'_, 'a> {
         Ok(Self { keys, up: None, secret, inside, old, wrote: None })
     }
     /// The place at `path`, which is `at` (its place or number) in this one.
-    fn next(&mut self, path: &[Vec<u8>], at: &Digest) -> Result<Within<'_, 'a>> {
+    fn next(&mut self, path: &[Vec<u8>], at: &At) -> Result<Within<'_, 'a>> {
         let (secret, inside, old) = match self.keys {
             Keys::State(_) => {
                 let around = self.inside.get()?;
@@ -782,11 +782,11 @@ impl Store {
         if major == 4 {
             let mut items = Vec::new();
             for index in 0..n {
-                let (value, end) = self.item(b, to, inside.map(|i| Inside::Of(i, layout::item(index))).as_ref(), below - 1)?;
+                let (value, end) = self.item(b, to, inside.map(|i| Inside::Of(i, At::Item(index))).as_ref(), below - 1)?;
                 push(&mut items, (index, value))?;
                 to = end;
             }
-            self.blind_all(inside, &mut items, |i| layout::item(i.0), |i| &mut i.1)?;
+            self.blind_all(inside, &mut items, |i| At::Item(i.0), |i| &mut i.1)?;
             let root = self.list_with(NONE, 0, n, &items)?;
             return Ok((self.add(Body::List { root, count: n })?, to));
         }
@@ -802,11 +802,11 @@ impl Store {
             }
             last = key;
             let place = layout::place(&cbor::key_step(key)?);
-            let (value, end) = self.item(b, to, inside.map(|i| Inside::Of(i, place)).as_ref(), below - 1)?;
+            let (value, end) = self.item(b, to, inside.map(|i| Inside::Of(i, At::Member(place))).as_ref(), below - 1)?;
             push(&mut entries, Entry { place, value, leaf: NONE })?;
             to = end;
         }
-        self.blind_all(inside, &mut entries, |e| e.place, |e| &mut e.value)?;
+        self.blind_all(inside, &mut entries, |e| At::Member(e.place), |e| &mut e.value)?;
         entries.sort_unstable_by_key(|e| e.place);
         let root = self.map_of(0, &entries)?;
         Ok((self.add(Body::Map { root, count: n })?, to))
@@ -829,11 +829,11 @@ impl Store {
         Ok((self.add(Body::Long(Box::new(Long { kind, count: n, root: layout::list_root(pieces) })))?, to))
     }
 
-    /// The members of one map or list of a private state, each under its blind. Their secrets are made side by side.
-    fn blind_all<T>(&mut self, inside: Option<Digest>, all: &mut [T], at: impl Fn(&T) -> Digest, value: impl Fn(&mut T) -> &mut Id) -> Result<()> {
+    /// The members of one map or list of a private state, each under its blind. A map's secrets are made side by side.
+    fn blind_all<T>(&mut self, inside: Option<Digest>, all: &mut [T], at: impl Fn(&T) -> At, value: impl Fn(&mut T) -> &mut Id) -> Result<()> {
         let Some(inside) = inside else { return Ok(()) };
         for some in all.chunks_mut(16) {
-            let (mut places, mut ids) = ([EMPTY; 16], [NONE; 16]);
+            let (mut places, mut ids) = ([At::Item(0); 16], [NONE; 16]);
             for (i, one) in some.iter_mut().enumerate() {
                 (places[i], ids[i]) = (at(one), *value(one));
             }
@@ -844,13 +844,17 @@ impl Store {
         }
         Ok(())
     }
-    fn blind_some(&mut self, inside: &Digest, places: &[Digest], ids: &mut [Id; 16]) -> Result<()> {
-        let mut blocks = [[0; 64]; 16];
-        for (block, place) in blocks.iter_mut().zip(places) {
-            *block = hash::join(inside, place);
+    fn blind_some(&mut self, inside: &Digest, places: &[At], ids: &mut [Id; 16]) -> Result<()> {
+        let (mut blocks, mut secrets) = ([[0; 64]; 16], [EMPTY; 16]);
+        for (i, at) in places.iter().enumerate() {
+            match at {
+                At::Member(place) => blocks[i] = hash::join(inside, place),
+                At::Item(_) => secrets[i] = layout::secret(inside, at),
+            }
         }
-        let mut secrets = [EMPTY; 16];
-        hash::nodes(&keys::SECRET, &blocks[..places.len()], |i, secret| secrets[i] = *secret);
+        if let Some(At::Member(_)) = places.first() {
+            hash::nodes(&keys::SECRET, &blocks[..places.len()], |i, secret| secrets[i] = *secret);
+        }
         for (id, secret) in ids[..places.len()].iter_mut().zip(&secrets) {
             *id = self.blinded(*id, Some(secret))?;
         }
@@ -925,15 +929,15 @@ impl Store {
     }
 
     /// `path` as places and numbers, as keys are made with them. A place that is not there yet has keys too, if a map or list is around it.
-    fn way(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Vec<Digest>> {
+    fn way(&mut self, tree: Id, path: &[Vec<u8>]) -> Result<Vec<At>> {
         steps_ok(path)?;
         let mut way = Vec::new();
         for (i, step) in path.iter().enumerate() {
             let node = self.at(tree, &path[..i])?;
             let content = if node == NONE { NONE } else { self.enter(node)? };
             way.push(match (content != NONE).then(|| self.body(content)) {
-                Some(Body::Map { .. }) => layout::place(step),
-                Some(Body::List { .. }) => layout::item(layout::index(step, u64::MAX).ok_or(NO_PLACE)?),
+                Some(Body::Map { .. }) => At::Member(layout::place(step)),
+                Some(Body::List { .. }) => At::Item(layout::index(step, u64::MAX).ok_or(NO_PLACE)?),
                 _ => return Err(NO_PLACE),
             });
         }
@@ -1029,10 +1033,10 @@ impl Store {
             let (found, at) = match *self.body(content) {
                 Body::Map { root, .. } => {
                     let at = layout::place(&path[depth]);
-                    (if ends { NONE } else { self.map_get(root, &at)? }, at)
+                    (if ends { NONE } else { self.map_get(root, &at)? }, At::Member(at))
                 }
                 Body::List { root, count, .. } => match layout::index(&path[depth], u64::MAX) {
-                    Some(index) => (if ends || index >= count { NONE } else { self.list_get(root, count, index)? }, layout::item(index)),
+                    Some(index) => (if ends || index >= count { NONE } else { self.list_get(root, count, index)? }, At::Item(index)),
                     None => continue,
                 },
                 _ => continue,
@@ -1101,11 +1105,12 @@ impl Store {
             // An edit that ends here sets this member, whatever it was
             let ends = group[0].path.len() == depth + 1;
             let gone = ends && matches!(group[0].what, What::Gone);
-            let (index, at) = if list {
+            let (index, place, at) = if list {
                 let index = layout::index(&path[depth], u64::MAX).ok_or(Error::Edit("an item of a list has a number"))?;
-                (index, layout::item(index))
+                (index, EMPTY, At::Item(index))
             } else {
-                (0, layout::place(&path[depth]))
+                let place = layout::place(&path[depth]);
+                (0, place, At::Member(place))
             };
             let value = if gone {
                 NONE
@@ -1114,7 +1119,7 @@ impl Store {
                 let old = if ends {
                     NONE
                 } else {
-                    let old = if !list { self.map_get(root, &at)? } else if index < count { self.list_get(root, count, index)? } else { NONE };
+                    let old = if !list { self.map_get(root, &place)? } else if index < count { self.list_get(root, count, index)? } else { NONE };
                     if old == NONE {
                         return Err(Error::Edit("an edit goes through a place that is not there"));
                     }
@@ -1123,7 +1128,7 @@ impl Store {
                 self.edited(old, depth + 1, group, next.as_mut())?
             };
             match (list, gone) {
-                (false, _) => push(&mut entries, Entry { place: at, value, leaf: NONE })?,
+                (false, _) => push(&mut entries, Entry { place, value, leaf: NONE })?,
                 (true, true) => push(&mut went, index)?,
                 (true, false) => push(&mut items, (index, value))?,
             }

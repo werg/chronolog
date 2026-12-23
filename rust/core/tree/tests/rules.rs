@@ -118,7 +118,8 @@ fn the_keys_of_an_edit_do_not_open_the_entry_beside_it() {
     assert_eq!(blind(&store.keys_at(tree, &a, &all(&[1])).unwrap().last().secret), beside);
     for (_, key) in keys.iter() {
         // As it is, or as if it led further
-        for secret in [key.secret, layout::secret(&key.secret, &place(&a[0])), layout::inside(&key.secret, &place(&a[0]))] {
+        let at = layout::At::Member(place(&a[0]));
+        for secret in [key.secret, layout::secret(&key.secret, &at), layout::inside(&key.secret, &at)] {
             assert_ne!(blind(&secret), beside);
         }
     }
@@ -460,5 +461,17 @@ fn a_step_that_is_none_is_refused_everywhere() {
         assert!(matches!(store.edit(tree, &set(&path, ONE), Some(keys)), Err(Error::Edit(_))));
         assert!(matches!(store.covered(tree, &set(&path, ONE), Some(keys)), Err(Error::Edit(_))));
         assert!(matches!(store.keys_of_edit(tree, &set(&path, ONE), &all(&[1])), Err(Error::Edit(_))));
+    }
+}
+
+/// A member whose place is a small number, which nobody can find for the real hash, has other keys than the item of that number.
+#[test]
+fn an_item_never_has_a_members_keys() {
+    let key = mine();
+    for n in [0u64, 1, 300, u64::MAX] {
+        let mut place = [0; 32];
+        place[..8].copy_from_slice(&n.to_le_bytes());
+        let (item, member) = (key.member(&layout::At::Item(n)), key.member(&layout::At::Member(place)));
+        assert!(item.secret != member.secret && item.inside != member.inside);
     }
 }

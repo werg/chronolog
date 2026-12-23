@@ -112,6 +112,15 @@ pub fn turn(place: &Digest, depth: usize) -> bool {
     place[depth >> 3] >> (7 - (depth & 7)) & 1 == 1
 }
 
+/// Where something stands in a map or list, as its keys are made with it: 32 bytes for a member, eight for an item. So the one is never the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum At {
+    /// The `place` of its key.
+    Member(Digest),
+    /// Its number.
+    Item(u64),
+}
+
 /// Both keys of one place in a private state, of one state key: the root, a member of a map, or an item of a list.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Key {
@@ -126,24 +135,30 @@ impl Key {
     pub fn root(state_key: &[u8; 32]) -> Self {
         Self { secret: hash::bytes(&keys::SECRET, state_key), inside: hash::bytes(&keys::INSIDE, state_key) }
     }
-    /// Those of the place `at` (a member's place, or `item`) in the map or list that stands here.
-    pub fn member(&self, at: &Digest) -> Self {
+    /// Those of the place `at` in the map or list that stands here.
+    pub fn member(&self, at: &At) -> Self {
         Self { secret: secret(&self.inside, at), inside: inside(&self.inside, at) }
     }
 }
 
-/// The secret of the place `at` (a member's place, or `item`) in a map or list with this `inside`.
-pub fn secret(inside: &Digest, at: &Digest) -> Digest {
-    hash::pair(&keys::SECRET, inside, at)
+/// The secret of the place `at` in a map or list with this `inside`.
+pub fn secret(inside: &Digest, at: &At) -> Digest {
+    within(&keys::SECRET, inside, at)
 }
-pub fn inside(inside: &Digest, at: &Digest) -> Digest {
-    hash::pair(&keys::INSIDE, inside, at)
+pub fn inside(inside: &Digest, at: &At) -> Digest {
+    within(&keys::INSIDE, inside, at)
 }
-/// An item's number, as its keys are made with it.
-pub fn item(index: u64) -> Digest {
-    let mut out = [0; 32];
-    out[..8].copy_from_slice(&index.to_le_bytes());
-    out
+#[inline(never)]
+fn within(key: &Digest, inside: &Digest, at: &At) -> Digest {
+    match at {
+        At::Member(place) => hash::pair(key, inside, place),
+        At::Item(index) => {
+            let mut both = [0; 40];
+            both[..32].copy_from_slice(inside);
+            both[32..].copy_from_slice(&index.to_le_bytes());
+            hash::bytes(key, &both)
+        }
+    }
 }
 pub fn salt(secret: &Digest, digest: &Digest) -> Digest {
     hash::pair(&keys::SALT, secret, digest)

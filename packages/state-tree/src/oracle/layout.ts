@@ -3,7 +3,7 @@
  * node of one use never passes for one of another. Other implementations build the same roots: `vectors/tree-v1.json`.
  */
 import { blake3 } from '@noble/hashes/blake3'
-import { type Digest, digestOf, hashBytes, hashPair } from './blake3.js'
+import { type Digest, digestBytes, digestOf, hashBytes, hashPair } from './blake3.js'
 
 const encoder = new TextEncoder()
 /** The model's own, so that nothing here depends on whether a decoder keeps a mark (U+FEFF) at the start of a text. */
@@ -157,15 +157,12 @@ export function rootKey(stateKey: Uint8Array): PlaceKey {
 
 /** The keys of the member at `place`, or of item `index`, of a map or list whose place has this `inside`. */
 export function keyWithin(inside: Digest, member: Digest | number | bigint): PlaceKey {
-  const at = typeof member === 'object' ? member : itemWords(member)
-  return { secret: hashPair(USES.secret, inside, at), inside: hashPair(USES.inside, inside, at) }
-}
-
-/** An item's number as 32 bytes, the lowest first. */
-function itemWords(index: number | bigint): Digest {
-  const bytes = new Uint8Array(32)
-  new DataView(bytes.buffer).setBigUint64(0, BigInt(index), true)
-  return digestOf(bytes)
+  if (typeof member === 'object') return { secret: hashPair(USES.secret, inside, member), inside: hashPair(USES.inside, inside, member) }
+  // An item's number has eight bytes, the lowest first, so it is never taken for a member's place
+  const bytes = new Uint8Array(40)
+  bytes.set(digestBytes(inside))
+  new DataView(bytes.buffer).setBigUint64(32, BigInt(member), true)
+  return { secret: hashBytes(USES.secret, bytes), inside: hashBytes(USES.inside, bytes) }
 }
 
 export const saltOf = (secret: Digest, digest: Digest): Digest => hashPair(USES.salt, secret, digest)

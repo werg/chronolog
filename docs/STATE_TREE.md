@@ -452,14 +452,14 @@ The **places** of a state are its root, the value of each entry of a map, and ea
 of the root:            secret = secret(state key)           inside = inside(state key)          a state key has 32 bytes
 of a map's member:      secret = secret(I ‖ place of its key)    inside = inside(I ‖ place of its key)
 of a list's item:       secret = secret(I ‖ its number)          inside = inside(I ‖ its number)
-                        where I is the inside of the place in which the map or list stands, and the number has 32 bytes
+                        where I is the inside of the place in which the map or list stands, and the number has 8 bytes, the lowest first
 
 salt of a place             = salt(its secret ‖ digest of what stands there)
 what stands there, blinded  = blind(salt ‖ digest of what stands there)
 ```
 
 - "Digest of what stands there" is made as in §8.3 and §8.4, with the *blinded* digests of the members and items inside.
-- Secrets, insides and salts have 32 bytes. An item's number has 32 bytes too, the lowest first, so that input always has 64.
+- Secrets, insides and salts have 32 bytes. So the input has 64 bytes for a member, 40 for an item and 32 for the root, and none of them can be another.
 - The inside of a place is needed only if a map or list stands there.
 - The pieces of a long text are no places. They have no secret and no blind.
 - The root of a private state is the blind of its root place.

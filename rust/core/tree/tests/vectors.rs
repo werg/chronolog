@@ -121,7 +121,7 @@ fn keys_places_and_nodes() {
             None => assert_eq!(state_key(&v), Key { secret, inside }),
             Some(around) => {
                 let last = path(&p["path"]).pop().unwrap();
-                let at = layout::index(&last, u64::MAX).map_or_else(|| layout::place(&last), layout::item);
+                let at = layout::index(&last, u64::MAX).map_or_else(|| layout::At::Member(layout::place(&last)), layout::At::Item);
                 assert_eq!((layout::secret(&around, &at), layout::inside(&around, &at)), (secret, inside));
             }
         }

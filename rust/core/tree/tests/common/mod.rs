@@ -47,7 +47,7 @@ pub fn top(root: &D, kind: u8, count: u64) -> D { h("top", &[root, &[kind], &cou
 /// What stands at a place that was opened with `salt`.
 pub fn blind(salt: Option<D>, digest: D) -> D { salt.map_or(digest, |salt| h("blind", &[&salt, &digest])) }
 /// An item's number, as its keys are made with it.
-pub fn numbered(i: u64) -> D { let mut out = ZERO; out[..8].copy_from_slice(&i.to_le_bytes()); out }
+pub fn numbered(i: u64) -> [u8; 8] { i.to_le_bytes() }
 /// With `TREE_RAW_PLACES` a byte string of 32 is its own place, for a crate whose `layout::place` was changed the same way: so keys can share all but the last
 /// of 256 bits, which nobody can find for the real hash.
 pub fn place(step: &[u8]) -> D { if raw() && step.len() == 33 { step[1..].try_into().unwrap() } else { h("key", &[step]) } }
@@ -61,7 +61,7 @@ pub fn empty(level: usize) -> D { (0..level).fold(ZERO, |e, _| h("list-inner", &
 pub struct Place { pub secret: D, pub inside: D }
 impl Place {
     pub fn root(state_key: &D) -> Self { Self { secret: h("secret", &[state_key]), inside: h("inside", &[state_key]) } }
-    pub fn under(&self, at: &D) -> Self { Self { secret: h("secret", &[&self.inside, at]), inside: h("inside", &[&self.inside, at]) } }
+    pub fn under(&self, at: &[u8]) -> Self { Self { secret: h("secret", &[&self.inside, at]), inside: h("inside", &[&self.inside, at]) } }
     pub fn theirs(&self) -> Key { Key { secret: self.secret, inside: self.inside } }
     pub fn salt(&self, digest: &D) -> D { h("salt", &[&self.secret, digest]) }
 }
@@ -129,7 +129,7 @@ impl Val {
         blind(Some(here[hidden.by[path]].salt(&digest)), digest)
     }
     /// `member` gives the digest of each place in it, from its step and its place or number.
-    fn content(&self, member: &mut dyn FnMut(Step, &D, &Val) -> D) -> D {
+    fn content(&self, member: &mut dyn FnMut(Step, &[u8], &Val) -> D) -> D {
         match self {
             Val::Plain(b) => h("value", &[b]),
             Val::Record(b) => h("record", &[b]),
