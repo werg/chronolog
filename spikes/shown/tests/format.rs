@@ -1,0 +1,74 @@
+//! The prototype's lists are Chronolog's state tree, bit for bit, and its table gives the same digests.
+use chronolog_tree::{Edit, Key, Keys, StateKeys, Store, What, hash, keys, layout};
+use shown::list::*;
+use shown::sample::{noise, sample, NOW};
+use shown::{Val, trace};
+
+fn in_the_tree(records: &[[u8; 64]], state_key: Option<&[u8; 32]>) -> [u8; 32] {
+    let key = state_key.map(Key::root);
+    let mut store = Store::new();
+    // { "seats": [] }, then the records one after another
+    let mut tree = store.build(&[0xa1, 0x65, b's', b'e', b'a', b't', b's', 0x80], key.as_ref()).unwrap();
+    let paths: Vec<Vec<Vec<u8>>> = (0..records.len()).map(|i| vec![layout::text("seats"), layout::number(i as i64)]).collect();
+    let edits: Vec<Edit> = paths.iter().zip(records).map(|(path, r)| Edit { path, what: What::Record(r) }).collect();
+    let opens = key.map(|k| StateKeys::new(&[k]).unwrap());
+    tree = store.edit(tree, &edits, opens.as_ref().map(Keys::State)).unwrap();
+    store.digest(tree)
+}
+
+#[test]
+fn a_list_of_seats_has_the_root_that_the_tree_gives_it() {
+    for count in [1usize, 2, 3, 5, 8, 100] {
+        let records: Vec<_> = (0..count as u64).map(|i| seat(&noise(i), &noise(i + 1000), i, 0, 0, NOW, NOW)).collect();
+        let place = layout::place(&layout::text("seats"));
+        let map = |under: [u8; 32]| layout::top(&hash::pair(&keys::MAP_LEAF, &place, &under), layout::Kind::Map, 1);
+        assert_eq!(map(List::new(records.clone(), None).digest()), in_the_tree(&records, None), "public, {count}");
+
+        let state_key = noise(77);
+        let root = Key::root(&state_key);
+        let inside = layout::inside(&root.inside, &layout::At::Member(place));
+        let list = List::new(records.clone(), Some(&inside)).digest();
+        let blinded = |secret: &[u8; 32], d: [u8; 32]| layout::blind(&layout::salt(secret, &d), &d);
+        let top = map(blinded(&layout::secret(&root.inside, &layout::At::Member(place)), list));
+        assert_eq!(blinded(&root.secret, top), in_the_tree(&records, Some(&state_key)), "private, {count}");
+    }
+}
+
+#[test]
+fn the_table_comes_to_the_same_root_and_mark() {
+    for kind in ["seat", "message", "total", "lasting"] {
+        for private in [true, false] {
+            for depth in [6, 10, 17] {
+                let (shape, public, secret) = sample(kind, depth, private);
+                let (_, root, mark) = trace::<Val>(shape, &public, &secret);
+                assert_eq!((root, mark), (public.root, public.mark), "{shape:?}");
+            }
+        }
+    }
+}
+
+/// The bytes that JavaScript hands over say the same as the Rust values.
+#[test]
+#[cfg(not(debug_assertions))]
+fn bytes_in_proof_out() {
+    use shown::ffi::*;
+    for (kind, private) in [(0, 0), (1, 1), (2, 0), (2, 1), (3, 0)] {
+        let size = shown_sample(kind, 6, private);
+        let input = unsafe { std::slice::from_raw_parts(shown_at(), size) }.to_vec();
+        let proof = prove(&input).expect("a proof");
+        let statement = &input[..STATEMENT];
+        assert!(check(&[statement, &proof].concat()), "{kind} {private}");
+        for at in 0..STATEMENT {
+            let mut other = statement.to_vec();
+            other[at] ^= 1;
+            assert!(!check(&[&other[..], &proof].concat()), "{kind} {private}: byte {at} of the statement is not bound");
+        }
+    }
+}
+
+/// home/vectors.json is what packages/state-tree/vectors/seats-v1.json has to be, once the commitment there covers both secrets.
+#[test]
+fn seats_are_as_written_down() {
+    let plain = |json: &str| json.split('"').enumerate().map(|(i, part)| if i % 2 == 0 { part.split_whitespace().collect() } else { format!("\"{part}\"") }).collect::<String>();
+    assert!(plain(&shown::seat::vectors()) == plain(include_str!("../home/vectors.json")), "`shown vectors` says something else");
+}

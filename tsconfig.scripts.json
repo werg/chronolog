@@ -23,6 +23,7 @@
     "proofs/mldsa-air/scripts/*.mjs",
     "proofs/mldsa-air/wasm/*.mjs",
     "examples/**/*.mjs",
+    "spikes/**/*.mjs",
     "packages/materializer/reducer-env.d.ts"
   ]
 }

@@ -1,0 +1,35 @@
+<!doctype html><meta charset="utf-8"><title>shown</title>
+<script type="module">
+/** How long the page keeps somebody waiting: it wants a turn every 4 ms, and notes how late it gets it. */
+function turns() {
+  const late = []
+  let last = performance.now(), on = true
+  const turn = () => { const now = performance.now(); late.push(now - last); last = now; if (on) setTimeout(turn, 4) }
+  setTimeout(turn, 4)
+  return () => { on = false; late.sort((a, b) => a - b); return { turns: late.length, p99: Math.round(late[Math.floor(late.length * 0.99)]), longest: Math.round(late.at(-1)) } }
+}
+/** The first proof in a new worker: right after loading, a while after it, or after a small one for practice. */
+window.first = (how) => new Promise((done, fail) => {
+  const w = new Worker('./worker.mjs', { type: 'module' })
+  w.onmessage = ({ data }) => { w.terminate(); if (data.failed) fail(new Error(data.failed)); else done(data) }
+  w.onerror = (e) => fail(new Error(e.message))
+  w.postMessage({ first: true, ...how })
+})
+window.run = async (jobs) => {
+  const idle = turns()
+  await new Promise((r) => setTimeout(r, 3000))
+  const before = idle(), during = turns()
+  const r = await new Promise((done, fail) => {
+    const w = new Worker('./worker.mjs', { type: 'module' })
+    w.onmessage = ({ data }) => {
+      if (data.sofar) { console.log(JSON.stringify(data.sofar)); return }
+      w.terminate()
+      if (data.failed) fail(new Error(data.failed))
+      else done(data)
+    }
+    w.onerror = (e) => fail(new Error(e.message))
+    w.postMessage(jobs)
+  })
+  return { ...r, before, during: during() }
+}
+</script>
