@@ -9,7 +9,7 @@
  * notice names a settlement mark no earlier notice named.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { signFact } from '@chronolog/kernel'
 import { admitAs, createAuthorityFact, createLog, createLogIdentity } from '@chronolog/peer-session'

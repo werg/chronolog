@@ -1,4 +1,4 @@
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { type Digest, digestBytes, digestOf } from './blake3.js'
 import { comparePlaces, keyBytes, placeOf, rootKey, turn } from './layout.js'
@@ -24,8 +24,8 @@ const place = fc.tuple(fc.constantFrom(0, 1, 255), fc.constantFrom(0, 128, 255),
 const stateKey = Uint8Array.from({ length: 32 }, (_, i) => i)
 
 describe('a map', () => {
-  it('has a root that depends on its entries alone, whatever the order and the grouping of changes', () => {
-    fc.assert(fc.property(fc.array(fc.array(fc.tuple(place, fc.option(fc.nat(5))), { maxLength: 12 }), { maxLength: 8 }), rounds => {
+  it('has a root that depends on its entries alone, whatever the order and the grouping of changes', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.array(fc.tuple(place, fc.option(fc.nat(5))), { maxLength: 12 }), { maxLength: 8 }), async rounds => {
       let tree: MapNode<Hashed> | null = null
       const model = new Map<string, [Digest, number]>()
       for (const round of rounds) {
@@ -62,8 +62,8 @@ describe('a map', () => {
     expect(hex(mapRoot(mapWith(deep, [{ place: digestOf(b), value: null }]).root))).toBe(hex(modelMap([[a, digestBytes(item(1).digest)]])))
   })
 
-  it('orders places by their bytes and turns by their bits, highest first', () => {
-    fc.assert(fc.property(fc.uint8Array({ minLength: 32, maxLength: 32 }), fc.uint8Array({ minLength: 32, maxLength: 32 }), fc.nat(31), (x, y, same) => {
+  it('orders places by their bytes and turns by their bits, highest first', async () => {
+    await fc.assert(fc.asyncProperty(fc.uint8Array({ minLength: 32, maxLength: 32 }), fc.uint8Array({ minLength: 32, maxLength: 32 }), fc.nat(31), async (x, y, same) => {
       y.set(x.subarray(0, same))
       expect(Math.sign(comparePlaces(digestOf(x), digestOf(y)))).toBe(Math.sign(Buffer.compare(x, y)))
       const bits = [...x].map(b => b.toString(2).padStart(8, '0')).join('')
@@ -73,8 +73,8 @@ describe('a map', () => {
 })
 
 describe('a list', () => {
-  it('has a root that depends on its items alone, however it grew, shrank and changed', () => {
-    fc.assert(fc.property(fc.array(fc.tuple(fc.nat(40), fc.array(fc.tuple(fc.nat(40), fc.nat(9)), { maxLength: 6 })), { maxLength: 10 }), rounds => {
+  it('has a root that depends on its items alone, however it grew, shrank and changed', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(fc.tuple(fc.nat(40), fc.array(fc.tuple(fc.nat(40), fc.nat(9)), { maxLength: 6 })), { maxLength: 10 }), async rounds => {
       let list = EMPTY_LIST as List<Hashed>
       let model: number[] = []
       for (const [count, edits] of rounds) {
@@ -99,15 +99,15 @@ describe('a list', () => {
 })
 
 describe('the tree of a value', () => {
-  it('is the one the plain model builds, public and private', () => {
-    fc.assert(fc.property(anyValue, value => {
+  it('is the one the plain model builds, public and private', async () => {
+    await fc.assert(fc.asyncProperty(anyValue, async value => {
       expect(hex(treeOf(value).digest)).toBe(hex(modelDigest(value)))
       expect(hex(treeOf(value, rootKey(stateKey)).digest)).toBe(hex(modelDigest(value, modelKey(stateKey))))
     }), { numRuns: 400 })
   })
 
-  it('writes plain values as the host does, and reads back only those', () => {
-    fc.assert(fc.property(anyValue, value => {
+  it('writes plain values as the host does, and reads back only those', async () => {
+    await fc.assert(fc.asyncProperty(anyValue, async value => {
       const plain = value === null || typeof value !== 'object' || value instanceof Uint8Array
       const bytes = encodeValue(value)
       const short = !(typeof value === 'string' && Buffer.byteLength(value) > 4096)

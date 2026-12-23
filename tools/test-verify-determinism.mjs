@@ -93,7 +93,7 @@ const preparedPrograms = JSON.parse(execFileSync(process.execPath, ['--import', 
 const PROBE_FN = `
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical';
 import { casRef, ContentAddressedStore, MemoryBytesStore, decodeVerifyResultNode, putBlobDag, putDerivationNode, putPackageDag, putTreeDag } from '@chronolog/records';
-import { createWasiProcessRunner, decodeWasiProcessResultNode, evaluateDerivation, QuickJsSandbox, verifyReducerPackage,
+import { evaluateDerivation, putWasiProcV3Derivation, putWasiProcV3Descriptor, QuickJsSandbox, verifyReducerPackage, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_PROFILE,
   ContinuationChain, DerivationTable, MACHINE_BUILTIN_ID, MACHINE_DESCRIPTOR_FORMAT, MACHINE_PROFILE,
   CONTINUATION_DEFINITION_FORMAT, CONTINUATION_SEED_FORMAT, putMachineDescriptor, putContinuationDefinition, putContinuationSeed } from '@chronolog/materializer';
 import { canonicalJson } from '@chronolog/protocol';
@@ -105,7 +105,7 @@ import { createModuleProgram } from './packages/peer-session/src/log-programs.ts
 import { createTlaTsDerivationRunner } from './packages/verify/src/tla.ts';
 import { compileInstrumentedWasiModule } from '@chronolog/materializer';
 import { DEFAULT_NANODA_MAX_MEMORY_BYTES, runNanodaKernelWasi } from './packages/verify/src/lean.ts';
-import { buildTestWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
+import { buildInvocationWasiProcWasm } from './packages/materializer/src/wasi-process-test-fixture.ts';
 import { pinnedFixture } from './packages/materializer/src/pinned-continuation-fixture.ts';
 import { runWasmContinuationQuantum } from './packages/materializer/src/wasm-continuation-prototype.ts';
 import { createContinuationWorkMeter, createInterruptWorkMeter } from './tools/prototypes/continuation-work.mjs';
@@ -390,20 +390,17 @@ export async function runVerifyProbe(wasmModule, leanExportBytes, nanodaBytes) {
     if (qjs.result.verdict !== 'passed-bounded') throw new Error('property_verification_failed');
     const fenceNode = await cas.get(fences.outputHash, 'public');
     if (!fenceNode || decodeVerifyResultNode(fenceNode.bytes).verdict !== 'proved') throw new Error('model_verification_failed');
-    const processCode = await putBlobDag(cas, buildTestWasiProcWasm());
-    const processFiles = await putTreeDag(cas, Object.fromEntries([['__proto__', 'ordinary file'], ['data/input.txt', 'process input']]));
-    const processDrv = await putDerivationNode(cas, {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: casRef(processCode.hash),
-      inputs: [{ name: 'files', ref: processFiles.ref }],
-      params: { args: ['deterministic-process'], env: { LANG: 'C' }, intentId: 'process-determinism-probe', authorTimestampMs: 1700000000000, pageRoots: [] },
-      limits: { maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 1000000 }, verifiable: true,
+    const processCode = await putBlobDag(cas, buildInvocationWasiProcWasm());
+    const processFn = await putWasiProcV3Descriptor(cas, {
+      format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, program: casRef(processCode.hash), maxMemoryBytes: 16 * 1024 * 1024, maxFuel: 1000000,
     });
-    const processResult = await evaluateDerivation({
-      drvRefOrHash: processDrv.ref, cas,
-      runners: { 'wasi-proc-v2': { '*': createWasiProcessRunner() } },
+    const processStdin = await putBlobDag(cas, utf8('process input'));
+    const processDrv = await putWasiProcV3Derivation(cas, {
+      fn: processFn, inputs: { args: ['deterministic-process'], env: { LANG: 'C' }, stdinRef: casRef(processStdin.hash), intentId: 'process-determinism-probe', timeMs: 1700000000000 },
     });
+    const processResult = await evaluateDerivation({ drvRefOrHash: processDrv.ref, cas });
     const processNode = await cas.get(processResult.outputHash, 'public');
-    if (!processNode || decodeWasiProcessResultNode(processNode.bytes).exitCode !== 0) throw new Error('process_derivation_failed');
+    if (!processNode || JSON.parse(new TextDecoder().decode(processNode.bytes)).exitCode !== 0) throw new Error('process_derivation_failed');
     // Pin the fixture's clock, keys and nonce so every host signs the exact same bytes.
     const identity = createLogIdentity({ signingSeed: new Uint8Array(32).fill(4), wrapSeed: new Uint8Array(64).fill(5) });
     const { genesis: template } = buildLogGenesis({ creator: identity, finality: 'none', createdAtMs: 0 });
@@ -473,6 +470,7 @@ function runNodeOnce() {
 
 async function runChromium() {
   const req = createRequire(join(root, 'packages/materializer/package.json'))
+  /** @type {any} */
   let playwright = null
   try {
     playwright = await import('@playwright/test')

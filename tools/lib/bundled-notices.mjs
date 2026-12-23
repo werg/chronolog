@@ -43,6 +43,7 @@ export async function bundledNpmNotices(root, inputs) {
   const sections = new Set();
   for (const dir of directories) {
     const pkg = JSON.parse(await readFile(join(dir, 'package.json'), 'utf8'));
+    /** @type {string | null} */
     let text = null;
     for (const file of ['LICENSE', 'LICENSE.md', 'LICENSE.txt', 'LICENCE', 'license', 'license.md', 'LICENSE-MIT']) {
       text = await readFile(join(dir, file), 'utf8').catch(error => {

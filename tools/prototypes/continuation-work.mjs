@@ -109,6 +109,7 @@ function createMeter(suppliedPolicy, suppliedSnapshot, reentrant) {
     }
     if (totalUser !== totals.user) error('SNAPSHOT_ACCOUNTING')
   }
+  /** @type {any} */
   let active = null
   let failed = false
   const fail = code => { failed = true; return error(code) }

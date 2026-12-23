@@ -47,6 +47,7 @@ export function planUpgrade(input) {
   const previewMerge = [];
   const held = [];
   const advisories = [];
+  /** @type {Record<string, unknown> | null} */
   let shellUpdate = null;
 
   for (const key of Object.keys(imported).sort()) {

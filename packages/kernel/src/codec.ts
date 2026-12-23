@@ -149,7 +149,7 @@ export type UnifiedDerivationInput = UnifiedDerivationInputPublic | UnifiedDeriv
 /** What a derivation is: its pinned function, inputs, parameters and limits. */
 export interface DerivationRecord {
   readonly format: 'chronolog-drv/v2'
-  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'wasi-proc-v2' | 'wasi-proc-v3' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
+  readonly profile: 'quickjs-inline' | 'wasi-cas-v1' | 'wasi-proc-v3' | 'riscv-linux-v1' | 'wasm-continuation-v1' | 'external'
   readonly fn: string
   readonly inputs: readonly UnifiedDerivationInput[]
   readonly params: Readonly<Record<string, unknown>>

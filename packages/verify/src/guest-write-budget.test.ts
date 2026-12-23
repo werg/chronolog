@@ -22,7 +22,7 @@
  * root retained must match the model.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { encodeCasNode, hashCasNode, MemoryBytesStore } from '@chronolog/records'
 import { computeFactId, signFact, type SignedFact } from '@chronolog/kernel'
 import { createAuthorityFact } from '@chronolog/peer-session'
@@ -253,10 +253,9 @@ const limits = (who: Who, perKey: number, perAccount: number, perLog: number): S
 
 describe('Layer 3: guest facts count against the guest budget alone; guest content uploads count with them', () => {
   it('generated schedules of guest facts, content batches, member writes and clock moves match a window-history model of the key, account and log budgets, directly and over HTTP', async () => {
-    const result = await fc.check(fc.asyncProperty(scenario, fc.constantFrom<'direct' | 'http'>('direct', 'http'), async ({ s, steps }, transport) => {
+    await fc.assert(fc.asyncProperty(scenario, fc.constantFrom<'direct' | 'http'>('direct', 'http'), async ({ s, steps }, transport) => {
       await runScenario(transport, s, steps)
     }), { numRuns: 30 })
-    expect(result.failed, `${fc.defaultReportMessage(result) ?? ''}\n${String((result.errorInstance as Error | null)?.stack)}`).toBe(false)
   }, 300_000)
 
   // Each schedule below also runs against the model inside `runScenario`; the traces are written out

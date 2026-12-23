@@ -1,6 +1,6 @@
-import { shake256 } from '@noble/hashes/sha3'
-import { hmac } from '@noble/hashes/hmac'
-import { sha256 } from '@noble/hashes/sha256'
+import { shake256 } from '@noble/hashes/sha3.js'
+import { hmac } from '@noble/hashes/hmac.js'
+import { sha256 } from '@noble/hashes/sha2.js'
 import { verifyMLDSA65MuSync, protocolInvariant, utf8, SIGNING_CONTEXT, concatBytes } from '@chronolog/protocol'
 
 /** One signature implementation for protocol, sessions and deterministic reducers. */

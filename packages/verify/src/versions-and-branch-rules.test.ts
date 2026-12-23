@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { checkRuntimeManifestCompatibility, compareSemver, DEFAULT_RUNTIME_MANIFEST, isValidSemver } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -29,9 +29,9 @@ const arbSemver = fc.record({
   `${major}.${minor}.${patch}${pre === undefined ? '' : `-${pre}`}${build === undefined ? '' : `+${build}`}`).filter(value => value.length <= 59)
 
 describe('Version, sandbox and branch rules (fast-check)', () => {
-  it('SemVer 2.0.0 comparator satisfies strict weak order axioms and build-metadata invariance', () => {
-    fc.assert(
-      fc.property(arbSemver, arbSemver, arbSemver, (a, b, c) => {
+  it('SemVer 2.0.0 comparator satisfies strict weak order axioms and build-metadata invariance', async () => {
+    await fc.assert(
+      fc.asyncProperty(arbSemver, arbSemver, arbSemver, async (a, b, c) => {
         expect(isValidSemver(a)).toBe(true)
         // Reflexivity
         expect(compareSemver(a, a)).toBe(0)
@@ -53,14 +53,14 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
     )
   })
 
-  it('checkRuntimeManifestCompatibility accepts any subset of supported builtins and rejects any version/engine drift', () => {
+  it('checkRuntimeManifestCompatibility accepts any subset of supported builtins and rejects any version/engine drift', async () => {
     const builtinNames = Object.keys(DEFAULT_RUNTIME_MANIFEST.builtins)
-    fc.assert(
-      fc.property(
+    await fc.assert(
+      fc.asyncProperty(
         fc.subarray(builtinNames),
         fc.boolean(),
         fc.boolean(),
-        (subset, badJs, badBuiltin) => {
+        async (subset, badJs, badBuiltin) => {
           const builtins: Record<string, string> = {}
           for (const name of subset) {
             builtins[name] = DEFAULT_RUNTIME_MANIFEST.builtins[name]!
@@ -143,7 +143,7 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
     }
   })
 
-  it('evaluateBranchRead and resolveBranchForPrincipal fail closed for unauthorized principals', () => {
+  it('evaluateBranchRead and resolveBranchForPrincipal fail closed for unauthorized principals', async () => {
     const pkAllowed = 'aa'.repeat(1952)
     const pkStranger = 'bb'.repeat(1952)
     const members: readonly BranchAdmissionMemberLike[] = [
@@ -163,12 +163,12 @@ describe('Version, sandbox and branch rules (fast-check)', () => {
       },
     ]
 
-    fc.assert(
-      fc.property(
+    await fc.assert(
+      fc.asyncProperty(
         fc.constantFrom<'members' | 'restricted'>('members', 'restricted'),
         fc.boolean(),
         fc.boolean(),
-        (mode, hidden, isAnonymous) => {
+        async (mode, hidden, isAnonymous) => {
           const state: BranchStateLike = {
             defaultBranch: 'main',
             branches: {

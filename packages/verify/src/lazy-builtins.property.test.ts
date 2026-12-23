@@ -7,7 +7,7 @@
  * interrupted (`UnsupportedReducerRuntimeError`) and runs again, unchanged, once it loads.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { utf8 } from '@chronolog/canonical'
 import { BuiltinRuntime, QuickJsSandbox, UnsupportedReducerRuntimeError, type BuiltinProvider, type ReducerInvocationInput, type ReducerInvocationResult } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'

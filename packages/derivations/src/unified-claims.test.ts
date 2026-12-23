@@ -33,7 +33,7 @@ describe('claims and challenges as signed facts', () => {
 
     const drv: DerivationRecord = {
       format: 'chronolog-drv/v2',
-      profile: 'wasi-proc-v2',
+      profile: 'wasi-proc-v3',
       fn: `cas:sha256-${'1'.repeat(64)}`,
       inputs: [
         { name: 'vfs', ref: `cas:sha256-${'2'.repeat(64)}` },
@@ -61,7 +61,7 @@ describe('claims and challenges as signed facts', () => {
       signingSeed: author.seed,
       authorTime: 1000,
       extraParts: [cmdPart],
-      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, runtime: 'wasi-proc-v2', intentId },
+      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, runtime: 'wasi-proc-v3', intentId },
     })
     expect(computeIntentId(batchedFact)).toBe(intentId)
 
@@ -72,7 +72,7 @@ describe('claims and challenges as signed facts', () => {
       authorPublicKey: executor.pub,
       signingSeed: executor.seed,
       authorTime: 1001,
-      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, runtime: 'wasi-proc-v2', intentId },
+      claim: { kind: 'execution', derivationHash: drvHash, outputRoot: outRoot, runtime: 'wasi-proc-v3', intentId },
     })
 
     const parsed = extractClaimAssertions(execClaimFact)
@@ -219,7 +219,7 @@ describe('claims and challenges as signed facts', () => {
     const liar = makeSigner(13)
     const drv: DerivationRecord = {
       format: 'chronolog-drv/v2',
-      profile: 'wasi-proc-v2',
+      profile: 'wasi-proc-v3',
       fn: `cas:sha256-${'a'.repeat(64)}`,
       inputs: [{ name: 'ram', ref: `cas:sha256-${'0'.repeat(64)}` }],
       params: {},
@@ -260,7 +260,7 @@ describe('claims and challenges as signed facts', () => {
 
   it('rejects a quorum threshold that is not an integer >= 1', () => {
     const drv: DerivationRecord = {
-      format: 'chronolog-drv/v2', profile: 'wasi-proc-v2', fn: `cas:sha256-${'a'.repeat(64)}`,
+      format: 'chronolog-drv/v2', profile: 'wasi-proc-v3', fn: `cas:sha256-${'a'.repeat(64)}`,
       inputs: [], params: {}, limits: { maxMemoryBytes: 64 * 1024 * 1024, maxFuel: 10_000_000 },
     }
     const trustedSigners = new Set<string>()

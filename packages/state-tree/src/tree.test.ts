@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor } from '@chronolog/canonical'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { changes, check, checkWhole, type Edit, type EditKeys, editKeysHash, keyOf, type StateKeys, Tree, TreeKeyError, treeNodes } from './index.js'
 import { check as checkAlone } from './check.js'
@@ -34,8 +34,8 @@ const edit: fc.Arbitrary<oracle.Edit> = fc.oneof(
 )
 
 describe('the module and the oracle', () => {
-  it('build one tree, prove with the same bytes and read the same answers', () => {
-    fc.assert(fc.property(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), (value, paths, isPrivate) => {
+  it('build one tree, prove with the same bytes and read the same answers', async () => {
+    await fc.assert(fc.asyncProperty(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), async (value, paths, isPrivate) => {
       const mine = Tree.of(value, isPrivate ? first : undefined)
       const theirs = oracle.treeOf(value, isPrivate ? theirFirst[0] : undefined)
       expect(hex(mine.root)).toBe(hex(theirs.digest))
@@ -53,9 +53,9 @@ describe('the module and the oracle', () => {
     expect(treeNodes()).toBe(0)
   })
 
-  it('change the same way, refuse the same edits, and leave the same witness', () => {
+  it('change the same way, refuse the same edits, and leave the same witness', async () => {
     let changed = 0
-    fc.assert(fc.property(anyValue, fc.array(edit, { maxLength: 5 }), fc.boolean(), fc.option(fc.array(edit, { maxLength: 2 }), { nil: undefined }), (value, edits, isPrivate, before) => {
+    await fc.assert(fc.asyncProperty(anyValue, fc.array(edit, { maxLength: 5 }), fc.boolean(), fc.option(fc.array(edit, { maxLength: 2 }), { nil: undefined }), async (value, edits, isPrivate, before) => {
       let mine = Tree.of(value, isPrivate ? first : undefined)
       let theirs = oracle.treeOf(value, isPrivate ? theirFirst[0] : undefined)
       // Often some of it was written with a second key before
@@ -93,8 +93,8 @@ describe('the module and the oracle', () => {
     expect(treeNodes()).toBe(0)
   })
 
-  it('agree on a tree that went through many states', () => {
-    fc.assert(fc.property(fc.array(anyValue, { minLength: 2, maxLength: 6 }), fc.boolean(), (values, isPrivate) => {
+  it('agree on a tree that went through many states', async () => {
+    await fc.assert(fc.asyncProperty(fc.array(anyValue, { minLength: 2, maxLength: 6 }), fc.boolean(), async (values, isPrivate) => {
       let tree = Tree.of(values[0], isPrivate ? first : undefined)
       for (let i = 1; i < values.length; i++) {
         const next = tree.next(values[i - 1], values[i])
@@ -107,12 +107,12 @@ describe('the module and the oracle', () => {
     expect(treeNodes()).toBe(0)
   })
 
-  it('refuse the same damaged witnesses', () => {
+  it('refuse the same damaged witnesses', async () => {
     const value = { a: { b: [1, 2, 3], c: 'x' }, d: null, long: 'x'.repeat(5000) }
     const mine = Tree.of(value)
     const root = oracle.digestOf(mine.root)
     const proof = mine.prove(['a', 'b', 1])
-    fc.assert(fc.property(fc.nat(proof.length - 1), fc.nat(255), fc.constantFrom('change', 'cut', 'add', 'drop'), (at, byte, how) => {
+    await fc.assert(fc.asyncProperty(fc.nat(proof.length - 1), fc.nat(255), fc.constantFrom('change', 'cut', 'add', 'drop'), async (at, byte, how) => {
       const bad = how === 'change' ? proof.with(at, byte) : how === 'cut' ? proof.slice(0, at)
         : Uint8Array.from([...proof.slice(0, at), ...(how === 'add' ? [byte] : []), ...proof.slice(how === 'add' ? at : at + 1)])
       const run = (f: () => object): unknown => outcome(() => plainAnswer(f() as oracle.Answer))

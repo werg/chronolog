@@ -1,5 +1,5 @@
 import { beforeAll, describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
   STANDARD_AUTHORITY_RULES_REF,
@@ -104,8 +104,8 @@ describe('delegation (Layer 3)', () => {
     { arbitrary: fc.record({ kind: fc.constant('default' as const), role: defaultRole }), weight: 1 },
   )
 
-  it('gives exactly the current cut its capped grants, never past a removal, with the grants and the evaluator agreeing', () => {
-    fc.assert(fc.property(fc.constantFrom(...DELEGABLE), fc.boolean(), defaultRole, fc.array(step, { minLength: 1, maxLength: 14 }), (initialCap, approval, initialDefault, steps) => {
+  it('gives exactly the current cut its capped grants, never past a removal, with the grants and the evaluator agreeing', async () => {
+    await fc.assert(fc.asyncProperty(fc.constantFrom(...DELEGABLE), fc.boolean(), defaultRole, fc.array(step, { minLength: 1, maxLength: 14 }), async (initialCap, approval, initialDefault, steps) => {
       const genesis: AuthorityGenesis = {
         logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, creatorAccountId: 'acct:owner',
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,

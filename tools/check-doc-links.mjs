@@ -40,6 +40,7 @@ function walk(dir, out) {
 /** Remove fenced code blocks and inline code spans, preserving line numbers. */
 function stripCode(text) {
   const lines = text.split("\n");
+  /** @type {string | null} */
   let fence = null;
   const kept = lines.map((line) => {
     const match = /^\s{0,3}(`{3,}|~{3,})/.exec(line);

@@ -59,6 +59,7 @@ export function inspectWasmDeterminism(bytes, options = {}) {
 
   // Parse binary sections to verify memory maximum & reject SIMD (0xFD) / Threads (0xFE)
   const state = { offset: 8 }
+  /** @type {number | null} */
   let memoryMaxPages = null
   while (state.offset < bytes.length) {
     const sectionId = bytes[state.offset++]

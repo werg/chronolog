@@ -471,12 +471,6 @@ declare module 'chronolog/vfs' {
   export default vfsComponent
 }
 
-declare module 'chronolog/proc' {
-  import type { BuiltReducer } from 'chronolog/reducer'
-  export const procComponent: BuiltReducer
-  export default procComponent
-}
-
 declare module 'chronolog/proc-tree' {
   import type { BuiltReducer } from 'chronolog/reducer'
   export const PROC_TREE_FORMAT: string

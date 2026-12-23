@@ -1,6 +1,6 @@
 /**
- * Derivation runs that are not reducer invocations (docs/KERNEL_WORKER.md): a `wasi-proc-v3` or
- * `wasi-process` descriptor's program, run for `DerivationTable`. A reducer host runs them where it
+ * Derivation runs that are not reducer invocations (docs/KERNEL_WORKER.md): a `wasi-proc-v3`
+ * descriptor's program, run for `DerivationTable`. A reducer host runs them where it
  * runs reducer calls (`ReducerSandbox.runJob`: on a reducer worker, so a long run never stalls the
  * session thread); a sandbox without `runJob` runs them in process. Either way `runDerivationJob`
  * is the only executor, so output, reads, fuel and the content written are the same.
@@ -10,7 +10,6 @@ import type { JsonValue } from '@chronolog/protocol'
 import type { CasPartition, ContentAddressedStore } from '@chronolog/records'
 import type { ProcTopicQueryFn, WasiProcV3Descriptor } from './wasi-proc-v3.js'
 import type { QuantumObservations, QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
-import type { WasiProcessDescriptor } from './wasi-process-derivation.js'
 import type { WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import type { ProgramBuilds, WasiProgramBuilds } from './program-builds.js'
 
@@ -27,12 +26,6 @@ export type DerivationJob =
     readonly auditMode?: boolean
     /** The pinned receipt verifier's bytes (`chronolog_proc.zk_verify`). */
     readonly zkVerifier?: WasiProcessVerifierSource
-  }
-  | {
-    readonly kind: 'wasi-process'
-    readonly descriptor: WasiProcessDescriptor
-    readonly input: JsonValue
-    readonly partition: CasPartition
   }
   | {
     readonly kind: 'warm-wasi-program'
@@ -70,14 +63,6 @@ export interface DerivationJobResult {
   readonly observed?: QuantumObservations
 }
 
-/** The `wasi-process` runner, created once per thread (its compiled modules serve every table). */
-let wasiProcessRunner: Promise<(cas: ContentAddressedStore, d: WasiProcessDescriptor, input: JsonValue, partition: CasPartition) => Promise<JsonValue>> | undefined
-
-/** Tests: forget the runner, so the next `wasi-process` job creates it again (`createWasiProcessDescriptorRunner`). */
-export function resetDerivationJobRunners(): void {
-  wasiProcessRunner = undefined
-}
-
 /** Run `job` against `env` (on whichever thread calls it). */
 export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv): Promise<DerivationJobResult> {
   if (job.kind === 'wasi-proc-v3') {
@@ -102,12 +87,6 @@ export async function runDerivationJob(job: DerivationJob, env: DerivationJobEnv
     })
     return { ...(observed === undefined ? {} : { observed }), output: res.output, reads: res.reads as unknown as JsonValue, ...(res.workingSet === undefined ? {} : { workingSet: res.workingSet }) }
   }
-  if (job.kind === 'warm-wasi-program') {
-    const { warmWasiContinuationProgram } = await import('./wasi-proc-v3-quantum.js')
-    const warmed = await warmWasiContinuationProgram(env.cas, job.programRef, job.partition)
-    return { output: warmed !== null }
-  }
-  const load = wasiProcessRunner ??= import(/*! @chronolog-lazy */ './wasi-process-derive-runner.js').then(m => m.createWasiProcessDescriptorRunner())
-  void load.catch(() => { if (wasiProcessRunner === load) wasiProcessRunner = undefined })
-  return { output: await (await load)(env.cas, job.descriptor, job.input, job.partition) }
+  const { warmWasiContinuationProgram } = await import('./wasi-proc-v3-quantum.js')
+  return { output: await warmWasiContinuationProgram(env.cas, job.programRef, job.partition) !== null }
 }

@@ -9,21 +9,12 @@ export type ExecutionProfileId =
   | 'esm-quickjs'
   | 'wasm-pure'
   | 'wasi-cas-v1'
-  | 'wasi-proc-v2'
   | 'wasi-proc-v3'
   | 'wasm-continuation-v1'
   | 'datalog-v1'
   | 'riscv-linux-v1'
   /** A finality verifier program (docs/SOVEREIGN_DOMAINS.md §3): pinned wasm, float-free, zero-import, fuel- and memory-bounded. */
   | 'finality-verifier-v1'
-
-/**
- * Metering policy separated from execution semantics and local host policy.
- * - `bytecode`: mandatory under sovereign / paranoid policies (full fuel + stack instrumentation).
- * - `cooperative`: skips per-block WASM rewriting on cooperative logs; program/emulator reports deterministic semantic usage and yield boundaries.
- * - `none`: validation-only on trusted local/personal logs, bounded by local host watchdogs.
- */
-export type MeteringPolicy = 'bytecode' | 'cooperative' | 'none'
 
 /** Optional non-consensus WebGPU capability metadata (strictly for ephemeral UIs and verified local Jets). */
 export interface WebGpuCapability {

@@ -4,7 +4,7 @@
  * no size below which an object stays whole, so a path to one member shows no other.
  */
 import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor, encodeCanonicalCbor, equalBytes } from '@chronolog/canonical'
-import { blake3 } from '@noble/hashes/blake3'
+import { blake3 } from '@noble/hashes/blake3.js'
 import { type Digest, digestBytes, digestOf, sameDigest } from './blake3.js'
 import {
   blindDigest, type Kind, KIND, keyBytes, keyWithin, MAX_DEPTH, type Path, PIECE_BYTES, pieceDigest, type PlaceKey, placeOf, recordDigest, rootKey, saltOf, type Step, topDigest,

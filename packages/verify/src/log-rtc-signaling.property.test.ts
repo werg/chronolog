@@ -12,7 +12,7 @@
  * the named member in this attempt, whichever process (a page's Worker or a native agent) signs.
  */
 import { describe, expect, it } from 'vitest'
-import fc from 'fast-check'
+import * as fc from 'fast-check'
 import { LogSignals, createLogIdentity, decodeLogSignalFrame, signLogSignalFrame, signalKeyId, verifyLogSignalFrame, type LogSignalsHost } from '@chronolog/peer-session'
 import { logPeerSignaling } from '@chronolog/peer-session/webrtc'
 import type { LogApplicationSession } from '@chronolog/peer-session'
