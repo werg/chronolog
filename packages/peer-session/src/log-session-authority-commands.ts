@@ -4,7 +4,7 @@ import { assertSettlementOptions, DEFAULT_SETTLEMENT } from './log-anchors.js'
 import { assertKnownOptions, bytesToHex, optionKeys } from '@chronolog/canonical'
 import { AUTHORITY_DOMAIN, createAuthorityEntry, importSigners, signHostRequest, type DelegationViewChanges, type ImportRegister, type SourceGenesis, type AuthorityAssertion, admitAs, type AuthoredEntry } from './datalog-authority.js'
 import { type GroupLockbox, pseudonymHash } from './log-session-identity.js'
-import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, StoredLogEntry } from './log-session-types.js'
+import type { PublishedExportView, LogCheckpoint, DomainLogGenesis, CreateDomainLogOptions, AuthorityFactResult, EntryReceipt } from './log-session-types.js'
 import { genesisSigners } from './authority-signers.js'
 import { anchorBinding, assertGenesisRecords, domainRecordOf } from './domain-records.js'
 import { PAGE, SIGNED_IN, STANDARD_AUTHORITY_RULES_REF, STANDARD_ROLES_REF } from '@chronolog/authority'
@@ -304,7 +304,7 @@ export async function activateForeignImport(
     readonly proofs?: ImportProofBundle
     readonly authorTimeMs?: number
   },
-): Promise<StoredLogEntry> {
+): Promise<EntryReceipt> {
   const signers = importSigners({ imports: new Map(params.held === null ? [] : [[params.alias, params.held]]) }, params, params.sourceGenesis)
   const authored = createAuthorityEntry({
     logId: targetLogId,

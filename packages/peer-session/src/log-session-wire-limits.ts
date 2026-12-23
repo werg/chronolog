@@ -28,6 +28,9 @@ export const DEFAULT_INGRESS_WINDOW_MS = 60_000
 /** How far a signed service request's `issuedAtMs` may be from the service clock. */
 export const REQUEST_FRESHNESS_MS = 5 * 60_000
 
+/** Copies one `pullAfter` names at most as handed in by the asker itself. */
+export const PULL_HAVE_MAX = 128
+
 /** Entries one `pullAfter` page carries at most: a reader pages through a long domain. */
 export const PULL_PAGE_ENTRIES = 1024
 

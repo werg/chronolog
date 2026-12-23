@@ -26,6 +26,7 @@ function submitErrorCode(err: unknown): string {
 
 export interface LogSessionSyncAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[], keys?: readonly WholeKey[]): Promise<TakenEntries>
+  submitEntries(domain: string, items: readonly GivenEntry[], content?: PutContentRequest): Promise<readonly SubmitEntryResult[]>
   pullDomain(domain: string): Promise<number>
   publishAnchors(): Promise<readonly AnchorStatement[]>
   /** Read the service's certificates not read yet since the session opened. */
@@ -115,9 +116,9 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
   }
   const refusedDomains = new Set<string>()
   let authorityRefreshed = false
-  const settle = async (domain: string, item: PendingOutboxItem, sent: GivenEntry, res: SubmitEntryResult & { ok: true }) => {
-    if (!equalBytes(res.entry.entry ?? new Uint8Array(), sent.entry) || res.entry.entry === undefined) throw new Error('SUBMIT_ACK_MISMATCH')
-    await session.ingestEntries(domain, [res.entry])
+  const settle = async (domain: string, item: PendingOutboxItem, res: SubmitEntryResult & { ok: true }) => {
+    if (res.entry.copy !== item.row.copy) throw new Error('SUBMIT_ACK_MISMATCH')
+    await session.ingestEntries(domain, [item.row])
     pushedCount += 1
     done.add(item)
   }
@@ -151,16 +152,12 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           let results: readonly SubmitEntryResult[]
           if (prepared.kind === 'inline') {
             try {
-              results = await session.host.submitEntries(session.logId, {
-                domain,
-                items: submitItems,
-                content: prepared.request,
-              })
+              results = await session.submitEntries(domain, submitItems, prepared.request)
               if (results.some(r => !r.ok && r.code === 'CONTENT_UNAVAILABLE')) {
                 // Optimistic `#hostHolds` missed an unheld subtree (e.g. host reset); clear and republish cleanly.
                 session.clearHostHolds()
                 await session.publishDeclaredContent(domain, said)
-                results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+                results = await session.submitEntries(domain, submitItems)
               } else {
                 session.noteHostHolds(prepared.hashes)
               }
@@ -170,18 +167,18 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               if ((err as { status?: unknown } | null)?.status === 429) throw err
               session.clearHostHolds()
               await session.publishDeclaredContent(domain, said)
-              results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+              results = await session.submitEntries(domain, submitItems)
             }
           } else {
             if (prepared.kind === 'separate') await session.publishDeclaredContent(domain, said)
-            results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+            results = await session.submitEntries(domain, submitItems)
             // A `#hostHolds` hint the service does not bear out (a link of a node it served, a
             // subtree it holds only in part) skipped content it lacks, on either path: clear the
             // hints and publish again, or the write is refused for content this device holds
             if (results.some(r => !r.ok && r.code === 'CONTENT_UNAVAILABLE')) {
               session.clearHostHolds()
               await session.publishDeclaredContent(domain, said)
-              results = await session.host.submitEntries(session.logId, { domain, items: submitItems })
+              results = await session.submitEntries(domain, submitItems)
             }
           }
           // Items the service wants under a newer epoch: open that key once, seal the same
@@ -190,7 +187,7 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
           for (const [i, res] of results.entries()) {
             const item = chunk[i]!
             if (res.ok) {
-              await settle(domain, item, submitItems[i]!, res)
+              await settle(domain, item, res)
             } else if (res.code === 'EPOCH_ROTATION_REQUIRED' && domainLabel(spec) !== 'public') {
               const list = rewrap.get(res.minWriteEpoch) ?? []
               list.push(item)
@@ -217,11 +214,11 @@ export async function publishOutbox(session: LogSessionSyncAccess, checkedAt: nu
               continue
             }
             await session.sealForNow(list)
-            const again = given(session, list), retried = await session.host.submitEntries(session.logId, { domain, items: again })
+            const again = given(session, list), retried = await session.submitEntries(domain, again)
             for (const [i, res] of retried.entries()) {
               const item = list[i]!
               if (res.ok) {
-                await settle(domain, item, again[i]!, res)
+                await settle(domain, item, res)
                 rewrappedCount += 1
                 session.rewrappedTotal += 1
               } else {

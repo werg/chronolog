@@ -7,7 +7,7 @@ import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-
 import { TopicAffinityController } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
 import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
-import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } from './log-session-wire-limits.js'
+import { PULL_HAVE_MAX, PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } from './log-session-wire-limits.js'
 import type { FoldScratch, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
 import { anchorBinding, domainLabel, factFuelOf, foldEngineOptionsOf, GENESIS_POSITION, hasOrder } from './domain-records.js'
@@ -243,6 +243,7 @@ import type {
   PutContentRequest,
   RelayedSignal,
   AuthorityFactResult,
+  SubmitEntryResult,
   StartingEpochKey,
   RebindTopicResult,
   BindTopicResult,
@@ -2386,7 +2387,7 @@ export class LogSession {
     let cursor = ''
     for (let pages = 0; ; pages++) {
       if (this.#closing !== null) throw new Error('SESSION_CLOSED')
-      const page = await this.#withHostClock(() => host.pullAfter(this.logId, AUTHORITY_DOMAIN, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '' }))
+      const page = await this.#pull(AUTHORITY_DOMAIN, { entries: cursor, anchors: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '' })
       const given = page.entries.flatMap(({ entry, at }) => entry !== undefined && at <= base.throughMs ? [entry] : [])
       await this.#prewarm(checksOf(this.logId, spec, given, page.keys), 'ingest')
       for (const bytes of given) {
@@ -2497,8 +2498,9 @@ export class LogSession {
     return { entries: this.#serviceCursors.get(AUTHORITY_DOMAIN) ?? '', anchors: this.#anchorCursors.get(AUTHORITY_DOMAIN) ?? '', votes: this.#voteCursors.get(AUTHORITY_DOMAIN) ?? '' }
   }
 
-  #pullAfterAuthorityWrite(from: ServiceCursor, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
-    const page = result.authorityPage
+  #pullAfterAuthorityWrite(from: ServiceCursor, entry: Uint8Array, result: Extract<AuthorityFactResult, { ok: true }>): Promise<number> {
+    this.#handIn(AUTHORITY_DOMAIN, result.entry.copy, entry)
+    const page = result.authorityPage === undefined ? undefined : this.#withOwn(AUTHORITY_DOMAIN, result.authorityPage, [])
     // A complete page must cover the write it came back with. Without one (the host could not read it), pull.
     return this.#pullAuthority(page !== undefined && (page.more || page.entries.some(({ id }) => id === result.factId))
       ? { from, page } : undefined)
@@ -4577,7 +4579,7 @@ export class LogSession {
     return this.#trackAuthorityWrite((async () => {
       const catchUp = this.#authorityCursor()
       const res = await host.submitAuthorityEntry(this.logId, { entry, keys }, { catchUp })
-      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, res)
+      if (res.ok) await this.#pullAfterAuthorityWrite(catchUp, entry, res)
       return res
     })())
   }
@@ -4675,7 +4677,7 @@ export class LogSession {
         const submitted = await host.submitAuthorityEntry(this.logId, { entry: made.entry, keys: made.keys }, { catchUp, ...(first.length > 0 ? { lockboxes: first } : {}) })
         if (submitted.ok) {
           for (const chunk of rest) await this.#storeLockboxChunk(chunk)
-          if (rest.length === 0) await this.#pullAfterAuthorityWrite(catchUp, submitted)
+          if (rest.length === 0) await this.#pullAfterAuthorityWrite(catchUp, made.entry, submitted)
           else await this.#pullAuthority()
         }
         return submitted
@@ -6323,6 +6325,45 @@ export class LogSession {
     return checks
   }
 
+  /** What this device handed to the service and didn't get back yet, by the domain it goes with, then by copy: a pull leaves its bytes out. */
+  readonly #handedIn = new Map<string, Map<string, Uint8Array>>()
+
+  #handIn(domain: string, copy: string, entry: Uint8Array): void {
+    const on = votedOn(domain) ?? domain, own = this.#handedIn.get(on) ?? new Map<string, Uint8Array>()
+    this.#handedIn.set(on, own.set(copy, entry))
+  }
+
+  /** Hand entries to the service. */
+  async #submitEntries(domain: string, items: readonly GivenEntry[], content?: PutContentRequest): Promise<readonly SubmitEntryResult[]> {
+    const results = await this.#withHostClock(() => this.host!.submitEntries(this.logId, { domain, items, ...(content !== undefined ? { content } : {}) }))
+    for (const [i, res] of results.entries()) if (res.ok) this.#handIn(domain, res.entry.copy, items[i]!.entry)
+    return results
+  }
+
+  /** One page of `domain` from the service, after these cursors. What this device handed in itself comes back as a row alone, and gets its bytes here. */
+  async #pull(domain: string, from: { readonly entries: string; readonly anchors: string; readonly votes?: string }): Promise<PullAfterResponse> {
+    const own = this.#handedIn.get(domain), have = [...own?.keys() ?? []].slice(0, PULL_HAVE_MAX), chains = this.#anchorsFrom.get(domain)
+    const page = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, from.entries, { limit: PULL_PAGE_ENTRIES, anchorsAfter: from.anchors,
+      ...(from.votes !== undefined ? { votesAfter: from.votes, ...(chains !== undefined && chains.size > 0 ? { anchorsFrom: [...chains] } : {}) } : {}), ...(have.length > 0 ? { have } : {}),
+      ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+    return this.#withOwn(domain, page, have)
+  }
+
+  /** `page` with the bytes of the entries this device handed in. `asked`: the pull went to the end with these, so whatever of them didn't come lies before it. */
+  #withOwn(domain: string, page: PullAfterResponse, asked: readonly string[]): PullAfterResponse {
+    const own = this.#handedIn.get(domain)
+    if (own === undefined) return page
+    const whole = (rows: readonly StoredLogEntry[]) => rows.map(row => {
+      const entry = own.get(row.copy)
+      own.delete(row.copy)
+      return row.entry !== undefined || row.pruned !== undefined || entry === undefined ? row : { ...row, entry }
+    })
+    const filled = { ...page, entries: whole(page.entries), votes: whole(page.votes) }
+    if (!page.more) for (const copy of asked) own.delete(copy)
+    if (own.size === 0) this.#handedIn.delete(domain)
+    return filled
+  }
+
   /** Pull one domain's new entries and statements from the service, then fold. */
   async #pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number> {
     // Held for its checkpoint: the next boot reads it, from the checkpoint (`holdForCheckpoint`)
@@ -6333,10 +6374,7 @@ export class LogSession {
     let anchorsAfter = this.#anchorCursors.get(domain) ?? '', votesAfter = this.#voteCursors.get(domain) ?? ''
     let added = 0
     for (;;) {
-      const from = this.#anchorsFrom.get(domain)
-      const response = initialPage ?? await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, cursor, { limit: PULL_PAGE_ENTRIES, anchorsAfter, votesAfter,
-        ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
-        ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+      const response = initialPage ?? await this.#pull(domain, { entries: cursor, anchors: anchorsAfter, votes: votesAfter })
       initialPage = undefined
       checkPullProgress(response, cursor, anchorsAfter, votesAfter)
       if (response.anchors.length > 0) {
@@ -7002,10 +7040,8 @@ export class LogSession {
     if (this.host === null) return
     const entries = this.#serviceCursors.get(domain) ?? ''
     for (;;) {
-      const after = this.#anchorCursors.get(domain) ?? '', votesAfter = this.#voteCursors.get(domain) ?? '', from = this.#anchorsFrom.get(domain)
-      const page = await this.#withHostClock(() => this.host!.pullAfter(this.logId, domain, entries, { limit: PULL_PAGE_ENTRIES, anchorsAfter: after, votesAfter,
-        ...(from !== undefined && from.size > 0 ? { anchorsFrom: [...from] } : {}),
-        ...(domain === AUTHORITY_DOMAIN || domainLabel(this.#domainSpecs.get(domain)) === 'public' ? {} : { reader: this.#request('pull', this.logId, { domain }) }) }))
+      const after = this.#anchorCursors.get(domain) ?? '', votesAfter = this.#voteCursors.get(domain) ?? ''
+      const page = await this.#pull(domain, { entries, anchors: after, votes: votesAfter })
       if (page.anchors.length > 0) {
         await this.#prewarm(this.#anchorChecks(page.anchors), 'ingest')
         this.#keepAnchors(page.anchors)
@@ -10773,7 +10809,7 @@ export class LogSession {
   async #sendVotes(): Promise<void> {
     const { host } = this
     if (host === null || !this.#online) return
-    await this.#entries.send((domain, items) => this.#withHostClock(() => host.submitEntries(this.logId, { domain, items })))
+    await this.#entries.send((domain, items) => this.#submitEntries(domain, items))
   }
 
   /** What this device can give of the votes on `domain` dated after `fromMs`. */
@@ -11147,6 +11183,7 @@ export class LogSession {
     const session = this
     return this.#syncAccessView = {
       ingestEntries: (domain, entries, keys = []) => this.#takeEntries(domain, entries, 'service', { keys }),
+      submitEntries: (...args) => this.#submitEntries(...args),
       pullDomain: domain => this.#pullDomain(domain),
       publishAnchors: () => this.publishAnchors(),
       pullCertificates: () => this.pullCertificates(),
@@ -11279,6 +11316,7 @@ export class LogSession {
       hostNow: () => this.#hostNow(),
       holdEarlier: domain => this.holdEarlier(domain),
       checkpointBases: this.#checkpointBases,
+      submitEntries: (...args) => this.#submitEntries(...args),
       familyFacts: (...args) => this.familyFacts(...args),
       logGenesis: (...args) => this.#logGenesis(...args),
       entries: this.#entries,

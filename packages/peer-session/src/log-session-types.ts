@@ -344,8 +344,11 @@ export interface ExportedViewPage extends PublishedExportView {
 export interface ExportedViewLookupBundle extends PublishedExportView { readonly proof: ProllyProof }
 export interface ExportedViewRangeBundle extends PublishedExportView { readonly proof: ProllyRangeProof }
 
+/** What the service says of an entry it holds: enough to know it by. Whoever handed it in has the rest. */
+export type EntryReceipt = Pick<StoredLogEntry, 'id' | 'copy' | 'at'>
+
 export type SubmitEntryResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry }
+  | { readonly ok: true; readonly entry: EntryReceipt }
   | {
       readonly ok: false
       readonly code: 'EPOCH_ROTATION_REQUIRED'
@@ -475,9 +478,9 @@ export interface JointEntry extends GivenEntry {
   readonly lockboxes?: readonly GroupLockbox[]
 }
 
-/** All entries of a joint write as stored, in order; or which one was refused and why, and nothing is stored. */
+/** The receipts of all entries of a joint write, in order; or which one was refused and why, and nothing is stored. */
 export type SubmitTogetherResult =
-  | { readonly ok: true; readonly entries: readonly StoredLogEntry[] }
+  | { readonly ok: true; readonly entries: readonly EntryReceipt[] }
   | { readonly ok: false; readonly index: number; readonly refusal: Extract<SubmitEntryResult | AuthorityFactResult, { readonly ok: false }> }
 
 /** The key of an epoch a `group_epoch` assertion starts, with this member's pseudonym seed of it (`LogSession.submitAuthority`'s `epochKeys`). */
@@ -489,7 +492,7 @@ export interface StartingEpochKey {
 }
 
 export type AuthorityFactResult =
-  | { readonly ok: true; readonly entry: StoredLogEntry; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
+  | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean }
   | { readonly ok: false; readonly code: AuthorityRejection | 'INVALID_SIGNATURE' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
 

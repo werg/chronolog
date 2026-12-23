@@ -1,7 +1,7 @@
 import { said, written, badlySigned } from './entries.fixture.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
-import { decodeKernelCbor, encodeKernelCbor, type DomainProgram } from '@chronolog/kernel'
+import { type DomainProgram } from '@chronolog/kernel'
 import { bytesToHex, perfCounters, type PrincipalId, utf8 } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
@@ -32,8 +32,11 @@ import {
   connectLogService,
   createLogServiceHandler,
   encodeCompactContentQuery,
+  decodeLogValue,
   decodeLogWire,
+  encodeLogValue,
   encodeLogWire,
+  LOG_WIRE_TYPE,
   openLogServiceHost,
   publishCheckpointClaim,
   signHostRequest,
@@ -245,7 +248,7 @@ describe('hosted log service', () => {
     expect(requests.map(r => r.cache)).toEqual(['no-store', 'no-store'])
   })
 
-  it('answers content in CBOR on compact GET only, refuses POST (405) and non-CBOR Accept (406)', async () => {
+  it('answers content on compact GET only, its bytes as they are', async () => {
     const bytes = new Uint8Array(4096).fill(255)
     const hash = computeCasHash(bytes)
     const result = { nodes: [{ hash, encoded: encodeCasNode(bytes), partition: 'public' }], absent: [] }
@@ -254,28 +257,19 @@ describe('hosted log service', () => {
     const base = 'https://service.test/log'
     const url = spoken(`${base}/getContent?${encodeCompactContentQuery('log', [hash])}`)
     // POST /getContent is refused with 405
-    const postRefused = (await handler(new Request(spoken(`${base}/getContent`), { method: 'POST', headers: { accept: 'application/cbor' }, body: encodeLogWire(['log', [hash]]) })))!
+    const postRefused = (await handler(new Request(spoken(`${base}/getContent`), { method: 'POST', headers: { 'content-type': LOG_WIRE_TYPE }, body: encodeLogValue(['log', [hash]]) as BodyInit })))!
     expect(postRefused.status).toBe(405)
-    // A JSON-only GET request (no Accept, or JSON alone) is refused with 406 before any work
-    for (const init of [{}, { headers: { accept: 'application/json' } }]) {
-      const refused = (await handler(new Request(url, init)))!
-      expect(refused.status).toBe(406)
-      expect((decodeLogWire(await refused.text()) as { error: string }).error).toMatch(/^LOG_CONTENT_CBOR_REQUIRED:/u)
-    }
     expect(call).not.toHaveBeenCalled()
-    const text = encodeLogWire({ result })
     const client = connectLogService(base, { fetch: async (input, init) => {
       const request = new Request(input, init)
       expect(request.method).toBe('GET')
       expect(init?.cache).toBe('default')
-      expect(request.headers.get('accept')).toBe('application/cbor')
       const response = (await handler(request))!
-      expect(response.headers.get('content-type')).toBe('application/cbor')
-      expect(response.headers.get('vary')).toBe('Accept')
+      expect(response.headers.get('content-type')).toBe(LOG_WIRE_TYPE)
       expect(response.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
       const binary = new Uint8Array(await response.clone().arrayBuffer())
-      expect(binary.byteLength).toBeLessThan(text.length)
-      expect(decodeKernelCbor(binary)).toEqual(decodeLogWire(text))
+      expect(binary.byteLength).toBeLessThan(result.nodes[0]!.encoded.length + 250)
+      expect(decodeLogValue(binary)).toEqual({ result })
       return response
     } })
     const got = await client.getContent('log', [hash])
@@ -291,12 +285,12 @@ describe('hosted log service', () => {
       return { nodes: hashes.includes(hash) ? [node] : [], absent: hashes.filter(h => h !== hash) }
     })
     const handler = createLogServiceHandler({ call })
-    const getQuery = async (query: string) => (await handler(new Request(`https://host/log/getContent?protocol=${CHRONOLOG_PROTOCOL}&${query}`, { headers: { accept: 'application/cbor' } })))!
+    const getQuery = async (query: string) => (await handler(new Request(`https://host/log/getContent?protocol=${CHRONOLOG_PROTOCOL}&${query}`)))!
     const options = { encodings: ['deflate-raw'] }
     const ok = await getQuery(encodeCompactContentQuery('log', [hash], options))
     expect(call).toHaveBeenCalledWith('getContent', ['log', [hash], options])
     expect(ok.headers.get('cache-control')).toBe('public, max-age=31536000, immutable')
-    expect(decodeKernelCbor(new Uint8Array(await ok.arrayBuffer()))).toEqual({ result: { nodes: [node], absent: [] } })
+    expect(decodeLogValue(new Uint8Array(await ok.arrayBuffer()))).toEqual({ result: { nodes: [node], absent: [] } })
     for (const hashes of [[hash, 'f'.repeat(64)], []]) {
       const response = await getQuery(encodeCompactContentQuery('log', hashes))
       expect(response.status).toBe(200)
@@ -315,8 +309,8 @@ describe('hosted log service', () => {
     const requests: Request[] = []
     const fetch = async (url: string, init: RequestInit) => {
       requests.push(new Request(url, init))
-      return new Response(encodeKernelCbor({ result: { nodes: [], absent: [] } }) as BodyInit, {
-        headers: { 'content-type': 'application/cbor' },
+      return new Response(encodeLogValue({ result: { nodes: [], absent: [] } }) as BodyInit, {
+        headers: { 'content-type': LOG_WIRE_TYPE },
       })
     }
     const base = 'https://service.test/log'
@@ -335,7 +329,7 @@ describe('hosted log service', () => {
     expect(requests[1]!.url.length).toBeLessThan(3100)
   })
 
-  it('requires CBOR binary on putContent (rejects JSON with 415) and sends putContent/submitEntries as CBOR', async () => {
+  it('takes and sends one kind of body, and refuses another with 415', async () => {
     const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const handler = createLogServiceHandler(host)
     const base = 'https://service.test/log'
@@ -361,7 +355,7 @@ describe('hosted log service', () => {
       body: { nodes: [{ hash, encoded: encodeCasNode(data, []), partition: 'public' as const }], roots: [hash] },
     })
     expect(await client.putContent(putReq)).toEqual({ stored: 1 })
-    expect(seenTypes.putContent).toBe('application/cbor')
+    expect([...new Set(Object.values(seenTypes))]).toEqual([LOG_WIRE_TYPE])
   })
 
   it('aborts in-flight getContent HTTP requests when options.signal aborts without putting signal on the wire', async () => {

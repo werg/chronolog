@@ -43,7 +43,7 @@ import { isSequencePolicy, packCertificate, sequenceBatchDigest, sequenceMembers
 import { NOTICE_RESULT_BYTES, NOTICE_RESULT_COUNT, packResults, packResultsFromNodes, type ResultNode } from './log-result-nodes.js'
 import { encodeLogWire } from './log-wire.js'
 import { NegentropyIndex } from './negentropy-index.js'
-import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
+import type { AuthorityChange, GivenEntry, JointEntry, SubmitTogetherResult, DomainRecord, DomainLogGenesis, EntryReceipt, StoredLogEntry, LogCheckpoint, PublishedCheckpoint, PullAfterResponse, BootRequest, BootCheckpoint, BootResponse, PublishedExportView, ExportedViewPage, ExportedViewLookupBundle, ExportedViewRangeBundle, SubmitEntryResult, RestoreStep, RestoreProgress, RestorePage, TransferredCasNode, PutContentRequest, PendingEntry, RelayedSignal, LogServiceInfo, OpenLogParams, AuthorityFactResult, CertificatePage } from './log-session-types.js'
 import {
   type LogPrincipalIdentity,
   createLogIdentity,
@@ -51,7 +51,7 @@ import {
   pseudonymHash,
 } from './log-session-identity.js'
 import { assertCreatorKey, assertForkBaseBeforeGenesis, familyAdmission, type FamilyRefusal, computeGenesisLogId, authorityGenesisOf, logRecordsOf, genesisRecordOf, finalityOf, genesisRegistersOf } from './log-session-genesis.js'
-import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage } from './log-session-wire-limits.js'
+import { MAX_LOCKBOX_PRESENCE, MAX_EXPORTED_VIEW_READ, EXPORTED_VIEW_PAGE_BYTES, RESTORE_PAGE_ENTRIES, DEFAULT_INGRESS_WINDOW_MS, REQUEST_FRESHNESS_MS, PULL_HAVE_MAX, PULL_PAGE_ENTRIES, BOOT_DELTA_ENTRIES, SUBMIT_BATCH_ENTRIES, LOG_BATCH_BYTES, acceptsDeflate, LOG_SERVICE_CONTENT_BATCH_BYTES, LOG_SERVICE_CONTENT_BATCH_PLAIN_BYTES, LOG_CHANGED_SIGNAL, LOG_SERVICE_CONTENT_CLOSURE_NODES, LOG_SERVICE_CONTENT_READ_AHEAD, LOG_SERVICE_CONTENT_READ_AHEAD_MAX, LOG_SERVICE_HOLDS_CONTENT_HASHES, NOTICE_MAX_ENTRIES, PUT_CERTIFICATES_BATCH, noticeTag, noticeForGuest, type LogChangeNotice, errorMessage } from './log-session-wire-limits.js'
 import { CHRONOLOG_PROTOCOL, isCircle } from '@chronolog/protocol'
 import { LogStoreKeys, type StoredGenesis, ofThisBuild, encodeRecord, decodeRecord, type StoredAuthority, type StoredLogMeta, ContentState, contentNamer, type ContentMark } from './log-session-storage.js'
 import {
@@ -228,6 +228,17 @@ const CONTENT_DROP_PARALLEL = 32
 const SEQ_CURSOR = /^s(\d{15})$/u
 const TIME_CURSOR = /^t(\d{15})\.(\d{15}-(?:[0-9a-f]{64}|~))$/u
 const ANCHOR_CURSOR = /^\d{15}$/u
+const receiptOf = ({ id, copy, at }: StoredLogEntry): EntryReceipt => ({ id, copy, at })
+const withoutBytes = ({ entry: _, ...row }: StoredLogEntry): StoredLogEntry => row
+
+/** The copies a pull says its asker has (`pullAfter`'s `have`). */
+function haveOf(have: unknown): ReadonlySet<string> {
+  if (have === undefined) return NONE_HELD
+  if (!Array.isArray(have) || have.length > PULL_HAVE_MAX || !have.every(copy => typeof copy === 'string' && /^[0-9a-f]{64}$/u.test(copy))) throw new Error('PULL_HAVE_INVALID')
+  return new Set(have as string[])
+}
+const NONE_HELD: ReadonlySet<string> = new Set()
+
 /** Most signers one pull names where it starts their chains (`pullAfter`'s `anchorsFrom`). */
 const MAX_ANCHORS_FROM = 256
 
@@ -1252,7 +1263,7 @@ export class LogService {
     if (!result.ok || typeof cursor?.entries !== 'string' || typeof cursor.anchors !== 'string' || typeof cursor.votes !== 'string') return result
     // Pull through the ordinary reader after the write commits. The pull is an optional shortcut:
     // a failure reading the page cannot undo the write or hide its accepted receipt.
-    const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { anchorsAfter: cursor.anchors, votesAfter: cursor.votes }).catch(() => undefined)
+    const authorityPage = await this.pullAfter(logId, AUTHORITY_DOMAIN, cursor.entries, { anchorsAfter: cursor.anchors, votesAfter: cursor.votes, have: [result.entry.copy] }).catch(() => undefined)
     return authorityPage === undefined ? result : { ...result, authorityPage }
   }
 
@@ -1834,7 +1845,7 @@ export class LogService {
       await this.#forgetHidden(log, domain, before)
     }
     this.#authorityChanges.push([logId, { before, after: log.authority, factId, authorTimeMs: authorTime }])
-    return { ok: true, entry: row, factId }
+    return { ok: true, entry: receiptOf(row), factId }
   }
 
   /**
@@ -1885,7 +1896,7 @@ export class LogService {
       readonly lockboxes?: readonly GroupLockbox[]
     },
   ): Promise<
-    | { readonly ok: true; readonly entry: StoredLogEntry; readonly lockboxes: readonly GroupLockbox[] }
+    | { readonly ok: true; readonly entry: EntryReceipt; readonly lockboxes: readonly GroupLockbox[] }
     | { readonly ok: false; readonly reason: string }
   > {
     return this.#run(async () => {
@@ -2081,11 +2092,11 @@ export class LogService {
       })
   }
 
-  async #submitTogether(logId: string, { entries = [], content }: Pick<OpenLogParams, 'entries' | 'content'>): Promise<StoredLogEntry[]> {
+  async #submitTogether(logId: string, { entries = [], content }: Pick<OpenLogParams, 'entries' | 'content'>): Promise<EntryReceipt[]> {
     if (entries.length > SUBMIT_BATCH_ENTRIES) throw new Error(`SUBMIT_BATCH_TOO_LARGE: at most ${SUBMIT_BATCH_ENTRIES} entries`)
     if (content !== undefined && content.logId !== logId) throw new Error('CONTENT_UNAUTHORIZED:REQUEST_LOG_MISMATCH')
     const plainNodes = content === undefined ? undefined : (await this.#ingestContent(content)).plainNodes
-    const stored: StoredLogEntry[] = []
+    const stored: EntryReceipt[] = []
     for (const [index, { domain, lockboxes, ...item }] of entries.entries()) {
       const refuse = (refusal: JointRefusal['refusal']): never => { throw new JointRefusal(index, refusal) }
       let result: SubmitEntryResult | AuthorityFactResult
@@ -2093,7 +2104,7 @@ export class LogService {
         const log = await this.#getLog(logId), read = this.#readGiven(log, genesisRecordOf(log.genesis, domain)!, item)
         if ('ok' in read) return refuse(read)
         const held = await this.#storedCopy(logId, domain, read.row.copy)
-        result = held !== null ? { ok: true, entry: held } : await this.#submitAuthorityEntry(logId, item, lockboxes === undefined ? undefined : { lockboxes })
+        result = held !== null ? { ok: true, entry: receiptOf(held) } : await this.#submitAuthorityEntry(logId, item, lockboxes === undefined ? undefined : { lockboxes })
       } else {
         if (lockboxes !== undefined) return refuse({ ok: false, code: 'LOCKBOX_REJECTED', reason: 'Lockboxes go with the entry of the authority that starts or lists their epoch' })
         result = (await this.#submitEntries(logId, domain, [item], plainNodes))[0]!
@@ -2173,7 +2184,7 @@ export class LogService {
     const skew = this.#maxFutureSkewMs(log.genesis, on ?? domain)
     const entries: StoredLogEntry[] = []
     for (const entry of pending) entries.push(await this.#storeEntry(logId, entry, skew))
-    return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: entries[a.pendingIndex]! } : a)
+    return admitted.map(a => 'pendingIndex' in a ? { ok: true, entry: receiptOf(entries[a.pendingIndex]!) } : a)
   }
 
   /** What somebody gave, read and found to belong in `spec`'s domain; nothing of it is checked yet but its form. `holds`: whether its signatures do. */
@@ -2361,7 +2372,7 @@ export class LogService {
     const inBatch = batch.get(row.copy)
     if (inBatch !== undefined) return inBatch
     const held = await this.#storedCopy(logId, domain, row.copy)
-    if (held !== null) return { ok: true, entry: held }
+    if (held !== null) return { ok: true, entry: receiptOf(held) }
 
     if (!read.holds()) return refuse('INVALID_SIGNATURE', SIGNATURE_WRONG)
     const by = bytesToHex(outer.entry.head.by) as PrincipalId, hidden = outer.entry.head.at === null, shown = hidden ? null : row.at
@@ -2535,6 +2546,7 @@ export class LogService {
       readonly anchorsAfter?: string
       readonly anchorsFrom?: readonly (readonly [string, number])[]
       readonly votesAfter?: string
+      readonly have?: readonly string[]
       readonly limit?: number
     } | undefined,
     committedOnly: boolean,
@@ -2547,8 +2559,10 @@ export class LogService {
       this.#anchorPage(logId, domain, options?.anchorsAfter ?? '', limit, from),
       this.#votePage(log, domain, options?.votesAfter, limit, committedOnly),
     )
-    const keys = await this.#signerKeys(logId, [...page.entries, ...votes.entries])
-    return { entries: page.entries, anchors: anchors.anchors, votes: votes.entries, keys, more: page.more || anchors.more || votes.more, next: page.next, nextAnchors: anchors.next, nextVotes: votes.next }
+    const have = haveOf(options?.have), rest = (rows: readonly StoredLogEntry[]) => have.size === 0 ? rows : rows.map(row => have.has(row.copy) ? withoutBytes(row) : row)
+    const entries = rest(page.entries), votesLeft = rest(votes.entries)
+    const keys = await this.#signerKeys(logId, [...entries, ...votesLeft])
+    return { entries, anchors: anchors.anchors, votes: votesLeft, keys, more: page.more || anchors.more || votes.more, next: page.next, nextAnchors: anchors.next, nextVotes: votes.next }
   }
 
   /** The votes on `domain` after a cursor of their own. Nothing is read where nobody was asked for them, or nobody ever votes. */
@@ -2574,6 +2588,8 @@ export class LogService {
       readonly anchorsFrom?: readonly (readonly [string, number])[]
       /** The cursor of the votes on the domain (`nextVotes` of the last page), '' from the first; absent: none are given. */
       readonly votesAfter?: string
+      /** Copies the asker handed in itself, at most `PULL_HAVE_MAX`: of these the page has the row, without `entry`. */
+      readonly have?: readonly string[]
       readonly limit?: number
     },
   ): Promise<PullAfterResponse> {

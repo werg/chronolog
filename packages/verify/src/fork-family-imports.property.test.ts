@@ -73,7 +73,7 @@ describe('fork-family command imports (Layer 3)', () => {
           if (!res!.ok) continue
           // Byte for byte what its author signed
           expect(res!.entry.id).toBe(factId)
-          expect(res!.entry.entry).toEqual(fact.entry)
+          expect((await host.pullAfter(log.logId, 'app', '')).entries.find(e => e.id === factId)!.entry).toEqual(fact.entry)
           if (again) {
             const [second] = await host.submitEntries(log.logId, { domain: 'app', items: [fact] })
             // A retry returns the original receipt, not a fresh timestamp.

@@ -16,6 +16,7 @@ import type { ExportedViewBody, LogServiceApi } from './log-service-runtime.js'
 import type { LogSession } from './log-session.js'
 
 export interface LogSessionForeignAccess {
+  submitEntries(domain: string, items: readonly GivenEntry[]): Promise<readonly SubmitEntryResult[]>
   request<B>(action: HostRequestAction, logId: string, body: B): SignedHostRequest<B>
   readonly host: LogSession['host']
   readonly authority: LogSession['authority']
@@ -330,7 +331,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
     else results[at] = { factId, ok: true, known: false, ...(importId !== undefined ? { importId } : {}) }
   }
   if (own.length > 0) {
-    const settled = await session.host.submitEntries(session.logId, { domain, items: own.map(o => o.given) })
+    const settled = await session.submitEntries(domain, own.map(o => o.given))
     settled.forEach((res, i) => settle(own[i]!.index, res))
   }
   if (foreign.length > 0) {
@@ -351,7 +352,7 @@ export async function importFamilyFacts(session: LogSessionForeignAccess,
         to++
       }
       const chunk = imports.slice(from, to)
-      const settled = await session.host.submitEntries(session.logId, { domain, items: chunk.map(({ entry, keys }) => ({ entry, keys })) })
+      const settled = await session.submitEntries(domain, chunk.map(({ entry, keys }) => ({ entry, keys })))
       settled.forEach((res, i) => settle(batch[from + i]!.index, res, chunk[i]!.id))
       from = to
     }

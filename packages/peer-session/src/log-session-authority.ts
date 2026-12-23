@@ -329,7 +329,7 @@ export async function selfAdmit(session: LogSessionAuthorityAccess, params: (
   if (!res.ok) {
     return { ok: false, unwrappedLockboxCount: 0, reason: res.reason }
   }
-    await session.ingestEntries(AUTHORITY_DOMAIN, [res.entry]); await session.pullAuthority()
+    await session.ingestEntries(AUTHORITY_DOMAIN, [{ ...res.entry, domain: AUTHORITY_DOMAIN, label: 'public', entry }]); await session.pullAuthority()
     let unwrappedLockboxCount = 0
     for (const lb of res.lockboxes) { await session.openLockbox(lb, lb.group, lb.epoch); unwrappedLockboxCount++ }
     return { ok: true, unwrappedLockboxCount }
