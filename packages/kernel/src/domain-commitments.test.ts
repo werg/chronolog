@@ -3,6 +3,7 @@ import { bytesToHex, principalIdHexSync, principalIdSync } from '@chronolog/cano
 import { entryBy } from './entry.fixture.js'
 import type { LogEntry } from './log-entry.js'
 import {
+  authorHeadKey,
   DomainFoldEngine,
   type AuthorityOracle,
   type DomainProgram,

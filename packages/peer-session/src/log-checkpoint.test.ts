@@ -635,10 +635,10 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     const base = reader.session.checkpointBaseOf('app')!
     expect(base.throughMs).toBe(latest.throughMs)
     // The service's chain, signed through the history, and where the checkpoint has it start
-    const all = await chain(), before = new Set(latest.before.map(([, copy]) => copy)), needed = (votes: readonly StoredLogEntry[]) => votes.filter(v => v.authorTime > base.throughMs || before.has(v.factId))
+    const all = await chain(), before = new Set(latest.before.map(([, copy]) => copy)), needed = (votes: readonly StoredLogEntry[]) => votes.filter(v => v.at > base.throughMs || before.has(v.copy))
     // The service's, and the owner's, who signs the roots
     expect(before.size).toBe(2)
-    expect(all.filter(v => v.authorTime <= base.throughMs).length).toBeGreaterThanOrEqual(5)
+    expect(all.filter(v => v.at <= base.throughMs).length).toBeGreaterThanOrEqual(5)
     // None of the votes before that one came
     expect(handed.length).toBeGreaterThan(0)
     expect(needed(handed)).toEqual(handed)
@@ -738,7 +738,7 @@ describe('checkpoints: a reader starts from the newest signed checkpoint, not fr
     // The authority domain, where nothing was written, was closed at most once per interval
     const quiet = (await host.pullAfter(genesis.logId, AUTHORITY_DOMAIN, '', { votesAfter: '', limit: 1000 })).votes.filter(v => bytesToHex(decodeAnyEntry(v.entry!).head.by) === notary.id)
     expect(quiet.length).toBeGreaterThan(0)
-    expect(quiet.every((v, i) => i === 0 || v.authorTime - quiet[i - 1]!.authorTime >= intervalMs)).toBe(true)
+    expect(quiet.every((v, i) => i === 0 || v.at - quiet[i - 1]!.at >= intervalMs)).toBe(true)
   }, 300_000)
 
   it('a new reader decides as one that replays while the authority\'s checkpoint is renewed after a permission change', async context => {

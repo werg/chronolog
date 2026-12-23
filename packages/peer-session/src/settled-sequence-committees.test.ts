@@ -97,7 +97,7 @@ class Mesh {
     const la = new PeerFactLink({ session: a, lane: left, peerMayRead: reads(b), selfReads: reads(a), initiator: first, signal: stop.signal, peer: b.identity.id })
     const lb = new PeerFactLink({ session: b, lane: right, peerMayRead: reads(a), selfReads: reads(b), initiator: !first, signal: stop.signal, peer: a.identity.id })
     for (const [s, link] of [[a, la], [b, lb]] as const) {
-      const off = s.onPeerFacts(({ domain, factIds, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, factIds) })
+      const off = s.onPeerFacts(({ domain, copies, from }) => { const on = votedOn(domain); if (on !== null && from !== link) link.pushVotes(on, copies) })
       // Certificates, too
       const quiet = s.onEvidence((domains, from) => { if (from !== link) for (const d of domains) link.pushEvidence(d) })
       stop.signal.addEventListener('abort', () => { off(); quiet() })
@@ -463,7 +463,7 @@ describe('one journal for all that a key signs in a log', () => {
     for (const m of mesh.members.splice(6)) await m.close()
     mesh.cut(last)
     const again = await open(genesis, ids[3]!, clock, disk, null)
-    await again.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(again, AUTHORITY_DOMAIN, facts)
     for (const s of sessions.slice(0, 3)) mesh.link(s, again)
     await mesh.exchange()
     for (const d of ['a', 'b']) await mesh.seat(again, d)
@@ -489,7 +489,7 @@ describe('one journal for all that a key signs in a log', () => {
     await mesh.members.pop()!.close()
     mesh.cut(sessions[3]!)
     const lost = await open(genesis, ids[3]!, clock, new MemoryBytesStore(), 'lost')
-    await lost.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(lost, AUTHORITY_DOMAIN, facts)
     for (const s of others) { mesh.link(s, lost); await mesh.seat(s, 'b') }
     await mesh.exchange()
     const mine = [await mesh.seat(lost, 'a'), await mesh.seat(lost, 'b')]

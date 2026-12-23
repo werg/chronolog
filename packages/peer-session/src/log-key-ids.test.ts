@@ -1,7 +1,6 @@
 import { MemoryBytesStore } from '@chronolog/records'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes, principalOf, type KeyHex } from '@chronolog/canonical'
-import { LinkKeyIds, PeerFactProtocolError, type PeerFactMessage } from './log-peer-facts.js'
+import { bytesToHex, hexToBytes, type KeyHex } from '@chronolog/canonical'
 import { LogService, createLog, createLogIdentity } from './log-session.js'
 import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, LogSignalAuthorUnknownError, decodeLogSignalFrame, signLogSignalFrame, type LogSignalFrameFields } from './log-signal-frame.js'
 import { LogSignals, type LogSignalsHost } from './log-signals.js'
@@ -113,25 +112,5 @@ describe('signal frames by key id', () => {
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 1, 'hi', logId)).bytes)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
     // By its whole key the stranger is known, and refused for what it is: not a reader
     await expect(service.relaySignalFrame(logId, signLogSignalFrame(stranger.signingSeed, fields(stranger, 2, 'hi', logId), stranger.publicKeyHex).bytes)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-  })
-})
-
-describe('key ids on a link', () => {
-  const key = () => createLogIdentity().publicKeyHex
-  const anchors = (signers: readonly string[]): PeerFactMessage => ({ t: 'anchors', d: 'feed', statements: signers.map((signer, seq) => ({ signer, seq }) as never) })
-  const signersOf = (m: PeerFactMessage) => (m.t === 'anchors' ? m.statements.map(a => a.signer) : [])
-
-  it('an id the link never carried is a violation, and a message that was never sent carried nothing', () => {
-    const self = key(), peer = key(), third = key()
-    const rx = new LinkKeyIds({ own: peer, peer: principalOf(self) })
-    const unknown = anchors([principalOf(third)])
-    expect(() => rx.expand(unknown)).toThrow(PeerFactProtocolError)
-    expect(() => rx.expand(unknown)).toThrow('PEER_FACT_KEY_UNKNOWN')
-    // Compressed but not committed (it failed to encode): the key still goes whole next time
-    const tx = new LinkKeyIds({ own: self, peer: principalOf(peer) })
-    tx.compress(anchors([third]))
-    const next = tx.compress(anchors([third]))
-    expect(next.carried).toEqual([principalOf(third)])
-    expect(signersOf(rx.expand(next.message))).toEqual([third])
   })
 })

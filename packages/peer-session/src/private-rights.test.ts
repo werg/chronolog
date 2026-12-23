@@ -1,15 +1,16 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { authorId, bytesToHex, hexToBytes, NO_STEP, principalOf, utf8 } from '@chronolog/canonical'
-import { signFact, voteParts } from '@chronolog/kernel'
+import { authorId, bytesToHex, hexToBytes, KEY_SCHEME, NO_STEP, principalOf, utf8 } from '@chronolog/canonical'
+import { decodeEntry, voteParts } from '@chronolog/kernel'
 import { computeCasHash, encodeCasNode, MemoryBytesStore } from '@chronolog/records'
 import { ANYONE, SIGNED_IN } from '@chronolog/authority'
 import { deviceSubjectOf } from './datalog-authority.js'
+import { written } from './entries.fixture.js'
 import { votesDomain } from './entry-log.js'
 import { signVote } from './own-votes.js'
 import { connectLogPeer } from './log-rtc.js'
 import { signLogSignalFrame } from './log-signal-frame.js'
 import {
-  createAuthorityFact, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession, LogEntrance,
+  createAuthorityEntry, createLog, createLogIdentity, deriveLogPrincipal, generateEpochKey, groupEpoch, LOG_SERVICE_METHODS, LogApplicationSession, LogEntrance,
   LogService, publishExportedView, recoveryMatchCode, sealGroupLockbox, seatSecretsIn, signHostRequest,
   type AuthorityAssertion, type HostRequestAction, type LogEntered, type LogJoin, type LogPrincipalIdentity, type LogServiceApi, type LogServiceMethod, type SignedHostRequest,
 } from './index.js'
@@ -41,8 +42,8 @@ async function page(options: { readonly grants?: readonly { readonly subject: st
       return async (...args: Parameters<LogService['selfAdmit']>) => {
         const answer = await target.selfAdmit(...args)
         if (!answer.ok || answer.genesis === null) return answer
-        const who = args[1].joinFact.author, wrap = (await target.authorityRegisters(logId)).wrapKeys.get(principalOf(bytesToHex(who)))!
-        return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId, group: GROUP, epoch: 1, epochKey: key, recipientHex: principalOf(bytesToHex(who)), recipientWrapPublicKey: hexToBytes(wrap) })] }
+        const who = principalOf(bytesToHex(decodeEntry(args[1].join.entry).head.by)), wrap = (await target.authorityRegisters(logId)).wrapKeys.get(who)!
+        return { ...answer, lockboxes: [...answer.lockboxes, await sealGroupLockbox({ logId, group: GROUP, epoch: 1, epochKey: key, recipientHex: who, recipientWrapPublicKey: hexToBytes(wrap) })] }
       }
     },
   })
@@ -87,8 +88,8 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
   const { logId } = p, at = Date.now()
   const req = <B>(action: HostRequestAction, body: B) => signHostRequest({ to: p.service.address, action, logId, body, issuedAtMs: at, signer: who })
   const reader = () => ({ reader: req('read', null) })
-  const authority = (assertions: readonly AuthorityAssertion[]) => createAuthorityFact({ logId, author: who, authorTimeMs: at, assertions })
-  const note = signFact({ v: 1, author: who.publicKey, authorTime: at, target: { kind: 'log', logId }, label: GROUP, parts: [{ kind: 'command', topic: 'salaries', command: 'add', input: 1 }] } as never, who.signingSeed)
+  const authority = (assertions: readonly AuthorityAssertion[]) => createAuthorityEntry({ logId, author: who, authorTimeMs: at, assertions })
+  const note = written(who, { logId, domain, at, commands: [{ topic: 'salaries', command: 'add', input: 1 }] })
   const node = { hash: computeCasHash(utf8('mine')), encoded: encodeCasNode(utf8('mine')), partition: 'public' as const }
   const view = { domain, viewName: 'v', entries: [] }
   return {
@@ -96,22 +97,22 @@ function callsOf(p: Pick<Page, 'logId' | 'service'>, who: LogPrincipalIdentity, 
     // Its own log, under the one name it knows
     openLog: host => host.openLog({ genesis: { v: 2, logId } } as never),
     boot: host => host.boot({ logId, reader: req('read', null) }),
-    submitAuthorityFact: host => host.submitAuthorityFact(logId, authority([{ relation: 'grant', subject: deviceSubjectOf(who.id), role: 'owner', target: 'page' }])),
-    selfAdmit: host => host.selfAdmit(logId, { joinFact: authority([{ relation: 'open_join' }]) }),
+    submitAuthorityEntry: host => host.submitAuthorityEntry(logId, authority([{ relation: 'grant', subject: deviceSubjectOf(who.id), role: 'owner', target: 'page' }])),
+    selfAdmit: host => host.selfAdmit(logId, { join: authority([{ relation: 'open_join' }]) }),
     storeLockboxes: host => host.storeLockboxes(logId, req('store_lockboxes', { lockboxes: [] })),
     fetchLockbox: host => host.fetchLockbox(logId, req('fetch_lockbox', { group: GROUP, epoch: 1, recipientHex: about })),
     listLockboxes: host => host.listLockboxes(logId, req('list_lockboxes', { recipientHex: about })),
     lockboxPresence: host => host.lockboxPresence(logId, req('lockbox_presence', { epochs: [{ group: GROUP, epoch: 1, recipients: [] }] })),
     standing: host => host.standing(logId, req('standing', {})),
-    submitEntry: host => host.submitEntry(logId, { domain, publicFact: note }),
+    submitEntry: host => host.submitEntry(logId, { domain, ...note }),
     getLatestCheckpoint: host => host.getLatestCheckpoint(logId, domain, reader()),
     publishCheckpoint: host => host.publishCheckpoint(logId, req('publish_checkpoint', { domain, throughMs: at, before: [], votes: [], state: null })),
     pullAfter: host => host.pullAfter(logId, domain, '', reader()),
     keys: host => host.keys(logId, [about], reader()),
     certificatesAfter: host => host.certificatesAfter(logId, domain, 0, reader()),
     putCertificates: host => host.putCertificates(logId, domain, [{} as never]),
-    submitEntries: host => host.submitEntries(logId, { domain, items: [{ publicFact: note }] }),
-    submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', publicFact: authority([{ relation: 'admission_mode', mode: 'attested' }]) }, { domain, publicFact: note }] }),
+    submitEntries: host => host.submitEntries(logId, { domain, items: [note] }),
+    submitTogether: host => host.submitTogether(logId, { entries: [{ domain: 'authority', ...authority([{ relation: 'admission_mode', mode: 'attested' }]) }, { domain, ...note }] }),
     reconcileUnsequenced: host => host.reconcileUnsequenced(logId, domain, { v: 1, ranges: [] }, reader()),
     entriesNamed: host => host.entriesNamed(logId, domain, ['a'.repeat(64)], reader()),
     publishExportedView: host => host.publishExportedView(logId, req('publish_export', { ...view, cut: {} as never })),
@@ -187,7 +188,7 @@ describe('a page nobody but its members reads tells a stranger nothing of its ri
       const [vote, nowhere] = await Promise.all([DOMAIN, 'nothing'].map(async on => {
         const domain = votesDomain(on), head = { log: hexToBytes(p.logId), domain, by: authorId('ml-dsa-65', who.publicKey), at: Date.now() }
         const { entry } = await signVote(who, head, [['after', null], ...voteParts({ under: NO_STEP, root: null })])
-        return answerOf(() => p.host.submitEntry(p.logId, { domain, entry, key: who.publicKey }))
+        return answerOf(() => p.host.submitEntry(p.logId, { domain, entry, keys: [[KEY_SCHEME, who.publicKey]] }))
       }))
       expect(nowhere, `${as}: a vote`).toBe(vote)
       // Unsigned

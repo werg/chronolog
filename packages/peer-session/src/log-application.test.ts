@@ -2517,7 +2517,7 @@ describe('unsent writes of a closed tab', () => {
       if (key !== 'submitEntries') return typeof value === 'function' ? value.bind(target) as unknown : value
       return async (...args: Parameters<LogService['submitEntries']>) => {
         const results = await target.submitEntries(...args)
-        for (const r of results) if (r.ok) sent.push(r.entry.factId)
+        for (const r of results) if (r.ok) sent.push(r.entry.id)
         if (lost) throw new Error('the answer was lost')
         return results
       }

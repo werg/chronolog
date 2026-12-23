@@ -918,9 +918,9 @@ describe('finality with an untrusted service', () => {
           return async (...args: Parameters<LogServiceApi['pullAfter']>) => {
             const res = await target.pullAfter(...args)
             pass++
-            const forged = await signedVote(stranger, { logId: genesis.logId, domain: args[1], at: clock.t, list: res.entries.filter(e => e.authorTime <= clock.t).map(e => [e.id, e.at] as const), closed: clock.t - SLACK })
-            const row = { domain: votesDomain(args[1]), label: 'public' as const, factId: forged.id, authorTime: clock.t, entry: forged.entry }
-            return { ...res, entries: [...res.entries].reverse(), votes: [...(pass === 1 ? res.votes.filter((_, i) => i % 2 === 1) : res.votes), row] }
+            const forged = await signedVote(stranger, { logId: genesis.logId, domain: args[1], at: clock.t, list: res.entries.filter(e => e.at <= clock.t).map(e => [e.id, e.at] as const), closed: clock.t - SLACK })
+            const row = { domain: votesDomain(args[1]), label: 'public' as const, id: forged.id, copy: forged.id, at: clock.t, entry: forged.entry }
+            return { ...res, entries: [...res.entries].reverse(), votes: [...(pass === 1 ? res.votes.filter((_, i) => i % 2 === 1) : res.votes), row], keys: [...res.keys, ...forged.keys] }
           }
         }
         return Reflect.get(target, prop, receiver) as unknown
@@ -1099,7 +1099,7 @@ describe('finality a service votes for', () => {
     await session.syncWithHost()
     expect(finalTexts(session)).toHaveLength(12)
     for (const domain of ['authority', 'notes']) {
-      const at = (await service.pullAfter(genesis.logId, domain, '', { votesAfter: '' })).votes.map(v => v.authorTime)
+      const at = (await service.pullAfter(genesis.logId, domain, '', { votesAfter: '' })).votes.map(v => v.at)
       expect(at.every((t, i) => i === 0 || t - at[i - 1]! >= intervalMs), `${domain} ${at.join()}`).toBe(true)
       // The last closes over the last write, and none follows it
       expect(at.at(-1)! - (10_000 + 12 * 1_250)).toBeLessThanOrEqual(slackMs + intervalMs)

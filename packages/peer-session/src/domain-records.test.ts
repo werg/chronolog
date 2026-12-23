@@ -1,3 +1,4 @@
+import { written } from './entries.fixture.js'
 import { describe, expect, it } from 'vitest'
 import { bytesToHex, NO_STEP, utf8 } from '@chronolog/canonical'
 import { STANDARD_AUTHORITY_RULES } from '@chronolog/datalog'

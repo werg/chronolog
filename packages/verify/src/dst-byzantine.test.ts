@@ -87,7 +87,7 @@ describe('multi-replica DST over page logs', () => {
       expect(held.entries.length).toBeGreaterThan(0)
       const blindHeld = (await cluster.factsOf('blind')).find(d => d.domain === 'app')
       expect(blindHeld?.entries.length ?? 0).toBe(0)
-      const rights = (id: string) => cluster.peers.get(id)!.session.authority?.facts().size ?? 0
+      const rights = (id: string) => cluster.peers.get(id)!.session.authority?.entries().size ?? 0
       expect([rights('blind'), rights('admin')]).toEqual([0, 3])
 
     },

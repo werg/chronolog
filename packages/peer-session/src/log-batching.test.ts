@@ -1,6 +1,7 @@
 import { checkedEntry } from './log-entries.js'
 import { decodeAnyEntry } from '@chronolog/kernel'
 import { written, held } from './entries.fixture.js'
+import { keysById } from './entry-log.js'
 import { perfCounters } from '@chronolog/canonical'
 import { MemoryBytesStore } from '@chronolog/records'
 import { type DomainProgram } from '@chronolog/kernel'

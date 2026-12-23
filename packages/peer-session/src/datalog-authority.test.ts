@@ -446,8 +446,8 @@ describe('authority as signed facts', () => {
   it('creates a page closed to anonymous joins unless its genesis grants @anyone', async () => {
     const service = new LogService(), visitor = createLogIdentity()
     const { logId } = await createLog(service, { creator: createLogIdentity(), creatorAccountId: 'acct:owner' })
-    const join = createAuthorityFact({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join' }] })
-    expect(await service.submitAuthorityFact(logId, join)).toMatchObject({ ok: false })
+    const join = createAuthorityEntry({ logId, author: visitor, authorTimeMs: Date.now(), assertions: [{ relation: 'open_join' }] })
+    expect(await service.submitAuthorityEntry(logId, join)).toMatchObject({ ok: false })
   })
 
   it('takes open joins only on a page that grants @anyone, and an open join holds what @anyone holds', () => {
@@ -1399,10 +1399,8 @@ describe('quorum governance', () => {
     })
 
     it('is signed in one form, its words in order', () => {
-      const fact = createAuthorityFact({ logId: LOG, author: createLogIdentity(), authorTimeMs: 1, assertions: [{ relation: 'quorum', quorum: { ...UNLISTED, gated: ['org:*', '@signed-in', '@invite', '@anyone', '@invite'] } }] })
-      expect(fact.parts).toEqual([{ kind: 'assertion', relation: 'quorum', tuple: [
-        { quorum: { gated: ['@anyone', '@invite', '@signed-in', 'org:*'], threshold: 2, approvers: 'holders:admit' } },
-      ] }])
+      const { said } = createAuthorityEntry({ logId: LOG, author: createLogIdentity(), authorTimeMs: 1, assertions: [{ relation: 'quorum', quorum: { ...UNLISTED, gated: ['org:*', '@signed-in', '@invite', '@anyone', '@invite'] } }] })
+      expect(said.says).toEqual([{ relation: 'quorum', value: { quorum: { gated: ['@anyone', '@invite', '@signed-in', 'org:*'], threshold: 2, approvers: 'holders:admit' } } }])
     })
 
     it('names one organization without the others, and only the quorum changes itself', () => {

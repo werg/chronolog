@@ -182,7 +182,7 @@ describe('restoring a log onto its service', () => {
     expect(res.restored).toBe(true)
     expect(res.entries).toBe([...before.values()].reduce((n, d) => n + d.entries.length, 0))
     // The same entries and votes in every domain, also those sealed for the epoch that is over
-    const after = await historyOf(restored, genesis), ids = (votes: readonly StoredLogEntry[]) => new Set(votes.map(v => v.factId))
+    const after = await historyOf(restored, genesis), ids = (votes: readonly StoredLogEntry[]) => new Set(votes.map(v => v.copy))
     for (const [domain, h] of before) {
       expect(after.get(domain)!.entries.map(wire)).toEqual(h.entries.map(wire))
       expect([...ids(h.votes)].filter(id => !ids(after.get(domain)!.votes).has(id))).toEqual([])
@@ -457,7 +457,7 @@ describe('restoring a log onto its service', () => {
       await service.beginRestore({ genesis, request: restoreRequest(logId(), 'begin') })
       if (stageAuthority) {
         const auth = before.get('authority')!
-        await service.restoreRecords(logId(), { domain: 'authority', entries: auth.entries }, restoreRequest(logId(), 'records'))
+        await service.restoreRecords(logId(), { domain: 'authority', entries: auth.entries, keys: auth.keys }, restoreRequest(logId(), 'records'))
       }
       return service
     }

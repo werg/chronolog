@@ -23,7 +23,7 @@ import { createWorkerReducerHost, type ReducerSandbox, type ReducerWorkerEndpoin
 import type { DeriveScheduling } from '@chronolog/materializer'
 import {
   ComputeSkippedError, decodeEntry, encodeEntry, entryId, entryRoot, JetRegistry, kernelComputeTasks, PREWARM_MIN_CHECKS, prewarmSignatures, runComputeTask, sameComputeValue, sealChecks, SIGNATURE_RECEIPTS_TASK,
-  type ChronologJet, type ComputePriority, type DomainFoldContext, type DomainProgram, type Entry, type SignatureCheck, type WireJetReport,
+  type ChronologJet, type ComputePriority, type DomainFoldContext, type DomainProgram, type SignatureCheck, type WireJetReport,
 } from '@chronolog/kernel'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -581,7 +581,7 @@ describe('one pool: compute tasks on worker threads', () => {
   }
 
   it('gives the same receipts in process, on one worker and on two, none for a forgery, without loading QuickJS or SQLite', async () => {
-    const checks: SignatureCheck[] = [...notes, badlySigned(notes[0]!)].flatMap(({ entry, keys }) => { const e = decodeAnyEntry(entry) as Entry, id = entryId(e.head, entryRoot(e.seed, e.parts)); return sealChecks(e.seal, { id, copy: id }, keys[0]![1])! })
+    const checks: SignatureCheck[] = [...notes, badlySigned(notes[0]!)].flatMap(({ entry, keys }) => { const e = decodeEntry(entry), id = entryId(e.head, entryRoot(e.seed, e.parts)); return sealChecks(e.seal, { id, copy: id }, keys[0]![1])! })
     const inProcess = createWorkerReducerHost()
     hosts.push(inProcess)
     resetPerfCounters()
@@ -611,7 +611,7 @@ describe('one pool: compute tasks on worker threads', () => {
       ['2 workers', () => workerHost(2)],
     ]
     const outcomes: unknown[] = []
-    const real = decodeEntry(votes[0]!), forgedVote = encodeEntry({ ...real, seal: { signatures: [forged({ signature: real.seal.signatures[0]! }).signature] } })
+    const real = decodeEntry(votes[0]!), forgedVote = encodeEntry({ ...real, seal: { signatures: real.seal.signatures.map(s => s.map((b, i) => i === 7 ? b ^ 1 : b)) } })
     const verifies: Record<string, number> = {}
     // A batch of fewer than PREWARM_MIN_CHECKS checks is not prewarmed: the session checks it itself
     const prewarmed = (valid: number, batch: number): number => batch >= PREWARM_MIN_CHECKS ? valid : 0

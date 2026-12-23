@@ -15,7 +15,7 @@ import {
   createTopicGroup,
 } from './index.js'
 import { memoryFrameLanePair } from './log-peer-facts.js'
-import { commandTopics } from './log-topic-affinity.js'
+import { commandTopics } from './log-session-derivations.js'
 
 const KV_PROGRAM = `export default {
   reduce(state, tx) {

@@ -54,10 +54,10 @@ describe('a page draws from a picture', () => {
     ends.push(() => { live.close() })
     live.subscribe(snapshot => { seen.push(snapshot) })
     await until(() => seen.length === 1)
-    expect(seen[0]).toMatchObject({ value: ['one'], stale: true, picture: { by: 'device', assumes: [{ topic: 'messages' }] } })
+    expect(seen[0]).toMatchObject({ value: ['one'], stale: true, picture: { by: 'device', expects: [{ topic: 'messages' }] } })
     // What somebody writes from the picture is refused where the topic has moved on since
-    const { assumes } = seen[0]!.picture!
-    const late = await session.submit({ updates: [{ topic: 'messages', input: { command: 'say', arguments: { text: 'late' } } }], assumes })
+    const { expects } = seen[0]!.picture!
+    const late = await session.submit({ updates: [{ topic: 'messages', input: { command: 'say', arguments: { text: 'late' } } }], expects })
     expect(await late.materialized()).toMatchObject({ outcome: 'rejected', rejectionCode: 'ASSUMPTION_FAILED:messages' })
     gate.open()
     expect(await live.ready()).not.toHaveProperty('stale')

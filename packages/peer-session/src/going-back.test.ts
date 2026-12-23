@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
 import { AUTHORITY_DOMAIN, admitAs } from './datalog-authority.js'
 import { finalityBinding } from './domain-records.js'
+import { give } from './entries.fixture.js'
 import { saidBy } from './checkpoint-state-fixture.js'
 import { notaryPolicy } from './log-anchors.js'
 import { reconcilePeerSessions } from './log-peer-facts.js'
@@ -27,7 +28,7 @@ async function split(options: Partial<LogSessionOptions> = {}) {
   const log = await orderedLog(({ owner }) => notaryPolicy(owner, TIMES))
   const { clock, open, ids, facts, a, q, n, write, gossip, settle } = log
   const w = open(ids.writer, options)
-  await w.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+  await give(w, AUTHORITY_DOMAIN, facts)
   const before = await write(w, 'before')
   await gossip(a, w, q, n)
   await settle(a, w, q, n)
@@ -107,7 +108,7 @@ describe('a log that goes on from before what was final here', () => {
     const checkpoint = await saidBy(ids.owner, bundle.base)
     const start = async () => {
       const s = open(createLogIdentity())
-      await s.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+      await give(s, AUTHORITY_DOMAIN, facts)
       await votesOf(a, s)
       expect(await s.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).toEqual({ installed: ['notes'], refused: [] })
       return s
@@ -151,9 +152,9 @@ describe('a log that goes on from before what was final here', () => {
     const sync = async (...on: LogSession[]) => { for (let i = 0; i < 4; i++) { clock.t += TIMES.slackMs + 10; for (const s of on) await s.syncWithHost() } }
     /** `n` hears of the log from the owner's device, which keeps the thief's batches from it. */
     const tell = async () => {
-      await n.ingestPeerFacts(AUTHORITY_DOMAIN, a.heldFacts(AUTHORITY_DOMAIN)!)
+      await give(n, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
       await votesOf(a, n)
-      await n.ingestPeerFacts('notes', a.heldFacts('notes')!)
+      await give(n, 'notes', a.heldEntries('notes')!)
     }
     const write = (s: LogSession, text: string) => s.authorCommand({ domain: 'notes', topic: 'list', command: 'add', input: text })
     // An app of somebody who only reads, with a page that asks it over a port
@@ -173,7 +174,7 @@ describe('a log that goes on from before what was final here', () => {
 
     const bundle = (await w.exportCheckpoint('notes'))!, checkpoint = await saidBy(owner, bundle.base)
     const fresh = open(createLogIdentity())
-    await fresh.ingestPeerFacts(AUTHORITY_DOMAIN, a.heldFacts(AUTHORITY_DOMAIN)!)
+    await give(fresh, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
     await votesOf(a, fresh)
     expect((await fresh.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual(['notes'])
     await sync(fresh)
@@ -183,7 +184,7 @@ describe('a log that goes on from before what was final here', () => {
       const value = Reflect.get(target, name, target) as unknown
       return typeof value !== 'function' ? value : (...args: unknown[]) => gone ? Promise.reject(new Error('offline')) : (value as (...a: unknown[]) => unknown).apply(target, args)
     } }))
-    await alone.ingestPeerFacts(AUTHORITY_DOMAIN, a.heldFacts(AUTHORITY_DOMAIN)!)
+    await give(alone, AUTHORITY_DOMAIN, a.heldEntries(AUTHORITY_DOMAIN)!)
     await votesOf(a, alone)
     expect((await alone.installCheckpoints([{ checkpoint, bundle: encodeCheckpointBundle(bundle) }])).installed).toEqual(['notes'])
     await sync(alone)
@@ -191,7 +192,7 @@ describe('a log that goes on from before what was final here', () => {
     expect(fresh.finality('notes').sequence!.head).toBe(a.finality('notes').sequence!.head)
 
     for (const fact of stepFacts(genesis.logId, owner, a.authority!.latest().registers.signers.step, { notes: finalityBinding(orders(next)) }, clock.t)) {
-      expect(await service.submitAuthorityFact(genesis.logId, fact)).toMatchObject({ ok: true })
+      expect(await service.submitAuthorityEntry(genesis.logId, fact)).toMatchObject({ ok: true })
     }
     await sync(a)
     await tell()
@@ -270,7 +271,7 @@ describe('the next orderer', () => {
   it('gathers for ten minutes, and goes on from what it is shown by then', async () => {
     const { clock, open, ids, facts, a, w, n: _, height, write, gossip, settle, replace } = await split()
     const n = open(ids.next, { gatherMs: 600_000 })
-    await n.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(n, AUTHORITY_DOMAIN, facts)
     await gossip(a, n)
     await replace(false)
     await settle(a, n)
@@ -291,7 +292,7 @@ describe('the next orderer', () => {
     await settle(a, w, q, n)
     // The orderer's key signs two batches for one height, each shown to somebody else
     const twin = open(ids.orderer)
-    await twin.ingestPeerFacts(AUTHORITY_DOMAIN, facts)
+    await give(twin, AUTHORITY_DOMAIN, facts)
     await gossip(w, twin)
     await write(n, 'new')
     await write(w, 'one')
