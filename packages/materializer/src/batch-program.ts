@@ -103,6 +103,8 @@ interface Call {
   /** By the number of the topic: the digests of the tops it is about (in hex), with their parts, and what the instance knows. */
   readonly tops: readonly ReadonlyMap<string, StatePart>[]
   readonly topics: readonly TopicNodes[]
+  /** What each of its facts declares, by their numbers. Without them nobody can ask for a verdict. */
+  readonly facts?: readonly (readonly string[])[]
   readonly made?: MadeNodes
   /** A judge asks for no nodes; one that judges for another program gets no judges either. */
   readonly judge?: 'own' | 'other'
@@ -268,7 +270,15 @@ class Program implements BatchProgram {
     if (call.judge !== undefined && needs.nodes.length > 0) throw new Stopped('message', 'a judge asks for nodes')
     const nodes = this.#nodes(call, needs)
     const signatures = needs.signatures.map(s => verifyMLDSA65Sync(s.key, s.message, s.signature))
-    const judges = needs.judges.map(j => call.judge === 'other' ? null : this.#verdict(call, j.module, j.message))
+    // Answering null would give a step that did have a verdict another outcome than its log signed, and so convict who signed it
+    if (call.judge === 'other' && needs.judges.length > 0) throw new Stopped('work', 'a step judged for another program needs a verdict itself')
+    const judges = needs.judges.map(j => {
+      const declared = call.facts?.[j.fact]
+      if (declared === undefined) throw new Stopped('message', 'no fact of this call asks for a verdict')
+      // Also one that is known here, or that nobody has, counts: another device has to work it out
+      if (--work.judges < 0) throw new Stopped('work', 'it asks for too many verdicts')
+      return declared.includes(j.module) ? this.#verdict(call, j.module, j.message) : null
+    })
     const message = moreMessage({ nodes, signatures, judges })
     if (call.open !== null) {
       needs.nodes.forEach((need, i) => {
@@ -312,8 +322,6 @@ class Program implements BatchProgram {
   /** What another module says of a step. The same question has the same answer, so it is asked once. */
   #verdict(call: Call, module: string, message: Uint8Array): Uint8Array | null {
     const ceiling = 2 * Math.min(this.limits.judgeFuel * this.about.guard, this.limits.maxGuard)
-    // Also one that is known here counts, since another device has to work it out
-    if (--call.work.judges < 0) throw new Stopped('work', 'it asks for too many verdicts')
     const key = `${module}${bytesToHex(sha256Sync(message))}`
     const known = this.#verdicts.get(key)
     if (known !== undefined) return known
@@ -375,7 +383,7 @@ class Program implements BatchProgram {
     const times = alone ? 2 : 1
     const guards = bounds.map(b => times * Math.min(this.about.guard * b, this.limits.maxGuard))
     const work = new Work(times * LOADING, times * JUDGES)
-    const call: Call = { machine, host, work, open: null, tops: before.map(s => topOf(s)), topics: known, made }
+    const call: Call = { machine, host, work, open: null, tops: before.map(s => topOf(s)), topics: known, facts: facts.map(f => f.content ?? []), made }
     const used = machine.used
     const outcomes: BatchOutcome[] = []
     let phase: Phase = 'reading'
@@ -796,7 +804,7 @@ class Program implements BatchProgram {
 
   judge(context: Pick<BatchContext, 'config' | 'place'>, step: BatchStep | BatchAdoptStep, host: BatchHost): BatchVerdict {
     const { topics } = step
-    return this.#sure(() => this.#judge(judgeMessage(this.module, context, step), { ...context, topics, fact: 'fact' in step ? step.fact : null }, host, null))!
+    return this.#sure(() => this.#judge(judgeMessage(this.module, context, step), { ...context, topics, fact: 'fact' in step ? step.fact : null }, 'fact' in step ? step.fact.content ?? [] : [], host, null))!
   }
 
   /**
@@ -805,7 +813,7 @@ class Program implements BatchProgram {
    */
   #judgeForOther(message: Uint8Array, step: JudgeMessage, host: BatchHost, ceiling: number): Uint8Array | null {
     try {
-      const verdict = this.#judge(message, step, host, ceiling)
+      const verdict = this.#judge(message, step, [], host, ceiling)
       return verdict === null ? null : verdictMessage(verdict)
     } catch (error) {
       if (error instanceof Stopped || error instanceof BatchFaultError || error instanceof BatchProgramError) return null
@@ -830,7 +838,7 @@ class Program implements BatchProgram {
   }
 
   /** Alone and in a fresh instance, as a fact that has to be decided. Null: it needs more than `ceiling`. */
-  #judge(message: Uint8Array, step: JudgeMessage, host: BatchHost, ceiling: number | null): BatchVerdict | null {
+  #judge(message: Uint8Array, step: JudgeMessage, declared: readonly string[], host: BatchHost, ceiling: number | null): BatchVerdict | null {
     const roots = step.topics.map(t => t.root ?? null)
     if (step.fact === null) return this.#judgeAdopt(message, roots, host, ceiling)
     const bound = this.bound(step, [step.fact])[0]!
@@ -840,7 +848,7 @@ class Program implements BatchProgram {
     const guard = 2 * Math.min(this.about.guard * bound.fuel, this.limits.maxGuard)
     const most = ceiling === null ? guard : Math.min(guard, ceiling)
     const call: Call = {
-      machine: new BatchMachine(this.#wasm), host, open: new Set(), tops: [], topics: [], judge: ceiling === null ? 'own' : 'other',
+      machine: new BatchMachine(this.#wasm), host, open: new Set(), tops: [], topics: [], judge: ceiling === null ? 'own' : 'other', facts: [declared],
       work: new Work(2 * LOADING, 2 * JUDGES),
     }
     for (let answer = this.#ask(call, message); ;) {

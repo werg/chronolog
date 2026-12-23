@@ -108,6 +108,7 @@ export * from './application-binding.js'
 // Page logs: the service, sessions, programs, the authority view and index, the session store and applications
 export * from './log-session.js'
 export { BATCH_LIMITS, BatchInterfaceUnknownError, batchConfig, putGenesis, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
+export type { BatchBound, BatchChanges, BatchLimits, BatchRow } from '@chronolog/materializer/batch-program'
 // Offline finality certificates (`chronolog-finality-certificate/v2`); the segment type is renamed
 // beside the authority's `FinalitySegment` register entry
 export { FINALITY_CERTIFICATE_FORMAT, validateFinalityCertificate, encodeFinalityCertificate, decodeFinalityCertificate, putFinalityCertificate,

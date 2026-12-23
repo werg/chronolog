@@ -65,6 +65,7 @@ await session.query('bank', 'account/*', { name: 'ledger/read/1', ask })        
 
 - **What runs it is loaded when a log has such a binding**, and never before. A log without one loads nothing of it.
 - **A module that is no program, a config or a beginning that it doesn't take** don't stop the log: every device refuses its facts alike.
+- **`factFuel` of the domain has to be at least what a fact can count** (`fuel` of `boundOf`). Otherwise it is refused with `FACT_FUEL_EXCEEDED`.
 - **A part of the state that can't be read is no outcome.** The fold stops before that fact and shows what came before it (`interruptedFolds`). It goes on
   when the part is there.
 - **A session merges what was only added** when a fold ends. What a `merge` can't put in yet waits in the topic and is stored with it.
@@ -104,6 +105,13 @@ most 512, with what is done to each.
 
 A payload may bear its author's own signature. Then `bound` also says whose it is, its id, its dates and which signature is to be checked. What proves the
 payload and is not in its id stands beside it as `seal`. With a wrong seal there is no `entry`, and `run` refuses the fact.
+
+## Asking another module
+
+A fact can ask another module what it says of a step that was made elsewhere (`judges`, with the number of the fact that asks). **It may ask only the modules
+that it declares** (`content` of the fact, which its id has to cover). A log orders a fact once what it declares is there, so the module can be had. For any
+other there is no verdict, and nobody looks for it. Otherwise one fact that names a module nobody has would stop the log for good. There is no verdict either
+if the content is no program.
 
 ## Following another program
 
@@ -156,6 +164,8 @@ everything. If it fails there too, its outcome is `program:work_limit`, and all 
 - **What it costs:** a fact that makes the module run without end takes four times what a batch may take, about 1.7 × 10^10 instructions, on every device.
 - **Not settled by `judge`:** it runs a step from its evidence and loads no nodes. If the module fails at a fact only while it loads or writes, a judge finds another outcome than
   `run`. So a vault needs a program whose `bound` is true.
+- **A step that needed a verdict itself** gets one from its own log's `judge`, and none from another program: that would go on without end. So nobody can be
+  convicted there of a wrong outcome of such a step.
 
 ## Work
 

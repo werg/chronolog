@@ -147,6 +147,11 @@ export interface BatchFact extends BatchBytes {
   readonly author?: Uint8Array
   /** The time that counts (ms): the one of its batch, for all its facts alike, where a log orders in batches; never the author's date there. */
   readonly atMs: number
+  /**
+   * Content that its author declares, by hash: a log orders a fact once that is there. The fact may ask only these modules for a verdict. For any other there is
+   * none, without anybody looking for it, so a name that leads nowhere holds up no log. The id has to cover the list.
+   */
+  readonly content?: readonly string[]
 }
 
 /** What came of a fact: the same on every device, and what is recorded. */

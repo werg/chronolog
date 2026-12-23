@@ -1,8 +1,9 @@
 // docs/BATCH_PROGRAMS.md: a session with a batch program. Whatever reached a device, in whatever order and in however many folds, its live and its final state are
 // those of a device that folds what it holds from the start; and a part of the state that can't be read is never an outcome.
 import { readFileSync } from 'node:fs'
-import { bytesToHex, utf8 } from '@chronolog/canonical'
-import { config, genesis as rows, get, give, many, pay, put } from '../../materializer/src/batch-program.test-support.js'
+import { bytesToHex, encodeCanonicalCbor, hexToBytes, utf8 } from '@chronolog/canonical'
+import { judgeMessage } from '../../materializer/src/batch-messages.js'
+import { config, fact, genesis as rows, get, give, judged, many, pay, put } from '../../materializer/src/batch-program.test-support.js'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import {
   admitAs, batchConfig, buildLogGenesis, createLog, createLogIdentity, LogApplicationSession, LogService, LogSession, notaryPolicy, putGenesis, reconcilePeerSessions, stateRootOf, type DomainLogGenesis, type LogPrincipalIdentity, type LogSessionSnapshot, type StateRef,
@@ -43,7 +44,7 @@ async function setUp(people: readonly string[] = PEOPLE, store?: MemoryBytesStor
   const clock = { t: 1_000_000 }
   const { genesis, facts } = buildLogGenesis({
     creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: { signers: { roles: ['owner'] }, slackMs: SLACK, intervalMs: 0 },
-    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS }],
+    domains: [{ domain: DOMAIN, isDefaultDomain: true, topics: TOPICS, factFuel: 10_000_000 }],
     initialAuthority: [...admitAs(writer.publicKeyHex, 'writer')],
   })
   const module = `cas:sha256-${await cas.put(WASM, [], 'public')}`
@@ -71,12 +72,12 @@ describe('a session with a batch program', () => {
     clock.t += 10
     await send(a, pay('p1', 'p2', 30))
     expect([await balance(a, 'p1'), await balance(a, 'p2')]).toEqual([970, 1_030])
-    const { fact } = await send(a, give('p1', 'p3', 5))
+    const { factId } = await send(a, give('p1', 'p3', 5))
     expect([await balance(a, 'p1'), await balance(a, 'p3')]).toEqual([965, 1_005])
     const after = a.captureSnapshot(), ask = { name: READ, ask: utf8('p1') }
     expect(amountOf(await a.queryAtSnapshot(before, DOMAIN, 't0', ask) as Uint8Array)).toBe(1_000)
     expect(amountOf(await a.queryAtSnapshot(after, DOMAIN, 't0', ask) as Uint8Array)).toBe(965)
-    expect(fact).toBeDefined()
+    expect(a.requestOf(DOMAIN, factId)).toMatch(/^[0-9a-f]{64}$/u)
     expect(await a.batchTopics(DOMAIN, 't0')).toEqual(['t0'])
     await expect(a.query(DOMAIN, 't0', { name: 'none/1', ask: utf8('p1') })).rejects.toMatchObject({ code: 'BATCH_INTERFACE_UNKNOWN', asked: 'none/1', offers: expect.arrayContaining([READ]) })
     await a.close()
@@ -202,6 +203,22 @@ describe('a session with a batch program', () => {
     expect((await again.finalState(DOMAIN)).topicsRoot).toEqual(two.topicsRoot)
     await expect(again.prove(DOMAIN, ['t0'], { ...one.state, hash: '00'.repeat(32), root: '11'.repeat(32) })).rejects.toThrow('MISSING')
     await again.close()
+  })
+
+  it('asks another module for a fact that declares it, and is held up by none that nobody has', async () => {
+    const { a, module } = await setUp(), hash = module.slice('cas:sha256-'.length), nobody = 'c3'.repeat(32), none = await cas.put(utf8('no program'), [], 'public')
+    const home = (await a.boundOf(DOMAIN, 't0', get(utf8('p1'))))!.topics[0]!.name, place = { log: hexToBytes(a.logId), domain: DOMAIN, creator: owner.publicKey }
+    const ask = (of: string, content: readonly string[]) => a.authorCommand({
+      domain: DOMAIN, topic: home, command: 'entry', content,
+      input: judged(hexToBytes(of), judgeMessage(of, { config: config(), place }, { topics: [], fact: fact(1, utf8('x')), evidence: encodeCanonicalCbor([]) }), 'p1'),
+    })
+    await ask(nobody, [])
+    await ask(hash, [])
+    await ask(none, [none])
+    await ask(hash, [hash])
+    expect(a.interruptedFolds.size).toBe(0)
+    expect(a.provisionalCommands(DOMAIN).map(c => c.parts[0]!.reason ?? 'accepted').sort()).toEqual(['accepted', 'no_verdict', 'no_verdict', 'no_verdict'])
+    await a.close()
   })
 
   it.each([

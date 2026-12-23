@@ -144,6 +144,10 @@ fn op(payload: &[u8]) -> Option<(String, Vec<V>)> {
     let l = v.l()?;
     Some((l.first()?.t()?.into(), l[1..].to_vec()))
 }
+/// A verdict is for one fact: another with the same payload may not have declared the module.
+fn asked(number: usize, fact: &Fact) -> Vec<u8> {
+    [&(number as u64).to_le_bytes()[..], &fact.payload].concat()
+}
 fn bytes(args: &[V], at: usize) -> Vec<u8> {
     args.get(at).and_then(|v| v.b()).unwrap_or(&[]).into()
 }
@@ -182,6 +186,7 @@ fn names(fact: &Fact, split: u64) -> Vec<(String, Vec<u8>, How)> {
         "get" | "chase" => one(How::Read),
         "put" | "empty" => vec![row(ROUND.to_vec(), How::Write)],
         // Its fourth word is a row, so that it is handed nodes
+        "judge" if args.len() > 2 => vec![row(bytes(&args, 2), How::Read)],
         "bad" if args.len() > 3 => vec![row(bytes(&args, 3), How::Read)],
         "many" => many(&args).map(|key| row(key, How::Write)).collect(),
         _ => Vec::new(),
@@ -544,7 +549,7 @@ impl Program {
         let (at, more, judging, split) = (open.judged.len(), open.more, open.kind == "judge", open.split);
         let (facts, mut rows) = (open.facts[at.min(open.facts.len())..].to_vec(), open.wanted.clone());
         let (mut nodes, mut known) = (Vec::new(), Vec::new());
-        for f in &facts {
+        for (number, f) in facts.iter().enumerate().map(|(i, f)| (at + i, f)) {
             if more > 0 {
                 self.misbehave(f, "more")?;
             }
@@ -561,8 +566,8 @@ impl Program {
                     let ask = map([("key", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1))), ("signature", V::B(bytes(&args, 2)))]);
                     known.push((false, f.payload.clone(), ask));
                 }
-                Some((word, args)) if word == "judge" && !self.known.contains_key(&f.payload) => {
-                    known.push((true, f.payload.clone(), map([("module", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1)))])));
+                Some((word, args)) if word == "judge" && !self.known.contains_key(&asked(number, f)) => {
+                    known.push((true, asked(number, f), map([("fact", V::U(number as u64)), ("module", V::B(bytes(&args, 0))), ("message", V::B(bytes(&args, 1)))])));
                 }
                 _ => {}
             }
@@ -696,7 +701,7 @@ impl Program {
                     }
                 }
                 "signed" => code = if self.known.get(&f.payload) == Some(&V::Is(true)) { "accepted" } else { "signature" },
-                "judge" => match self.known.get(&f.payload) {
+                "judge" => match self.known.get(&asked(at, &f)) {
                     Some(V::B(verdict)) => answer = verdict.clone(),
                     _ => code = "no_verdict",
                 },

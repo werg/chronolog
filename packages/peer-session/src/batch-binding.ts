@@ -13,6 +13,7 @@ import type { BatchBound, BatchChanges, BatchContext, BatchFact, BatchHost, Batc
 import { CasContentInvalidError, CasMissingNodeError, readBlobDag, type CasNode, type ContentAddressedStore } from '@chronolog/records'
 import type { BindRegister } from './datalog-authority.js'
 import { BatchInterfaceUnknownError, type BatchAccess, type BatchBindingConfig, type BatchQuery } from './batch-config.js'
+import { declaredContent } from './log-programs.js'
 import { requestHash } from './log-session-derivations.js'
 import type { TopicNodes } from './topic-nodes.js'
 
@@ -207,7 +208,7 @@ export class BatchBinding implements BatchDomainProgram {
     if (ready === null) throw new FoldInterruptedError({ reason: 'host-fault', detail: `BATCH_PROGRAM_UNRUNNABLE:${this.hash}` })
     const { program, context, host: { BatchInterruptedError } } = ready, nodes = this.#access.topics(this.#domain)
     const bounds = this.#boundsOf(commands.map(c => c.input)), now = new Map<string, TreeState | null>(topics)
-    const facts = commands.map(({ fact, factId, input, atMs }): BatchFact => ({ id: hexToBytes(factId), request: hexToBytes(requestHash(this.#logId, fact)), author: fact.author, atMs, payload: input, seal: NOTHING }))
+    const facts = commands.map(({ fact, factId, input, atMs }): BatchFact => ({ id: hexToBytes(factId), request: hexToBytes(requestHash(this.#logId, fact)), author: fact.author, atMs, payload: input, seal: NOTHING, content: declaredContent(fact) }))
     const call = this.#newCall(ready)
     for (let at = 0; at < facts.length;) {
       const names = [...new Set(bounds.slice(at).flatMap(b => b?.uses.map(u => u.name) ?? []))]
