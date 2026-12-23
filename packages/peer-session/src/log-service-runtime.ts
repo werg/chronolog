@@ -504,6 +504,8 @@ export class LogService {
    * Run one call alone and commit its writes together. A call that throws writes nothing, and the
    * logs it touched are loaded again from the store.
    */
+  /** The authority changes of the call in progress: `authorityListener` hears of them once they are stored. */
+  readonly #authorityChanges: [logId: string, change: AuthorityChange][] = []
   /** Logs the current run read or changed. */
   readonly #touched = new Set<string>()
   /** Guests' content uploads in the current window, by log (`#countGuestUpload`). */
@@ -522,6 +524,10 @@ export class LogService {
         if (this.#casTx.size === 0) await this.#commit(tx, this.store)
         else await this.#commitWithCas(tx)
         if (this.#pendingReadNonce !== null) this.#readNonces.set(...this.#pendingReadNonce)
+        for (const change of this.#authorityChanges) {
+          // The operator's listener never undoes a stored fact
+          try { this.authorityListener?.(...change) } catch { /* its own fault */ }
+        }
         this.#noticeAppended()
         return out
       } catch (err) {
@@ -534,6 +540,7 @@ export class LogService {
         this.#announced.clear()
         throw err
       } finally {
+        this.#authorityChanges.length = 0
         this.#pendingReadNonce = null
         this.#casTx.clear()
         if (this.#contentDeleted) this.cas = new ContentAddressedStore({ store: this.#casStore })
@@ -1695,11 +1702,7 @@ export class LogService {
       const prior = before.groups.get(group)?.currentEpoch ?? 0
       if (g.currentEpoch > prior && prior > 0) wakeups += await this.#emitEpochRotation(log, group, g.currentEpoch)
     }
-    try {
-      this.authorityListener?.(logId, { before, after: log.authority, factId, authorTimeMs: authorTime })
-    } catch {
-      // The operator's listener never undoes a stored fact
-    }
+    this.#authorityChanges.push([logId, { before, after: log.authority, factId, authorTimeMs: authorTime }])
     return { ok: true, entry, authorityRoot: log.authorityRoot, factId, epochWakeups: wakeups }
   }
 
@@ -1956,16 +1959,22 @@ export class LogService {
     const q = this.#submitQueues.get(key)!
     q.scheduled = true
     const wait = this.#batchWindowMs === 0 ? 0 : Math.max(0, (this.#lastBatchAt.get(key) ?? -Infinity) + this.#batchWindowMs - this.#now())
-    const flush = () => { void this.#run(() => this.#flushSubmits(key, logId, domain)).catch(() => undefined) }
+    const flush = () => {
+      // A waiter hears of its entries once they are stored, or that they are not
+      const taken: SubmitWaiter[] = []
+      this.#run(() => this.#flushSubmits(key, logId, domain, taken)).then(results => {
+        let at = 0
+        for (const w of taken) w.resolve(results.slice(at, at += w.items.length))
+      }, err => { for (const w of taken) w.reject(err) })
+    }
     if (wait > 0) setTimeout(flush, wait)
     else flush()
   }
 
-  /** Commit the waiting submits of one domain, up to a batch at a time. */
-  async #flushSubmits(key: string, logId: string, domain: string): Promise<void> {
+  /** Commit the waiting submits of one domain, up to a batch at a time; `taken` gets the waiters of this one. */
+  async #flushSubmits(key: string, logId: string, domain: string, taken: SubmitWaiter[]): Promise<SubmitEntryResult[]> {
     const q = this.#submitQueues.get(key)
-    if (q === undefined) return
-    const taken: SubmitWaiter[] = []
+    if (q === undefined) return []
     let count = 0
     while (q.waiters.length > 0 && count + q.waiters[0]!.items.length <= SUBMIT_BATCH_ENTRIES) {
       const w = q.waiters.shift()!
@@ -1979,18 +1988,9 @@ export class LogService {
       this.#lastBatchAt.delete(key)
       this.#scheduleSubmits(key, logId, domain)
     }
-    try {
-      const results = await this.#submitEntries(logId, domain, taken.flatMap(w => w.items))
-      if (this.#batchWindowMs > 0) this.#lastBatchAt.set(key, this.#now())
-      let at = 0
-      for (const w of taken) {
-        w.resolve(results.slice(at, at + w.items.length))
-        at += w.items.length
-      }
-    } catch (err) {
-      for (const w of taken) w.reject(err)
-      throw err
-    }
+    const results = await this.#submitEntries(logId, domain, taken.flatMap(w => w.items))
+    if (this.#batchWindowMs > 0) this.#lastBatchAt.set(key, this.#now())
+    return results
   }
 
   /** Check each item independently; a retry answers with the entry already stored. */
