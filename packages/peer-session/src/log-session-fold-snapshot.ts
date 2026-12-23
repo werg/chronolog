@@ -71,8 +71,6 @@ export interface KeptFactSteps {
 export interface FoldAuthority {
   /** The digest of the authority facts that count through a time, those a checkpoint stands for included. */
   historyThrough(ms: number): string
-  /** The latest withdrawals: a withdrawn fact never happened, wherever it stands. */
-  readonly withdrawn: ReadonlySet<string>
 }
 
 export interface FoldItem {
@@ -108,7 +106,7 @@ export function positioned<R extends FoldItem>(rows: readonly R[], from = Number
 
 /**
  * The digest of what a fold of `items` (in order) used: their ids, the authority facts that count
- * dated up to the last of them, the latest withdrawals and the base it started from. `split` is how
+ * dated up to the last of them and the base it started from. `split` is how
  * many of the items were folded as settled.
  */
 export function foldDigest(logId: string, domain: string, base: LogCheckpointBase | undefined, items: readonly FoldItem[], split: number, authority: FoldAuthority): string {
@@ -116,7 +114,7 @@ export function foldDigest(logId: string, domain: string, base: LogCheckpointBas
   return bytesToHex(sha256Sync(encodeKernelCbor([
     LOG_FOLD_SNAPSHOT_FORMAT, logId, domain,
     base === undefined ? null : [base.throughMs, base.stateRoot],
-    split, items.map(i => i.id), authority.historyThrough(cut), [...authority.withdrawn].sort(),
+    split, items.map(i => i.id), authority.historyThrough(cut),
   ])))
 }
 

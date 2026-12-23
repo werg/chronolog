@@ -1,7 +1,7 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
-import { AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
+import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { AnchorStatement } from './log-anchors.js'
 import { createBootAuthProof, type GroupLockbox } from './log-session-identity.js'
@@ -73,8 +73,9 @@ export async function pullAuthorityNow(session: LogSessionAuthorityAccess, initi
  * administrator's checkpoint that leaves them out (`checkpointStale`).
  */
 export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): Promise<void> {
-  const withdrawn = session.authorityView!.latest().registers.withdrawn
   for (const domain of session.domainSpecs.keys()) {
+    const withdrawn = factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain)
+    if (withdrawn.size === 0) continue
     const settled = session.settledHistory.get(domain) ?? []
     const known = session.knownFacts.get(domain)
     const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))

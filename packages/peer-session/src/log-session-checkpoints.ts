@@ -4,8 +4,8 @@ import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { CheckpointTopicPage, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import { encodeKernelCbor, hasNoEncoding, TopicPage, unrecordableAt, type DomainFoldEngine, type SignedFact } from '@chronolog/kernel'
-import { contentResourceHashes, decodeCasNode } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
+import { contentResourceHashes, decodeCasNode, sealedContentIds } from '@chronolog/records'
+import { factsNamedIn, AUTHORITY_DOMAIN, AuthorityRegisters, capable, type BindRegister } from './datalog-authority.js'
 import { authorityGenesisOf, metadataHiddenAt } from './log-session-genesis.js'
 import { PAGE } from '@chronolog/authority'
 import type { LogAuthorityView } from './log-authority-view.js'
@@ -137,7 +137,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       entryCount,
       state: { topics: [], lastOps: [], authorLastOps: [] },
       nodes: [],
-      withdrawn: at.registers.withdrawn.size,
+      withdrawn: 0,
       ...(anchorHeads.length > 0 ? { anchorHeads } : {}),
       authority: {
         registers: at.registers.toRecord(),
@@ -146,7 +146,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     }
-    return { header, stateRoot: checkpointStateRoot(header), nodes: [], externalPublicRoots: [] }
+    return { header, stateRoot: checkpointStateRoot(header), nodes: [], externalPublicRoots: [], content: [] }
   }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -222,10 +222,11 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
         : externalPublicRoots
       const header: LogCheckpointHeader = { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
         state, ...(topicPages !== undefined ? { topicPages } : {}), nodes: nodes.map(n => n.hash), throughMs, entryCount: rows.length + (previous?.entryCount ?? 0),
-        withdrawn: session.authorityView!.latest().registers.withdrawn.size,
+        withdrawn: factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size,
         ...(carry => carry.length > 0 ? { guestQuota: carry } : {})(session.guestQuotaCarry(domain, throughMs)),
         ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
-      return { header, nodes, externalPublicRoots: allExternalRoots, stateRoot: checkpointStateRoot(header) }
+      const named = [state, ...Object.values(topicPages ?? {}).map(page => page.ref)]
+      return { header, nodes, externalPublicRoots: allExternalRoots, content: [...new Set([...contentResourceHashes(named), ...sealedContentIds(named)])].sort(), stateRoot: checkpointStateRoot(header) }
   }).catch((error: unknown) => { throw unwritableState(session.settledEngines.get(domain)?.engine, domain, error) })
 }
 
@@ -333,7 +334,7 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   const regs = session.authorityView!.atTime(position).registers
   if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, position)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
   if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
-  if (!(header.withdrawn >= session.authorityView!.latest().registers.withdrawn.size)) throw new Error('CHECKPOINT_WITHDRAWN')
+  if (!(header.withdrawn >= factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size)) throw new Error('CHECKPOINT_WITHDRAWN')
   if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
   if (metadataHiddenAt(session.authorityView!, domain, header.throughMs) ? !validSettledTail(header.settled) : header.settled !== undefined) throw new Error('CHECKPOINT_HEADS_INVALID')
   if (header.topicPages !== undefined) {

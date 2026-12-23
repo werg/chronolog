@@ -304,7 +304,17 @@ export function historyRetentionOf(regs: Pick<AuthorityRegisters, 'historyRetent
   return { ...DEFAULT_HISTORY_RETENTION, ...(regs.historyRetention ?? {}) }
 }
 
-/** Most fact ids one `withdraw` names. */
+/** A fact as `AuthorityRegisters.withdrawn` and `hidden` name it: a fact is withdrawn or hidden in the domain it is in. */
+export function domainFactKey(domain: string, factId: string): string { return `${domain}/${factId}` }
+
+/** The ids of `domain` that `domainFactKey`s name. */
+export function factsNamedIn(keys: Iterable<string>, domain: string): ReadonlySet<string> {
+  const out = new Set<string>()
+  for (const key of keys) if (key.length === domain.length + 65 && key.startsWith(domain)) out.add(key.slice(-64))
+  return out
+}
+
+/** Most fact ids one `withdraw` or `hide` names. */
 export const MAX_WITHDRAW_FACTS = 256
 /** The ban subject of an account. */
 export const accountBanSubject = (accountId: string): string => `account:${accountId}`
@@ -444,9 +454,21 @@ export function laterSignedInGuest(a: SignedInGuest | null | undefined, b: Signe
 }
 
 /**
+ * Whether a ban holds `signerHex` back: of its key, of the account its device joined under, or of
+ * the account the sign-in it holds (`known`) names. It keeps nobody out of a page anyone may write
+ * to: whoever is banned comes back with a new key.
+ */
+export function isBannedSigner(regs: AuthorityRegisters, signerHex: string, known?: SignedInGuest | null): boolean {
+  if (regs.banned.size === 0) return false
+  const joined = regs.accountOf(signerHex)
+  return regs.banned.has(signerHex) || (joined !== undefined && regs.banned.has(accountBanSubject(joined))) ||
+    (known != null && regs.banned.has(accountBanSubject(known.account)))
+}
+
+/**
  * Whether a signer that is no reader may use signals as a signed-in guest at `nowMs`: the log opens
  * writes to guests, the signer's accepted guest facts carried a valid sign-in (`known`) whose
- * window holds `nowMs`, and neither its key nor its account is banned. The relay and every device
+ * window holds `nowMs`, and no ban holds it back (`isBannedSigner`). The relay and every device
  * decide this alike; a signer with no such sign-in is refused.
  */
 export function signedInGuestMaySignal(
@@ -456,14 +478,13 @@ export function signedInGuestMaySignal(
   nowMs: number,
 ): boolean {
   if (!opensWrites(regs) || known == null) return false
-  if (regs.banned.has(signerHex) || regs.banned.has(accountBanSubject(known.account))) return false
+  if (isBannedSigner(regs, signerHex, known)) return false
   return nowMs + GUEST_ATTESTATION_CLOCK_SKEW_MS >= known.issuedAtMs && nowMs <= known.expiresAtMs
 }
 
 /**
  * Whether a guest `signerHex` may send signals under `regs`: never where no grant opens writes to
- * keys that have not joined (`opensWrites`), or once its key, or the account of the sign-in it
- * holds, is banned; then anyone where `@anyone` holds `write`, else a signed-in guest within its
+ * keys that have not joined (`opensWrites`), or where a ban holds it back (`isBannedSigner`); then anyone where `@anyone` holds `write`, else a signed-in guest within its
  * sign-in's window (`signedInGuestMaySignal`). The ban comes first: a page anyone may write
  * refuses a banned key's presence, drafts and live input too.
  */
@@ -474,7 +495,7 @@ export function guestMaySignal(
   nowMs: number,
 ): boolean {
   if (!opensWrites(regs)) return false
-  if (regs.banned.has(signerHex) || (known != null && regs.banned.has(accountBanSubject(known.account)))) return false
+  if (isBannedSigner(regs, signerHex, known)) return false
   if (opensWrites(regs, ANYONE)) return true
   return signedInGuestMaySignal(regs, signerHex, known, nowMs)
 }
@@ -670,12 +691,21 @@ export type AuthorityAssertion =
    */
   | { readonly relation: 'ban'; readonly subject: string; readonly banned: boolean }
   /**
-   * Withdraw facts (needs `moderate`): replicas fold them as if never sent, the service stops serving
-   * and keeping them, and they are never sequenced again. State they changed already is restored
-   * by an administrator's checkpoint that leaves them out (`rebase`). Refused in a log with a domain
-   * whose batches name its state (`SequencePolicy.stateBefore`), now or before.
+   * Withdraw facts of a domain without an order of its own (needs `moderate`): replicas fold them as
+   * if never sent, the service stops serving and keeping them, and they are never sequenced again.
+   * State they changed already is restored by an administrator's checkpoint that leaves them out
+   * (`rebase`). Refused in a domain that is, or was, on the `settled-sequence` lane: nobody takes a
+   * final write back out of an order others built on (`hide` takes its content away).
    */
-  | { readonly relation: 'withdraw'; readonly factIds: readonly string[] }
+  | { readonly relation: 'withdraw'; readonly domain: string; readonly factIds: readonly string[] }
+  /**
+   * Hide the content of facts of a domain on the `settled-sequence` lane (needs `moderate`): their
+   * ids, their places and what they did to the state stay, and their bodies go: the service hands out
+   * none once the batch at `height` settled them (0: settled before the domain had an order), and a
+   * device that lacks one goes on from a checkpoint past it. In a private domain `factIds` names the
+   * sealed entries too, which is all the service knows them by.
+   */
+  | { readonly relation: 'hide'; readonly domain: string; readonly height: number; readonly factIds: readonly string[] }
   /**
    * An invitation (as granting `role` on the page needs): whoever holds the secret seed of
    * `publicKeyHex` admits up to `maxUses` devices with `role` until `expiresAtMs` (authority time).
@@ -1422,7 +1452,8 @@ function assertionToPart(a: AuthorityAssertion): FactPart {
     case 'ban':
       return { kind: 'assertion', relation: 'ban', tuple: [a.subject, a.banned ? 1 : 0] }
     case 'withdraw':
-      return { kind: 'assertion', relation: 'withdraw', tuple: [[...new Set(a.factIds)].sort().join(',')] }
+    case 'hide':
+      return { kind: 'assertion', relation: a.relation, tuple: [a.domain, [...new Set(a.factIds)].sort().join(','), ...(a.relation === 'hide' ? [a.height] : [])] }
     case 'invite':
       return { kind: 'assertion', relation: 'invite', tuple: [a.publicKeyHex, a.role, a.maxUses, a.expiresAtMs, ...(a.accountDigest !== undefined ? [a.accountDigest] : [])] }
     case 'revoke_invite':
@@ -1713,11 +1744,14 @@ export function partToAssertion(part: FactPart): AuthorityAssertion | null {
     case 'ban':
       if (t.length !== 2 || !validBanSubject(t[0]) || (t[1] !== 0 && t[1] !== 1)) return null
       return { relation: 'ban', subject: t[0], banned: t[1] === 1 }
-    case 'withdraw': {
-      if (t.length !== 1 || typeof t[0] !== 'string' || t[0] === '') return null
-      const ids = t[0].split(',')
+    case 'withdraw':
+    case 'hide': {
+      const hide = part.relation === 'hide'
+      if (t.length !== (hide ? 3 : 2) || !isStr(t[0]) || !isStr(t[1])) return null
+      const ids = t[1].split(',')
       if (ids.length > MAX_WITHDRAW_FACTS || !ids.every((id, i) => HEX32.test(id) && (i === 0 || ids[i - 1]! < id))) return null
-      return { relation: 'withdraw', factIds: ids }
+      if (!hide) return { relation: 'withdraw', domain: t[0], factIds: ids }
+      return isInt(t[2]) && t[2] >= 0 ? { relation: 'hide', domain: t[0], height: t[2], factIds: ids } : null
     }
     case 'group_epoch':
       if (t.length !== 4 || !isStr(t[0]) || !isInt(t[1]) || t[1] < 1 || !isStr(t[2]) || typeof t[3] !== 'string') return null
@@ -2488,8 +2522,10 @@ export interface AuthorityRegistersRecord {
   readonly tookGuests: boolean
   /** Banned keys and accounts (`ban`). */
   readonly banned: ReadonlySet<string>
-  /** Withdrawn facts (`withdraw`). */
+  /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
   readonly withdrawn: ReadonlySet<string>
+  /** The height that settled each fact whose content is hidden (`hide`), by `domainFactKey`. */
+  readonly hidden: ReadonlyMap<string, number>
   /** Members' display names, by `displayNameKey`. */
   readonly displayNames: ReadonlyMap<string, string>
   /** Each domain's lane segments (`domain_lane`), seeded from the genesis. */
@@ -3033,8 +3069,10 @@ export class AuthorityRegisters {
   tookGuests = false
   /** Banned guest keys and accounts (`ban`: a key's hex, or `account:<id>`). */
   readonly banned: Set<string>
-  /** Withdrawn facts (`withdraw`), by fact id. */
+  /** Withdrawn facts (`withdraw`), by `domainFactKey`. */
   readonly withdrawn: Set<string>
+  /** The height that settled each fact whose content is hidden (`hide`), by `domainFactKey`. */
+  readonly hidden: Map<string, number>
   /** Members' display names (`display_name`), by `displayNameKey`. */
   readonly displayNames: Map<string, string>
   /** Each domain's lane segments, oldest first (`domain_lane`; the genesis seeds the first). */
@@ -3082,6 +3120,7 @@ export class AuthorityRegisters {
       this.recoveryRequests = new Map()
       this.banned = new Set()
       this.withdrawn = new Set()
+      this.hidden = new Map()
       this.displayNames = new Map()
       this.domainLane = new Map()
       this.domainFinality = new Map()
@@ -3144,6 +3183,7 @@ export class AuthorityRegisters {
     this.tookGuests = src.tookGuests
     this.banned = cloneSet(src.banned)
     this.withdrawn = cloneSet(src.withdrawn)
+    this.hidden = cloneMap(src.hidden)
     this.displayNames = cloneMap(src.displayNames)
     this.domainLane = cloneMap(src.domainLane)
     this.domainFinality = cloneMap(src.domainFinality)
@@ -3234,6 +3274,7 @@ export class AuthorityRegisters {
       tookGuests: this.tookGuests,
       banned: this.banned,
       withdrawn: this.withdrawn,
+      hidden: this.hidden,
       displayNames: this.displayNames,
       domainLane: this.domainLane,
       domainFinality: this.domainFinality,
@@ -3296,6 +3337,7 @@ export class AuthorityRegisters {
     r.tookGuests = record.tookGuests
     for (const v of record.banned) r.banned.add(v)
     for (const v of record.withdrawn) r.withdrawn.add(v)
+    for (const [k, v] of record.hidden) r.hidden.set(k, v)
     for (const [k, v] of record.displayNames) r.displayNames.set(k, v)
     for (const [k, v] of record.domainLane) r.domainLane.set(k, v)
     for (const [k, v] of record.domainFinality) r.domainFinality.set(k, v)
@@ -3592,8 +3634,10 @@ export type AuthorityRejection =
   /** A pinned hook of the rule set in force (`authorize` or `post`) answered anything but 1. */
   | 'AUTHORITY_HOOK_REFUSED'
   | 'AUTHORITY_SEALED'
-  /** A `withdraw` in a log with a domain whose batches name its state (`SequencePolicy.stateBefore`), now or before. */
-  | 'AUTHORITY_WITHDRAW_STATE_SIGNED'
+  /** A `withdraw` in a domain that is, or was, on the `settled-sequence` lane: `hide` is what it takes. */
+  | 'AUTHORITY_WITHDRAW_ORDERED'
+  /** A `hide` in a domain that never was on the `settled-sequence` lane: `withdraw` is what it takes. */
+  | 'AUTHORITY_HIDE_UNORDERED'
   | 'REGISTRY_NAME_UNKNOWN'
   | 'REGISTRY_NAME_UNLISTED'
   /** A `rebind` of a topic no `bind` created. */
@@ -4802,36 +4846,45 @@ export function applyAuthorityFact(
           break
         }
         case 'ban': {
-          const refused = need('moderate', PAGE, 'banning')
+          // Whoever may put a device out of the page may ban it: what keeps both in bounds is dominance
+          const refused = holds('admit') ? null : need('moderate', PAGE, 'banning')
           if (refused !== null) return refused
+          const named = a.subject.startsWith('account:') ? a.subject.slice('account:'.length) : null
+          // Banning an account stops its devices, and lifting the ban gives them back what they hold
+          // themselves: a role mostly sits on the device, not on the account
+          const devices = named === null ? [a.subject] : [...next.accounts].filter(([d, account]) => account === named && !next.revoked.has(d)).map(([d]) => d).sort()
+          const subject = named === null ? deviceSubjectOf(a.subject) : `acct:${named}`
           if (a.banned) {
-            const account = a.subject.startsWith('account:') ? a.subject.slice('account:'.length) : next.accounts.get(a.subject)
-            if (a.subject === genesis.creatorPublicKeyHex || (account !== undefined && account === genesis.creatorAccountId)) {
+            const account = named ?? next.accounts.get(a.subject)
+            if (devices.includes(genesis.creatorPublicKeyHex) || (account !== undefined && account === genesis.creatorAccountId)) {
               return reject('AUTHORITY_MALFORMED', "the log's creator is never banned")
             }
-            const subject = a.subject.startsWith('account:') ? `acct:${account!}` : deviceSubjectOf(a.subject)
-            const undom = dominate(subject, `banning ${a.subject}`)
-            if (undom !== null) return undom
-            next.banned.add(a.subject)
-          } else {
-            // Lifting a ban gives back everything the principal holds: the moderator must dominate it,
-            // judged as if the ban were already lifted (a banned principal acts as nothing)
-            if (next.banned.has(a.subject)) {
-              const subject = a.subject.startsWith('account:') ? `acct:${a.subject.slice('account:'.length)}` : deviceSubjectOf(a.subject)
-              const lifted: AuthorityState = { ...state, isBanned: s => s !== subject && state.isBanned(s) }
-              const undom = dominate(subject, `lifting the ban on ${a.subject}`, lifted)
+          }
+          if (a.banned || next.banned.has(a.subject)) {
+            // Lifting one is judged as if it were lifted already (a banned principal acts as nothing)
+            const judged: AuthorityState = a.banned ? state : { ...state, isBanned: s => s !== subject && state.isBanned(s) }
+            for (const s of new Set([subject, ...devices.map(deviceSubjectOf)])) {
+              const undom = dominate(s, `${a.banned ? 'banning' : 'lifting the ban on'} ${a.subject}`, judged)
               if (undom !== null) return undom
             }
-            next.banned.delete(a.subject)
           }
+          if (a.banned) next.banned.add(a.subject)
+          else next.banned.delete(a.subject)
           break
         }
-        case 'withdraw': {
-          const refused = need('moderate', PAGE, 'withdrawing facts')
+        case 'withdraw':
+        case 'hide': {
+          const refused = need('moderate', PAGE, a.relation === 'withdraw' ? 'withdrawing facts' : 'hiding content')
           if (refused !== null) return refused
-          const signed = [...next.domainFinality].find(([, segments]) => segments.some(s => isSequencePolicy(s.verifier.policy) && s.verifier.policy.stateBefore !== undefined))
-          if (signed !== undefined) return reject('AUTHORITY_WITHDRAW_STATE_SIGNED', `the batches of ${signed[0]} name its state, and no fact leaves a state others signed: undo its effect with a new fact, or keep what needs moderation in another log`)
-          for (const id of a.factIds) next.withdrawn.add(id)
+          if (!next.domainFinality.has(a.domain)) return reject('AUTHORITY_UNKNOWN_DOMAIN', `no domain ${a.domain}`)
+          const ordered = (next.domainLane.get(a.domain) ?? []).some(s => s.lane === 'settled-sequence')
+          if (ordered && a.relation === 'withdraw') return reject('AUTHORITY_WITHDRAW_ORDERED', `${a.domain} has an order, and nobody takes a final fact out of it: hide its content, and undo its effect with a new fact`)
+          if (!ordered && a.relation === 'hide') return reject('AUTHORITY_HIDE_UNORDERED', `${a.domain} has no order of its own: withdraw the fact`)
+          for (const id of a.factIds) {
+            const key = domainFactKey(a.domain, id)
+            if (a.relation === 'withdraw') next.withdrawn.add(key)
+            else next.hidden.set(key, a.height)
+          }
           break
         }
         case 'quorum': {

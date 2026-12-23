@@ -41,7 +41,7 @@ export interface LogSessionPersistenceAccess {
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
-  ingestClaims(fact: SignedFact, timeMs?: number): void
+  ingestClaims(domain: string, fact: SignedFact, timeMs?: number): void
   readonly pendingOutbox: PendingOutboxItem[]
   /** Claims this device disproved (`StoredDisproof.disproof`), never taken again. */
   readonly disproved: Set<string>
@@ -131,7 +131,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
       if (!known.has(id)) {
         if (!storedFactIntact(id, fact)) continue
         known.set(id, fact)
-        session.ingestClaims(fact)
+        session.ingestClaims(domain, fact)
       }
       const origin = loaded.origins.get(id)
       if (origin !== undefined) session.restoreOwnWrite(domain, id, known.get(id)!, origin)
@@ -206,7 +206,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
       for (const [id,f] of loaded.facts.get(domain) ?? []) {
         if (known.has(id) || !storedFactIntact(id, f)) continue
         known.set(id,f)
-        session.ingestClaims(f)
+        session.ingestClaims(domain, f)
         added++
       }
       if (!received.locked && advance(domain) || added || authority.added || authorityAdvanced || anchored.has(domain) || disproved.has(domain)) {

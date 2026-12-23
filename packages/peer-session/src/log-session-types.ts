@@ -258,6 +258,12 @@ export interface LogCheckpoint {
   readonly claim: LogCheckpointClaim
   readonly bundle?: { readonly roots: readonly string[]; readonly refs: readonly unknown[] }
 }
+/** A checkpoint as its publisher hands it to the service. */
+export interface PublishedCheckpoint extends LogCheckpoint {
+  readonly domain: string
+  /** The content its state names, by root: what the service goes on handing out when the entries that brought it are gone. */
+  readonly content: readonly string[]
+}
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
   /** For complete first pages only, the paired entry and statement positions and row counts. */
@@ -670,6 +676,8 @@ export interface FoldedCommand {
   readonly authorTimeMs: number | null
   /** The request it carries: the fact's signed command id, else its fact id. */
   readonly operationId: string
+  /** The log hid its content (`SettledCommand.hidden`). */
+  readonly hidden?: true
   /** Present on an import (`SettledCommand.imported`). */
   readonly imported?: ImportedCommand
   /** Whether it is final (`LogSession.factStatus`). */
@@ -959,8 +967,8 @@ export interface SettledCommand {
    * the fold's call: see the parts' outcomes). Absent on a fact without one.
    */
   readonly credentialAccount?: string
-  /** The log withdrew it (`withdraw`): it never happened, and no part folds. */
-  readonly withdrawn?: true
+  /** The log hid its content (`hide`): its parts carry no `input`, and what they did stays. */
+  readonly hidden?: true
   /**
    * Present on an import (`importFamilyFacts`): the family command it carries as its author signed
    * it in another log, and who imported it. `factId` and `authorTimeMs` above are the import's (its

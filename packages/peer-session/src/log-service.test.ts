@@ -633,7 +633,7 @@ describe('hosted log service', () => {
       expect((await host.submitEntry(logId, { domain: 'public', publicFact })).ok).toBe(true)
       expect(await host.holdsContent(logId, [hash])).toEqual({ held: [hash] })
       expect(await blobs.keys(`log/${logId}/c/`)).toEqual([`log/${logId}/c/${hash}`])
-      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, signer: owner, bundle: { refs: [hash], roots: [hash] } })
+      await publishCheckpointClaim(host, logId, { domain: 'public', throughMs: signed.issuedAtMs, stateRoot: hash, content: [], signer: owner, bundle: { refs: [hash], roots: [hash] } })
       const readStart = keys.length
       writes = 0
       await host.boot({ logId, authProof: createBootAuthProof(owner, logId, 'boot', signed.issuedAtMs) })

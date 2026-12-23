@@ -106,7 +106,7 @@ gives to different people. Merging any of them would force a page to over-grant.
 | `seal` | any target | freezing a sealable thing (§2.7) | the `has('admin')` check on `seal` |
 | `anchor` | domain | signing anchor, settlement and finality statements. A verifier's signer or committee context is `holders('anchor', domain:d, cut)`. | "owner or admin" in `DEFAULT_SETTLEMENT` and role-based committees (offline policies stay key lists, §8) |
 | `decide` | domain | deciding derivations | `derivation_deciders.roles` |
-| `moderate` | page, domain | `ban`, `withdraw`, `bad_notice_confirm` | `has('admin')` on these |
+| `moderate` | page, domain | `ban`, `withdraw`, `hide`, `bad_notice_confirm` | `has('admin')` on these |
 
 **`decide` judges a claim under the latest authority, on purpose.** A replica takes an execution
 claim only while its signer holds `decide` on the domain under the latest authority it holds. The
@@ -159,8 +159,8 @@ so every page starts with the same five roles:
 These reproduce today's chain: owner > admin > key-courier > writer > reader, with `admin`
 holding `bind`/`admit` and only `owner` holding today's `admin` action. `anchor` goes to owners
 and administrators, as the settlement signers do today (`DEFAULT_SETTLEMENT`: owners and admins).
-`moderate` and `seal` stay owner-only by default, as `ban`, `withdraw` and `seal` are today. A page that wants
-administrators to moderate adds `moderate` to `admin`, which is one data edit. There are two
+`moderate` and `seal` stay owner-only by default, as `withdraw`, `hide` and `seal` are today. A page that wants
+administrators to moderate (they may ban, by `admit`) adds `moderate` to `admin`, which is one data edit. There are two
 differences:
 
 - `courier` no longer implies `write`. The old chain gave couriers write only because ranks are
@@ -178,8 +178,9 @@ There is one grant per (subject, role, target). Granting again replaces `until`.
 
 **Dominance.** To grant, change or revoke role `R` on target `T`, the author must hold `admit` on
 `T` and every capability in `R` on `T`. Revoking a device or banning a principal is a whole-subject
-action: the author must hold every capability the subject holds anywhere. Lifting a ban is the
-same action, judged as if the ban were lifted (a banned principal acts as nothing). Adding a member to
+action: the author must hold every capability the subject holds anywhere. For an account that is
+what the account holds and what each of its devices holds, since a role mostly sits on the device
+(devices already removed don't count). Lifting a ban is the same action, judged as if the ban were lifted (a banned principal acts as nothing). Adding a member to
 group `G` means holding every capability `G` holds (`subject_cap(G, …)`, which is small).
 Invites (`invite` with role, target, `maxUses`, expiry) and join approval follow the same rule
 when they are created.
@@ -308,7 +309,8 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 |---|---|
 | `grant`, `revoke_grant`, `invite`, `revoke_invite`, `approve_join` | `admit` (T) + D |
 | `decline_join`, `member_wrap_key` | `admit` (page) |
-| `revoke_device`, `ban` | `admit` / `moderate` (page) + D over the subject |
+| `revoke_device` | `admit` (page) + D over the subject |
+| `ban`, and lifting one | `admit` or `moderate` (page) + D over the subject; for an account, over it and each of its devices not removed |
 | `group`, `group_member` | `admit` (page) + D over the group |
 | `role`, `capability`, `target_policy`, `quorum`, `delegate`, `guardians`, `history_retention`, `route`, `domain_lane`, `domain_finality`, `domain_privacy`, `registry_entry`, `authority_rules`, admission widening | `govern` (page) |
 | admission tightening | `admit` (page) |
@@ -316,7 +318,7 @@ Every assertion has exactly one check, `can(author, cap, target)`, plus dominanc
 | `bind`, `release`, `unrelease`, `import` (non-relay) | `bind` (topic/branch/page) |
 | `import` (relay), `wrap_key`, `display_name`, `handle` (own), `bad_notice` | `read` (page) |
 | `group_epoch`, `group_pseudonyms` | `courier` (keys:g), or `write` for a stale group or one whose current epoch a reader's expiry passed (`group_epoch` only: the healing rule) |
-| `withdraw`, `bad_notice_confirm` | `moderate` (domain of the facts / page) |
+| `withdraw`, `hide`, `bad_notice_confirm` | `moderate` (page) |
 | `handle` for another principal (moderation rename) | `moderate` (page) + D over the subject |
 | `join`, `redeem`, `recovery_*`, `propose`/`endorse`/`withdraw_proposal` | Unchanged: self-authenticating (attestation, invite key, guardian share, quorum membership) |
 

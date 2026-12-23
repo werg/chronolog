@@ -28,6 +28,7 @@ import {
   deviceSubjectOf,
   evaluationOf,
   grantKey,
+  guestMaySignal,
   guestStanding,
   isMember,
   pageRoleOf,
@@ -287,6 +288,52 @@ describe('authority as signed facts', () => {
     expect(s.submit(s.owner, [{ relation: 'ban', subject: admin.publicKeyHex, banned: false }]).ok).toBe(true)
     expect(s.can(admin, 'admit')).toBe(true)
     expectReplayAgrees(s)
+  })
+
+  it('banning an account, and lifting that, needs dominance over the account and every device of it that is not removed', () => {
+    const s = setup()
+    const [mod, host, co, laptop, old, guest] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
+    expect(s.submit(s.owner, [
+      { relation: 'role', name: 'mod', label: 'Moderator', caps: ['decide', 'moderate', 'read', 'write'] },
+      { relation: 'role', name: 'host', label: 'Host', caps: ['admit', 'decide', 'read', 'write'] },
+    ])).toMatchObject({ ok: true })
+    expect(s.submit(s.owner, [
+      ...admitAs(mod.publicKeyHex, 'mod'), ...admitAs(host.publicKeyHex, 'host'),
+      // The account holds nothing itself: each device of it holds its own role
+      ...admitAs(co.publicKeyHex, 'owner', 'acct:co'), ...admitAs(laptop.publicKeyHex, 'reader', 'acct:co'),
+      ...admitAs(guest.publicKeyHex, 'writer', 'acct:guest'), ...admitAs(old.publicKeyHex, 'owner', 'acct:guest'),
+    ])).toMatchObject({ ok: true })
+    const ban = (accountId: string, banned: boolean): AuthorityAssertion[] => [{ relation: 'ban', subject: `account:${accountId}`, banned }]
+    for (const who of [mod, host]) {
+      expect(s.submit(who, ban('acct:co', true))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+      expect(s.submit(who, ban('acct:guest', true))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    }
+    expect([s.can(co, 'govern'), s.can(guest, 'write')]).toEqual([true, true])
+    // A removed device counts for nothing: what is left of the account is a writer. `admit` is enough, as `moderate` is
+    expect(s.submit(s.owner, [{ relation: 'revoke_device', principalHex: old.publicKeyHex }]).ok).toBe(true)
+    for (const who of [mod, host]) {
+      expect(s.submit(who, ban('acct:guest', true)).ok).toBe(true)
+      expect(s.can(guest, 'write')).toBe(false)
+      expect(s.submit(who, ban('acct:guest', false)).ok).toBe(true)
+      expect(s.can(guest, 'write')).toBe(true)
+    }
+    // Lifting a ban gives the devices back what they hold, so it is judged like banning
+    expect(s.submit(s.owner, ban('acct:co', true)).ok).toBe(true)
+    expect(s.can(co, 'govern')).toBe(false)
+    for (const who of [mod, host]) expect(s.submit(who, ban('acct:co', false))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    // A writer bans nobody, and nobody bans the creator, by key or account
+    expect(s.submit(guest, ban('acct:nobody', true))).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
+    expect(s.submit(s.owner, ban('acct:owner', true))).toMatchObject({ ok: false })
+    expectReplayAgrees(s)
+  })
+
+  it('signals and links hold back a joined device of a banned account, not only its key, also where anyone may write', () => {
+    const s = setup({ grants: OPEN })
+    const device = createLogIdentity(), stranger = createLogIdentity()
+    expect(s.submit(s.owner, admitAs(device.publicKeyHex, 'writer', 'acct:a')).ok).toBe(true)
+    expect(guestMaySignal(s.regs(), device.publicKeyHex, null, 1_000)).toBe(true)
+    expect(s.submit(s.owner, [{ relation: 'ban', subject: 'account:acct:a', banned: true }]).ok).toBe(true)
+    expect([guestMaySignal(s.regs(), device.publicKeyHex, null, 1_000), guestMaySignal(s.regs(), stranger.publicKeyHex, null, 1_000)]).toEqual([false, true])
   })
 
   it('marks a key group stale at the first fact past a reader\'s grant expiry, and its next epoch clears it', () => {
@@ -938,7 +985,7 @@ describe('host actions need signed facts or signed requests', () => {
     await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
     const { nowMs: throughMs } = host.info()
     const cut = { logId: genesis.logId, domain: 'public', throughMs, stateRoot: 'e'.repeat(64) }
-    const checkpoint = (signer: LogPrincipalIdentity) => ({ domain: cut.domain, throughMs, stateRoot: cut.stateRoot, claim: signCheckpointClaim(signer, cut) })
+    const checkpoint = (signer: LogPrincipalIdentity) => ({ domain: cut.domain, throughMs, stateRoot: cut.stateRoot, content: [], claim: signCheckpointClaim(signer, cut) })
     for (const signer of [writer, outsider]) {
       await expect(host.publishCheckpoint(genesis.logId, checkpoint(signer))).rejects.toThrow(/UNAUTHORIZED/u)
     }
@@ -1787,7 +1834,7 @@ describe('keyrings', () => {
     expect(used.submit(used.owner, admitKeyringAs(keyring.publicKeyHex, 'reader', 'recovery')).ok).toBe(true)
     const keys = Object.keys(fresh.toRecord())
     expect(keys).toEqual(Object.keys(used.regs().toRecord()))
-    expect(keys).toEqual(expect.arrayContaining(['keyringScopes', 'capabilities', 'groupMembers', 'cuts', 'defaultRole', 'guestLimits', 'approvalScope', 'quorum', 'proposals', 'delegations', 'guardians', 'recoveryRequests', 'historyRetention', 'banned', 'withdrawn', 'displayNames', 'domainUses', 'registry']))
+    expect(keys).toEqual(expect.arrayContaining(['keyringScopes', 'capabilities', 'groupMembers', 'cuts', 'defaultRole', 'guestLimits', 'approvalScope', 'quorum', 'proposals', 'delegations', 'guardians', 'recoveryRequests', 'historyRetention', 'banned', 'withdrawn', 'hidden', 'displayNames', 'domainUses', 'registry']))
     // An unset scalar register still takes its row, so its root does not depend on whether it was ever set
     const scalars = registerRowChanges(null, fresh).filter(row => row.kind === 'v').map(row => row.field)
     expect(scalars).toEqual(expect.arrayContaining(['defaultRole', 'guestLimits', 'approvalScope', 'quorum', 'guardians', 'historyRetention']))

@@ -44,7 +44,7 @@ import { bytesToHex, concatBytes, hexToBytes, sha256Sync } from '@chronolog/cano
 import { computeFactId, decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { buildProllyTree, prollyTreeRoot, rangeProllyEntries, type ProllyEntry } from '@chronolog/prolly'
 import { casRef, computeCasHash, parseCasRef, type ContentAddressedStore } from '@chronolog/records'
-import { AUTHORITY_DOMAIN, prepareAuthorityHooks, genesisLogId, opensGuestWrites } from './datalog-authority.js'
+import { AUTHORITY_DOMAIN, factsNamedIn, prepareAuthorityHooks, genesisLogId, opensGuestWrites } from './datalog-authority.js'
 import { domainLabel, GENESIS_POSITION } from './domain-records.js'
 import { registryAt } from './datalog-authority.js'
 import { laneSegments, SessionLanes } from './log-session-lane.js'
@@ -377,13 +377,15 @@ function decide(input: DecisionInput): Decision | null {
   const book = new AnchorBook(input.genesis.logId, input.domain)
   const view = new LogAuthorityView(input.genesis)
   view.ingest(input.authorityFacts)
-  const excluded = input.excluded ?? new Set<string>()
-  const all: HeldFact[] = [...input.held].map(([id, h]) => ({ id, aliases: [id, ...(h.aliases ?? [])], t: h.shownTime ?? 0 }))
-  // As the runtime's proposal: an excluded fact is decided elsewhere (its aliases' listings block nothing)
-  const facts = all.filter(f => !excluded.has(f.id))
   // The authority is final through the genesis from the start (as the session's #decideRaw)
   const ceiling = Math.max(input.ceiling ?? Number.NEGATIVE_INFINITY, input.genesis.createdAtMs - 1)
-  const decidedElsewhere = new Set(all.filter(f => excluded.has(f.id)).flatMap(f => f.aliases))
+  const excluded = input.excluded ?? new Set<string>()
+  // What the log withdrew counts nowhere: neither accepted nor refused, and its listings block nothing
+  const withdrawn = authority ? new Set<string>() : factsNamedIn(view.atTime(ceiling).registers.withdrawn, input.domain)
+  const all: HeldFact[] = [...input.held].map(([id, h]) => ({ id, aliases: [id, ...(h.aliases ?? [])], t: h.shownTime ?? 0 }))
+  // As the runtime's proposal: an excluded fact is decided elsewhere (its aliases' listings block nothing)
+  const facts = all.filter(f => !excluded.has(f.id) && !withdrawn.has(f.id))
+  const decidedElsewhere = new Set([...withdrawn, ...all.filter(f => excluded.has(f.id) || withdrawn.has(f.id)).flatMap(f => f.aliases)])
   const decided = new Map<string, SegmentDecision>()
   const segmentOf = (b: AnchorSegment): SegmentDecision => {
     const key = `${b.from}\0${bytesToHex(encodeKernelCbor(anchorQuorumBinding(b.policy)))}`
@@ -538,7 +540,7 @@ function quotaOutcome(input: Omit<DecisionInput, 'excluded'>, own: readonly Sign
     for (const fact of d.facts) {
       const id = computeFactId(fact), t = fact.authorTime ?? 0
       // A fact its verifier refused, or a withdrawn one, counts toward nothing
-      if (trials[i]?.refused.has(id) === true || view.withdrawn(id, Number.MAX_SAFE_INTEGER)) continue
+      if (trials[i]?.refused.has(id) === true || view.withdrawn(d.domain, id)) continue
       const item = guestQuotaItem(id, fact, genesis, view.registersAt(t))
       if (item !== null) items.push(item)
     }

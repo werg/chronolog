@@ -38,7 +38,7 @@ const loadDerivationModule = (): Promise<DerivationModule> => {
 }
 
 export interface LogSessionDerivationsAccess {
-  readonly claimFacts: Map<string, { readonly fact: SignedFact; readonly timeMs: number }>
+  readonly claimFacts: Map<string, { readonly domain: string; readonly fact: SignedFact; readonly timeMs: number }>
   readonly now: () => number
   /** Run work that executes derivations, fetching the content it reaches for (`LogSession.#withContent`). */
   withContent<T>(work: () => Promise<T>): Promise<T>
@@ -94,9 +94,9 @@ export interface LogSessionDerivationsAccess {
 }
 
 /** Index a fact's execution claims (kept until the derivation module loads). */
-export function ingestClaims(session: LogSessionDerivationsAccess, fact: SignedFact, timeMs?: number): void {
+export function ingestClaims(session: LogSessionDerivationsAccess, domain: string, fact: SignedFact, timeMs?: number): void {
   if (fact.parts.some(p => p.kind === 'assertion' && p.relation === 'claim')) {
-    session.claimFacts.set(computeFactId(fact), { fact, timeMs: timeMs ?? fact.authorTime ?? session.now() })
+    session.claimFacts.set(computeFactId(fact), { domain, fact, timeMs: timeMs ?? fact.authorTime ?? session.now() })
   }
   if (session.derivationClaims !== null) session.derivationClaims.ingest(fact)
   else session.claimBacklog?.push(fact)
@@ -105,8 +105,8 @@ export function ingestClaims(session: LogSessionDerivationsAccess, fact: SignedF
 /** Whether an indexed claim's signer held `decide` on the page (`canDecideDerivation`). */
 export function claimAllowed(session: LogSessionDerivationsAccess, claim: { readonly signerHex: string; readonly factId: string }): boolean {
   if (session.authorityView === null) return true
-  if (session.authorityView.withdrawn(claim.factId, Number.MAX_SAFE_INTEGER)) return false
   const meta = session.claimFacts.get(claim.factId)
+  if (meta !== undefined && session.authorityView.withdrawn(meta.domain, claim.factId)) return false
   return session.authorityView.canDecideDerivation(
     claim.signerHex,
     Number.MAX_SAFE_INTEGER,

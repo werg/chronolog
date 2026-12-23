@@ -361,10 +361,10 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     expect(reopened.session.pastCheckpointsOf('app').map(c => c.throughMs)).toEqual([first!.throughMs])
     expect(await seen(reopened, { atMs: first!.throughMs })).toEqual({ ...atFirst, cost: { reused: 0, folded: 0 } })
 
-    // A withdrawal after a checkpoint outdates it: the read folds from the genesis, and the fact counts for nothing
+    // A withdrawal after a checkpoint outdates it: the read folds from the genesis, without the fact
     await writer.withdraw([ids[0]!])
     await settle()
     await replay.caughtUp()
-    expect(await seen(replay, { factId: ids[5]! })).toMatchObject({ n: { n: 5 }, cost: { reused: 0, folded: 6 } })
+    expect(await seen(replay, { factId: ids[5]! })).toMatchObject({ n: { n: 5 }, cost: { reused: 0, folded: 5 } })
   })
 })

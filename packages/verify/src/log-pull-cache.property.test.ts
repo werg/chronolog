@@ -152,7 +152,7 @@ describe('Layer 3: cached public pulls after notices', () => {
               await authority(...admitAs(createLogIdentity().publicKeyHex, 'reader'))
             } else if (s.kind === 'withdraw') {
               // The service drops the withdrawn body: a pull's answer changes once the withdrawal is stored
-              if (settled.length > 0) await authority({ relation: 'withdraw', factIds: [settled[s.pick % settled.length]!] })
+              if (settled.length > 0) await authority({ relation: 'withdraw', domain: 'app', factIds: [settled[s.pick % settled.length]!] })
             } else if (s.kind === 'signal') {
               // A participant's signal moves the ring's cursor
               ringSeq += 1

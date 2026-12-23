@@ -9,7 +9,7 @@ import { computeFactId, type GuestStanding, type SignedFact } from '@chronolog/k
 import { bytesToHex, sha256Sync } from '@chronolog/canonical'
 import { logCapabilitiesOf } from '@chronolog/protocol'
 import { can as canOn, capsOf, PAGE, targetKind, type AuthorityState } from '@chronolog/authority'
-import {
+import { domainFactKey,
   AuthorityRegisters,
   applyAuthorityFact,
   bindingProgramHash,
@@ -456,10 +456,16 @@ export class LogAuthorityView {
     return this.atTime(cutTimeMs).registers.accounts.get(deviceHex)
   }
 
-  /** Whether fact `factId` was withdrawn (`withdraw`) as of `cutTimeMs`. */
-  withdrawn(factId: string, cutTimeMs: number): boolean {
-    const regs = this.atTime(cutTimeMs).registers
-    return regs.withdrawn.size > 0 && regs.withdrawn.has(factId)
+  /** Whether the fact or entry `id` of `domain` was withdrawn (`withdraw`) as of `cutTimeMs` (now, where absent). */
+  withdrawn(domain: string, id: string, cutTimeMs?: number): boolean {
+    const { withdrawn } = cutTimeMs === undefined ? this.latest().registers : this.atTime(cutTimeMs).registers
+    return withdrawn.size > 0 && withdrawn.has(domainFactKey(domain, id))
+  }
+
+  /** The height that settled the fact or entry `id` of `domain` whose content is hidden (`hide`) now; undefined: it is not. */
+  hidden(domain: string, id: string): number | undefined {
+    const { hidden } = this.latest().registers
+    return hidden.size === 0 ? undefined : hidden.get(domainFactKey(domain, id))
   }
 
   isSealed(action: string, resource: string, cutTimeMs: number): boolean {
