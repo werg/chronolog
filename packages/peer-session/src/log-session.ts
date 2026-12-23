@@ -1,5 +1,5 @@
 import type { JsonValue } from '@chronolog/protocol'
-import { type SharedMap, TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
+import { type SharedMap, TopicPageMiss, decodeAnyEntry, decodeKernelCbor } from '@chronolog/kernel'
 import { DomainStates } from './log-session-states.js'
 import { ContentPlaceMissing, type StateKey, type StateNode, type StateRef } from './domain-tree.js'
 import { openSealedContent, sealContent } from './log-sealed-content.js'
