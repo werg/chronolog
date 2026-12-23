@@ -1122,7 +1122,8 @@ export class DemandVfs {
     else if (path?.ns === 'pkg') {
       const node = this.#pkg.stat(path.sub)
       if (node?.kind === 'file') content = node.reader
-    } else if (path?.ns === 'chronolog') {
+    } else if (path?.ns === 'bin') content = this.#pkg.command(path.sub.slice(1))?.reader
+    else if (path?.ns === 'chronolog') {
       const node = this.#chronologFs?.stat(path.sub)
       if (node) content = chronologFileContent(node)
     }

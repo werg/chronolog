@@ -150,3 +150,10 @@ it('gives a descriptor the lowest number that is free', async () => {
   // Without the profile the numbers go up, and only then start again
   expect((await run(steps, { posix: false })).stdout).toBe('04 05 00 06 00 07 08 ')
 })
+
+it('reads a command\'s program in /bin and /usr/bin, and finds none where there is no command', async () => {
+  const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const tool = await putPackageDag(cas, { name: 'tool', runtime: 'wasi-proc-v3', tool: { bin: { tool: 'lib/tool.wasm' } }, files: { 'lib/tool.wasm': utf8('its bytes') } }, 'public')
+  expect((await run([['cat', 'bin/tool'], ['cat', 'usr/bin/tool'], ['cat', 'bin/none']], { cas, over: { packages: { tool: tool.ref } } })).stdout)
+    .toBe('00 its bytes 00 its bytes 44  ')
+})
