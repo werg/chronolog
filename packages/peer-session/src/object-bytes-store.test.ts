@@ -189,29 +189,39 @@ describe('object-bytes-store', () => {
     }
   })
 
-  it('carries on a log written before the tail, whose garbage and direct content are objects of their own', async () => {
+  it('moves a long list of retired names to a record, which a sweep deletes with what it names', async () => {
     clearObjectStoreCaches()
     const mem = createMemoryBucket()
-    const prefix = 'logs/before/'
+    const prefix = 'logs/spill/'
     const base = `${prefix}log-store/`
-    const b64 = (text: string) => btoa(text)
-    await mem.bucket.put(`${base}index/one`, JSON.stringify([[['l:a', { data: b64('1') }], ['l:b', { object: `${base}body`, size: 13_000 }]]]))
-    await mem.bucket.put(`${base}body`, new Uint8Array(13_000).fill(3))
-    await mem.bucket.put(`${base}old`, new Uint8Array(1))
-    await mem.bucket.put(`${base}gc/r1`, JSON.stringify([{ name: `${base}old`, key: 'l:b' }, { name: `${base}body`, key: 'l:b' }]))
-    await mem.bucket.put(`${prefix}log-cas-kv/cas/x`, utf8('direct'))
-    await mem.bucket.put(`${base}manifest`, JSON.stringify({ leaves: [['l:a', 'index/one', 0]], bytes: 13_001 }))
+    const bodies = () => [...mem.objects.keys()].filter(k => k.startsWith(base) && !/log-store\/(manifest|index\/|gc\/)/.test(k)).length
+    const records = () => [...mem.objects.keys()].filter(k => k.startsWith(`${base}gc/`)).length
+    const later = { now: Date.now() + 3_600_000 }
+    const names = Array.from({ length: 1030 }, (_, i) => `k/${i}`)
+    const body = new Uint8Array(12_289).fill(3)
+    await transactObjectLogStore(mem.bucket, prefix, async s => {
+      await s.store.putMany!(names.map(key => ({ key, value: body })))
+      await s.store.put('kept', body)
+    })
+    await transactObjectLogStore(mem.bucket, prefix, s => s.store.deleteMany!(names))
+    expect(records()).toBe(0)
 
-    await transactObjectLogStore(mem.bucket, prefix, s => s.store.put('c', utf8('2')))
-    const snap = await openObjectLogSnapshot(mem.bucket, prefix)
-    expect(await snap.store.keys!('')).toEqual(['a', 'b', 'c'])
-    expect(await snap.store.get('b')).toEqual(new Uint8Array(13_000).fill(3))
-    expect(await snap.casStore.get('cas/x')).toEqual(utf8('direct'))
-    // The record names one body that is still used: only the other goes
-    expect(await sweepObjectLogGarbage(mem.bucket, prefix, { now: Date.now() + 3_600_000 })).toBe(1)
-    expect(mem.objects.has(`${base}old`)).toBe(false)
-    expect(mem.objects.has(`${base}body`)).toBe(true)
-    // Swept once, the log is never listed again
+    // The next commit moves them; one that loses the race to it leaves no record of its own
+    const loser = await openObjectLogSnapshot(mem.bucket, prefix)
+    await transactObjectLogStore(mem.bucket, prefix, s => s.store.put('small', utf8('1')))
+    await loser.store.delete('kept')
+    expect(await loser.commit()).toBe(false)
+    expect(records()).toBe(1)
+
+    await transactObjectLogStore(mem.bucket, prefix, s => s.store.put('kept', body.slice().fill(4)))
+    expect(records()).toBe(1)
+    expect(bodies()).toBe(1032)
+    // Within the grace period nothing goes
+    expect(await sweepObjectLogGarbage(mem.bucket, prefix)).toBe(0)
+    expect(await sweepObjectLogGarbage(mem.bucket, prefix, later)).toBeGreaterThanOrEqual(1031)
+    expect([bodies(), records()]).toEqual([1, 0])
+    expect(await (await openObjectLogSnapshot(mem.bucket, prefix)).store.get('kept')).toEqual(body.slice().fill(4))
+    // Swept once, the log is not listed again
     mem.bucket.list = () => { throw new Error('listed') }
     expect(await sweepObjectLogGarbage(mem.bucket, prefix)).toBe(0)
   })
@@ -320,14 +330,12 @@ describe('object-bytes-store', () => {
     expect(got.every(v => v !== null)).toBe(true)
     expect(mem.counts().getCount).toBeLessThanOrEqual(4)
 
-    // Warm isolate: 20 concurrent absent-key misses trigger ZERO direct log-cas-kv 404 probes
-    // and at most 1 packed-manifest refresh GET (deduplicated)
+    // Warm isolate: 20 concurrent absent-key misses cost at most 1 packed-manifest refresh GET (deduplicated)
     mem.resetCounts()
     const warmSnap = await openObjectLogSnapshot(mem.bucket, prefix)
     const missingKeys = Array.from({ length: 20 }, (_, i) => `log/l1/c/${String(900 + i).padStart(64, '0')}`)
     const misses = await warmSnap.casStore.getMany!(missingKeys)
     expect(misses.every(v => v === null)).toBe(true)
-    expect(mem.counts().getKeys.filter(k => k.includes('log-cas-kv/')).length).toBe(0)
     const manifestGets = mem.counts().getKeys.filter(k => k === `${prefix}log-cas-store/manifest`).length
     expect(manifestGets).toBeLessThanOrEqual(1)
     expect(mem.counts().getCount).toBeLessThanOrEqual(2)

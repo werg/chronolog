@@ -9,7 +9,7 @@
  * - Values over 12 KiB are objects of their own, staged before the manifest that names them.
  * - Content (`casStore`) leaves the tail in batches, into 512 KiB packs under
  *   `<prefix>log-cas-store/manifest`. A Bloom filter in that manifest, cached per isolate, answers
- *   misses without a read. (`<prefix>log-cas-kv/` is only read: logs written before content was packed.)
+ *   misses without a read.
  * - The manifest also lists what commits retired. Readers of an older manifest get a grace period; a
  *   later fold or `sweepObjectLogGarbage` then deletes it.
  */
@@ -86,7 +86,6 @@ export interface ObjectLogStoreOptions {
 
 type Value = { readonly data: string } | { readonly object: string; readonly size: number }
 type Leaf = [string, Value][]
-type Garbage = { readonly name: string; readonly key?: string }
 /** A change the index does not hold yet (null: deleted). */
 type TailRow = readonly [key: string, value: Value | null]
 type Gone = readonly [name: string, retiredAtMs: number]
@@ -94,17 +93,14 @@ type Part = [pack: string, offset: number]
 type Boundary = [first: string, pack: string, offset: number, additions?: Part]
 type Manifest = {
   readonly bytes: number
-  readonly leaves?: Boundary[]
-  /** The index of a manifest with a tail: under another name, so a host that knows no tails fails instead of losing one. */
-  readonly tree?: Boundary[]
+  readonly leaves: Boundary[]
   readonly tail?: readonly TailRow[]
   /** Packs and bodies earlier commits retired, not deleted yet. */
   readonly gone?: readonly Gone[]
-  /** No `gc/` record exists: only a manifest that never spilled `gone`, or was swept since, says so. */
-  readonly swept?: true
+  /** `gc/` records of retired names may exist. */
+  readonly spilled?: true
+  /** The filter over the keys of a content store. */
   readonly bloom?: string
-  /** No content of this log is under `log-cas-kv/`. */
-  readonly packedOnly?: boolean
 }
 
 /** Pack small records (including 4 KiB WASI RAM pages and ML-DSA-65 signed facts) inline in index packs. */
@@ -309,7 +305,7 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
   } else {
     const tMget = performance.now()
     object = await bucket.get(head)
-    manifest = object ? await object.json<Manifest>() : { leaves: [], bytes: 0, swept: true }
+    manifest = object ? await object.json<Manifest>() : { leaves: [], bytes: 0 }
     exists = object !== null
     if (stats) {
       if (isCas) { stats.cgetN += 1; stats.cgetMs += performance.now() - tMget }
@@ -317,10 +313,9 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
     }
     if (isCas) packedManifests.set(head, { ...manifest, exists }, bucket)
   }
-  const { bytes } = manifest
-  const leaves = manifest.tree ?? manifest.leaves ?? []
+  const { bytes, leaves } = manifest
   const tail = new Map<string, Value | null>(manifest.tail ?? [])
-  const bloomBytes = typeof manifest.bloom === 'string' ? decodeBase64(manifest.bloom) : null
+  const bloomBytes = manifest.bloom === undefined ? new Uint8Array(OBJECT_STORE_CAS_BLOOM_BYTES) : decodeBase64(manifest.bloom)
   const graceMs = opts.readerGraceMs ?? READER_GRACE_MS
   const dirty = new Map<string, Uint8Array | null>()
   const cached = new Map<string, Promise<Leaf[]>>()
@@ -523,7 +518,7 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
     const pending: { name: string; value: Uint8Array | string; index?: Leaf[] }[] = []
     let next = leaves
     let gone = manifest.gone ?? []
-    let swept = manifest.swept === true
+    let spilled = manifest.spilled === true
     const rows = new Map(tail)
     const cleanup = async () => {
       for (let i = 0; i < staged.length; i += 1000) await bucket.delete(staged.slice(i, i + 1000))
@@ -559,12 +554,13 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
         throw (onStorageLimit ?? defaultStorageLimitError)(total + extraBytes, maxBytes)
       }
       if ([...rows].reduce((sum, row) => sum + rowCost(row), 0) > tailBytes) await fold()
-      gone = [...gone, ...retired.map((name): Gone => [name, now])]
-      if (gone.length > MAX_GONE) {
-        pending.push({ name: base + 'gc/' + crypto.randomUUID(), value: JSON.stringify(gone.map(([name]): Garbage => ({ name }))) })
+      // A record names only what a manifest already retired: this commit may yet lose
+      if (gone.length > 0 && gone.length + retired.length > MAX_GONE) {
+        pending.push({ name: base + 'gc/' + crypto.randomUUID(), value: JSON.stringify(gone.map(([name]) => name)) })
         gone = []
-        swept = false
+        spilled = true
       }
+      gone = [...gone, ...retired.map((name): Gone => [name, now])]
       for (let i = 0; i < pending.length; i += OBJECT_STORE_STAGE_WRITE_PARALLEL) {
         const batch = pending.slice(i, i + OBJECT_STORE_STAGE_WRITE_PARALLEL)
         staged.push(...batch.map(({ name }) => name))
@@ -671,24 +667,19 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
       }
     }
 
-    let nextBloom: string | undefined
+    let bloom: string | undefined
     if (isCas) {
-      const nextBloomBytes = bloomBytes
-        ? bloomBytes.slice()
-        : (leaves.length === 0 ? new Uint8Array(OBJECT_STORE_CAS_BLOOM_BYTES) : null)
-      if (nextBloomBytes) {
-        for (const [k, v] of dirty) if (v !== null) bloomAdd(nextBloomBytes, k)
-        nextBloom = encodeBase64(nextBloomBytes)
-      }
+      const bits = bloomBytes.slice()
+      for (const [k, v] of dirty) if (v !== null) bloomAdd(bits, k)
+      bloom = encodeBase64(bits)
     }
-    const nextPackedOnly = manifest.packedOnly === true || !exists
     const nextManifest: Manifest = {
       bytes: total,
-      ...(rows.size ? { tree: next, tail: [...rows].sort(([a], [b]) => cmp(a, b)) } : { leaves: next }),
+      leaves: next,
+      ...(rows.size ? { tail: [...rows].sort(([a], [b]) => cmp(a, b)) } : {}),
       ...(gone.length ? { gone } : {}),
-      ...(swept ? { swept: true as const } : {}),
-      ...(nextBloom !== undefined ? { bloom: nextBloom } : {}),
-      ...(nextPackedOnly ? { packedOnly: true } : {}),
+      ...(spilled ? { spilled: true as const } : {}),
+      ...(bloom !== undefined ? { bloom } : {}),
     }
     const tMput = performance.now()
     const won = await bucket.put(head, JSON.stringify(nextManifest), {
@@ -713,9 +704,7 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
   return {
     exists,
     fromCache: cachedManifest !== undefined,
-    packedOnly: manifest.packedOnly === true,
-    mayContain: (key: string) => bloomBytes === null || bloomMayContain(bloomBytes, key),
-    leaves,
+    mayContain: (key: string) => bloomMayContain(bloomBytes, key),
     bytes,
     dirty,
     view,
@@ -733,18 +722,12 @@ async function openBtree(bucket: ObjectStorageBucket, opts: BtreeOptions) {
       for (let i = 0; i < due.length; i += 1000) await bucket.delete(due.slice(i, i + 1000))
       return due.length
     },
-    swept: manifest.swept === true,
+    spilled: manifest.spilled === true,
     /** Say in the manifest that no `gc/` record is left (a manifest that moved on meanwhile is left alone). */
     async markSwept(): Promise<void> {
       if (object?.etag === undefined) return
-      await bucket.put(head, JSON.stringify({ ...manifest, swept: true }), { onlyIf: { etagMatches: object.etag } })
-    },
-    async referenced(candidate: Garbage): Promise<boolean> {
-      if (candidate.key === undefined) {
-        return candidate.name.startsWith(base) && referencedPacks(leaves).has(candidate.name.slice(base.length))
-      }
-      const value = await lookup(candidate.key)
-      return Boolean(value && 'object' in value && value.object === candidate.name)
+      const { spilled: _, ...rest } = manifest
+      await bucket.put(head, JSON.stringify(rest), { onlyIf: { etagMatches: object.etag } })
     },
     async lastKey(prefix: string): Promise<string | null> {
       const p = 'l:' + prefix
@@ -808,7 +791,6 @@ export async function openObjectLogSnapshot(
 ): Promise<ObjectLogSnapshot> {
   const rootPrefix = normalizePrefix(prefix)
   const base = `${rootPrefix}log-store/`
-  const casBase = `${rootPrefix}log-cas-kv/`
   const casPackBase = `${rootPrefix}log-cas-store/`
   const main = await openBtree(bucket, {
     base,
@@ -851,55 +833,26 @@ export async function openObjectLogSnapshot(
     return packedPromise
   }
 
-  let casIoActive = 0
-  const casIoQueue: (() => void)[] = []
-  const limitCasIo = async <T>(fn: () => Promise<T>): Promise<T> => {
-    if (casIoActive >= OBJECT_STORE_CAS_IO_PARALLEL) {
-      await new Promise<void>(resolve => casIoQueue.push(resolve))
-    }
-    casIoActive += 1
-    try {
-      return await fn()
-    } finally {
-      casIoActive -= 1
-      const next = casIoQueue.shift()
-      if (next) next()
-    }
-  }
-
   async function casGet(k: string): Promise<Uint8Array | null> {
     if (casDirty.has(k)) return casDirty.get(k)?.slice() ?? null
-    const hit = casValues.peek(casBase + k, bucket)
+    const hit = casValues.peek(casPackBase + k, bucket)
     if (hit !== undefined) return hit.slice()
     const recent = main.tailValue(CONTENT + k)
     if (recent && 'data' in recent) return decodeBase64(recent.data)
     const packed = await loadPacked()
-    if (packed.exists && packed.mayContain(CONTENT + k)) {
+    if (packed.mayContain(CONTENT + k)) {
       const fromPack = await packed.view(CONTENT).get(k)
       if (fromPack !== null) {
-        if (fromPack.length <= MAX_CACHED_BODY) casValues.set(casBase + k, fromPack.slice(), bucket)
+        if (fromPack.length <= MAX_CACHED_BODY) casValues.set(casPackBase + k, fromPack.slice(), bucket)
         return fromPack
-      }
-    }
-    if (!packed.packedOnly && !main.packedOnly) {
-      const obj = await limitCasIo(async () => {
-        const t0 = performance.now()
-        const got = await bucket.get(casBase + k)
-        if (stats) { stats.cgetN += 1; stats.cgetMs += performance.now() - t0 }
-        return got
-      })
-      if (obj) {
-        const value = new Uint8Array(await obj.arrayBuffer())
-        if (value.length <= MAX_CACHED_BODY) casValues.set(casBase + k, value, bucket)
-        return value.slice()
       }
     }
     if (packed.fromCache) {
       const freshPacked = await loadPacked(true)
-      if (freshPacked.exists && freshPacked.mayContain(CONTENT + k)) {
+      if (freshPacked.mayContain(CONTENT + k)) {
         const fromPack = await freshPacked.view(CONTENT).get(k)
         if (fromPack !== null) {
-          if (fromPack.length <= MAX_CACHED_BODY) casValues.set(casBase + k, fromPack.slice(), bucket)
+          if (fromPack.length <= MAX_CACHED_BODY) casValues.set(casPackBase + k, fromPack.slice(), bucket)
           return fromPack
         }
       }
@@ -996,7 +949,7 @@ export async function openObjectLogSnapshot(
       let added = 0
       for (const [key, value] of casDirty) {
         if (value === null) deletes.push(key)
-        else if (!writtenCas?.has(key) && !bytesEqual(casValues.peek(casBase + key, bucket) ?? null, value)) {
+        else if (!writtenCas?.has(key) && !bytesEqual(casValues.peek(casPackBase + key, bucket) ?? null, value)) {
           puts.push({ key, value })
           added += value.length
         }
@@ -1021,20 +974,19 @@ export async function openObjectLogSnapshot(
         if (moved.length || puts.length) await commitPackedCasBatch(bucket, rootPrefix, [...moved, ...puts], [], main.bytes, options, stats)
         for (const { key, value } of [...moved, ...puts]) {
           writtenCas?.add(key)
-          if (value.length <= MAX_CACHED_BODY) casValues.set(casBase + key, value.slice(), bucket)
+          if (value.length <= MAX_CACHED_BODY) casValues.set(casPackBase + key, value.slice(), bucket)
         }
       }
       if (deletes.length) {
         const packed = await loadPacked()
-        if (!packed.packedOnly && !main.packedOnly) for (let i = 0; i < deletes.length; i += 1000) await bucket.delete(deletes.slice(i, i + 1000).map(key => casBase + key))
         if (packed.exists) await commitPackedCasBatch(bucket, rootPrefix, [], deletes, main.bytes, options, stats)
         for (const key of deletes) {
           writtenCas?.delete(key)
-          casValues.delete(casBase + key)
+          casValues.delete(casPackBase + key)
         }
       }
       if (!await main.commit()) return false
-      if (inline) for (const { key, value } of puts) casValues.set(casBase + key, value.slice(), bucket)
+      if (inline) for (const { key, value } of puts) casValues.set(casPackBase + key, value.slice(), bucket)
       return true
     },
   }
@@ -1128,17 +1080,16 @@ export async function sweepObjectLogGarbage(
   let deleted = 0
   for (const isCas of [false, true]) {
     const base = `${rootPrefix}${isCas ? 'log-cas-store' : 'log-store'}/`
-    const open = () => openBtree(bucket, {
+    const state = await openBtree(bucket, {
       base,
       leafPayload: isCas ? CAS_LEAF_PAYLOAD : LEAF_PAYLOAD,
       indexPackBytes: isCas ? CAS_INDEX_PACK_BYTES : INDEX_PACK_BYTES,
       maxLeafRows: isCas ? 256 : 96,
     })
-    const state = await open()
     if (!state.exists) continue
     // Listed in the manifest until its next fold, which deletes them once more: a name is never used again
     deleted += await state.deleteGone(before)
-    if (state.swept) continue
+    if (!state.spilled) continue
     let cursor: string | undefined, waiting = false
     do {
       const batch = await bucket.list({ prefix: base + 'gc/', ...(cursor !== undefined ? { cursor } : {}) })
@@ -1146,11 +1097,7 @@ export async function sweepObjectLogGarbage(
         if (q.uploaded.getTime() >= before) { waiting = true; continue }
         const record = await bucket.get(q.key)
         if (!record) continue
-        const current = await open()
-        const expired: string[] = []
-        for (const item of await record.json<Garbage[]>()) {
-          if (!(await current.referenced(item))) expired.push(item.name)
-        }
+        const expired = await record.json<string[]>()
         for (let i = 0; i < expired.length; i += 1000) await bucket.delete(expired.slice(i, i + 1000))
         await bucket.delete(q.key)
         deleted += expired.length
