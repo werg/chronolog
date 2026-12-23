@@ -183,6 +183,55 @@ own clock before the binding arrived is folded and refused like any other write.
 This needs no consensus: each fact gets its own yes-or-no decision, and the two quorums intersect.
 Signers never have to agree on a sequence, because the order is authored.
 
+### The edge of a window
+
+A fact that reaches half of the signers just before its window closes and the other half just after
+has neither quorum, votes never change, and it stays undecided for good, with everything after it.
+One author can do that on purpose, and a slow connection does it by itself: with two of three
+closers left, one lists a fact and the other signs past it. **Nothing mends that yet.** Planned is
+that the same signers settle it as one question with Malachite, their first votes being what a
+proposal rests on, as for the histories below. A log that stands still already goes on when a missing
+signer comes back and votes, or by a recovery.
+
+### Members who validate while present
+
+`presentSegments` (`member-presence.ts`) says who signs in each period, from the authority's final
+entries alone. Each member present signs one list a period of everybody who answered it. Whoever is
+on more lists than may lie is present in the next one, so the liars alone bring nobody in and keep
+nobody out. How many may lie (`L`) is a share of all enrolled, since those who lie may always be
+awake. More than `3 L` must be present; if fewer would be, those of the period before go on. A
+segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than
+`(n + L) / 2` of them. **Not wired yet:** no policy names it, and nobody signs such lists.
+
+### Histories by topic
+
+`topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
+history of each topic an entry writes, each for the earliest entry it holds. More than `(n + 3 L) / 2` of
+`n` make it final at once, in one exchange. Only an entry that writes the topic and is dated after the last
+one there can come next. An entry counts when it is final in every topic it writes. It is out as soon as
+one of them has gone past its date without it, and is then dated anew. A closing is an ordinary entry
+that writes every topic: once it is final, everything dated before it is in or out.
+
+If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
+just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is
+the entry with more than `(n - L) / 2` of them, else the earliest one they name. So whatever is final by
+votes is all that can be proposed, and a proposer that lies cannot prefer a later entry. Both steps
+together are Bosco (Song and van Renesse, 2008).
+
+One exchange needs `n > 5 L` where the liars do not help, the second step `n > 3 L`. There are never two
+results, however late votes are, since nothing that keeps them apart goes by time. **Not wired yet,** and the
+second step has no driver yet. A domain that takes entries written long ago keeps its windows, since a
+history does not go back.
+
+### The draw
+
+With many members each topic is decided by a group of them (`member-groups.ts`). Whoever enrols fixes a
+hash chain with a number for each period. Once the list of those present is closed, eight openers drawn
+from all of them publish their next numbers, and the next seed is the hash of the last one and of the
+numbers that are in. Keeping numbers back is all a liar can do, which gives at most 256 seeds to choose
+from, and the groups are large enough for that. **Not wired yet.** A domain that takes entries written long
+ago keeps its windows, since a history does not go back.
+
 ### Equivocating signers
 
 A signer equivocates when it shows two replicas different chains. Replicas detect it once both chains

@@ -951,6 +951,13 @@ export interface SignerSegment {
   readonly signers: readonly string[]
   /** Each signer's weight, in `signers` order (positive integers); absent, each weighs 1. */
   readonly weights?: readonly number[]
+  /** The weight that may lie among these signers, where it follows from more than the policy (members present: a share of all enrolled, `presentSegments`). */
+  readonly liars?: number
+}
+
+/** The weight among `seg`'s signers that may lie: the segment's own, else what the policy tolerates (`equivocatorsOf`). */
+export function liarsOf(policy: Pick<ResolvedSettlement, 'quorum' | 'equivocators'>, seg: SignerSegment): number {
+  return seg.liars ?? equivocatorsOf(policy, segmentWeight(seg))
 }
 
 /** A segment of `signers` (sorted), weighed as `policy` says. */

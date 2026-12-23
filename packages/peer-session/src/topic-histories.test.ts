@@ -1,0 +1,196 @@
+import { describe, expect, it } from 'vitest'
+import type { SignerSegment } from './log-anchors.js'
+import { comesBefore, comesNext, finalByVotes, finalHistory, inHistories, placeProposal, placeVote, placeWeight, type TopicEntry } from './topic-histories.js'
+
+const random = (seed: number) => () => { seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9) | 0; return ((seed ^ (seed >>> 13)) >>> 0) / 2 ** 32 }
+const names = (n: number, p: string) => Array.from({ length: n }, (_, i) => p + i)
+const segment = (n: number, liars: number): SignerSegment => ({ from: 0, signers: names(n, 's'), liars })
+const POLICY = { quorum: 'majority', equivocators: null } as const
+const next = (after: string, id: string) => `${after}>${id}`
+
+interface Setting {
+  readonly honest: number
+  readonly liars: number
+  readonly reckoned: number
+  readonly entries?: number
+  /** Somebody closes at this time, with an entry that writes every topic. */
+  readonly closeAt?: number
+  /** Every entry writes the same two topics. */
+  readonly pairs?: boolean
+  /** What liars vote for: any entry at all, only what cannot come next if there is such a one, or always none. */
+  readonly lie?: 'passed' | 'none'
+}
+
+interface Vote { readonly signer: string; readonly topic: string; readonly after: string; readonly entry: string | null }
+interface Letter { readonly to: string; readonly vote?: Vote; readonly entry?: string; readonly settled?: { readonly place: string; readonly entry: string } }
+
+/**
+ * Entries over one to three of four topics, votes and settled places reach the signers in any order.
+ * Liars vote ahead or at the very end, for anything, and tell each something else. At any time after
+ * enough have voted, a place may be settled, and a liar chooses by which votes. Then every honest signer and two onlookers say what is final.
+ */
+function run(seed: number, o: Setting) {
+  const rnd = random(seed), pick = <T>(of: readonly T[]): T => of[Math.floor(rnd() * of.length)]!
+  const seg: SignerSegment = { from: 0, signers: [...names(o.honest, 'h'), ...names(o.liars, 'x')], liars: o.reckoned }
+  const topics = ['A', 'B', 'C', 'D'], honest = names(o.honest, 'h'), liars = names(o.liars, 'x')
+  const entries: TopicEntry[] = names(5, 'e').map(id => ({ id, atMs: Math.floor(rnd() * 6), writes: topics.filter(() => rnd() < 0.4).slice(0, 3) })).map(e => o.pairs ? { ...e, writes: ['A', 'B'] } : e.writes.length > 0 ? e : { ...e, writes: ['A'] })
+  if (o.closeAt !== undefined) entries.push({ id: 'z', atMs: o.closeAt, writes: topics })
+  const byId = new Map(entries.map(e => [e.id, e])), lastOf = (after: string) => byId.get(after.split('>').at(-1)!) ?? null
+  const seers = [...honest, 'onlooker 1', 'onlooker 2'], held = new Map(honest.map(h => [h, new Set<string>()]))
+  const seen = new Map(seers.map(s => [s, { votes: new Map<string, Map<string, string | null>>(), settled: new Map<string, string>() }]))
+  const post: Letter[] = honest.flatMap(to => entries.map(e => ({ to, entry: e.id }))), late: Letter[] = []
+  // What the honest voted for in each place, and what was settled
+  const cast = new Map<string, Map<string, string | null>>(), settled = new Set<string>()
+  const take = (l: Letter): void => {
+    if (l.entry !== undefined) held.get(l.to)!.add(l.entry)
+    const mine = seen.get(l.to)!
+    if (l.settled !== undefined) mine.settled.set(l.settled.place, l.settled.entry)
+    if (l.vote === undefined) return
+    const place = `${l.vote.topic}|${l.vote.after}`, votes = mine.votes.get(place) ?? new Map<string, string | null>()
+    if (!votes.has(l.vote.signer)) votes.set(l.vote.signer, l.vote.entry)
+    mine.votes.set(place, votes)
+  }
+  // What is final stays so, so each goes on from where it was
+  const done = new Map<string, { readonly entries: readonly string[]; readonly after: string }>()
+  const history = (who: string, topic: string) => {
+    const so = done.get(`${who}|${topic}`) ?? { entries: [], after: '' }, mine = seen.get(who)!
+    const more = finalHistory({ after: so.after, next, final: after => mine.settled.get(`${topic}|${after}`) ?? finalByVotes(POLICY, seg, mine.votes.get(`${topic}|${after}`) ?? new Map<string, null>()) })
+    const now = more.entries.length === 0 ? so : { entries: [...so.entries, ...more.entries], after: more.after }
+    done.set(`${who}|${topic}`, now)
+    // An honest signer hands on what made a place final: a liar may have shown its vote to some only
+    if (who.startsWith('h')) more.entries.reduce((after, id) => { for (const to of seers) if (to !== who) post.push({ to, settled: { place: `${topic}|${after}`, entry: id } }); return next(after, id) }, so.after)
+    return now
+  }
+  const lie = (topic: string, after: string): string | null => {
+    const never = entries.filter(e => !comesNext(e, topic, lastOf(after))).map(e => e.id)
+    return o.lie === 'none' ? null : o.lie === 'passed' && never.length > 0 ? pick(never) : pick([...entries.map(e => e.id), null])
+  }
+  const opened = new Set<string>()
+  const open = (topic: string, after: string): void => {
+    if (opened.has(`${topic}|${after}`)) return
+    opened.add(`${topic}|${after}`)
+    for (const x of liars) {
+      const when = rnd()
+      for (const to of seers) { const l = { to, vote: { signer: x, topic, after, entry: lie(topic, after) } }; if (when < 0.4) take(l); else (when < 0.7 ? post : late).push(l) }
+    }
+  }
+  for (const t of topics) if (rnd() < 0.7) open(t, '')
+  const settle = (place: string): boolean => {
+    const votes = cast.get(place)!, [topic, after] = place.split('|') as [string, string]
+    if (settled.has(place) || votes.size + liars.length < seg.signers.length - o.reckoned) return false
+    // A liar shows whichever votes suit it, its own for anything
+    for (let tries = 0; tries < 200; tries++) {
+      const all = [...[...votes].map(v => ({ v, by: rnd() })), ...liars.map(x => ({ v: [x, lie(topic, after)] as const, by: rnd() }))].sort((a, b) => a.by - b.by)
+      const entry = placeProposal({ policy: POLICY, segment: seg, topic, last: lastOf(after), entryOf: id => byId.get(id), votes: new Map(all.slice(0, seg.signers.length - o.reckoned).map(a => a.v)) })
+      if (entry === null) continue
+      settled.add(place)
+      for (const to of seers) post.push({ to, settled: { place, entry: entry.id } })
+      return true
+    }
+    return false
+  }
+  const act = (me: string): boolean => {
+    let any = false
+    for (const topic of topics) {
+      const { entries: past, after } = history(me, topic), place = `${topic}|${after}`, votes = cast.get(place) ?? new Map<string, string | null>()
+      const mine = placeVote(topic, lastOf(after), [...held.get(me)!].filter(id => !past.includes(id)).map(id => byId.get(id)!))
+      if (votes.has(me) || mine === null) continue
+      any = true
+      cast.set(place, votes.set(me, mine.id))
+      open(topic, after)
+      for (const to of seers) { const l = { to, vote: { signer: me, topic, after, entry: mine.id } }; if (to === me) take(l); else post.push(l) }
+      if (rnd() < 0.3) settle(place)
+    }
+    return any
+  }
+  for (;;) {
+    if (post.length === 0) {
+      if (honest.map(act).includes(true)) continue
+      // Nothing moves any more: what is still open gets settled, and at last the liars' late votes come
+      const stuck = honest.flatMap(h => topics.map(t => `${t}|${history(h, t).after}`)).filter(p => cast.has(p))
+      if (stuck.map(settle).includes(true)) continue
+      if (late.length === 0) break
+      post.push(...late.splice(0))
+      continue
+    }
+    const at = Math.floor(rnd() * post.length), letter = post[at]!
+    post[at] = post.at(-1)!
+    post.pop()
+    take(letter)
+    if (letter.to.startsWith('h') && rnd() < 0.5) act(letter.to)
+  }
+  const views = seers.map(who => Object.fromEntries(topics.map(t => [t, history(who, t).entries])))
+  return { topics, entries, byId, views, settled: settled.size }
+}
+const check = async (o: Setting, runs: number) => {
+  let split = 0, circles = 0, open = 0, unclosed = 0, places = 0, voided = 0, settled = 0
+  for (let seed = 1; seed <= runs; seed++) {
+    // Lets the test runner speak in between
+    if (seed % 20 === 0) await new Promise(resolve => setImmediate(resolve))
+    const r = run(seed, o)
+    settled += r.settled
+    for (const t of r.topics) {
+      const long = r.views.map(v => v[t]!).reduce((a, b) => b.length > a.length ? b : a)
+      places += long.length
+      // One history, of which each has seen a beginning, in the order of the dates
+      if (r.views.some(v => v[t]!.some((id, i) => id !== long[i]))) split++
+      if (long.some((id, i) => i > 0 && !comesBefore(r.byId.get(long[i - 1]!)!, r.byId.get(id)!))) split++
+    }
+    const at = (v: Record<string, readonly string[]>) => (t: string) => v[t]!.map(id => r.byId.get(id)!)
+    for (const e of r.entries) {
+      const says = new Set(r.views.map(v => inHistories(e, at(v))))
+      if (says.has('in') && says.has('out')) circles++
+      if (says.has('open')) open++
+      // Whoever sees the closing final knows of every earlier entry whether it is in
+      const close = r.byId.get('z')
+      if (close !== undefined && comesBefore(e, close) && r.views.some(v => inHistories(close, at(v)) === 'in' && inHistories(e, at(v)) === 'open')) unclosed++
+      if (says.has('out')) voided++
+    }
+  }
+  return { split, circles, open, unclosed, places, voided, settled }
+}
+
+describe('the histories of topics', () => {
+  it.each<Setting>([
+    { honest: 5, liars: 1, reckoned: 1 }, { honest: 5, liars: 1, reckoned: 1, closeAt: 3, pairs: true, lie: 'passed' }, { honest: 5, liars: 1, reckoned: 1, closeAt: 3, lie: 'none' },
+    // Too few there for one exchange without the liars' help
+    { honest: 3, liars: 1, reckoned: 1, closeAt: 3 }, { honest: 5, liars: 2, reckoned: 2, pairs: true, closeAt: 3 },
+    { honest: 9, liars: 2, reckoned: 2, closeAt: 4 }, { honest: 3, liars: 0, reckoned: 0 },
+  ])('decide every entry, the same for everybody and in one order: %o', async o => {
+    const r = await check(o, 400)
+    expect(r).toMatchObject({ split: 0, circles: 0, unclosed: 0, open: 0 })
+    // Both kinds of finality and both results come about, or the runs show nothing
+    expect(r.places).toBeGreaterThan(o.honest + o.liars > 5 * o.reckoned ? r.settled : 20)
+    expect(r.settled).toBeGreaterThan(20)
+    expect(r.voided).toBeGreaterThan(20)
+  })
+  it('split when more lie than are reckoned with', async () => {
+    expect((await check({ honest: 4, liars: 2, reckoned: 0 }, 250)).split).toBeGreaterThan(0)
+  })
+
+  it('need more than half of the signers and three times the liars', () => {
+    expect([[4, 1], [6, 1], [20, 2], [100, 10]].map(([n, l]) => placeWeight(POLICY, segment(n!, l!)))).toEqual([4, 5, 14, 66])
+    // The honest alone are enough exactly where there are more than five times as many signers as liars
+    for (let l = 0; l < 20; l++) for (let n = 3 * l + 1; n < 150; n++) expect(placeWeight(POLICY, segment(n, l)) <= n - l).toBe(n > 5 * l)
+  })
+  it('leave a proposer no choice: what may be final, else the earliest named', () => {
+    const at = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })
+    const all = new Map([at('q', 1, 'A'), at('p', 2, 'A'), at('b', 0, 'B')].map(e => [e.id, e]))
+    const of = (votes: readonly (string | null)[], last: TopicEntry | null = null, weights?: readonly number[]) =>
+      placeProposal({ policy: POLICY, segment: { ...segment(6, 1), ...weights === undefined ? {} : { weights } }, topic: 'A', last, entryOf: id => all.get(id), votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
+    expect([of(['p', 'p', 'p', 'q', 'q']), of(['p', 'p', 'q', 'q', null]), of(['p', 'p', 'b', 'b', 'q'])]).toEqual(['p', 'q', 'q'])
+    // Four of six leave out more than may lie, and with all six two could have more than half
+    expect([of(['p', 'p', 'p', 'p']), of(['p', 'p', 'p', 'p', 'p', 'q'])]).toEqual([null, null])
+    // What was passed or writes another topic never, and none by votes that name an entry nobody shows
+    expect([of(['q', 'q', 'p', 'b', null], at('z', 1, 'A')), of(['b', 'b', null, null, null]), of(['p', 'p', 'q', 'q', 'unknown'])]).toEqual(['p', null, null])
+    // With weights: s0 has three of eight, and one may lie
+    expect([of(['p', 'p', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1]), of(['p', 'q', 'q', 'q', 'q'], null, [3, 1, 1, 1, 1, 1])]).toEqual(['p', 'q'])
+  })
+  it('leave an entry without effect that is in one topic and out in another, and hold up nobody', () => {
+    const e = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })
+    // Each came first in one of two topics, and they write both
+    const one = e('one', 2, 'A', 'B'), two = e('two', 1, 'A', 'B'), h = { A: [one], B: [two, one] } as Record<string, TopicEntry[]>
+    expect([one, two].map(x => inHistories(x, t => h[t]!))).toEqual(['in', 'out'])
+    expect(inHistories(e('three', 3, 'A', 'B'), t => h[t]!)).toBe('open')
+  })
+})
