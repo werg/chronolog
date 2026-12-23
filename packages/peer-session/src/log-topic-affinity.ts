@@ -12,8 +12,7 @@
  *   are coalesced and exchanged on a sparing background cadence (`backgroundFlushMs`), and incoming
  *   peer facts for non-focused topics defer folding (`backgroundFoldMs`) until either the timer
  *   fires or a local reader queries or joins that topic (zero stale reads).
- * - **Default (`'all'`):** every topic is fast-exchanged and folded eagerly, preserving full
- *   backwards compatibility with existing applications.
+ * - **Default (`'all'`):** every topic is fast-exchanged and folded eagerly.
  */
 import { importedFactOf, type SignedFact } from '@chronolog/kernel'
 
