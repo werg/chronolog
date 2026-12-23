@@ -29,7 +29,7 @@ async function settleAuthorityFact(
  * facts over the peer fabric (`ingestPeerFacts`), or open it on a service (`openLog`).
  */
 const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
-  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'badNoticeThreshold', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
+  'finality', 'creator', 'creatorAccountId', 'createdAtMs', 'domains', 'signals', 'badNoticeThreshold', 'trustedIssuers', 'grants', 'maxAttestationSkewMs',
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
@@ -53,6 +53,7 @@ export function buildLogGenesis(
   assertCreatorKey(options.creator.publicKeyHex)
   const createdAtMs = options.createdAtMs ?? Date.now()
   const finality = options.finality ?? DEFAULT_SETTLEMENT
+  const domains = (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality))
   const body: Omit<DomainLogGenesis, 'logId'> = {
     v: 2,
     nonce: bytesToHex(globalThis.crypto.getRandomValues(new Uint8Array(16))),
@@ -62,7 +63,8 @@ export function buildLogGenesis(
     roles: STANDARD_ROLES_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
     authorityFinality: anchorBinding(finality),
-    domains: (options.domains ?? [{ domain: 'public', isDefaultDomain: true, topics: ['app'] }]).map(d => domainRecordOf(d, finality)),
+    domains,
+    signals: options.signals ?? (domains.find(d => d.isDefaultDomain) ?? domains[0])?.domain ?? '',
     badNoticeThreshold: options.badNoticeThreshold ?? 2,
     trustedIssuers: options.trustedIssuers ? [...options.trustedIssuers] : info.issuerPublicKeyHex !== undefined ? [info.issuerPublicKeyHex] : [],
     ...(options.creatorAccountId !== undefined ? { creatorAccountId: options.creatorAccountId } : {}),

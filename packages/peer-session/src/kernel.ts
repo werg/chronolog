@@ -121,7 +121,7 @@ export {
   createDerivationChallenge,
   CLAIM_FORMAT,
   CHRONOLOG_VERSION,
-  CHRONOLOG_PROTOCOL_VERSIONS,
+  CHRONOLOG_PROTOCOL,
   CHRONOLOG_RUNTIME_INFO,
   isValidSemver,
   parseSemver,

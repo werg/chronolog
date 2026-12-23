@@ -927,7 +927,7 @@ export interface OpenLogApplicationOptions {
    */
   readonly presence?: { readonly ttlMs?: number; readonly siblings?: LogSignalSiblingsFactory | null }
   /**
-   * Whether cold `boot` signs an `authProof` (default `true`). Pass `false` for a brand-new
+   * Whether cold `boot` is signed (default `true`). Pass `false` for a brand-new
    * anonymous device opening a public page so its initial cold boot uses cacheable GET.
    */
   readonly bootAuthenticated?: boolean
@@ -4976,10 +4976,10 @@ export class LogApplicationSession {
       if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) { this.#waitStreak = 0; this.#syncAgain = true }
       this.#lastSyncAtMs = Date.now()
       if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
-      // A loop that ended because the log was gone
-      if (this.#relayWanted()) this.#startSignalLoop()
       this.#hints?.afterSync()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : this.#historyLost()
+      // A loop that ended because the log was gone, or the service spoke another protocol
+      if (this.#relayWanted()) this.#startSignalLoop()
     } catch (err) {
       this.#failed(err)
     }
@@ -5365,10 +5365,10 @@ export class LogApplicationSession {
     return guestMaySignal(regs, author, this.session.signedInGuest(author), (this.#openOptions.now ?? Date.now)())
   }
 
-  /** The group a private log's signals are sealed under (its default domain's), or null when public. */
+  /** The group a private log's signals are sealed under (those of the domain its genesis names for them), or null when public. */
   #signalGroup(): string | null {
     const domain = logSignalDomain(this.genesis)
-    return domain === undefined || domainLabel(domain) === 'public' ? null : domainLabel(domain)
+    return domainLabel(domain) === 'public' ? null : domainLabel(domain)
   }
 
   #signalAad(topic: string): Uint8Array {
@@ -5398,9 +5398,14 @@ export class LogApplicationSession {
     }
   }
 
+  /** Whether the service last answered that it speaks another protocol. A slow sync asks again, and streams open once one goes through. */
+  #serviceDiffers(): boolean {
+    return this.#syncError?.startsWith('PROTOCOL_MISMATCH') === true
+  }
+
   /** Whether the relay loop has something to deliver to (signals, presence or change notices) over a connection that carries signals. */
   #relayWanted(): boolean {
-    return !this.#paused && !this.#hostGone && this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
+    return !this.#paused && !this.#hostGone && !this.#serviceDiffers() && this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
   }
 
   /**
@@ -5587,6 +5592,7 @@ export class LogApplicationSession {
         if (/^LOG_GONE\b/u.test((err as Error | null)?.message ?? '')) this.#failed(err)
         else this.#noteRetryAfter(err, requestedAt)
         refused = (err as Error | null)?.message === 'SIGNAL_UNAUTHORIZED'
+        if ((err as { readonly code?: unknown } | null)?.code === 'PROTOCOL_MISMATCH') { this.#syncError = (err as Error).message; this.#emitStatus() }
       } finally {
         this.#signalWatchStop = null
         this.#setPushed(false)

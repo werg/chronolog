@@ -17,7 +17,6 @@ import type { ModuleProgram } from './log-programs.js'
 import type { DerivationTableOptions, DerivePolicy } from '@chronolog/materializer/derivation-table'
 import type {
   LogPrincipalIdentity,
-  BootAuthProof,
   GroupLockbox,
   NotificationViewSpec,
 } from './log-session-identity.js'
@@ -161,6 +160,8 @@ export interface DomainLogGenesis {
   readonly authorityFinality: AnchorBinding
   /** The application domains' initial records (the authority domain's is `authorityRecordOf`). */
   readonly domains: readonly DomainRecord[]
+  /** The domain whose readers get the log's live signals, sealed under its key group when it has one. */
+  readonly signals: string
   readonly badNoticeThreshold: number
   readonly trustedIssuers: readonly string[]
   readonly creatorAccountId?: string
@@ -185,6 +186,8 @@ export interface CreateDomainLogOptions {
   readonly createdAtMs?: number
   /** Default: one public domain `public` with topic `app`. */
   readonly domains?: readonly DomainOptions[]
+  /** The domain whose readers get the log's live signals (default: the default domain, else the first). */
+  readonly signals?: string
   readonly badNoticeThreshold?: number
   readonly trustedIssuers?: readonly string[]
   /**
@@ -238,7 +241,8 @@ export interface PeerIngestResult {
 
 export interface BootRequest {
   readonly logId: string
-  readonly authProof?: BootAuthProof
+  /** Who asks, signed for this request alone (`boot`): a member's answer holds what it may read. Without it, or from someone who may read nothing, the public part. */
+  readonly reader?: SignedHostRequest<null>
   readonly trustedClaimers?: ReadonlySet<string>
   /** The service cursor this device holds per domain: the answer's delta starts after it. */
   readonly cursors?: Readonly<Record<string, string>>

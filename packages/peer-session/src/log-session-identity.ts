@@ -1,4 +1,4 @@
-import { bytesToHex, equalBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, equalBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
 import {
   decryptEpochPayload,
   encryptEpochPayload,
@@ -11,7 +11,6 @@ import {
   mlkemOpenBase,
   mlkemSealBase,
   signMLDSA65Sync,
-  verifyMLDSA65Sync,
 } from '@chronolog/crypto'
 import {
   computeFactId,
@@ -81,57 +80,6 @@ export function deriveLogPrincipal(
     seed.fill(0)
     signingSeed.fill(0)
     wrapSeed.fill(0)
-  }
-}
-
-export interface BootAuthProof {
-  readonly principal: Uint8Array
-  readonly nonce: string
-  readonly issuedAtMs: number
-  readonly signature: Uint8Array
-}
-
-const BOOT_AUTH_DOMAIN = utf8('chronolog/boot-auth/v3')
-
-function concatBytes(a: Uint8Array, b: Uint8Array): Uint8Array {
-  const out = new Uint8Array(a.length + b.length)
-  out.set(a, 0)
-  out.set(b, a.length)
-  return out
-}
-
-export function createBootAuthProof(
-  identity: LogPrincipalIdentity,
-  logId: string,
-  nonce: string,
-  issuedAtMs: number,
-): BootAuthProof {
-  const body = encodeKernelCbor({
-    logId,
-    principal: identity.publicKey,
-    nonce,
-    issuedAtMs,
-  })
-  const signature = signMLDSA65Sync(identity.signingSeed, concatBytes(BOOT_AUTH_DOMAIN, body))
-  return {
-    principal: identity.publicKey,
-    nonce,
-    issuedAtMs,
-    signature,
-  }
-}
-
-export function verifyBootAuthProof(logId: string, proof: BootAuthProof): boolean {
-  try {
-    const body = encodeKernelCbor({
-      logId,
-      principal: proof.principal,
-      nonce: proof.nonce,
-      issuedAtMs: proof.issuedAtMs,
-    })
-    return verifyMLDSA65Sync(proof.principal, concatBytes(BOOT_AUTH_DOMAIN, body), proof.signature)
-  } catch {
-    return false
   }
 }
 

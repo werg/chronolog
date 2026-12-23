@@ -134,7 +134,7 @@ describe('presence hash chains', () => {
     const issuedAtMs = Date.now()
     const anchor = signLogSignalFrame(d.signingSeed, {
       logId: LOG_ID, author: d.publicKeyHex, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 64_000 + 1_500, topic: LOG_PRESENCE_TOPIC, to: null,
-      body: { kind: 'clear', text: encodeLogWire({ v: 1, online: true, state: null, topics: [], links: [] }) },
+      body: { kind: 'clear', text: encodeLogWire({ online: true, state: null, topics: [], links: [] }) },
       chain: { head: Buffer.from(values[0]!).toString('hex'), steps: 64, stepMs: 1_000 },
     })
     expect(await p.engines.b.receiveRelayed({ f: anchor.bytes })).toBe(true)
@@ -188,7 +188,7 @@ describe('presence hash chains', () => {
     await expect(service.relaySignalFrame(logId, tick(1))).rejects.toThrow('SIGNAL_CHAIN_UNKNOWN')
     const anchor = signLogSignalFrame(owner.signingSeed, {
       logId, author: owner.publicKeyHex, session, seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 4 * stepMs + 1_500,
-      topic: LOG_PRESENCE_TOPIC, to: null, body: { kind: 'clear', text: encodeLogWire({ v: 1, online: true, state: null, topics: [], links: [] }) }, chain,
+      topic: LOG_PRESENCE_TOPIC, to: null, body: { kind: 'clear', text: encodeLogWire({ online: true, state: null, topics: [], links: [] }) }, chain,
     }, { byKeyId: true })
     await service.relaySignalFrame(logId, anchor.bytes)
     await expect(service.relaySignalFrame(logId, tick(2, values[3]))).rejects.toThrow('SIGNAL_REQUEST_INVALID')

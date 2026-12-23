@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { openWebRtcConnection, type PeerDescription } from '@chronolog/transport-webrtc'
 import type * as WebRtc from '@chronolog/transport-webrtc'
-import { MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import { CHRONOLOG_PROTOCOL, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
 import { openWorkerWebRtcConnection, serveWorkerWebRtcConnections, type ApplicationWorkerEndpoint } from './worker-transport.js'
 
 vi.mock('@chronolog/transport-webrtc', async importOriginal => ({
@@ -9,7 +9,7 @@ vi.mock('@chronolog/transport-webrtc', async importOriginal => ({
 }))
 const cleanup: Array<() => void | Promise<void>> = []
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); vi.useRealTimers(); vi.clearAllMocks() })
-const PROTOCOL = 'chronolog/peer-session/rtc-endpoint/v1'
+const PROTOCOL = `chronolog/peer-session/rtc-endpoint/${CHRONOLOG_PROTOCOL}`
 class Endpoint implements ApplicationWorkerEndpoint {
   readonly events = new EventTarget()
   addEventListener(type: 'message', listener: (event: MessageEvent) => void): void { this.events.addEventListener(type, listener as EventListener) }

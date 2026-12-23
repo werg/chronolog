@@ -54,10 +54,10 @@ it('bounds unanswered node requests across cancellations and restores capacity o
     const joined = link.fetchNodes(batch(0))
     const refill = batch(33).slice(0, 4)
     const queued = refill.map(hash => link.fetchNodes([hash]))
-    await remote.send(encodePeerFactMessage({ v: 2, t: 'node-none', hashes: batch(0) }))
+    await remote.send(encodePeerFactMessage({ t: 'node-none', hashes: batch(0) }))
     expect(await joined).toEqual([])
     await expect.poll(() => link.stats.sentMessages).toBe(36)
-    await remote.send(encodePeerFactMessage({ v: 2, t: 'node-none', hashes: refill }))
+    await remote.send(encodePeerFactMessage({ t: 'node-none', hashes: refill }))
     expect(await Promise.all(queued)).toEqual([[], [], [], []])
   } finally { stop.abort() }
 })

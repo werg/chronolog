@@ -156,7 +156,7 @@ describe('signal frames by key id', () => {
 describe('fact lane key ids', () => {
   const key = () => createLogIdentity().publicKeyHex
   const facts = (authors: readonly string[]): PeerFactMessage =>
-    ({ v: 2, t: 'facts', d: 'feed', facts: authors.map((a, i) => ({ author: hexToBytes(a), seq: i }) as unknown as SignedFact) })
+    ({ t: 'facts', d: 'feed', facts: authors.map((a, i) => ({ author: hexToBytes(a), seq: i }) as unknown as SignedFact) })
   const authorsOf = (m: PeerFactMessage) => (m.t === 'facts' ? m.facts.map(f => bytesToHex(f.author)) : [])
 
   it('a key goes whole once per link, then as its id; the two linked devices\' keys never go whole', () => {
@@ -174,7 +174,7 @@ describe('fact lane key ids', () => {
     expect(authorsOf(rx.expand(again.message))).toEqual([third])
     expect(encodePeerFactMessage(facts([third, self])).byteLength - encodePeerFactMessage(again.message).byteLength).toBeGreaterThan(2 * 1800)
     // Statements name their signer by hex key: the same
-    const anchors = tx.compress({ v: 2, t: 'anchors', d: 'feed', statements: [{ signer: third } as never] })
+    const anchors = tx.compress({ t: 'anchors', d: 'feed', statements: [{ signer: third } as never] })
     expect(anchors.message.t === 'anchors' && anchors.message.statements[0]!.signer).toBe(principalIdHexSync(hexToBytes(third)))
     expect(rx.expand(anchors.message)).toMatchObject({ statements: [{ signer: third }] })
   })
@@ -182,7 +182,7 @@ describe('fact lane key ids', () => {
   it('an id the link never carried is a violation, and a message that was never sent carried nothing', () => {
     const self = key(), peer = key(), third = key()
     const rx = new LinkKeyIds([peer, self])
-    const unknown = { v: 2, t: 'facts', d: 'feed', facts: [{ author: hexToBytes(principalIdHexSync(hexToBytes(third))) }] } as unknown as PeerFactMessage
+    const unknown = { t: 'facts', d: 'feed', facts: [{ author: hexToBytes(principalIdHexSync(hexToBytes(third))) }] } as unknown as PeerFactMessage
     expect(() => rx.expand(unknown)).toThrow(PeerFactProtocolError)
     expect(() => rx.expand(unknown)).toThrow('PEER_FACT_KEY_UNKNOWN')
     // Compressed but not committed (it failed to encode): the key still goes whole next time

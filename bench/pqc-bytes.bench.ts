@@ -19,7 +19,7 @@ const logId = 'ab'.repeat(32)
 const now = 1_797_000_000_000
 const fact = signFact({ v: 1, author: id.publicKey, authorTime: now, target: { kind: 'log', logId }, label: 'public', parts: [{ kind: 'command', topic: 'feed', command: 'add', input: 'hello world' }] } as never, id.signingSeed)
 const factBin = encodeSignedFact(fact)
-const factWire = encodeLogWire({ v: 2, t: 'facts', d: 'feed', facts: [fact] })
+const factWire = encodeLogWire({ t: 'facts', d: 'feed', facts: [fact] })
 // A typical non-trickle browser offer: one data m-line, fingerprint, ICE credentials, host + srflx + relay candidates
 const sdp = ['v=0', 'o=- 4611731400430051336 2 IN IP4 127.0.0.1', 's=-', 't=0 0', 'a=group:BUNDLE 0', 'a=extmap-allow-mixed', 'a=msid-semantic: WMS',
   'm=application 9 UDP/DTLS/SCTP webrtc-datachannel', 'c=IN IP4 0.0.0.0',

@@ -1238,6 +1238,26 @@ are no separate checkpoints.
 
 - The window is 10 minutes, a signer signs once a minute, and today's last checkpoint was made just before the next one was due (256 entries, or 64
   statements). 140 entries are the window, 2 to 3 minutes until it is closed, and one more until the root is signed.
+- **How long closing takes depends on the rounds.** With L voters that may lie, a window closes 2 (L + 1) rounds after its end, and each voter votes in each round. So for ten
+  voters it is entries against votes:
+
+  | A round lasts | 1 may lie: entries | votes | 3 may lie: entries | votes |
+  |---|---|---|---|---|
+  | 60 s | 160 | 86 KB | 200 | 108 KB |
+  | 30 s | 130 | 140 KB | 150 | 162 KB |
+  | 5 s | 105 | 680 KB | 109 | 706 KB |
+
+  **30 s is the default for pages,** a setting of the policy (`roundMs`). Signers vote only while something is undecided. An entry then waits, with a window of 10 minutes:
+
+  | Voters that may lie | Rounds | Counts for sure, if it came in time | Final, and its place fixed |
+  |---|---|---|---|
+  | one voter alone | 1 | within 30 s | 10.5 to 11 min |
+  | several, none may lie | 2 | within 30 s | 11 to 11.5 min |
+  | 1 | 4 | within 30 s | 12 to 12.5 min |
+  | 3 | 8 | within 30 s | 14 to 14.5 min |
+
+  Everything but the window itself is 0.5 to 4.5 minutes. A page that sets a shorter window gets its entries final that much sooner.
+
 - Sizes: an entry 218 bytes without its signature (public, one part, no input), a vote 270 and 51 for each listing, a signature 3,309, a key 1,952. Today an
   entry has 5,495 and an empty statement 7,421 (m).
 - Folding costs more than checking: 4 to 16 ms an entry, 0.45 ms a signature (m). So the state at the root is shown first, and the entries are folded beside that.

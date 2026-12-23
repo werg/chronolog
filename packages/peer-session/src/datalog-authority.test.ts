@@ -49,7 +49,6 @@ import { authorityRecordOf } from './log-session-genesis.js'
 import { registerRowChanges, registersFromRows } from './authority-index.js'
 import { encodeKernelCbor, signFact } from '@chronolog/kernel'
 import {
-  createBootAuthProof,
   createPseudonym,
   createLogIdentity,
   deriveLogPrincipal,
@@ -880,13 +879,14 @@ describe('host actions need signed facts or signed requests', () => {
     expect(await host.storeLockboxes(genesis.logId, request)).toEqual({ ok: false, reason: 'REQUEST_STALE' })
   })
 
-  it('accepts a boot proof once, and only while fresh', async () => {
+  it('accepts a signed boot once, and only while fresh', async () => {
     const { host, clock, writer, genesis } = await teamLog()
-    const proof = createBootAuthProof(writer, genesis.logId, 'n1', clock.ms)
-    expect((await host.boot({ logId: genesis.logId, authProof: proof })).authenticated).toBe(true)
-    await expect(host.boot({ logId: genesis.logId, authProof: proof })).rejects.toThrow('BOOT_AUTH_PROOF_REPLAYED')
-    const old = createBootAuthProof(writer, genesis.logId, 'n2', clock.ms - REQUEST_FRESHNESS_MS - 1)
-    await expect(host.boot({ logId: genesis.logId, authProof: old })).rejects.toThrow('BOOT_AUTH_PROOF_STALE')
+    const bootAs = (issuedAtMs: number) => signHostRequest({ action: 'boot', logId: genesis.logId, body: null, issuedAtMs, signer: writer })
+    const proof = bootAs(clock.ms)
+    expect((await host.boot({ logId: genesis.logId, reader: proof })).authenticated).toBe(true)
+    await expect(host.boot({ logId: genesis.logId, reader: proof })).rejects.toThrow('REQUEST_REPLAYED')
+    const old = bootAs(clock.ms - REQUEST_FRESHNESS_MS - 1)
+    await expect(host.boot({ logId: genesis.logId, reader: old })).rejects.toThrow('REQUEST_STALE')
   })
 
   it('keeps an opened key and pseudonym only if the log named them, then writes hidden under the pseudonym', async () => {

@@ -5865,6 +5865,7 @@ export type HostRequestAction =
   | 'delete_log'
   | 'restore_log'
   | 'put_content'
+  | 'boot'
   | 'signal_poll'
   | 'fetch_lockbox'
   | 'list_lockboxes'

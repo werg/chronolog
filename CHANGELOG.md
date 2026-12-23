@@ -8,6 +8,16 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **One protocol number for everything.** Breaking. `CHRONOLOG_PROTOCOL` (4) names what two builds have to agree on: requests, links between devices, the messages between a tab and its Worker, and both stores. A build speaks and reads its own number only and refuses everything else with an error that begins with `PROTOCOL_MISMATCH`. It replaces `CHRONOLOG_PROTOCOL_VERSIONS` and `PEER_FACT_PROTOCOL_VERSION`.
+  - *Requests* carry `?protocol=4`. A service answers any other with 409 before it reads the request. A signal stream is accepted and closed with 4009 (`PROTOCOL_MISMATCH_CLOSE`), since a browser shows a page no reason for a refused one.
+  - *A session* says so in `status.syncError`, opens no stream to that service again, and goes on by itself once a sync goes through.
+  - *A host with its own router or cache* must keep the `protocol` parameter as part of the address.
+  - *Stores* carry the number too, so a tab that is still open on another build never writes into this one's. `LOG_STORE_LAYOUT_UNSUPPORTED` is gone, this check covers it.
+
+- **Opening a log is a signed request like any other.** Breaking. `boot` takes `reader: signHostRequest({ action: 'boot', … })` in place of `authProof`. `createBootAuthProof` and `verifyBootAuthProof` are gone, and the refusals `BOOT_AUTH_PROOF_*` are `REQUEST_*` like everywhere else.
+
+- **A log's genesis names the domain its signals go by.** Breaking. `signals` says whose readers get the live signals and which group they are sealed for. Until now it was the default domain, or the first. `createLog({ signals })` sets it, and a copy keeps its parent's.
+
 - **A batch certificate can be checked from a small header.** Breaking for a domain on the `settled-sequence` lane. Members sign a header of 129 bytes (229 with a state) instead of all ids (up to 128 KB). `checkSequenceHeader` checks a header and its signatures with the pinned verifier, `headerNamesIds` checks the ids against it, and `proveBatchId`/`batchIdAt` show one id without the others. The header also names the programs the domain's topics run, and how often the domain was recovered. Batches certified before are not read: start such a domain anew. Domains in authored order are not affected. See docs/SOVEREIGN_DOMAINS.md §3.
 
 - **A batch folds under one authority.** Breaking for a domain on the `settled-sequence` lane. Its facts run under the programs bound at the batch's authority cut, not at each fact's own author time. A program changes between two batches and never inside one.
