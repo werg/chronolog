@@ -7,7 +7,7 @@ import { DEFAULT_RUNTIME_MANIFEST, type RuntimeManifest } from './reducers.js'
  * follow SemVer: clients on different patch/minor outer-shell versions interoperate and derive
  * identical `stateRoot`s as long as they support the log's deterministic reducer runtime manifest.
  */
-export const CHRONOLOG_VERSION = '0.3.9'
+export const CHRONOLOG_VERSION = '0.3.10'
 
 /** Wire, state, execution, snapshot, sync, and derivation format versions of this build. */
 export const CHRONOLOG_PROTOCOL_VERSIONS = Object.freeze({
