@@ -30,7 +30,7 @@ const usual = (...on: readonly (readonly [Person, number])[]): SignerList => sig
 function logSigners(lists: readonly (readonly [string, SignerList])[], log = LOG): LogSigners {
   const into = new Map<string, SignerList>()
   const signers = firstSigners({ devices: { [phone.id]: 0, [laptop.id]: 0 }, proofs: { [passkey.id]: 'passkey', [code.id]: 'code' }, helpers: null, by: service.id, waitMs: USUAL_WAIT_MS, need: null }, lists, { lists: into })
-  return { log: bytesToHex(log), signers, lists: into }
+  return { log: bytesToHex(log), signers, lists: into, before: new Map() }
 }
 interface StepSaid { readonly asks?: Person; readonly says?: readonly Person[]; readonly kinds?: ShownStep['kinds']; readonly word?: SignersWord; readonly about?: Uint8Array; readonly log?: Uint8Array; readonly domain?: string }
 /** A step that the passkey asks for and the code says yes to. */
@@ -147,10 +147,10 @@ describe('steps', () => {
   const again: readonly SignerChange[] = [{ remove: [phone.id] }]
   /** What the log itself makes of a step, which knows its keys. */
   function took(start: LogSigners, changes: readonly SignerChange[], kind: 'device' | 'keyring' = 'device'): LogSigners {
-    const state: SignersState = { signers: start.signers, lists: new Map(start.lists), ended: new Map(), steps: new Map(), asks: new Map() }
+    const state: SignersState = { signers: start.signers, lists: new Map(start.lists), ended: new Map(), steps: new Map(), asks: new Map(), before: new Map(start.before) }
     askSigners(start.log, state, 'ask', passkey.id, changes, start.signers.step, AT, () => kind)
     expect(saySigners(start.log, state, 'ask', code.id, { yes: {} }, start.signers.step, AT, () => kind)).toMatchObject({ step: { number: start.signers.step.number + 1 } })
-    return { log: start.log, signers: state.signers, lists: state.lists }
+    return { log: start.log, signers: state.signers, lists: state.lists, before: state.before }
   }
   const one = took(from, swap), two = took(one, again), first = madeStep(swap, NO_STEP, { kinds }), second = madeStep(again, one.signers.step)
   const by = (step: StepName, ...who: Person[]) => who.map(p => vote(p, { step }))
@@ -173,6 +173,15 @@ describe('steps', () => {
     expect(() => walkSteps(from, [first], two.signers.step)).toThrow('PATH_OLDER')
     expect(() => walkSteps(from, [second])).toThrow('PATH_STEP')
     expect(() => walkSteps(one, [first])).toThrow('PATH_STEP')
+  })
+
+  it('goes over to the stronger of two after the same list, and takes nobody back', () => {
+    // Somebody with both devices and the passkey, then the owner with passkey and code; each names the genesis' list
+    const thiefs = madeStep([{ admit: tablet.id, lists: { roots: 1 } }], NO_STEP, { asks: phone, says: [laptop, passkey], kinds }), owners = madeStep([{ remove: [laptop.id] }], NO_STEP)
+    const straight = walkSteps(from, [owners]), over = walkSteps(from, [thiefs, owners])
+    expect([over.signers, over.lists]).toEqual([straight.signers, straight.lists])
+    expect(walkSteps(walkSteps(from, [thiefs]), [owners])).toEqual(over)
+    expect(() => walkSteps(from, [owners, thiefs])).toThrow('PATH_STEP')
   })
 
   it('whoever signed under an earlier one does not count', () => {

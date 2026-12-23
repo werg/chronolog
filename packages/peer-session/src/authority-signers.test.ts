@@ -197,6 +197,34 @@ describe('who signs for a log', () => {
     expect(root(await p.regs())).toBe(root(here))
   })
 
+  it('goes over to the owner\'s step from a thief\'s, and who orders goes back with it', async () => {
+    const [phone, laptop, passkey, code, order, order2, order3] = Array.from({ length: 7 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
+    const p = await log(phone, { signers: passkeys(passkey, code), domains: [{ domain: 'app', topics: ['app'], isDefaultDomain: true, finality: sequencerPolicy(order.publicKeyHex) }, { domain: 'free', topics: ['free'] }] })
+    expect(await p.submit(phone, [{ relation: 'admit', principalHex: laptop.id, accountId: 'owner' }])).toBe('ok')
+    const orderers = async () => (await p.regs()).domainFinality.get('app')!.map(({ verifier, step }) => [step.number, JSON.stringify(verifier).match(/[0-9a-f]{3904}/u)?.[0]])
+    const to = (k: LogPrincipalIdentity): SignerChange => ({ orders: { app: bytesToHex(encodeKernelCbor(finalityBinding(sequencerPolicy(k.publicKeyHex)))) } })
+    const start = { number: 0, hash: '0'.repeat(64) }, before = await orderers()
+    // The thief has the phone, the only device that stands, and the passkey
+    expect([await p.ask(phone, to(order2)), await p.say(passkey, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])
+    expect((await orderers()).at(-1)).toEqual([1, order2.publicKeyHex])
+    // The owner names the step before it
+    p.pass(6 * DAY)
+    expect(await p.submit(passkey, [{ relation: 'signers_ask', changes: [{ remove: [phone.id] }, { admit: laptop.id, lists: { roots: 1, closings: 1 } }], step: start }])).toBe('ok')
+    expect(await p.submit(code, [{ relation: 'signers_say', ask: (await p.waiting())[0]!, word: { yes: {} }, step: start }])).toBe('ok')
+    const now = await p.regs()
+    expect([now.signers.step.number, now.signers.step.keys, now.signers.former, now.signersBefore.size, Object.keys(now.signers.devices)]).toEqual([1, { passkey: true, code: true, half: false }, [], 0, [laptop.id]])
+    expect(await orderers()).toEqual([...before, [1, before[0]![1]]])
+    // Another orderer can follow, and the thief's step is none that one could go on from
+    expect(await p.submit(phone, [{ relation: 'signers_ask', changes: [{ admit: phone.id, lists: {} }], step: start }])).toBe('SIGNERS_UNAUTHORIZED')
+    expect([await p.ask(laptop, to(order3)), await p.say(code, (await p.waiting())[0]!)]).toEqual(['ok', 'ok'])
+    expect((await orderers()).map(o => o[1])).toEqual([order, order, order3].map(k => k.publicKeyHex))
+    const root = (regs: AuthorityRegisters): string => { const tree = AuthorityTree.of(regs); const hex = bytesToHex(tree.root); tree.release(); return hex }
+    const here = root(await p.regs())
+    expect(root(replayAuthority(authorityGenesisOf(p.genesis), p.history).registers)).toBe(here)
+    p.reopen()
+    expect(root(await p.regs())).toBe(here)
+  })
+
   it('lets a group govern: as many as it needs make a step and pass a proposal, each person once', async () => {
     const [ann, ben, cem, dee, eva, order, order2] = Array.from({ length: 7 }, createLogIdentity) as [LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity, LogPrincipalIdentity]
     const four = [ann, ben, cem, dee].map(k => k.id), roots = { keys: four, quorum: 'majority' as const }

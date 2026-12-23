@@ -3143,7 +3143,7 @@ export class LogService {
     const logId = log.genesis.logId, key = EntryKeys.counted(logId), { signers, signersAsks } = log.authority, now = this.#now()
     const had = (await this.#get<CountedDays>(key)) ?? { seen: {}, signed: null }
     if (signers.by !== principalOf(this.identity.publicKeyHex) || (signersAsks.size === 0 && Object.keys(had.seen).length === 0)) return null
-    const seen: CountedDays['seen'] = Object.fromEntries([...signersAsks].flatMap(([id, { since }]) => (since === null ? [] : [[id, had.seen[id]?.since === since ? had.seen[id] : { since, at: Math.max(now, since) }]])))
+    const seen: CountedDays['seen'] = Object.fromEntries([...signersAsks].flatMap(([id, { since, after }]) => (since === null || after !== signers.step.number ? [] : [[id, had.seen[id]?.since === since ? had.seen[id] : { since, at: Math.max(now, since) }]])))
     const due = Object.entries(seen).filter(([, s]) => s.refused !== true).map(([id, { at }]) => ({ id, from: at, to: at + signers.waitMs })).sort((a, b) => a.to - b.to || (a.id < b.id ? -1 : 1))
     const { number, hash } = signers.step, first = had.signed === hash ? undefined : due[0]
     this.#put(key, { seen, signed: had.signed } satisfies CountedDays)
