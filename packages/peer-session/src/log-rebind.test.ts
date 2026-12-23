@@ -97,7 +97,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
 
   it('takes effect in an ordered domain between two batches: what a batch settles runs under the programs at its cut', async () => {
     const clock = { t: 1_700_000_000_000 }, now = () => clock.t
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false }), owner = createLogIdentity()
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false }), owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, finality: { signers: { roles: ['owner'] }, slackMs: 200, intervalMs: 0 },
       domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'], finality: sequencerPolicy(orderingKeyOf(owner).publicKeyHex, { windowMs: 10_000, intervalMs: 0 }) }],

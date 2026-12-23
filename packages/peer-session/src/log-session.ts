@@ -25,7 +25,7 @@ import { sequenceBindingRef, type HeldSince, type SequenceWait, type Since, type
 import type { ServiceCursor, StoredCertificate, StoredQuotaRefusal, LoadedSessionState, OwnMove, StoredOutboxItem } from './log-session-store.js'
 import { systemClock } from './agreement.js'
 import { SessionVotes, type SessionVotesHost } from './log-session-votes.js'
-import type { OwnVote } from './own-votes.js'
+import { LISTED_AT_ONCE, type OwnVote } from './own-votes.js'
 import type { VerifierHeldFact } from './finality-call.js'
 import { DEFAULT_SETTLEMENT, staticSignerSegments, type FactDecision, type DomainDecisions, type HeldFact, type ResolvedSettlement, settlementOf } from './log-anchors.js'
 import { type OwnStanding, type OwnWrite, lateAsksAt, lateHoldEnds, lateHoldMs, writesFollowing } from './log-late-writes.js'
@@ -68,7 +68,7 @@ import { authorId, computeFactId, computeIntentId, importedFactOf, prewarmSignat
 import { ContentAddressedStore, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
-import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityFact, deviceSubjectOf, signHostRequest, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
+import { AuthorityRegisters, domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, groupAdmits, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, createAuthorityFact, deviceSubjectOf, signHostRequest, isBindConfig, credentialOf, credentialPart, guestNamePart, laterSignedInGuest, signedInGuestOf, type BindRegister, type JoinAttestation, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, type SignedInGuest, type FinalitySegment } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram, type ProgramQueryOptions } from './log-programs.js'
 import { LogSessionStore, loadAfter } from './log-session-store.js'
@@ -287,7 +287,7 @@ import {
   errorMessage,
   noticeTag,
 } from './log-session-wire-limits.js'
-import { type LogCheckpointBundle, baseOf, checkpointBaseRecord, readCheckpointBaseRecord, sameCheckpointBase } from './log-session-checkpoint-format.js'
+import { type EarlierVotes, type LogCheckpointBundle, baseOf, checkpointBaseRecord, readCheckpointBaseRecord, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
@@ -705,8 +705,6 @@ export interface OperationHint {
 
 /** How long after the signers' statements did not decide the authority's history they are read again. */
 const AUTHORITY_UNDECIDED_RETRY_MS = 5_000
-/** Copies one vote lists at most: an entry has 1,024 parts at most, and a vote has others beside them. More go into the votes after it. */
-const LISTED_AT_ONCE = 1_000
 
 /** The most pages the authority's history before a checkpoint is read in. */
 const AUTHORITY_HISTORY_PAGES = 4_096
@@ -8742,8 +8740,15 @@ export class LogSession {
         const before = this.signing === null ? null : await this.#signedBefore(this.signing, domain)
         if (before !== null) {
           // Stopped before anyone had it: the same bytes once more
-          if (before !== 'missing' && (await this.ingestCertificates([before])).accepted.length > 0) signed.push(before)
-          continue
+          if (before === 'missing') continue
+          const { step } = this.#laneRecord(domain)!
+          if ((await this.ingestCertificates([before])).accepted.length > 0) {
+            signed.push(before)
+            await this.#settleSigned(this.signing!, domain, before)
+            continue
+          }
+          // Signed under a step that another took the place of since, it goes by
+          if (sameStep(before.batch.step, step)) continue
         }
         // Before its first batch under a step it reads once more what the service holds: this device may come back from a backup
         if (!this.#laneRecord(domain)!.begun && this.host !== null && this.#nextBatch(domain) !== null) {
@@ -8757,7 +8762,7 @@ export class LogSession {
         const digest = sequenceBatchDigest(this.logId, domain, batch)
         let certificate: SequenceCertificate
         if (this.signing !== null) {
-          const { bytes } = await this.signing.sign({ domain, kind: 'batch', n: batch.height }, () =>
+          const { bytes } = await this.signing.sign({ domain, kind: 'batch', step: batch.step, n: batch.height }, () =>
             ({ id: digest, bytes: encodeKernelCbor(packCertificate(signSequencerCertificate(this.orderingKey!, this.logId, domain, batch))) }))
           certificate = unpackCertificate(this.logId, domain, decodeKernelCbor(bytes))
         } else {
@@ -8774,39 +8779,48 @@ export class LogSession {
   }
 
   /**
-   * Compare `domain`'s chain with the journal before anything is signed there. What the chain holds is
+   * Compare the batches held of `domain` with the journal before anything is signed there. What the log holds is
    * settled in the journal, which throws where this key signed something else or more than it knows.
-   * A batch signed here that the chain lacks comes back to be given again; `'missing'` while the
-   * chain ends before that one can follow, or the journal has only its name.
+   * A batch signed here that the log lacks comes back to be given again, also one under the step before this one,
+   * so that the new one goes on from there. `'missing'` while nothing can be signed: what this key signed last under this step is not all here.
    */
   async #signedBefore(journal: ProtocolStepJournal, domain: string): Promise<SequenceCertificate | 'missing' | null> {
-    const last = await journal.last(domain, 'batch'), { height } = this.#laneRecord(domain)!.chain
-    const from = Math.max(last?.n ?? 0, this.#comparedHeights.get(domain) ?? 0)
-    const held = this.sequenceCertificates(domain).filter(c => c.batch.height >= from).sort((a, b) => a.batch.height - b.batch.height)
-    let known = last
+    const lane = this.#laneRecord(domain)!, { height } = lane.chain
+    const now = (c: SequenceCertificate) => Number(sameStep(c.batch.step, lane.step))
+    // This step last: taken from the log, the last one compared is where the key goes on
+    const held = this.sequenceCertificates(domain).filter(c => !this.#comparedBatches.has(c))
+      .sort((a, b) => now(a) - now(b) || a.batch.step.number - b.batch.step.number || a.batch.height - b.batch.height)
     for (const c of held) {
-      const digest = sequenceBatchDigest(this.logId, domain, c.batch)
-      if (known !== null && known.n === c.batch.height && known.id === digest && known.settled) continue
+      const known = await journal.lastUnder(domain, c.batch.step)
       // Another key's batch, from before or after this one sequenced the domain, says nothing about this journal
-      if (!verifyMLDSA65Sync(hexToBytes(this.orderingKey!.publicKeyHex), sequencerMessage(digest), c.proof)) continue
-      // The journal lets go of its bytes at the next height: by then the store has to have them
-      await this.#store?.flush()
-      await journal.settled({ domain, kind: 'batch', n: c.batch.height }, digest)
-      known = { n: c.batch.height, id: digest, bytes: null, settled: true }
+      if ((known === null || c.batch.height >= known.n) &&
+          verifyMLDSA65Sync(hexToBytes(this.orderingKey!.publicKeyHex), sequencerMessage(sequenceBatchDigest(this.logId, domain, c.batch)), c.proof)) await this.#settleSigned(journal, domain, c)
+      this.#comparedBatches.add(c)
     }
-    this.#comparedHeights.set(domain, height)
-    if (known === null || known.settled && known.n <= height) return null
-    if (known.n <= height) {
+    const last = await journal.last(domain, 'batch')
+    if (last === null) return null
+    const signed = () => unpackCertificate(this.logId, domain, decodeKernelCbor(last.bytes!))
+    if (!sameStep(last.step, lane.step)) {
+      // Signed under a later step already: this device does not know of it yet
+      if (await journal.lastUnder(domain, lane.step) !== null) return 'missing'
+      return last.settled || last.bytes === null || lane.begun ? null : signed()
+    }
+    if (lane.begun && last.n <= height) {
       // The chain went past it without it: that place is gone
-      await journal.settled({ domain, kind: 'batch', n: known.n }, known.id)
+      if (!last.settled) await journal.settled({ domain, kind: 'batch', step: last.step, n: last.n }, last.id)
       return null
     }
-    return known.n === height + 1 && known.bytes !== null ? unpackCertificate(this.logId, domain, decodeKernelCbor(known.bytes)) : 'missing'
+    return last.bytes !== null && (last.n === height + 1 || !last.settled) ? signed() : 'missing'
+  }
+  async #settleSigned(journal: ProtocolStepJournal, domain: string, { batch }: SequenceCertificate): Promise<void> {
+    // The journal lets go of its bytes at the next height: by then the store has to have them
+    await this.#store?.flush()
+    await journal.settled({ domain, kind: 'batch', step: batch.step, n: batch.height }, sequenceBatchDigest(this.logId, domain, batch))
   }
   /** What `orderingKey` signed, where the host keeps a journal (`LogSessionOptions.signing`). */
   readonly signing: ProtocolStepJournal | null
-  /** The height up to which a domain's chain was compared with the journal. */
-  readonly #comparedHeights = new Map<string, number>()
+  /** The certificates held that were compared with the journal. */
+  readonly #comparedBatches = new WeakSet<SequenceCertificate>()
 
   readonly #signingBatch = new Set<string>()
   /** Places (`batchPlace`) this device signed a batch at, before the batch is judged and held like any other. */
@@ -9173,11 +9187,11 @@ export class LogSession {
    * This device's word for the state of `base` (`exportCheckpoint`), in its next vote: the checkpoint as others start from it, once enough of the log's
    * signers gave theirs. `bundle`: where its hints are. Null where this key signs no roots.
    */
-  async signCheckpoint({ domain, throughMs, cut, stateRoot }: LogCheckpointBase, bundle?: LogCheckpoint['bundle']): Promise<LogCheckpoint | null> {
+  async signCheckpoint({ domain, throughMs, cut, stateRoot, before }: LogCheckpointBase, bundle?: LogCheckpoint['bundle']): Promise<LogCheckpoint | null> {
     const vote = await this.voteRoot(domain, { through: cut.throughMs, authority: cut.authorityMs, root: hexToBytes(stateRoot) })
     if (vote === null) return null
     const [opened] = await this.#entries.opened(votesDomain(domain), new Set([vote.id]))
-    return { domain, throughMs, votes: [showRoot(opened!, this.identity.publicKey)], ...(bundle !== undefined ? { bundle } : {}) }
+    return { domain, throughMs, before, votes: [showRoot(opened!, this.identity.publicKey)], ...(bundle !== undefined ? { bundle } : {}) }
   }
 
   /** `signCheckpoint`, and give it to the service (`exportCheckpoint`). Null while it waits there for the word of other signers too. */
@@ -9560,17 +9574,17 @@ export class LogSession {
     if (throughMs === null || this.#locked.has(domain) || this.#prunedBehind.has(domain) || this.#rereading.has(domain) || this.#checkpointStale.has(domain) || this.#lacksHistory(domain) !== null || this.hasOwnUndecided(domain, throughMs)) return null
     const log = this.#logRows(domain, count), { cut, positionMs } = standingAt(this.#authorityView!, domain, throughMs, log)
     if (cut.authorityMs > (this.#decisions.get(AUTHORITY_DOMAIN)?.finalThroughMs ?? Number.NEGATIVE_INFINITY)) return null
-    const state = this.#states.save(domain, engine.rows(), positionMs, log), base = baseOf(this.logId, domain, { stateRoot: state.root, cut }, { log, state })
+    const state = this.#states.save(domain, engine.rows(), positionMs, log), base = baseOf(this.logId, domain, { stateRoot: state.root, cut }, { log, state, before: this.#votesBefore(domain, throughMs) })
     const earlier = earlierParts(facts.map(r => r.id), engine.listOutcomes(), ids => this.#keepSteps(ids.map(id => ({ id, t: 0 }))), before?.earlier)
     this.#states.parts(domain).put(earlier)
     const on = this.#publishedBase(domain)
     perfCount('session.own-base.made')
     return { base, record: { ...checkpointBaseRecord(base), on: on === undefined ? null : [on.throughMs, on.stateRoot],
-      authority: this.#foldAuthority()!.historyThrough(positionMs), count: (before?.count ?? 0) + facts.length, last: facts.at(-1)!.id, earlier: earlier.at(-1)!.hash, votes: this.#votesToStart(domain, throughMs) } }
+      authority: this.#foldAuthority()!.historyThrough(positionMs), count: (before?.count ?? 0) + facts.length, last: facts.at(-1)!.id, earlier: earlier.at(-1)!.hash } }
   }
 
   /** The votes on `domain` that whoever starts it at `throughMs` needs from before (`VoteBook.startAt`). */
-  #votesToStart(domain: string, throughMs: number): OwnBase['votes'] {
+  #votesBefore(domain: string, throughMs: number): EarlierVotes {
     const ids = new Set(this.#votes.held(domain)?.startAt(throughMs) ?? [])
     return ids.size === 0 ? [] : this.votesOn(domain).flatMap(({ id, copy, head }) => (ids.has(id) ? [[head.at!, copy] as const] : []))
   }
@@ -11727,6 +11741,7 @@ export class LogSession {
       knownFacts: this.#knownFacts,
       logId: this.logId,
       aliases: (domain, id) => this.#aliases(domain, id),
+      voterKey: (domain, by) => this.#votersOf(domain).get(bytesToHex(by)) ?? null,
       handOut: (...args) => this.#handOut(...args),
       unrestorable: (...args) => this.#unrestorable(...args),
       syncClock: (...args) => this.#syncClock(...args),
@@ -11802,7 +11817,7 @@ export class LogSession {
       authorityRoots: this.#authorityRoots,
       signers: () => this.#signers(),
       takeSigners: signers => { this.#shownSigners = signers },
-      votesFrom: (domain, throughMs) => [...this.#votes.held(domain)?.startAt(throughMs) ?? []],
+      votesBefore: (domain, throughMs) => this.#votesBefore(domain, throughMs),
       coverAuthority: fromMs => this.#coverAuthority([], fromMs),
       authorityPulled: () => this.#authorityPull,
       settledHistory: this.#settledHistory,

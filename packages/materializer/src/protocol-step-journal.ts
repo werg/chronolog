@@ -1,4 +1,4 @@
-import { bytesToHex, equalBytes, hexToBytes, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, equalBytes, hexToBytes, NO_STEP, sameStep, sha256Sync, type StepName } from '@chronolog/canonical'
 import { canonicalJson, interpretationCommitment, type JsonValue } from '@chronolog/protocol'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, type BytesStore, type BytesStoreMutation } from '@chronolog/records'
 import { applyProtocolPersistence, type ProtocolPersistenceEffect } from './protocol-delta.js'
@@ -25,16 +25,22 @@ const randomNumber = (): string => bytesToHex(globalThis.crypto.getRandomValues(
 const identityOf = (logId: string, signer: string): string => interpretationCommitment('consensus-session-journal', { logId, signer })
 
 /**
- * Where a key signs for a domain: the batch at a height, or an entry at its position in this key's
- * own chain there. A key signs one thing at a place, and one place after another.
+ * Where a key signs for a domain: the batch at a height under a step of the log's signers, or an entry at its position in
+ * this key's own chain there. A key signs one thing at a place, and one place after another. The heights begin anew under each
+ * step, as low as the step goes back to, so a step that the key signed anything after is never signed under again.
  */
-export interface SigningPlace { readonly domain: string; readonly kind: 'batch' | 'entry'; readonly n: number }
+export type SigningPlace = { readonly domain: string; readonly n: number } & ({ readonly kind: 'batch'; readonly step: StepName } | { readonly kind: 'entry' })
 /** What was signed. `id` names it whatever its signature: signed anew it would still be the same. */
 export interface SignedThere { readonly id: string; readonly bytes: Uint8Array }
 /** The last place of a domain and kind. `bytes` is null for one that was taken over from the log. */
-export interface LastSigned { readonly n: number; readonly id: string; readonly bytes: Uint8Array | null; readonly settled: boolean }
+export interface LastSigned { readonly step: StepName; readonly n: number; readonly id: string; readonly bytes: Uint8Array | null; readonly settled: boolean }
 /** `lost`: the loss that this place comes after (`ProtocolStepJournal.lost`). */
-interface PlaceRecord { readonly n: number; readonly id: string; readonly bytes: string | null; readonly settled: boolean; readonly lost: string | null }
+interface PlaceRecord { readonly step: StepName; readonly n: number; readonly id: string; readonly bytes: string | null; readonly settled: boolean; readonly lost: string | null }
+/** The last place under a step before that of the `PlaceRecord`. */
+interface LeftRecord { readonly n: number; readonly id: string }
+/** By the step's hash: of two steps with one number the log can go over from one to the other. */
+const leftKey = ({ domain, step }: Extract<SigningPlace, { kind: 'batch' }>): string => `left/${step.hash}/${domain}`
+const stepOf = (place: SigningPlace): StepName => place.kind === 'batch' ? place.step : NO_STEP
 
 /**
  * One strict fence for a session driver across all of its epochs. Engine transitions append
@@ -134,30 +140,35 @@ export class ProtocolStepJournal {
   /**
    * The bytes signed at `place`. `make` signs, and what it returns is durable before anybody gets it.
    * A place that was signed keeps what it has: the same bytes come back and `make` does not run.
-   * The next place opens once the log holds the one before (`settled`). After a loss no batch is signed (`CONSENSUS_JOURNAL_LOST`):
+   * The next place opens once the log holds the one before (`settled`), or under another step. After a loss no batch is signed (`CONSENSUS_JOURNAL_LOST`):
    * one that nobody got would be contradicted unnoticed. Whoever orders alone needs a new key, or says that the log holds all (`fromLog`).
    */
   sign(place: SigningPlace, make: () => SignedThere | Promise<SignedThere>): Promise<SignedThere> {
-    return this.#at(place, async (key, last, before) => {
-      if (last !== null && place.n < last.n) throw new Error('CONSENSUS_PLACE_PASSED')
-      if (last !== null && place.n === last.n) {
-        if (last.bytes === null) throw new Error('CONSENSUS_PLACE_PASSED')
-        return { id: last.id, bytes: last.bytes }
+    return this.#at(place, async (key, last, before, left) => {
+      const step = stepOf(place), under = last !== null && sameStep(last.step, step) ? last : null
+      if (left !== null || (under !== null && place.n < under.n)) throw new Error('CONSENSUS_PLACE_PASSED')
+      if (under !== null && place.n === under.n) {
+        if (under.bytes === null) throw new Error('CONSENSUS_PLACE_PASSED')
+        return { id: under.id, bytes: under.bytes }
       }
-      if (last !== null && !last.settled) throw new Error('CONSENSUS_PLACE_OPEN')
+      if (under !== null && !under.settled) throw new Error('CONSENSUS_PLACE_OPEN')
       const lost = this.#lost
       if (place.kind === 'batch' && lost !== before && !this.takesFromLog(place.domain, place.kind)) throw new Error('CONSENSUS_JOURNAL_LOST')
       const made = await make()
       if (!/^[0-9a-f]{64}$/u.test(made.id)) throw new Error('CONSENSUS_PLACE_ID')
-      const bytes = made.bytes.slice(), record: PlaceRecord = { n: place.n, id: made.id, bytes: bytesToHex(bytes), settled: false, lost }
-      await this.write([{ key, value: record }])
+      const bytes = made.bytes.slice(), record: PlaceRecord = { step, n: place.n, id: made.id, bytes: bytesToHex(bytes), settled: false, lost }
+      await this.write([{ key, value: record }, ...this.#leaving(place, last)])
       this.#signedHere.add(key)
       return { id: made.id, bytes }
     })
   }
   /** The last thing signed for a domain, or null. After a start, what is not settled is sent again. */
   last(domain: string, kind: SigningPlace['kind']): Promise<LastSigned | null> {
-    return this.#at({ domain, kind, n: 0 }, (_key, last) => Promise.resolve(last))
+    return this.#at({ domain, kind, step: NO_STEP, n: 0 }, (_key, last) => Promise.resolve(last))
+  }
+  /** The last height signed for a domain under `step`, be it the last step or one before, or null. */
+  lastUnder(domain: string, step: StepName): Promise<Pick<LastSigned, 'n' | 'id' | 'settled'> | null> {
+    return this.#at({ domain, kind: 'batch', step, n: 0 }, (_key, last, _before, left) => Promise.resolve(left !== null ? { ...left, settled: true } : last !== null && sameStep(last.step, step) ? last : null))
   }
   /** Whether what the log holds would be taken over here as this key's last: opened `fromLog`, and nothing signed since. */
   takesFromLog(domain: string, kind: SigningPlace['kind']): boolean { return this.#fromLog && !this.#signedHere.has(`place/${kind}/${domain}`) }
@@ -167,26 +178,36 @@ export class ProtocolStepJournal {
    * either way this process must not go on.
    */
   settled(place: SigningPlace, id: string): Promise<void> {
-    return this.#at(place, async (key, last, before) => {
+    return this.#at(place, async (key, last, before, left) => {
       if (!/^[0-9a-f]{64}$/u.test(id)) throw new Error('CONSENSUS_PLACE_ID')
-      if (last !== null && place.n < last.n) return
-      if (last !== null && place.n === last.n && last.id !== id) throw new Error('CONSENSUS_SIGNED_ELSEWHERE')
-      if (last?.n === place.n && last.settled) return
-      if (last?.n !== place.n && !this.takesFromLog(place.domain, place.kind)) throw new Error('CONSENSUS_JOURNAL_BEHIND')
-      const record: PlaceRecord = { n: place.n, id, bytes: last?.n === place.n && last.bytes !== null ? bytesToHex(last.bytes) : null, settled: true, lost: last?.n === place.n ? before : this.#lost }
-      await this.write([{ key, value: record }])
+      const step = stepOf(place), under = last !== null && sameStep(last.step, step) ? last : null, known = left ?? under
+      if (known !== null && place.n < known.n) return
+      if (known !== null && place.n === known.n) {
+        if (known.id !== id) throw new Error('CONSENSUS_SIGNED_ELSEWHERE')
+        if (left !== null || under!.settled) return
+      } else if (!this.takesFromLog(place.domain, place.kind)) throw new Error('CONSENSUS_JOURNAL_BEHIND')
+      if (left !== null && place.kind === 'batch') return this.write([{ key: leftKey(place), value: { n: place.n, id } satisfies LeftRecord }])
+      const same = under?.n === place.n
+      const record: PlaceRecord = { step, n: place.n, id, bytes: same && under.bytes !== null ? bytesToHex(under.bytes) : null, settled: true, lost: same ? before : this.#lost }
+      await this.write([{ key, value: record }, ...this.#leaving(place, last)])
     })
   }
-  #at<T>(place: SigningPlace, act: (key: string, last: LastSigned | null, before: string | null) => Promise<T>): Promise<T> {
-    if (place.domain.length === 0 || place.domain.length > 256 || !Number.isSafeInteger(place.n) || place.n < 0) return Promise.reject(new Error('CONSENSUS_PLACE_INVALID'))
+  /** What is written with the first place under another step: where the one before ended. */
+  #leaving(place: SigningPlace, last: LastSigned | null): readonly { readonly key: string; readonly value: LeftRecord }[] {
+    if (place.kind === 'entry' || last === null || sameStep(last.step, place.step)) return []
+    return [{ key: leftKey({ ...place, step: last.step }), value: { n: last.n, id: last.id } }]
+  }
+  #at<T>(place: SigningPlace, act: (key: string, last: LastSigned | null, before: string | null, left: LeftRecord | null) => Promise<T>): Promise<T> {
+    const { number, hash } = stepOf(place)
+    if (place.domain.length === 0 || place.domain.length > 256 || !Number.isSafeInteger(place.n) || place.n < 0 || !Number.isSafeInteger(number) || !/^[0-9a-f]{64}$/u.test(hash)) return Promise.reject(new Error('CONSENSUS_PLACE_INVALID'))
     const key = `place/${place.kind}/${place.domain}`
     const run = (this.#placing.get(key) ?? Promise.resolve()).then(async () => {
       // After a write whose outcome is unknown nothing here can be trusted until it is opened again
       await this.assertCurrent()
-      const record = await this.get<PlaceRecord>(key)
-      if (record === null) return act(key, null, null)
+      const record = await this.get<PlaceRecord>(key), left = place.kind === 'batch' ? await this.get<LeftRecord>(leftKey(place)) : null
+      if (record === null) return act(key, null, null, left)
       const { lost, bytes, ...last } = record
-      return act(key, { ...last, bytes: bytes === null ? null : hexToBytes(bytes) }, lost)
+      return act(key, { ...last, bytes: bytes === null ? null : hexToBytes(bytes) }, lost, left)
     })
     this.#placing.set(key, run.catch(() => undefined))
     return run

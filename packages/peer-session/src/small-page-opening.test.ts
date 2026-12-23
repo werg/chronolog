@@ -33,7 +33,7 @@ it.each([
   { devices: 1, open: true, kb: 60 }, { devices: 5, open: true, kb: 90 }, { devices: 1, open: false, kb: 75 },
 ])('a new device shows a small page after one request: $devices devices, open to all: $open', async ({ devices, open, kb }) => {
   const clock = { t: Date.now() }, now = () => clock.t, owner = createLogIdentity(), key = new Uint8Array(32).fill(7), group = 'a1'.repeat(32)
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'], ...(open ? {} : { privacy: { content: { group } } }) }],
@@ -54,7 +54,7 @@ it.each([
   const settle = async () => {
     for (const app of apps) await app.sync()
     clock.t += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) await app.sync()
   }
   const member = createLogIdentity()

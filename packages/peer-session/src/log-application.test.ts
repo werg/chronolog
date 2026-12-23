@@ -33,7 +33,7 @@ afterEach(async () => {
 })
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 })
 
 /** Learn what the others published (wrap keys, joins), let the authority settle, then deliver. */
 async function keysOut(app: LogApplicationSession): Promise<void> {
@@ -807,7 +807,7 @@ async function pushedNotesLog() {
     },
   }) as unknown as LogServiceApi
   const owner = createLogIdentity()
-  const genesis = await createLog(service, { finality: notaryPolicy(service.info().anchorKeyHex, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+  const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterKeyHex, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
   await setup.bootFromHost()
@@ -890,7 +890,7 @@ describe('notices of new facts pushed by the service', () => {
     }) as unknown as LogServiceApi
     const owner = createLogIdentity()
     const bob = createLogIdentity()
-    const genesis = await createLog(service, { finality: notaryPolicy(service.info().anchorKeyHex, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
+    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterKeyHex, { slackMs, intervalMs: 0 }), creator: owner, domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host: service, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
     await setup.bootFromHost()
@@ -1742,7 +1742,7 @@ describe('members and keys over a log service', () => {
     const { generateEpochKey, groupEpoch } = await import('./log-session.js')
     const clock = { t: 1_000_000 }
     const now = () => clock.t
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     // The owner's link can hide statements for a while (they reach it later): it sees an
     // admission before the signer's verdict on it
     let hideStatements = false
@@ -1769,7 +1769,7 @@ describe('members and keys over a log service', () => {
     const carol = createLogIdentity()
     const group = 'a'.repeat(64)
     const key = generateEpochKey()
-    const genesis = await createLog(service, { finality: notaryPolicy(service.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+    const genesis = await createLog(service, { finality: notaryPolicy(service.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: owner,
       domains: [{ domain: 'notes', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
       initialGroups: [groupEpoch(group, key)],
@@ -1802,9 +1802,9 @@ describe('members and keys over a log service', () => {
     // that window, reaches it: it never lists the admission, which every replica refuses as late
     clock.t += 10
     const windowAt = clock.t
-    await service.anchor(genesis.logId)
+    await service.vote(genesis.logId)
     clock.t += 1_500
-    await service.anchor(genesis.logId)
+    await service.vote(genesis.logId)
     hideStatements = true
     expect((await a.session.submitAuthority([
       ...admitAs(carol.publicKeyHex, 'reader'),

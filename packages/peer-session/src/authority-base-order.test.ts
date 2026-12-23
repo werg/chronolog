@@ -31,7 +31,7 @@ async function log(byRoles = false) {
   const notary = createLogIdentity(), owner = createLogIdentity(), reader = createLogIdentity()
   const clock = { ms: 1_700_000_000_000 }
   const now = () => clock.ms
-  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const group = 'ab'.repeat(32), key = generateEpochKey()
   const rule = (slackMs: number) => byRoles ? { signers: { roles: ['owner', 'admin'] }, slackMs, intervalMs: 0 } as const : notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs: 0 })
   const genesis = await createLog(host, {
@@ -92,7 +92,7 @@ async function log(byRoles = false) {
     expect(await own.session.submitAuthority([{ relation: 'domain_finality', domain, verifier: { verifier: 'anchor-quorum', policy: rule(slackMs) } }])).toMatchObject({ ok: true })
   const step = (ms = 500) => { clock.ms += ms }
   const anchor = async () => {
-    if (!byRoles) return void await host.anchor()
+    if (!byRoles) return void await host.vote()
     const { signers } = own.session.finality(AUTHORITY_DOMAIN)
     for (const app of apps) if (signers.includes(app.publicKeyHex)) { await app.session.publishAnchors(); await app.caughtUp() }
   }

@@ -19,7 +19,7 @@ import { certifyDomain, finalityExclusionCommitment, putDecidedSet, putFinalityC
 const SLACK_MS = 2_500
 
 /** The service anchors alone with a short window, so writes become final within a test. */
-const quickFinality = (service: { info(): { readonly anchorKeyHex: string } }) => notaryPolicy(service.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
+const quickFinality = (service: { info(): { readonly voterKeyHex: string } }) => notaryPolicy(service.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 })
 
 /** A few settlement windows: a write here is final well within it, or the cut is held. */
 const FINAL_WITHIN_MS = 4 * SLACK_MS
@@ -638,10 +638,10 @@ describe('guest limits in the fold', () => {
     const now = () => clock.t
     const sequencer = createLogIdentity()
     const store = new MemoryBytesStore()
-    const host = new LogService({ identity: sequencer, store, now, autoAnchor: false })
+    const host = new LogService({ identity: sequencer, store, now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
-      finality: finality === 'owners' ? { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } : notaryPolicy(host.info().anchorKeyHex, { slackMs: 1_000, intervalMs: 0 }),
+      finality: finality === 'owners' ? { signers: { roles: ['owner'] }, slackMs: 1_000, intervalMs: 0 } : notaryPolicy(host.info().voterKeyHex, { slackMs: 1_000, intervalMs: 0 }),
       creator: owner,
       // Closed to anyone who has not joined: a guest writes only the topic `openGuests` opens
       grants: [],
@@ -820,9 +820,9 @@ describe('guest limits in the fold', () => {
     // Due: the service takes it in its window, and everyone folds it
     clock.t = Number(third.authorTimestampMs) + 10
     await guest.sync()
-    await host.anchor()
+    await host.vote()
     clock.t += 1_500
-    await host.anchor()
+    await host.vote()
     await guest.sync()
     await owned.sync()
     expect(await texts(owned)).toEqual(['a', 'b', 'c'])
@@ -841,9 +841,9 @@ describe('guest limits in the fold', () => {
     const third = () => signFact({ v: 1, author: visitor.publicKey, authorTime: (clock.t += 10), target: { kind: 'log', logId: genesis.logId }, label: 'public',
       parts: [{ kind: 'command', topic: 'book', command: 'sign', input: 'c' }, credentialPart('acct:visitor', attestation)],
       nonce: globalThis.crypto.getRandomValues(new Uint8Array(12)) }, visitor.signingSeed)
-    const reopened = new LogService({ identity: sequencer, store, now, autoAnchor: false })
+    const reopened = new LogService({ identity: sequencer, store, now, autoVote: false })
     expect(await reopened.submitEntry(genesis.logId, { domain: 'app', publicFact: third() })).toMatchObject({ ok: false, code: 'quota' })
-    const restored = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const restored = new LogService({ identity: sequencer, store: new MemoryBytesStore(), now, autoVote: false })
     await restoreLog({ service: restored, history: sourceOf(genesis, await historyOf(host, genesis)), signer: owner })
     expect(await restored.submitEntry(genesis.logId, { domain: 'app', publicFact: third() })).toMatchObject({ ok: false, code: 'quota' })
     // The next window takes it
@@ -913,9 +913,9 @@ describe('guest limits in the fold', () => {
     clock.t = Number(revised.authorTimestampMs) + 10
     await back.sync()
     expect(await back.session.requeueQuotaWrites()).toBe(0)
-    await host.anchor()
+    await host.vote()
     clock.t += 1_500
-    await host.anchor()
+    await host.vote()
     await back.sync()
     await owned.sync()
     expect(await final(op)).toMatchObject({ outcome: 'accepted' })
@@ -934,9 +934,9 @@ describe('guest limits in the fold', () => {
     const guest = await open(visitor, 'acct:visitor')
     for (const text of ['a', 'b']) { clock.t += 10; await guest.write('book', 'sign', text) }
     await guest.sync()
-    await host.anchor()
+    await host.vote()
     clock.t += 1_500
-    await host.anchor()
+    await host.vote()
     await owned.sync()
     expect(await finalTexts(owned)).toEqual(['a', 'b'])
     await owned.publishCheckpoint('app')
@@ -1005,9 +1005,9 @@ describe('guest limits in the fold', () => {
     // A checkpoint in the next window, through the newcomer's first write: v0's window lies wholly behind it
     clock.t += WINDOW
     expect(await submit(signed(newcomer, 'acct:new', 'n0'))).toMatchObject({ ok: true })
-    await host.anchor()
+    await host.vote()
     clock.t += 1_500
-    await host.anchor()
+    await host.vote()
     await owned.sync()
     await owned.publishCheckpoint('app')
     const after: ReturnType<typeof signFact>[] = []
@@ -1150,9 +1150,9 @@ describe('guest limits in the fold', () => {
       for (const text of ['a', 'b']) { clock.t += 10; await guest.write('book', 'sign', text) }
       await guest.sync()
       await owned.sync()
-      await host.anchor()
+      await host.vote()
       clock.t += 1_500
-      await host.anchor()
+      await host.vote()
       await owned.sync()
       await owned.publishCheckpoint('app')
       // Booted from the checkpoint, more facts after it (so its fold is kept across reopen)
@@ -1211,9 +1211,9 @@ describe('guest limits in the fold', () => {
     // list them; the fold refuses them here (past the limits). Those listings hold no cut: two
     // anchors past the window and the cut is past every write, with d2's first two final
     const written = clock.t
-    await host.anchor()
+    await host.vote()
     clock.t += 1_500
-    await host.anchor()
+    await host.vote()
     await owned.sync()
     expect(owned.session.finality('app').finalThroughMs, 'a listing of a fact the fold refused holds the cut').toBeGreaterThanOrEqual(written)
     expect(await finalTexts(owned)).toEqual(['d2-1', 'd2-2'])
@@ -1228,9 +1228,9 @@ describe('guest limits in the fold', () => {
     }
     expect((await texts(owned)).slice().sort()).toEqual(['d1-1', 'd1-2', 'd1-3', 'd2-1', 'd2-2', 'd2-3'])
     // Never more than two of the account's facts in one window, on the service's word and the fold's
-    await host.anchor()
+    await host.vote()
     clock.t += 1_500
-    await host.anchor()
+    await host.vote()
     await owned.sync()
     expect(((await finalTexts(owned)) as string[]).slice().sort()).toEqual(['d1-1', 'd1-2', 'd1-3', 'd2-1', 'd2-2', 'd2-3'])
     const perWindow = new Map<number, number>()
@@ -1314,7 +1314,7 @@ describe('guest limits across public domains whose cuts differ', () => {
   async function twoDomains() {
     const clock = { t: 1_000_000 }
     const now = () => clock.t
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const [owner, notary] = [createLogIdentity(), createLogIdentity()]
     const policy = { slackMs: 1_000, intervalMs: 0 } as const
     const genesis = await createLog(host, {

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, NO_STEP, sha256Sync, utf8 } from '@chronolog/canonical'
 import type { DomainProgram } from '@chronolog/kernel'
 import { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -10,6 +10,7 @@ import { reconcilePeerSessions } from './log-peer-facts.js'
 import type { OrderingKey } from './log-session-identity.js'
 import { buildLogGenesis, createLogIdentity, LogSession } from './log-session.js'
 import type { DomainLogGenesis } from './log-session-types.js'
+import { nameOrderers, withPasskey } from './ordering-step.fixture.js'
 import { sequencerPolicy } from './settled-sequence.js'
 
 /**
@@ -51,8 +52,9 @@ async function copied(from: MemoryBytesStore): Promise<MemoryBytesStore> {
 async function ordered() {
   const clock = { t: 1_000_000 }, owner = createLogIdentity(), device = createLogIdentity(), sequencer = createLogIdentity()
   const { genesis, facts } = buildLogGenesis({
-    creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY,
-    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, TIMING) }],
+    creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: clock.t, finality: POLICY,
+    domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['list'], finality: sequencerPolicy(sequencer.publicKeyHex, TIMING) },
+      { domain: 'other', isDefaultDomain: false, topics: ['else'], finality: sequencerPolicy(createLogIdentity().publicKeyHex, TIMING) }],
     initialAuthority: [...admitAs(device.publicKeyHex, 'reader')],
   })
   const a = new LogSession(session(genesis, owner, clock))
@@ -166,7 +168,7 @@ describe('a sequencer with a journal of what it signed', () => {
     await q.publishBatches()
     const { q: other, signing } = await machine({}, twin)
     // The twin signed for the same height before it heard of the first one's
-    await signing.sign({ domain: 'notes', kind: 'batch', n: 1 }, () => ({ id: 'ab'.repeat(32), bytes: Uint8Array.of(1) }))
+    await signing.sign({ domain: 'notes', kind: 'batch', step: NO_STEP, n: 1 }, () => ({ id: 'ab'.repeat(32), bytes: Uint8Array.of(1) }))
     await due(q)
     await reconcilePeerSessions(a, q)
     await due(other)
@@ -196,8 +198,7 @@ describe('a sequencer with a journal of what it signed', () => {
     await reconcilePeerSessions(a, q)
     const machineKey = createLogIdentity(), next = createLogIdentity(), store = new MemoryBytesStore()
     const r = await LogSession.open(session(genesis, machineKey, clock, { store: new MemoryBytesStore(), orderingKey: orderingKeyOf(next), signing: await journalOf(store, genesis.logId, next, { create: true }) }))
-    expect(await a.submitAuthority([...admitAs(machineKey.publicKeyHex, 'reader'),
-      { relation: 'domain_finality', domain: 'notes', verifier: finalityBinding(sequencerPolicy(next.publicKeyHex, TIMING)) }])).toMatchObject({ ok: true })
+    await nameOrderers(a, { notes: finalityBinding(sequencerPolicy(next.publicKeyHex, TIMING)) }, clock.t, admitAs(machineKey.publicKeyHex, 'reader'))
     const rounds = async (n: number) => {
       for (let i = 0; i < n; i++) {
         await due(q, r)
@@ -210,5 +211,62 @@ describe('a sequencer with a journal of what it signed', () => {
     await rounds(2)
     expect(settled(a)).toEqual(['one', 'two'])
     expect(await (await journalOf(store, genesis.logId, next)).last('notes', 'batch')).toMatchObject({ n: batches(a).at(-1)!.height })
+  }, 120_000)
+
+  /** A step about something else: whoever orders `notes` stays. */
+  const again = (a: LogSession, atMs: number) => nameOrderers(a, { other: finalityBinding(sequencerPolicy(createLogIdentity().publicKeyHex, TIMING)) }, atMs)
+
+  it('signs a height again under a step that keeps it, and never twice under one', async () => {
+    const { a, clock, disk, signed, machine, due } = await ordered()
+    const { q } = await machine({ create: true })
+    await write(a, 'one')
+    await due(q)
+    await q.publishBatches()
+    await reconcilePeerSessions(a, q)
+    const before = await copied(disk)
+    await write(a, 'two')
+    await due(q)
+    const [lost] = await q.publishBatches()
+    clock.t += 10
+    await q.publishBatches()
+    expect([lost!.batch.height, batches(a).length]).toEqual([2, 1])
+    // Its disk forgets the second one, which nobody else has, and the journal does not
+    await again(a, clock.t)
+    const { q: next, signing } = await machine({}, { disk: before, signed })
+    const places: string[] = [], sign = signing.sign.bind(signing)
+    signing.sign = async (place, make) => sign(place, () => { places.push(`${place.kind === 'batch' ? place.step.number : ''}/${place.n}`); return make() })
+    const rounds = async (s: LogSession) => { for (let i = 0; i < 3; i++) { await due(s); await s.publishBatches(); await reconcilePeerSessions(a, s) } }
+    await rounds(next)
+    expect(settled(a)).toEqual(['one', 'two'])
+    expect(places[0]).toBe('1/2')
+    expect(new Set(places).size).toBe(places.length)
+    expect(await signing.lastUnder('notes', lost!.batch.step)).toMatchObject({ n: 2, settled: true })
+    // Under the old step it signs nothing any more, whoever asks
+    await expect(signing.sign({ domain: 'notes', kind: 'batch', step: lost!.batch.step, n: 3 }, () => { throw new Error('signed') })).rejects.toThrow('CONSENSUS_PLACE_PASSED')
+    // After a restart it goes on under the new one
+    const { q: last } = await machine({}, { disk: before, signed })
+    await write(a, 'three')
+    await rounds(last)
+    expect(settled(a)).toEqual(['one', 'two', 'three'])
+    expect(a.finality('notes').sequence!.conflicts).toEqual([])
+  }, 120_000)
+
+  it('first gives a batch nobody had under the old step, and goes on from there under the new one', async () => {
+    const { a, clock, machine, due } = await ordered()
+    const { q, signing } = await machine({ create: true })
+    await write(a, 'one')
+    await due(q)
+    const sign = signing.sign.bind(signing)
+    signing.sign = async (place, make) => { await sign(place, make); throw new Error('killed') }
+    await expect(q.publishBatches()).rejects.toThrow('killed')
+    await write(a, 'two')
+    await again(a, clock.t)
+    const { q: next, signing: opened } = await machine()
+    for (let i = 0; i < 4; i++) { await due(next); await next.publishBatches(); await reconcilePeerSessions(a, next) }
+    expect(settled(a)).toEqual(['one', 'two'])
+    expect(batches(a).map(b => [b.height, b.step.number])).toEqual(batches(a).map((_, i) => [i + 1, i === 0 ? 0 : 1]))
+    expect(batches(a).length).toBeGreaterThan(1)
+    expect(await opened.last('notes', 'batch')).toMatchObject({ n: batches(a).at(-1)!.height, step: { number: 1 } })
+    expect(a.finality('notes').sequence!.conflicts).toEqual([])
   }, 120_000)
 })

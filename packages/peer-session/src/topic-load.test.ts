@@ -32,7 +32,7 @@ async function page(onTestFinished: (done: () => unknown) => void) {
   const service = createLogIdentity(), owner = createLogIdentity()
   const clock = { ms: 1_700_000_000_000 }
   const now = () => clock.ms
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, {
     creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes', 'large', 'small'] }],
@@ -55,9 +55,9 @@ async function page(onTestFinished: (done: () => unknown) => void) {
   }
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     clock.ms += SLACK + 5_000
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
   return { host, open, settle }

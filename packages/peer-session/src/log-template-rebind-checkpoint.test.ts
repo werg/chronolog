@@ -21,7 +21,7 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     const notary = createLogIdentity()
     const clock = { offsetMs: 0 }
     const now = () => 1_700_000_000_000 + clock.offsetMs
-    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
@@ -30,9 +30,9 @@ describe('topics made by a template, across a rebind and a checkpoint', () => {
     })
     const settle = async (...apps: readonly LogApplicationSession[]) => {
       for (const app of apps) await app.caughtUp()
-      await host.anchor()
+      await host.vote()
       clock.offsetMs += SLACK + 5_000
-      await host.anchor()
+      await host.vote()
       for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
     }
 

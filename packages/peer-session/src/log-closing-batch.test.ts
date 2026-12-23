@@ -37,7 +37,8 @@ it.for([
     return typeof value !== 'function' ? value : (...args: unknown[]) => cut ? Promise.reject(new Error('fetch failed')) : (value as (...a: unknown[]) => unknown).apply(target, args)
   } })
   for (const [i, identity] of ids.entries()) {
-    const app = await LogApplicationSession.open({ genesis, identity, orderingKey: orderingKeyOf(identity), signing: await journalIn(new MemoryBytesStore(), orderingKeyOf(identity).publicKeyHex, true, genesis.logId), host: away && i === 1 ? unreachable : host, store: new MemoryBytesStore(), now })
+    // The owner's checkpoint, due some time after the last batch, would be a sync of its own
+    const app = await LogApplicationSession.open({ genesis, identity, checkpoints: { publishEvery: 0 }, orderingKey: orderingKeyOf(identity), signing: await journalIn(new MemoryBytesStore(), orderingKeyOf(identity).publicKeyHex, true, genesis.logId), host: away && i === 1 ? unreachable : host, store: new MemoryBytesStore(), now })
     context.onTestFinished(() => app.close())
     await app.caughtUp()
     apps.push(app)

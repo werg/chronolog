@@ -34,7 +34,7 @@ async function log(owner: LogPrincipalIdentity, options: Partial<CreateDomainLog
   const ask = async (author: LogPrincipalIdentity, ...changes: SignerChange[]) => submit(author, [{ relation: 'signers_ask', changes, step: await step() }])
   const say = async (author: LogPrincipalIdentity, id: string, word: SignersWord = { yes: {} }) => submit(author, [{ relation: 'signers_say', ask: id, word, step: await step() }])
   const waiting = async () => [...(await regs()).signersAsks.keys()]
-  return { genesis, identity, anchor: () => host.anchor(genesis.logId), hand, nextAt: () => host.nextAnchorAt(genesis.logId), now: () => now, submit, ask, say, waiting, regs, history, pass: (ms: number) => { now += ms }, reopen: () => { host = open() } }
+  return { genesis, identity, anchor: () => host.vote(genesis.logId), hand, nextAt: () => host.nextVoteAt(genesis.logId), now: () => now, submit, ask, say, waiting, regs, history, pass: (ms: number) => { now += ms }, reopen: () => { host = open() } }
 }
 const passkeys = (passkey: LogPrincipalIdentity, code: LogPrincipalIdentity): Partial<GenesisSigners> => ({ proofs: { [signerId(passkey.publicKeyHex)]: 'passkey', [signerId(code.publicKeyHex)]: 'code' } })
 
@@ -122,20 +122,20 @@ describe('who signs for a log', () => {
     const p = await log(owner, { signers: passkeys(passkey, code) }), step = async () => (await p.regs()).signers.step.number
     expect(await p.submit(owner, [{ relation: 'admit', principalHex: tablet.publicKeyHex, accountId: 'owner' }])).toBe('ok')
     expect(await p.ask(owner, { admit: signerId(tablet.publicKeyHex), lists: { roots: 1, closings: 1 } })).toBe('ok')
-    await p.anchor()
+    await p.vote()
     // Somebody with the passkey dates theirs back by six days: it does not count from then
     p.pass(6 * DAY)
     const late = createAuthorityFact({ logId: p.genesis.logId, author: passkey, authorTimeMs: p.now() - 5 * DAY, assertions: [{ relation: 'signers_ask', changes: [{ proofs: {}, helpers: null }], step: { number: 0, hash: '0'.repeat(64) } }] })
     const saw = p.now()
     expect(await p.hand(late)).toBe('ok')
-    await p.anchor()
+    await p.vote()
     expect(await p.nextAt()).toBeLessThan(saw + 2 * DAY)
     p.pass(1.5 * DAY)
     p.reopen()
-    await p.anchor()
+    await p.vote()
     // The owner's was first, and a step ends what waits
     expect([await step(), await p.waiting()]).toEqual([1, []])
-    await p.anchor()
+    await p.vote()
     expect(await p.nextAt()).toBeNull()
   })
 
@@ -145,13 +145,13 @@ describe('who signs for a log', () => {
     p.pass(8 * DAY)
     const saw = p.now()
     expect(await p.hand(createAuthorityFact({ logId: p.genesis.logId, author: passkey, authorTimeMs: saw - 7.5 * DAY, assertions: [{ relation: 'signers_ask', changes: [{ by: null, waitMs: 0 }], step: { number: 0, hash: '0'.repeat(64) } }] }))).toBe('ok')
-    await p.anchor()
+    await p.vote()
     expect([await step(), await p.nextAt()]).toEqual([0, saw + 7 * DAY])
     p.pass(6.9 * DAY)
-    await p.anchor()
+    await p.vote()
     expect(await step()).toBe(0)
     p.pass(0.1 * DAY)
-    await p.anchor()
+    await p.vote()
     expect((await p.regs()).signers).toMatchObject({ step: { number: 1, keys: { passkey: true, code: false, half: false } }, waitMs: 0, by: null })
   })
 

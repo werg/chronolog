@@ -185,7 +185,7 @@ export interface LogServiceHost extends LogServiceApi {
 }
 
 const OPEN_LOG_SERVICE_HOST_OPTIONS = optionKeys<Parameters<typeof openLogServiceHost>[0]>()([
-  'identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoAnchor', 'sharedContent', 'authorityCache',
+  'identity', 'store', 'now', 'suspendedAccount', 'batchWindowMs', 'prefetch', 'autoVote', 'sharedContent', 'authorityCache',
 ])
 
 /**
@@ -203,8 +203,8 @@ export function openLogServiceHost(options: {
   readonly batchWindowMs?: number
   /** The heavy builtins a log's page uses, sent in its boot answer (see `LogService`'s `prefetch`). */
   readonly prefetch?: (logId: string) => readonly string[] | undefined
-  /** Sign anchors for logs whose settlement policy names this service's key, as they change (default true). */
-  readonly autoAnchor?: boolean
+  /** Vote in logs whose settlement policy names this service's key, as they change (default true). */
+  readonly autoVote?: boolean
   /** Public content shared by the logs of this host, read through (see `LogService`'s `sharedContent`). */
   readonly sharedContent?: SharedContentSource
   /** Optional isolate-scoped cache of immutable `(logId, authorityVersion)` authority snapshots. */
@@ -218,7 +218,7 @@ export function openLogServiceHost(options: {
     ...(options.batchWindowMs !== undefined ? { batchWindowMs: options.batchWindowMs } : {}),
     ...(options.suspendedAccount ? { suspendedAccount: options.suspendedAccount } : {}),
     ...(options.prefetch ? { prefetch: options.prefetch } : {}),
-    ...(options.autoAnchor !== undefined ? { autoAnchor: options.autoAnchor } : {}),
+    ...(options.autoVote !== undefined ? { autoVote: options.autoVote } : {}),
     ...(options.sharedContent !== undefined ? { sharedContent: options.sharedContent } : {}),
     ...(options.authorityCache !== undefined ? { authorityCache: options.authorityCache } : {}),
   })
@@ -1031,7 +1031,7 @@ async function pullByGet(host: { call(method: LogServiceMethod, args: readonly u
   const args = getArguments(url)
   if (!Array.isArray(args) || args.length < 3 || args.length > 4) return reply(400, { error: 'LOG_WIRE_MALFORMED: a GET pull carries its arguments in a' })
   const options = args[3] as { reader?: unknown; limit?: unknown } | undefined
-  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'anchorsAfter' && k !== 'anchorsFrom' && k !== 'votesAfter'))) {
+  if (options !== undefined && (options === null || typeof options !== 'object' || options.reader !== undefined || Object.keys(options).some(k => k !== 'limit' && k !== 'votesAfter'))) {
     return reply(400, { error: 'LOG_WIRE_MALFORMED: a signed pull is a POST' })
   }
   try {
@@ -1445,7 +1445,7 @@ export { machineProvider, machineImageContent, type MachineProviderOptions } fro
 export { BuiltinRuntime, PROVIDED_BUILTINS, isProvidedBuiltin, type BuiltinProvider, type BuiltinProgress, type BuiltinLoadContext, type BuiltinContent, type BuiltinUse, type BuiltinTopicUse, type RuntimeLoadState, type RuntimeLoadPhase, type RuntimeLoadReason, type ProvidedBuiltin, type MachineBuiltinDriver } from '@chronolog/materializer/builtin-runtime'
 
 export { type ExportedViewCut, signExportedViewCut, verifyExportedViewCut, evaluateLogAuthority } from './log-entries.js'
-export { type AnchorStatement, signAnchorStatement, verifyAnchorStatement, type AnchorHeader, anchorHeader, verifyAnchorHeader, proveAnchorCover, anchorCoverAt, DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
+export { DEFAULT_SETTLEMENT, notaryPolicy, sharedPolicy, committeePolicy, type SettlementPolicy } from './log-anchors.js'
 export { installStateTree } from '@chronolog/state-tree'
 export { PageObservations, PageOutbox, PageFollower, PAGE_OUTBOX_TOPIC, PAGE_OUTBOX_PROGRAM, pageConsentProjection, type PageExport, type PageConnection, type PageObservationState } from './log-observations.js'
 export { verifyPageObservation, createPageObservation, pageExportDigest, encodePageObservationPacket, decodePageObservationPacket, normalizePageCertificate, normalizePageProjection, pageObservationId, pageCoverageStatus, pageKnowledgeKey,

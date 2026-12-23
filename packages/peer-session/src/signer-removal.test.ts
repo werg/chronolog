@@ -16,7 +16,7 @@ const byRoles = (): SettlementPolicy => ({ signers: { roles: ['owner', 'admin'] 
 /** `a` made the log and admitted `b` (`null`: nobody); both have signed what is there. */
 async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: string) => SettlementPolicy = byRoles) {
   const service = createLogIdentity(), a = createLogIdentity(), b = createLogIdentity(), clock = { t: T0 }, now = () => clock.t
-  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: service, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: a, createdAtMs: T0, finality: policy(service.publicKeyHex), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['t'] }] })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: a, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -36,7 +36,7 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (let k = 0; k < 3; k++) {
       for (const app of apps) { await app.caughtUp(); await app.session.publishAnchors(); await app.caughtUp() }
-      if (signing.service) await host.anchor()
+      if (signing.service) await host.vote()
       clock.t += SLACK + 50
     }
     for (const app of apps) await app.caughtUp()
@@ -156,7 +156,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     // The owner is away: the service lists the write, and closes its window
     A.setOnline(false)
     const write = await p.write(W)
-    for (let i = 0; i < 3; i++) { await p.host.anchor(); await W.caughtUp(); p.clock.t += SLACK + 50 }
+    for (let i = 0; i < 3; i++) { await p.host.vote(); await W.caughtUp(); p.clock.t += SLACK + 50 }
     expect(p.statusOf(W, write)).toEqual(['provisional'])
     A.setOnline(true)
     p.signing.service = false

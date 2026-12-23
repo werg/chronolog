@@ -17,7 +17,7 @@ import { bindingDerivations, type ModulePrograms } from './log-programs.js'
 import { loadAfter, type LogSessionStore } from './log-session-store.js'
 import type { BootCheckpoint, DomainRecord, DomainLogGenesis } from './log-session-types.js'
 import {
-  baseOf, checkpointBaseRecord, type CheckpointHints, decodeCheckpointBundle, type FirstQuery, type FirstReads, FIRST_PARTS_BYTES, type LogBase, type LogCheckpointBase, type LogCheckpointBundle, PROGRAMS_BYTES,
+  baseOf, checkpointBaseRecord, type CheckpointHints, type EarlierVotes, decodeCheckpointBundle, type FirstQuery, type FirstReads, FIRST_PARTS_BYTES, type LogBase, type LogCheckpointBase, type LogCheckpointBundle, PROGRAMS_BYTES,
 } from './log-session-checkpoint-format.js'
 import type { AuthorityRoots } from './authority-roots.js'
 import type { Since } from './sequence-runtime.js'
@@ -76,7 +76,7 @@ export interface LogSessionCheckpointsAccess {
   /** These come after the ones known, and `signers` answers with them. */
   takeSigners(signers: LogSigners): void
   /** The votes dated up to `throughMs` that whoever starts there still needs. */
-  votesFrom(domain: string, throughMs: number): readonly string[]
+  votesBefore(domain: string, throughMs: number): EarlierVotes
   /** Runs a page's first queries on a state as a new device does (`LogSession`). */
   askFirst(domain: string, ref: StateRef, atMs: number, queries: readonly FirstQuery[]): Promise<FirstReads>
   /** Load the authority's history where it starts here after `fromMs` or after a domain (`LogSession`). */
@@ -129,14 +129,14 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     }
     const programBindings = [...kept].sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)).map(([, b]) => b)
     const { log: _, ...base } = baseOf(session.logId, AUTHORITY_DOMAIN, { stateRoot: session.authorityRoots.rootOf(at.registers), cut: { throughMs, authorityMs: throughMs } }, {
-      log: NO_LOG_ROWS,
+      log: NO_LOG_ROWS, before: session.votesBefore(AUTHORITY_DOMAIN, throughMs),
       authority: {
         registers: at.registers.toRecord(), entryCount,
         ...(Object.keys(inlineBodies).length > 0 ? { inlineBodies } : {}),
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
     })
-    return { base, count: entryCount, votes: session.votesFrom(AUTHORITY_DOMAIN, throughMs), first: [], answers: [], programs: [] }
+    return { base, count: entryCount, first: [], answers: [], programs: [] }
   }
   if (!session.domainSpecs.has(domain)) throw new Error(`SESSION_UNKNOWN_DOMAIN:${domain}`)
   if (session.authorityView === null) return null
@@ -179,8 +179,8 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       for (let next = [state.hash]; next.length > 0 && bytes < FIRST_PARTS_BYTES;) next = await take(next)
       const cas = session.modulePrograms?.options.cas
       const programs = cas === undefined ? [] : await programsOf(session, domain, positionMs, hash => cas.getRaw(hash, 'public'))
-      const { log: _, ...made } = baseOf(session.logId, domain, { stateRoot: state.root, cut }, { log, state })
-      return { base: made, count: log.count, votes: session.votesFrom(domain, throughMs), first: [...first.values()], answers: asked.answers, programs }
+      const { log: _, ...made } = baseOf(session.logId, domain, { stateRoot: state.root, cut }, { log, state, before: session.votesBefore(domain, throughMs) })
+      return { base: made, count: log.count, first: [...first.values()], answers: asked.answers, programs }
   })
 }
 
@@ -208,7 +208,7 @@ function checkPublished(session: LogSessionCheckpointsAccess, { checkpoint, bund
 /** What a checked checkpoint makes of a domain here. What its state says of itself has to fit the authority: with enough signers it does, unless they lied. */
 async function takeChecked(session: LogSessionCheckpointsAccess, { checkpoint }: CheckpointCandidate, { domain, named, signedBy, hints, state }: ReturnType<typeof checkPublished>, since?: Since): Promise<LogBase> {
   const log = await takeState(session, domain, state, hints, named.cut.authorityMs)
-  const base = baseOf(session.logId, domain, named, { log, state, signedBy, ...(since === undefined ? {} : { since }) })
+  const base = baseOf(session.logId, domain, named, { log, state, before: checkpoint.before, signedBy, ...(since === undefined ? {} : { since }) })
   if (base.positionMs > named.cut.authorityMs || (log.chain !== null && !session.onSequenceLane(domain))) throw new Error('CHECKPOINT_STATE_INVALID')
   if (log.withdrawn < factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size) throw new Error('CHECKPOINT_WITHDRAWN')
   // Entries were asked for from the time that came beside the root: with a later one, some would be missed
@@ -260,7 +260,7 @@ const takeSteps = (session: LogSessionCheckpointsAccess, genesis: DomainLogGenes
 }
 
 /** Start the authority from the root that enough of the log's signers signed. The registers are whole beside it, and come to that root or are not taken. */
-function installAuthority(session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, { checkpoint: { steps, votes, throughMs }, bundle }: CheckpointCandidate): void {
+function installAuthority(session: LogSessionCheckpointsAccess, genesis: DomainLogGenesis, { checkpoint: { steps, votes, throughMs, before }, bundle }: CheckpointCandidate): void {
   const named = rootNamed(votes), { authority, state, first } = decodeCheckpointBundle(bundle)
   if (named === null) throw new Error('CHECKPOINT_VOTES_INVALID')
   if (authority === undefined || state !== undefined || first.length > 0 || !Number.isSafeInteger(authority.entryCount) || authority.entryCount < 0) throw new Error('CHECKPOINT_STATE_INVALID')
@@ -272,7 +272,7 @@ function installAuthority(session: LogSessionCheckpointsAccess, genesis: DomainL
   if (registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
   // A device that follows the authority goes on from what it holds: a later checkpoint would tell it nothing, and take what answers for the time before it
   if (session.checkpointBases.has(AUTHORITY_DOMAIN) || [...(session.authorityView?.facts().values() ?? [])].some(fact => (fact.authorTime ?? 0) <= named.cut.throughMs)) throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
-  const base = baseOf(session.logId, AUTHORITY_DOMAIN, named, { log: NO_LOG_ROWS, authority, signedBy })
+  const base = baseOf(session.logId, AUTHORITY_DOMAIN, named, { log: NO_LOG_ROWS, before, authority, signedBy })
   const { inlineBodies, programBindings, entryCount } = authority
   session.ensureAuthorityView(genesis).installBase({
     throughMs: base.throughMs, entryCount, registers,

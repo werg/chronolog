@@ -579,7 +579,7 @@ describe('End-to-End Log Service & Session Acceptance Suite', () => {
   // =========================================================================
   it('5. Cross-log export and import: a later source revocation is seen from its cut on and rewrites nothing before it', async () => {
     // The service signs the project's anchors: it finalizes the commands once their window closes
-    const host = new LogService({ now: clock.now, autoAnchor: false })
+    const host = new LogService({ now: clock.now, autoVote: false })
     const orgAdmin = createLogIdentity()
     const alice = createLogIdentity()
     const guardedNotesProg = createNotesProgram({ requireCanWrite: true })

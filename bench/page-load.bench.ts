@@ -54,15 +54,15 @@ const RING = `export default {
   query(state) { return state ?? { n: 0, last: [] } },
 }`
 
-async function startHost(): Promise<{ child: ChildProcess; base: string; control: string; anchorKeyHex: string }> {
+async function startHost(): Promise<{ child: ChildProcess; base: string; control: string; voterKeyHex: string }> {
   const child = spawn(TSX, ['bench/page-load-host.ts', '--delay-ms', String(DELAY_MS)], { stdio: ['ignore', 'pipe', 'inherit'] })
   const line = await new Promise<string>((resolve, reject) => {
     let buf = ''
     child.stdout!.on('data', (d: Buffer) => { buf += d.toString(); const m = buf.match(/READY \d+ [0-9a-f]+/u); if (m) resolve(m[0]) })
     child.on('exit', code => reject(new Error(`host exited ${code}`)))
   })
-  const [, port, anchorKeyHex] = line.split(' ')
-  return { child, base: `http://127.0.0.1:${port}/log`, control: `http://127.0.0.1:${port}/control`, anchorKeyHex: anchorKeyHex! }
+  const [, port, voterKeyHex] = line.split(' ')
+  return { child, base: `http://127.0.0.1:${port}/log`, control: `http://127.0.0.1:${port}/control`, voterKeyHex: voterKeyHex! }
 }
 
 function device(pagePath: string, storePath: string, phase: string, trust: 'admins' | 'none'): Promise<Record<string, unknown>> {
@@ -92,7 +92,7 @@ async function main() {
     const member = writers[2]!
     const genesis = await createLog(wire(), {
       creator: owner, creatorAccountId: 'owner',
-      finality: notaryPolicy(host.anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+      finality: notaryPolicy(host.voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
       domains: [
         { domain: 'notes', isDefaultDomain: true, topics: ['notes'] },
         { domain: 'chat', isDefaultDomain: false, topics: ['chat'] },

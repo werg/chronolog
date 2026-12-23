@@ -33,7 +33,7 @@ async function page() {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => Date.now() + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const writer = createLogIdentity()
   const genesis = await createLog(host, {
@@ -49,9 +49,9 @@ async function page() {
   expect((await setup.bindTopic({ domain: 'app', topic: 'ledger', module, initialState: { n: 0, h: 0 } })).ok).toBe(true)
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.sync()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.sync(); await app.sync() }
   }
   const open = async (store: MemoryBytesStore, who = writer) => {

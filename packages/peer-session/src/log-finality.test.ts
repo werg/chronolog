@@ -1025,7 +1025,7 @@ describe('facts dated before the genesis', () => {
   it('a service refuses to store one (BEFORE_GENESIS) and stores the same write dated at the genesis', async () => {
     const clock = { t: 1_700_000_000_000 }
     const notary = createLogIdentity()
-    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN], finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
     const fact = (authorTime: number) => signFact({ v: 1, author: owner.publicKey, authorTime, target: { kind: 'log', logId: genesis.logId }, label: 'public',
@@ -1043,7 +1043,7 @@ describe('finality with an untrusted service', () => {
   it('a notary is just one signer: its statements finalize, and a relay that reorders and drops cannot change the order', async () => {
     const clock = { t: 1_700_000_000_000 }
     const notary = createLogIdentity()
-    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, domains: [DOMAIN], finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }) })
     // A relay that hands entries back reversed, drops every other anchor statement on the first
@@ -1074,9 +1074,9 @@ describe('finality with an untrusted service', () => {
     await lied.syncWithHost()
     // Provisional until the notary's window closes; the forged statement counts for nothing
     expect(lied.finality('notes').finalThroughMs).toBeNull()
-    await service.anchor()
+    await service.vote()
     clock.t += SLACK + 10
-    await service.anchor()
+    await service.vote()
     for (const s of [honest, lied]) await s.syncWithHost()
     // The relay dropped statements on the first pass only: later pulls bring them
     await lied.syncWithHost()
@@ -1091,12 +1091,12 @@ describe('finality a service signs', () => {
   const WINDOW = 1_000
   async function hosted(slack: { readonly authority: number; readonly notes: number }, notesFinality?: DomainOptions['finality'], store = new MemoryBytesStore()) {
     const clock = { t: 10_000 }, notary = createLogIdentity(), owner = createLogIdentity()
-    const service = new LogService({ identity: notary, store, now: () => clock.t, autoAnchor: false })
+    const service = new LogService({ identity: notary, store, now: () => clock.t, autoVote: false })
     const by = (key: string, slackMs: number) => notaryPolicy(key, { slackMs, intervalMs: 0 })
     const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: by(notary.publicKeyHex, slack.authority),
       domains: [{ ...DOMAIN, finality: notesFinality ?? by(notary.publicKeyHex, slack.notes) }] })
     const session = open(genesis, owner, clock, { host: service })
-    const settled = async () => { await service.anchor(genesis.logId); await session.syncWithHost() }
+    const settled = async () => { await service.vote(genesis.logId); await session.syncWithHost() }
     const statements = async (domain: string) => (await service.anchorsAfter(genesis.logId, domain, '')).anchors
     /** Writes a quarter of a window apart, for ten windows. */
     const busy = async (each?: () => Promise<unknown>) => {
@@ -1118,7 +1118,7 @@ describe('finality a service signs', () => {
     // The authority domain, where nothing is written, costs at most eight statements a window
     expect((await statements('authority')).length).toBeLessThanOrEqual(80)
     // Nothing more is written: the service says when the last window ends, then owes nothing
-    for (let at = await service.nextAnchorAt(genesis.logId); at !== null; at = await service.nextAnchorAt(genesis.logId)) { expect(at).toBeGreaterThan(clock.t); clock.t = at; await settled() }
+    for (let at = await service.nextVoteAt(genesis.logId); at !== null; at = await service.nextVoteAt(genesis.logId)) { expect(at).toBeGreaterThan(clock.t); clock.t = at; await settled() }
     expect(finalTexts(session)).toHaveLength(40)
     const signed = [await statements('authority'), await statements('notes')].map(s => s.length)
     clock.t += 100 * WINDOW
@@ -1131,7 +1131,7 @@ describe('finality a service signs', () => {
       const { clock, service, genesis, session, settled, busy } = await hosted(slack)
       await busy()
       expect(finalTexts(session).length).toBeGreaterThanOrEqual(20)
-      for (let at = await service.nextAnchorAt(genesis.logId); at !== null; at = await service.nextAnchorAt(genesis.logId)) { clock.t = at; await settled() }
+      for (let at = await service.nextVoteAt(genesis.logId); at !== null; at = await service.nextVoteAt(genesis.logId)) { clock.t = at; await settled() }
       expect(clock.t).toBeLessThanOrEqual(20_000 + 4 * WINDOW)
       expect(finalTexts(session)).toHaveLength(40)
     }, 60_000)
@@ -1210,17 +1210,17 @@ describe('finality a service signs', () => {
 
   it('signs a domain at most once per interval while writes go on: one statement lists the new ones and seals what has passed', async () => {
     const clock = { t: 10_000 }, notary = createLogIdentity(), owner = createLogIdentity(), slackMs = 5_000, intervalMs = 1_000
-    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const service = new LogService({ identity: notary, store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const finality = notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs })
     const genesis = await createLog(service, { creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality, domains: [{ ...DOMAIN, finality }] })
     const session = open(genesis, owner, clock, { host: service })
     let runs = 0
     // As a host with an alarm of its own: the alarm runs when the service said, and soon after a write
     const until = async (end: number) => {
-      for (let at = await service.nextAnchorAt(genesis.logId); at !== null && at <= end; at = await service.nextAnchorAt(genesis.logId)) {
+      for (let at = await service.nextVoteAt(genesis.logId); at !== null && at <= end; at = await service.nextVoteAt(genesis.logId)) {
         expect(at).toBeGreaterThan(clock.t)
         clock.t = at
-        await service.anchor(genesis.logId)
+        await service.vote(genesis.logId)
         runs++
       }
       clock.t = end
@@ -1229,7 +1229,7 @@ describe('finality a service signs', () => {
       await until(10_000 + (i + 1) * 1_250)
       await write(session, String(i))
       await session.syncWithHost()
-      await service.anchor(genesis.logId)
+      await service.vote(genesis.logId)
     }
     // Final while writes go on: all but those of the last window and an interval
     await session.syncWithHost()
@@ -1266,7 +1266,7 @@ describe('finality a service signs', () => {
     clock.t += 100 * WINDOW
     const again = new LogService({ identity: notary, store, now: () => clock.t })
     // Nobody writes and nobody opens the log: it signs all the same, and then owes nothing
-    await vi.waitFor(async () => { expect(await again.nextAnchorAt(genesis.logId)).toBeNull() }, { timeout: 10_000 })
+    await vi.waitFor(async () => { expect(await again.nextVoteAt(genesis.logId)).toBeNull() }, { timeout: 10_000 })
     const reader = open(genesis, createLogIdentity(), clock, { host: again })
     await reader.syncWithHost()
     expect(finalTexts(reader)).toHaveLength(40)

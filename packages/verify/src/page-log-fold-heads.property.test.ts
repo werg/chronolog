@@ -163,7 +163,7 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
   it('a promoted live prefix matches cold replay and excludes subsequent provisional writes from checkpoints', async () => {
     let time = Date.now()
     const now = () => time
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false, now })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false, now })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner,
@@ -186,9 +186,9 @@ describe('page-log fold heads: what the fold keeps of its history, from a checkp
     await app.sync()
     expect(app.session.unfinalFacts('app')).toBe(2)
     const before = app.session.costs().foldedFacts
-    await host.anchor()
+    await host.vote()
     time += SLACK_MS + 1
-    await host.anchor()
+    await host.vote()
     await app.sync()
     expect(app.session.unfinalFacts('app')).toBe(0)
     expect(app.session.costs().foldedFacts).toBe(before)

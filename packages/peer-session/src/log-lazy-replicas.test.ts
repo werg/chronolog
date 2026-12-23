@@ -46,7 +46,7 @@ async function page(context: TestContext) {
   const long = new Promise<void>(resolve => { finish = resolve })
   let ms = Date.now()
   const now = () => ms
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const owner = createLogIdentity()
   const { logId, domains } = await createLog(host, { creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), domains: [
     { domain: 'd', isDefaultDomain: true, topics: ['calc', 'plain', 'files'] },
@@ -108,9 +108,9 @@ async function page(context: TestContext) {
   }
   /** The service closes its window: what it holds turns final. */
   const settle = async (...sessions: LogSession[]) => {
-    await host.anchor(logId)
+    await host.vote(logId)
     ms += SLACK_MS + 1_000
-    await host.anchor(logId)
+    await host.vote(logId)
     for (const s of sessions) await s.syncWithHost()
   }
   const states = async (s: LogSession) => [await s.query('d', 'calc', null), await s.query('d', 'plain', null)]
@@ -385,7 +385,7 @@ describe('lazy replicas', () => {
   })
 
   it('refuses a malformed verification policy or grace', async () => {
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false })
     const owner = createLogIdentity()
     const { logId, domains } = await createLog(host, { creator: owner, domains: [{ domain: 'd', isDefaultDomain: true, topics: ['t'] }] })
     const open = (derive: object) => LogSession.open({ logId, domains, identity: owner, host,

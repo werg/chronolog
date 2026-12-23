@@ -29,13 +29,13 @@ function anchoringService(time = Date.now) {
   const identity = createLogIdentity()
   const clock = { offsetMs: 0 }
   const now = () => time() + clock.offsetMs
-  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity, store: new MemoryBytesStore(), now, autoVote: false })
   const settlement = notaryPolicy(identity.publicKeyHex, { slackMs: SLACK, intervalMs: 0 })
   const settle = async (...apps: readonly LogApplicationSession[]) => {
     for (const app of apps) await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += SLACK + 1
-    await host.anchor()
+    await host.vote()
     for (const app of apps) { await app.caughtUp(); await app.caughtUp() }
   }
   return { host, now, settlement, settle, clock }
@@ -774,7 +774,7 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
 
   it('opening costs the same however long the page was written to: a checkpoint is renewed for the statements of a quiet domain too, cold and warm', async context => {
     const notary = createLogIdentity(), owner = createLogIdentity(), clock = { t: 1_000_000 }, now = () => clock.t, intervalMs = 5_000, slackMs = 10_000
-    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
     const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { slackMs, intervalMs }), domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
@@ -786,11 +786,11 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     let writes = 0
     // As a host with an alarm of its own, and an owner's device that hears of each statement
     const until = async (end: number) => {
-      for (let at = await host.nextAnchorAt(genesis.logId); at !== null && at <= end; at = await host.nextAnchorAt(genesis.logId)) { clock.t = at; await host.anchor(genesis.logId); await app.caughtUp() }
+      for (let at = await host.nextVoteAt(genesis.logId); at !== null && at <= end; at = await host.nextVoteAt(genesis.logId)) { clock.t = at; await host.vote(genesis.logId); await app.caughtUp() }
       if (end < Number.MAX_SAFE_INTEGER) clock.t = end
     }
     const busy = async (intervals: number) => {
-      for (let i = 0; i < 2 * intervals; i++) { await until(clock.t + intervalMs / 2); await app.write('counter', 'inc', { i }); writes++; await app.caughtUp(); await host.anchor(genesis.logId) }
+      for (let i = 0; i < 2 * intervals; i++) { await until(clock.t + intervalMs / 2); await app.write('counter', 'inc', { i }); writes++; await app.caughtUp(); await host.vote(genesis.logId) }
       await until(Number.MAX_SAFE_INTEGER)
       clock.t += 60_000
       await app.caughtUp()
@@ -1277,14 +1277,14 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
     // the remaining 100 ms of the notary window on wall time.
     listingTime = Date.now()
     clock.offsetMs += 800
-    await host.anchor()
+    await host.vote()
     clock.offsetMs += 880
     await app.write('counter', 'inc', { next: true })
     // (and an admission, so the authority domain, which bounds the application domain's cut, has a statement then too)
     await app.admitMember({ principalHex: createLogIdentity().publicKeyHex, role: 'reader' })
     clock.offsetMs += 20 // After both the command and admission author times.
     await app.caughtUp()
-    await host.anchor()
+    await host.vote()
     listingTime = undefined
     await app.caughtUp()
     await app.caughtUp()

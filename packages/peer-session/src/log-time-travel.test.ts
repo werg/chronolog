@@ -275,7 +275,7 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     const clock = { offsetMs: 0 }
     const now = () => Date.now() + clock.offsetMs
     const notary = createLogIdentity()
-    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoAnchor: false })
+    const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       creator: owner, creatorAccountId: 'owner', finality: notaryPolicy(notary.publicKeyHex, { slackMs: 1_000, intervalMs: 0 }),
@@ -297,9 +297,9 @@ export default { reduce(state, tx, ctx) { return { ok: true, state: derive({ fn:
     const writer = await open({ identity: owner })
     const settle = async () => {
       await writer.sync()
-      await host.anchor()
+      await host.vote()
       clock.offsetMs += 1_001
-      await host.anchor()
+      await host.vote()
       await writer.sync()
       await writer.sync()
     }

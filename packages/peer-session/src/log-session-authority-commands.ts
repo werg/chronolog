@@ -38,9 +38,9 @@ const CREATE_LOG_OPTIONS = optionKeys<CreateDomainLogOptions>()([
   'ingressRateLimit', 'origin', 'initialGroups', 'initialLockboxes', 'initialAuthority', 'track', 'signers',
 ])
 const INGRESS_RATE_LIMIT_OPTIONS = optionKeys<NonNullable<CreateDomainLogOptions['ingressRateLimit']>>()(['maxPerWindow', 'windowMs'])
-const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex', 'anchorKeyHex'])
+const GENESIS_INFO_OPTIONS = optionKeys<GenesisInfo>()(['issuerPublicKeyHex', 'voterKeyHex'])
 
-interface GenesisInfo { readonly issuerPublicKeyHex?: string; readonly anchorKeyHex?: string }
+interface GenesisInfo { readonly issuerPublicKeyHex?: string; readonly voterKeyHex?: string }
 
 /** Refuse `createLog`/`buildLogGenesis` options with a key they do not know (`OPTION_UNKNOWN:<key>`), at each level. */
 function assertCreateLogOptions(options: CreateDomainLogOptions, where: string): void {
@@ -67,7 +67,7 @@ export function buildLogGenesis(
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
     grants: [...(options.grants ?? [{ subject: SIGNED_IN, role: 'writer', target: PAGE }])],
-    signers: genesisSigners(options.creator.publicKeyHex, info.anchorKeyHex, options.signers),
+    signers: genesisSigners(options.creator.publicKeyHex, info.voterKeyHex, options.signers),
     authorityFinality: anchorBinding(finality),
     domains,
     signals: options.signals ?? (domains.find(d => d.isDefaultDomain) ?? domains[0])?.domain ?? '',
@@ -94,7 +94,7 @@ export function buildLogGenesis(
 /**
  * Create a log on `service`: build its genesis here (its domain records and finality, a fresh nonce, the log
  * id hashing it all), sign the creator's facts for its first key groups, and open it. The service is
- * only a store: it signs anchors only if the policy names its key (`notaryPolicy(info.anchorKeyHex)`).
+ * only a store: it votes only if the policy names its key (`notaryPolicy(info.voterKeyHex)`).
  */
 export async function createLog(
   service: LogServiceApi,
@@ -107,7 +107,7 @@ export async function createLog(
   const through = options.origin?.base === undefined ? null : forkBaseThroughMs(options.origin.base)
   const createdAtMs = options.createdAtMs ?? (through === null ? info.nowMs : Math.max(info.nowMs, through + 1))
   const { genesis, facts } = buildLogGenesis({ ...options, createdAtMs },
-    { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.anchorKeyHex !== undefined ? { anchorKeyHex: info.anchorKeyHex } : {}) })
+    { ...(info.issuerPublicKeyHex !== undefined ? { issuerPublicKeyHex: info.issuerPublicKeyHex } : {}), ...(info.voterKeyHex !== undefined ? { voterKeyHex: info.voterKeyHex } : {}) })
   if (facts.length === 0 && options.initialLockboxes?.length) throw new Error('LOCKBOX_EPOCH_UNKNOWN: lockboxes need the facts that start their epochs')
   // The lockboxes go with the last fact: by then every epoch is started
   return service.openLog({

@@ -285,7 +285,7 @@ describe('topics bound on-log to pinned modules', () => {
     const owner = createLogIdentity()
     const genesis = await createLog(host, {
       // The service anchors alone with a short window: the final read below comes within the test
-      finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 300, intervalMs: 0 }),
+      finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }),
       creator: owner,
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter', 'probe'] }],
     })

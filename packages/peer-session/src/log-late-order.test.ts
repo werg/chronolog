@@ -34,12 +34,12 @@ interface PageOptions {
 /** An owner whose device (`a`) goes offline, on a store the test keeps, and an admin (`b`). The clock is everyone's, and the service signs when asked. */
 async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, sealed = false, writerAway = false }: PageOptions = {}) {
   const clock = { t: 1_000_000 }, now = () => clock.t
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
   const creator = createLogIdentity(), second = createLogIdentity()
   const [owner, writer] = writerAway ? [second, creator] : [creator, second]
   const group = '7'.repeat(64), key = generateEpochKey()
   const genesis = await createLog(host, {
-    creator, createdAtMs: clock.t, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs, intervalMs }),
+    creator, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterKeyHex, { slackMs, intervalMs }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['list', 'other'], ...(sealed ? { privacy: { content: { group } } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(group, key)] } : {}),
   })
@@ -70,7 +70,7 @@ async function page({ slackMs = SLACK, intervalMs = 0, module: source = LIST, se
   const settle = async (...apps: LogApplicationSession[]) => {
     for (let i = 0; i < 2; i++) {
       clock.t += slackMs + 500
-      await host.anchor(genesis.logId)
+      await host.vote(genesis.logId)
       for (const app of apps) { await app.sync(); await app.session.requeueQuotaWrites(); await app.sync() }
     }
   }
@@ -266,7 +266,7 @@ describe('while a later write may be with somebody', () => {
       p.a.setOnline(false)
     }
     p.clock.t += 0.6 * slackMs
-    await p.host.anchor(p.logId)
+    await p.host.vote(p.logId)
     p.a.setOnline(true)
     return { ...p, one, two }
   }
@@ -378,7 +378,7 @@ describe('while a later write may be with somebody', () => {
     expect(await sent(p)).toEqual(['first'])
     p.clock.t += 0.7 * SLACK
     await p.a.sync(); await pushed(p.a); await p.a.sync()
-    await p.host.anchor(p.logId)
+    await p.host.vote(p.logId)
     await p.a.sync(); await pushed(p.a); await p.a.sync()
     p.b.setOnline(true)
     await p.settle(p.b, p.a)
@@ -403,7 +403,7 @@ describe('while a later write may be with somebody', () => {
     await p.a.sync()
     // The window of `two` is over, and that of its withdrawal is not: refused as late, it still does not go out again
     p.clock.t += 0.7 * SLACK
-    await p.host.anchor(p.logId)
+    await p.host.vote(p.logId)
     await p.a.sync(); await pushed(p.a); await p.a.sync()
     if (which === 'two') expect(p.a.session.revisedWrite(p.two.id)).toBeUndefined()
     for (let i = 0; i < 3; i++) { await p.settle(p.a, p.b); await pushed(p.a) }
@@ -536,7 +536,7 @@ describe('what keeps its place', () => {
     p.setSubmit(async (logId, request) => {
       const answer = await p.host.submitEntries(logId, request)
       p.clock.t += SLACK + 500
-      await p.host.anchor(logId)
+      await p.host.vote(logId)
       return answer
     })
     p.a.setOnline(true)
@@ -717,18 +717,18 @@ describe('a move is whole, whatever happens to the device', () => {
 describe('what entries that come too late cost a service that signs', () => {
   it('1,000 of them in a log of 20 domains: no more statements than one a minute of their domain and one of the authority', async () => {
     const MINUTE = 60_000, clock = { t: 1_000_000 }
-    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoAnchor: false })
+    const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now: () => clock.t, autoVote: false })
     const owner = createLogIdentity(), names = Array.from({ length: 20 }, (_, i) => `d${i}`)
     const genesis = await createLog(host, {
-      creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: 10 * MINUTE, intervalMs: MINUTE }),
+      creator: owner, createdAtMs: clock.t, finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 10 * MINUTE, intervalMs: MINUTE }),
       domains: names.map((domain, i) => ({ domain, topics: [domain], ...(i === 0 ? { isDefaultDomain: true } : {}) })),
     })
     /** The service's statements until it owes none, or up to `until`, by domain. */
     const signed = async (until = Number.POSITIVE_INFINITY) => {
       const count = new Map<string, number>()
-      const run = async () => { for (const s of await host.anchor(genesis.logId)) count.set(s.domain, (count.get(s.domain) ?? 0) + 1) }
+      const run = async () => { for (const s of await host.vote(genesis.logId)) count.set(s.domain, (count.get(s.domain) ?? 0) + 1) }
       await run()
-      for (let due = await host.nextAnchorAt(genesis.logId), n = 0; due !== null && due <= until; due = await host.nextAnchorAt(genesis.logId)) {
+      for (let due = await host.nextVoteAt(genesis.logId), n = 0; due !== null && due <= until; due = await host.nextVoteAt(genesis.logId)) {
         clock.t = Math.max(clock.t, due)
         await run()
         expect(n++).toBeLessThan(200)

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
+import { NO_STEP } from '@chronolog/canonical'
 import { bytesToHex } from '@chronolog/protocol'
 import { testSigningKeys, ref } from '../../../test/interpretation-fixtures.js'
 import { ProtocolStepJournal, type SignedThere, type SigningPlace } from './protocol-step-journal.js'
@@ -80,7 +81,7 @@ describe('fenced append/delta protocol journal', () => {
 })
 
 describe('what a key signs, place by place', () => {
-  const batch = (n: number, domain = 'main'): SigningPlace => ({ domain, kind: 'batch', n })
+  const batch = (n: number, domain = 'main', step = NO_STEP): SigningPlace => ({ domain, kind: 'batch', step, n })
   const signed = (id: number, text = `signed ${id}`): SignedThere => ({ id: ref(id), bytes: new TextEncoder().encode(text) })
   const never = (): SignedThere => { throw new Error('test:signed-again') }
 
@@ -92,11 +93,11 @@ describe('what a key signs, place by place', () => {
     await expect(journal.sign(batch(2), () => signed(12))).rejects.toThrow('CONSENSUS_PLACE_OPEN')
     // Killed before it was sent: the next process sends the very same
     const next = await reopen()
-    expect(await next.last('main', 'batch')).toEqual({ n: 1, ...signed(11), settled: false })
+    expect(await next.last('main', 'batch')).toEqual({ step: NO_STEP, n: 1, ...signed(11), settled: false })
     await expect(journal.sign(batch(1), never)).rejects.toThrow('CONSENSUS_FENCED')
     await next.settled(batch(1), ref(11))
     await next.settled(batch(1), ref(11))
-    expect(await next.last('main', 'batch')).toEqual({ n: 1, ...signed(11), settled: true })
+    expect(await next.last('main', 'batch')).toEqual({ step: NO_STEP, n: 1, ...signed(11), settled: true })
     expect(await next.sign(batch(2), () => signed(12))).toEqual(signed(12))
     await expect(next.sign(batch(1), never)).rejects.toThrow('CONSENSUS_PLACE_PASSED')
     // The log goes on telling of what is behind
@@ -112,15 +113,43 @@ describe('what a key signs, place by place', () => {
     await expect(next.settled(batch(3), ref(23))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
   })
 
+  it('begins anew under each step, as low as that goes back to, and never signs again under one it left', async () => {
+    const { journal, reopen } = await openJournal()
+    const [a, b, c] = [{ number: 1, hash: ref(91) }, { number: 2, hash: ref(92) }, { number: 1, hash: ref(93) }]
+    await journal.sign(batch(4, 'main', a), () => signed(11))
+    await journal.settled(batch(4, 'main', a), ref(11))
+    // Nobody has the last one under the old step, and it holds up nothing
+    await journal.sign(batch(5, 'main', a), () => signed(12))
+    expect(await journal.sign(batch(4, 'main', b), () => signed(13))).toEqual(signed(13))
+    expect(await journal.sign(batch(4, 'main', b), never)).toEqual(signed(13))
+    const next = await reopen()
+    expect(await next.last('main', 'batch')).toEqual({ step: b, n: 4, ...signed(13), settled: false })
+    expect([await next.lastUnder('main', a), await next.lastUnder('main', b), await next.lastUnder('main', c)]).toMatchObject([{ n: 5, id: ref(12) }, { n: 4, id: ref(13) }, null])
+    for (const n of [5, 6]) await expect(next.sign(batch(n, 'main', a), never)).rejects.toThrow('CONSENSUS_PLACE_PASSED')
+    // What the log shows of the old step is compared all the same
+    await next.settled(batch(5, 'main', a), ref(12))
+    await expect(next.settled(batch(5, 'main', a), ref(99))).rejects.toThrow('CONSENSUS_SIGNED_ELSEWHERE')
+    await expect(next.settled(batch(6, 'main', a), ref(14))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
+    await expect(next.settled(batch(1, 'main', c), ref(15))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
+    // The log went over to another step in the place of the first, and so back in number
+    await next.sign(batch(3, 'main', c), () => signed(16))
+    await expect(next.sign(batch(5, 'main', b), never)).rejects.toThrow('CONSENSUS_PLACE_PASSED')
+    expect(await next.last('main', 'batch')).toMatchObject({ step: c, n: 3 })
+  })
+
   it('goes past what it knows only for whoever opened it with that, and only that time', async () => {
     const store = new MemoryBytesStore(), signer = bytesToHex((await testSigningKeys(1))[0]!.publicKey()), options = { store, logId: ref(6), signer, owner: 'a' }
     const journal = await ProtocolStepJournal.open({ ...options, create: true, fromLog: true })
     await journal.settled(batch(7), ref(31))
-    expect(await journal.last('main', 'batch')).toEqual({ n: 7, id: ref(31), bytes: null, settled: true })
+    expect(await journal.last('main', 'batch')).toEqual({ step: NO_STEP, n: 7, id: ref(31), bytes: null, settled: true })
     // What another process sent there is not here to be sent again, nor signed anew
     await expect(journal.sign(batch(7), never)).rejects.toThrow('CONSENSUS_PLACE_PASSED')
     expect(journal.takesFromLog('main', 'batch')).toBe(true)
     await journal.sign(batch(8), () => signed(32))
+    // Nor under another step that the log shows
+    const [first, second] = [{ number: 1, hash: ref(91) }, { number: 2, hash: ref(92) }]
+    for (const [step, n] of [[first, 4], [second, 2], [first, 5]] as const) await journal.settled(batch(n, 'third', step), ref(40 + n))
+    expect([await journal.lastUnder('third', first), await journal.lastUnder('third', second)]).toMatchObject([{ n: 5, id: ref(45) }, { n: 2, id: ref(42) }])
     // From here on it knows itself, so more than that comes from a copy that is running elsewhere
     expect([journal.takesFromLog('main', 'batch'), journal.takesFromLog('other', 'batch')]).toEqual([false, true])
     await expect(journal.settled(batch(9), ref(33))).rejects.toThrow('CONSENSUS_JOURNAL_BEHIND')
@@ -204,7 +233,7 @@ describe('what a key signs, place by place', () => {
 
   it('refuses a place, a name or a signature that is none, and stays usable', async () => {
     const { journal } = await openJournal()
-    for (const place of [batch(-1), batch(1.5), batch(1, ''), batch(1, 'x'.repeat(257))]) await expect(journal.sign(place, never)).rejects.toThrow('CONSENSUS_PLACE_INVALID')
+    for (const place of [batch(-1), batch(1.5), batch(1, ''), batch(1, 'x'.repeat(257)), batch(1, 'main', { number: 1, hash: 'x' })]) await expect(journal.sign(place, never)).rejects.toThrow('CONSENSUS_PLACE_INVALID')
     await expect(journal.sign(batch(1), () => ({ id: 'x', bytes: new Uint8Array() }))).rejects.toThrow('CONSENSUS_PLACE_ID')
     await expect(journal.sign(batch(1), never)).rejects.toThrow('test:signed-again')
     expect(await journal.sign(batch(1), () => signed(71))).toEqual(signed(71))

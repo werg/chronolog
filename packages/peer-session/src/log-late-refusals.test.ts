@@ -18,11 +18,11 @@ const NOTES = 'export default { reduce(state, tx) { return tx.payload === "refus
  */
 async function notesLog(clock?: { t: number }) {
   const time = clock !== undefined ? { now: () => clock.t } : {}
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...time, ...(clock !== undefined ? { autoAnchor: false } : {}) })
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...time, ...(clock !== undefined ? { autoVote: false } : {}) })
   const owner = createLogIdentity()
   const peer = createLogIdentity()
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
+    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
     creator: owner,
     ...(clock !== undefined ? { createdAtMs: clock.t } : {}),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
@@ -133,7 +133,7 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     a.onRefusal(r => seen.push(r))
     /** Two windows pass; the service signs what they close. */
     const settle = async (...apps: LogApplicationSession[]) => {
-      for (let i = 0; i < 2; i++) { clock.t += SLACK_MS + 500; await host.anchor(logId); for (const app of apps) await app.sync() }
+      for (let i = 0; i < 2; i++) { clock.t += SLACK_MS + 500; await host.vote(logId); for (const app of apps) await app.sync() }
     }
     clock.t += 10
     await a.write('notes', 'add', 'first')

@@ -134,7 +134,7 @@ describe('a log that goes on from before what was final here', () => {
   it('is followed over a service too, by a device that started at a checkpoint of what fell away', async () => {
     const clock = { t: 1_800_000_000_000 }, now = () => clock.t
     const [owner, writer, orderer, next] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoAnchor: false })
+    const service = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), now, autoVote: false })
     const orders = (by: typeof owner) => sequencerPolicy(orderingKeyOf(by).publicKeyHex, { windowMs: 10_000, intervalMs: 0 })
     const genesis = await createLog(service, {
       creator: owner, creatorAccountId: 'owner', signers: withPasskey(owner), createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, TIMES),

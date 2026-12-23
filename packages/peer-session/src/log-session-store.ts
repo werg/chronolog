@@ -1,4 +1,4 @@
-import { type CheckpointBaseRecord, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
+import { type CheckpointBaseRecord, type EarlierVotes, type LogCheckpointBase, readCheckpointBaseRecord } from './log-session-checkpoint-format.js'
 import { KeptParts } from './kept-parts.js'
 import { ownBaseOn, partsNamed, type LogFoldSnapshot, type OwnBase } from './log-session-fold-snapshot.js'
 import type { KeptEntry } from './entry-log.js'
@@ -135,7 +135,7 @@ export interface EarlierRows {
   readonly votes: readonly StoredLogEntry[]
 }
 /** A time and a height a domain is read after, and the votes from before that are read along. */
-export interface LoadAfter { readonly throughMs: number; readonly height?: number; readonly votes?: OwnBase['votes'] }
+export interface LoadAfter { readonly throughMs: number; readonly height?: number; readonly before: EarlierVotes }
 export interface LoadedSessionState {
   readonly domains: ReadonlyMap<string, LoadedDomain>
   /** Per `settled-sequence` domain, the entries no replica can read as a fact. */
@@ -275,14 +275,14 @@ export class LogSessionStore {
     this.#delAt(this.#at(domain, fact.authorTime ?? 0, `f/${factId}`))
   }
 
-  /** Forget the log of `domain` up to a time and a batch: a published state stands for it now. */
-  forgetThrough(domain: string, { throughMs, height }: LoadAfter): void {
+  /** Forget the log of `domain` up to a time and a batch, but for the votes that later ones go on from: a published state stands for it now. */
+  forgetThrough(domain: string, { throughMs, height, before }: LoadAfter): void {
     this.#write(async () => {
-      const prefix = this.#logPrefix(domain), gone: string[] = []
+      const prefix = this.#logPrefix(domain), needed = new Set(before.map(([t, copy]) => this.#at(domain, t, `v/${copy}`))), gone: string[] = []
       for (const [kind, last] of [['t', throughMs], ['h', height ?? -1]] as const) {
         for await (const { key } of this.#store.iteratePrefix!(prefix + kind)) {
           if (placeOf(key, prefix) > last) break
-          gone.push(key)
+          if (!needed.has(key)) gone.push(key)
         }
       }
       await deleteBytesMany(this.#store, gone)
@@ -588,7 +588,7 @@ export class LogSessionStore {
         else if (of === 'sb') batches.push(value as SettledBatch)
       }
     }
-    const earlier = async () => { for (const vote of await readBytesMany(this.#store, (after?.votes ?? []).map(([t, copy]) => this.#at(domain, t, `v/${copy}`)))) if (vote != null) votes.push(decodeKernelCbor(vote) as KeptEntry) }
+    const earlier = async () => { for (const vote of await readBytesMany(this.#store, (after?.before ?? []).map(([t, copy]) => this.#at(domain, t, `v/${copy}`)))) if (vote != null) votes.push(decodeKernelCbor(vote) as KeptEntry) }
     await Promise.all([read('t', after?.throughMs), read('h', after?.height), earlier()])
     return { facts, received, votes, origins, certificates, batches }
   }
@@ -694,7 +694,7 @@ export class LogSessionStore {
       // The authority's history before its base is read along: it answers for the past
       if (domain === AUTHORITY_DOMAIN) return undefined
       const own = ownBases.get(domain), base = own ?? checkpointBases.get(domain)
-      return base == null ? undefined : { ...loadAfter(base), ...(own !== undefined ? { votes: foldSnapshots.get(domain)!.own!.votes } : {}) }
+      return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
     return { domains, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
@@ -702,4 +702,4 @@ export class LogSessionStore {
 }
 
 /** Where the log goes on after a base. */
-export const loadAfter = ({ throughMs, height }: Pick<LogCheckpointBase, 'throughMs' | 'height'>): LoadAfter => ({ throughMs, ...(height === undefined ? {} : { height }) })
+export const loadAfter = ({ throughMs, height, before }: Pick<LogCheckpointBase, 'throughMs' | 'height' | 'before'>): LoadAfter => ({ throughMs, before, ...(height === undefined ? {} : { height }) })

@@ -9,6 +9,9 @@ import type { AuthorityRegistersRecord, BindRegister } from './datalog-authority
 /** How a device writes the bases it starts from. One of another format is dropped, and the domain read again from its start. */
 export const LOG_CHECKPOINT_FORMAT = 'chronolog-checkpoint'
 
+/** Votes by their dates and copies. */
+export type EarlierVotes = readonly (readonly [atMs: number, copy: string])[]
+
 /** A state of the authority, for whoever starts from it. */
 export interface AuthorityHint {
   /** What the root stands for, whole (`authority-tree.ts`). */
@@ -46,6 +49,8 @@ export interface LogCheckpointBase {
   readonly withdrawn: number
   /** The height of the last batch in it, in a domain that ever had an orderer. */
   readonly height?: number
+  /** The votes from before the cut that whoever starts here still needs, as the later ones go on from them (`VoteBook.startAt`). */
+  readonly before: EarlierVotes
   /** Where the parts of the state are found (domain-tree.ts). Absent for the authority, whose registers stand below. */
   readonly state?: StateRef
   readonly authority?: AuthorityHint
@@ -58,7 +63,7 @@ export interface LogCheckpointBase {
 export interface LogBase extends LogCheckpointBase { readonly log: LogRows }
 
 /** What a signed root says of its domain, and what stands under it. */
-export function baseOf(logId: string, domain: string, { stateRoot, cut }: Pick<LogCheckpointBase, 'stateRoot' | 'cut'>, { log, ...hint }: Pick<LogCheckpointBase, 'state' | 'authority' | 'since' | 'signedBy'> & { readonly log: LogRows }): LogBase {
+export function baseOf(logId: string, domain: string, { stateRoot, cut }: Pick<LogCheckpointBase, 'stateRoot' | 'cut'>, { log, ...hint }: Pick<LogCheckpointBase, 'before' | 'state' | 'authority' | 'since' | 'signedBy'> & { readonly log: LogRows }): LogBase {
   const throughMs = log.chain?.throughMs ?? cut.throughMs
   return {
     format: LOG_CHECKPOINT_FORMAT, logId, domain, throughMs, positionMs: Math.max(throughMs, log.chain?.authorityMs ?? throughMs), stateRoot, cut,
@@ -80,8 +85,6 @@ export interface LogCheckpointBundle {
   readonly base: LogCheckpointBase
   /** How many entries are in it. */
   readonly count: number
-  /** Votes from before the cut that whoever starts there still needs, by their ids. */
-  readonly votes: readonly string[]
   /** The parts of the state that the page asks for first (`askFirst`), then those on top, as many as go along (`FIRST_PARTS_BYTES`). Another choice of them costs a reader time and nothing else. */
   readonly first: readonly Uint8Array[]
   /** What the page's first queries answered to this state. It stays on this device. */
@@ -128,14 +131,13 @@ export function sameCheckpointBase(a: { readonly throughMs: number; readonly sta
 export interface CheckpointHints {
   readonly state?: StateRef
   readonly authority?: AuthorityHint
-  readonly votes: readonly string[]
   readonly first: readonly Uint8Array[]
   readonly programs: readonly Uint8Array[]
 }
 
 /** The hints' bytes (what is stored as content and fetched by readers). */
-export function encodeCheckpointBundle({ base: { state, authority }, votes, first, programs }: Pick<LogCheckpointBundle, 'votes' | 'first' | 'programs'> & { readonly base: Pick<LogCheckpointBase, 'state' | 'authority'> }): Uint8Array {
-  return encodeKernelCbor({ named: encodeLogWire({ ...(state === undefined ? {} : { state }), ...(authority === undefined ? {} : { authority }), votes }), first, programs })
+export function encodeCheckpointBundle({ base: { state, authority }, first, programs }: Pick<LogCheckpointBundle, 'first' | 'programs'> & { readonly base: Pick<LogCheckpointBase, 'state' | 'authority'> }): Uint8Array {
+  return encodeKernelCbor({ named: encodeLogWire({ ...(state === undefined ? {} : { state }), ...(authority === undefined ? {} : { authority }) }), first, programs })
 }
 
 const CHECKPOINT_CBOR_LIMITS = Object.freeze({
@@ -147,7 +149,7 @@ const CHECKPOINT_CBOR_LIMITS = Object.freeze({
 export function decodeCheckpointBundle(bytes: Uint8Array): CheckpointHints {
   const { named, first, programs } = decodeKernelCbor(bytes, CHECKPOINT_CBOR_LIMITS) as { named?: unknown; first?: unknown; programs?: unknown }
   const nodes = (of: unknown): of is Uint8Array[] => Array.isArray(of) && of.every(node => node instanceof Uint8Array)
-  const hints = typeof named === 'string' ? decodeLogWire(named) as Omit<CheckpointHints, 'first' | 'programs'> | null : null
-  if (typeof hints !== 'object' || hints === null || !Array.isArray(hints.votes) || !hints.votes.every(id => typeof id === 'string') || !nodes(first) || !nodes(programs)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
+  const hints = typeof named === 'string' ? decodeLogWire(named) as Pick<CheckpointHints, 'state' | 'authority'> | null : null
+  if (typeof hints !== 'object' || hints === null || !nodes(first) || !nodes(programs)) throw new Error('CHECKPOINT_BUNDLE_MALFORMED')
   return { ...hints, first, programs }
 }

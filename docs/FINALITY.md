@@ -656,7 +656,7 @@ equivocating light signer accepted on another replica.
 - `committeePolicy` tolerates `floor((n - 1) / 3)` of equivocating weight unless told otherwise.
 
 A key listed in the policy needs no membership. It only signs statements. The genesis names no
-notary key. A service that offers anchoring publishes its key (`LogService.info().anchorKeyHex`),
+notary key. A service that offers anchoring publishes its key (`LogService.info().voterKeyHex`),
 and a log creator who wants it puts that key in the policy.
 
 ### Offline signers, writers, joins and clocks
@@ -702,8 +702,8 @@ windows that have passed. A domain without writes of its own costs a service tha
 eight statements per `slackMs` while the log's other domains are written to.
 Entries that come after their window cost at most one more statement of the authority domain per
 `intervalMs`, however many there are and however many domains the log has. The other domains get none.
-A host with its own alarm (`autoAnchor: false`) runs `anchor(logId)` after a write and again at
-`await nextAnchorAt(logId)`. That time is stored, so a service with timers of its own goes on where
+A host with its own alarm (`autoVote: false`) runs `anchor(logId)` after a write and again at
+`await nextVoteAt(logId)`. That time is stored, so a service with timers of its own goes on where
 an earlier one on the same store stopped, with no need for a write or for anyone to open the log.
 
 ## The authority domain

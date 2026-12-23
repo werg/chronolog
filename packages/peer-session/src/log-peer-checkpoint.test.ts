@@ -27,7 +27,7 @@ const counted = (key: string) => perfCounters()[`mldsa65.verify:${key}`] ?? 0
  * A page of an owner (0) and a writer (1) whose service anchors alone. The window is short, but longer
  * than a loaded machine stands still: a write that reaches the service after it is refused as late.
  */
-const page2 = () => meshPage(2, { finality: service => notaryPolicy(service.info().anchorKeyHex, { slackMs: 10_000, intervalMs: 0 }) })
+const page2 = () => meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 10_000, intervalMs: 0 }) })
 
 /** Write `n` entries to `topic` as `app`, uploading as it goes. */
 async function write(app: LogApplicationSession, topic: 'feed' | 'notes', n: number, tag: string): Promise<void> {

@@ -746,7 +746,7 @@ describe('hosted log service', () => {
 
   it('a write is accepted once it is stored, also if telling others of it fails', async () => {
     const owner = createLogIdentity()
-    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoAnchor: false })
+    const host = openLogServiceHost({ identity: createLogIdentity(), store: new MemoryBytesStore(), autoVote: false })
     const { logId } = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['app'] }] })
     let heard = 0
     host.service.signalListener = () => { heard++ }
