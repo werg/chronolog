@@ -12,18 +12,15 @@ const h = (use: string, ...parts: readonly Uint8Array[]): Uint8Array => blake3(c
 const number = (n: number | bigint, size: number): Uint8Array => Uint8Array.from({ length: size }, (_, i) => Number(BigInt(n) >> BigInt(8 * i) & 255n))
 const zero = new Uint8Array(32)
 
-export interface ModelSalts { readonly salt: Uint8Array; readonly secret: Uint8Array }
-export function modelSalts(...parts: readonly Uint8Array[]): ModelSalts {
-  const d = h('secret', ...parts)
-  return { salt: d.slice(0, 16), secret: d.slice(16) }
-}
-const under = (s: ModelSalts | undefined, member: Uint8Array): ModelSalts | undefined => s && modelSalts(s.secret, member)
+/** The two keys of a place in a private state. */
+export interface ModelKey { readonly secret: Uint8Array; readonly inside: Uint8Array }
+export const modelKey = (...parts: readonly Uint8Array[]): ModelKey => ({ secret: h('secret', ...parts), inside: h('inside', ...parts) })
+const under = (k: ModelKey | undefined, member: Uint8Array): ModelKey | undefined => k && modelKey(k.inside, member)
 
 export const modelPlace = (key: unknown): Uint8Array => h('key', typeof key === 'string' ? cat(number(1, 1), text.encode(key))
   : key instanceof Uint8Array ? cat(number(2, 1), key) : cat(number(3, 1), number(BigInt.asUintN(64, BigInt(key as number)), 8)))
 
-export const modelTop = (root: Uint8Array, kind: number, count: number, s?: ModelSalts): Uint8Array =>
-  h('top', root, number(kind, 1), number(count, 8), s?.salt ?? new Uint8Array(16), new Uint8Array(7))
+export const modelTop = (root: Uint8Array, kind: number, count: number): Uint8Array => h('top', root, number(kind, 1), number(count, 8), new Uint8Array(23))
 
 /** The root over `[place, digest]` entries, all in the part where `depth` bits are behind them. */
 export function modelMap(entries: readonly (readonly [Uint8Array, Uint8Array])[], depth = 0): Uint8Array {
@@ -41,25 +38,26 @@ export function modelList(items: readonly Uint8Array[]): Uint8Array {
   return row[0]!
 }
 
-export function modelDigest(value: unknown, s?: ModelSalts): Uint8Array {
-  if (Array.isArray(value)) return modelTop(modelList(value.map((v, i) => modelDigest(v, under(s, number(i, 8))))), 2, value.length, s)
+/** The digest of a place with this value. */
+export function modelDigest(value: unknown, k?: ModelKey): Uint8Array {
+  const digest = content(value, k)
+  return k ? h('blind', h('salt', k.secret, digest), digest) : digest
+}
+
+function content(value: unknown, k: ModelKey | undefined): Uint8Array {
+  if (Array.isArray(value)) return modelTop(modelList(value.map((v, i) => modelDigest(v, under(k, number(i, 32))))), 2, value.length)
   const bytes = typeof value === 'string' ? text.encode(value) : value
   if (bytes instanceof Uint8Array && bytes.length > 4096) {
     const pieces: Uint8Array[] = []
-    for (let i = 0; i * 4096 < bytes.length; i++) {
-      const piece = bytes.slice(i * 4096, (i + 1) * 4096)
-      const salts = under(s, number(i, 8))
-      pieces.push(salts ? h('salted-piece', salts.salt, piece) : h('piece', piece))
-    }
-    return modelTop(modelList(pieces), typeof value === 'string' ? 3 : 4, bytes.length, s)
+    for (let i = 0; i * 4096 < bytes.length; i++) pieces.push(h('piece', bytes.slice(i * 4096, (i + 1) * 4096)))
+    return modelTop(modelList(pieces), typeof value === 'string' ? 3 : 4, bytes.length)
   }
   if (typeof value === 'object' && value !== null && !(value instanceof Uint8Array)) {
     const entries = (value instanceof Map ? [...value as Map<unknown, unknown>] : Object.entries(value).filter(([, v]) => v !== undefined))
-      .map(([k, v]) => { const place = modelPlace(k); return [place, modelDigest(v, under(s, place))] as const })
-    return modelTop(modelMap(entries), 1, entries.length, s)
+      .map(([key, v]) => { const place = modelPlace(key); return [place, modelDigest(v, under(k, place))] as const })
+    return modelTop(modelMap(entries), 1, entries.length)
   }
-  const plain = encodeValue(value)
-  return s ? h('salted-value', s.salt, plain) : h('value', plain)
+  return h('value', encodeValue(value))
 }
 
 /** Values of every kind the kernel knows, small keys so that two of them often share some. */

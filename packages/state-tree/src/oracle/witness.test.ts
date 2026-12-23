@@ -1,13 +1,14 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { type Digest, digestBytes, sameDigest } from './blake3.js'
-import { EMPTY, KIND, type Path, placeOf, rootSalted, type Step, topDigest, turn, valueDigest } from './layout.js'
+import { EMPTY, KIND, type Path, type PlaceKey, placeOf, type Step, topDigest, turn, valueDigest } from './layout.js'
 import { mapInnerDigest, mapLeafDigest, mapWith } from './map.js'
 import { anyValue } from './model.test-support.js'
 import { type Answer, check, checkWhole, openWitness, prove, recordWitness, StateView } from './witness.js'
-import { closeMap, type Edit, nodeAt, plainBytes, recordNode, saltedAt, type TreeNode, treeOf } from './tree.js'
+import { closeMap, type Edit, nodeAt, plainBytes, keyAt, keysOfEdit, recordNode, type TreeNode, treeOf, wholeKeys } from './tree.js'
 
-const salts = rootSalted(Uint8Array.from({ length: 32 }, (_, i) => 255 - i))
+const keys = wholeKeys(Uint8Array.from({ length: 32 }, (_, i) => 255 - i))
+const rootKeys = keys[0]!.key as Required<PlaceKey>
 const step = fc.oneof(fc.constantFrom<Step>('a', 'b', 'c', 'a/b', '1', '', 0, 1, 2, 5, -1), fc.string({ maxLength: 2 }))
 const path = fc.array(step, { maxLength: 5 })
 
@@ -41,7 +42,7 @@ function pathsOf(value: unknown, at: Path = []): Path[] {
 function truthful(answer: Answer, value: unknown, at: Path): boolean {
   const there = look(value, at)
   if (there === undefined || answer.found === false) return there === undefined && answer.found === false
-  const node = treeOf(there.value)
+  const node = treeOf(there.value) as Exclude<TreeNode, { type: 'stub' | 'blind' }>
   if (answer.found === 'value') return node.type === 'value' && Buffer.compare(node.bytes, plainBytes(answer.value)) === 0
   return node.type === answer.found
 }
@@ -54,29 +55,29 @@ const refused = (root: Digest, at: Path, proof: Uint8Array): boolean => {
 }
 
 describe('a proof of one path', () => {
-  it('shows what is there and what is not, with and without salts', () => {
+  it('shows what is there and what is not, public and private', () => {
     fc.assert(fc.property(anyValue, fc.array(path, { maxLength: 4 }), fc.boolean(), (value, others, isPrivate) => {
-      const s = isPrivate ? salts : undefined
-      const tree = treeOf(value, s)
+      const s = isPrivate ? keys : undefined
+      const tree = treeOf(value, s && rootKeys)
       for (const at of [...pathsOf(value).slice(0, 40), ...others]) {
-        expect(truthful(check(tree.digest, at, prove(tree, at, s)), value, at)).toBe(true)
+        expect(truthful(check(tree.digest, at, prove(tree, at, true)), value, at)).toBe(true)
       }
     }), { numRuns: 300 })
   })
 
   it('never says anything untrue about another path, and is refused under another root', () => {
     fc.assert(fc.property(anyValue, anyValue, path, path, fc.boolean(), (value, other, asked, shown, isPrivate) => {
-      const s = isPrivate ? salts : undefined
-      const tree = treeOf(value, s)
+      const s = isPrivate ? keys : undefined
+      const tree = treeOf(value, s && rootKeys)
       const known = pathsOf(value)
       for (const from of [shown, known[known.length >> 1]!, known.at(-1)!]) {
-        const proof = prove(tree, from, s)
+        const proof = prove(tree, from, true)
         for (const at of [asked, ...known.slice(0, 20)]) {
           let answer: Answer
           try { answer = check(tree.digest, at, proof) } catch { continue }
           expect(truthful(answer, value, at)).toBe(true)
         }
-        const root = treeOf(other, s).digest
+        const root = treeOf(other, s && rootKeys).digest
         if (Buffer.compare(digestBytes(root), digestBytes(tree.digest)) !== 0) expect(refused(root, from, proof)).toBe(true)
       }
     }), { numRuns: 300 })
@@ -85,10 +86,10 @@ describe('a proof of one path', () => {
   it('has one way to be written: any other bytes are refused', () => {
     const value = { a: { x: 1, y: [1, 2, 3, 'four', 5], z: null }, b: 'text', c: {}, d: [], long: 'x'.repeat(9000), ...Object.fromEntries(Array.from({ length: 40 }, (_, i) => [`k${i}`, i])) }
     const paths: Path[] = [[], ['a'], ['a', 'y', 3], ['a', 'y', 9], ['a', 'nothing'], ['b', 'below'], ['c', 'x'], ['d', 0], ['long'], ['k7'], ['none'], ['a', 'z']]
-    for (const s of [undefined, salts]) {
-      const tree = treeOf(value, s)
+    for (const s of [undefined, keys]) {
+      const tree = treeOf(value, s && rootKeys)
       for (const at of paths) {
-        const proof = prove(tree, at, s)
+        const proof = prove(tree, at, true)
         // Every byte changed in two ways, every shorter one, and a longer one
         for (let i = 0; i < proof.length; i++) {
           for (const flip of [1, 0x80]) {
@@ -124,7 +125,8 @@ describe('a proof of one path', () => {
     const tree = closeMap(mapWith<TreeNode>(null, [{ place: placeOf('account'), value: recordNode(bytes) }]).root, 1)
     expect(check(tree.digest, ['account'], prove(tree, ['account']))).toMatchObject({ found: 'record', bytes })
     expect(check(tree.digest, ['account', 'x'], prove(tree, ['account', 'x']))).toEqual({ found: false })
-    expect(checkWhole(tree.digest, ['account'], prove(tree, ['account']), bytes)).toBe(true)
+    // A byte string is another state, also with the same bytes
+    expect(checkWhole(tree.digest, ['account'], prove(tree, ['account']), bytes)).toBe(false)
   })
 })
 
@@ -142,15 +144,15 @@ describe('trees no honest maker builds', () => {
   it('refuses an entry alone in its part that is not written as one, also beside an unopened part', () => {
     const alone = beside(EMPTY, [7])
     for (const count of [1, 2]) {
-      expect(() => check(topDigest(alone.digest, KIND.map, count), ['a'], Uint8Array.from([0, 3, ...u64(count), ...alone.bytes]))).toThrow('alone in its part')
+      expect(() => check(topDigest(alone.digest, KIND.map, count), ['a'], Uint8Array.from([0, 3, ...u64(count), ...alone.bytes]))).toThrow('a part with one entry or none')
     }
     // Asked for a key on the empty side, the maker shows the other as a stub, to hide that it is one entry
     const missing = Array.from({ length: 50 }, (_, i) => `m${i}`).find(k => turn(placeOf(k), 0) !== turn(place, 0))!
     const stub = [0, ...digestBytes(leaf)]
-    expect(() => check(topDigest(alone.digest, KIND.map, 2), [missing], Uint8Array.from([0, 3, ...u64(2), 9, ...(left ? [...stub, 7] : [7, ...stub])]))).toThrow('alone in its part')
+    expect(() => check(topDigest(alone.digest, KIND.map, 2), [missing], Uint8Array.from([0, 3, ...u64(2), 9, ...(left ? [...stub, 7] : [7, ...stub])]))).toThrow('a part with one entry or none')
     const hollow = topDigest(mapInnerDigest(EMPTY, EMPTY), KIND.map, 0)
-    expect(() => check(hollow, ['a'], Uint8Array.from([0, 3, ...u64(0), 9, 7, 7]))).toThrow('alone in its part')
-    expect(() => check(hollow, ['a'], Uint8Array.from([0, 3, ...u64(0), 0, ...new Array<number>(32).fill(0)]))).toThrow('an empty part is written out')
+    expect(() => check(hollow, ['a'], Uint8Array.from([0, 3, ...u64(0), 9, 7, 7]))).toThrow('a part with one entry or none')
+    expect(() => check(hollow, ['a'], Uint8Array.from([0, 3, ...u64(0), 0, ...new Array<number>(32).fill(0)]))).toThrow('an empty part is written as a closed one')
   })
 
   it('refuses an entry on the wrong side, where asking for its key would find nothing', () => {
@@ -158,7 +160,7 @@ describe('trees no honest maker builds', () => {
     const other = placeOf(others[0]!)
     const otherLeaf = mapLeafDigest(other, valueDigest(value))
     const swapped = beside(otherLeaf, [8, ...digestBytes(other), 1, value.length, 0, 0, 0, ...value])
-    expect(() => check(topDigest(swapped.digest, KIND.map, 2), [others[0]!], Uint8Array.from([0, 3, ...u64(2), ...swapped.bytes]))).toThrow('where its key does not belong')
+    expect(() => check(topDigest(swapped.digest, KIND.map, 2), [others[0]!], Uint8Array.from([0, 3, ...u64(2), ...swapped.bytes]))).toThrow('not where its key belongs')
   })
 
   it('refuses a wrong count where it shows, and always with the whole', () => {
@@ -179,7 +181,7 @@ describe('trees no honest maker builds', () => {
       const bytes = Buffer.from(hidden, 'hex')
       const size = Buffer.alloc(4)
       size.writeUInt32LE(bytes.length)
-      expect(() => check(valueDigest(bytes), [], Uint8Array.from([0, 1, ...size, ...bytes]))).toThrow('not written as a plain value')
+      expect(() => check(valueDigest(bytes), [], Uint8Array.from([0, 1, ...size, ...bytes]))).toThrow('not in its one spelling')
     }
     const short = topDigest(leaf, KIND.text, 4096)
     expect(() => check(short, [], Uint8Array.from([0, 5, ...u64(4096), ...digestBytes(leaf)]))).toThrow('cut in pieces')
@@ -188,9 +190,9 @@ describe('trees no honest maker builds', () => {
   it('refuses what is nested too deep, before it runs out of stack', () => {
     // Lists of one item inside each other, and one map as a chain
     const nested = [0, ...Array.from({ length: 5000 }, () => [4, ...u64(1)]).flat(), 1, 1, 0, 0, 0, 1]
-    expect(() => openWitness(leaf, Uint8Array.from(nested), { maxBytes: 1 << 20, maxNodes: 1 << 20 })).toThrow('it is nested too deep')
+    expect(() => openWitness(leaf, Uint8Array.from(nested), { maxBytes: 1 << 20, maxNodes: 1 << 20 })).toThrow('too deep to have something in it')
     const chain = [0, 3, ...u64(2), ...Array.from({ length: 300 }, () => 9)]
-    expect(() => openWitness(leaf, Uint8Array.from(chain), { maxBytes: 1 << 20, maxNodes: 1 << 20 })).toThrow('a map is too deep')
+    expect(() => openWitness(leaf, Uint8Array.from(chain), { maxBytes: 1 << 20, maxNodes: 1 << 20 })).toThrow('more turns than a place has bits')
   })
 })
 
@@ -203,7 +205,7 @@ describe('a witness', () => {
   it('gives the reads and the next root of the whole tree, over the nodes it has and no others', () => {
     let changed = 0
     fc.assert(fc.property(anyValue, fc.array(path, { maxLength: 3 }), fc.array(edit, { maxLength: 4 }), fc.array(fc.nat(), { maxLength: 3 }), fc.boolean(), (value, reads, edits, picks, isPrivate) => {
-      const s = isPrivate ? salts : undefined
+      const s = isPrivate ? keys : undefined
       const known = pathsOf(value).filter(p => p.length > 0)
       const all: Edit[] = [...edits, ...picks.flatMap((n, i): Edit[] => (known.length === 0 ? [] : [i === 0 ? { path: known[n % known.length]!, gone: true } : { path: known[n % known.length]!, value: { new: n } }]))]
       const work = (state: StateView): unknown[] => {
@@ -216,9 +218,9 @@ describe('a witness', () => {
         } catch (error) { seen.push((error as Error).message) }
         return seen
       }
-      const tree = treeOf(value, s)
+      const tree = treeOf(value, s && rootKeys)
       let expected: unknown[] = []
-      const bytes = recordWitness(tree, state => { expected = work(state) }, s)
+      const bytes = recordWitness(tree, state => { expected = work(state) }, s, true)
       const limits = { maxBytes: bytes.length, maxNodes: bytes.length }
       const got = work(openWitness(tree.digest, bytes, limits, s))
       expect(got).toEqual(expected)
@@ -234,11 +236,11 @@ describe('a witness', () => {
       { path: ['accounts', 'ann'], value: 4 }, { path: ['accounts', 'cid'], value: 1 }, { path: ['accounts', 'bob'], gone: true },
       { path: ['log', 4], value: 'e' }, { path: ['log', 3], value: 'd' }, { path: ['used', 'p1'], value: true },
     ]
-    for (const s of [undefined, salts]) {
-      const tree = treeOf(before, s)
+    for (const s of [undefined, keys]) {
+      const tree = treeOf(before, s && rootKeys)
       const next = new StateView(tree, s).with(edits)
       expect(next).toBeInstanceOf(StateView)
-      expect(sameDigest((next as StateView).root, treeOf(after, s).digest)).toBe(true)
+      expect(sameDigest((next as StateView).root, treeOf(after, s && rootKeys).digest)).toBe(true)
     }
   })
 
@@ -271,19 +273,65 @@ describe('a witness', () => {
     for (const at of [['none', 'x'], ['a', 'b', 'c'], ['list', 'x']]) expect(() => state.with([{ path: at, value: 1 }])).toThrow('STATE_TREE_EDIT')
     expect(() => state.with([{ path: ['list', 0], gone: true }])).toThrow('STATE_TREE_EDIT')
     expect(() => state.with([{ path: ['list', 5], value: 1 }])).toThrow('STATE_TREE_GAP')
-    expect(() => new StateView(treeOf({ a: 1 }, salts)).with([{ path: ['a'], value: 2 }])).toThrow('STATE_TREE_SECRET')
+    // Keys: none, wrong ones, and one for a public state
+    const mine = treeOf({ a: 1 }, rootKeys)
+    for (const path of [['a'], []]) {
+      expect(() => new StateView(mine).with([{ path, value: 2 }])).toThrow('STATE_TREE_EDIT')
+      expect(() => new StateView(mine, wholeKeys(new Uint8Array(32))).with([{ path, value: 2 }])).toThrow('STATE_TREE_EDIT')
+      expect(() => new StateView(tree, keys).with([{ path, value: 2 }])).toThrow('STATE_TREE_EDIT')
+    }
   })
 })
+
+describe('a private state', () => {
+  const state = { names: { alice: 1, bob: 2, carol: 3 }, votes: ['yes', 'no'], rows: { r: { x: 1 } } }
+  const tree = treeOf(state, rootKeys)
+
+  it('gives the keys of one edit, which are enough for it and for nothing beside it', () => {
+    const edits: Edit[] = [{ path: ['names', 'alice'], value: 9 }, { path: ['votes', 2], value: 'yes' }, { path: ['rows', 's'], value: { y: [1] } }, { path: ['names', 'carol'], gone: true }]
+    const some = keysOfEdit(tree, edits, rootKeys)
+    expect(some.map(k => [k.path, k.key.inside !== undefined])).toEqual([
+      [[], false], [['rows'], false], [['rows', 's'], true], [['names'], false], [['names', 'alice'], false], [['votes'], false], [['votes', 2], false],
+    ].sort((a, b) => order(a[0] as Path, b[0] as Path)))
+    const after = { names: { alice: 9, bob: 2 }, votes: ['yes', 'no', 'yes'], rows: { r: { x: 1 }, s: { y: [1] } } }
+    expect(sameDigest((new StateView(tree, some).with(edits) as StateView).root, treeOf(after, rootKeys).digest)).toBe(true)
+    for (const less of some.map(k => some.filter(x => x !== k))) expect(() => new StateView(tree, less).with(edits)).toThrow('STATE_TREE_EDIT')
+    for (const beside of [{ path: ['names', 'bob'], value: 1 }, { path: ['votes', 0], value: 1 }, { path: ['rows', 'r', 'x'], value: 1 }]) {
+      expect(() => new StateView(tree, some).with([beside]), String(beside.path)).toThrow('a key is missing')
+    }
+  })
+
+  it('shows neighbours only with leave', () => {
+    // A value that is there, and a map in which nothing is, show nobody else
+    for (const path of [['names', 'bob'], ['names'], ['votes', 7], []] satisfies Path[]) expect(() => prove(tree, path)).not.toThrow()
+    for (const path of [['names', 'zoe'], ['nothing'], ['rows', 'r', 'y']]) {
+      expect(() => prove(tree, path), String(path)).toThrow('STATE_TREE_NEIGHBOUR')
+      expect(check(tree.digest, path, prove(tree, path, true))).toEqual({ found: false })
+    }
+    const recorded = (edits: Edit[]) => (): unknown => recordWitness(tree, s => s.with(edits), keys)
+    expect(recorded([{ path: ['names', 'bob'], value: 5 }])).not.toThrow()
+    expect(recorded([{ path: ['names', 'zoe'], value: 5 }])).toThrow('STATE_TREE_NEIGHBOUR')
+    expect(recorded([{ path: ['names', 'bob'], gone: true }])).toThrow('STATE_TREE_NEIGHBOUR')
+    // All of a map's entries were asked for, so none is a neighbour
+    expect(recorded([{ path: ['rows', 'r'], gone: true }])).not.toThrow()
+  })
+})
+
+const order = (a: Path, b: Path): number => {
+  const [x, y] = [a, b].map(p => p.map(s => Buffer.from(typeof s === 'string' ? `\x01${s}` : [3, Number(s)])))
+  for (let i = 0; i < x!.length && i < y!.length; i++) { const o = Buffer.compare(x![i]!, y![i]!); if (o !== 0) return o }
+  return x!.length - y!.length
+}
 
 describe('a whole part', () => {
   it('is exactly the value, with nothing missing, added or changed', () => {
     fc.assert(fc.property(anyValue, anyValue, fc.boolean(), (value, other, isPrivate) => {
-      const s = isPrivate ? salts : undefined
-      const tree = treeOf(value, s)
+      const s = isPrivate ? keys : undefined
+      const tree = treeOf(value, s && rootKeys)
       for (const at of pathsOf(value).slice(0, 12)) {
         const there = look(value, at)!.value
-        const proof = prove(tree, at, s)
-        const secret = s && saltedAt(s, tree, at)
+        const proof = prove(tree, at, true)
+        const secret = s && keyAt(tree, at, rootKeys)
         expect(checkWhole(tree.digest, at, proof, there, secret)).toBe(true)
         const same = Buffer.compare(digestBytes(treeOf(other).digest), digestBytes(treeOf(there).digest)) === 0
         expect(checkWhole(tree.digest, at, proof, other, secret)).toBe(same)
@@ -298,12 +346,12 @@ describe('a whole part', () => {
 
   it('opens with the secret of its place, which is not that of its neighbour', () => {
     const value = { june: { p1: true }, july: { p1: true } }
-    const tree = treeOf(value, salts)
-    const [june, july] = ['june', 'july'].map(m => saltedAt(salts, tree, [m]))
+    const tree = treeOf(value, rootKeys)
+    const [june, july] = ['june', 'july'].map(m => keyAt(tree, [m], rootKeys))
     // The same content under two keys looks different, so a guess at a neighbour cannot be tried out
     expect(nodeAt(tree, ['june'])!.digest).not.toEqual(nodeAt(tree, ['july'])!.digest)
-    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june'], salts), value.june, june)).toBe(true)
-    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june'], salts), value.june, july)).toBe(false)
-    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june'], salts), value.june)).toBe(false)
+    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june']), value.june, june)).toBe(true)
+    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june']), value.june, july)).toBe(false)
+    expect(checkWhole(tree.digest, ['june'], prove(tree, ['june']), value.june)).toBe(false)
   })
 })

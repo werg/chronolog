@@ -20,8 +20,9 @@ export class Missing extends Error {
   constructor(readonly digest: Digest) { super('STATE_TREE_MISSING: a part of the tree was not handed over') }
 }
 
-/** The nodes someone looked into, to hand over exactly those. */
-export type Seen = Set<object> | undefined
+/** The nodes someone looked into, to hand over exactly those, and whether that shows entries of a private map that nobody asked for. */
+export class Look extends Set<object> { neighbours = false }
+export type Seen = Look | undefined
 
 /** `node`, about to be looked into. */
 export function open<N extends { readonly type: string; readonly digest: Digest }>(node: N, seen: Seen): Exclude<N, Stub> {
@@ -57,18 +58,18 @@ export function joinMap<T extends Hashed>(left: MapNode<T> | null, right: MapNod
   return { type: 'inner', digest: mapInnerDigest(mapRoot(left), mapRoot(right)), left, right }
 }
 
-/** How many entries a change brought, less those it took, and what it looked into. */
-interface Tally { added: number; readonly seen: Seen }
+/** How many entries a change brought, less those it took, how many of its keys were there before, and what it looked into. */
+interface Tally { added: number; found: number; readonly seen: Seen }
 
-/** The tree after `changes`, and how many entries it has more than before. Only what they touch is hashed. Two changes of one place are refused. */
-export function mapWith<T extends Hashed>(node: MapNode<T> | null, changes: readonly MapChange<T>[], seen?: Seen): { readonly root: MapNode<T> | null; readonly added: number } {
+/** The tree after `changes`, how many entries it has more than before, and how many of the changed keys were there. Only what they touch is hashed. Two changes of one place are refused. */
+export function mapWith<T extends Hashed>(node: MapNode<T> | null, changes: readonly MapChange<T>[], seen?: Seen): { readonly root: MapNode<T> | null; readonly added: number; readonly found: number } {
   const sorted = [...changes].sort((a, b) => comparePlaces(a.place, b.place))
   for (let i = 1; i < sorted.length; i++) {
     if (sameDigest(sorted[i - 1]!.place, sorted[i]!.place)) throw new Error('STATE_TREE_TWICE: one entry is changed twice')
   }
-  const tally: Tally = { added: 0, seen }
+  const tally: Tally = { added: 0, found: 0, seen }
   const root = change(node, 0, sorted, 0, sorted.length, tally)
-  return { root, added: tally.added }
+  return { root, added: tally.added, found: tally.found }
 }
 
 function change<T extends Hashed>(part: MapNode<T> | null, depth: number, changes: readonly MapChange<T>[], from: number, to: number, tally: Tally): MapNode<T> | null {
@@ -82,6 +83,7 @@ function change<T extends Hashed>(part: MapNode<T> | null, depth: number, change
       if (old !== null) {
         const order = comparePlaces(old.place, c.place)
         if (order < 0) entries.push(old)
+        if (order === 0) tally.found += 1
         if (order <= 0) old = null
       }
       if (c.value !== null) entries.push(c)

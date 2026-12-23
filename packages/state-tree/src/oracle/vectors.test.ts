@@ -1,21 +1,22 @@
 import { expect, it } from 'vitest'
-import { type Digest, digestBytes, digestOf } from './blake3.js'
-import { EMPTY, emptyList, keyBytes, KIND, type Path, placeOf, rootSalted, type Step, topDigest, TREE_FORMAT, USES, valueDigest } from './layout.js'
+import { type Digest, digestBytes, digestOf, sameDigest } from './blake3.js'
+import { blindDigest, EMPTY, emptyList, keyBytes, keyWithin, KIND, type Path, type PlaceKey, placeOf, rootKey, saltOf, type Step, topDigest, TREE_FORMAT, USES, valueDigest } from './layout.js'
 import { EMPTY_LIST, type List, listRoot, listWith } from './list.js'
 import { type Hashed, mapInnerDigest, mapLeafDigest, mapRoot, mapWith } from './map.js'
-import { modelDigest, modelList, modelMap, modelSalts } from './model.test-support.js'
-import { check, prove, recordWitness, StateView } from './witness.js'
-import { type Edit, plainBytes, plainOf, recordNode, treeOf } from './tree.js'
+import { modelDigest, modelKey, modelList, modelMap } from './model.test-support.js'
+import { check, openWitness, prove, recordWitness, StateView } from './witness.js'
+import { type Edit, editKeysHash, type Keys, keysOfEdit, plainBytes, plainOf, recordNode, type TreeNode, treeOf, wholeKeys } from './tree.js'
 import { DEFAULT_DECODE_LIMITS, decodeCanonicalCbor } from '@chronolog/canonical'
 import { encodeValue } from '../value.js'
 
 const hex = (d: Digest | Uint8Array): string => Buffer.from(d instanceof Int32Array ? digestBytes(d) : d).toString('hex')
 const stateKey = Uint8Array.from({ length: 32 }, (_, i) => i)
-const salts = rootSalted(stateKey)
+const root = rootKey(stateKey)
+const keyHex = (k: PlaceKey): object => ({ secret: hex(k.secret), ...(k.inside && { inside: hex(k.inside) }) })
 
 const stepOf = (s: Step): object => (typeof s === 'string' ? { text: s } : s instanceof Uint8Array ? { bytes: hex(s) } : { number: String(s) })
-const editOf = (e: { readonly path: Path } & ({ readonly value: unknown } | { readonly gone: true })): object =>
-  ({ path: e.path.map(stepOf), ...('gone' in e ? { gone: true } : { state: hex(encodeValue(e.value)) }) })
+const editOf = (e: Edit): object =>
+  ({ path: e.path.map(stepOf), ...('gone' in e ? { gone: true } : 'record' in e ? { record: hex(e.record) } : { state: hex(encodeValue(e.value)) }) })
 /** Two places with `bits` in common, the way someone would look for them. */
 const pair = (bits: number): [Digest, Digest] => {
   const a = digestBytes(placeOf('pair'))
@@ -27,6 +28,28 @@ const u64 = (n: number): number[] => { const b = Buffer.alloc(8); b.writeBigUInt
 
 /** A text that begins with U+FEFF. Many decoders drop it. */
 const MARKED = '\ufeffa'
+
+const refuses = (run: () => unknown): boolean => { try { run(); return false } catch { return true } }
+const keysHex = (keys: Keys): object => { const { bytes, hash } = editKeysHash(keys); return { keys: hex(bytes), keysHash: hex(hash) } }
+/** Lists of one item, as deep as the kernel's decoder does not go by itself. */
+const decodeDeep = (cbor: string): unknown => {
+  let depth = 0
+  while (cbor.startsWith('81', 2 * depth)) depth += 1
+  let value: unknown = decodeCanonicalCbor(new Uint8Array(Buffer.from(cbor.slice(2 * depth), 'hex')), DEFAULT_DECODE_LIMITS)
+  for (; depth > 0; depth--) value = [value]
+  return value
+}
+/** One edit with all that a judge gets: the witness and, for a private state, the keys of this edit. */
+const changeOf = (tree: TreeNode, edits: readonly Edit[], s: Required<PlaceKey> | undefined): object => {
+  const keys = s && keysOfEdit(tree, edits, s)
+  const run = (state: StateView): StateView => state.with(edits) as StateView
+  const witness = recordWitness(tree, run, keys, true)
+  const judge = openWitness(tree.digest, witness, { maxBytes: witness.length, maxNodes: witness.length }, keys)
+  return {
+    private: s !== undefined, root: hex(tree.digest), witness: hex(witness), neighbours: refuses(() => recordWitness(tree, run, keys)), ...(keys && keysHex(keys)),
+    after: hex(run(judge).root), edits: edits.map(editOf),
+  }
+}
 
 /** What every implementation of the tree must build and refuse. `vitest run -u` writes the file after a change of the format. */
 function vectors(): object {
@@ -48,13 +71,13 @@ function vectors(): object {
     [], ['title'], ['title', 'x'], ['paid', 'p1', 'amount'], ['paid', 'p1/note'], ['paid', 'p1', 'note'], ['list', 0], ['list', 4], ['list', 5], ['list', -1], ['list', '0'],
     ['empty', 'x'], ['no', 0], ['long'], ['blob', 0], ['many', 'k17'], ['many', 'k30'], ['many', 'k31'], ['many', 17], ['big'], ['raw'], ['none'],
   ]
-  for (const s of [undefined, salts]) {
+  for (const s of [undefined, root]) {
     const tree = treeOf(state, s)
     for (const path of paths) {
-      const proof = prove(tree, path, s)
+      const proof = prove(tree, path, true)
       const answer = check(tree.digest, path, proof)
       proofs.push({
-        root: hex(tree.digest), path: path.map(stepOf), proof: hex(proof),
+        root: hex(tree.digest), private: s !== undefined, path: path.map(stepOf), proof: hex(proof), neighbours: refuses(() => prove(tree, path)),
         answer: answer.found === false ? false
           : { found: answer.found, digest: hex(answer.digest), ...(answer.found === 'value' ? { value: hex(plainBytes(answer.value)) } : 'count' in answer ? { count: answer.count } : {}) },
       })
@@ -66,6 +89,17 @@ function vectors(): object {
   const under = hexBit(a) === 0 ? mapInnerDigest(leaf, EMPTY) : mapInnerDigest(EMPTY, leaf)
   const entry = [8, ...digestBytes(a), 1, 1, 0, 0, 0, 1]
   const refuse = (why: string, root: Digest, path: Path, proof: readonly number[] | Uint8Array): object => ({ why, root: hex(root), path: path.map(stepOf), proof: hex(Uint8Array.from(proof)) })
+  // A list in a list, a map in it, and a member and an item of that
+  const places = [{ path: [] as Path, key: root }]
+  for (const [step, member] of [[2, 2], [2 ** 40, 2 ** 40], ['a', a], [Uint8Array.of(1), placeOf(Uint8Array.of(1))]] as const) {
+    const last = places.at(-1)!
+    places.push({ path: [...last.path, step], key: keyWithin(last.key.inside, member) })
+  }
+  const nested = (depth: number, inner: readonly number[]): string => hex(Uint8Array.from([...Array.from({ length: depth }, () => 0x81), ...inner]))
+  /** A witness of lists with one item each inside each other. */
+  const nestedWitness = (depth: number, inner: readonly number[]): number[] => [0, ...Array.from({ length: depth }, () => [4, ...u64(1)]).flat(), ...inner]
+  const above = (depth: number, inner: Digest): Digest => Array.from({ length: depth }).reduce<Digest>(d => topDigest(d, KIND.list, 1), inner)
+  const mine = treeOf([1, 2], root)
   const record = Uint8Array.from({ length: 64 }, (_, i) => i)
   const list = treeOf([1, 2, 3])
   return {
@@ -77,29 +111,50 @@ function vectors(): object {
     maps: [[], numbered(1), numbered(2), numbered(3), numbered(100), pair(1).map((p, i) => [p, digest(i)] as const), pair(64).map((p, i) => [p, digest(i)] as const), pair(255).map((p, i) => [p, digest(i)] as const)].map(map),
     lists: [0, 1, 2, 3, 4, 5, 8, 9, 33].map(items),
     tops: ([[EMPTY, KIND.map, 0], [EMPTY, KIND.list, 0], [leaf, KIND.map, 1], [leaf, KIND.list, 2 ** 40 + 1], [leaf, KIND.text, 5000], [leaf, KIND.bytes, 5000]] as const)
-      .map(([root, kind, count]) => ({ root: hex(root), kind, count, digest: hex(topDigest(root, kind, count)), salt: hex(salts.salt), salted: hex(topDigest(root, kind, count, salts.salt)) })),
+      .map(([root, kind, count]) => ({ root: hex(root), kind, count, digest: hex(topDigest(root, kind, count)) })),
     records: [{ bytes: hex(record), digest: hex(recordNode(record).digest) }],
     stateKey: hex(stateKey),
-    states: states.map(v => ({ state: hex(encodeValue(v)), digest: hex(treeOf(v).digest), salted: hex(treeOf(v, salts).digest) })),
+    /** The keys of places in a private state, and what a place with the value 1 is. */
+    places: places.map(({ path, key }) => ({ path: path.map(stepOf), ...keyHex(key), salt: hex(saltOf(key.secret, digest(1))), blind: hex(blindDigest(saltOf(key.secret, digest(1)), digest(1))) })),
+    states: states.map(v => ({ state: hex(encodeValue(v)), digest: hex(treeOf(v).digest), private: hex(treeOf(v, root).digest) })),
     proofs,
-    changes: [undefined, salts].map(s => {
+    changes: [undefined, root].map(s => {
       const tree = treeOf(state, s)
       const edits = [
         { path: ['paid', 'p1', 'amount'], value: 4 }, { path: ['paid', 'p2'], value: { to: 'me', amount: 1 } }, { path: ['paid', 'p1/note'], gone: true as const },
-        { path: ['list', 5], value: 'f' }, { path: ['list', 0], value: null }, { path: ['many', 'k3'], gone: true as const },
+        { path: ['list', 5], value: 'f' }, { path: ['list', 0], value: null }, { path: ['many', 'k3'], gone: true as const }, { path: ['empty'], value: [] },
       ]
-      let after = EMPTY
-      const witness = recordWitness(tree, w => { after = (w.with(edits) as StateView).root }, s)
-      return {
-        salted: s !== undefined, root: hex(tree.digest), witness: hex(witness), after: hex(after),
-        edits: edits.map(editOf),
-      }
+      return changeOf(tree, edits, s)
     }),
+    /** An edit at the empty path, one that takes away the last entries of a list, and none at all. */
+    smallChanges: [undefined, root].flatMap(s => [
+      changeOf(treeOf([1, 2], s), [{ path: [], value: { a: 1 } }], s), changeOf(treeOf([1, 2, 3, 4, 5], s), [{ path: [4], gone: true }, { path: [3], gone: true }], s),
+      changeOf(treeOf([1, 2], s), [], s),
+    ]),
+    /**
+     * The same, with a wrong key for a place that is new: another root, and no error. Nothing can tell, so whoever takes keys from somebody else compares their
+     * hash with the one the signer committed to.
+     */
+    wrongKey: (() => {
+      const edits: Edit[] = [{ path: [2], value: 3 }]
+      const keys = keysOfEdit(mine, edits, root)
+      const wrong = keys.map(k => (k.path.length === 0 ? k : { ...k, key: { secret: placeOf('wrong') } }))
+      const after = (k: Keys): string => hex((new StateView(mine, k).with(edits) as StateView).root)
+      return { state: hex(encodeValue([1, 2])), edits: edits.map(editOf), right: { ...keysHex(keys), after: after(keys) }, wrong: { ...keysHex(wrong), after: after(wrong) } }
+    })(),
+    /** Edits of a list with two items, by who has no key, the wrong one, or one too many. */
+    refusedKeys: ([
+      ['a private state without a key', root, undefined], ['a private state with the key of another', root, wholeKeys(new Uint8Array(32))], ['a public state with a key', undefined, wholeKeys(stateKey)],
+      ['the right secret alone, where an entry is put in', root, [{ path: [], key: { secret: root.secret } }]],
+    ] as const).map(([why, s, keys]) => ({ why, private: s !== undefined, state: hex(encodeValue([1, 2])), edits: [editOf({ path: [2], value: 3 })], ...(keys && keysHex(keys)) })),
+    covered: coveredCases(),
+    /** Keys that `keysOfEdit` makes always cover the edit, whether it is refused (no `after`) or not. */
+    randomEdits: randomEdits(),
     /** Witnesses that are taken, and the plain value they show. */
-    shown: [undefined, salts].map(s => {
+    shown: [undefined, root].map(s => {
       const tree = treeOf(MARKED, s)
-      return { why: 'a text that begins with U+FEFF', root: hex(tree.digest), path: [], proof: hex(prove(tree, [], s)), value: hex(plainBytes(MARKED)) }
-    }),
+      return { why: 'a text that begins with U+FEFF', root: hex(tree.digest), path: [], proof: hex(prove(tree, [])), value: hex(plainBytes(MARKED)) }
+    }).concat([{ why: 'a value 256 steps deep', root: hex(above(256, digest(1))), path: Array.from({ length: 256 }, () => stepOf(0)) as never[], proof: hex(Uint8Array.from(nestedWitness(256, [1, 1, 0, 0, 0, 1]))), value: '01' }]),
     /** Edits that every implementation refuses, on the whole state. */
     refusedEdits: ([
       ['item -1 goes from an empty list', [], [{ path: [-1], gone: true }]],
@@ -116,10 +171,22 @@ function vectors(): object {
       ['the greatest number there is', [1], [{ path: [2n ** 63n - 1n], value: 2 }]],
       ['the least', [1], [{ path: [-(2n ** 63n)], gone: true }]],
     ] as const satisfies readonly (readonly [string, unknown, readonly Edit[]])[]).map(([why, from, edits]) => ({ why, state: hex(encodeValue(from)), edits: edits.map(editOf) })),
+    /** CBOR of states as deep as they may be, and what is refused as a state. */
+    deepStates: [nested(256, [1]), nested(256, [0x80]), nested(256, [0xa0]), nested(256, [0x59, 0x10, 0x01, ...new Array<number>(4097).fill(7)])]
+      .map(cbor => ({ state: cbor, digest: hex(treeOf(decodeDeep(cbor)).digest), private: hex(treeOf(decodeDeep(cbor), root).digest) })),
+    refusedStates: [
+      ['257 steps deep', nested(257, [1])], ['a list 256 steps deep with an item', nested(256, [0x81, 1])], ['a map 256 steps deep with an entry', nested(256, [0xa1, 0x61, 0x61, 1])],
+      ['something after its end', '0101'], ['a long head', '1801'], ['a list without a length', '9f01ff'], ['a whole number as a double', 'fb3ff0000000000000'], ['no number', 'fb7ff8000000000000'],
+      ['a large number that starts with 0', 'c24a00070707070707070707'], ['a large number that is none', 'c24107'], ['a number of 1,025 bytes', `c2590401${'07'.repeat(1025)}`], ['no UTF-8', '61ff'],
+      ['a surrogate', '63eda080'], ['keys in the wrong order', 'a2616201616101'], ['one key twice', 'a2616101616101'], ['a key that is a double', 'a1fb3ff800000000000001'], ['a key of 2^63', 'a11b800000000000000001'],
+      ['undefined', 'f7'], ['half a value', '8201'], ['nothing', ''],
+    ].map(([why, cbor]) => ({ why, state: cbor })),
     /** They lead to their root, and do not show what is asked for. */
     missing: [
       refuse('a map not opened on the way', one.digest, ['a'], [0, 3, ...u64(1), 0, ...digestBytes(leaf)]),
       refuse('a list not opened although it has the item', list.digest, [2], prove(list, [])),
+      refuse('a root not opened, in the public form', mine.digest, [], [0, 0, ...digestBytes(mine.digest)]),
+      refuse('the same in the private one', list.digest, [], [1, 0, ...digestBytes(list.digest)]),
     ],
     refused: [
       refuse('an entry alone in its part, not written as one', topDigest(under, KIND.map, 2), ['a'], [0, 3, ...u64(2), 9, ...(hexBit(a) === 0 ? [...entry, 7] : [7, ...entry])]),
@@ -134,7 +201,13 @@ function vectors(): object {
       refuse('a count of two for one entry', topDigest(leaf, KIND.map, 2), ['a'], [0, 3, ...u64(2), ...entry]),
       refuse('a map that has entries, said to be empty', one.digest, ['a'], [0, 3, ...u64(0), 7]),
       refuse('an empty part written out', topDigest(EMPTY, KIND.map, 1), ['a'], [0, 3, ...u64(1), 0, ...digestBytes(EMPTY)]),
-      refuse('containers nested deeper than any value', EMPTY, [], [0, ...Array.from({ length: 65 }, () => [4, ...u64(1)]).flat(), 1, 1, 0, 0, 0, 1]),
+      refuse('a value 257 steps deep', above(257, digest(1)), [], nestedWitness(257, [1, 1, 0, 0, 0, 1])),
+      refuse('a list 256 steps deep with something in it, not opened', above(256, topDigest(leaf, KIND.list, 2)), [], nestedWitness(256, [4, ...u64(2), 0, ...digestBytes(leaf)])),
+      refuse('a map 256 steps deep with something in it, not opened', above(256, topDigest(leaf, KIND.map, 1)), [], nestedWitness(256, [3, ...u64(1), 0, ...digestBytes(leaf)])),
+      refuse('a public state in the private form', treeOf([]).digest, [], [1, 4, ...digestBytes(EMPTY), ...u64(0)]),
+      refuse('a private state in the public form', treeOf([], root).digest, [], [0, 4, ...u64(0)]),
+      refuse('a private state in the form of a public one, its blind as a record', treeOf([], root).digest, [], [0, 2, ...digestBytes(saltOf(root.secret, treeOf([]).digest)), ...digestBytes(treeOf([]).digest)]),
+      refuse('another salt', mine.digest, [], prove(mine, []).map((b, i) => (i === 2 ? b ^ 1 : b))),
       refuse('an object written as a plain value', valueDigest(encodeValue({})), [], [0, 1, 1, 0, 0, 0, 0xa0]),
       refuse('a whole number written as a double', valueDigest(Uint8Array.of(0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0)), [], [0, 1, 9, 0, 0, 0, 0xfb, 0x3f, 0xf0, 0, 0, 0, 0, 0, 0]),
       refuse('a number written the long way', valueDigest(Uint8Array.of(0x18, 1)), [], [0, 1, 2, 0, 0, 0, 0x18, 1]),
@@ -144,6 +217,86 @@ function vectors(): object {
   }
 }
 
+/** Item 5 of a list and the member named 5 of a map have one step and two different keys. */
+const NUMBERED = { list: [0, 1, 2, 3, 4, { x: 1 }], map: new Map<Step, unknown>([[5, { x: 1 }], ['a', 1]]), n: 7 }
+const TWINS = { list: new Map<Step, unknown>([[5, { x: 1 }], [6, 0]]), map: [0, 1, 2, 3, 4, { x: 1 }], n: 7 }
+
+/** Whether keys cover an edit: with all it needs, each left out, wrong or without its inside, and made for the other kind of container. */
+function coveredCases(): object {
+  const tree = treeOf(NUMBERED, root)
+  const twins = treeOf(TWINS, root)
+  const open = treeOf(NUMBERED)
+  const by = (t: TreeNode, witness: Uint8Array, edits: readonly Edit[], keys: Keys | undefined): boolean | 'missing' => {
+    const judged = openWitness(t.digest, witness, { maxBytes: witness.length, maxNodes: witness.length }, keys).covered(edits)
+    return typeof judged === 'object' ? 'missing' : judged
+  }
+  const cases = ([
+    ['through a list', [{ path: ['list', 5, 'x'], value: 2 }]], ['through a map', [{ path: ['map', 5, 'x'], value: 2 }]], ['through both', [{ path: ['list', 5, 'x'], value: 2 }, { path: ['map', 5, 'x'], value: 2 }]],
+    ['an item is put in', [{ path: ['list', 6], value: 2 }]], ['an entry is replaced', [{ path: ['map', 5], value: 2 }]], ['a map with a list in it', [{ path: ['map', 'b'], value: { y: [1] } }]],
+    ['an empty list', [{ path: ['map', 'b'], value: [] }]], ['a record', [{ path: ['n'], record: new Uint8Array(64) }]], ['entries go', [{ path: ['map', 'a'], gone: true }, { path: ['list', 5], gone: true }]],
+    ['the whole state', [{ path: [], value: { a: 1 } }]], ['none', []],
+    ['refused: through an entry that is not there', [{ path: ['map', 'q', 'x'], value: 2 }]], ['refused: through a plain value', [{ path: ['n', 'x', 'y'], value: 2 }]],
+    ['refused: a text in a list', [{ path: ['list', 'x'], value: 2 }]], ['refused: item -1', [{ path: ['list', -1, 'x'], value: 2 }]], ['refused: past a gap', [{ path: ['list', 9], value: 2 }]],
+    ['refused: through an item past the end', [{ path: ['list', 2n ** 63n - 1n, 'x'], value: 2 }]], ['refused: from the middle', [{ path: ['list', 1], gone: true }]],
+    ['refused: one place twice', [{ path: ['n'], value: 2 }, { path: ['n'], value: [1] }]], ['refused: one inside the other', [{ path: ['map', 5], value: 2 }, { path: ['map', 5, 'x'], value: 2 }]],
+    ['refused: the state goes', [{ path: [], gone: true }]],
+  ] as const satisfies readonly (readonly [string, readonly Edit[]])[]).map(([why, edits]) => {
+    const keys = keysOfEdit(tree, edits, root)
+    const other = keysOfEdit(twins, edits, root)
+    const witness = recordWitness(tree, state => state.covered(edits), keys, true)
+    // The witness of the edit itself is enough for the question, also when it is refused
+    const own = recordWitness(tree, state => { try { state.with(edits) } catch { /* so it is */ } }, keys, true)
+    const asked: [string, Keys | undefined][] = [
+      ['all', keys], ['the state key', wholeKeys(stateKey)], ['another state key', wholeKeys(new Uint8Array(32))], ['no key', undefined],
+      ...keys.flatMap((k, i): [string, Keys][] => [
+        [`without key ${i}`, keys.toSpliced(i, 1)], [`key ${i} wrong`, keys.with(i, { ...k, key: { ...k.key, secret: placeOf('wrong') } })],
+        ...(k.key.inside ? [[`key ${i} without its inside`, keys.with(i, { ...k, key: { secret: k.key.secret } })] as [string, Keys]] : []),
+      ]),
+      ...keys.flatMap((k, i): [string, Keys][] => (other[i] === undefined || sameDigest(k.key.secret, other[i].key.secret) ? [] : [[`key ${i} as in the other kind of container`, keys.with(i, other[i])]])),
+    ]
+    return {
+      why, edits: edits.map(editOf), refused: refuses(() => new StateView(tree, wholeKeys(stateKey)).with(edits)), witness: hex(witness),
+      by: asked.map(([name, k]) => {
+        const covered = by(tree, witness, edits, k)
+        expect(by(tree, own, edits, k), `${why}: ${name}`).toBe(covered)
+        return { why: name, ...(k && { keys: hex(editKeysHash(k).bytes) }), covered }
+      }),
+      public: { witness: hex(recordWitness(open, state => state.covered(edits))), without: by(open, recordWitness(open, state => state.covered(edits)), edits, undefined), with: by(open, recordWitness(open, state => state.covered(edits)), edits, keys) },
+    }
+  })
+  // One way is closed, so the answer is missing, whatever else is wrong
+  const edits: Edit[] = [{ path: ['map', 5, 'x'], value: 2 }, { path: ['list', 5, 'x'], value: 2 }]
+  const keys = keysOfEdit(tree, edits, root)
+  const part = recordWitness(tree, state => state.get(['list', 5, 'x']), keys)
+  return {
+    state: hex(encodeValue(NUMBERED)), root: hex(tree.digest), publicRoot: hex(open.digest), cases,
+    closed: { edits: edits.map(editOf), witness: hex(part), by: [undefined, keys, keys.slice(1), keys.slice(0, 1), wholeKeys(new Uint8Array(32))].map(k => ({ ...(k && { keys: hex(editKeysHash(k).bytes) }), covered: by(tree, part, edits, k) })) },
+  }
+}
+
+function randomEdits(): object {
+  let seed = 7
+  const roll = (n: number): number => { seed = Number((BigInt(seed) * 48271n) % 2147483647n); return seed % n }
+  const one = <T>(all: readonly T[]): T => all[roll(all.length)]!
+  const value = (depth: number): unknown => one([() => roll(9), () => 't', () => [], () => ({}), () => (depth > 2 ? 0 : [value(depth + 1), value(depth + 1)]), () => (depth > 2 ? 0 : new Map<Step, unknown>([[5, value(depth + 1)], ['x', value(depth + 1)]]))])()
+  const step = (): Step => one<Step>(['list', 'map', 'list', 'map', 5, 5, 5, 6, 0, 'a', 'x', 'n', -1, 'b'])
+  const tree = treeOf(NUMBERED, root)
+  const cases = Array.from({ length: 60 }, () => {
+    const edits = Array.from({ length: 1 + roll(3) }, (): Edit => {
+      const path = [one(['list', 'map', 'map', 'n', 'new']), ...Array.from({ length: roll(3) }, step)]
+      return roll(4) === 0 ? { path, gone: true } : { path, value: value(0) }
+    })
+    const keys = keysOfEdit(tree, edits, root)
+    expect(new StateView(tree, keys).covered(edits)).toBe(true)
+    const after = (() => { try { return hex((new StateView(tree, keys).with(edits) as StateView).root) } catch { return undefined } })()
+    return { edits: edits.map(editOf), ...keysHex(keys), ...(after && { after }) }
+  })
+  // Both kinds have to come up
+  expect(cases.filter(c => 'after' in c).length).toBeGreaterThan(10)
+  expect(cases.filter(c => !('after' in c)).length).toBeGreaterThan(10)
+  return { state: hex(encodeValue(NUMBERED)), cases }
+}
+
 const hexBit = (place: Digest): number => digestBytes(place)[0]! >> 7
 
 it('keeps the format: the vectors other implementations read are the ones this one makes', async () => {
@@ -151,7 +304,8 @@ it('keeps the format: the vectors other implementations read are the ones this o
     maps: { entries: [string, string][]; root: string }[]; lists: { items: string[]; root: string }[]
     refused: { why: string; root: string; path: object[]; proof: string }[]
     missing: { why: string; root: string; path: object[]; proof: string }[]
-    shown: { why: string; root: string; proof: string; value: string }[]
+    shown: { why: string; root: string; path: object[]; proof: string; value: string }[]
+    deepStates: { state: string; digest: string }[]; wrongKey: { right: { after: string }; wrong: { after: string } }
     refusedEdits: { why: string; state: string; edits: { path: { text?: string; number?: string }[]; gone?: true; state?: string }[] }[]
   }
   await expect(`${JSON.stringify(v, null, 1)}\n`).toMatchFileSnapshot('../../vectors/tree-v1.json')
@@ -163,11 +317,13 @@ it('keeps the format: the vectors other implementations read are the ones this o
     const path = r.path.map(s => ('text' in s ? s.text as string : Number((s as { number: string }).number)))
     expect(() => check(digestOf(bytes(r.root)), path, bytes(r.proof)), r.why).toThrow('STATE_TREE_WITNESS')
   }
-  for (const s of v.shown) expect(check(digestOf(bytes(s.root)), [], bytes(s.proof)), s.why).toMatchObject({ found: 'value', value: plainOf(bytes(s.value)) })
+  for (const s of v.shown) expect(check(digestOf(bytes(s.root)), s.path.map(() => 0), bytes(s.proof)), s.why).toMatchObject({ found: 'value', value: plainOf(bytes(s.value)) })
   for (const r of v.refusedEdits) {
     const edits = r.edits.map((e): Edit => ({ path: e.path.map(s => s.text ?? BigInt(s.number!)), ...(e.gone ? { gone: true } : { value: decodeCanonicalCbor(bytes(e.state!), DEFAULT_DECODE_LIMITS) }) }))
     expect(() => new StateView(treeOf(decodeCanonicalCbor(bytes(r.state), DEFAULT_DECODE_LIMITS))).with(edits), r.why).toThrow(/STATE_TREE_(EDIT|GAP|INDEX)/u)
   }
+  for (const d of v.deepStates) expect(d.digest).toBe(hex(modelDigest(decodeDeep(d.state))))
   const sample = { a: [1, { b: 'x'.repeat(5000) }] }
-  expect(hex(treeOf(sample, salts).digest)).toBe(hex(modelDigest(sample, modelSalts(stateKey))))
+  expect(hex(treeOf(sample, root).digest)).toBe(hex(modelDigest(sample, modelKey(stateKey))))
+  expect(v.wrongKey.wrong.after).not.toBe(v.wrongKey.right.after)
 })

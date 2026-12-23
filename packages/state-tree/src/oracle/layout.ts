@@ -1,5 +1,5 @@
 /**
- * What a node of the state tree is, in bytes (docs/STATE_TREE.md §1). Every use of the hash has a key of its own, so a
+ * What a node of the state tree is, in bytes (docs/STATE_TREE.md §8). Every use of the hash has a key of its own, so a
  * node of one use never passes for one of another. Other implementations build the same roots: `vectors/tree-v1.json`.
  */
 import { blake3 } from '@noble/hashes/blake3'
@@ -21,18 +21,22 @@ export const USES = {
   /** place ‖ digest of the value */
   mapLeaf: use('map-leaf'),
   listInner: use('list-inner'),
-  /** What closes a map, a list, or a text or bytes cut in pieces: root ‖ kind ‖ count ‖ salt ‖ zeros */
+  /** What closes a map, a list, or a text or bytes cut in pieces: root ‖ kind ‖ count ‖ zeros */
   top: use('top'),
-  /** A plain value's canonical bytes, in a public and in a private domain (there after 16 bytes of salt). */
+  /** A plain value's canonical bytes. */
   value: use('value'),
-  saltedValue: use('salted-value'),
   /** One piece of a long text or byte string. */
   piece: use('piece'),
-  saltedPiece: use('salted-piece'),
   /** Exactly 64 bytes laid out by someone's own rules, such as a ledger's account. */
   record: use('record'),
-  /** The secrets salts come from. */
+  /** The two keys of a place in a private state. */
+  inside: use('inside'),
   secret: use('secret'),
+  /** secret ‖ digest, and then salt ‖ digest: what stands at a place of a private state */
+  salt: use('salt'),
+  blind: use('blind'),
+  /** All keys that one edit needs. */
+  editKeys: use('edit-keys'),
   /** An unnamed member's secret as it stands in the members' list, and what they show for a purpose. */
   commitment: use('commitment'),
   tag: use('tag'),
@@ -62,29 +66,23 @@ export function listDepth(count: number): number {
 }
 
 export const PIECE_BYTES = 4096
-export const SALT_BYTES = 16
-const NO_SALT = new Uint8Array(SALT_BYTES)
+/** Every value lies at most so many steps below the root. */
+export const MAX_DEPTH = 256
 
 const topBytes = new Uint8Array(32)
 const topView = new DataView(topBytes.buffer)
 const topWords = new Int32Array(topBytes.buffer)
 
-/** `keyed_hash(K_top, root ‖ kind (1) | count (8, little-endian) | salt (16) | zeros (7))`. */
-export function topDigest(root: Digest, kind: Kind, count: number, salt: Uint8Array = NO_SALT): Digest {
+/** `keyed_hash(K_top, root ‖ kind (1) | count (8, little-endian) | zeros (23))`. */
+export function topDigest(root: Digest, kind: Kind, count: number): Digest {
   topBytes[0] = kind
   topView.setUint32(1, count >>> 0, true)
   topView.setUint32(5, Math.floor(count / 2 ** 32), true)
-  topBytes.set(salt, 9)
   return hashPair(USES.top, root, topWords)
 }
 
-export function valueDigest(bytes: Uint8Array, salt?: Uint8Array): Digest {
-  return salt === undefined ? hashBytes(USES.value, bytes) : hashBytes(USES.saltedValue, bytes, salt)
-}
-
-export function pieceDigest(bytes: Uint8Array, salt?: Uint8Array): Digest {
-  return salt === undefined ? hashBytes(USES.piece, bytes) : hashBytes(USES.saltedPiece, bytes, salt)
-}
+export const valueDigest = (bytes: Uint8Array): Digest => hashBytes(USES.value, bytes)
+export const pieceDigest = (bytes: Uint8Array): Digest => hashBytes(USES.piece, bytes)
 
 export function recordDigest(bytes: Uint8Array): Digest {
   if (bytes.length !== 64) throw new Error('STATE_TREE_RECORD: a record has 64 bytes')
@@ -143,32 +141,32 @@ export function comparePlaces(a: Digest, b: Digest): number {
   return 0
 }
 
-/**
- * Where the salts below one map, list or value come from. A member's own is made from its container's, so handing
- * over that of a container opens all of it and nothing beside it.
- */
-export interface Salted {
-  /** Shown with the value or with every path through the container. */
-  readonly salt: Uint8Array
-  /** Shown only with a whole container. */
-  readonly secret: Uint8Array
+/** The keys of one place in a private state (§8.6). `inside` may be unknown to someone who was given keys. */
+export interface PlaceKey {
+  /** Makes the salt of what stands there. */
+  readonly secret: Digest
+  /** Gives both keys of each place in the map or list that stands there. */
+  readonly inside?: Digest
 }
 
-const split = (digest: Digest): Salted => {
-  const bytes = new Uint8Array(digest.buffer)
-  return { salt: bytes.subarray(0, SALT_BYTES), secret: bytes.subarray(SALT_BYTES) }
-}
-
-/** The salts of a whole state, from the 32-byte key its readers hold. */
-export function rootSalted(stateKey: Uint8Array): Salted {
+/** The keys of a whole state, from the 32-byte key its readers hold. */
+export function rootKey(stateKey: Uint8Array): Required<PlaceKey> {
   if (stateKey.length !== 32) throw new Error('STATE_TREE_SECRET: a state key has 32 bytes')
-  return split(hashBytes(USES.secret, stateKey))
+  return { secret: hashBytes(USES.secret, stateKey), inside: hashBytes(USES.inside, stateKey) }
 }
 
-/** The salts of the member at `place`, or of item `index`, of a container. */
-export function memberSalted(container: Salted, member: Digest | number): Salted {
-  if (typeof member !== 'number') return split(hashBytes(USES.secret, new Uint8Array(member.buffer, member.byteOffset, 32), container.secret))
-  const index = new Uint8Array(8)
-  new DataView(index.buffer).setBigUint64(0, BigInt(member), true)
-  return split(hashBytes(USES.secret, index, container.secret))
+/** The keys of the member at `place`, or of item `index`, of a map or list whose place has this `inside`. */
+export function keyWithin(inside: Digest, member: Digest | number | bigint): Required<PlaceKey> {
+  const at = typeof member === 'object' ? member : itemWords(member)
+  return { secret: hashPair(USES.secret, inside, at), inside: hashPair(USES.inside, inside, at) }
 }
+
+/** An item's number as 32 bytes, the lowest first. */
+function itemWords(index: number | bigint): Digest {
+  const bytes = new Uint8Array(32)
+  new DataView(bytes.buffer).setBigUint64(0, BigInt(index), true)
+  return digestOf(bytes)
+}
+
+export const saltOf = (secret: Digest, digest: Digest): Digest => hashPair(USES.salt, secret, digest)
+export const blindDigest = (salt: Digest, digest: Digest): Digest => hashPair(USES.blind, salt, digest)

@@ -1,11 +1,12 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
 import { type Digest, digestBytes, digestOf } from './blake3.js'
-import { comparePlaces, keyBytes, placeOf, rootSalted, turn } from './layout.js'
+import { comparePlaces, keyBytes, placeOf, rootKey, turn } from './layout.js'
 import { EMPTY_LIST, type List, type ListChange, listGet, listRoot, listWith } from './list.js'
 import { type Hashed, type MapChange, mapGet, type MapNode, mapRoot, mapWith } from './map.js'
-import { anyValue, modelDigest, modelList, modelMap, modelSalts } from './model.test-support.js'
+import { anyValue, modelDigest, modelList, modelKey, modelMap } from './model.test-support.js'
 import { plainBytes, plainOf, treeOf } from './tree.js'
+import { type CborValue, encodeCanonicalCbor } from '@chronolog/canonical'
 import { encodeValue } from '../value.js'
 
 const hex = (d: Digest | Uint8Array): string => Buffer.from(d instanceof Int32Array ? digestBytes(d) : d).toString('hex')
@@ -98,10 +99,10 @@ describe('a list', () => {
 })
 
 describe('the tree of a value', () => {
-  it('is the one the plain model builds, with and without salts', () => {
+  it('is the one the plain model builds, public and private', () => {
     fc.assert(fc.property(anyValue, value => {
       expect(hex(treeOf(value).digest)).toBe(hex(modelDigest(value)))
-      expect(hex(treeOf(value, rootSalted(stateKey)).digest)).toBe(hex(modelDigest(value, modelSalts(stateKey))))
+      expect(hex(treeOf(value, rootKey(stateKey)).digest)).toBe(hex(modelDigest(value, modelKey(stateKey))))
     }), { numRuns: 400 })
   })
 
@@ -130,5 +131,19 @@ describe('the tree of a value', () => {
     expect(() => treeOf('\ud800')).toThrow('STATE_TREE_KEY')
     expect(() => treeOf(Number.POSITIVE_INFINITY)).toThrow('STATE_TREE_VALUE')
     expect(() => treeOf(() => 1)).toThrow('STATE_TREE_VALUE')
+    for (const none of [new Date(1), new Set([1]), new (class Point { x = 1 })(), /a/u, new Error('no')]) expect(() => treeOf({ v: none })).toThrow('STATE_TREE_VALUE')
+    expect(() => treeOf(2n ** 8192n)).toThrow('STATE_TREE_VALUE')
+    expect(plainOf(plainBytes(2n ** 8192n - 1n))).toBe(2n ** 8192n - 1n)
+  })
+
+  it('goes 256 steps deep and no deeper, as the kernel\'s encoder does', () => {
+    const nested = (depth: number, inner: unknown): unknown => { let v = inner; for (let i = 0; i < depth; i++) v = [v]; return v }
+    for (const [depth, inner, ok] of [[256, 'a', true], [256, [], true], [256, 'x'.repeat(5000), true], [257, 'a', false], [256, ['a'], false], [256, new Map([['a', 'b']]), false]] as const) {
+      const value = nested(depth, inner)
+      for (const run of [() => treeOf(value), () => encodeCanonicalCbor(value as CborValue)]) {
+        if (ok) expect(run).not.toThrow()
+        else expect(run).toThrow()
+      }
+    }
   })
 })

@@ -4,39 +4,16 @@
  * they make the expected root; from then on each read and change works as on the whole tree. What was not handed over is
  * an answer (`missing`), not an error, so a contract or a judge can deal with it.
  *
- * The proof of one path is the witness that opens one path. Its form is a byte (1 with salts, 0 without), then the tree from
- * the top, every part before what is inside it. Numbers are little-endian:
- *
- *     0 stub    digest                            a part that is not opened
- *     1 value   [salt] length (4) bytes           2 record  64 bytes
- *     3 map     count (8) [salt] part of a map    4 list    count (8) [salt] part of a list, unless empty
- *     5 text    count (8) [salt] root             6 bytes   the same
- *
- *     part of a map:   0 stub | 7 empty | 8 leaf: place, what it holds | 9 inner: left part, right part
- *     part of a list:  0 stub | 9 inner: left part, right part unless it lies past the end | at the bottom what the item is
+ * The bytes are those of docs/STATE_TREE.md §8.7, and the numbers in comments below are its rules for a reader. It is written from that text, not from the
+ * Rust, so that the two can disagree.
  */
-import { equalBytes } from '@chronolog/canonical'
-import { type Digest, digestBytes, sameDigest } from './blake3.js'
-import { isEmpty, KIND, listDepth, memberSalted, type Path, PIECE_BYTES, SALT_BYTES, type Salted, topDigest, turn, valueDigest } from './layout.js'
+import { type Digest, digestBytes, digestOf, sameDigest } from './blake3.js'
+import { isEmpty, KIND, listDepth, MAX_DEPTH, type Path, PIECE_BYTES, type PlaceKey, topDigest, turn, valueDigest } from './layout.js'
 import { joinList, type ListInner, type ListNode } from './list.js'
-import { joinMap, mapLeafDigest, type MapNode, Missing, type Seen, type Stub } from './map.js'
-import { closeList, closeMap, type Edit, nodeAt, type Plain, plainOf, recordNode, topOf, treeEdited, type TreeNode, treeOf } from './tree.js'
+import { joinMap, Look, mapLeafDigest, type MapNode, Missing, type Seen, type Stub } from './map.js'
+import { blindNode, closeList, closeMap, type Content, covered, type Edit, type Keys, nodeAt, type Plain, plainOf, recordNode, topOf, treeEdited, type TreeNode, treeOf } from './tree.js'
 
-const STUB = 0
-const VALUE = 1
-const RECORD = 2
-const MAP = 3
-const LIST = 4
-const TEXT = 5
-const BYTES = 6
-const NOTHING = 7
-const LEAF = 8
-const INNER = 9
-
-/** The most containers inside each other, as in any value. A map can be 256 levels deep in each, so there is no smaller limit on the whole. */
-const MAX_CONTAINERS = 64
-
-/** What a state has at a path. */
+/** What a state has at a path. The digest is that of the place, so in a private state its blind. */
 export type Answer =
   | { readonly found: false }
   | { readonly found: 'value'; readonly digest: Digest; readonly value: Plain }
@@ -46,9 +23,6 @@ export type Answer =
 export interface NotShown { readonly found: 'missing'; readonly digest: Digest }
 
 export interface WitnessLimits { readonly maxBytes: number; readonly maxNodes: number }
-
-/** What a proof of one path may take. */
-const PATH_LIMITS: WitnessLimits = { maxBytes: 1 << 20, maxNodes: 1 << 16 }
 
 /** Why a witness is refused. */
 export class WitnessError extends Error {
@@ -68,10 +42,10 @@ const orMissing = <T>(run: () => T): T | NotShown => {
 
 /** A state to read and change, whole or in part. It never changes itself. */
 export class StateView {
-  readonly #salted: Salted | undefined
+  readonly #keys: Keys | undefined
   readonly #seen: Seen
-  constructor(readonly tree: TreeNode, salted?: Salted, seen?: Seen) {
-    this.#salted = salted
+  constructor(readonly tree: TreeNode, keys?: Keys, seen?: Seen) {
+    this.#keys = keys
     this.#seen = seen
   }
 
@@ -79,264 +53,230 @@ export class StateView {
 
   get(path: Path): Answer | NotShown {
     return orMissing((): Answer => {
-      const node = nodeAt(this.tree, path, this.#seen)
-      if (node === undefined) return { found: false }
-      const { digest } = node
-      if (node.type === 'value') return { found: 'value', digest, value: plainOf(node.bytes)! }
-      if (node.type === 'record') return { found: 'record', digest, bytes: node.bytes }
-      return { found: node.type, digest, count: topOf(node).count }
+      const at = nodeAt(this.tree, path, this.#seen)
+      if (at === undefined) return { found: false }
+      const { content, digest } = at
+      if (content.type === 'value') return { found: 'value', digest, value: plainOf(content.bytes)! }
+      if (content.type === 'record') return { found: 'record', digest, bytes: content.bytes }
+      return { found: content.type, digest, count: topOf(content).count }
     })
   }
 
   /** The state after `edits`, all at once. */
   with(edits: readonly Edit[]): StateView | NotShown {
-    return orMissing(() => new StateView(treeEdited(this.tree, edits, this.#salted, this.#seen), this.#salted, this.#seen))
+    return orMissing(() => new StateView(treeEdited(this.tree, edits, this.#keys, this.#seen), this.#keys, this.#seen))
   }
+
+  /** Whether `edits` with the keys of this view can fail for these keys. */
+  covered(edits: readonly Edit[]): boolean | NotShown { return orMissing(() => covered(this.tree, edits, this.#keys, this.#seen)) }
 }
 
 /**
  * The state with this root, as far as `bytes` show it. Throws a `WitnessError` unless they lead to `root` within `limits`.
- * `salted` is needed only to change a private state.
+ * `keys` are needed only to change a private state.
  */
-export function openWitness(root: Digest, bytes: Uint8Array, limits: WitnessLimits, salted?: Salted): StateView {
+export function openWitness(root: Digest, bytes: Uint8Array, limits: WitnessLimits, keys?: Keys): StateView {
   need(bytes.length <= limits.maxBytes, 'it has too many bytes')
   const tree = new Reader(bytes, limits.maxNodes).tree()
   need(sameDigest(tree.digest, root), 'it does not lead to this root')
-  return new StateView(tree, salted)
+  return new StateView(tree, keys)
 }
 
-/** A witness for everything `run` does with the state of `tree`. */
-export function recordWitness(tree: TreeNode, run: (state: StateView) => void, salted?: Salted): Uint8Array {
-  const seen = new Set<object>()
-  run(new StateView(tree, salted, seen))
-  const w = new Writer(seen, salted !== undefined)
-  w.node(tree, salted)
-  return w.done()
+/** A witness for everything `run` does with the state of `tree`. In a private state it shows neighbours only with leave. */
+export function recordWitness(tree: TreeNode, run: (state: StateView) => void, keys?: Keys, neighbours = false): Uint8Array {
+  const seen = new Look()
+  run(new StateView(tree, keys, seen))
+  if (seen.neighbours && !neighbours) throw new Error('STATE_TREE_NEIGHBOUR: it would show entries that nobody asked for')
+  return Uint8Array.from([tree.type === 'blind' ? 1 : 0, ...placeBytes(tree, seen)])
 }
 
 /** The proof of what `tree` has at `path`. */
-export const prove = (tree: TreeNode, path: Path, salted?: Salted): Uint8Array => recordWitness(tree, state => state.get(path), salted)
+export const prove = (tree: TreeNode, path: Path, neighbours = false): Uint8Array => recordWitness(tree, state => state.get(path), undefined, neighbours)
+
+/** What a reader allows who knows only the path: every step a key of a map (§8.7, limits). */
+export const pathLimits = (path: Path): WitnessLimits =>
+  ({ maxBytes: 1 + path.length * (41 + 256 * 34 + 66) + 97 + 4099, maxNodes: 516 * path.length + 2 })
 
 /** What the state with this root has at `path`, which must come from whoever asks, not from whoever answers. */
 export function check(root: Digest, path: Path, proof: Uint8Array): Answer {
-  const answer = openWitness(root, proof, PATH_LIMITS).get(path)
+  const answer = openWitness(root, proof, pathLimits(path)).get(path)
   need(answer.found !== 'missing', 'it does not show this path')
   return answer
 }
 
 /**
  * Whether the state with this root has exactly `value` at `path`, with nothing missing and nothing added. For a private
- * state `salted` is that of the place (`saltedAt`), which opens all of it and nothing beside it.
+ * state `key` is that of the place (`keyAt`), which opens all of it and nothing beside it.
  */
-export function checkWhole(root: Digest, path: Path, proof: Uint8Array, value: unknown, salted?: Salted): boolean {
+export function checkWhole(root: Digest, path: Path, proof: Uint8Array, value: unknown, key?: PlaceKey): boolean {
   const answer = check(root, path, proof)
-  if (answer.found === false) return false
-  if (answer.found === 'record') return value instanceof Uint8Array && value.length === 64 && equalBytes(value, answer.bytes)
-  return sameDigest(treeOf(value, salted).digest, answer.digest)
+  return answer.found !== false && sameDigest(treeOf(value, key).digest, answer.digest)
 }
 
 // ---------------------------------------------------------------------------------------------
 // The bytes
 
-class Writer {
-  #bytes = new Uint8Array(1024)
-  #size = 0
-  constructor(readonly seen: Set<object>, readonly salted: boolean) { this.#byte(salted ? 1 : 0) }
+const CLOSED = 0
+const VALUE = 1
+const RECORD = 2
+const MAP = 3
+const LIST = 4
+const TEXT = 5
+const BYTES = 6
+const NOTHING = 7
+const ENTRY = 8
+const INNER = 9
 
-  done(): Uint8Array { return this.#bytes.slice(0, this.#size) }
+const number = (n: number, size: 4 | 8): Uint8Array => {
+  const b = new Uint8Array(8)
+  new DataView(b.buffer).setBigUint64(0, BigInt(n), true)
+  return b.subarray(0, size)
+}
+const closed = (part: { readonly digest: Digest }): number[] => [CLOSED, ...digestBytes(part.digest)]
 
-  node(node: TreeNode, salts: Salted | undefined): void {
-    if (node.type === 'stub' || !this.seen.has(node)) this.#stub(node)
-    else if (node.type === 'value') {
-      this.#byte(VALUE)
-      this.#salt(salts)
-      this.#number(node.bytes.length, 4)
-      this.#put(node.bytes)
-    } else if (node.type === 'record') {
-      this.#byte(RECORD)
-      this.#put(node.bytes)
-    } else {
-      this.#byte({ map: MAP, list: LIST, text: TEXT, bytes: BYTES }[node.type])
-      this.#number(topOf(node).count, 8)
-      this.#salt(salts)
-      if (node.type === 'map') this.#map(node.root, salts, false)
-      else if (node.type === 'list') { if (node.list.root !== null) this.#list(node.list.root, listDepth(node.list.count), 0, node.list.count, salts) } else this.#put(digestBytes(node.root))
-    }
-  }
-
-  /** `opened`: the part beside it is empty, so it has to show that it is no single entry. */
-  #map(part: MapNode<TreeNode> | null, salts: Salted | undefined, opened: boolean): void {
-    if (part === null) this.#byte(NOTHING)
-    else if (part.type === 'stub' || !(opened || this.seen.has(part))) this.#stub(part)
-    else if (part.type === 'leaf') {
-      this.#byte(LEAF)
-      this.#put(digestBytes(part.place))
-      this.node(part.value, salts && memberSalted(salts, part.place))
-    } else {
-      this.#byte(INNER)
-      this.#map(part.left, salts, part.right === null)
-      this.#map(part.right, salts, part.left === null)
-    }
-  }
-
-  #list(part: ListNode<TreeNode>, level: number, start: number, count: number, salts: Salted | undefined): void {
-    if (level === 0) return this.node(part as TreeNode, salts && memberSalted(salts, start))
-    if (part.type === 'stub' || !this.seen.has(part)) return this.#stub(part)
-    const inner = part as ListInner<TreeNode>
-    this.#byte(INNER)
-    this.#list(inner.left, level - 1, start, count, salts)
-    if (inner.right !== null) this.#list(inner.right, level - 1, start + 2 ** (level - 1), count, salts)
-  }
-
-  #stub(part: { readonly digest: Digest }): void { this.#byte(STUB); this.#put(digestBytes(part.digest)) }
-  #salt(salts: Salted | undefined): void { if (salts !== undefined) this.#put(salts.salt) }
-  #byte(n: number): void { this.#put(Uint8Array.of(n)) }
-  #number(n: number, size: 4 | 8): void {
-    const b = new Uint8Array(8)
-    new DataView(b.buffer).setBigUint64(0, BigInt(n), true)
-    this.#put(b.subarray(0, size))
-  }
-  #put(b: Uint8Array): void {
-    if (this.#size + b.length > this.#bytes.length) {
-      const more = new Uint8Array(Math.max(2 * this.#bytes.length, this.#size + b.length))
-      more.set(this.#bytes)
-      this.#bytes = more
-    }
-    this.#bytes.set(b, this.#size)
-    this.#size += b.length
+function placeBytes(place: TreeNode, seen: Look): number[] {
+  if (place.type === 'stub' || !seen.has(place)) return closed(place)
+  const salt = place.type === 'blind' ? digestBytes(place.salt) : []
+  const content = place.type === 'blind' ? place.content : place
+  switch (content.type) {
+    case 'value': return [VALUE, ...salt, ...number(content.bytes.length, 4), ...content.bytes]
+    case 'record': return [RECORD, ...salt, ...content.bytes]
+    case 'map': return [MAP, ...salt, ...number(content.count, 8), ...mapBytes(content.root, seen, false)]
+    case 'list': return [LIST, ...salt, ...number(content.list.count, 8), ...(content.list.root === null ? [] : listBytes(content.list.root, listDepth(content.list.count), seen))]
+    default: return [content.type === 'text' ? TEXT : BYTES, ...salt, ...number(content.count, 8), ...digestBytes(content.root)]
   }
 }
 
-class Reader {
-  readonly #view: DataView
-  readonly #salted: boolean
-  #at = 1
-  #nodes: number
-  #containers = 0
-  /** Entries seen in the part of a map being read, and whether a part of it is a stub (which has at least one). */
-  #entries = 0
-  #stubs = false
+/** `alone`: the part beside it is empty, so it has to show that it is no single entry. */
+function mapBytes(part: MapNode<TreeNode> | null, seen: Look, alone: boolean): number[] {
+  if (part === null) return [NOTHING]
+  if (part.type === 'stub' || !(seen.has(part) || alone)) return closed(part)
+  if (part.type === 'leaf') return [ENTRY, ...digestBytes(part.place), ...placeBytes(part.value, seen)]
+  return [INNER, ...mapBytes(part.left, seen, part.right === null), ...mapBytes(part.right, seen, part.left === null)]
+}
 
-  constructor(readonly input: Uint8Array, maxNodes: number) {
-    need(input.length > 0 && input[0]! <= 1, 'unknown form')
-    this.#view = new DataView(input.buffer, input.byteOffset, input.length)
-    this.#salted = input[0] === 1
-    this.#nodes = maxNodes
+function listBytes(part: ListNode<TreeNode>, level: number, seen: Look): number[] {
+  if (level === 0) return placeBytes(part as TreeNode, seen)
+  if (part.type === 'stub' || !seen.has(part)) return closed(part)
+  const { left, right } = part as ListInner<TreeNode>
+  return [INNER, ...listBytes(left, level - 1, seen), ...(right === null ? [] : listBytes(right, level - 1, seen))]
+}
+
+/** What a map's reader has met in it so far. */
+interface Met { shown: number; closed: number }
+
+class Reader {
+  readonly #private: boolean
+  #at = 1
+  #nodes = 0
+
+  constructor(readonly input: Uint8Array, readonly maxNodes: number) {
+    // 1
+    need(input[0] === 0 || input[0] === 1, 'its first byte is no form')
+    this.#private = input[0] === 1
   }
 
   tree(): TreeNode {
-    const tree = this.#node(this.#tag())
+    const tree = this.#place(this.#begin(), 0)
     need(this.#at === this.input.length, 'something follows its end')
     return tree
   }
 
-  #node(tag: number): TreeNode {
-    if (tag !== MAP && tag !== LIST && tag !== TEXT && tag !== BYTES) return this.#plain(tag)
-    need((this.#containers += 1) <= MAX_CONTAINERS, 'it is nested too deep')
-    const container = this.#container(tag)
-    this.#containers -= 1
-    return container
+  /** The place that begins with `tag`, `depth` steps below the root. */
+  #place(tag: number, depth: number): TreeNode {
+    if (tag === CLOSED) return this.#closed()
+    // 9
+    need(depth <= MAX_DEPTH, 'a place is too deep')
+    need(tag <= BYTES, 'no place begins like this')
+    const salt = this.#private ? this.#digest() : undefined
+    const content = this.#content(tag, depth)
+    return salt === undefined ? content : blindNode(content, salt)
   }
 
-  #plain(tag: number): TreeNode {
-    if (tag === STUB) return this.#stub()
+  #content(tag: number, depth: number): Content {
     if (tag === VALUE) {
-      const salt = this.#salt()
-      const bytes = this.#bytes(this.#number(4))
-      need(plainOf(bytes) !== undefined, 'a value is not written as a plain value is')
-      return { type: 'value', digest: valueDigest(bytes, salt), bytes, ...(salt && { salt }) }
+      const bytes = this.#take(Number(this.#number(4)))
+      // 4
+      need(plainOf(bytes) !== undefined, 'a plain value is not in its one spelling')
+      return { type: 'value', digest: valueDigest(bytes), bytes }
     }
-    need(tag === RECORD, 'unknown part')
-    return recordNode(this.#bytes(64))
+    if (tag === RECORD) return recordNode(this.#take(64))
+    const wide = this.#number(8)
+    // 5
+    need(wide <= BigInt(Number.MAX_SAFE_INTEGER), 'a count is too large')
+    const count = Number(wide)
+    if (tag === TEXT || tag === BYTES) {
+      need(count > PIECE_BYTES, 'a short text or byte string is cut in pieces')
+      const type = tag === TEXT ? 'text' : 'bytes'
+      const root = this.#digest()
+      return { type, digest: topDigest(root, KIND[type], count), count, root }
+    }
+    // 9
+    need(depth < MAX_DEPTH || count === 0, 'a map or list is too deep to have something in it')
+    if (tag === LIST) return closeList({ count, root: count === 0 ? null : this.#listPart(listDepth(count), 0, count, depth) })
+    const met: Met = { shown: 0, closed: 0 }
+    const root = this.#mapPart([], met, depth)
+    // 8
+    need(met.closed === 0 ? count === met.shown : count >= met.shown + met.closed, 'the count of a map is wrong')
+    return closeMap(root, count)
   }
 
-  #container(tag: number): TreeNode {
-    const count = this.#number(8)
-    const salt = this.#salt()
-    if (tag === MAP) {
-      const [entries, stubs] = [this.#entries, this.#stubs]
-      this.#entries = 0
-      this.#stubs = false
-      const root = this.#map([])
-      need(this.#stubs ? count >= this.#entries : count === this.#entries, 'a count is wrong')
-      this.#entries = entries
-      this.#stubs = stubs
-      return closeMap(root, count, salt)
+  /** The part of a map to which `turns` lead. */
+  #mapPart(turns: readonly (0 | 1)[], met: Met, depth: number): MapNode<TreeNode> | null {
+    const tag = this.#begin()
+    if (tag === CLOSED) {
+      met.closed += 1
+      return this.#closed()
     }
-    if (tag === LIST) return closeList({ count, root: count === 0 ? null : this.#list(listDepth(count), 0, count) }, salt)
-    need(count > PIECE_BYTES, 'a short text or byte string is cut in pieces')
-    const root = this.#digest()
-    const type = tag === TEXT ? 'text' : 'bytes'
-    return { type, digest: topDigest(root, KIND[type], count, salt), count, root, ...(salt && { salt }) }
-  }
-
-  /** The part of a map that `turns` lead to. */
-  #map(turns: number[]): MapNode<TreeNode> | null {
-    const tag = this.#tag()
     if (tag === NOTHING) return null
-    if (tag === INNER) {
-      need(turns.length < 256, 'a map is too deep')
-      turns.push(0)
-      const left = this.#map(turns)
-      turns[turns.length - 1] = 1
-      const right = this.#map(turns)
-      turns.pop()
-      // Beside an empty part there must be more than one entry, and that has to be shown
-      if (left === null || right === null) need((left ?? right)?.type === 'inner', 'an entry that is alone in its part is not written as one')
-      return joinMap(left, right)
+    if (tag === ENTRY) {
+      met.shown += 1
+      const place = this.#digest()
+      // 6
+      need(turns.every((t, at) => t === turn(place, at)), 'an entry is not where its key belongs')
+      const value = this.#place(this.#begin(), depth + 1)
+      return { type: 'leaf', digest: mapLeafDigest(place, value.digest), place, value }
     }
-    this.#entries += 1
-    if (tag === STUB) {
-      this.#stubs = true
-      return this.#stub()
-    }
-    need(tag === LEAF, 'unknown part')
-    const place = this.#digest()
-    need(turns.every((t, depth) => t === turn(place, depth)), 'an entry stands where its key does not belong')
-    const value = this.#node(this.#tag())
-    return { type: 'leaf', digest: mapLeafDigest(place, value.digest), place, value }
+    need(tag === INNER, 'no part of a map begins like this')
+    need(turns.length < 256, 'a map has more turns than a place has bits')
+    const left = this.#mapPart([...turns, 0], met, depth)
+    const right = this.#mapPart([...turns, 1], met, depth)
+    // 7
+    need(left !== null || right?.type === 'inner', 'a part with one entry or none is not written as that')
+    need(right !== null || left?.type === 'inner', 'a part with one entry or none is not written as that')
+    return joinMap(left, right)
   }
 
-  #list(level: number, start: number, count: number): ListNode<TreeNode> {
-    const tag = this.#tag()
-    if (level === 0) return this.#node(tag)
-    if (tag === STUB) return this.#stub()
-    need(tag === INNER, 'unknown part')
-    const half = start + 2 ** (level - 1)
-    const left = this.#list(level - 1, start, count)
-    return joinList(left, half < count ? this.#list(level - 1, half, count) : null, level)
+  /** The part of a list with the items from `start`, `level` levels above them. */
+  #listPart(level: number, start: number, count: number, depth: number): ListNode<TreeNode> {
+    const tag = this.#begin()
+    if (level === 0) return this.#place(tag, depth + 1)
+    if (tag === CLOSED) return this.#closed()
+    need(tag === INNER, 'no part of a list begins like this')
+    const middle = start + 2 ** (level - 1)
+    const left = this.#listPart(level - 1, start, count, depth)
+    return joinList(left, middle >= count ? null : this.#listPart(level - 1, middle, count, depth), level)
   }
 
-  #tag(): number {
-    need((this.#nodes -= 1) >= 0, 'it has too many nodes')
-    this.#need(1)
-    return this.input[this.#at++]!
-  }
-
-  #stub(): Stub {
+  #closed(): Stub {
     const digest = this.#digest()
-    need(!isEmpty(digest), 'an empty part is written out')
+    // 3
+    need(!isEmpty(digest), 'an empty part is written as a closed one')
     return { type: 'stub', digest }
   }
 
-  #need(size: number): void { need(this.#at + size <= this.input.length, 'it ends too early') }
-  #bytes(size: number): Uint8Array {
-    this.#need(size)
-    return this.input.slice(this.#at, this.#at += size)
+  /** The byte with which a place or a part begins. */
+  #begin(): number {
+    this.#nodes += 1
+    // 2
+    need(this.#nodes <= this.maxNodes, 'it has too many nodes')
+    return this.#take(1)[0]!
   }
-  #digest(): Digest {
-    this.#need(32)
-    const d = new Int32Array(8)
-    for (let i = 0; i < 8; i++) d[i] = this.#view.getInt32(this.#at + 4 * i, true)
-    this.#at += 32
-    return d
-  }
-  #salt(): Uint8Array | undefined { return this.#salted ? this.#bytes(SALT_BYTES) : undefined }
-  #number(size: 4 | 8): number {
-    this.#need(size)
-    const n = size === 4 ? this.#view.getUint32(this.#at, true) : Number(this.#view.getBigUint64(this.#at, true))
-    need(n <= Number.MAX_SAFE_INTEGER, 'a number is too large')
+  #take(size: number): Uint8Array {
+    need(this.#at + size <= this.input.length, 'it ends too early')
     this.#at += size
-    return n
+    return this.input.slice(this.#at - size, this.#at)
   }
+  #digest(): Digest { return digestOf(this.#take(32)) }
+  #number(size: 4 | 8): bigint { return this.#take(size).reduceRight((n, b) => n << 8n | BigInt(b), 0n) }
 }
