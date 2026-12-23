@@ -151,6 +151,24 @@ describe('chronolog/proc-tree checkpoint history and staged writes', () => {
     expect(await bounded.run('spawn', { pid: 'mover' })).toMatchObject({ ok: true })
   })
 
+  it('stages a tree at the root of the drive only where all of the drive is allowed', async context => {
+    const tree = { command: 'writeTree', arguments: { path: '/', tree: ROOT(1) } }
+    for (const [vfsAllow, ok] of [[undefined, true], [['/mnt'], true], [['/mnt/bot', '/mnt'], true], [['/mnt/bot'], false], [[], false]] as const) {
+      const h = await harness(context, vfsAllow === undefined ? {} : { vfsAllow: [...vfsAllow] })
+      h.commands([tree])
+      expect(await h.run('spawn', { pid: 'p' }), JSON.stringify(vfsAllow)).toMatchObject(ok ? { ok } : { code: 'proc:path_denied' })
+    }
+    const h = await harness(context, { vfsAllow: ['/mnt'] })
+    h.commands([tree])
+    expect(await h.run('spawn', { pid: 'narrowed', capabilities: { vfsAllow: ['/mnt/bot'] } })).toMatchObject({ code: 'proc:path_denied' })
+    // Nothing else goes to the root itself
+    for (const command of [{ command: 'writeFile', arguments: { path: '/' } }, { command: 'mkdir', arguments: { path: '/' } }, { command: 'delete', arguments: { path: '/' } },
+      { command: 'move', arguments: { from: '/', to: '/a' } }, { command: 'move', arguments: { from: '/a', to: '/' } }]) {
+      h.commands([command])
+      expect(await h.run('spawn', { pid: 'p' }), JSON.stringify(command)).toMatchObject({ code: 'proc:path_denied' })
+    }
+  })
+
   it('records bounded ANSI stdout per step, restores it on historical fork, and accepts bounded initialStdout on spawn', async context => {
     const longScreen = 'A'.repeat(10000) + '\x1b[2JSTEP2_TAIL'
     const h = await harness(context)
