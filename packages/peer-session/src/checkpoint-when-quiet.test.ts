@@ -115,7 +115,7 @@ const NOTES = `export default {
   query(state, input) { if (input.bad) throw new Error('BAD'); return Object.keys(state.notes).filter(key => input.of.includes(key)).map(key => state.notes[key].slice(0, 12)) },
 }`
 
-it.each([['names what a page asks', [{ topic: 'other', input: { of: ['n7'] } }], true], ['names nothing that helps', [{ topic: 'none', input: null }, { topic: 'other', input: { bad: true } }], false]] as const)('a list that %s', async (_, firstQueries, helps) => {
+it.each([['names what a page asks', [{ topic: 'other', input: { of: ['n7'] } }], true], ['names nothing that helps', [{ topic: 'none', input: null }, { topic: 'wanted', input: { bad: true } }], false]] as const)('a list that %s', async (_, firstQueries, helps) => {
   // Together far more than goes along with a checkpoint. By itself it takes others along than `other`
   const topics = ['wanted', 'small', 'found', 'rare', 'big', 'other', 'asked']
   const { clock, host, owner, genesis, settle } = await page(Object.fromEntries(topics.map(topic => [topic, NOTES])))

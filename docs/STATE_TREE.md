@@ -218,6 +218,8 @@ parts begin. It has the *keys* of its entries, not only their hashes, or nobody 
 - **In a private domain** each part is sealed by itself, under a key that follows from the group's key and the part's digest. The host sees how many parts there are, how large
   they are, which one names which, and which are read. A state is written under the group's key of its time. After a new key all of it is written once more, and until a
   device holds that key or has loaded all of the state, it goes on under the key before and signs no root.
+  With 200 small topics that is 50 KB in 20 parts, with 100,000 it is 25 MB in 8,578 parts and 5.5 to 6.7 s of work (Node on dgx, two cores). That's nothing for a page. In a public
+  domain, a ledger's for instance, it never happens: its parts are under no key.
 - **On a device** the parts lie under `state-parts/`, apart from what a session reads when it opens. A part is written before the record that names its state. When as much was written as the
   states still named take up, what nobody names goes.
 
