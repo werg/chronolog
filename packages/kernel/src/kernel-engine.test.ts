@@ -143,7 +143,7 @@ describe('@chronolog/kernel fold upgrades, fuel hooks, forks, Negentropy', () =>
   })
 
   it('refuses a program whose hash is none, before anything names it', () => {
-    const engine = new DomainFoldEngine({ domain: 'app', topics: ['notes'], logId: LOG_ID })
+    const engine = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['notes'], logId: LOG_ID })
     for (const hash of ['notes/v1', 'n'.repeat(64), 'A'.repeat(64), 'a'.repeat(63)]) expect(() => { engine.registerProgram({ hash, reduce: state => ({ state }) }) }, hash).toThrow('PROGRAM_HASH_INVALID')
   })
 
