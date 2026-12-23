@@ -6924,9 +6924,15 @@ export class LogSession {
     return this.#settlingSince.size > 0
   }
 
-  /** When (`now`) the next sync ends the longest of those waits, decided or not. Null: none waits. */
+  /** When (`now`) the next of those waits ends, decided or not. Null: none has its end ahead. */
   get ownWritesDueAt(): number | null {
-    return this.#settlingSince.size === 0 ? null : Math.min(...this.#settlingSince.values()) + OWN_WRITES_WAIT_MS
+    const now = this.#now(), ahead = [...this.#settlingSince.values()].map(since => since + OWN_WRITES_WAIT_MS).filter(due => due > now)
+    return ahead.length === 0 ? null : Math.min(...ahead)
+  }
+
+  /** Only `domains` still have a checkpoint to take: no other one waits (none is offered for it any more, or it could not be read). */
+  settlingOnly(domains: ReadonlySet<string>): void {
+    for (const domain of this.#settlingSince.keys()) if (!domains.has(domain)) this.#settlingSince.delete(domain)
   }
 
   #leaveOutbox(factId: string): void {

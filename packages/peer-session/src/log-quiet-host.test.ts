@@ -143,6 +143,37 @@ describe('what ends the waiting', () => {
     } finally { await page.close() }
   }, 60_000)
 
+  it('a wait for finality ends with LOG_GONE once the log is gone, and goes on when it is served', async () => {
+    const page = await openPage('serves')
+    try {
+      const write = await page.app.submit({ updates: [{ topic: 'feed', command: 'add', input: 1 }] })
+      const ends: string[] = []
+      const watch = (name: string, wait: Promise<unknown>) => { wait.then(() => ends.push(name), (error: Error) => ends.push(`${name}: ${error.message}`)) }
+      watch('write', write.finalized())
+      watch('domain', page.app.whenFinal())
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      expect(ends).toEqual([])
+      page.set('gone')
+      await vi.advanceTimersByTimeAsync(2 * 60_000)
+      expect(ends.sort()).toEqual([expect.stringMatching(/^domain: LOG_GONE: this page was deleted$/u), expect.stringMatching(/^write: .*LOG_GONE: this page was deleted/u)])
+      // One that begins now ends at once; what the fold says needs no service
+      ends.length = 0
+      watch('write', write.finalized())
+      watch('domain', page.app.whenFinal())
+      expect((await write.materialized()).outcome).toBe('accepted')
+      await vi.advanceTimersByTimeAsync(0)
+      expect(ends).toHaveLength(2)
+      page.set('serves')
+      const syncing = page.app.sync()
+      await vi.advanceTimersByTimeAsync(100)
+      await syncing
+      ends.length = 0
+      watch('domain', page.app.whenFinal())
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      expect(ends).toEqual([])
+    } finally { await page.close() }
+  }, 60_000)
+
   it('a hidden tab whose stream does not open tries one again at once when it is shown', async () => {
     const page = await openPage('serves', 'hidden')
     try {

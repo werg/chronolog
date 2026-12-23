@@ -2483,7 +2483,8 @@ export class LogApplicationSession {
 
   /**
    * Resolve once every fact this device holds in the domain is final or refused (syncing, and
-   * signing as a signer, meanwhile). Never resolves for a domain whose policy is `'none'`.
+   * signing as a signer, meanwhile). Never resolves for a domain whose policy is `'none'`, and
+   * rejects with `LOG_GONE` once the service says the log is gone.
    */
   async whenFinal(domain?: string, options: { readonly signal?: AbortSignal } = {}): Promise<DomainFinality> {
     const d = domain ?? this.#defaultDomain()
@@ -2495,14 +2496,15 @@ export class LogApplicationSession {
     await new Promise<void>((resolve, reject) => {
       const check = () => {
         if (done()) { this.#settleWaiters.delete(check); resolve() }
-        else if (this.#closed || options.signal?.aborted === true) {
+        else if (this.#closed || this.#hostGone || options.signal?.aborted === true) {
           this.#settleWaiters.delete(check)
-          reject(new Error(this.#closed ? 'SESSION_CLOSED' : 'ABORTED'))
+          reject(this.#closed ? new Error('SESSION_CLOSED') : this.#hostGone ? this.#goneError() : new Error('ABORTED'))
         }
       }
       this.#settleWaiters.add(check)
       options.signal?.addEventListener('abort', check, { once: true })
-      this.#kick(0)
+      if (this.#hostGone) check()
+      else this.#kick(0)
     })
     return this.session.finality(d)
   }
@@ -2652,6 +2654,8 @@ export class LogApplicationSession {
     const now = read()
     if (now !== null) return Promise.resolve(now)
     if (this.#closed || this.session.closed) return Promise.reject(new Error('SESSION_CLOSED'))
+    // The fold goes on without the service; no write settles without it
+    const gone = (): boolean => this.#hostGone && waiters === this.#settleWaiters
     return new Promise((resolve, reject) => {
       const remove = () => {
         waiters.delete(check)
@@ -2663,14 +2667,15 @@ export class LogApplicationSession {
         if (got !== null) {
           remove()
           resolve(got)
-        } else if (this.#closed || this.session.closed || signal?.aborted === true) {
+        } else if (this.#closed || this.session.closed || gone() || signal?.aborted === true) {
           remove()
-          reject(new Error(this.#closed || this.session.closed ? 'SESSION_CLOSED' : 'ABORTED'))
+          reject(this.#closed || this.session.closed ? new Error('SESSION_CLOSED') : gone() ? this.#goneError() : new Error('ABORTED'))
         }
       }
       waiters.add(check)
       signal?.addEventListener('abort', check, { once: true })
-      if (waiters === this.#settleWaiters) this.#kick(0)
+      if (gone()) check()
+      else if (waiters === this.#settleWaiters) this.#kick(0)
     })
   }
 
@@ -4628,6 +4633,12 @@ export class LogApplicationSession {
     this.#hostGone = true
     if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null }
     this.#signalWatchStop?.abort()
+    for (const w of [...this.#settleWaiters]) w()
+  }
+
+  /** What a wait for the service ends with once the log is gone: the service's own words. */
+  #goneError(): Error {
+    return new Error(this.#syncError !== null && /^LOG_GONE\b/u.test(this.#syncError) ? this.#syncError : 'LOG_GONE')
   }
 
   #fallbackDelay(): number {
@@ -4747,6 +4758,7 @@ export class LogApplicationSession {
         const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set([...behind, ...stale])) })
         res = await this.session.syncWithHost(response)
       }
+      this.session.settlingOnly(new Set([...behind, ...stale]))
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
