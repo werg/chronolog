@@ -640,6 +640,8 @@ export const SIGNAL_STREAM_PATIENT = 32
 export const SIGNAL_STREAM_BLOCKED_MS = 60_000
 /** A stream open at least this long ended normally; one that closed sooner counts as a failed attempt (a server that keeps closing them). */
 export const SIGNAL_STREAM_STABLE_MS = 30_000
+/** How many syncs in a row come one interval apart while something waits, before they back off. */
+const WAIT_PROMPT_TRIES = 5
 /** Roots per `publishContent` when a sync sends content that waited (a service takes up to 4096). */
 const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
@@ -789,6 +791,13 @@ export interface LogApplicationStatus {
    * `restoreHost`.
    */
   readonly hostMissing: boolean
+  /**
+   * The service answered that the log is gone for good (`LOG_GONE`: the page it belonged to was
+   * deleted). This session asks no more, on no timer and with no signal stream, until someone asks
+   * it to: `sync()`, a write, `operations.retry`, `setOnline(true)` or `network.resume()`. What the
+   * device holds stays readable.
+   */
+  readonly hostGone: boolean
   /** This device holds the log's whole verified history and can restore the service (`LogSession.canRestoreHost`). */
   readonly canRestoreHost: boolean
 }
@@ -1377,6 +1386,9 @@ export class LogApplicationSession {
       const topics = new Set<string>()
       for (const d of domains) observe(d, topics)
       this.#idleStreak = 0
+      // A write here, a link's facts, another tab's. A sync says itself what it brought: one that
+      // folds a stopped domain again to the same place changes nothing
+      if (this.#syncing === null) this.#waitStreak = 0
       this.#revision += 1
       // The revision hashes the whole state: only a listener that reads it pays for it
       const counter = this.#revision
@@ -2471,7 +2483,8 @@ export class LogApplicationSession {
 
   /**
    * Resolve once every fact this device holds in the domain is final or refused (syncing, and
-   * signing as a signer, meanwhile). Never resolves for a domain whose policy is `'none'`.
+   * signing as a signer, meanwhile). Never resolves for a domain whose policy is `'none'`, and
+   * rejects with `LOG_GONE` once the service says the log is gone.
    */
   async whenFinal(domain?: string, options: { readonly signal?: AbortSignal } = {}): Promise<DomainFinality> {
     const d = domain ?? this.#defaultDomain()
@@ -2483,14 +2496,15 @@ export class LogApplicationSession {
     await new Promise<void>((resolve, reject) => {
       const check = () => {
         if (done()) { this.#settleWaiters.delete(check); resolve() }
-        else if (this.#closed || options.signal?.aborted === true) {
+        else if (this.#closed || this.#hostGone || options.signal?.aborted === true) {
           this.#settleWaiters.delete(check)
-          reject(new Error(this.#closed ? 'SESSION_CLOSED' : 'ABORTED'))
+          reject(this.#closed ? new Error('SESSION_CLOSED') : this.#hostGone ? this.#goneError() : new Error('ABORTED'))
         }
       }
       this.#settleWaiters.add(check)
       options.signal?.addEventListener('abort', check, { once: true })
-      this.#kick(0)
+      if (this.#hostGone) check()
+      else this.#kick(0)
     })
     return this.session.finality(d)
   }
@@ -2517,7 +2531,7 @@ export class LogApplicationSession {
     /** A stored write is retried by every sync until the service settles or refuses it: retrying syncs now. */
     retry: async (operationId: string): Promise<LogOperation | null> => {
       const op = await this.operations.get(operationId)
-      if (op !== null) this.#kick(0)
+      if (op !== null) this.#asked()
       return op
     },
     /** Inspections of one write as it changes, until `signal` aborts or the session closes. */
@@ -2640,6 +2654,8 @@ export class LogApplicationSession {
     const now = read()
     if (now !== null) return Promise.resolve(now)
     if (this.#closed || this.session.closed) return Promise.reject(new Error('SESSION_CLOSED'))
+    // The fold goes on without the service; no write settles without it
+    const gone = (): boolean => this.#hostGone && waiters === this.#settleWaiters
     return new Promise((resolve, reject) => {
       const remove = () => {
         waiters.delete(check)
@@ -2651,14 +2667,15 @@ export class LogApplicationSession {
         if (got !== null) {
           remove()
           resolve(got)
-        } else if (this.#closed || this.session.closed || signal?.aborted === true) {
+        } else if (this.#closed || this.session.closed || gone() || signal?.aborted === true) {
           remove()
-          reject(new Error(this.#closed || this.session.closed ? 'SESSION_CLOSED' : 'ABORTED'))
+          reject(this.#closed || this.session.closed ? new Error('SESSION_CLOSED') : gone() ? this.#goneError() : new Error('ABORTED'))
         }
       }
       waiters.add(check)
       signal?.addEventListener('abort', check, { once: true })
-      if (waiters === this.#settleWaiters) this.#kick(0)
+      if (gone()) check()
+      else if (waiters === this.#settleWaiters) this.#kick(0)
     })
   }
 
@@ -4205,6 +4222,7 @@ export class LogApplicationSession {
       authorityCheckpointWarnings: [...this.session.authorityCheckpointWarnings],
 
       hostMissing: this.#syncError?.startsWith('LOG_NOT_FOUND') === true,
+      hostGone: this.#hostGone,
       canRestoreHost: this.session.canRestoreHost,
     }
   }
@@ -4247,7 +4265,7 @@ export class LogApplicationSession {
     this.#wantOnline = online
     this.session.setOnline(online && !this.#paused)
     this.#emitStatus()
-    if (online && !this.#paused) this.#kick(0)
+    if (online && !this.#paused) this.#asked()
   }
 
   #wantOnline = true
@@ -4283,9 +4301,9 @@ export class LogApplicationSession {
     this.session.setOnline(this.#wantOnline)
     this.#signalEngine?.setPaused(false)
     this.#mesh?.resume()
+    if (this.#wantOnline) this.#asked()
     if (this.#relayWanted()) this.#startSignalLoop()
     this.#emitStatus()
-    if (this.#wantOnline) this.#kick(0)
   }
 
   /** The root log of this log's fork family (itself unless it is a copy). */
@@ -4376,6 +4394,8 @@ export class LogApplicationSession {
    */
   async sync(): Promise<void> {
     await this.session.flushDeferredFolds()
+    this.#hostGone = false
+    this.#waitStreak = 0
     // If open()'s initial boot sync is already in flight and no new local writes arrived since,
     // await it directly instead of queueing a redundant second full pullAfter cycle.
     if (this.#syncing !== null && this.#bootCycleRunning && this.session.pendingCount === 0) {
@@ -4428,25 +4448,25 @@ export class LogApplicationSession {
       this.#bootCycleRunning = false
       this.#syncing = null
       if (this.#closed) return
+      if (this.#hostGone) { this.#syncAgain = false; return }
       this.#scheduleAnchorDue()
       this.#scheduleCheckpointDue()
       if (this.#syncAgain) {
         this.#syncAgain = false
         void this.#cycle()
-      } else if (this.#settleWaiters.size > 0 && this.session.online && this.#settlementSlackMs() !== null) {
+      } else if (this.#settleWaiters.size > 0 && this.#syncError === null && this.session.online && this.#settlementSlackMs() !== null) {
         // Finality comes with signers' statements, some of which only the passage of time brings
         // (a closing statement once a window passes): no push notice says so. Share one timer
         // across callers and stop when the last one settles.
         const delay = Math.min(5_000, this.#settlementSlackMs()! + 50)
         this.#kick(this.#intervalMs > 0 && !this.#pushed ? Math.min(delay, this.#intervalMs) : delay)
       } else if (this.#intervalMs > 0 && !this.#pushed) {
-        this.#waitStreak = 0
         this.#kick(this.#fallbackDelay())
       } else if (this.#intervalMs > 0 && this.#waiting()) {
         // While the service pushes notices of new facts, a notice (or the stream's reconnect) syncs.
         // A session still waiting (unsent writes, a key it lacks, a failed sync) keeps a timer, since
         // what unblocks it need not come with a notice; it backs off while nothing changes.
-        this.#kick(backoffMs(Math.min(this.#waitStreak++, 5), { baseMs: this.#intervalMs, maxMs: 60_000, jitter: 0 }))
+        this.#kick(this.#waitDelay())
       } else if (this.#intervalMs === 0 && this.#settleWaiters.size > 0 && this.session.online) {
         // Without a timer, someone awaiting a final outcome would otherwise wait for an unrelated
         // write or sync after a failed pass: keep syncing, backing off, until it lands.
@@ -4569,17 +4589,67 @@ export class LogApplicationSession {
     return [...out.values()].sort((x, y) => x.group < y.group ? -1 : x.group > y.group ? 1 : x.epoch - y.epoch)
   }
 
-  /** Consecutive waiting syncs while pushed: the timer backs off (to a minute) until nothing waits. */
+  /** What a session that syncs still lacks: when it is another thing than before, something moved. */
+  #waitingFor(): string {
+    return JSON.stringify([this.#missingKeys(), this.session.settlingOwnWrites, this.session.prunedBehind(), [...this.session.interruptedFolds].map(([domain, i]) => [domain, i.reason, i.factId])])
+  }
+
+  /** Syncs in a row that left something waiting and moved nothing (`#waitDelay`). */
   #waitStreak = 0
 
+  /**
+   * The wait before the next sync while something waits: the first `WAIT_PROMPT_TRIES` come one
+   * interval apart, so writes go out soon after a short outage, then each waits twice as long, up
+   * to a minute (five in a hidden tab with nothing to send). What moves it starts it over: a
+   * notice, a write, a key, a state that changed, the network or the tab coming back. A checkpoint
+   * that waits for this device's own writes is taken when that wait ends, however long the next one is.
+   */
+  #waitDelay(): number {
+    const quiet = this.#visibilityDocument?.visibilityState === 'hidden' && this.session.pendingCount + this.session.rewritesDue === 0 && this.#settleWaiters.size === 0
+    const delay = backoffMs(Math.max(0, Math.min(this.#waitStreak++, 30) - WAIT_PROMPT_TRIES + 1), { baseMs: this.#intervalMs, maxMs: quiet ? 300_000 : 60_000, jitter: 0 })
+    const due = (this.session.ownWritesDueAt ?? 0) - this.#clock()
+    return due > 0 ? Math.min(delay, due) : delay
+  }
+
+  /** The service said the log is gone (`LogApplicationStatus.hostGone`): nothing is asked until someone asks. */
+  #hostGone = false
+
+  /** Something may have moved what waits: sync now, and try again soon if it did not. */
+  #moved(): void {
+    this.#waitStreak = 0
+    this.#kick(0)
+  }
+
+  /** The page or its user asks for the service: also one that said the log is gone is asked again. */
+  #asked(): void {
+    this.#hostGone = false
+    this.#moved()
+  }
+
+  #failed(err: unknown): void {
+    this.#noteRetryAfter(err)
+    this.#syncError = err instanceof Error ? err.message : String(err)
+    if (!/^LOG_GONE\b/u.test(this.#syncError)) return
+    this.#hostGone = true
+    if (this.#timer !== null) { clearTimeout(this.#timer); this.#timer = null }
+    this.#signalWatchStop?.abort()
+    for (const w of [...this.#settleWaiters]) w()
+  }
+
+  /** What a wait for the service ends with once the log is gone: the service's own words. */
+  #goneError(): Error {
+    return new Error(this.#syncError !== null && /^LOG_GONE\b/u.test(this.#syncError) ? this.#syncError : 'LOG_GONE')
+  }
+
   #fallbackDelay(): number {
-    if (this.#waiting()) { this.#idleStreak = 0; return this.#intervalMs }
+    if (this.#waiting()) { this.#idleStreak = 0; return this.#waitDelay() }
+    this.#waitStreak = 0
     if (this.#visibilityDocument?.visibilityState === 'hidden') return 300_000
     return backoffMs(Math.min(this.#idleStreak++, 30), { baseMs: this.#intervalMs, maxMs: 60_000, jitter: 0 })
   }
 
   readonly #visibilityChanged = (): void => {
-    if (this.#visibilityDocument?.visibilityState === 'visible') this.#kick(0)
+    if (this.#visibilityDocument?.visibilityState === 'visible') { this.#moved(); this.#signalRetryNow?.() }
     else if (!this.#pushed && !this.#waiting() && this.#timer !== null) {
       clearTimeout(this.#timer)
       this.#timer = null
@@ -4600,7 +4670,7 @@ export class LogApplicationSession {
    * cycle for catch-up, key changes and settlement. Only new writes wake a
    * second batch, so a failed submission cannot spin on its own. */
   #publicationDue(): void {
-    this.#kick(0)
+    this.#asked()
     if (this.#syncing === null || this.#closed || this.#paused || !this.#wantOnline || this.#needsBoot || this.#retryAt > Date.now()) return
     if (this.#foregroundPush !== null) {
       this.#pushAgain = true
@@ -4610,13 +4680,12 @@ export class LogApplicationSession {
       const first = result.rejected[0]
       if (first) this.#syncError = first.code
     }).catch((err: unknown) => {
-      this.#noteRetryAfter(err)
-      this.#syncError = err instanceof Error ? err.message : String(err)
+      this.#failed(err)
     }).finally(() => {
       this.#foregroundPush = null
       if (this.#pushAgain) {
         this.#pushAgain = false
-        if (this.session.pendingCount > 0) this.#publicationDue()
+        if (this.session.pendingCount > 0 && !this.#hostGone) this.#publicationDue()
       }
       if (!this.#closed) this.#emitStatus()
     })
@@ -4624,7 +4693,7 @@ export class LogApplicationSession {
 
   /** Sync after `delayMs` (sooner if one is already due sooner). */
   #kick(delayMs: number, deferredAt?: number): void {
-    if (this.#closed) return
+    if (this.#closed || this.#hostGone) return
     if (delayMs === 0) this.#idleStreak = 0
     if (this.#syncing !== null) {
       if (delayMs === 0) this.#syncAgain = true
@@ -4666,6 +4735,7 @@ export class LogApplicationSession {
         afterBoot = response
         this.#needsBoot = false
       }
+      const waited = this.#waitingFor()
       let res = await this.session.syncWithHost(afterBoot)
       // The service no longer keeps history some domain had not read (its retention): start those
       // domains again from the newest checkpoint, then go on from there
@@ -4688,6 +4758,7 @@ export class LogApplicationSession {
         const { response } = await this.session.bootFromHost({ beforeCatchUp: answer => this.#startFromCheckpoints(answer, new Set([...behind, ...stale])) })
         res = await this.session.syncWithHost(response)
       }
+      this.session.settlingOnly(new Set([...behind, ...stale]))
       await this.#checkpointIfDue()
       await this.#ensureWrapKey()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
@@ -4704,13 +4775,15 @@ export class LogApplicationSession {
       // Keys that arrived let the next pass read and send what waited for them. A device that is no
       // member yet has none sealed to it, and one joining gets its first keys in the join's answer:
       // neither asks for any (the join's own sync asks for what the answer did not bring)
-      if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) this.#syncAgain = true
+      if (this.isMember() && this.#joining === 0 && (await this.session.fetchGroupKeys()) > 0) { this.#waitStreak = 0; this.#syncAgain = true }
       this.#lastSyncAtMs = Date.now()
+      if (res.pulledCount + res.pushedCount > 0 || this.#waitingFor() !== waited) this.#waitStreak = 0
+      // A loop that ended because the log was gone
+      if (this.#relayWanted()) this.#startSignalLoop()
       this.#hints?.afterSync()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : null
     } catch (err) {
-      this.#noteRetryAfter(err)
-      this.#syncError = err instanceof Error ? err.message : String(err)
+      this.#failed(err)
     }
     for (const w of [...this.#settleWaiters]) w()
     this.#emitStatus()
@@ -4759,14 +4832,14 @@ export class LogApplicationSession {
       } catch (err) {
         caughtUpCleanly = false
         if (this.#closed) return
-        this.#noteRetryAfter(err)
-        this.#syncError = err instanceof Error ? err.message : String(err)
+        this.#failed(err)
       }
     })()
     this.#checkpointRun = run.finally(() => {
       this.#checkpointRun = null
       if (this.#closed) return
       this.#emitStatus()
+      if (this.#hostGone) return
       // Only trigger a follow-up sync cycle when a checkpoint install failed, another held domain
       // became readable, local writes are queued, or a notice arrived while installing; otherwise
       // `catchUpFromBoot` already brought every newly released domain up to date.
@@ -5150,7 +5223,7 @@ export class LogApplicationSession {
 
   /** Whether the relay loop has something to deliver to (signals, presence or change notices) over a connection that carries signals. */
   #relayWanted(): boolean {
-    return !this.#paused && this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
+    return !this.#paused && !this.#hostGone && this.session.canWatchSignals && ((this.#signalEngine?.listening ?? false) || this.#changeWatch)
   }
 
   /**
@@ -5193,7 +5266,7 @@ export class LogApplicationSession {
     const named = noticeTags(notice)
     if ((this.#mesh?.list().length ?? 0) === 0 || this.session.signsAnchors) { this.#heardUnlinked(notice, named); return }
     // Lockboxes are on the service alone: a member that lacks a key fetches them now
-    if (isRecordLike(notice) && notice.lockboxes === true && this.#missingKeys().length > 0) { this.#kick(0); return }
+    if (isRecordLike(notice) && notice.lockboxes === true && this.#missingKeys().length > 0) { this.#moved(); return }
     if (named === null || this.#changeNamed === null || this.#changeNamed.length + named.length > CHANGE_NAMED_MAX) this.#changeNamed = null
     else this.#changeNamed.push(...named)
     if (isRecordLike(notice) && notice.statements === true && this.#changeStatements === null) this.#changeStatements = this.session.statementsTaken
@@ -5208,10 +5281,10 @@ export class LogApplicationSession {
       if (this.#closed) return
       // The service stored statements and no link brought one since: links carry only statements a
       // member pulled, so with every linked member waiting none would come (finality would stall)
-      if (statementsBefore !== null && this.session.statementsTaken === statementsBefore) { this.#kick(0); return }
+      if (statementsBefore !== null && this.session.statementsTaken === statementsBefore) { this.#moved(); return }
       // Anything named that no link brought (or a notice that could not say) is fetched now
       // (a domain this member cannot read is not fetched by a sync either)
-      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#kick(0); return }
+      if (entries === null || entries.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))) { this.#moved(); return }
       const now = Date.now()
       if (this.#changeSyncAt <= now) this.#changeSyncAt = Math.max(now, this.#changeSyncAt + CHANGE_SYNC_LINKED_MS)
       this.#kick(this.#changeSyncAt - now)
@@ -5229,11 +5302,11 @@ export class LogApplicationSession {
    */
   #heardUnlinked(notice: unknown, named: readonly (readonly [string | null, string])[] | null): void {
     const flagged = isRecordLike(notice) && (notice.statements === true || (notice.lockboxes === true && this.#missingKeys().length > 0))
-    if (this.session.signsAnchors || flagged || named === null) { this.#kick(0); return }
+    if (this.session.signsAnchors || flagged || named === null) { this.#moved(); return }
     const lacking = () => named.some(([domain, tag]) => (domain === null || this.#readable(domain)) && !this.session.holdsTag(tag))
     void Promise.all([this.#syncing, this.session.ownWritesSettled()]).catch(() => undefined).then(() => {
       if (this.#closed) return
-      if (lacking()) this.#kick(0)
+      if (lacking()) this.#moved()
       // What a sync would show of its own writes shows now: an authority they advanced (who may
       // signal, whom to link) and the status
       else this.#emitStatus()
@@ -5248,6 +5321,9 @@ export class LogApplicationSession {
     return wait * (1 + random() / 4)
   }
 
+  /** Ends the wait before the next stream, while the loop waits: the tab was shown. */
+  #signalRetryNow: (() => void) | null = null
+
   /** A grant can wake a denied listener early. Keep a timer: the host can lift a suspension without an authority fact. */
   async #waitForSignalRetry(delayMs: number, deniedAt?: number): Promise<void> {
     if (this.#closed || !this.#relayWanted()) return
@@ -5255,11 +5331,13 @@ export class LogApplicationSession {
     this.#signalWatchStop = stop
     await new Promise<void>(resolve => {
       const done = () => {
+        this.#signalRetryNow = null
         clearTimeout(timer)
         unsubscribe?.()
         resolve()
       }
       const timer = setTimeout(done, delayMs)
+      this.#signalRetryNow = done
       const check = () => {
         if ((this.session.authority?.size ?? 0) !== deniedAt) done()
       }
@@ -5293,7 +5371,7 @@ export class LogApplicationSession {
               Array.isArray(batch.facts) && batch.facts.length > 0 && batch.facts.length <= NOTICE_MAX_ENTRIES) {
               try {
                 await this.session.ingestPeerFacts(batch.domain, batch.facts, undefined, batch.results)
-              } catch { this.#kick(0) }
+              } catch { this.#moved() }
             }
             this.#heardChange(relayed.payload)
             continue
@@ -5329,7 +5407,8 @@ export class LogApplicationSession {
           deliver(batch.signals)
         }, stop.signal)
       } catch (err) {
-        this.#noteRetryAfter(err, requestedAt)
+        if (/^LOG_GONE\b/u.test((err as Error | null)?.message ?? '')) this.#failed(err)
+        else this.#noteRetryAfter(err, requestedAt)
         refused = (err as Error | null)?.message === 'SIGNAL_UNAUTHORIZED'
       } finally {
         this.#signalWatchStop = null
@@ -5341,7 +5420,9 @@ export class LogApplicationSession {
       // Refused: later, or when the authority changes. Ended, dropped or never opened (offline, a
       // proxy refusing upgrades): soon again, never a slower path
       if (refused) await this.#waitForSignalRetry(Math.min(60_000, 10_000 * 2 ** Math.min(refusals++, 5)), authorityCount)
-      else await this.#waitForSignalRetry(LogApplicationSession.signalStreamRetryMs(streamFailures++))
+      // (A hidden tab that hears nothing syncs every five minutes, and tries a stream no more often)
+      else await this.#waitForSignalRetry(streamFailures > SIGNAL_STREAM_PATIENT && this.#visibilityDocument?.visibilityState === 'hidden'
+        ? 300_000 : LogApplicationSession.signalStreamRetryMs(streamFailures++))
     }
     await delivering
     this.#signalLoopRunning = false

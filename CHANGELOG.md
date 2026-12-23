@@ -20,6 +20,8 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 - **A download made while idle arrives also on a slow line.** A sync or a fold cancelled the pack of a large program on its way, and the next one began at its first byte: where it took longer than the time between two syncs it was sent again and again and never came. It now goes on; only a read someone waits for cancels it.
 - **While idle, a device takes at most 4 MiB of what a recent fact names,** counting what its store already holds. Until now it took all that a reference links, however large.
 - **Known limit.** If this device discards content (another tab, or the content cache making room) that a program's run has just produced on it, and no one else has it yet, the state can name content that is missing. Running the program again brings it back.
+- **A session its service refuses asks less and less.** Without a signal stream, a session with a failed sync, a stopped fold, a missing key or dropped history behind it asked every 2 s for as long as the tab was open, hidden or not: 1,800 times an hour. It now tries five times 2 s apart, then backs off to once a minute, or once in five minutes in a hidden tab with nothing to send: 68 and 23 times in the first hour. A signal stream that does not open is tried every five minutes in a hidden tab, not every minute. A write, a notice, a key, new facts, the network or the tab coming back start it over.
+- **A service can say that a log is gone (`LOG_GONE`).** The session then asks no more until the page or its user does, and shows `status.hostGone`. A wait for finality (`finalized()`, `whenFinal()`) rejects with that error. `LOG_NOT_FOUND` still means a log the service lost, which a device can restore.
 
 ### On-log modules
 
