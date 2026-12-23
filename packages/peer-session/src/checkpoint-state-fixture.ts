@@ -32,7 +32,7 @@ export async function lyingAbout<B extends Bundle>(bundle: B, topic: string, val
 export async function saidBy(key: { readonly publicKey: Uint8Array; readonly signingSeed: Uint8Array }, base: LogCheckpointBase, { under = NO_STEP, atMs = base.cut.throughMs + 1 }: { readonly under?: StepName; readonly atMs?: number } = {}): Promise<LogCheckpoint> {
   const { domain, throughMs, before, cut, stateRoot } = base
   const parts: EntryPart[] = [['after', null], ...voteParts({ under, root: { through: cut.throughMs, authority: cut.authorityMs, root: hexToBytes(stateRoot) } })]
-  const { entry } = await signVote({ head: { log: hexToBytes(base.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', key.publicKey), at: atMs }, parts, key })
+  const { entry } = await signVote(key, { log: hexToBytes(base.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', key.publicKey), at: atMs }, parts)
   return { domain, throughMs, before, votes: [showRoot({ entry, sealing: null }, key.publicKey)] }
 }
 
