@@ -1177,7 +1177,7 @@ describe('a key epoch this device starts', () => {
   /** Admit a reader whose device was here once (the page knows its wrap key) and is away since. */
   async function away(p: Awaited<ReturnType<typeof rotationPage>>) {
     const who = createLogIdentity()
-    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: who.publicKeyHex, role: 'reader' })
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: who.id, role: 'reader' })
     await (await p.open(who)).close()
     return who
   }
@@ -1195,10 +1195,10 @@ describe('a key epoch this device starts', () => {
     const slow = slowEntries(p)
     const a = await p.open(p.owner), b = await p.open(p.admin, { host: slow.host })
     slow.hold()
-    const removing = b.removeMember(p.carol.publicKeyHex)
+    const removing = b.removeDevice(p.carol.id)
     await slow.signed()
     await new Promise(resolve => setTimeout(resolve, 5))
-    await a.removeMember(p.carol.publicKeyHex)
+    await a.removeDevice(p.carol.id)
     const lost = p.held(a, 2)
     slow.arrive()
     await removing
@@ -1220,20 +1220,20 @@ describe('a key epoch this device starts', () => {
     const a = await p.open(p.owner), b = await p.open(p.admin, { host: slow.host })
     // The admin removes Erin, and seals the next epoch to Carol: the owner's removal of her isn't known there
     slow.hold()
-    const removing = b.removeMember(erin.publicKeyHex)
+    const removing = b.removeDevice(erin.id)
     await slow.signed()
     await new Promise(resolve => setTimeout(resolve, 5))
-    await a.removeMember(p.carol.publicKeyHex)
+    await a.removeDevice(p.carol.id)
     slow.arrive()
     await removing
     for (let i = 0; i < 3; i++) for (const s of [a, b]) await s.sync()
     const epoch = a.session.authority!.latest().registers.groups.get(p.group)!.currentEpoch
     const members = b.members().map(m => m.principalHex)
-    expect(members).not.toContain(erin.publicKeyHex)
-    expect(members).not.toContain(p.carol.publicKeyHex)
+    expect(members).not.toContain(erin.id)
+    expect(members).not.toContain(p.carol.id)
     expect(p.held(a, epoch)).toBe(p.onLog(a, epoch))
     expect(p.held(b, epoch)).toBe(p.onLog(a, epoch))
-    for (const gone of [erin, p.carol]) expect(await p.host.fetchLockbox(p.genesis.logId, p.group, epoch, gone.publicKeyHex)).toBeNull()
+    for (const gone of [erin, p.carol]) expect(await keptLockbox(p.host, p.genesis.logId, p.group, epoch, gone.id, p.owner)).toBeNull()
     const d = await comes(p, dave)
     expect(p.held(d, epoch)).toBe(p.onLog(a, epoch))
     for (const s of [a, b, d]) await s.close()
@@ -1246,15 +1246,15 @@ describe('a key epoch this device starts', () => {
     const dave = await away(p)
     await (await p.open(p.admin)).close()
     const a = await p.open(p.owner)
-    await a.removeMember(p.carol.publicKeyHex)
-    const other = await sealGroupLockbox({ logId: p.genesis.logId, group: p.group, epoch: 2, epochKey: generateEpochKey(), recipientPublicKeyHex: dave.publicKeyHex, recipientWrapPublicKey: dave.wrapPublicKey })
-    for (const key of [LogStoreKeys.lockbox(p.genesis.logId, p.group, 2, dave.publicKeyHex), LogStoreKeys.recipientLockbox(p.genesis.logId, dave.publicKeyHex, p.group, 2)]) await p.store.put(key, encodeRecord(other))
-    const asked = { group: p.group, epoch: 2, recipientHex: dave.publicKeyHex }
+    await a.removeDevice(p.carol.id)
+    const other = await sealGroupLockbox({ logId: p.genesis.logId, group: p.group, epoch: 2, epochKey: generateEpochKey(), recipientHex: dave.id, recipientWrapPublicKey: dave.wrapPublicKey })
+    for (const key of [LogStoreKeys.lockbox(p.genesis.logId, p.group, 2, dave.id), LogStoreKeys.recipientLockbox(p.genesis.logId, dave.id, p.group, 2)]) await p.store.put(key, encodeRecord(other))
+    const asked = { group: p.group, epoch: 2, recipientHex: dave.id }
     expect(await a.session.lockboxPresence([asked])).toEqual(new Set())
-    expect(await p.host.fetchLockbox(p.genesis.logId, p.group, 2, dave.publicKeyHex)).toBeNull()
+    expect(await keptLockbox(p.host, p.genesis.logId, p.group, 2, dave.id, p.owner)).toBeNull()
     // The admin's device comes by, for whatever reason
     const b = await p.open(p.admin)
-    expect(await b.session.lockboxPresence([asked])).toEqual(new Set([`${p.group}@2:${dave.publicKeyHex}`]))
+    expect(await b.session.lockboxPresence([asked])).toEqual(new Set([`${p.group}@2:${dave.id}`]))
     const d = await comes(p, dave)
     expect(p.held(d, 2)).toBe(p.onLog(a, 2))
     for (const s of [a, b, d]) await s.close()
