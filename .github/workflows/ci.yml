@@ -15,8 +15,13 @@ concurrency:
 
 jobs:
   fast-js:
+    name: fast-js (${{ matrix.shard }}/4)
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
@@ -29,7 +34,8 @@ jobs:
       - run: pnpm install --frozen-lockfile --ignore-scripts
       # Reducer responsiveness tests spin dedicated workers while checking strict
       # event-loop deadlines. Keep other CPU-heavy suites off those same cores.
-      - run: pnpm test:fast
+      # (no `--` before --shard: pnpm hands it on, and Vitest then takes --shard for a file name)
+      - run: pnpm test:fast --shard=${{ matrix.shard }}/4
 
   protocols:
     name: Consensus engines (Rust)
