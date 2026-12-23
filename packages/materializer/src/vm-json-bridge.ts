@@ -13,7 +13,7 @@ import { adoptJsonShape, entrySize, jsonShape, JSON_LIMITS_DETAIL, JSON_MAX_NODE
  * becomes a frozen-on-first-touch Proxy
  * whose target is filled by one host call (`node(id)`) the first time any trap runs, after which
  * the traps are dropped and the Proxy forwards natively to its frozen target. A view is
- * indistinguishable from the deep-frozen plain data the reducer used to receive (same keys, order,
+ * indistinguishable from the deep-frozen plain data (same keys, order,
  * values, `Array.isArray`, `Object.isFrozen`; ids are per occurrence, so sharing never shows), except
  * that a key looked up on a not-yet-filled object view reports `configurable: true`.
  *

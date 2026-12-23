@@ -46,7 +46,7 @@ export type ClaimVerificationPolicy =
   | { readonly mode: 'spot-check'; readonly trustedSigners: ReadonlySet<string>; readonly threshold: number }
 
 // ---------------------------------------------------------------------------
-// Unified First-Class SignedFact Claims, Audits & Challenges (Phase 3)
+// Claims, audits and challenges, each a signed fact
 // ---------------------------------------------------------------------------
 
 export type UnifiedClaimKind =

@@ -180,7 +180,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     }
     // An empty public domain offered a checkpoint gets its programs from the bundle (its working
     // set): bind it once the checkpoint is checked and installed, not from the service before. A
-    // refused or unreadable bundle changes nothing: the bindings then fetch what they lack as before
+    // refused or unreadable bundle changes nothing: the bindings then fetch what they lack
     const firstPage = (domain: string): PullAfterResponse | undefined => {
       if (cursors[domain] !== undefined || session.serviceCursors.has(domain)) return undefined
       // `response.anchors[domain]` was verified and taken above: `[]`, so `#pullDomain` only moves on past them

@@ -621,7 +621,7 @@ const NESTED_QUERY_MEMO_MAX = 512
 /**
  * JSON of a config value (`imports`, `builtins`, binding `config`), memoized per object: like topic
  * states (`jsonDigest`), config containers are immutable once built, and the same objects come with
- * every call of a pass, so the memo keys below no longer re-serialize the import map per call.
+ * every call of a pass, so the memo keys below serialize the import map once.
  */
 const configJsonMemo = new WeakMap<object, string>()
 function configJson(value: unknown): string {

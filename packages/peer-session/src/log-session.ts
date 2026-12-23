@@ -1730,7 +1730,7 @@ export class LogSession {
   }
 
   /**
-   * The final command facts of a public domain that target this log's fork family (REDESIGN §8.5),
+   * The final command facts of a public domain that target this log's fork family,
    * in authored order and exactly as their authors signed them: what another log of the family imports
    * (`importFamilyFacts`) to follow this log or to merge from it. Facts this device verified on pull.
    * Those written here are listed at their author time; those this log imported, at the import's
@@ -1776,7 +1776,7 @@ export class LogSession {
 
   /**
    * Admit command facts of another log of this log's fork family, with their original signatures
-   * (a union merge, REDESIGN §8.5): following a parent, or merging from a copy. A command written in
+   * (a union merge): following a parent, or merging from a copy. A command written in
    * another log enters as an import this device signs now, folded at the import's place under this
    * log's rules for the command's author, once, on every replica alike; so a command final in its
    * own log is never refused here as late. Only `family`-targeted public command facts of this

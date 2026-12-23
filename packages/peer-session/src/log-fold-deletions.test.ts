@@ -85,9 +85,11 @@ it('a fold of nothing does not wait for the store, and one that runs a reducer d
   expect((await setup.session.bindTopic({ domain: 'app', topic: 'counter', module: `cas:sha256-${module}`, initialState: { n: 0 } })).ok).toBe(true)
   await setup.sync()
 
-  const cas = new ContentAddressedStore({ store }), busy = Promise.withResolvers<object>()
-  vi.spyOn(cas, 'observeSweeps').mockReturnValue(busy.promise)
-  context.onTestFinished(() => { busy.resolve({}); vi.restoreAllMocks() })
+  const cas = new ContentAddressedStore({ store })
+  let answer!: (seen: object) => void
+  const busy = new Promise<object>(resolve => { answer = resolve })
+  vi.spyOn(cas, 'observeSweeps').mockReturnValue(busy)
+  context.onTestFinished(() => { answer({}); vi.restoreAllMocks() })
   const reader = await open(store, cas)
   expect(await reader.query('counter', null)).toEqual({ n: 0 })
 
@@ -97,7 +99,7 @@ it('a fold of nothing does not wait for the store, and one that runs a reducer d
   const caughtUp = reader.sync().then(() => reader.caughtUp()).then(() => { folded = true })
   await new Promise(resolve => setTimeout(resolve, 300))
   expect(folded).toBe(false)
-  busy.resolve({})
+  answer({})
   await caughtUp
   expect(await reader.query('counter', null)).toEqual({ n: 1 })
 }, 30_000)

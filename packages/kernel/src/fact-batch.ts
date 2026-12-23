@@ -10,7 +10,7 @@
  *   root signature over  'chronolog/fact-batch/v1' ‖ u32be(count) ‖ root
  *   proof = kernel CBOR [1, count, index, path (32-byte siblings, leaf to root), signature]
  *
- * A batch has 2 to `MAX_FACT_BATCH` facts: one fact alone is signed as before. The fact id stays
+ * A batch has 2 to `MAX_FACT_BATCH` facts: one fact alone is signed directly. The fact id stays
  * SHA-256 of the payload and the `signature` field, so a fact's id names its proof too.
  */
 import { createSha256, utf8 } from '@chronolog/canonical'

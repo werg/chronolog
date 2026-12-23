@@ -5018,7 +5018,7 @@ export class LogApplicationSession {
    * holds are, while the checkpoint's bundle is read and installed in the background. The domains
    * stay held until then, so their data still arrives checkpoint-first: what the answer carried
    * past the checkpoint, and the pull after it, follow the install (`LogSession.catchUpFromBoot`).
-   * A boot that reads no bundle starts and releases its domains at once, as before.
+   * A boot that reads no bundle starts and releases its domains at once.
    */
   async #startFromBootCheckpoints(response: BootResponse): Promise<void | { readonly installing: Promise<void> }> {
     if (this.#checkpointTrust === 'none') return
