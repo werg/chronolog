@@ -767,19 +767,21 @@ describe('checkpoints: a reader starts from the newest trusted checkpoint, not f
         await reader.caughtUp()
         expect((await reader.query<{ n: number }>('counter', null)).n).toBe(writes)
         expect(reader.session.finality('app').finalCount).toBe(writes)
-        cost.push(checked(), perfCounters()['finality.verifierCalls'] ?? 0)
+        cost.push(checked(), perfCounters()['finality.verifierCalls'] ?? 0, perfCounters()['cbor.encode'] ?? 0, perfCounters()['cbor.decode'] ?? 0)
         await reader.close()
       }
       return cost
     }
     for (const intervals of [20, 200]) {
       await busy(intervals)
-      const [coldChecked, coldCalls, warmChecked, warmCalls] = await visit()
-      const at = `after ${intervals} intervals: ${[coldChecked, coldCalls, warmChecked, warmCalls].join()}`
+      const cost = await visit(), [coldChecked, coldCalls, coldEncodes, coldDecodes, warmChecked, warmCalls, warmEncodes, warmDecodes] = cost
+      const at = `after ${intervals} intervals: ${cost.join()}`
       expect(coldChecked, at).toBeLessThanOrEqual(24)
       expect(coldCalls, at).toBeLessThanOrEqual(40)
       expect(warmChecked, at).toBe(0)
       expect(warmCalls, at).toBeLessThanOrEqual(40)
+      expect(Math.max(coldEncodes!, warmEncodes!), at).toBeLessThanOrEqual(240)
+      expect(Math.max(coldDecodes!, warmDecodes!), at).toBeLessThanOrEqual(48)
     }
     // The authority domain, where nothing was written, was signed at most once per interval
     const quiet = (await host.anchorsAfter(genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1000 })).anchors

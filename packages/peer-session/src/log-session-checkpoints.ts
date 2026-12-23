@@ -46,6 +46,8 @@ export interface LogSessionCheckpointsAccess {
   readonly logId: LogSession['logId']
   /** `LogSession.judgedState`. */
   judged(domain: string): boolean
+  /** `LogSession.acceptedAuthority`. */
+  acceptedAuthority(throughMs: number): { readonly count: number; readonly accepted: string } | null
   /** When the log was made. */
   genesisMs(): number
   readonly modulePrograms: ModulePrograms | null
@@ -59,6 +61,8 @@ export interface LogSessionCheckpointsAccess {
   anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[]
   /** The facts a checkpoint naming `heads` settles past them (`LogCheckpointHeader.settled`): undefined for none to name, null past the bound. */
   settledTail(domain: string, throughMs: number, heads: readonly AnchorChainHead[]): readonly string[] | null | undefined
+  /** Whether `domain`'s base does not say `judged` (`LogSession.unjudgedBase`). */
+  unjudgedBase(domain: string): boolean
   /** Whether `domain`'s base is from before `LogCheckpointHeader.settled` (`LogSession.staleCheckpointBases`). */
   staleCheckpointBase(domain: string): boolean
   /** Start the domain's chains at a checkpoint's heads, before its statements are read. */
@@ -92,10 +96,10 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     if (throughMs < (view.base?.throughMs ?? session.genesisMs())) return null
     const at = view.atTime(throughMs)
     if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
-    let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
-    for (const [id, fact] of view.facts()) { const t = fact.authorTime ?? 0; if (t > throughMs && t <= finalMs && decided?.decisions.get(id) === 'accepted') entryCount-- }
+    const taken = session.acceptedAuthority(throughMs)
+    const entryCount = taken?.count ?? session.finality(AUTHORITY_DOMAIN).finalCount
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
-    if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
+    if (previous !== undefined && previous.throughMs >= throughMs && (previous.authority?.accepted !== undefined || taken === null)) return null
     const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)
     const inlineBodies = view.programs.snapshot()
     // Programs topics still run that the bindings at the cut no longer name (a template's instances
@@ -123,9 +127,11 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       state: { topics: [], lastOps: [], authorLastOps: [] },
       nodes: [],
       withdrawn: at.registers.withdrawn.size,
+      ...(taken !== null ? { judged: true as const } : {}),
       ...(anchorHeads.length > 0 ? { anchorHeads } : {}),
       authority: {
         registers: at.registers.toRecord(),
+        ...(taken !== null ? { accepted: taken.accepted } : {}),
         ...(Object.keys(inlineBodies).length > 0 ? { inlineBodies } : {}),
         ...(programBindings.length > 0 ? { programBindings } : {}),
       },
@@ -430,7 +436,10 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         if (rebase.has(domain)) {
           // A base from before `settled` is replaced only by one that names them
           const stale = session.staleCheckpointBase(domain)
-          if (!(session.prunedBehind.has(domain) || (stale && header.settled !== undefined)) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
+          // A base that may lack writes gives way to one that does not, also at the same cut
+          const judged = session.unjudgedBase(domain) && header.judged === true
+          const from = session.checkpointBases.get(domain)?.throughMs ?? -1
+          if (!(session.prunedBehind.has(domain) || (stale && header.settled !== undefined) || judged) || claim.throughMs < from || (claim.throughMs === from && !judged)) throw new Error('CHECKPOINT_NOT_AHEAD')
         } else if (session.checkpointBases.has(domain) || [...session.knownFacts.get(domain)?.values() ?? []].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
           // A fact past the cut folds on the base as one pulled after it would (a device writes
           // while it reads the checkpoint); one at or before it is history the base would hide

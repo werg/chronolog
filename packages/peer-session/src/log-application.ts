@@ -4658,11 +4658,17 @@ export class LogApplicationSession {
       // domains again from the newest checkpoint, then go on from there
       const behind = this.session.prunedBehind()
       // A base from before `LogCheckpointHeader.settled` in a domain hiding author times may hold
-      // its cut for good: a newer checkpoint (one each, tried once) replaces it as a rebase does
-      const stale = this.session.staleCheckpointBases().filter(d => {
-        const offered = this.session.lastBootResponse?.bestCheckpoints[d]?.claim.throughMs
-        if (offered === undefined || offered <= (this.session.checkpointBaseOf(d)?.throughMs ?? Number.POSITIVE_INFINITY) || offered <= (this.#staleTried.get(d) ?? Number.NEGATIVE_INFINITY)) return false
-        this.#staleTried.set(d, offered)
+      // its cut for good: a newer checkpoint (one each, tried once) replaces it as a rebase does. So
+      // does one that says `judged` (also at the same cut) a base that does not and may lack writes.
+      // That one waits, sync by sync, until this device's own writes there are decided: a rebase
+      // forgets the facts behind its cut, and one refused as late is written again from its fact
+      const old = new Set(this.session.staleCheckpointBases())
+      const stale = this.session.domains.map(x => x.domain).filter(d => {
+        const offered = this.session.lastBootResponse?.bestCheckpoints[d], base = this.session.checkpointBaseOf(d)?.throughMs
+        if (offered === null || offered === undefined || base === undefined) return false
+        const at = offered.claim.throughMs
+        if (!((old.has(d) && at > base) || (offered.bundle?.judged === true && this.session.unjudgedBase(d) && at >= base && !this.session.hasOwnUndecided(d))) || at <= (this.#staleTried.get(d) ?? Number.NEGATIVE_INFINITY)) return false
+        this.#staleTried.set(d, at)
         return true
       })
       if (behind.length + stale.length > 0 && this.#checkpointTrust !== 'none') {
@@ -4941,9 +4947,9 @@ export class LogApplicationSession {
     }
     const tail = tip.finalCount - (this.#checkpointedAt.get(domain) ?? this.session.checkpointBaseOf(domain)?.entryCount ?? 0)
     if (tail >= this.#checkpointEvery) return { by: 'facts', atOnce: tail >= CHECKPOINT_TAIL_BOUND * this.#checkpointEvery }
-    if (this.#mayReplace(domain, tip.finalThroughMs)) return { by: 'facts', atOnce: true }
     const limit = domain === AUTHORITY_DOMAIN ? AUTHORITY_CHECKPOINT_STATEMENTS : CHECKPOINT_STATEMENTS
     const cut = domain === AUTHORITY_DOMAIN ? this.#authorityCut().throughMs : tip.finalThroughMs
+    if (this.#mayReplace(domain, cut)) return { by: 'facts', atOnce: true }
     const from = Math.max(this.#checkpointCut(domain), this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY)
     return this.session.statementsBehindCut(domain, from, cut, limit) >= limit ? { by: 'statements', atOnce: false } : null
   }
@@ -4952,10 +4958,11 @@ export class LogApplicationSession {
    * Whether the checkpoint of `domain` the service offers may lack writes (it does not say `judged`)
    * and this device knows better: it publishes its own, once per checkpoint so offered.
    */
-  #mayReplace(domain: string, finalThroughMs: number): boolean {
+  #mayReplace(domain: string, throughMs: number): boolean {
     const offered = this.session.lastBootResponse?.bestCheckpoints[domain]
-    return domain !== AUTHORITY_DOMAIN && offered?.bundle !== undefined && offered.bundle.judged !== true && offered.claim.throughMs <= finalThroughMs &&
-      Math.max(this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY, this.#checkpointPublished.get(domain) ?? Number.NEGATIVE_INFINITY) < offered.claim.throughMs && this.session.judgedState(domain)
+    if (offered?.bundle === undefined || offered.bundle.judged === true || offered.claim.throughMs > throughMs) return false
+    const made = Math.max(this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY, this.#checkpointPublished.get(domain) ?? Number.NEGATIVE_INFINITY)
+    return made < offered.claim.throughMs && this.session.judgedState(domain)
   }
 
   #withdrawn(): number {
@@ -4994,7 +5001,8 @@ export class LogApplicationSession {
       if (domain === null || (this.#checkpointTried.get(domain) ?? Number.NEGATIVE_INFINITY) >= (this.session.finality(domain).finalThroughMs ?? Number.NEGATIVE_INFINITY)) break
       await this.#tryCheckpoint(domain)
     }
-    if (this.#authorityCut().throughMs > this.#checkpointCut(AUTHORITY_DOMAIN)) await this.#tryCheckpoint(AUTHORITY_DOMAIN)
+    const cut = this.#authorityCut().throughMs
+    if (cut > this.#checkpointCut(AUTHORITY_DOMAIN) || this.#mayReplace(AUTHORITY_DOMAIN, cut)) await this.#tryCheckpoint(AUTHORITY_DOMAIN)
   }
 
   #checkpointDueNow(domain: string): CheckpointOwed | null {

@@ -230,7 +230,7 @@ import {
   errorMessage,
   noticeTag,
 } from './log-session-wire-limits.js'
-import { type LogCheckpointBundle, checkpointBaseRecord, checkpointStateRoot, encodeCheckpointHeader, sameCheckpointBase } from './log-session-checkpoint-format.js'
+import { type LogCheckpointBundle, acceptedDigest, checkpointBaseRecord, checkpointHeaderOf, checkpointStateRoot, encodeCheckpointHeader, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { LogServiceApi } from './log-service-runtime.js'
 import type { LogHistoryRequest, LogHistoryExport } from './log-session-history.js'
 
@@ -638,6 +638,13 @@ export interface OperationHint {
   readonly commands: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   readonly assumes: readonly FactAssumption[]
   readonly source: 'author' | 'peer'
+}
+
+/** The authority facts through a base's cut: those the log took (null: not to be decided now), and all the service holds (null: not to be read). */
+interface AuthorityHistoryRead { readonly taken: readonly SignedFact[] | null; readonly held: readonly SignedFact[] | null }
+
+function authorityMismatch(base: LogCheckpointBase): string {
+  return `AUTHORITY_CHECKPOINT_MISMATCH: the authority checkpoint ${base.stateRoot} through ${base.throughMs} is not what the authority history folds to; started over from the history`
 }
 
 /** How long a fold waits for the authority history it is judged by, and how long after a failed read the next is made. */
@@ -2172,6 +2179,68 @@ export class LogSession {
     }
   }
 
+  #authorityHistory: { readonly base: LogCheckpointBase; readonly read: Promise<AuthorityHistoryRead> } | null = null
+
+  /**
+   * The authority facts the log took at or before `base`'s cut: what a full replay folds. The
+   * service holds the facts it refused too (dated into a window already closed), and the registers
+   * need not show one that was folded all the same: a later fact can overwrite what it did.
+   *
+   * They are those taken when their digest is the checkpoint's (`acceptedDigest`), or, without the
+   * ones this device found refused before, the one it kept (`LogCheckpointBase.decided`). Otherwise
+   * the signers' statements decide, all of them from the genesis on (`#decidedAuthority`); `taken` is
+   * null when they cannot now. One read at a time.
+   */
+  #readDecidedAuthority(base: LogCheckpointBase): Promise<AuthorityHistoryRead> {
+    if (this.#authorityHistory?.base === base) return this.#authorityHistory.read
+    const read = (async () => {
+      const facts = await this.#readAuthorityHistory(base)
+      if (facts === null) return { taken: null, held: null }
+      const digestOf = (list: readonly SignedFact[]) => acceptedDigest(list.map(f => ({ id: computeFactId(f), t: f.authorTime ?? 0 })).sort(compareAuthored).map(f => f.id))
+      const refused = new Set(base.decided?.refused), rest = refused.size === 0 ? facts : facts.filter(f => !refused.has(computeFactId(f)))
+      if (digestOf(rest) === (base.decided?.accepted ?? base.authority?.accepted)) return { taken: rest, held: facts }
+      const taken = await this.#decidedAuthority(base)
+      if (taken === null) return { taken, held: facts }
+      // Kept with the base: a reopen decides again only if the service then holds another fact
+      if (this.#checkpointBases.get(AUTHORITY_DOMAIN) === base) {
+        const ids = new Set(taken.map(f => computeFactId(f)))
+        base.decided = { count: taken.length, accepted: digestOf(taken), refused: facts.map(f => computeFactId(f)).filter(id => !ids.has(id)) }
+        this.#store?.putCheckpointBase(AUTHORITY_DOMAIN, { ...checkpointBaseRecord(base.stateRoot, encodeCheckpointHeader(checkpointHeaderOf(base))), decided: base.decided })
+      }
+      return { taken, held: facts }
+    })()
+    const entry = { base, read }
+    this.#authorityHistory = entry
+    const over = () => { if (this.#authorityHistory === entry) this.#authorityHistory = null }
+    read.then(over, over)
+    return read
+  }
+
+  /**
+   * Decide the authority from the genesis through `base`'s cut by its signers' statements, in a
+   * session of its own that starts from no checkpoint and keeps nothing: this one goes on as it is
+   * meanwhile. Null while the statements the service gives do not reach the cut, or one names a
+   * fact it does not give.
+   */
+  async #decidedAuthority(base: LogCheckpointBase): Promise<readonly SignedFact[] | null> {
+    if (this.host === null || this.#genesis === null) return null
+    perfCount('session.checkpoint.authority.decided')
+    const modules = this.#modulePrograms?.options
+    const alone = new LogSession({
+      logId: this.logId, identity: this.identity, host: this.host, genesis: this.#genesis, domains: [], now: this.#now, idlePrefetch: false,
+      ...(modules !== undefined ? { modules: { cas: modules.cas, sandbox: modules.sandbox } } : {}),
+      ...(this.#finalityJets !== undefined ? { finalityJets: this.#finalityJets } : {}),
+    })
+    try {
+      await alone.#pullAuthority()
+      const decided = alone.#decide(AUTHORITY_DOMAIN)
+      if (this.#closing !== null || decided === null || (decided.finalThroughMs ?? Number.NEGATIVE_INFINITY) < base.throughMs) return null
+      return [...alone.#authorityView!.facts()].filter(([id, f]) => (f.authorTime ?? 0) <= base.throughMs && decided.decisions.get(id) !== 'refused').map(([, f]) => f)
+    } finally {
+      await alone.close()
+    }
+  }
+
   /**
    * Judge facts from before the authority base `stateRoot`'s cut by `facts`, the history it stands
    * for, when they fold to its registers; whether they do. What was decided or folded without them
@@ -2225,9 +2294,9 @@ export class LogSession {
       let timer: ReturnType<typeof setTimeout> | undefined
       try {
         const late = new Promise<null>(resolve => { timer = setTimeout(() => resolve(null), AUTHORITY_HISTORY_WAIT_MS) })
-        const facts = await Promise.race([this.#readAuthorityHistory(base), late])
-        if (facts !== null && this.#takeAuthorityHistory(base.stateRoot, facts)) {
-          this.#store?.putAuthorityHistory(base.stateRoot, facts)
+        const history = (await Promise.race([this.#readDecidedAuthority(base), late]))?.taken ?? null
+        if (history !== null && this.#takeAuthorityHistory(base.stateRoot, history)) {
+          this.#store?.putAuthorityHistory(base.stateRoot, history)
           perfCount('session.checkpoint.authority.history')
         } else this.#authorityHistoryFailedAt = Date.now()
       } catch {
@@ -2250,18 +2319,44 @@ export class LogSession {
    */
   judgedState(domain: string): boolean {
     const base = this.#checkpointBases.get(domain)
+    if (domain === AUTHORITY_DOMAIN) {
+      return base === undefined || base.decided !== undefined || base.authority?.accepted !== undefined
+    }
     return !this.lacksAuthorityHistory(domain) && !this.#prunedBehind.has(domain) && (base === undefined || base.judged === true)
+  }
+
+  /**
+   * The authority facts the log took at or before `throughMs` (at or after the base's cut): how many
+   * and their digest (`acceptedDigest`), or null when the base this device started from does not
+   * name them and this device has not decided its history.
+   */
+  acceptedAuthority(throughMs: number): { readonly count: number; readonly accepted: string } | null {
+    const base = this.#checkpointBases.get(AUTHORITY_DOMAIN)
+    const from = base === undefined ? { count: 0, accepted: '' }
+      : base.decided ?? (base.authority?.accepted !== undefined ? { count: base.entryCount, accepted: base.authority.accepted } : null)
+    if (from === null) return null
+    const decisions = this.#decisions.get(AUTHORITY_DOMAIN)?.decisions
+    const past = [...this.#authorityView?.facts() ?? []].map(([id, fact]) => ({ id, t: fact.authorTime ?? 0 }))
+      .filter(({ id, t }) => (base === undefined || t > base.throughMs) && t <= throughMs && decisions?.get(id) === 'accepted')
+    return { count: from.count + past.length, accepted: acceptedDigest(past.sort(compareAuthored).map(f => f.id), from.accepted) }
   }
 
   async #checkAuthorityBaseNow(base: LogCheckpointBase): Promise<void> {
     const genesis = this.#genesis
     if (this.host === null || genesis === null || base.authority === undefined) return
-    const facts = await this.#readAuthorityHistory(base)
+    // Not to be decided now: the next pull asks again
+    if (Date.now() - this.#authorityHistoryFailedAt < AUTHORITY_HISTORY_RETRY_MS) return
+    const { taken, held } = await this.#readDecidedAuthority(base)
+    if (taken === null) this.#authorityHistoryFailedAt = Date.now()
+    // Without the statements the facts still tell a forged base: one they do not fold to is dropped,
+    // and the replay waits for the statements. One they fold to stays, unchecked and undecided
+    const facts = taken ?? held
     // Replaced or dropped meanwhile: the new base is checked on its own
     if (facts === null || this.#checkpointBases.get(AUTHORITY_DOMAIN) !== base || this.#closing !== null) return
     // Signatures are checked as the history folds
     const history = foldLogAuthority(genesis, facts).registers
     if (authorityRegistersDigest(history) === authorityRegistersDigest(AuthorityRegisters.fromRecord(base.authority.registers))) {
+      if (taken === null) return
       this.#authorityBaseChecked = base.stateRoot
       perfCount('session.checkpoint.authority.verified')
       // Folded without it while it was not to be had: now it is
@@ -2275,8 +2370,21 @@ export class LogSession {
       return
     }
     perfCount('session.checkpoint.authority.mismatch')
-    await this.#replayFromHistory(`AUTHORITY_CHECKPOINT_MISMATCH: the authority checkpoint ${base.stateRoot} through ${base.throughMs} is not what the authority history folds to; started over from the history`)
+    await this.#replayFromHistory(authorityMismatch(base))
     this.#authorityChecked('replayed')
+  }
+
+  /** Forget the checkpoint base of `domain` and what was pulled and decided from it on. */
+  #dropBase(domain: string): void {
+    this.#checkpointBases.delete(domain)
+    this.#serviceCursors.delete(domain)
+    this.#anchorCursors.delete(domain)
+    this.#anchorsFrom.delete(domain)
+    this.#anchors.delete(domain)
+    this.#verifiers.forget(domain)
+    this.#cutReached.delete(domain)
+    this.#decisions.delete(domain)
+    this.#dropFolds(domain)
   }
 
   /**
@@ -2290,15 +2398,7 @@ export class LogSession {
     this.#authorityWarnings.push(reason)
     const domains = [...this.#checkpointBases.keys()]
     for (const domain of domains) {
-      this.#checkpointBases.delete(domain)
-      this.#serviceCursors.delete(domain)
-      this.#anchorCursors.delete(domain)
-      this.#anchorsFrom.delete(domain)
-      this.#anchors.delete(domain)
-      this.#verifiers.forget(domain)
-      this.#cutReached.delete(domain)
-      this.#decisions.delete(domain)
-      this.#dropFolds(domain)
+      this.#dropBase(domain)
       this.#foldSnapshots.delete(domain)
       this.#store?.dropCheckpointBase(domain)
       this.#store?.dropFoldSnapshot(domain)
@@ -2547,6 +2647,12 @@ export class LogSession {
   checkpointBaseOf(domain: string) {
     const base = this.#checkpointBases.get(domain)
     if (base) return { throughMs: base.throughMs, entryCount: base.entryCount, withdrawn: base.withdrawn ?? 0 }
+  }
+
+  /** Whether `domain` started from a checkpoint that does not say `judged`: one that does replaces it, at the same cut or later. */
+  unjudgedBase(domain: string): boolean {
+    const base = this.#checkpointBases.get(domain)
+    return domain !== AUTHORITY_DOMAIN && base !== undefined && base.judged !== true
   }
 
   /**
@@ -6347,6 +6453,15 @@ export class LogSession {
     const authority = this.#decideAuthority()
     if (domain === AUTHORITY_DOMAIN) return authority
     if (this.#finalityBindings(domain).length === 0) return null
+    // The public domains of a log that takes guests share one cut (`#decidePublic`): one that lacks it holds the others
+    const isPublic = (d: string) => domainLabel(this.#domainSpecs.get(d)) === 'public'
+    if (this.lacksAuthorityHistory(domain) || (this.#authorityView?.base != null && isPublic(domain) && this.#guestQuotaActive() &&
+      [...this.#domainSpecs.keys()].some(d => isPublic(d) && this.lacksAuthorityHistory(d)))) {
+      // Shown as the base alone would have it, but nothing is decided from that: not final, not refused
+      const undecided: DomainDecisions = { decisions: new Map(), finalThroughMs: this.#checkpointBases.get(domain)?.throughMs ?? null, waitingOn: [] }
+      this.#decisions.set(domain, undecided)
+      return undecided
+    }
     const segments = this.#laneSegments(domain)
     if (segments !== null) return this.#decideLanes(domain, segments, authority)
     if (domainLabel(this.#domainSpecs.get(domain)) === 'public' && this.#guestQuotaActive()) return this.#decidePublic(domain, authority)
@@ -6650,6 +6765,11 @@ export class LogSession {
    * decision of the domain.
    */
   readonly #ownUndecided = new Map<string, Set<string>>()
+
+  /** Whether a write of this device in `domain` is unsent, or sent and not decided by the signers yet. */
+  hasOwnUndecided(domain: string): boolean {
+    return (this.#ownUndecided.get(domain)?.size ?? 0) > 0 || this.#pendingOutbox.some(item => item.domain === domain)
+  }
 
   #noteOwnWrite(domain: string, factId: string, origin: number | null): void {
     this.#origins.set(factId, origin)
@@ -7110,6 +7230,7 @@ export class LogSession {
         : (this.#checkpointBases.get(domain)?.entryCount ?? 0) + (this.#settledFactIds.get(domain)?.size ?? 0),
       signers,
       waitingOn: decided?.waitingOn ?? signers,
+      ...(this.lacksAuthorityHistory(domain) ? { lacking: 'authority-history' as const } : {}),
       refused: this.#refusedCount(domain),
       equivocations: this.#anchors.get(domain)?.equivocations ?? [],
       ...(lane => lane === undefined ? {} : { sequence: {
@@ -9811,8 +9932,10 @@ export class LogSession {
       guestQuotaCarry: (domain, throughMs) => this.#guestQuotaCarry(domain, throughMs),
       anchorHeads: (domain, throughMs) => this.#anchorHeads(domain, throughMs),
       judged: domain => this.judgedState(domain),
+      acceptedAuthority: throughMs => this.acceptedAuthority(throughMs),
       genesisMs: () => this.#genesis?.createdAtMs ?? Number.POSITIVE_INFINITY,
       settledTail: (domain, throughMs, heads) => this.#settledTail(domain, throughMs, heads),
+      unjudgedBase: domain => this.unjudgedBase(domain),
       staleCheckpointBase: domain => this.staleCheckpointBases().includes(domain),
       startChains: (domain, heads) => this.#startChains(domain, heads),
       restartChains: (domain, heads) => this.#restartChains(domain, heads),

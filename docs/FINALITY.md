@@ -556,11 +556,26 @@ The authority's checkpoint says how the authority stands at its cut, not how it 
 device that holds a write of a domain dated before that cut, and past the domain's own, therefore
 reads the authority's history (`LogAuthorityView.takeHistory`), checks that it folds to the
 checkpoint's registers, keeps it, and judges the write by the authority at the write's time. Until it
-has the history it publishes no checkpoint of that domain (`lacksAuthorityHistory`). So that few
-devices need it, a publisher cuts the authority's checkpoint before the first write that no
-checkpoint of its own domain covers. A domain's checkpoint says `judged` when its whole state was
-folded so; one without it is replaced by an owner's or admin's device that folded the domain from the
-log's start.
+has the history nothing of that domain past its base is final or refused, and it publishes no
+checkpoint of it (`lacksAuthorityHistory`, `DomainFinality.lacking`). So that few devices need it, a
+publisher cuts the authority's checkpoint before the first write that no checkpoint of its own domain
+covers.
+
+The history leaves out what the log refused as late, as a replica's fold does. The registers alone
+would not show such a fact folded by mistake, since a later one can overwrite what it did. The
+checkpoint names the facts the log took by a digest over their ids in log order (`authority.accepted`,
+`acceptedDigest`): when what the service gives through the cut has the same, none was refused and none
+is missing. Otherwise a session of its own, starting from no checkpoint, decides the authority by its
+statements (`LogSession.#decidedAuthority`), and the device keeps the digest of those taken and the ids
+of those refused with its base (`LogCheckpointBase.decided`), so it decides again only when the service
+then holds another fact dated before the cut. The background check of an authority checkpoint folds the
+same decided history.
+
+A domain's checkpoint says `judged` when its whole state was folded so; one without it is replaced by
+an owner's or admin's device that folded the domain from the log's start. A device whose base lacks
+the mark takes a checkpoint that has it, also at the same cut, once its own writes there are decided
+(`hasOwnUndecided`): a rebase forgets the facts behind its cut, and a write refused as late is written
+again from its fact.
 
 So a device that started from a checkpoint decides as a replica of the whole history, and its
 verifier calls and statement checks follow the tail after the cut: the head and the statements
