@@ -53,7 +53,7 @@ export function proposeForPlace(asked: PlaceAsked, votes: Iterable<PlaceVote>): 
     named.push(vote)
     weight += w
   }
-  const entry = weight < need ? null : placeProposal({ ...asked, votes: new Map(named.map(v => [v.by, v.entry])) })
+  const entry = placeProposal({ ...asked, votes: new Map(named.map(v => [v.by, v.entry])) })
   return entry === null ? null : { answer: hexToBytes(entry.id), votes: named.map(v => hexToBytes(v.id)).sort(compareBytes), throughMs: null }
 }
 

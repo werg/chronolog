@@ -33,6 +33,8 @@ export interface TopicEntry {
    * key: whoever stole one could otherwise put its own change before that.
    */
   readonly changes?: Readonly<Record<string, 1 | 2>>
+  /** A closing: it writes every topic, and everything dated before it is in or out. */
+  readonly closes?: true
 }
 
 /** A signer's clock, and how far ahead of it a change by a single key may be dated; twice as far for a strong one. That has to be more than one message takes and twice what two clocks differ by. */
@@ -67,9 +69,9 @@ const dueMs = (entry: TopicEntry, topic: string, last: TopicEntry | null, clock:
 
 export const inTime = (entry: TopicEntry, topic: string, last: TopicEntry | null, clock: PlaceClock): boolean => dueMs(entry, topic, last, clock) <= clock.nowMs
 
-/** Of two entries that can both come next, the stronger change, else the earlier one. */
-const goesFirst = (a: TopicEntry, b: TopicEntry, topic: string): boolean => {
-  const more = strength(a, topic) - strength(b, topic)
+/** Of two entries that can both come next, the stronger change, else one that has the first claim (`MayComeNext`), else the earlier one. */
+const goesFirst = (a: TopicEntry, b: TopicEntry, topic: string, claims: ReadonlySet<TopicEntry>): boolean => {
+  const more = strength(a, topic) - strength(b, topic) || Number(claims.has(a)) - Number(claims.has(b))
   return more > 0 || (more === 0 && comesBefore(a, b))
 }
 
@@ -80,9 +82,13 @@ const goesFirst = (a: TopicEntry, b: TopicEntry, topic: string): boolean => {
  * - `false`: it can't come there.
  * - `null`: what tells is missing here. Then it gets no vote, and the application asks for that.
  * - `waitMs`: it can. How long past its date a voter waits before naming it, so that an earlier one has
- *   time to come. Voters who differ in that are only slower.
+ *   time to come. Voters who differ in that are only slower. None where the first one ends the topic
+ *   anyway, as for a thing that is sold whole.
+ * - `first`: it goes before all others but a change. Where many entries want several things together
+ *   and come to nothing, whoever wants one of them alone would otherwise wait for each. If it hangs on
+ *   what came before, say `null` until that is settled: on `first` too, all who can say have to agree.
  */
-export type MayComeNext = (entry: TopicEntry, topic: string) => { readonly waitMs: number } | false | null
+export type MayComeNext = (entry: TopicEntry, topic: string) => { readonly waitMs: number; readonly first?: true } | false | null
 
 export interface PlaceNaming {
   readonly topic: string
@@ -92,19 +98,29 @@ export interface PlaceNaming {
   readonly clock: PlaceClock
   /** Since when this voter holds an entry. */
   readonly sinceMs: (id: string) => number
-  /** How long entries the application can't judge keep this voter from naming a later one, all of them together. Then it goes past them, or anybody could stop a topic with some that nobody can judge. */
+  /** How long entries the application can't judge keep this voter from naming a later one, all of them together. Then it goes past them, or anybody could stop a topic with some that nobody can judge. 0 where dates decide nothing. */
   readonly unknownMs: number
+  /**
+   * Of those it can't judge: this voter has named it in its author's topic, where it isn't decided yet.
+   * It keeps the voter from naming a later one for `decidingMs`, again all together. Otherwise whoever
+   * watches a buyer could be quicker each time. A closing waits for it however long that takes, or it
+   * would overtake a payment.
+   */
+  readonly deciding?: (entry: TopicEntry) => boolean
+  readonly decidingMs?: number
+  /** What only this voter knows against naming it. A proposal of it counts all the same, since it may be final by the others' votes. */
+  readonly pointless?: (entry: TopicEntry) => boolean
 }
 
 /**
  * What a signer votes for in a place: of the entries it holds that can come next and are in time, the
  * strongest change, else the earliest. Without a vote so far, `againMs` is when to look again, null if only something new can change it.
  */
-export function placeVote({ topic, last, held, mayComeNext, clock, sinceMs, unknownMs }: PlaceNaming): { readonly entry: TopicEntry | null; readonly againMs: number | null } {
+export function placeVote({ topic, last, held, mayComeNext, clock, sinceMs, unknownMs, deciding, decidingMs = unknownMs, pointless }: PlaceNaming): { readonly entry: TopicEntry | null; readonly againMs: number | null } {
   const { nowMs } = clock
   // `first` of those the application can judge; the others may go before it
   let first: TopicEntry | null = null, fromMs = 0, dueNext = Infinity
-  const judged: TopicEntry[] = [], unknown: TopicEntry[] = []
+  const judged: TopicEntry[] = [], unknown: TopicEntry[] = [], claims = new Set<TopicEntry>()
   for (const e of held) {
     if (!comesNext(e, topic, last)) continue
     const due = dueMs(e, topic, last, clock)
@@ -112,21 +128,27 @@ export function placeVote({ topic, last, held, mayComeNext, clock, sinceMs, unkn
     const may = mayComeNext(e, topic)
     if (may === false) continue
     if (may === null) { unknown.push(e); continue }
+    if (pointless?.(e) === true) continue
     judged.push(e)
-    if (first !== null && goesFirst(first, e, topic)) continue
+    if (may.first === true) claims.add(e)
+    if (first !== null && goesFirst(first, e, topic, claims)) continue
     first = e
     // By its date and not by when it came: whoever sends one after another, each dated earlier, puts nothing off
     fromMs = due + may.waitMs
   }
   if (first === null) return { entry: null, againMs: dueNext === Infinity ? null : dueNext }
   // However many of the others come one after another, they hold up the place once, from when the first that can be judged was here
-  const ahead = first, before = unknown.filter(e => goesFirst(e, ahead, topic))
+  const ahead = first, before = unknown.filter(e => goesFirst(e, ahead, topic, NONE))
+  // It names the closing once those are decided. Not for one that nobody can judge, or somebody could stop all closings
+  if (ahead.closes === true && unknown.some(e => e.atMs <= ahead.atMs && deciding?.(e) === true)) return { entry: null, againMs: dueNext === Infinity ? null : dueNext }
   if (before.length > 0) {
     const sinceFirst = judged.reduce((ms, e) => Math.min(ms, sinceMs(e.id)), Infinity)
-    fromMs = Math.max(fromMs, before.reduce((ms, e) => Math.max(ms, Math.min(sinceFirst, sinceMs(e.id)) + unknownMs), 0))
+    fromMs = Math.max(fromMs, before.reduce((ms, e) => Math.max(ms, Math.min(sinceFirst, sinceMs(e.id)) + (deciding?.(e) === true ? decidingMs : unknownMs)), 0))
   }
   return nowMs >= fromMs ? { entry: first, againMs: null } : { entry: null, againMs: Math.min(dueNext, fromMs) }
 }
+
+const NONE: ReadonlySet<TopicEntry> = new Set()
 
 function weightsFor(seg: SignerSegment, votes: PlaceVotes): ReadonlyMap<string, number> {
   const weights = new Map<string, number>()
@@ -190,6 +212,7 @@ export function placeProposal(input: {
   const voted = seg.signers.flatMap((s, i) => votes.has(s) ? [voteWeight(seg, i)] : []), weight = voted.reduce((a, b) => a + b, 0)
   if (voted.length !== votes.size || weight < enough || weight - Math.min(...voted) >= enough) return null
   const most = namedByMost(seg, votes)
+  const claims = new Set<TopicEntry>()
   let first: TopicEntry | null = null
   // One that more than half name is the one, whatever can't be judged beside it
   for (const id of most === null ? weightsFor(seg, votes).keys() : [most]) {
@@ -198,7 +221,9 @@ export function placeProposal(input: {
     const may = comesNext(entry, topic, last) && input.mayComeNext(entry, topic)
     if (may === null) return null
     if (most !== null) return may === false ? null : entry
-    if (may !== false && inTime(entry, topic, last, input.clock) && (first === null || goesFirst(entry, first, topic))) first = entry
+    if (may === false || !inTime(entry, topic, last, input.clock)) continue
+    if (may.first === true) claims.add(entry)
+    if (first === null || goesFirst(entry, first, topic, claims)) first = entry
   }
   return first
 }

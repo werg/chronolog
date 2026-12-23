@@ -300,12 +300,16 @@ first, a strong one (two keys, or switching a device off) before one by a single
 one there can come next, and only if the application lets it stand there (`MayComeNext`), above all because its
 author may write the topic. A voter names an entry some time after its date, so that an earlier one can still come.
 Counted from when it arrived, somebody could put that off for good by sending one after another, each dated a little earlier.
+Where only the first one gets anything, as with a thing that is sold whole, it names one at once.
 Where a voter can't tell yet whether an entry may come next, it asks for what is missing. Such entries hold up the others only once,
-however many there are, or anybody could stop a topic with some that nobody can judge. An entry counts when it is final in every topic it writes. It is out as soon as
+however many there are, or anybody could stop a topic with some that nobody can judge. The same goes for an entry that the voter has named in its author's topic
+and that isn't decided there yet, also where nothing else waits: otherwise whoever watches a buyer could be quicker each time.
+Once an entry over several things had a place there and came to nothing, whoever wants just this one goes first. An entry counts when it is final in every topic it writes. It is out as soon as
 one of them has gone past its date without it, and is then dated anew.
 An entry that writes two topics can wait up to 10 s after a strong change in one of them: it is dated after that change, and in the other topic nobody votes for it before its date. An ordinary entry may be dated up to
 now or right after the last one, and a change a few seconds ahead, so whoever is to be taken off can't get past it. A closing is an ordinary entry
-that writes every topic: once it is final, everything dated before it is in or out.
+that writes every topic: once it is final, everything dated before it is in or out. A voter leaves a topic out of it as long as
+an entry for that topic is being decided in its author's, or the closing would overtake a payment.
 
 If the signers do not agree, they settle that one place with Malachite. A proposal carries the votes of
 just enough signers to leave out no more than may lie, and they leave no choice (`placeProposal`): it is

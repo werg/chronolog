@@ -70,6 +70,9 @@ record in the journal, one answer. `SequenceCommittee` asks it for each batch. `
   doesn't know, it says nothing more on that question, and votes along on all others. If one turns up only after it has spoken, it says nothing more at all until the next start: somebody else may be using its key.
 - **New voters begin only behind a closing by the ones before,** up to where they start (`follow`). `open` refuses them until
   that closing is shown. Otherwise two sets of voters could each give an answer for the same time.
+- **After a step of the log everything is asked anew,** under that step ([ENTRY_FORMAT.md](ENTRY_FORMAT.md) §11, `under`). A step names its voters
+  itself (`named`). First they agree on the closing that everything goes on from, and then they have the say from there (`follow`), each with a new first word.
+  One vote is given under one step. A device that changes sides leaves its open questions (`leave`) and can take them up again.
 - **A proposal leaves its proposer no choice.** It names the first votes it rests on, and these allow one
   answer (`placeProposal`). A voter who lacks one of those votes, an entry they name, or what tells whether that
   entry may come next gives no vote. The host asks for it, first of all the proposer, who has to have it.

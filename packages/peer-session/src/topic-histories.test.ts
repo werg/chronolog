@@ -269,6 +269,70 @@ describe('the histories of topics', () => {
     const proposal = (...votes: string[]) => placeProposal({ policy: POLICY, segment: segment(6, 1), topic: 'A', last: null, entryOf: id => all.get(id), mayComeNext, clock, votes: new Map(votes.map((v, i) => ['s' + i, v])) })?.id ?? null
     expect([proposal('pay', 'pay', 'soon', 'soon', 'far2'), proposal('pay', 'pay', 'one', 'soon', 'far2'), proposal('far2', 'far2', 'far2', 'pay', 'pay')]).toEqual(['pay', 'one', 'far2'])
   })
+  describe('where a thing is sold, whole or in parts', () => {
+    const e = (id: string, atMs: number): TopicEntry => ({ id, atMs, writes: ['row'] }), may = { waitMs: 0 }
+    const seg = segment(4, 1), byId = (all: readonly TopicEntry[]) => (id: string) => all.find(x => x.id === id)
+    /** What a voter names of `held`, which came at the given times. */
+    const naming = (nowMs: number, held: readonly (readonly [TopicEntry, number])[], over: Partial<Parameters<typeof placeVote>[0]>) => {
+      const { entry, againMs } = placeVote({ topic: 'row', last: null, held: held.map(h => h[0]), mayComeNext: () => may, clock: { nowMs, aheadMs: 5_000 }, sinceMs: id => held.find(h => h[0].id === id)![1], unknownMs: 0, ...over })
+      return [entry?.id ?? null, againMs]
+    }
+
+    it('are cast at once, also beside one that nobody can judge', () => {
+      const buy = e('buy', 100), odd = e('odd', 50)
+      expect(naming(100, [[buy, 100], [odd, 60]], { mayComeNext: x => x === odd ? null : may })).toEqual(['buy', null])
+    })
+
+    it('are cast for the watched buyer, whose payment this voter named and that is not decided yet', () => {
+      const buyer = e('buyer', 100), rival = e('rival', 150)
+      const seen = { deciding: (x: TopicEntry) => x === buyer, decidingMs: 300, mayComeNext: (x: TopicEntry) => x === buyer ? null : may }
+      expect(naming(160, [[buyer, 110], [rival, 160]], seen)).toEqual([null, 410])
+      // Decided in between: it is named, and the rival comes after it
+      expect(naming(300, [[buyer, 110], [rival, 160]], { ...seen, mayComeNext: () => may })).toEqual(['buyer', null])
+      expect(naming(410, [[buyer, 110], [rival, 160]], seen)).toEqual(['rival', null])
+    })
+
+    it('wait once for however many of those come one after another, each dated earlier', () => {
+      const real = e('real', 1_000), stream = Array.from({ length: 20 }, (_, i) => [e(`s${i}`, 999 - i), 1_050 + 50 * i] as const)
+      const held = (nowMs: number) => [[real, 1_000] as const, ...stream.filter(s => s[1] <= nowMs)]
+      const over = { deciding: (x: TopicEntry) => x !== real, decidingMs: 300, mayComeNext: (x: TopicEntry) => x === real ? may : null }
+      const at = Array.from({ length: 200 }, (_, i) => 1_000 + 10 * i).find(ms => ms > 1_050 && naming(ms, held(ms), over)[0] === 'real')
+      expect(at).toBe(1_300)
+    })
+
+    it('go to whoever wants it alone, once somebody who wanted it with others came to nothing, but a change goes before', () => {
+      const several = Array.from({ length: 5 }, (_, i) => e(`many${i}`, 100 + i)), alone = e('alone', 200), change: TopicEntry = { ...e('change', 300), changes: { row: 1 } }
+      const held = [...several, alone].map(x => [x, x.atMs] as const), first = { mayComeNext: (x: TopicEntry) => x === alone ? { waitMs: 0, first: true as const } : may }
+      expect(naming(200, held, {})).toEqual(['many0', null])
+      expect(naming(200, held, first)).toEqual(['alone', null])
+      expect(naming(200, [...held, [change, 200]], first)).toEqual(['change', null])
+      // A proposal goes by the same order, unless more than half have named another one
+      const propose = (...votes: string[]) => placeProposal({ policy: POLICY, segment: seg, topic: 'row', last: null, votes: new Map(votes.map((v, i) => [`s${i}`, v])), entryOf: byId([...several, alone]), clock: { nowMs: 200, aheadMs: 5_000 }, ...first })?.id
+      expect(propose('many0', 'alone', 'many1')).toBe('alone')
+      expect(propose('many0', 'alone', 'many0')).toBe('many0')
+    })
+
+    it('are cast for nothing that this voter knows to be pointless, and it still takes a proposal of it', () => {
+      const gone = e('gone', 100), other = e('other', 200), pointless = (x: TopicEntry) => x === gone
+      expect(naming(200, [[gone, 100]], { pointless })).toEqual([null, null])
+      expect(naming(200, [[gone, 100], [other, 200]], { pointless })).toEqual(['other', null])
+      const propose = (...votes: string[]) => placeProposal({ policy: POLICY, segment: seg, topic: 'row', last: null, votes: new Map(votes.map((v, i) => [`s${i}`, v])), entryOf: byId([gone, other]), clock: { nowMs: 200, aheadMs: 5_000 }, mayComeNext: () => may })?.id
+      expect(propose('gone', 'gone', 'other')).toBe('gone')
+      expect(propose('gone', 'other', 'nothing')).toBeUndefined()
+    })
+
+    it('leave a topic out of a closing while a payment for it is being decided, and never for one that nobody can judge', () => {
+      const pay = e('pay', 100), late = e('late', 201), closing: TopicEntry = { ...e('closing', 200), closes: true }, held = [[pay, 110], [closing, 200]] as const
+      const over = (being: boolean) => ({ deciding: (x: TopicEntry) => being && x === pay, decidingMs: 300, unknownMs: 300, mayComeNext: (x: TopicEntry) => x === pay ? null : may })
+      expect(naming(200, held, over(true))).toEqual([null, null])
+      expect(naming(1_000_000, held, over(true))).toEqual([null, null])
+      expect(naming(410, held, over(false))).toEqual(['closing', null])
+      expect(naming(1_000_000, held, {})).toEqual(['pay', null])
+      // One dated after the closing keeps nothing out
+      expect(naming(500, [[closing, 200], [late, 210]], { deciding: x => x === late, mayComeNext: x => x === late ? null : may })).toEqual(['closing', null])
+    })
+  })
+
   it('leave an entry without effect that is in one topic and out in another, and hold up nobody', () => {
     const e = (id: string, atMs: number, ...writes: string[]): TopicEntry => ({ id, atMs, writes })
     // Each came first in one of two topics, and they write both
