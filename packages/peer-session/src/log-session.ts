@@ -47,9 +47,10 @@ import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type DomainFoldHeads, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks } from '@chronolog/records'
+import { FoldedTail } from './folded-tail.js'
 import { domainFactKey, factsNamedIn, AUTHORITY_DOMAIN, applyAuthorityFact, epochReaderExpired, prepareAuthorityHooks, bindingProgramHash, guestLimitsOf, opensGuestWrites, opensWrites, registryAt, type BindRegister, createAuthorityFact, signHostRequest, type JoinAttestation, isBindConfig, credentialOf, credentialPart, guestNamePart, type DelegationGrant, type DelegationViewChanges, type AuthorityAssertion, type HostRequestAction, type SignedHostRequest, laterSignedInGuest, signedInGuestOf, type SignedInGuest } from './datalog-authority.js'
 import { LogAuthorityView } from './log-authority-view.js'
 import { bindingDerivations, queryTopics, isDeterministicSandboxCode, ModulePrograms, type ModuleProgram } from './log-programs.js'
@@ -266,7 +267,9 @@ interface FoldRowsOptions {
   readonly programs?: ModulePrograms | null
   readonly tried?: Set<string>
   /** A fact is folded in order: the engine holds exactly the rows up to it. */
-  readonly committed?: (row: LogRow) => void
+  readonly committed?: (row: LogRow, folded: FoldedFact) => void
+  /** What some of the rows came to on the live fold, after the same facts: taken over, not folded again. */
+  readonly folded?: FoldedTail
   /** A fact has its outcomes, in order or ahead of it (`DomainFoldEngine.ahead`). */
   readonly shown?: (row: LogRow, outcomes: readonly CommandOutcomeRecord[]) => void
   /** The last bindings are in place: facts under them may join from here on. */
@@ -292,12 +295,17 @@ interface LiveRun {
   boundAt: number | null
   /** The folds joined to it, still going on. */
   readonly joined: Set<Promise<unknown>>
+  /** What its facts past the final ones came to, and how many are final. */
+  readonly folded: FoldedTail
+  readonly finalCount: number
   /** Who waits for a fact's outcomes. */
   readonly waiting: Map<string, (outcomes: readonly CommandOutcomeRecord[]) => void>
   /** Resolves when it is over, however it ended; `done` rejects when it broke. */
   readonly over: Promise<void>
   readonly done: Promise<void>
 }
+/** The facts a kept fold holds, and what it folded them under. */
+type FoldBasis = Pick<LiveRun, 'authorityVersion' | 'authorityIds' | 'withdrawn' | 'base'> & { readonly items: readonly FoldItem[] }
 /** Read-ahead on a content fault of a public fold: requests per fold, nodes per request, nodes per fault. */
 const READ_AHEAD_WINDOWS = 256
 const READ_AHEAD_REQUEST_NODES = 24
@@ -4749,7 +4757,7 @@ export class LogSession {
    * fetched for in this pass) is not asked for again.
    */
   #fold(engine: DomainFoldEngine, rows: readonly FoldRow[], tried = new Set<string>(), scratch?: FoldScratch): Promise<readonly CommandOutcomeRecord[]> {
-    this.#costs.add('foldedFacts', rows.length)
+    this.#costs.add('foldedFacts', rows.filter(r => r.folded === undefined).length)
     if (engine.label === 'public' && scratch === undefined) this.#idleRecent(rows.map(r => r.fact))
     // A scratchpad reads its parent's content, but every fill (read-ahead included) goes into its
     // own disposable overlay; closing it cancels the requests still out.
@@ -8682,6 +8690,8 @@ export class LogSession {
     readonly authorityIds: ReadonlySet<string>
     readonly withdrawn: ReadonlySet<string>
     readonly kept: { count: number; engine: DomainFoldEngine }[]
+    /** What its facts past the final ones came to. */
+    readonly folded: FoldedTail
     /** The settled engine the live fold went on from, and how many final facts it holds. */
     readonly settled: { readonly engine: DomainFoldEngine; readonly applied: number }
     /** The checkpoint base it started from (none: the domain's whole history). */
@@ -8719,7 +8729,7 @@ export class LogSession {
    * (an installed or rebased checkpoint: its state replaces everything before it), or the latest
    * withdrawals (they apply to every fact) changed.
    */
-  #liveStanding(domain: string, held: { readonly items: readonly FoldItem[]; readonly authorityVersion: number; readonly authorityIds: ReadonlySet<string>; readonly withdrawn: ReadonlySet<string>; readonly base: { readonly throughMs: number; readonly stateRoot: string } | undefined }): number {
+  #liveStanding(domain: string, held: FoldBasis): number {
     const view = this.#authorityView
     if (!sameCheckpointBase(held.base, this.#checkpointBases.get(domain))) return -1
     if ((view?.version ?? -1) === held.authorityVersion) return held.items.length
@@ -8773,19 +8783,21 @@ export class LogSession {
   }
 
   /** `rows` as the engine takes them: each at its own place in the log. */
-  #placed(domain: string, rows: readonly LogRow[], options: Pick<FoldRowsOptions, 'live' | 'committed' | 'shown'>): FoldRow[] {
+  #placed(domain: string, rows: readonly LogRow[], options: Pick<FoldRowsOptions, 'live' | 'committed' | 'shown' | 'folded'>): FoldRow[] {
     const authority = this.#makeAuthorityOracle(), view = this.#authorityView
     return rows.map(row => {
-      const { id, fact, t } = row
+      const { id, fact, t } = row, taken = options.folded?.get(id)
       return {
         fact, authority, authorityPosition: t, timeMs: t,
         ...(options.live === true && options.shown !== undefined ? { basis: view?.version ?? -1 } : {}),
+        ...(taken !== undefined ? { folded: taken } : {}),
         // What this fold of the fact uses replaces what an earlier fold of it used
         ...(options.live === true ? { begin: () => { this.#factSteps.delete(id) } } : {}),
         ...(options.shown !== undefined ? { shown: (o: readonly CommandOutcomeRecord[]) => options.shown!(row, o) } : {}),
-        committed: () => {
-          if (options.live === true) this.#foldedNow(domain, id)
-          options.committed?.(row)
+        committed: folded => {
+          // What is taken over ran no program: it was counted, and its steps kept, where it folded
+          if (options.live === true && taken === undefined) this.#foldedNow(domain, id)
+          options.committed?.(row, folded)
         },
       }
     })
@@ -8837,15 +8849,21 @@ export class LogSession {
   }
 
   #keepLive(domain: string, engine: DomainFoldEngine, rows: readonly FoldItem[], kept: { count: number; engine: DomainFoldEngine }[], settled: { readonly engine: DomainFoldEngine; readonly applied: number },
-    under?: Pick<LiveRun, 'authorityVersion' | 'authorityIds' | 'withdrawn' | 'base'>): void {
+    folded: FoldedTail, under?: Pick<LiveRun, 'authorityVersion' | 'authorityIds' | 'withdrawn' | 'base'>): void {
     const view = this.#authorityView
     this.#liveFolds.set(domain, {
       engine, items: rows.map(itemOf), kept: keptLiveCopies(kept, rows.length), settled,
+      folded: FoldedTail.of(folded, rows.slice(settled.applied).map(r => r.id)),
       // The authority its facts folded under: one that changed since is noticed (`#liveStanding`)
       authorityVersion: under?.authorityVersion ?? view?.version ?? -1,
       authorityIds: under?.authorityIds ?? new Set(view?.facts().keys() ?? []), withdrawn: under?.withdrawn ?? this.#withdrawnNow(domain),
       base: under === undefined ? this.#checkpointBases.get(domain) : under.base,
     })
+  }
+
+  /** How many facts of the kept live fold are the start of `rows` and still fold as they did (-1: none, not even its base). */
+  #liveValid(domain: string, held: FoldBasis, rows: readonly FoldItem[]): number {
+    return Math.min(this.#foldedAlike(domain, held.items, rows), this.#liveStanding(domain, held))
   }
 
   /**
@@ -8859,7 +8877,7 @@ export class LogSession {
   #resumeLive(domain: string, rows: readonly FoldItem[], atLeast: number): { readonly count: number; readonly whole: boolean; engine(): DomainFoldEngine; readonly kept: readonly { count: number; engine: DomainFoldEngine }[] } | null {
     const held = this.#liveFolds.get(domain)
     if (held === undefined) return null
-    const valid = Math.min(this.#foldedAlike(domain, held.items, rows), this.#liveStanding(domain, held))
+    const valid = this.#liveValid(domain, held, rows)
     if (valid < 0) return null
     const last = held.items[held.items.length - 1]
     if (valid === held.items.length && valid >= atLeast && this.#engines.get(domain) === held.engine && (last === undefined || this.#bindingsStand(domain, positionOf(last)))) {
@@ -8879,7 +8897,7 @@ export class LogSession {
    * Start folding `todo` onto `from.engine`, which holds `from.items`. Returns at once: the run goes
    * on, facts may join it (`#join`), and `end` runs when nothing of it is left to fold.
    */
-  #startRun(domain: string, from: { readonly engine: DomainFoldEngine; readonly items: readonly FoldItem[]; readonly visible: boolean; readonly tried?: Set<string>; readonly drops?: number; readonly withdrawn?: ReadonlySet<string> }, todo: readonly LogRow[],
+  #startRun(domain: string, from: { readonly engine: DomainFoldEngine; readonly items: readonly FoldItem[]; readonly visible: boolean; readonly tried?: Set<string>; readonly drops?: number; readonly withdrawn?: ReadonlySet<string>; readonly folded: FoldedTail; readonly finalCount: number }, todo: readonly LogRow[],
     committed: (run: LiveRun) => void, end: (run: LiveRun, stopped: FoldInterruptedError | null) => Promise<void> | void): LiveRun {
     const view = this.#authorityView
     let over!: () => void
@@ -8888,6 +8906,7 @@ export class LogSession {
       authorityVersion: view?.version ?? -1,
       authorityIds: new Set(view?.facts().keys() ?? []), withdrawn: from.withdrawn ?? this.#withdrawnNow(domain),
       base: this.#checkpointBases.get(domain), drops: from.drops ?? this.#foldDrops(domain), tried: from.tried ?? new Set(), visible: from.visible, boundAt: null,
+      folded: FoldedTail.of(from.folded), finalCount: from.finalCount,
       joined: new Set(), waiting: new Map(), over: new Promise<void>(resolve => { over = resolve }), done: Promise.resolve(),
     }
     this.#runs.set(domain, run)
@@ -8978,7 +8997,8 @@ export class LogSession {
   #runOptions(domain: string, run: LiveRun): FoldRowsOptions {
     return {
       live: true, tried: run.tried,
-      committed: () => {
+      committed: ({ id }, folded) => {
+        if (run.committed >= run.finalCount) run.folded.add(id, folded)
         run.committed++
         this.#runCommitted.get(run)?.(run)
       },
@@ -9068,7 +9088,7 @@ export class LogSession {
       while (insertAt > 0 && compareFolded(row, held.items[insertAt - 1]!) < 0) insertAt--
       if (insertAt >= held.settled.applied) {
         this.#foldedHere.add(factId)
-        this.#keepLive(domain, held.engine, [...held.items.slice(0, insertAt), row, ...held.items.slice(insertAt)], held.kept.filter(k => k.count <= insertAt), held.settled)
+        this.#keepLive(domain, held.engine, [...held.items.slice(0, insertAt), row, ...held.items.slice(insertAt)], held.kept.filter(k => k.count <= insertAt), held.settled, held.folded)
         this.#afterAppend(domain)
         return { outcomes: Promise.resolve([]) }
       }
@@ -9081,17 +9101,17 @@ export class LogSession {
       this.#foldedNow(domain, factId)
       this.#factSteps.set(factId, prepared.tables)
       const items = [...held.items, row]
-      this.#keepLive(domain, prepared.engine, items, items.length % LIVE_KEEP_EVERY === 0 ? [...held.kept, { count: items.length, engine: prepared.engine.clone() }] : held.kept, held.settled)
+      this.#keepLive(domain, prepared.engine, items, items.length % LIVE_KEEP_EVERY === 0 ? [...held.kept, { count: items.length, engine: prepared.engine.clone() }] : held.kept, held.settled, FoldedTail.of(held.folded).add(factId, prepared.folded))
       this.#afterAppend(domain)
       perfCount('session.live-fold.promoted')
       return { outcomes: Promise.resolve(prepared.result) }
     }
     const kept = [...held.kept]
-    const run = this.#startRun(domain, { engine: held.engine, items: held.items, visible: true }, [row],
+    const run = this.#startRun(domain, { engine: held.engine, items: held.items, visible: true, folded: held.folded, finalCount: held.settled.applied }, [row],
       going => { if (going.committed % LIVE_KEEP_EVERY === 0) kept.push({ count: going.committed, engine: going.engine.clone() }) },
       (going, stopped) => {
         this.#setInterruption(domain, stopped)
-        this.#keepLive(domain, going.engine, going.items.slice(0, going.committed), kept, held.settled, going)
+        this.#keepLive(domain, going.engine, going.items.slice(0, going.committed), kept, held.settled, going.folded, going)
         this.#afterAppend(domain)
       })
     return { outcomes: this.#outcomeIn(run, factId, fact.parts.length) }
@@ -9229,19 +9249,26 @@ export class LogSession {
         { count: 0, engine: fresh },
       ]
       const start = starts.reduce((a, b) => b.count > a.count ? b : a)
+      // What the live fold's facts came to, as far as it folded what is held now, in the order of now
+      const folded = FoldedTail.of(tip?.folded, tip === undefined ? [] : rows.slice(tip.settled.applied, Math.max(0, this.#liveValid(domain, tip, rows))).map(r => r.id))
       // The final prefix is kept apart, for checkpoints and final reads: a copy of the live fold as it
-      // passes the cut, or, where the live fold is past it already, folded on from the last one
+      // passes the cut, or, where the live fold is past it already, the last one gone on with what
+      // the live fold's facts came to
       let settled: { engine: DomainFoldEngine; applied: number } | null = null
       let interruption: FoldInterruptedError | null = null
       if (start.count >= finalCount) {
-        const from = start.whole === true && start.count === finalCount && this.#programs.size === 0 && !this.#interrupted.has(domain) && !(reuseCached && cached.applied === finalCount)
+        const from = reuseCached && cached.applied < finalCount && final.slice(cached.applied).every(r => folded.has(r.id))
+          ? { engine: cached.engine, applied: cached.applied }
+          : start.whole === true && start.count === finalCount && this.#programs.size === 0 && !this.#interrupted.has(domain) && !(reuseCached && cached.applied === finalCount)
           ? { engine: (await start.engine()).clone(), applied: finalCount }
           : resumed?.kept.filter(k => k.count <= finalCount && k.count > (kept?.applied ?? (reuseCached ? cached.applied : -1))).map(k => ({ engine: k.engine.clone(), applied: k.count })).at(-1) ??
             (kept !== null ? { engine: kept.settled, applied: kept.applied } : reuseCached ? { engine: cached.engine, applied: cached.applied } : { engine: await fresh(), applied: 0 })
         if (from.applied === finalCount && !(reuseCached && cached.applied === finalCount)) perfCount('session.live-fold.promoted', finalCount - (reuseCached ? cached.applied : 0))
-        const todo = final.slice(from.applied)
-        await prefetch(todo)
-        try { await this.#foldRows(from.engine, domain, todo, { live: true, tried, committed: () => { from.applied++ } }) }
+        const todo = final.slice(from.applied), again = todo.filter(r => !folded.has(r.id))
+        await prefetch(again)
+        if (todo.length > again.length) perfCount('session.live-fold.taken', todo.length - again.length)
+        if (again.length > 0) perfCount('session.live-fold.again', again.length)
+        try { await this.#foldRows(from.engine, domain, todo, { live: true, tried, folded, committed: () => { from.applied++ } }) }
         catch (err) {
           if (!(err instanceof FoldInterruptedError)) throw err
           interruption = err
@@ -9263,7 +9290,7 @@ export class LogSession {
       await prefetch(todo)
       // Readers follow it unless it folds again what they already see
       const visible = tip === undefined || (start === resumed && resumed.whole) || count >= tip.items.length
-      const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops, withdrawn }, todo, going => {
+      const run = this.#startRun(domain, { engine, items: rows.slice(0, count), visible, tried, drops, withdrawn, finalCount, folded }, todo, going => {
         if (settled === null && going.committed === finalCount) settled = { engine: going.engine.clone(), applied: finalCount }
         if (copyAt(going.committed, going.items.length)) copies.push({ count: going.committed, engine: going.engine.clone() })
       }, async (going, stopped) => {
@@ -9284,7 +9311,7 @@ export class LogSession {
         if (this.#appStates.has(domain)) queueMicrotask(() => { void this.#askAppState(domain) })
         this.#setInterruption(domain, interruption)
         this.#engines.set(domain, going.engine)
-        this.#keepLive(domain, going.engine, going.items.slice(0, going.committed), copies, settled, going)
+        this.#keepLive(domain, going.engine, going.items.slice(0, going.committed), copies, settled, going.folded, going)
         this.#captureFold(domain)
         const known = this.#knownFacts.get(domain)!
         this.#shownFolds.set(domain, { settled: records, settledCount: settled.applied, provisional: going.items.slice(finalCount, going.committed).flatMap(r => known.get(r.id) ?? []) })

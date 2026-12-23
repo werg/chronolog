@@ -15,6 +15,10 @@ A domain fold runs independent facts at the same time. Every replica still ends 
 
 A run about to do costly work calls `ctx.beforeWork()`. The engine stops it there if what it has read so far may still change, and starts it again once that is settled. A derivation that is already answered does not call it. Facts expected to change nothing (`keep`) do not count, so long runs go on beside each other. Where a trusted claim of the step does not hold on what was read, it calls `ctx.beforeWork(true)`: its author claimed it at the fact's turn, so the run waits for every fact before it and takes the claim then.
 
+## Final facts
+
+A session keeps two folds of a domain: the live one, which it shows, and the final one, which final reads and checkpoints use. When facts turn final under newer ones, the final fold takes over what each came to on the live one (`FoldRow.folded`: the topic states, outcomes and heads its commit puts in place) and runs no program. This holds only while the live fold has the same facts before it, in the same order, and no authority fact, withdrawal or checkpoint since then judges them otherwise. Any other fact runs again. A session keeps this for the oldest facts that are not final, at most 512 of them or 16 MB of topic states (`folded-tail.ts`).
+
 ## Derived applies
 
 A reducer part may return `applies: [topic, ...]`. Right after the part, the fold runs `applyFrom { topic: <part topic> }` on each listed topic, as the same author, in the same fact, with the part's meter, seals and postconditions. The author needs `write` on each topic, and each topic must be a bound topic of the domain. The part's outcome covers its applies. If an apply refuses, the part is refused with the apply's reason, and the fact rolls back as usual. There are no extra outcome indexes or receipts.

@@ -52,12 +52,21 @@ interface FactRun {
   readonly reads: Map<string, FactRun | null>
   /** The keys its commit writes. */
   writes: readonly string[]
+  /** The topic states its commit puts in place. */
+  states: readonly unknown[]
   readonly outcomes: CommandOutcomeRecord[]
   /** A fact given since goes before it, and it may have read what that one writes. */
   torn?: boolean
   /** Put what it staged into an engine: the ordered one at its turn, or the view ahead before that. */
-  commit?: (into: DomainFoldEngine) => void
+  commit?: (into: DomainFoldEngine, run: FactRun) => void
 }
+
+/**
+ * What folding a fact came to, for another engine that holds exactly the same facts before it and
+ * judges it the same: it takes this over and runs no program (`FoldRow.folded`). It keeps the topic
+ * states the fact wrote alive.
+ */
+export type FoldedFact = Pick<FactRun, 'writes' | 'states' | 'outcomes' | 'commit'>
 
 /** What a fact says of itself before it runs. */
 interface FactPlan {
@@ -113,7 +122,7 @@ const FOLD_AHEAD = 128
 const NOTHING: ReadonlySet<string> = new Set()
 
 /** Never a version: a run that read one key before and after a change of it stands nowhere. */
-const TORN: FactRun = Object.freeze({ reads: new Map(), writes: [], outcomes: [] })
+const TORN: FactRun = Object.freeze({ reads: new Map(), writes: [], states: [], outcomes: [] })
 const HEADS = '\0heads'
 const headKey = (topic: string): string => `${topic}\0head`
 const authorKey = (principal: string): string => `${principal}\0author`
@@ -295,7 +304,9 @@ export interface FoldRow {
   /** Called whenever its programs are about to run: again when a run ahead of its turn went stale. */
   readonly begin?: () => void
   /** Called when it is folded in order: the engine holds exactly the facts up to it. */
-  readonly committed?: () => void
+  readonly committed?: (folded: FoldedFact) => void
+  /** What it came to on another engine, after the same facts: taken over as it is. */
+  readonly folded?: FoldedFact
   /** Its outcomes, once it is folded: at its turn, or ahead of it when it rests on nothing unfinished. */
   readonly shown?: (outcomes: readonly CommandOutcomeRecord[]) => void
 }
@@ -908,7 +919,7 @@ export class DomainFoldEngine {
       let at = 0
       for (const row of rows) {
         const kept = left?.get(computeFactId(row.fact))
-        const job: FoldJob = kept !== undefined && kept.basis === row.basis ? { row, call, state: 'done', run: kept.run } : { row, call, state: 'waiting' }
+        const job: FoldJob = row.folded !== undefined ? { row, call, state: 'done', run: { ...row.folded, reads: new Map() } } : kept !== undefined && kept.basis === row.basis ? { row, call, state: 'done', run: kept.run } : { row, call, state: 'waiting' }
         while (at < this.#jobs.length && (at >= held || inLogOrder(this.#jobs[at]!.row, row))) at++
         if (at < this.#jobs.length) {
           // The oldest no longer is: its run noted nothing it read
@@ -981,7 +992,7 @@ export class DomainFoldEngine {
   }
 
   #apply(run: FactRun): void {
-    run.commit?.(this)
+    run.commit?.(this, run)
     for (const rec of run.outcomes) {
       // Its result is the topic's to keep, or to let go
       const { result, ...outcome } = rec
@@ -990,7 +1001,7 @@ export class DomainFoldEngine {
   }
 
   #start(job: FoldJob, base: DomainFoldEngine, noted: boolean): void {
-    const run: FactRun = { reads: new Map(), writes: [], outcomes: [] }
+    const run: FactRun = { reads: new Map(), writes: [], states: [], outcomes: [] }
     job.state = 'running'
     job.run = run
     this.#active++
@@ -1055,7 +1066,7 @@ export class DomainFoldEngine {
       this.#apply(run!)
       call.outcomes.push(...run!.outcomes)
       jobs.shift()
-      row.committed?.()
+      row.committed?.({ writes: run!.writes, states: run!.states, outcomes: run!.outcomes, ...(run!.commit !== undefined ? { commit: run!.commit } : {}) })
       if (!head.told) row.shown?.(run!.outcomes)
       if (++call.facts === call.total) call.resolve(call.outcomes)
     }
@@ -1161,6 +1172,40 @@ export class DomainFoldEngine {
       if (!this.topics.has(a.topic) || (this.#lastOps.get(a.topic) ?? null) !== a.lastOpId) return `ASSUMPTION_FAILED:${a.topic}`
     }
     return null
+  }
+
+  /** Commit what a fact staged, all at once. Made apart from the run, so that keeping it (`FoldedFact`) keeps nothing else of the run. */
+  static #commitOf({ stagedState, stagedBindings, stagedDynamicTopics, stagedResults, written, factId, author, timeMs, importedId }: {
+    readonly stagedState: ReadonlyMap<string, unknown>
+    readonly stagedBindings: ReadonlyMap<string, string>
+    readonly stagedDynamicTopics: ReadonlySet<string>
+    readonly stagedResults: readonly { readonly topic: string; readonly keep: number; readonly record: WriteResult }[]
+    readonly written: readonly string[]
+    readonly factId: string
+    /** The author's principal id. */
+    readonly author: string
+    readonly timeMs: number
+    readonly importedId: string | null
+  }): NonNullable<FactRun['commit']> {
+    return (into, run) => {
+      for (const t of stagedDynamicTopics) (into.topics as Set<string>).add(t)
+      for (const [t, nextVal] of stagedState) into.#state.set(t, nextVal)
+      for (const { topic, keep, record } of stagedResults) into.#results.set(topic, [...into.getTopicResults(topic), record].slice(-keep))
+      for (const [t, nextHash] of stagedBindings) into.#bindings.set(t, nextHash)
+      for (const t of written) {
+        into.#lastOps.set(t, factId)
+        into.#commitment.topic(t)
+      }
+      for (const k of run.writes) into.#versions.set(k, run)
+      if (written.length > 0) {
+        into.#authorLastOps.set(author, { opId: factId, authorTimestampMs: timeMs })
+        into.#commitment.author(author)
+      }
+      if (importedId !== null) {
+        into.#imported.add(importedId)
+        into.#commitment.imported(importedId)
+      }
+    }
   }
 
   /** Run one fact's programs on this engine's state into `run`: nothing changes until it commits. */
@@ -1627,26 +1672,8 @@ export class DomainFoldEngine {
           // What the fact writes: its parts' topics and their derived applies' (every one staged)
           const written = [...new Set([...stagedState.keys(), ...kept])]
           run.writes = [...stagedState.keys(), ...(written.length > 0 ? [...written.map(headKey), authorKey(authorPrincipalIdHex), HEADS] : [])]
-          run.commit = into => {
-            // Commit all staged dynamic topics, topic states and bindings atomically
-            for (const t of stagedDynamicTopics) (into.topics as Set<string>).add(t)
-            for (const [t, nextVal] of stagedState) into.#state.set(t, nextVal)
-            for (const { topic, keep, record } of stagedResults) into.#results.set(topic, [...into.getTopicResults(topic), record].slice(-keep))
-            for (const [t, nextHash] of stagedBindings) into.#bindings.set(t, nextHash)
-            for (const t of written) {
-              into.#lastOps.set(t, factId)
-              into.#commitment.topic(t)
-            }
-            for (const k of run.writes) into.#versions.set(k, run)
-            if (written.length > 0) {
-              into.#authorLastOps.set(authorPrincipalIdHex, { opId: factId, authorTimestampMs: effectiveTimeMs })
-              into.#commitment.author(authorPrincipalIdHex)
-            }
-            if (importedId !== null) {
-              into.#imported.add(importedId)
-              into.#commitment.imported(importedId)
-            }
-          }
+          run.states = [...stagedState.values()]
+          run.commit = DomainFoldEngine.#commitOf({ stagedState, stagedBindings, stagedDynamicTopics, stagedResults, written, factId, author: authorPrincipalIdHex, timeMs: effectiveTimeMs, importedId })
         }
 
         for (const rec of stagedOutcomes) {
