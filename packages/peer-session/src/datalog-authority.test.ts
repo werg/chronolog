@@ -5,6 +5,8 @@ import { describe, expect, it } from 'vitest'
 import {
   ANYONE,
   authorityCounters,
+  cohortUntil,
+  NEVER,
   PAGE,
   resetAuthorityCounters,
   SIGNED_IN,
@@ -1269,8 +1271,8 @@ describe('open grants, organization groups and join requests', () => {
 describe('quorum governance', () => {
   const nonce = (i: number) => i.toString(16).padStart(32, '0')
   /** An owner, two admins of account a (two devices), one of account b, and a writer; approvers: holders of admit. */
-  function org() {
-    const s = setup()
+  function org(overrides?: Partial<AuthorityGenesis>) {
+    const s = setup(overrides)
     const [a1, a2, b, writer] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     expect(s.submit(s.owner, [
       ...admitAs(a1.publicKeyHex, 'admin', 'acct:a'),
@@ -1452,6 +1454,103 @@ describe('quorum governance', () => {
     expect(s.regs().proposals.has(solo.id)).toBe(false)
     expect(s.regs().grants.has(grantKey('org:github-org:acme', 'writer', PAGE))).toBe(true)
     expectReplayAgrees(s)
+  })
+
+  describe('whom nobody lists', () => {
+    const UNLISTED: QuorumConfig = { gated: ['@anyone', '@invite', '@signed-in', 'org:*'], threshold: 2, approvers: 'holders:admit' }
+    const REFUSED = { ok: false, code: 'AUTHORITY_QUORUM_REQUIRED' }
+    const under = (quorum: QuorumConfig = UNLISTED) => {
+      const s = org({ grants: [] })
+      expect(s.submit(s.owner, [{ relation: 'quorum', quorum }]).ok).toBe(true)
+      return s
+    }
+    const joins = (member: string, group = 'grp:all'): AuthorityAssertion => ({ relation: 'group_member', group, member })
+
+    // An organization is in a group that nothing is given to. Neither half alone gives it anything, and whichever comes second opens the page
+    it('two halves that open the page only together need the quorum, in either order', () => {
+      const ACME = 'org:github-org:acme', halves = [joins('grp:inner'), grant('grp:all', 'reader')]
+      for (const [first, second] of [[halves[0]!, halves[1]!], [halves[1]!, halves[0]!]] as const) {
+        const s = under()
+        expect(s.submit(s.b, [joins(ACME, 'grp:inner')]).ok).toBe(true)
+        expect(s.submit(s.a1, [first]).ok).toBe(true)
+        expect(s.submit(s.b, [second])).toMatchObject(REFUSED)
+        const { id } = s.propose(s.b, [second], 1)
+        expect(s.endorse(s.a1, id).ok).toBe(true)
+        expect(cohortUntil(authorityStateOf(s.genesis, s.regs()), ACME, ['read'], PAGE)).toBe(NEVER)
+        expectReplayAgrees(s)
+      }
+      // Both in one fact
+      const s = under()
+      expect(s.submit(s.a1, [joins(ACME, 'grp:inner')]).ok).toBe(true)
+      expect(s.submit(s.b, halves)).toMatchObject(REFUSED)
+    })
+
+    it('gates only what gives them more: closing, shortening and what others get stay direct', () => {
+      const s = org({ grants: [] })
+      expect(s.submit(s.owner, [grant(ANYONE, 'reader'), grant(SIGNED_IN, 'writer', PAGE, 5_000), { relation: 'quorum', quorum: UNLISTED }]).ok).toBe(true)
+      expect(s.submit(s.a1, [grant(SIGNED_IN, 'writer', PAGE, 9_000)])).toMatchObject(REFUSED)
+      expect(s.submit(s.a1, [grant(SIGNED_IN, 'writer', PAGE, 4_000)]).ok).toBe(true)
+      // Every sign-in reads already, as anybody does; to write is more
+      expect(s.submit(s.a1, [grant('org:github-org:acme', 'reader')]).ok).toBe(true)
+      expect(s.submit(s.a1, [grant('org:github-org:acme', 'writer')])).toMatchObject(REFUSED)
+      expect(s.submit(s.a1, [revokeGrant(ANYONE, 'reader')]).ok).toBe(true)
+      expect(s.submit(s.a1, [grant(ANYONE, 'reader')])).toMatchObject(REFUSED)
+      expect(s.submit(s.a1, [grant(account('acct:x'), 'writer'), grant('grp:team', 'writer')]).ok).toBe(true)
+    })
+
+    it('a role with more in it, inheritance let through, and entry without approval are more', () => {
+      const visitor = (...caps: string[]): AuthorityAssertion => ({ relation: 'role', name: 'visitor', label: 'Visitor', caps })
+      const s = org({ grants: [] })
+      expect(s.submit(s.owner, [visitor('read')]).ok).toBe(true)
+      expect(s.submit(s.owner, [
+        grant(SIGNED_IN, 'visitor'), { relation: 'target_policy', target: KEYS, inherit: false }, { relation: 'admission_mode', mode: 'approval' },
+        { relation: 'quorum', quorum: UNLISTED },
+      ]).ok).toBe(true)
+      expect(s.submit(s.owner, [{ relation: 'target_policy', target: KEYS, inherit: true }])).toMatchObject(REFUSED)
+      expect(s.submit(s.owner, [visitor('read', 'write')])).toMatchObject(REFUSED)
+      expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'attested' }])).toMatchObject(REFUSED)
+      expect(s.submit(s.owner, [revokeGrant(SIGNED_IN, 'visitor')]).ok).toBe(true)
+      // Now they hold nothing it could give them
+      expect(s.submit(s.owner, [{ relation: 'admission_mode', mode: 'attested' }]).ok).toBe(true)
+    })
+
+    it('an invitation is the quorum\'s: a new one, and what the role of an open one gives', () => {
+      const key = createLogIdentity()
+      const invite: AuthorityAssertion = { relation: 'invite', publicKeyHex: key.publicKeyHex, role: 'guest', maxUses: 2, expiresAtMs: 5_000 }
+      const guest = (...caps: string[]): AuthorityAssertion => ({ relation: 'role', name: 'guest', label: 'Guest', caps })
+      const s = under()
+      expect(s.submit(s.owner, [guest('read')]).ok).toBe(true)
+      expect(s.submit(s.a1, [invite])).toMatchObject(REFUSED)
+      const { id } = s.propose(s.a1, [invite], 1)
+      expect(s.endorse(s.b, id).ok).toBe(true)
+      expect(s.submit(s.owner, [guest('read', 'write')])).toMatchObject(REFUSED)
+      expect(s.submit(s.owner, [guest('read')]).ok).toBe(true)
+      // Once it has ended, its role is anybody's to change
+      expect(s.submit(s.owner, [guest('read', 'write')], 5_001).ok).toBe(true)
+      expectReplayAgrees(s)
+    })
+
+    it('is signed in one form, its words in order', () => {
+      const fact = createAuthorityFact({ logId: LOG, author: createLogIdentity(), authorTimeMs: 1, assertions: [{ relation: 'quorum', quorum: { ...UNLISTED, gated: ['org:*', '@signed-in', '@invite', '@anyone', '@invite'] } }] })
+      // Encoded by hand from RFC 8949, section 4.2.1, not by this code
+      expect(fact.parts).toEqual([{ kind: 'assertion', relation: 'quorum', tuple: [
+        'a3656761746564846740616e796f6e656740696e766974656a407369676e65642d696e656f72673a2a69617070726f766572736d686f6c646572733a61646d6974697468726573686f6c6402',
+      ] }])
+    })
+
+    it('names one organization without the others, and only the quorum changes itself', () => {
+      const s = under({ ...UNLISTED, gated: ['org:github-org:acme'] })
+      expect(s.submit(s.a1, [grant('org:github-org:other', 'reader')]).ok).toBe(true)
+      expect(s.submit(s.a1, [grant('org:github-org:acme', 'reader')])).toMatchObject(REFUSED)
+      // Whoever signs in with it is signed in
+      expect(s.submit(s.a1, [grant(SIGNED_IN, 'reader')])).toMatchObject(REFUSED)
+      for (const quorum of [null, UNLISTED]) expect(s.submit(s.owner, [{ relation: 'quorum', quorum }])).toMatchObject(REFUSED)
+      const { id } = s.propose(s.owner, [{ relation: 'quorum', quorum: null }], 1)
+      expect(s.endorse(s.a1, id).ok).toBe(true)
+      expect(s.regs().quorum).toBe(null)
+      expect(parseQuorum({ ...UNLISTED, gated: ['@unnamed'] })).toBe(null)
+      expect(parseQuorum({ ...UNLISTED, gated: ['org:'] })).toBe(null)
+    })
   })
 
   it('parses quorums strictly, and counts no freshly admitted member as an approver', () => {

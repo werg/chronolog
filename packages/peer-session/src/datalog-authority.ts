@@ -40,6 +40,8 @@ import {
   capabilityProblem,
   areSignerChanges,
   checkGrant,
+  cohortsOf,
+  cohortUntil,
   derivedFromResult,
   domainTarget,
   directGrant,
@@ -57,8 +59,10 @@ import {
   MAX_SLOTS,
   namedOnPage,
   NEVER,
+  NOT_HELD,
   orgSubject,
   PAGE,
+  reachedFromPage,
   roleProblem,
   SIGNED_IN,
   STANDARD_AUTHORITY_RULES_REF,
@@ -1201,6 +1205,11 @@ export const displayNameKey = (principalHex: string, accountId: string | undefin
  * structural checks still apply. A fact that would leave fewer eligible approver accounts than
  * `threshold` is refused (`AUTHORITY_QUORUM_LOCKOUT`).
  *
+ * `gated` may also name whom nobody lists: `@anyone`, `@signed-in`, an organization (`org:<kind>:<id>`), all of them
+ * (`org:*`), and `@invite`, whoever redeems an invitation. Then no fact but a proposal's gives them more than they hold
+ * (`widened`), in whatever way: a grant, a role, a group put into another, inheritance let through. Taking something away is
+ * never the quorum's. While there is a quorum, only a proposal changes it.
+ *
  * Making a device an approver is governance too. An ordinary fact (one that applies no proposal) is
  * refused (`AUTHORITY_QUORUM_REQUIRED`) if a device becomes an approver, or counts for another
  * account, unless it counts for the account the sign-in service attested for that very device (not
@@ -1214,7 +1223,7 @@ export const displayNameKey = (principalHex: string, accountId: string | undefin
  * names a group of device keys as approvers.
  */
 export interface QuorumConfig {
-  /** Capabilities whose exercise needs a proposal (sorted, distinct). */
+  /** Capabilities whose exercise needs a proposal, and subjects who get more only by one (`isGatedSubject`); sorted, distinct. */
   readonly gated: readonly string[]
   readonly threshold: number
   /** A subject, or `holders:<cap>`. */
@@ -1259,7 +1268,13 @@ export function proposalIdOf(logId: string, nonce: string, assertions: readonly 
   return bytesToHex(sha256Sync(encodeKernelCbor(['chronolog/proposal/v1', logId, nonce, assertions.map(assertionToPart)])))
 }
 
-/** A quorum in canonical form (gated capabilities sorted and distinct), or null when malformed. */
+/** Whoever redeems an invitation, and every organization: words of `QuorumConfig.gated` alone, to which nothing is granted. */
+const INVITED = '@invite', EVERY_ORG = 'org:*'
+/** Whether a word of `gated` names people, and no capability. */
+const isGatedSubject = (word: string): boolean => word === INVITED || word === EVERY_ORG || isUnboundedSubject(word)
+const gatedCaps = (quorum: QuorumConfig): readonly string[] => quorum.gated.filter(word => !isGatedSubject(word))
+
+/** A quorum in canonical form (what is gated sorted and distinct), or null when malformed. */
 export function parseQuorum(raw: unknown): QuorumConfig | null {
   if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return null
   const v = raw as Record<string, unknown>
@@ -1268,7 +1283,7 @@ export function parseQuorum(raw: unknown): QuorumConfig | null {
   const approvers = v.approvers
   if (typeof approvers !== 'string') return null
   if (approvers.startsWith('holders:') ? capabilityProblem(approvers.slice(8)) !== null : subjectKind(approvers) === null) return null
-  const gated = sortedStrings(v.gated ?? ['govern'], x => capabilityProblem(x) === null, 64)
+  const gated = sortedStrings(v.gated ?? ['govern'], x => isGatedSubject(x) || (x.length <= 64 && capabilityProblem(x) === null))
   if (gated === null || gated.length === 0) return null
   return { gated, threshold: v.threshold, approvers }
 }
@@ -3247,7 +3262,7 @@ export interface ApprovalByProposal {
 export function approvalByProposal(genesis: AuthorityGenesis, regs: AuthorityRegisters, principalHex: string): ApprovalByProposal | null {
   const request = regs.joinRequests.get(principalHex)
   if (regs.quorum === null || request?.accountId === undefined) return null
-  const { gated, threshold, approvers } = regs.quorum
+  const { threshold, approvers } = regs.quorum, gated = gatedCaps(regs.quorum)
   const state = authorityStateOf(genesis, regs)
   const subject = `acct:${request.accountId}`
   const role = request.role ?? regs.defaultRole
@@ -4657,12 +4672,14 @@ export function applyAuthorityFact(
   interface Judge {
     readonly state: AuthorityState
     readonly holds: (cap: string, target?: string) => boolean
+    /** Whether the page's quorum decided this: a proposal that reached it. */
+    readonly byQuorum: boolean
   }
   // Apply `list` as `author` under `judge`: the fact's own assertions, or a proposal's once its
   // quorum is reached (then every gated capability counts as held)
   const run = (list: readonly AuthorityAssertion[], author: string, judge: Judge): AuthorityRejected | null => {
     const me = deviceSubjectOf(author)
-    const { state, holds } = judge
+    const { state, holds, byQuorum } = judge
     /** Domains whose lane or finality this run changed. */
     const need = (cap: string, target: string, what: string): AuthorityRejected | null =>
       holds(cap, target) ? null : reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${cap}${target === PAGE ? '' : ` on ${target}`}`)
@@ -4681,7 +4698,7 @@ export function applyAuthorityFact(
     }
     // Dominance counts only what the author may exercise now: under a quorum, a gated capability
     // is a proposal's (`holds` says so), even for a holder
-    const gated = regs.quorum?.gated ?? []
+    const gated = regs.quorum === null ? [] : gatedCaps(regs.quorum)
     const dominate = (subject: string, what: string, judged: AuthorityState = state): AuthorityRejected | null => {
       const missing = undominated(judged, me, subject, at)
       if (missing !== null) return reject('AUTHORITY_UNAUTHORIZED', `${what} needs ${missing.cap}${missing.target === PAGE ? '' : ` on ${missing.target}`}, which ${subject} holds`)
@@ -5627,6 +5644,7 @@ export function applyAuthorityFact(
         case 'quorum': {
           const refused = governs('setting a quorum')
           if (refused !== null) return refused
+          if (regs.quorum !== null && !byQuorum) return reject('AUTHORITY_QUORUM_REQUIRED', 'only the quorum itself changes the quorum: propose it')
           next.quorum = a.quorum
           if (a.quorum === null) next.proposals.clear()
           break
@@ -5970,8 +5988,8 @@ export function applyAuthorityFact(
     // approver whose endorsement reached the threshold
     const actor = isJoined(regs, p.proposer) ? p.proposer : author
     const proposer = deviceSubjectOf(actor)
-    const state = withQuorumCaps(before, proposer, next.quorum.gated)
-    const failed = run(p.assertions, actor, { state, holds: (cap, target = PAGE) => canOn(state, proposer, cap, target, at) })
+    const state = withQuorumCaps(before, proposer, gatedCaps(next.quorum))
+    const failed = run(p.assertions, actor, { state, holds: (cap, target = PAGE) => canOn(state, proposer, cap, target, at), byQuorum: true })
     votedKeyring = undefined
     agreed = false
     if (failed !== null) return reject(failed.code, `proposal ${id}: ${failed.reason}`)
@@ -5987,7 +6005,7 @@ export function applyAuthorityFact(
     quorumRequired = true
     return false
   }
-  const failed = run(ruled, author, { state: before, holds: direct })
+  const failed = run(ruled, author, { state: before, holds: direct, byQuorum: false })
   if (failed !== null) {
     return quorumRequired ? reject('AUTHORITY_QUORUM_REQUIRED', `${failed.reason}: this page's governance acts by quorum, so propose it`) : failed
   }
@@ -6031,7 +6049,11 @@ export function applyAuthorityFact(
   const gone = (r: AuthorityRegisters, key: string): boolean => { const hex = r.devices.get(`pid:${key}`); return hex !== undefined && (r.revoked.has(hex) || r.banned.has(hex)) }
   if (Object.keys(next.signers.proofs).some(key => gone(next, key) && !gone(regs, key))) return reject('SIGNERS_BY_STEP', "one of the owner's proofs goes by a step of who signs, and by nothing else")
 
+  // What nobody lists gets more only by the quorum (see QuorumConfig). Most facts change nothing a right comes by
+  const guarded = regs.quorum !== null && next.quorum !== null && !appliedProposal && regs.quorum.gated.some(isGatedSubject) && !sameWays(regs, next)
+    ? unlisted(regs.quorum, regs, before, next) : null
   // Precompute pre-advance `before` queries while `fold.liveLookup` still reflects `regs`.
+  const heldBefore = guarded === null ? null : heldBySubjects(before, guarded)
   const wasGovernable = !governSealed() && governable(before)
   // Whoever may not take another's keyring back does not do it by taking its `admit` away either, now
   // or from a nearer end on: it is what its person comes back with
@@ -6127,6 +6149,12 @@ export function applyAuthorityFact(
     if (approvers < next.quorum.threshold && (regs.quorum !== next.quorum || approvers < sourcedApprovers(genesis, regs, next))) {
       return refuseAfter('AUTHORITY_QUORUM_LOCKOUT', `the quorum needs ${next.quorum.threshold} approvers' accounts and this would leave ${approvers}: a person counts once, with all their devices and keyrings`)
     }
+  }
+  if (guarded !== null) {
+    const held = heldBySubjects(after, guarded), invites = guarded.invited ? openInvites(next, at) : []
+    const more = widened(heldBefore!, held, at) ?? invitesMore(regs, next, before, after, guarded, invites, at) ??
+      (letsInUnseen(regs, next) && (held.size > 0 || invites.length > 0) ? 'people nobody has listed entry without approval' : null)
+    if (more !== null) return refuseAfter('AUTHORITY_QUORUM_REQUIRED', `this would give ${more}, which only the page's quorum does: propose it`)
   }
   // Making a device an approver is governance too (see QuorumConfig): outside a proposal, a device
   // becomes one, or counts for another account, only by an account the host attested for it (where
@@ -6292,6 +6320,90 @@ function withRelayedCuts(base: AuthorityRegisters, next: AuthorityRegisters): Au
     if (imp !== undefined) sourced.imports.set(alias, imp)
   }
   return sourced
+}
+
+/** What a right can come to a set of people by: where none of it changed, none holds more. */
+const waysOf = (r: AuthorityRegisters) => [r.grants, r.groupMembers, r.roleDefs, r.cuts, r.imports, r.invites, r.bindings, r.domainPrivacy]
+function sameWays(before: AuthorityRegisters, after: AuthorityRegisters): boolean {
+  const was = waysOf(before)
+  return before.authorityRules === after.authorityRules && before.admissionMode === after.admissionMode && before.approvalScope === after.approvalScope &&
+    waysOf(after).every((now, i) => sameLayers(now, layersNow(was[i]!)))
+}
+
+/** Whom a quorum guards that nobody lists, and where and what to look at to see whether a fact gives them more. */
+interface Unlisted {
+  readonly subjects: readonly string[]
+  readonly invited: boolean
+  readonly targets: readonly string[]
+  readonly caps: readonly string[]
+}
+
+function unlisted(quorum: QuorumConfig, before: AuthorityRegisters, state: AuthorityState, after: AuthorityRegisters): Unlisted {
+  // Every organization is each one the page names; one it does not name holds what everybody does
+  const orgs = !quorum.gated.includes(EVERY_ORG) ? []
+    : [...[...after.grants.values()].map(g => g.subject), ...[...after.groupMembers.values()].map(m => m.member)].filter(s => subjectKind(s) === 'org')
+  // Elsewhere than where something is granted or cut off, or a topic changed its domain, somebody holds what they hold on the target above
+  const targets = new Set<string>([PAGE])
+  for (const r of [before, after]) {
+    for (const g of r.grants.values()) targets.add(g.target)
+    for (const t of r.cuts) targets.add(t)
+  }
+  for (const [topic, b] of after.bindings) {
+    const was = state.domainOfTopic(topic)
+    if (was !== undefined && was !== b.domain) targets.add(`topic:${topic}`)
+  }
+  return {
+    subjects: [...new Set([...quorum.gated.filter(isUnboundedSubject), ...orgs])].sort(),
+    invited: quorum.gated.includes(INVITED),
+    targets: [...targets].sort(),
+    caps: [...new Set([...after.roleDefs.values()].flatMap(r => r.caps))].sort(),
+  }
+}
+
+/** Until when each of the subjects holds each capability on each target, by all it is and is in. Whoever signs in with an organization is signed in. */
+function heldBySubjects(state: AuthorityState, { subjects, targets, caps }: Unlisted): ReadonlyMap<string, number> {
+  const out = new Map<string, number>()
+  for (const subject of subjects) {
+    const cohorts = [...cohortsOf(state, subject), ...(subjectKind(subject) === 'org' ? cohortsOf(state, SIGNED_IN) : [])]
+    for (const target of targets) for (const cap of caps) {
+      const until = cohorts.reduce((a, [cohort, end]) => Math.max(a, Math.min(end, cohortUntil(state, cohort, [cap], target))), NOT_HELD)
+      if (until !== NOT_HELD) out.set(`${subject} ${cap} on ${target}`, until)
+    }
+  }
+  return out
+}
+
+/** The first right somebody holds after a fact and did not hold for as long before it, or null. One that has ended counts for nothing. */
+function widened(before: ReadonlyMap<string, number>, after: ReadonlyMap<string, number>, at: number): string | null {
+  for (const [right, until] of after) if (until >= at && until > (before.get(right) ?? NOT_HELD)) return right
+  return null
+}
+
+/** Whether a fact lets in people an admitter had to approve before it. */
+const letsInUnseen = (before: AuthorityRegisters, after: AuthorityRegisters): boolean =>
+  before.admissionMode === 'approval' && (after.admissionMode !== 'approval' || (before.approvalScope === 'every' && after.approvalScope !== 'every'))
+
+/** The invitations somebody can still take. */
+const openInvites = (regs: AuthorityRegisters, at: number): (readonly [string, InviteRegister])[] =>
+  [...regs.invites].filter(([, i]) => !i.revoked && at <= i.expiresAtMs && i.uses < i.maxUses).sort(([a], [b]) => (a < b ? -1 : 1))
+
+/** What an invitation gives after a fact and did not before it: all of a new one, one for longer or for more people, or what its role has now or reaches now. */
+function invitesMore(was: AuthorityRegisters, now: AuthorityRegisters, before: AuthorityState, after: AuthorityState, { targets }: Unlisted, invites: readonly (readonly [string, InviteRegister])[], at: number): string | null {
+  const given = (state: AuthorityState, role: string): ReadonlyMap<string, number> => {
+    const caps = state.roleCaps(role) ?? [], governs = caps.includes('govern')
+    return new Map(targets.flatMap(target => {
+      const reached = reachedFromPage(state, target)
+      return caps.filter(cap => governs || (cap === 'read' ? reached.read : reached.others)).map(cap => [`${cap} on ${target}`, NEVER] as const)
+    }))
+  }
+  for (const [id, invite] of invites) {
+    const old = was.invites.get(id), whom = `whoever takes invitation ${id.slice(0, 16)}`
+    // Another rule set may let a role reach further than its capabilities say
+    if (old === undefined || old.revoked || invite.expiresAtMs > old.expiresAtMs || invite.maxUses > old.maxUses || was.authorityRules !== now.authorityRules) return `${whom} the role ${invite.role}`
+    const more = widened(given(before, old.role), given(after, invite.role), at)
+    if (more !== null) return `${whom} ${more}`
+  }
+  return null
 }
 
 /** Rebuild the registers from a log's authority facts in settled order, skipping rejected ones. */

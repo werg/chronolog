@@ -25,6 +25,9 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
   - Breaking for branches: the `states` that `submit` on a branch gives back are those of the topics it names, as `app.simulate` does it. They were all topics of the domain. `branch.topicState(topic)` gives any other.
   - Breaking for WASM programs: a pure WASM reducer is handed the states of the topics its entry names, no longer of all. A write that needs another topic's state names it in `assumes`.
 
+- **A quorum can keep a page from being opened to people nobody lists.** `gated` also takes `@anyone`, `@signed-in`, `org:<kind>:<id>`, `org:*` and `@invite`. A change that gives any of them more than they hold then needs the quorum, however it comes about, also where two changes open the page only together. Closing it never does.
+  - *Breaking:* while a page has a quorum, only a proposal changes or lifts it. Until now a governor could do so alone where the quorum didn't gate `govern`.
+
 - **A log's genesis is made of parts.** Breaking: every log id differs. The id is a hash over a tree of the genesis's parts, so somebody can show one part of it, such as who may sign or one domain, and prove it by the log id without the rest (`showGenesisPart`, `shownGenesisValue`). `docs/ENTRY_FORMAT.md`, section 2, describes it, and `packages/kernel/vectors/genesis-v1.json` has vectors for a second implementation.
   - *What the genesis holds:* `seed` (32 random bytes) in place of `nonce`, and no `v`. Everything else is as before, `signers` with a Home's list included.
   - *`computeGenesisLogId` is gone.* `genesisLogId(genesis)` gives the id, `isGenesisOf(genesis, logId)` says whether a genesis is that log's, and `genesisBytes` and `readGenesis` write and read its one form.
