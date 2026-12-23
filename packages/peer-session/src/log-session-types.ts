@@ -1,6 +1,7 @@
 import type { defaultTrackRule } from './release-track.js'
 import type { LogCheckpointClaim, ExportedViewCut, QuorumState } from './log-signatures.js'
-import type { AnchorEquivocation, AnchorStatement, ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { ResolvedSettlement, SettlementPolicy } from './log-anchors.js'
+import type { VoteFork } from './vote-book.js'
 import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
@@ -37,7 +38,7 @@ export interface AuthorityChange {
 
 /**
  * How a domain is ordered (docs/SOVEREIGN_DOMAINS.md §2): in authored order `(authorTime, factId)`,
- * final under anchor statements; or by the certified batches of its verifier (`settled-sequence`), with
+ * final by its signers' votes; or by the certified batches of its verifier (`settled-sequence`), with
  * the facts none has settled yet on top in authored order.
  */
 export type OrderingLane = 'authored-order' | 'settled-sequence'
@@ -51,9 +52,6 @@ export interface VerifierBinding {
   readonly verifier: string
   readonly policy: SettlementPolicy | SequencePolicy
 }
-
-/** How far a reader of a domain's anchor statements came (`LogSession.peerAnchorsSince`). */
-export interface PeerAnchorCursor { readonly book: object; readonly at: number }
 
 /** A binding that finalizes authored order: the only kind the authority domain takes. */
 export interface AnchorBinding extends VerifierBinding {
@@ -255,11 +253,6 @@ export interface BootRequest {
   readonly trustedClaimers?: ReadonlySet<string>
   /** The service cursor this device holds per domain: the answer's delta starts after it. */
   readonly cursors?: Readonly<Record<string, string>>
-  /**
-   * Per domain whose chains this device holds from a checkpoint's heads: per signer
-   * (`[SHA-256 of its key, hex, seq]`), the first statement it reads (`pullAfter`'s `anchorsFrom`).
-   */
-  readonly anchorsFrom?: Readonly<Record<string, readonly (readonly [string, number])[]>>
   /** `false`: the reader replays from the genesis, so the answer offers no checkpoints (and its delta starts where the reader stands). */
   readonly checkpoints?: boolean
 }
@@ -280,23 +273,19 @@ export interface PublishedCheckpoint extends LogCheckpoint {
 export type BootCheckpoint = LogCheckpoint
 export interface BootResponse {
   /**
-   * The domains answered from their beginning: how many entries, anchor statements and votes this answer
+   * The domains answered from their beginning: how many entries and votes this answer
    * carries of them (an answer cut short on its way is not taken for the page), and whether more
-   * follow `cursors`, `anchorCursors` and `voteCursors`.
+   * follow `cursors` and `voteCursors`.
    */
-  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly anchors: number; readonly votes: number; readonly more: boolean }>>
+  readonly firstPages: Readonly<Record<string, { readonly entries: number; readonly votes: number; readonly more: boolean }>>
   readonly deltaEntries: Readonly<Record<string, readonly StoredLogEntry[]>>
   /** Where each domain's delta ended (pass back as `BootRequest.cursors` or to `pullAfter`). */
   readonly cursors: Readonly<Record<string, string>>
-  /** Where each domain's first page of anchors ended (pass as `pullAfter`'s `anchorsAfter`). */
-  readonly anchorCursors?: Readonly<Record<string, string>>
   /**
-   * Anchor statements the service holds, per domain (the authority domain included): the first
-   * page. None for a domain offered a checkpoint to a device with no cursor there: it reads them
-   * from the heads the checkpoint names once it starts from it (docs/FINALITY.md).
+   * The votes on each domain (the authority domain included), the first page, and where it ended
+   * (`pullAfter`'s `votesAfter`). None for a domain offered a checkpoint to a device with no cursor
+   * there: it reads them from the cut on once it starts from it (docs/FINALITY.md).
    */
-  readonly anchors: Readonly<Record<string, readonly AnchorStatement[]>>
-  /** The votes on each domain, as `anchors`, and where they ended (`pullAfter`'s `votesAfter`). */
   readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
   readonly voteCursors: Readonly<Record<string, string>>
   readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
@@ -718,7 +707,7 @@ export interface LogSessionOptions {
   readonly now?: () => number
   /**
    * The device's compute pool (`@chronolog/kernel` compute-pool.ts). While its workers run, the
-   * signatures of a batch of peer or service facts and anchor statements are checked there first
+   * signatures of a batch of peer or service facts are checked there first
    * and the session's own checks find the receipts. Nothing it accepts or rejects changes.
    */
   readonly computePool?: ComputeRunner | null
@@ -1002,13 +991,9 @@ export interface InvalidLogEntry {
 /** A page of a domain's entries after a service cursor (the cursor only pages: it is the service's own, unsigned). */
 export interface PullAfterResponse {
   readonly entries: readonly StoredLogEntry[]
-  /** Anchor statements the service holds for the domain past the statement cursor (`anchorsAfter`). */
-  readonly anchors: readonly AnchorStatement[]
   readonly more: boolean
   /** Pass back to continue after this page. */
   readonly next: string
-  /** Pass back as `anchorsAfter`. */
-  readonly nextAnchors: string
   /** The votes on the domain that the service holds past `votesAfter` (docs/ENTRY_FORMAT.md §11): they come along, so they cost no request of their own. */
   readonly votes: readonly StoredLogEntry[]
   /** Pass back as `votesAfter`. */
@@ -1026,7 +1011,7 @@ export interface DomainFinality {
   readonly finalCount: number
   /** The signers for the next time to finalize. */
   readonly signers: readonly string[]
-  /** Signers whose statements would move the cut. */
+  /** Signers whose votes would move the cut. */
   readonly waitingOn: readonly string[]
   /**
    * What this device lacks to decide anything past the domain's base: `authority-history`, the
@@ -1036,7 +1021,8 @@ export interface DomainFinality {
   readonly lacking?: 'authority-history'
   /** Facts refused as late. */
   readonly refused: number
-  readonly equivocations: readonly AnchorEquivocation[]
+  /** Per signer that lied (two votes after the same one, or one dated no later than the one it follows), the proof: nothing it said from there on counts. */
+  readonly forks: readonly VoteFork[]
   /** For a domain that is or was on the `settled-sequence` lane. `policy` is then null while a sequence policy is in force. */
   readonly sequence?: DomainSequence
 }
@@ -1052,7 +1038,7 @@ export interface CertificatePage {
   readonly tip: { readonly height: number; readonly head: string } | null
 }
 
-/** Whether anything can make the domain final: anchor signers, or a verifier that certifies its batches. */
+/** Whether anything can make the domain final: signers who vote, or a verifier that certifies its batches. */
 export function canBeFinal(finality: Pick<DomainFinality, 'policy' | 'sequence'>): boolean {
   return finality.policy !== null || finality.sequence !== undefined
 }

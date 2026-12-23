@@ -3,13 +3,13 @@
  * `facts` lane (`log-peer-mesh.ts` runs one per link).
  *
  * On open, for each domain both sides may read (the authority domain included), the two reconcile
- * two sets with Negentropy: the facts each holds, keyed `(authorTime, fact id)`, and the anchor
- * statements each holds, keyed `(atMs, statement hash)`. Negentropy finds the exact difference in
+ * two sets with Negentropy: the facts each holds, keyed `(authorTime, fact id)`, and the votes each
+ * holds, keyed `(date, copy)`. Negentropy finds the exact difference in
  * O(difference · log n) rounds whatever the holdings look like. Each side then sends what the other
- * lacks (`facts`, `envelopes`, `anchors`) and asks for what it lacks (`want`).
+ * lacks (`facts`, `envelopes`, `votes`) and asks for what it lacks (`want`).
  *
- * After that, each side pushes new facts and statements as they arrive (its own writes and
- * statements, and what other links gave it), at most once per link and item. A member who keys a
+ * After that, each side pushes new facts and votes as they arrive (its own, and what other links
+ * gave it), at most once per link and item. A member who keys a
  * group hands the peer the lockboxes it sealed to it (`lockboxes`), so a member a link admitted
  * reads at once, with no service request.
  *
@@ -40,15 +40,15 @@
  * for it and it hashes to its name: any other answer is a violation, and the link closes.
  *
  * Nothing from a peer is trusted: public facts need their author's signature, private facts travel
- * only as envelopes (ciphertext) and are opened with the group's key, statements need their
- * signer's signature and chain. A member sends a domain only to a peer the log lets read it (a
- * private domain only to holders of its key group). Finality comes from the statements of the
+ * only as envelopes (ciphertext) and are opened with the group's key, votes need their
+ * voter's signature and chain. A member sends a domain only to a peer the log lets read it (a
+ * private domain only to holders of its key group). Finality comes from the votes of the
  * domain's signers (docs/FINALITY.md), wherever they travel.
  *
  * Wire: each message is CBOR binary (`encodeKernelCbor`), `{ t, ... }`, at most `PEER_FACT_MAX_MESSAGE_BYTES`.
  * It names no version: a link opens only between two devices of one `CHRONOLOG_PROTOCOL` (`log-link.ts`).
  *
- * Key ids (`LinkKeyIds`): a fact's or envelope's author key and a statement's signer key go whole
+ * Key ids (`LinkKeyIds`): a fact's or envelope's author key goes whole
  * the first time the link carries them, then as the key's 32-byte id (its principal id). Both ends
  * start knowing the two linked devices' keys. The receiver puts each key back before anything else
  * reads the message, so what is checked, stored and re-shared is the fact as signed; an id it never
@@ -63,16 +63,15 @@ import { decodeKernelCbor, encodeKernelCbor, NegentropyReconciler, type Encrypte
 import { hashCasNode, type PeerFrameLane } from '@chronolog/records'
 import { programRef } from './program-bodies.js'
 import type { LogSession, OperationHint, PeerEarlier } from './log-session.js'
-import type { AnchorStatement } from './log-anchors.js'
 import { packCertificate, sequenceBatchDigest, unpackCertificate, type PackedCertificate, type SequenceCertificate } from './settled-sequence.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { ExportedViewCut } from './log-signatures.js'
 import type { ImportProofBundle } from './release-track.js'
-import type { LogCheckpoint, PeerAnchorCursor, TransferredCasNode } from './log-session-types.js'
+import type { LogCheckpoint, TransferredCasNode } from './log-session-types.js'
 
 /** Largest message on the lane (below the framed lane's 1 MiB + 64 KiB frame bound). */
 export const PEER_FACT_MAX_MESSAGE_BYTES = 1_048_576
-/** Batch bounds for one `facts` / `envelopes` / `anchors` message. */
+/** Batch bounds for one `facts` / `envelopes` / `votes` message. */
 const BATCH_ITEMS = 256
 const BATCH_BYTES = 512 * 1024
 const MAX_WANT_IDS = 4096
@@ -121,9 +120,9 @@ export interface CheckpointNodeSlice {
   readonly bytes: Uint8Array
 }
 
-/** `f`: facts; `a`: anchor statements; `v`: the votes on the domain. */
-type ItemSet = 'f' | 'a' | 'v'
-const ITEM_SETS: readonly unknown[] = ['f', 'a', 'v'] satisfies ItemSet[]
+/** `f`: facts; `v`: the votes on the domain. */
+type ItemSet = 'f' | 'v'
+const ITEM_SETS: readonly unknown[] = ['f', 'v'] satisfies ItemSet[]
 /**
  * Two devices that wrote on a log for long hold the same past: they compare what is dated after `from`, which leaves out what neither can lack or one cannot
  * give (`LogSession.peerSpan`). The one that starts knows only its own side, so the other may say another `from` (`again`), and that one counts.
@@ -142,7 +141,6 @@ export type PeerFactMessage =
   | { readonly t: 'want'; readonly d: string; readonly s: ItemSet; readonly ids: readonly string[] }
   | { readonly t: 'facts'; readonly d: string; readonly facts: readonly SignedFact[]; readonly results?: readonly ResultNode[] }
   | { readonly t: 'envelopes'; readonly d: string; readonly envelopes: readonly EncryptedFactEnvelope[] }
-  | { readonly t: 'anchors'; readonly d: string; readonly statements: readonly AnchorStatement[] }
   /** Votes on `d`, each an entry as it was signed and sealed (docs/ENTRY_FORMAT.md). */
   | { readonly t: 'votes'; readonly d: string; readonly votes: readonly Uint8Array[] }
   /** How far the sender's certificates of `d` reach (docs/SOVEREIGN_DOMAINS.md §3): it wants those after. */
@@ -225,12 +223,6 @@ export function decodePeerFactMessage(bytes: Uint8Array): PeerFactMessage {
       const ids = list('ids', MAX_WANT_IDS)
       if (!ids.every(id => typeof id === 'string' && FACT_ID.test(id))) fail('PEER_FACT_WANT_INVALID')
       return { t: 'want', d, s: value.s as ItemSet, ids: ids as string[] }
-    }
-    case 'anchors': {
-      const d = domain()
-      const statements = list('statements', BATCH_ITEMS)
-      if (!statements.every(isRecord)) fail('PEER_FACT_ANCHOR_INVALID')
-      return { t: 'anchors', d, statements: statements as unknown as AnchorStatement[] }
     }
     case 'votes': {
       const d = domain(), votes = list('votes', BATCH_ITEMS)
@@ -440,7 +432,6 @@ export class LinkKeyIds {
     let out: PeerFactMessage = message
     if (message.t === 'facts') out = { ...message, facts: message.facts.map(f => ({ ...f, author: bytes(f.author) as Uint8Array })) }
     else if (message.t === 'envelopes') out = { ...message, envelopes: message.envelopes.map(e => ({ ...e, author: bytes(e.author) ?? null })) }
-    else if (message.t === 'anchors') out = { ...message, statements: message.statements.map(a => ({ ...a, signer: short(a.signer) ?? a.signer })) }
     return { message: out, carried: [...carried] }
   }
 
@@ -464,7 +455,6 @@ export class LinkKeyIds {
     }
     if (message.t === 'facts') return { ...message, facts: message.facts.map(f => ({ ...f, author: bytes(f.author) as Uint8Array })) }
     if (message.t === 'envelopes') return { ...message, envelopes: message.envelopes.map(e => ({ ...e, author: bytes(e.author) as Uint8Array | null })) }
-    if (message.t === 'anchors') return { ...message, statements: message.statements.map(a => ({ ...a, signer: typeof a.signer === 'string' ? key(a.signer) : a.signer })) }
     return message
   }
 }
@@ -477,9 +467,9 @@ export interface PeerFactStats {
   readonly factsReceived: number
   /** Facts this device sent the peer. */
   readonly factsSent: number
-  /** Anchor statements this device sent the peer. */
-  readonly statementsSent: number
-  /** Facts or statements the peer sent that failed validation. */
+  /** Votes this device sent the peer. */
+  readonly votesSent: number
+  /** Facts or votes the peer sent that failed validation. */
   readonly rejected: number
   /** Program body bytes this device served the peer, and took from it (checked against their refs). */
   readonly bodyBytesSent: number
@@ -558,10 +548,8 @@ interface BodyRequest {
  */
 export class PeerFactLink {
   readonly #o: PeerFactLinkOptions
-  /** What the peer holds as far as this device knows: `f:<fact id>`, `a:<statement hash>`. */
+  /** What the peer holds as far as this device knows: `f:<fact id>`, `v:<copy>`. */
   readonly #peerHas = new Set<string>()
-  /** Per domain, how far its anchor statements were looked through for ones to push. */
-  readonly #anchorsPushed = new Map<string, PeerAnchorCursor>()
   /** Bounded set of public CAS node hashes already exchanged with this peer (prunes CoW subtrees on `packResults`). */
   readonly #peerHasNodes = new Set<string>()
   readonly #reconcilers = new Map<string, NegentropyReconciler>()
@@ -575,7 +563,7 @@ export class PeerFactLink {
   #receivedMessages = 0
   #factsReceived = 0
   #factsSent = 0
-  #statementsSent = 0
+  #votesSent = 0
   #rejected = 0
   #closed = false
   readonly #bodies = new Map<string, BodyRequest>()
@@ -651,7 +639,7 @@ export class PeerFactLink {
 
   get stats(): PeerFactStats {
     return {
-      sentMessages: this.#sentMessages, receivedMessages: this.#receivedMessages, factsReceived: this.#factsReceived, factsSent: this.#factsSent, statementsSent: this.#statementsSent,
+      sentMessages: this.#sentMessages, receivedMessages: this.#receivedMessages, factsReceived: this.#factsReceived, factsSent: this.#factsSent, votesSent: this.#votesSent,
       rejected: this.#rejected, bodyBytesSent: this.#bodyBytesSent, bodyBytesReceived: this.#bodyBytesReceived,
       checkpointBytesSent: this.#checkpointBytesSent, checkpointBytesReceived: this.#checkpointBytesReceived,
     }
@@ -908,7 +896,7 @@ export class PeerFactLink {
   /** Start reconciling `domain` (the initiator calls it on open; either side may call it again). */
   reconcile(domain: string): void {
     if (!this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
-    for (const set of ['f', 'a', 'v'] as const) {
+    for (const set of ['f', 'v'] as const) {
       const { need, reach } = this.#o.session.peerSpan(domain, set)
       this.#compare(domain, set, { from: need, need, reach })
     }
@@ -925,8 +913,7 @@ export class PeerFactLink {
   /** This device's side of a comparison, from its session and what was read of its store (`#earlier`). */
   #reconciler(domain: string, set: ItemSet, from: number): NegentropyReconciler {
     const { session } = this.#o, key = `${set}:${domain}`, earlier = this.#earlier.get(key)
-    const items = set === 'v' ? session.peerVoteItems(domain, from) : set === 'f' ? [...earlier?.items ?? [], ...session.peerItems(domain, from)]
-      : [...[...earlier?.statements ?? []].map(([id, s]) => ({ timestamp: s.atMs, id })), ...session.peerAnchorItems(domain, from)]
+    const items = set === 'v' ? [...[...earlier?.votes ?? []].map(([id, v]) => ({ timestamp: v.authorTime, id })), ...session.peerVoteItems(domain, from)] : [...earlier?.items ?? [], ...session.peerItems(domain, from)]
     // One can be in both while the session moves on
     const rec = new NegentropyReconciler([...new Map(items.map(item => [item.id, item])).values()])
     this.#reconcilers.set(key, rec)
@@ -943,7 +930,7 @@ export class PeerFactLink {
     const { session } = this.#o, key = `${set}:${domain}`, mine = session.peerSpan(domain, set)
     const from = Math.max(span.again === true ? span.from : Math.min(mine.need, span.need), mine.reach, span.reach)
     this.#earlier.delete(key)
-    const earlier = set === 'v' ? null : await session.peerEarlier(domain, from)
+    const earlier = await session.peerEarlier(domain, from)
     if (earlier !== null) this.#earlier.set(key, earlier)
     if (span.again === true || from === span.from) return this.#reconciler(domain, set, from)
     this.#compare(domain, set, { from, ...mine, again: true })
@@ -1038,19 +1025,12 @@ export class PeerFactLink {
     this.#backgroundQueue.clear()
   }
 
-  /** Send the peer the domain's anchor statements and certificates it is not known to hold. */
-  pushAnchors(domain: string): void {
+  /** Send the peer the domain's certificates it is not known to hold. */
+  pushEvidence(domain: string): void {
     if (this.#closed || !this.#o.selfReads(domain) || !this.#o.peerMayRead(domain)) return
     this.#pushCertificates(domain)
     // This device's chain moved: what the peer still has is wanted now
     if (this.#owed.has(domain)) this.#askCertificates(domain, true)
-    // Those taken since the last push alone: every earlier one was sent, or known to be there
-    const since = this.#o.session.peerAnchorsSince(domain, this.#anchorsPushed.get(domain))
-    if (since === null) return
-    this.#anchorsPushed.set(domain, since.after)
-    const ids = since.ids.filter(id => !this.#peerHas.has(`a:${id}`))
-    if (ids.length === 0) return
-    void this.#sendItems(domain, 'a', ids)
   }
 
   /** Send the peer votes on `domain` it is not known to hold. */
@@ -1126,17 +1106,11 @@ export class PeerFactLink {
     await this.#track((async () => {
       const session = this.#o.session
       if (set === 'v') {
+        const earlier = this.#earlier.get(`v:${domain}`)?.votes
+        const votes = [...ids.flatMap(id => earlier?.get(id)?.entry ?? []), ...session.peerVotes(domain, ids)]
         for (const copy of ids) this.#peerHas.add(`v:${copy}`)
-        for (const batch of batches(session.peerVotes(domain, ids))) this.#send({ t: 'votes', d: domain, votes: batch })
-        return
-      }
-      if (set === 'a') {
-        // Not the peer's own statements: it holds them
-        const earlier = this.#earlier.get(`a:${domain}`)?.statements
-        const statements = [...earlier === undefined ? [] : ids.flatMap(id => earlier.get(id) ?? []).sort((a, b) => a.seq - b.seq), ...session.peerAnchors(domain, ids)].filter(s => s.signer !== this.#o.peerKey)
-        for (const id of ids) this.#peerHas.add(`a:${id}`)
-        this.#statementsSent += statements.length
-        for (const batch of batches(statements)) this.#send({ t: 'anchors', d: domain, statements: batch })
+        this.#votesSent += votes.length
+        for (const batch of batches(votes)) this.#send({ t: 'votes', d: domain, votes: batch })
         return
       }
       const { facts: rawFacts, envelopes, keptBack } = await session.peerFacts(domain, ids), earlier = this.#earlier.get(`f:${domain}`)
@@ -1182,7 +1156,7 @@ export class PeerFactLink {
           continue
         }
         // Stream large checkpoint transfers directly when no fold is in flight.
-        if (queued === 0 && message.t !== 'facts' && message.t !== 'envelopes' && message.t !== 'anchors' && message.t !== 'votes' && message.t !== 'certificates' && message.t !== 'lockboxes') {
+        if (queued === 0 && message.t !== 'facts' && message.t !== 'envelopes' && message.t !== 'votes' && message.t !== 'certificates' && message.t !== 'lockboxes') {
           await this.#track(this.#handle(message))
           continue
         }
@@ -1306,13 +1280,6 @@ export class PeerFactLink {
         for (const id of message.ids) this.#peerHas.delete(`${message.s}:${id}`)
         await this.#sendItems(message.d, message.s, message.ids)
         return
-      case 'anchors': {
-        if (!this.#accepts(message.d)) return
-        const result = await session.ingestPeerAnchors(message.d, message.statements, this)
-        for (const id of result.accepted) this.#peerHas.add(`a:${id}`)
-        this.#reject(result.rejected)
-        return
-      }
       case 'votes': {
         if (!this.#accepts(message.d)) return
         const result = await session.ingestPeerVotes(message.d, message.votes, this)

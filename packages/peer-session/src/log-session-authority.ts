@@ -3,7 +3,6 @@ import { bytesToHex } from '@chronolog/canonical'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
-import type { AnchorStatement } from './log-anchors.js'
 import type { GroupLockbox } from './log-session-identity.js'
 import type { DomainRecord, DomainLogGenesis, BootResponse, SettledCommandRecord } from './log-session-types.js'
 import { computeGenesisLogId } from './log-session-genesis.js'
@@ -17,16 +16,11 @@ export interface LogSessionAuthorityAccess {
   ingestEntries(domain: string, entries: readonly StoredLogEntry[]): Promise<{ added: number; locked: boolean }>
   pullDomain(domain: string, initialPage?: PullAfterResponse): Promise<number>
   takeBootDelta(domain: string, response: BootResponse, from: 'cursor' | LogCheckpoint | null): Promise<void>
-  /** Prewarm ML-DSA-65 verification of anchor statements in parallel before taking them. */
-  prewarmAnchors(statements: readonly AnchorStatement[]): Promise<void>
-  /** Take statements into their books without folding; returns the domains that took any. */
-  takeAnchors(statements: readonly AnchorStatement[]): Set<string>
-  anchorStatements(domain: string): readonly AnchorStatement[]
-  /** The author time for a new fact of `domain` (clock clamped above the newest anchor and the last write). */
+  /** Hand the service the votes on `domain` held here that aren't among those `given` (`EntryLogs.again`). */
+  repairServiceVotes(domain: string, given: ReadonlySet<string>): void
+  /** The author time for a new fact of `domain` (clock clamped above all that voters have closed and the last write). */
   authorNow(domain: string): number
   readonly serviceCursors: Map<string, string>
-  /** Per domain started from a checkpoint's chain heads: per signer id, the seq its chain starts at here. */
-  readonly anchorsFrom: ReadonlyMap<string, ReadonlyMap<string, number>>
   readonly host: LogSession['host']
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
   logGenesis(): Promise<DomainLogGenesis>
@@ -97,35 +91,22 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
   }
 }
 /**
- * Hand the service back each signer's latest statement it does not hold (it may have lost
- * statements, say restored from an older copy): a service that signs for the log then resumes its
- * own chain after its latest statement instead of signing a position again. Only domains whose
- * statements the boot answer carried in full are compared.
+ * Hand the service back the votes it does not hold (it may have lost some, say restored from an
+ * older copy): one that votes itself then goes on after its latest vote instead of beginning a
+ * second chain. Only domains whose votes the boot answer carried in full are compared.
  */
-async function repairServiceAnchors(session: LogSessionAuthorityAccess, response: BootResponse): Promise<void> {
-  const repair: AnchorStatement[] = []
-  for (const [domain, given] of Object.entries(response.anchors ?? {})) {
-    if (given.length >= PULL_PAGE_ENTRIES) continue
-    const known = new Map<string, number>()
-    for (const a of given) known.set(a.signer, Math.max(known.get(a.signer) ?? -1, a.seq))
-    const heads = new Map<string, AnchorStatement>()
-    for (const a of session.anchorStatements(domain)) {
-      const head = heads.get(a.signer)
-      if (head === undefined || a.seq > head.seq) heads.set(a.signer, a)
-    }
-    for (const [signer, head] of heads) if (head.seq > (known.get(signer) ?? -1)) repair.push(head)
+function repairServiceVotes(session: LogSessionAuthorityAccess, response: BootResponse): void {
+  for (const [domain, { more }] of Object.entries(response.firstPages)) {
+    if (!more) session.repairServiceVotes(domain, new Set((response.votes[domain] ?? []).map(v => v.factId)))
   }
-  if (repair.length === 0 || !session.host) return
-  // Best effort: the statements also reach the service from other devices
-  await session.host.putAnchors(session.logId, repair.slice(0, 256)).catch(() => undefined)
 }
 
 /** `domain`'s first page as a boot answer carries it, or undefined when it carries none or was cut short on its way. */
 export function bootFirstPage(response: BootResponse, domain: string): PullAfterResponse | undefined {
-  const page = response.firstPages[domain], next = response.cursors[domain], nextAnchors = response.anchorCursors?.[domain], nextVotes = response.voteCursors?.[domain]
-  const entries = response.deltaEntries[domain], anchors = response.anchors?.[domain], votes = response.votes?.[domain]
-  if (page === undefined || next === undefined || nextAnchors === undefined || nextVotes === undefined || entries?.length !== page.entries || anchors?.length !== page.anchors || votes?.length !== page.votes) return undefined
-  return { entries, anchors, votes, next, nextAnchors, nextVotes, more: page.more }
+  const page = response.firstPages[domain], next = response.cursors[domain], nextVotes = response.voteCursors?.[domain]
+  const entries = response.deltaEntries[domain], votes = response.votes?.[domain]
+  if (page === undefined || next === undefined || nextVotes === undefined || entries?.length !== page.entries || votes?.length !== page.votes) return undefined
+  return { entries, votes, next, nextVotes, more: page.more }
 }
 
 /** 1-RTT Boot against the host service (unauthenticated brand-new device OR returning authenticated principal). */
@@ -156,9 +137,6 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   const wantAuth = options?.authenticated ?? true
   const cursors: Record<string, string> = {}
   for (const [d, cursor] of session.serviceCursors) cursors[d] = cursor
-  // Its chains from the heads its checkpoints named: the answer leaves out what came before
-  const anchorsFrom: Record<string, (readonly [string, number])[]> = {}
-  for (const [d, from] of session.anchorsFrom) if (from.size > 0) anchorsFrom[d] = [...from]
 
   const bootOnce = (): Promise<BootResponse> => {
     const reader = wantAuth ? signHostRequest({ action: 'boot', logId: session.logId, body: null, issuedAtMs: session.hostNow(), signer: session.identity }) : undefined
@@ -168,7 +146,6 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
       ...(options?.trustedClaimers !== undefined ? { trustedClaimers: options.trustedClaimers } : {}),
       ...(options?.checkpoints === false ? { checkpoints: false } : {}),
       cursors,
-      ...(Object.keys(anchorsFrom).length > 0 ? { anchorsFrom } : {}),
     })
   }
   // What came along is kept in the store and not with the answer
@@ -179,15 +156,11 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
   if (wantAuth && Number.isFinite(response.nowMs)) session.skewMs = response.nowMs - session.now()
 
     if (computeGenesisLogId(response.genesis) !== session.logId || response.genesis.logId !== session.logId) throw new Error('SESSION_GENESIS_MISMATCH')
-    // Prewarm anchor signatures in parallel before taking them (no fold yet): entries below are decided against them
-    const allBootAnchors = Object.values(response.anchors ?? {}).flat()
-    if (allBootAnchors.length > 0) await session.prewarmAnchors(allBootAnchors)
-    for (const statements of Object.values(response.anchors ?? {})) session.takeAnchors(statements)
-    await repairServiceAnchors(session, response)
+    repairServiceVotes(session, response)
     // What is missing or wrong is fetched when it is read
     await session.takeCheckpointContent(content).catch(() => undefined)
     // Install an offered authority checkpoint before pulling authority so cold readers skip historical
-    // release/rebind entries and anchors in O(1). If absent or refused, full authority pull runs below.
+    // release/rebind entries and votes in O(1). If absent or refused, full authority pull runs below.
     if (options?.checkpoints !== false && response.bestCheckpoints[AUTHORITY_DOMAIN] != null) {
       await options?.beforeAuthorityCatchUp?.(response)
     }
@@ -196,9 +169,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
     // refused or unreadable bundle changes nothing: the bindings then fetch what they lack
     const firstPage = (domain: string): PullAfterResponse | undefined => {
       if (cursors[domain] !== undefined || session.serviceCursors.has(domain)) return undefined
-      // `response.anchors[domain]` was verified and taken above: `[]`, so `#pullDomain` only moves on past them
-      const page = bootFirstPage(response, domain)
-      return page && { ...page, anchors: [] }
+      return bootFirstPage(response, domain)
     }
     const deferred = options?.beforeCatchUp !== undefined && options.checkpoints !== false
       ? Object.entries(response.bestCheckpoints).filter(([domain, cp]) => domain !== AUTHORITY_DOMAIN && cp?.bundle !== undefined &&
@@ -217,7 +188,7 @@ export async function bootFromHost(session: LogSessionAuthorityAccess, options?:
         else await session.pullAuthority()
       } else {
         const page = firstPage(AUTHORITY_DOMAIN)
-        await session.pullAuthority(page ? { from: { entries: '', anchors: '', votes: '' }, page } : undefined)
+        await session.pullAuthority(page ? { from: { entries: '', votes: '' }, page } : undefined)
       }
     } catch (err) {
       for (const domain of deferred) session.bindingsAfterCheckpoint.delete(domain)

@@ -1,16 +1,16 @@
 /**
  * A log session's finality (docs/SOVEREIGN_DOMAINS.md §3, §7): the verifier runtime with the
- * session's bindings, signer sets and evidence. Signers are named to verifier programs by the
- * SHA-256 of their public key; their statements reach the runtime as anchor evidence the session's
- * `AnchorBook`s link.
+ * session's bindings, voters and votes. A policy names voters by their keys and votes by the id of
+ * each as an author; the votes reach the runtime as the session's `VoteBook`s link them.
  */
 import { bytesToHex, hexToBytes, sha256Sync } from '@chronolog/canonical'
-import { encodeKernelCbor, type JetRegistry } from '@chronolog/kernel'
-import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, decodeWaitingOn, STANDARD_FINALITY_JETS, type AnchorQuorumCallContext, type AnchorQuorumProgram } from './finality-anchor-quorum.js'
+import { authorId, encodeKernelCbor, type JetRegistry } from '@chronolog/kernel'
+import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, STANDARD_FINALITY_JETS, type AnchorQuorumProgram } from './finality-anchor-quorum.js'
 import { FinalityRuntime, type BindingSegmentInput, type DomainDecisionRecord, type FinalityVerifierReport } from './finality-runtime.js'
-import { settlementOf, type AnchorEvidence, type DomainDecisions, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
+import { settlementOf, type DomainDecisions, type FactDecision, type HeldFact, type ResolvedSettlement, type SignerSegment } from './log-anchors.js'
 import type { VerifierBinding } from './log-session-types.js'
 import { ANCHOR_QUORUM_PROFILE, type RegistrySegment } from './program-registry.js'
+import { decodeWaitingOn, type VoteContext, type VoteEvidence } from './vote-decision.js'
 
 /** A registry entry as resolved at a position (`registryAt`), or undefined for a name it lacks. */
 export type ResolveRegistry = (name: string, position: number) => Omit<RegistrySegment, 'from'> | undefined
@@ -43,8 +43,8 @@ export interface DecideFinalityInput {
   readonly floor?: number
   /** The log's genesis time: facts authored before it are refused (`before_genesis`). */
   readonly genesisMs?: number
-  /** Every anchor statement and fork the domain's book linked so far. */
-  readonly seed: () => readonly AnchorEvidence[]
+  /** Every vote and fork the domain's book linked so far. */
+  readonly seed: () => readonly VoteEvidence[]
   /** The registry, at a position: each binding's verifier name resolves where its segment starts. */
   readonly resolve: ResolveRegistry
   readonly commit?: boolean
@@ -96,19 +96,15 @@ export class SessionFinality {
     return program
   }
 
-  /** The id a verifier program knows a signer by: the SHA-256 of its public key. */
-  signerId(key: string): string {
+  /** The id votes name a voter by: that of its key as an author. */
+  voterId(key: string): string {
     let id = this.#ids.get(key)
     if (id === undefined) {
-      id = bytesToHex(sha256Sync(hexToBytes(key)))
+      id = bytesToHex(authorId('ml-dsa-65', hexToBytes(key)))
       this.#ids.set(key, id)
       this.#keys.set(id, key)
     }
     return id
-  }
-
-  #evidence(e: AnchorEvidence): AnchorEvidence {
-    return { ...e, signer: this.signerId(e.signer) }
   }
 
   /** Seed `domain`'s verifier states again from its book (`FinalityRuntime.forget`). */
@@ -116,13 +112,13 @@ export class SessionFinality {
     this.runtime.forget(domain)
   }
 
-  /** Evidence a domain's book linked (a statement, a fork). */
-  evidence(domain: string, e: AnchorEvidence): void {
-    this.runtime.evidence(domain, this.#evidence(e))
+  /** What a domain's book linked: a vote, a fork. */
+  evidence(domain: string, e: VoteEvidence): void {
+    this.runtime.evidence(domain, e)
   }
 
-  noteAuthored(domain: string, factId: string, t: number): void {
-    this.runtime.noteAuthored(domain, factId, t)
+  noteAuthored(domain: string, copies: readonly string[], t: number): void {
+    for (const copy of copies) this.runtime.noteAuthored(domain, copy, t)
   }
 
   record(domain: string): DomainDecisionRecord {
@@ -141,13 +137,13 @@ export class SessionFinality {
       const policy = settlementOf(b.verifier)
       // The verifier name resolves where the segment starts: a later rotation of the entry never changes it
       const program = policy === null ? null : this.#programFor(b.verifier.verifier, input.resolve(b.verifier.verifier, b.from))
-      const context = (range: { readonly from: number }): AnchorQuorumCallContext => {
+      const context = (range: { readonly from: number }): VoteContext => {
         const p = policy!
-        const segments = input.segmentsOf(p).map(s => ({ from: s.from, signers: s.signers.map(k => this.signerId(k)), ...(s.weights !== undefined ? { weights: s.weights } : {}) }))
+        const segments = input.segmentsOf(p).map(s => ({ ...s, signers: s.signers.map(k => this.voterId(k)), ...(s.stopped !== undefined ? { stopped: s.stopped.map(k => this.voterId(k)) } : {}) }))
         const floors = [input.floor, Number.isFinite(range.from) ? range.from - 1 : undefined].filter((x): x is number => x !== undefined)
         const floor = floors.length === 0 ? undefined : Math.max(...floors)
         return {
-          quorum: p.quorum, equivocators: p.equivocators, slackMs: p.slackMs, segments,
+          quorum: p.quorum, equivocators: p.equivocators, segments,
           // An application domain's signer sets, and its bindings, are known only through the authority's cut
           signersKnownThrough: input.isAuthority ? Number.POSITIVE_INFINITY : input.authorityFinal,
           selfDetermined: input.isAuthority && p.roles.length > 0,
@@ -161,19 +157,34 @@ export class SessionFinality {
         waitingOn: (extra: Uint8Array) => decodeWaitingOn(extra).map(id => this.#keys.get(id) ?? id),
       }
     })
-    const held = input.held.map(f => ({ id: f.id, t: f.t, aliases: f.aliases }))
+    const held = copiesOf(input.held), excluded = input.excluded === undefined ? undefined : new Set(input.held.filter(f => input.excluded!.has(f.id)).flatMap(f => f.copies))
     const evaluate = {
-      held, bindings, ceiling, seed: () => input.seed().map(e => this.#evidence(e)), commit: input.commit !== false,
+      held, bindings, ceiling, seed: input.seed, commit: input.commit !== false,
       ownBindings: input.isAuthority,
-      ...(input.excluded !== undefined ? { excluded: input.excluded } : {}),
+      ...(excluded !== undefined ? { excluded } : {}),
     }
-    const record = this.runtime.evaluate(domain, evaluate)
-    return { decisions: record.decisions, finalThroughMs: record.finalThroughMs, waitingOn: record.waitingOn }
+    return byFact(input.held, this.runtime.evaluate(domain, evaluate))
   }
 
   /** Apply the last trial of `domain` (`decide(..., { commit: false })`). */
   commit(domain: string, held: readonly HeldFact[]): DomainDecisions {
-    const record = this.runtime.commit(domain, { held: held.map(f => ({ id: f.id, t: f.t, aliases: f.aliases })), ceiling: Number.POSITIVE_INFINITY })
-    return { decisions: record.decisions, finalThroughMs: record.finalThroughMs, waitingOn: record.waitingOn }
+    return byFact(held, this.runtime.commit(domain, { held: copiesOf(held), ceiling: Number.POSITIVE_INFINITY }))
   }
+}
+
+/** Voters list copies, and each counts by itself. */
+const copiesOf = (held: readonly HeldFact[]) => held.flatMap(f => f.copies.map(id => ({ id, t: f.t, aliases: [id] })))
+
+/**
+ * What is decided of each fact: one copy that is in brings it in. With several copies it is refused only once
+ * the domain is final past it, since voters may have listed one that isn't here yet.
+ */
+function byFact(held: readonly HeldFact[], { decisions: byCopy, finalThroughMs, waitingOn }: Pick<DomainDecisionRecord, 'decisions' | 'finalThroughMs' | 'waitingOn'>): DomainDecisions {
+  const decisions = new Map<string, FactDecision>()
+  for (const { id, copies, t } of held) {
+    const said = copies.map(copy => byCopy.get(copy))
+    if (said.includes('accepted')) decisions.set(id, 'accepted')
+    else if (said.length > 0 && said.every(d => d === 'refused') && (copies[0] === id || (finalThroughMs !== null && t <= finalThroughMs))) decisions.set(id, 'refused')
+  }
+  return { decisions, finalThroughMs, waitingOn }
 }

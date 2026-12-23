@@ -31,8 +31,8 @@ export interface OwnVotesHost {
   forked(): boolean
   /** Store it and give it to the others: resolves once it is stored. The same vote may come again. `entry` is sealed where `seal` seals (`encodeSentEntry`), else open (`encodeEntry`). */
   give(vote: OwnVote & { readonly entry: Uint8Array }): Promise<void>
-  /** Seal a vote's contents for the readers of a private domain; without it, votes are open. A signature is over the sealed copy, so this comes first. */
-  seal?(contents: Uint8Array, head: EntryHead, root: Uint8Array): Promise<EntrySealing>
+  /** Seal a vote's contents for the readers of a private domain. Without it, or where it gives null, votes are open. A signature is over the sealed copy, so this comes first. */
+  seal?(contents: Uint8Array, head: EntryHead, root: Uint8Array): Promise<EntrySealing | null>
   /** The log's last step as this device knows it, `NO_STEP` before the first. */
   under(): StepName
   /** Resolves when nothing here can be old: once the others were heard after a start or a sleep. Asked before every vote. */

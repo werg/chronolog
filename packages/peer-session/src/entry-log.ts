@@ -45,7 +45,8 @@ export function entryRow(logId: string, record: DomainRecord, bytes: Uint8Array)
   const entry = decodeAnyEntry(bytes), sealing = 'sealing' in entry ? entry.sealing : null, label = domainLabel(record), { head } = entry
   if (bytesToHex(head.log) !== logId || head.domain !== record.domain) throw new Error('ENTRY_ELSEWHERE: it names another log or domain')
   if (head.at === null) throw new Error('ENTRY_HIDDEN: this domain shows who writes and when')
-  if (label === 'public' ? sealing !== null : sealing === null || !equalBytes(sealing.group, groupOf(label))) throw new Error(`ENTRY_GROUP: this domain holds entries for ${label}`)
+  // A voter that can't read the domain votes openly: it only knows what everybody may see
+  if (sealing === null ? label !== 'public' && votedOn(record.domain) === null : label === 'public' || !equalBytes(sealing.group, groupOf(label))) throw new Error(`ENTRY_GROUP: this domain holds entries for ${label}`)
   const id = entryId(head, 'sealing' in entry ? entry.root : entryRoot(entry.seed, entry.parts)), copy = entryCopy(id, sealing)
   return { row: { domain: record.domain, label, factId: bytesToHex(copy), authorTime: head.at, entry: bytes }, outer: { entry, id, copy } }
 }
@@ -204,6 +205,11 @@ export class EntryLogs {
       }
       this.#tell(domain, readable)
     }
+  }
+
+  /** The service gave `given` of a domain, and that was all it has: what is held here beside them goes to it again, at best effort. */
+  again(domain: string, given: ReadonlySet<string>): void {
+    for (const [copy, { row }] of this.#held.get(domain) ?? []) if (!given.has(copy)) this.#unsent.set(copy, row)
   }
 
   /** Gives the service what it has not got yet. What it refuses for now stays for the next time; what was sealed for an epoch that is over is sealed again. */

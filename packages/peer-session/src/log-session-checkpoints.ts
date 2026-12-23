@@ -1,7 +1,8 @@
 import { domainLabel } from './domain-records.js'
 import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
-import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
+import type { DomainDecisions } from './log-anchors.js'
+import { validSettledVotes, validVoteStart, type VoteFork, type VoteHead, type VoteStart } from './vote-book.js'
 import type { FirstQuery, FirstReads, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
 import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
@@ -34,7 +35,7 @@ export interface LogSessionCheckpointsAccess {
   readonly serviceCursors: Map<string, string>
   readonly settledHistory: Map<string, readonly { readonly factId: string }[]>
   finality: LogSession['finality']
-  /** Decide a domain's facts against the statements held (the authority's first). */
+  /** Decide a domain's facts against the votes held (the authority's first). */
   decide(domain: string): DomainDecisions | null
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   readonly domainSpecs: Map<string, DomainRecord>
@@ -53,18 +54,20 @@ export interface LogSessionCheckpointsAccess {
   readonly store: LogSessionStore | null
   /** The counted guest facts of `domain` at or before `throughMs` whose window reaches past it. */
   guestQuotaCarry(domain: string, throughMs: number): readonly GuestQuotaCarried[]
-  /** The chain heads a checkpoint of `domain` through `throughMs` names (`anchorHeadsAt`). */
-  anchorHeads(domain: string, throughMs: number): readonly AnchorChainHead[]
+  /** Where a checkpoint of `domain` through `throughMs` has each voter's chain begin (`voteHeadsAt`). */
+  voteHeads(domain: string, throughMs: number): readonly VoteHead[]
+  /** The proofs of who lied in its votes on `domain`. */
+  voteForks(domain: string): readonly VoteFork[]
   /** The facts a checkpoint naming `heads` settles past them (`LogCheckpointHeader.settled`): undefined for none to name, null past the bound. */
-  settledTail(domain: string, throughMs: number, heads: readonly AnchorChainHead[]): readonly string[] | null | undefined
+  settledTail(domain: string, throughMs: number, heads: readonly VoteHead[]): readonly string[] | null | undefined
   /** `LogSession.hasOwnUndecided`, of the writes dated at or before `throughMs`. */
   hasOwnUndecided(domain: string, throughMs: number): boolean
   /** Before the facts of `domain` at or before `throughMs` go: keep why this device's own there were refused, and send none of them any more. */
   keepRefusals(domain: string, throughMs: number): void
-  /** Start the domain's chains at a checkpoint's heads, before its statements are read. */
-  startChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
+  /** Start the domain's chains of votes at a checkpoint's heads, before its votes are read. */
+  startVotes(domain: string, start: VoteStart): void
   /** Start them again at a later checkpoint's heads, the chains held already included (a rebase). */
-  restartChains(domain: string, heads: readonly AnchorChainHead[] | undefined): void
+  restartVotes(domain: string, start: VoteStart): void
   /** Start the domain's heights at a checkpoint's position on the `settled-sequence` lane. */
   startLane(domain: string, sequence: CheckpointSequence | undefined): void
   /** `LogCheckpointHeader.sequence` at `throughMs`: undefined for a domain never on the lane, null past the bound. */
@@ -90,22 +93,22 @@ export interface LogSessionCheckpointsAccess {
 }
 
 /** What a header says of a domain's log at the cut `throughMs`, beside the state; null where a device could not go on from there. */
-export function standingAt(session: Pick<LogSessionCheckpointsAccess, 'checkpointSequence' | 'anchorHeads' | 'settledTail'>, domain: string, throughMs: number) {
-  const sequence = session.checkpointSequence(domain, throughMs), heads = session.anchorHeads(domain, throughMs)
+export function standingAt(session: Pick<LogSessionCheckpointsAccess, 'checkpointSequence' | 'voteHeads' | 'voteForks' | 'settledTail'>, domain: string, throughMs: number) {
+  const sequence = session.checkpointSequence(domain, throughMs), heads = session.voteHeads(domain, throughMs)
   // More facts than a header names may still be listed past its heads: a later cut will do
   const settled = session.settledTail(domain, throughMs, heads)
   if (sequence === null || settled === null) return null
-  return { heads, settled, sequence, position: checkpointPosition({ throughMs, ...(sequence !== undefined ? { sequence } : {}) }) }
+  return { heads, forks: session.voteForks(domain), settled, sequence, position: checkpointPosition({ throughMs, ...(sequence !== undefined ? { sequence } : {}) }) }
 }
 
 /** The header of a domain's `state` at a cut. `count`: the facts folded since the base. */
-export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' | 'checkpointBases' | 'authorityView' | 'guestQuotaCarry'>, domain: string, throughMs: number, count: number, { heads, settled, sequence }: NonNullable<ReturnType<typeof standingAt>>, state: StateRef): LogCheckpointHeader {
+export function stateHeader(session: Pick<LogSessionCheckpointsAccess, 'logId' | 'checkpointBases' | 'authorityView' | 'guestQuotaCarry'>, domain: string, throughMs: number, count: number, { heads, forks, settled, sequence }: NonNullable<ReturnType<typeof standingAt>>, state: StateRef): LogCheckpointHeader {
   const guestQuota = session.guestQuotaCarry(domain, throughMs)
   return { format: LOG_CHECKPOINT_FORMAT, domain, logId: session.logId,
     state, throughMs, entryCount: count + (session.checkpointBases.get(domain)?.entryCount ?? 0),
     withdrawn: factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size,
     ...(guestQuota.length > 0 ? { guestQuota } : {}),
-    ...(heads.length > 0 ? { anchorHeads: heads } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
+    ...(heads.length > 0 ? { voteHeads: heads } : {}), ...(forks.length > 0 ? { voteForks: forks } : {}), ...(settled !== undefined ? { settled } : {}), ...(sequence !== undefined ? { sequence } : {}) }
 }
 
 /** Export the final fold at the domain's final cut (the authority's at `atMostMs`, when that is earlier). */
@@ -125,7 +128,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     for (const [id, fact] of view.facts()) if ((fact.authorTime ?? 0) > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
     if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
-    const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)
+    const voteHeads = session.voteHeads(AUTHORITY_DOMAIN, throughMs), voteForks = session.voteForks(AUTHORITY_DOMAIN)
     const inlineBodies = view.programs.snapshot()
     // Programs topics still run that the bindings at the cut no longer name (a template's instances
     // made before it was bound again): a reader restoring those topics takes them from here
@@ -152,7 +155,8 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
       throughMs,
       entryCount,
       withdrawn: 0,
-      ...(anchorHeads.length > 0 ? { anchorHeads } : {}),
+      ...(voteHeads.length > 0 ? { voteHeads } : {}),
+      ...(voteForks.length > 0 ? { voteForks } : {}),
       authority: {
         registers: at.registers.toRecord(),
         history: view.historyThrough(throughMs),
@@ -240,8 +244,8 @@ function checkPublished(session: LogSessionCheckpointsAccess, trustedCap: string
   if (!session.authorityView!.can(bytesToHex(claim.signer), trustedCap, `domain:${domain}`, position)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
   if (regs.approvalScope === 'every' || session.authorityView!.latest().registers.approvalScope === 'every') throw new Error('CHECKPOINT_PARANOID_LOG')
   if (!(header.withdrawn >= factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain).size)) throw new Error('CHECKPOINT_WITHDRAWN')
-  if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
-  if (metadataHiddenAt(session.authorityView!, domain, header.throughMs) ? !validSettledTail(header.settled) : header.settled !== undefined) throw new Error('CHECKPOINT_HEADS_INVALID')
+  if (!validVoteStart(header, header.throughMs)) throw new Error('CHECKPOINT_HEADS_INVALID')
+  if (metadataHiddenAt(session.authorityView!, domain, header.throughMs) ? !validSettledVotes(header.settled) : header.settled !== undefined) throw new Error('CHECKPOINT_HEADS_INVALID')
   const { state } = header, isPublic = domainLabel(session.domainSpecs.get(domain)!) === 'public'
   if (state === undefined || !HASH.test(state.root) || !HASH.test(state.hash) || (isPublic ? state.epoch !== undefined : !Number.isSafeInteger(state.epoch))) throw new Error('CHECKPOINT_STATE_INVALID')
   if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
@@ -323,7 +327,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           }
           const signerHex = bytesToHex(claim.signer)
           if (options?.trustedClaimers !== undefined && !options.trustedClaimers.has(signerHex)) throw new Error('CHECKPOINT_CLAIMER_UNTRUSTED')
-          if (header.anchorHeads !== undefined && !validAnchorHeads(header.anchorHeads)) throw new Error('CHECKPOINT_HEADS_INVALID')
+          if (!validVoteStart(header, header.throughMs)) throw new Error('CHECKPOINT_HEADS_INVALID')
           if (first.length !== 0 || header.state !== undefined) throw new Error('CHECKPOINT_CONTENT_INCOMPLETE')
           if (!Number.isSafeInteger(header.entryCount) || header.entryCount < 0) throw new Error('CHECKPOINT_COUNT_INVALID')
           const registers = AuthorityRegisters.fromRecord(header.authority.registers)
@@ -356,7 +360,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           })
           session.checkpointBases.set(AUTHORITY_DOMAIN, base)
           session.store?.putCheckpointBase(AUTHORITY_DOMAIN, checkpointBaseRecord(claim.stateRoot, headerText))
-          session.startChains(AUTHORITY_DOMAIN, header.anchorHeads)
+          session.startVotes(AUTHORITY_DOMAIN, header)
           session.decide(AUTHORITY_DOMAIN)
           session.checkAuthorityBase()
           installed.push(AUTHORITY_DOMAIN)
@@ -407,10 +411,10 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
         session.checkpointBases.set(domain, base)
         session.store?.putCheckpointBase(domain, checkpointBaseRecord(claim.stateRoot, headerText))
         if (rebase.has(domain)) session.store?.forgetThrough(domain, loadAfter(base))
-        // Its statements from the heads it names on (a chain held already goes on as it is, but on a
+        // Its votes from the heads it names on (a chain held already goes on as it is, but on a
         // rebase, which drops the facts the new base settles, starts again at the new head)
-        if (rebase.has(domain)) session.restartChains(domain, header.anchorHeads)
-        else session.startChains(domain, header.anchorHeads)
+        if (rebase.has(domain)) session.restartVotes(domain, header)
+        else session.startVotes(domain, header)
         session.startLane(domain, header.sequence)
         await session.rebuildDomainEngine(domain)
         installed.push(domain)

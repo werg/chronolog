@@ -11,7 +11,8 @@ import { NO_STEP, type StepName } from '@chronolog/canonical'
 import { compareAuthored } from './log-entries.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { laneOfPolicy } from './domain-records.js'
-import type { DomainDecisions, FactDecision, HeldFact } from './log-anchors.js'
+import type { VerifierHeldFact } from './finality-call.js'
+import type { DomainDecisions, FactDecision } from './log-anchors.js'
 import type { FinalityVerifierReport } from './finality-runtime.js'
 import type { ResolveRegistry } from './log-session-finality.js'
 import type { OrderingLane, VerifierBinding } from './log-session-types.js'
@@ -104,7 +105,7 @@ export interface LaneRecord extends DomainDecisions {
 
 export interface LaneInput {
   readonly segments: readonly LaneSegment[]
-  readonly held: readonly HeldFact[]
+  readonly held: readonly VerifierHeldFact[]
   /** The authority domain's final cut. */
   readonly ceiling: number
   /** A fact dated before it is refused. */
@@ -115,7 +116,7 @@ export interface LaneInput {
   readonly certifies?: (policy: SequencePolicy) => boolean
   readonly base?: { readonly throughMs: number; readonly sequence?: CheckpointSequence }
   /** Decide one authored-order segment over the facts dated in it. */
-  readonly authored: (segment: LaneSegment, held: readonly HeldFact[]) => DomainDecisions | null
+  readonly authored: (segment: LaneSegment, held: readonly VerifierHeldFact[]) => DomainDecisions | null
 }
 
 export interface SessionLanesOptions {
@@ -204,7 +205,7 @@ export class SessionLanes {
         const inside = held.filter(f => f.t >= segment.from && f.t <= segment.until)
         const decided = input.authored(segment, inside)
         const cut = decided?.finalThroughMs ?? null
-        const final: HeldFact[] = []
+        const final: VerifierHeldFact[] = []
         for (const f of inside) {
           const d = decided?.decisions.get(f.id)
           if (d !== undefined) decisions.set(f.id, d)

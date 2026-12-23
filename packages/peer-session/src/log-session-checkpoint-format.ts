@@ -2,7 +2,7 @@ import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { decodeKernelCbor, encodeKernelCbor } from '@chronolog/kernel'
 import type { StateRef } from './domain-tree.js'
 import { decodeLogWire, encodeLogWire } from './log-wire.js'
-import type { AnchorChainHead } from './log-anchors.js'
+import type { VoteFork, VoteHead } from './vote-book.js'
 import type { AuthorityRegistersRecord, BindRegister, GuestLimits } from './datalog-authority.js'
 import type { CheckpointSequence } from './log-session-lane.js'
 
@@ -32,12 +32,14 @@ export interface LogCheckpointHeader {
    */
   readonly guestQuota?: readonly GuestQuotaCarried[]
   /**
-   * Per signer of the domain's statements, where a device starting from this checkpoint starts its
-   * chain (`AnchorChainHead`: the last statement at or before `throughMs`, and the listings before it
-   * the checkpoint does not settle). It reads no statement before them (docs/FINALITY.md
-   * "Statements from a checkpoint"); a signer not named is read from its first statement.
+   * Per voter, where a device starting from this checkpoint starts its chain (`VoteHead`: its last
+   * vote that closes nothing past `throughMs`, and what it had listed by then that the checkpoint
+   * does not settle). It reads no vote before them (docs/FINALITY.md); a voter not named is read
+   * from its first vote.
    */
-  readonly anchorHeads?: readonly AnchorChainHead[]
+  readonly voteHeads?: readonly VoteHead[]
+  /** Per voter known to have lied, the proof (`VoteFork`): nothing it said from there on counts. */
+  readonly voteForks?: readonly VoteFork[]
   /**
    * In a domain whose listings hide author times: the ids of facts at or before `throughMs` a signer
    * may still list after its head (`settledTailAt`), every alias, sorted. A device starting from
