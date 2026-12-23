@@ -113,10 +113,14 @@ export async function probeNoInstance(wasm: Uint8Array): Promise<string> {
   const { store, world } = begin(program, people(20))
   const answer = (): string => attempt(() => run(program, world, facts([pay('p1', 'p2', 1)]), store).outcomes.map(o => o.code).join())
   const before = answer(), held: WebAssembly.Memory[] = []
-  for (let pages = 65_536; pages >= 1;) {
-    try { held.push(new WebAssembly.Memory({ initial: pages })) } catch { pages >>= 1 }
+  let none = before
+  // The engine may give back the room of an instance that nobody holds any more after all was taken. Then there is one more, and it is taken again
+  for (let again = 0; none === before && again < 20; again++) {
+    program.forget()
+    for (let pages = 65_536; pages >= 1;) {
+      try { held.push(new WebAssembly.Memory({ initial: pages })) } catch { pages >>= 1 }
+    }
+    none = answer()
   }
-  program.forget()
-  const none = answer()
   return `${before} ${none} ${held.length > 0 ? 'refused' : 'nothing held'}`
 }

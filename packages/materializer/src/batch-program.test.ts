@@ -925,6 +925,15 @@ describe('a program that misbehaves', () => {
     expect(recorded(inCuts(program, store.copy(), world, all, all.map(() => 1), { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
   })
 
+  it('a short fact that changes thousands of rows has the work it needs, as long as its bound says so', async () => {
+    const roomy = await load(WASM, { memoryBytes: 128 * 1024 * 1024 })
+    const { store, world } = begin(roomy, people(10_000))
+    const all = facts([pay('p1', 'p2', 1), many('p', 8_000), pay('p3', 'p4', 1)])
+    const whole = run(roomy, world, all, store)
+    expect(whole.outcomes.map(o => o.code)).toEqual(['accepted', 'accepted', 'accepted'])
+    expect(recorded(inCuts(roomy, store.copy(), world, all, [1, 1, 1], { ...PUBLIC, fresh: true }))).toEqual(recorded(whole))
+  }, 60_000)
+
   it('is refused if it is no such module', async () => {
     await expect(load(new Uint8Array([1, 2, 3]), {}, '01'.repeat(32))).rejects.toMatchObject({ code: 'BATCH_PROGRAM', fault: 'module' })
     await expect(load(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0]), {}, '02'.repeat(32))).rejects.toMatchObject({ code: 'BATCH_PROGRAM', fault: 'module' })

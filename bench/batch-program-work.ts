@@ -134,14 +134,12 @@ export async function speed(wasm: Uint8Array, rounds: number, scale = 1): Promis
     if (outcomes[0]!.code !== 'accepted') throw new Error(outcomes[0]!.code)
     return { ms: now() - start, instructions: batchCounters.instructions }
   }
-  /** What more work adds, so that nothing around it counts. */
+  /** What more work adds, so that nothing around it counts. The best of each first: a slow round of the smaller would make the difference too small. */
   const each = (make: (units: number) => Uint8Array, units: number): number => {
-    let best = Infinity
-    for (let r = 0; r < rounds; r++) {
-      const some = time(make(units)), more = time(make(3 * units))
-      best = Math.min(best, (more.ms - some.ms) * 1e6 / (more.instructions - some.instructions))
-    }
-    return round(best)
+    const best = (payload: Uint8Array): { readonly ms: number; readonly instructions: number } =>
+      Array.from({ length: rounds + 1 }, () => time(payload)).reduce((a, b) => b.ms < a.ms ? b : a)
+    const some = best(make(units)), more = best(make(3 * units))
+    return round((more.ms - some.ms) * 1e6 / (more.instructions - some.instructions))
   }
   const says = 1_000_000_000
   return { plain: each(units => spin(says, units), 300_000 * scale), walk: each(steps => walk(says, steps), 5_000_000 * scale) }

@@ -17,6 +17,7 @@ import './lib/contain-tmp.mjs'
 import { spawnSync } from 'node:child_process'
 import { readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join, resolve } from 'node:path'
+import { setTimeout } from 'node:timers/promises'
 import { parseArgs } from 'node:util'
 import { build } from 'esbuild'
 import { chromium, firefox, webkit } from '@playwright/test'
@@ -95,6 +96,7 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
   const browser = await engine.connect(server.wsEndpoint())
   try {
     const page = await browser.newPage()
+    const ended = new Promise(resolve => { page.on('crash', resolve); page.on('close', resolve); browser.on('disconnected', resolve) })
     await serve(page)
     next('outcomes')
     const outcomes = await page.evaluate(() => globalThis.probe.probeOutcomes(globalThis.wasm))
@@ -114,7 +116,11 @@ for (const [name, engine] of Object.entries({ chromium, firefox, webkit })) {
     const limited = limitMemory(pid, 100 * MiB)
     next('memory refused')
     // WebKit ends its process if the system refuses memory while a module's grows (`mprotect failed`). A page cannot catch that
-    const short = await page.evaluate(() => globalThis.grow()).catch(e => { if (name === 'webkit' && page.isClosed()) return 'process ended'; throw e })
+    const short = await page.evaluate(() => globalThis.grow()).catch(async e => {
+      // The call fails before the browser says that the process is gone
+      if (name === 'webkit' && await Promise.race([ended.then(() => true), setTimeout(5_000, false)])) return 'process ended'
+      throw e
+    })
     limitMemory(pid, null)
     next('memory given again')
     const again = short === 'process ended' ? null : await page.evaluate(() => globalThis.grow())

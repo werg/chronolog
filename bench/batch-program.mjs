@@ -29,6 +29,11 @@ function show(host, speed, rows) {
   if (rows !== undefined) console.table(rows)
 }
 
+// Both at the start, so that all rows are of one state of the code
+const inBrowsers = await bundle(`import * as work from ${work}
+globalThis.work = work
+globalThis.wasm = new Uint8Array(await (await fetch('/program.wasm')).arrayBuffer())
+globalThis.ready = true`, 'browser')
 const dir = ownedTempDir('batch-bench-')
 const file = join(dir, 'work.mjs')
 writeFileSync(file, await bundle(`export * from ${work}`, 'node'))
@@ -41,16 +46,12 @@ rmSync(dir, { recursive: true, force: true })
 
 if (values.browsers) {
   const engines = await import('@playwright/test')
-  const code = await bundle(`import * as work from ${work}
-globalThis.work = work
-globalThis.wasm = new Uint8Array(await (await fetch('/program.wasm')).arrayBuffer())
-globalThis.ready = true`, 'browser')
   for (const name of ['chromium', 'firefox', 'webkit']) {
     const browser = await engines[name].launch()
     const page = await browser.newPage()
     await page.route('https://batch.test/**', route => {
       const url = route.request().url()
-      if (url.endsWith('/work.js')) return route.fulfill({ body: code, contentType: 'text/javascript' })
+      if (url.endsWith('/work.js')) return route.fulfill({ body: inBrowsers, contentType: 'text/javascript' })
       if (url.endsWith('/program.wasm')) return route.fulfill({ body: wasm, contentType: 'application/wasm' })
       return route.fulfill({ body: '<!doctype html><script type="module" src="/work.js"></script>', contentType: 'text/html' })
     })

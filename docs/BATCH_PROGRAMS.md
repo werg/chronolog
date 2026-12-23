@@ -113,5 +113,6 @@ All work is counted in instructions of the metered module. The host's own work h
 - **Loading and changing** may take 2^31 instructions and 32 for each instruction of the guards. A call about whole states may take 20,000 for each byte of its
   message instead. That is far more than any fact can need. The sum of the bounds has to cover these steps, so running dry there is a fault of the program. It stops the run, and no entry
   can bring it about.
-- **What a log begins with** has to fit into one message and the module's memory. More comes in by entries.
+- **What a log begins with** has to fit into one message and the module's memory. More comes in by entries. With the test module and 128 MiB, 100,000 accounts with a
+  topic each fit, and 150,000 don't.
 

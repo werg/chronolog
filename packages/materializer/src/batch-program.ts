@@ -53,9 +53,8 @@ const READING = 2 ** 29
 /** Loading and changing: a part for any call, and a part for each instruction of the facts' guards. */
 const LOADING = 2 ** 31
 const LOADING_FOR_GUARD = 32
-/** Taking in what was handed over: a part for any message, and a part for each byte the call was given so far. */
-const TAKING = 50_000_000
-const TAKING_FOR_BYTE = 2_000
+/** The same for each byte of a node, and of a step to be judged, where no guard says how much a call may need. */
+const LOADING_FOR_BYTE = 2_000
 /** A call about whole states changes a row for every few bytes of its message, such as those a log starts with. */
 const CHANGING_FOR_BYTE = 20_000
 
@@ -75,8 +74,6 @@ const NOTHING = new Uint8Array(0)
 
 /** What a call may still do. */
 class Work {
-  /** Bytes the module was given in this call. */
-  given = 0
   constructor(public left: number) {}
   pay(price: number): void {
     if (price > this.left) throw new Stopped('work', 'loading and changing took more than any fact can need')
@@ -129,7 +126,6 @@ interface Plan {
 /** Send a message; the instructions it took are paid by the call, unless `judging`. */
 function send(call: Call, message: Uint8Array, most: number, judging = false): BatchAnswer {
   call.work.pay(message.length * PRICE.byte)
-  call.work.given += message.length
   const { answer, instructions, bytes } = call.machine.call(message, judging ? most : Math.min(most, call.work.left))
   if (!judging || answer.kind === 'needs') call.work.pay(instructions)
   call.work.pay(bytes * PRICE.byte)
@@ -269,10 +265,10 @@ class Program implements BatchProgram {
         const name = `${need.topic} ${need.digest}`
         if (call.open!.has(name)) return
         call.open!.add(name)
-        work.left += nodes[i]!.length * TAKING_FOR_BYTE
+        work.left += nodes[i]!.length * LOADING_FOR_BYTE
       })
     }
-    return send(call, message, TAKING + TAKING_FOR_BYTE * (work.given + message.length))
+    return send(call, message, work.left)
   }
 
   #nodes(call: Call, needs: BatchNeeds): Uint8Array[] {
@@ -730,7 +726,7 @@ class Program implements BatchProgram {
   /** A step of a conversion. There is no fact in it, so it has what any step of `adopt` has, and says its verdict at once. */
   #judgeAdopt(message: Uint8Array, roots: readonly (Uint8Array | null)[], host: BatchHost, ceiling: number | null): BatchVerdict | null {
     if (roots.length !== 1) return { says: 'none' }
-    const most = LOADING + TAKING_FOR_BYTE * message.length
+    const most = LOADING + LOADING_FOR_BYTE * message.length
     const work = new Work(ceiling === null ? most : Math.min(most, ceiling))
     const call: Call = { machine: new BatchMachine(this.#wasm), host, open: null, tops: [], topics: [], judge: ceiling === null ? 'own' : 'other', work }
     try {
@@ -755,7 +751,7 @@ class Program implements BatchProgram {
     const most = ceiling === null ? guard : Math.min(guard, ceiling)
     const call: Call = {
       machine: new BatchMachine(this.#wasm), host, open: new Set(), tops: [], topics: [], judge: ceiling === null ? 'own' : 'other',
-      work: new Work(LOADING + TAKING_FOR_BYTE * message.length + LOADING_FOR_GUARD * guard),
+      work: new Work(LOADING + LOADING_FOR_BYTE * message.length + LOADING_FOR_GUARD * guard),
     }
     for (let answer = this.#ask(call, message); ;) {
       // Evidence that is of no use can be seen before the fact is judged; an outcome can not
