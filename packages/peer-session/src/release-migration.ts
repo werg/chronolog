@@ -1,5 +1,5 @@
-import { utf8 } from '@chronolog/canonical'
-import { isTemplate, type DomainFoldEngine } from '@chronolog/kernel'
+import { isTemplate, utf8 } from '@chronolog/canonical'
+import type { DomainFoldEngine } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import { casRef, parseCasRef, putDerivationNode, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import type { MigrationProgramSpec } from './release-track.js'
@@ -125,28 +125,36 @@ async function runStep(programs: ModulePrograms, engine: DomainFoldEngine, step:
 
 /** Whether `engine` doesn't run `binding`'s program where it was bound. */
 export function needsTrackedBindingSync(engine: DomainFoldEngine, binding: BindRegister): boolean {
-  return engine.getBinding(binding.topic) !== binding.programHash || !engine.hasProgram(binding.programHash)
+  return !engine.hasProgram(binding.programHash) || binding.topics.some(t => engine.getBinding(t) !== binding.programHash)
 }
 
-/** Run `binding`'s program where it was bound: on its topic, or, for `account/*`, on every topic made by it that no binding names (`exact`). States are converted on the way. */
+/** The topics `bindings` name themselves: no template takes these along. */
+export function exactNames(bindings: Iterable<BindRegister>): ReadonlySet<string> {
+  return new Set([...bindings].flatMap(b => b.topics.filter(t => !isTemplate(t))))
+}
+
+/** Run `binding`'s program where it was bound: on its topics, and, for `account/*`, on every topic made by it that no binding names (`exact`). States are converted on the way. */
 export async function syncTrackedBinding(
   engine: DomainFoldEngine,
   binding: BindRegister,
   programs: ModulePrograms,
   exact: Pick<ReadonlySet<string>, 'has'>,
 ): Promise<void> {
-  const held = engine.getBinding(binding.topic), steps = binding.migrations ?? []
-  if (held === binding.programHash) return
-  const due = steps.slice(held === undefined ? 0 : binding.migrationDepths?.[held] ?? 0)
-  const convert = async (topic: string, initialState: unknown): Promise<void> => {
-    if (due.length === 0) { engine.rebind(topic, binding.programHash, initialState); return }
-    await engine.hydrateTopics([topic])
-    let state = (held === undefined ? initialState : engine.getTopicState(topic)) as JsonValue
-    for (const step of due) state = await runStep(programs, engine, step, state)
-    engine.bindMigrated(topic, binding.programHash, state)
+  const steps = binding.migrations ?? []
+  for (const name of binding.topics) {
+    const held = engine.getBinding(name)
+    if (held === binding.programHash) continue
+    const due = steps.slice(held === undefined ? 0 : binding.migrationDepths?.[held] ?? 0)
+    const convert = async (topic: string, initialState: unknown): Promise<void> => {
+      if (due.length === 0) { engine.rebind(topic, binding.programHash, initialState); return }
+      await engine.hydrateTopics([topic])
+      let state = (held === undefined ? initialState : engine.getTopicState(topic)) as JsonValue
+      for (const step of due) state = await runStep(programs, engine, step, state)
+      engine.bindMigrated(topic, binding.programHash, state)
+    }
+    if (!isTemplate(name)) { await convert(name, binding.initialState); continue }
+    // One that was converted before something stopped this runs the new program already
+    if (held !== undefined && due.length > 0) for (const topic of [...engine.topicsOf(name)]) if (engine.getBinding(topic) === held && !exact.has(topic)) await convert(topic, {})
+    engine.bindTemplate(name, binding.programHash, exact)
   }
-  if (!isTemplate(binding.topic)) { await convert(binding.topic, binding.initialState); return }
-  // One that was converted before something stopped this runs the new program already
-  if (held !== undefined && due.length > 0) for (const topic of [...engine.topicsOf(binding.topic)]) if (engine.getBinding(topic) === held && !exact.has(topic)) await convert(topic, {})
-  engine.bindTemplate(binding.topic, binding.programHash, exact)
 }

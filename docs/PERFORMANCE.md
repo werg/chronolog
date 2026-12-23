@@ -870,11 +870,10 @@ value on access through the invocation's own host read channel. Concurrent
 accesses to the same page share one checked read. Retiring a page that a
 pinned cut still references first brings that page into memory.
 
-A binding can reserve one level of children by setting `config.instanceCommands`
-to a list of creation commands. The first accepted command binds that child
-in the same atomic fact. Existing binding and domain reservations take
-precedence. Ordinary write permissions apply to the child. These topic
-boundaries do not change the domain's encryption policy.
+A binding of `account/*` stands for every topic of that name, however many there are
+([topics that a command makes](PARALLEL_FOLDS.md#topics-that-a-command-makes)). A binding
+or a domain that names a topic itself takes precedence. The right to write is asked for
+the topic as for any other, and it is encrypted as the rest of its domain is.
 
 An attesting public writer can send a bounded intent to directly connected
 peers before it starts a derivation. An intent carries commands and assumptions.

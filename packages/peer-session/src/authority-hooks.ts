@@ -69,7 +69,7 @@ export function registersView(regs: AuthorityRegisters): unknown {
     byKey([...regs.accounts].map(([d, a]) => [principalIdOfKeyHex(d), a])),
     [...regs.revoked].map(principalIdOfKeyHex).sort(),
     [...regs.seals].sort(),
-    byKey([...regs.bindings].map(([t, b]) => [t, [b.domain, b.programHash]])),
+    byKey([...regs.bindings.values()].flatMap(b => b.topics.map((t): [string, string[]] => [t, [b.domain, b.programHash]]))),
     [regs.admissionMode, regs.approvalScope, regs.defaultRole ?? ''],
     byKey([...regs.groups].map(([g, e]) => [g, e.currentEpoch])),
     regs.quorum?.threshold ?? 0,

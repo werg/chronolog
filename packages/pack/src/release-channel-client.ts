@@ -120,7 +120,7 @@ export class ReleaseChannelClient {
     const imports = await stdImports(session.cas)
     const bind = async (binding: Parameters<typeof session.session.bindTopic>[0]) => {
       const result = await session.session.bindTopic(binding)
-      if (!result.ok) throw new Error('RELEASE_BIND_FAILED:' + binding.topic + ':' + result.reason)
+      if (!result.ok) throw new Error('RELEASE_BIND_FAILED:' + String(binding.topic) + ':' + result.reason)
     }
     const protectedBranches = options.protectedBranches ?? {
       staging: 'release.stage',

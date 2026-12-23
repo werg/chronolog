@@ -405,9 +405,12 @@ const mutations: Record<string, readonly [Mutation, ...Mutation[]]> = {
   ],
   SealRatchet: [
     ['the revision check dropped: a stale rebind applied once its program hash is current again', '  /\\ binding[t].rev = fr\n', '', 'FromFresh'],
-    ['a changed bind replacing a bound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB\n  /\\ binding[t] = NoBind', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'FromFresh'],
-    ['a rebind past the seal', 'Rebind(t, f, fr, p, io) ==\n  /\\ ~(t \\in sealedB)', 'Rebind(t, f, fr, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
-    ['a bind past the seal of an unbound topic', 'Bind(t, p, i) ==\n  /\\ t \\notin sealedB', 'Bind(t, p, i) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a changed bind replacing a bound topic', '  /\\ \\A t \\in ts : binding[t] = NoBind\n', '', 'FromFresh'],
+    ['a rebind past the seal', 'Rebind(t, ts, f, fr, p, io) ==\n  /\\ ts \\cap sealedB = {}', 'Rebind(t, ts, f, fr, p, io) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
+    ['a rebind that looks only at the seal of the topic it changes', 'Rebind(t, ts, f, fr, p, io) ==\n  /\\ ts \\cap sealedB = {}', 'Rebind(t, ts, f, fr, p, io) ==\n  /\\ t \\notin sealedB', 'SealedBindingFrozen'],
+    ['a rebind of only some of the topics bound together', '  /\\ binding[t].with \\subseteq ts\n', '', 'OneBinding'],
+    ['a rebind that takes a topic out of another binding', '  /\\ \\A u \\in ts \\ binding[t].with : binding[u] = NoBind\n', '', 'FromFresh'],
+    ['a bind past the seal of an unbound topic', 'Bind(ts, p, i) ==\n  /\\ ts \\cap sealedB = {}', 'Bind(ts, p, i) ==\n  /\\ TRUE', 'SealedBindingFrozen'],
     ['a registry entry rotated past its seal', 'Entry(n, r) ==\n  /\\ n \\notin sealedR', 'Entry(n, r) ==\n  /\\ TRUE', 'SealedEntryFrozen'],
   ],
   SequenceProofComposition: [

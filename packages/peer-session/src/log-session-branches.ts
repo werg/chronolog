@@ -1,5 +1,5 @@
 import { SessionError } from './operation-error.js'
-import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
+import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { domainLabel, domainOptionsOf } from './domain-records.js'
 import type { FoldScratch, ForkBase } from './log-session-types.js'
 import { compareAuthored } from './log-entries.js'
@@ -202,11 +202,11 @@ export async function openCandidate(session: LogSessionBranchesAccess, domain: s
     if (session.domainOfTopic(topic) !== domain) throw new Error(`UNKNOWN_TOPIC:${topic}`)
     if (session.modulePrograms === null) throw new Error('SESSION_NO_MODULE_PROGRAMS')
     const binding: BindRegister = {
-      topic, domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
+      topics: [topic], domain, module: p.module, exportName: p.exportName, imports: p.imports, builtins: p.builtins, initialState: null,
       ...(p.config !== undefined ? { config: p.config } : {}),
       // A candidate runs under this client's own runtime
       interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF,
-      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: 0,
+      programHash: bindingProgramHash({ ...p, interpreterRef: QUICKJS_INTERPRETER_REF }), revision: 0, boundMs: [0],
     }
     const program = await session.programFor(binding)
     if (!base.hasProgram(program.hash)) base.registerProgram(program)
@@ -338,7 +338,7 @@ export async function openBranch(session: LogSessionBranchesAccess, domain: stri
     for (const binding of bindingsAtCut.values()) {
       if (binding.domain !== domain) continue
       clone.registerProgram(overlayPrograms.forBinding(binding))
-      if (needsTrackedBindingSync(clone, binding)) await syncTrackedBinding(clone, binding, overlayPrograms, bindingsAtCut)
+      if (needsTrackedBindingSync(clone, binding)) await syncTrackedBinding(clone, binding, overlayPrograms, exactNames(bindingsAtCut.values()))
     }
     for (const hash of clone.topicPrograms().values()) {
       const binding = session.modulePrograms?.get(hash, domain)?.binding

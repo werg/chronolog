@@ -39,7 +39,7 @@ async function post(session: LogSession, text: string) {
   expect(res.provisionalOutcome?.status).toBe('accepted')
 }
 
-const boundHash = (session: LogSession) => session.bindings().find(b => b.topic === 'board')?.programHash
+const boundHash = (session: LogSession) => session.bindings().find(b => b.topics.includes('board'))?.programHash
 
 describe('rebinding a topic to another pinned program through the authority', () => {
   async function setup() {
@@ -72,14 +72,14 @@ describe('rebinding a topic to another pinned program through the authority', ()
   it('keeps the state and initial state, runs the new program from its position, and is a no-op the second time', async () => {
     const { host, genesis, owner, a } = await setup()
     const before = a.session.getEngine('board').getTopicState('board')
-    const initialState = a.session.bindings().find(b => b.topic === 'board')?.initialState
+    const initialState = a.session.bindings().find(b => b.topics.includes('board'))?.initialState
     const v2 = await put(a.cas, 2)
     const first = await a.session.rebindTopic({ topic: 'board', module: v2 })
     expect(first).toMatchObject({ ok: true, submitted: true, programHash: bindingProgramHash({ module: v2, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF }) })
     expect(boundHash(a.session)).toBe(first.ok ? first.programHash : null)
     // Same state, same initial state: only the program changed
     expect(a.session.getEngine('board').getTopicState('board')).toEqual(before)
-    expect(a.session.bindings().find(b => b.topic === 'board')?.initialState).toEqual(initialState)
+    expect(a.session.bindings().find(b => b.topics.includes('board'))?.initialState).toEqual(initialState)
     await post(a.session, 'three')
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }, { v: 1, text: 'two' }, { v: 2, text: 'three' }])
     expect(await a.session.query('board', 'board', {})).toEqual({ v: 2, size: 3 })
@@ -158,7 +158,7 @@ describe('rebinding a topic to another pinned program through the authority', ()
     expect(await w.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_UNAUTHORIZED' })
     expect(await a.session.rebindTopic({ topic: 'nowhere', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_UNBOUND' })
     // The authority refuses it too, whatever the client checked
-    const unbound = await a.session.submitAuthority([{ relation: 'rebind', topic: 'nowhere', module: v2, exportName: 'default', imports: {}, builtins: {}, from: { programHash: before!, revision: 0 } }])
+    const unbound = await a.session.submitAuthority([{ relation: 'rebind', topics: ['nowhere'], module: v2, exportName: 'default', imports: {}, builtins: {}, from: { programHash: before!, revision: 0 } }])
     expect(unbound).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_UNBOUND' })
     expect((await a.session.submitAuthority([{ relation: 'seal', action: 'bind', resource: 'board' }])).ok).toBe(true)
     expect(await a.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: false, code: 'AUTHORITY_SEALED' })
@@ -174,7 +174,7 @@ describe('a rebind names the binding revision it saw', () => {
     const a = await device(host, genesis, owner)
     const [v1, v2, v3] = [await put(a.cas, 1), await put(a.cas, 2), await put(a.cas, 3)]
     const hash = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF })
-    const revision = () => a.session.bindings().find(b => b.topic === 'board')?.revision
+    const revision = () => a.session.bindings().find(b => b.topics.includes('board'))?.revision
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
     expect(revision()).toBe(0)
     expect(await a.session.rebindTopic({ topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: true })
@@ -183,7 +183,7 @@ describe('a rebind names the binding revision it saw', () => {
     expect(await a.session.rebindTopic({ topic: 'board', module: v1 })).toMatchObject({ ok: true, submitted: false })
     expect([boundHash(a.session), revision()]).toEqual([hash(v1), 2])
     await a.session.publishContent([v3.slice('cas:sha256-'.length)])
-    const rebind = (revision: number) => ({ relation: 'rebind' as const, topic: 'board', module: v3, exportName: 'default', imports: {}, builtins: {},
+    const rebind = (revision: number) => ({ relation: 'rebind' as const, topics: ['board'], module: v3, exportName: 'default', imports: {}, builtins: {},
       from: { programHash: hash(v1), revision } })
     // Authored when the topic first ran v1: the program matches, the revision does not
     expect(await a.session.submitAuthority([rebind(0)])).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
@@ -203,7 +203,7 @@ describe('bind on a bound topic', () => {
   }
   const hashOf = (module: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef: QUICKJS_INTERPRETER_REF })
   const rawBind = (module: string, initialState: unknown) =>
-    ({ relation: 'bind' as const, topic: 'board', domain: 'board', module, exportName: 'default', imports: {}, builtins: {}, initialState })
+    ({ relation: 'bind' as const, topics: ['board'], domain: 'board', module, exportName: 'default', imports: {}, builtins: {}, initialState })
 
   it('accepts the same bind as a no-op and refuses a different one, AUTHORITY_BIND_EXISTS', async () => {
     const { host, genesis, owner } = await log()
@@ -217,7 +217,7 @@ describe('bind on a bound topic', () => {
     expect(await a.session.submitAuthority([rawBind(v2, [])])).toMatchObject({ ok: false, code: 'AUTHORITY_BIND_EXISTS' })
     expect(await a.session.submitAuthority([rawBind(v1, { other: true })])).toMatchObject({ ok: false, code: 'AUTHORITY_BIND_EXISTS' })
     await a.session.syncWithHost()
-    expect([boundHash(a.session), a.session.bindings().find(b => b.topic === 'board')?.initialState]).toEqual([hashOf(v1), []])
+    expect([boundHash(a.session), a.session.bindings().find(b => b.topics.includes('board'))?.initialState]).toEqual([hashOf(v1), []])
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
   }, 120_000)
 
@@ -252,7 +252,7 @@ describe('bind on a bound topic', () => {
     await put(b.cas, 3)
     expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: v2 })).toMatchObject({ ok: true, submitted: true })
     expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ v: 1, text: 'one' }])
-    expect(a.session.bindings().find(x => x.topic === 'board')?.initialState).toEqual([])
+    expect(a.session.bindings().find(x => x.topics.includes('board'))?.initialState).toEqual([])
     // b still sees v1: its upgrade is a rebind from v1, which the log refuses instead of flipping the topic
     expect(await b.session.bindTopic({ domain: 'board', topic: 'board', module: v3 })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
     // The same program with the bound initial state: nothing to submit
@@ -275,7 +275,7 @@ describe('bind on a bound topic', () => {
     expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: parent })).toMatchObject({ ok: true, submitted: true })
     // The parent's program with its initial state: a rebind that records the initial state, nothing re-seeded
     expect(await a.session.bindTopic({ domain: 'board', topic: 'board', module: program, initialState: { reset: true } })).toMatchObject({ ok: true, submitted: true })
-    const binding = a.session.bindings().find(x => x.topic === 'board')
+    const binding = a.session.bindings().find(x => x.topics.includes('board'))
     expect([binding?.programHash, binding?.initialState]).toEqual([hashOf(program), { reset: true }])
     // A stale twin's initial-state rebind is refused like any other
     expect(await twin.session.bindTopic({ domain: 'board', topic: 'board', module: other, initialState: { stale: true } })).toMatchObject({ ok: false, code: 'AUTHORITY_REBIND_STALE' })
@@ -284,7 +284,7 @@ describe('bind on a bound topic', () => {
     await a.session.syncWithHost()
     const cold = await device(host, genesis, owner)
     expect(cold.session.getEngine('board').computeStateRoot()).toBe(a.session.getEngine('board').computeStateRoot())
-    expect(cold.session.bindings().find(x => x.topic === 'board')?.initialState).toEqual({ reset: true })
+    expect(cold.session.bindings().find(x => x.topics.includes('board'))?.initialState).toEqual({ reset: true })
   }, 120_000)
 
   it('hydrates a populated first page and its current programs in one batch, then pulls changes normally', async () => {
@@ -336,7 +336,7 @@ describe('bind on a bound topic', () => {
     expect(ids).toEqual([ids[0], ids[0], ids[0]])
     expect(calls.get('holdsContent') ?? 0).toBeLessThanOrEqual(2)
     expect(results[0]).toEqual(results[2])
-    expect(a.session.bindings().map(b => b.topic).sort()).toEqual(['board', 'notes', 'tags'])
+    expect(a.session.bindings().flatMap(b => b.topics).sort()).toEqual(['board', 'notes', 'tags'])
     expect(results[1]).toMatchObject({ ok: true, submitted: true })
     // Each runs: the rebound topic kept its state, the new ones start from theirs
     const res = await a.session.authorCommand({ domain: 'board', topic: 'tags', command: 'post', input: { text: 'more' } })
@@ -359,7 +359,7 @@ describe('bind on a bound topic', () => {
     expect(refused.map(r => r.ok)).toEqual([false, false])
     expect(refused[0]).toEqual(refused[1])
     await w.session.syncWithHost()
-    expect(w.session.bindings().map(b => b.topic).sort()).toEqual(['board', 'notes', 'tags'])
+    expect(w.session.bindings().flatMap(b => b.topics).sort()).toEqual(['board', 'notes', 'tags'])
   })
 
   it('refuses to open a session on a genesis that is not v2, GENESIS_INVALID', async () => {
@@ -379,7 +379,7 @@ describe('the interpreter a binding runs under', () => {
     const v1 = await put(a.cas, 1)
     const other = programRef(utf8('another reducer runtime build'))
     expect((await a.session.bindTopic({ domain: 'board', topic: 'board', module: v1, initialState: [] })).ok).toBe(true)
-    const binding = () => a.session.bindings().find(b => b.topic === 'board')
+    const binding = () => a.session.bindings().find(b => b.topics.includes('board'))
     expect(binding()).toMatchObject({ interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF })
     await post(a.session, 'one')
     expect((await a.session.submitAuthority([

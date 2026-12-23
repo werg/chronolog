@@ -1,4 +1,4 @@
-import { syncTrackedBinding } from './release-migration.js'
+import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 /**
  * Verified observations of a page log (docs/PAGE_OBSERVATIONS.md): a result bound to an exact set of
  * signed facts, checked by replaying them through the page's own fold code or by a sequence proof.
@@ -402,16 +402,16 @@ const foldsBySandbox = new WeakMap<ReducerSandbox, Map<string, Folded>>()
 const MAX_FOLDS = 8
 
 async function syncBindings(engine: DomainFoldEngine, view: LogAuthorityView, programs: ModulePrograms, domain: string, atMs: number): Promise<void> {
-  const bindings = view.bindings(atMs)
+  const bindings = view.bindings(atMs), exact = exactNames(bindings.values())
   for (const b of bindings.values()) {
     if (b.domain !== domain) continue
-    if (engine.getBinding(b.topic) === b.programHash && engine.hasProgram(b.programHash)) continue
+    if (!needsTrackedBindingSync(engine, b)) continue
     if (bindingDerivations(b) !== null) throw new Error('PAGE_OBSERVATION_UNSUPPORTED:derivations')
     const missing = await programs.missing(b)
     if (missing.length > 0) throw new MissingDependencyError(missing[0]!, 'cas')
     const program = programs.forBinding(b)
     if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
-    await syncTrackedBinding(engine, b, programs, bindings)
+    await syncTrackedBinding(engine, b, programs, exact)
   }
 }
 

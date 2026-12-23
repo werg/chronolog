@@ -35,11 +35,11 @@ const WASM_ADD_BYTES = new Uint8Array([
 /**
  * Valid standalone pure-WASM reducer (chronolog-wasm/v1 ABI):
  * Exports: memory (1 page, max 1), alloc(len)->i32, reduce(ptr,len)->i64 (packed outPtr<<32 | outLen),
- * returning canonical JSON `{"ok":true,"state":{"wasm":true}}` stored in linear memory at offset 16.
+ * returning `jsonResponse`, stored in linear memory at offset 16, or for `null` what it was given as its new state.
  */
-function buildPureWasmReducerBytes(jsonResponse: string): Uint8Array {
-  const respBytes = utf8(jsonResponse)
-  const outPtr = 16
+function buildPureWasmReducerBytes(jsonResponse: string | null): Uint8Array {
+  const INPUT = 1024, respBytes = utf8(jsonResponse ?? '{"ok":true,"state":')
+  const outPtr = jsonResponse === null ? INPUT - respBytes.byteLength : 16
   const outLen = respBytes.byteLength
   // Encode unsigned LEB128
   const uleb = (n: number): number[] => {
@@ -90,11 +90,12 @@ function buildPureWasmReducerBytes(jsonResponse: string): Uint8Array {
     ...str('alloc'), 0x00, 0x00,
     ...str('reduce'), 0x00, 0x01,
   ])
-  // alloc: returns 1024
-  const allocBody = [0x00, 0x41, ...uleb(1024), 0x0b]
+  const allocBody = [0x00, 0x41, ...uleb(INPUT), 0x0b]
   // reduce: returns i64.const ((outPtr << 32) | outLen)
   const packed = (BigInt(outPtr) << 32n) | BigInt(outLen)
-  const reduceBody = [0x00, 0x42, ...sleb64(packed), 0x0b]
+  const reduceBody = jsonResponse !== null ? [0x00, 0x42, ...sleb64(packed), 0x0b]
+    // '}' behind the input, which stands behind the data: all of it is the answer
+    : [0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x41, 0xfd, 0x00, 0x3a, 0x00, 0x00, 0x42, ...sleb64(packed + 1n), 0x20, 0x01, 0xad, 0x7c, 0x0b]
   const codeSec = sec(10, [
     0x02,
     ...uleb(allocBody.length), ...allocBody,
@@ -282,6 +283,30 @@ describe('Scoped chronolog-pkg/v1, capability attenuation, fuel, WASM, derivatio
       expect(await reduce(sandbox, cas, hybridPkg.ref, { delta: 23 }, first)).toBe(42)
       expect(await reduce(sandbox, cas, pureWasmPkg.ref, {})).toEqual({ fromWasm: 42 })
       expect(sandbox.wasmSandbox.cachedModuleCount).toBe(2)
+    } finally { sandbox.dispose() }
+  })
+
+  it('shows a WASM program the topics its entry names, and reads no other', async () => {
+    const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), sandbox = new QuickJsSandbox()
+    const echo = await putPackageDag(cas, {
+      name: 'echo', runtime: 'wasm-pure', files: { 'reducer.wasm': buildPureWasmReducerBytes(null) },
+      wasm: { entry: 'reducer.wasm', abi: 'chronolog-wasm/v1' }, builtins: [],
+    })
+    const read: string[] = [], topics = {}
+    for (const name of ['mine', 'other', 'secret']) Object.defineProperty(topics, name, { enumerable: true, get: () => { read.push(name); return { of: name } } })
+    const shown = async (named?: readonly string[]) => {
+      const result = await sandbox.invoke({
+        imports: { 'app/main': echo.ref }, builtins: {}, moduleSpecifier: 'app/main', exportName: 'default', method: 'reduce', logId: 'ab'.repeat(32),
+        tx: { opId: '0'.repeat(64), author: '1'.repeat(3904), operationId: 'run', authorTimestampMs: 1 },
+        state: null, payload: {}, topics, ...(named === undefined ? {} : { named }), cas, casPartition: 'public', readOnly: false, publicOnly: false,
+        executionState: null, maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
+      })
+      return result.ok ? (result.value as { state: { topics: unknown } }).state.topics : result
+    }
+    try {
+      expect(await shown(['mine', 'other', 'gone'])).toEqual({ mine: { of: 'mine' }, other: { of: 'other' } })
+      expect(await shown()).toEqual({})
+      expect(read).toEqual(['mine', 'other'])
     } finally { sandbox.dispose() }
   })
 

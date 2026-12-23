@@ -82,7 +82,7 @@ describe('the final fold takes over from the live one', () => {
         } else if (kind < 0.68) {
           // Dated back: facts others already show ran the other program
           const { exportName, imports, builtins, interpreter, programHash, revision } = a.authority!.latest().registers.bindings.get(TOPIC)!
-          const res = await a.submitAuthority([{ relation: 'rebind', topic: TOPIC, module: modules[1 - module]!, exportName, imports, builtins, ...(interpreter !== undefined ? { interpreter } : {}), from: { programHash, revision } }], { authorTimeMs: Math.max(clock.t - back, from) })
+          const res = await a.submitAuthority([{ relation: 'rebind', topics: [TOPIC], module: modules[1 - module]!, exportName, imports, builtins, ...(interpreter !== undefined ? { interpreter } : {}), from: { programHash, revision } }], { authorTimeMs: Math.max(clock.t - back, from) })
           if (res.ok) { module = 1 - module; did.rebind++ }
         } else if (kind < 0.76) {
           // It judges facts others already show, too

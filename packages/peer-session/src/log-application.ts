@@ -28,7 +28,7 @@ import { assertProcessProofOptions, captureLogDeriveOptions } from './log-derive
 import { ContentAddressedStore, MemoryBytesStore, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
 import type { CommandOutcomeRecord, WriteResult, FactAssumption, FactTarget, FoldInterruption, FoldCut } from '@chronolog/kernel'
 import { COMMAND_ID_RE, computeIntentId, getDefaultJetRegistry, isComputeRunner, JetRegistry } from '@chronolog/kernel'
-import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn, principalIdHexSync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, decodeUtf8, hexToBytes, isTemplate, optionKeys, perfCount, perfTimeAsync, sha256Sync, utf8, setOwn, principalIdHexSync } from '@chronolog/canonical'
 import { canonicalJson, importSigningPrivateKey, LOG_CAPABILITIES, preloadMLDSA65, type JsonValue } from '@chronolog/protocol'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { decryptEpochPayload, encryptEpochPayload, epochKeyCommitment } from '@chronolog/crypto'
@@ -2326,7 +2326,7 @@ export class LogApplicationSession {
     // Statements run as `chronolog/sql`'s `exec` on the topic's database: through the topic's own
     // program when it is that module, else through the version of it the topic's binding imports
     // (a program composed over it, such as a reviewed-SQL wrapper), with the binding's config
-    const binding = this.session.authority?.latest().registers.bindings.get(topic)
+    const binding = this.session.authority?.latest().registers.bindingOf(topic)
     const sql = binding?.imports['chronolog/sql']
     if (binding === undefined || sql === undefined) {
       throw Object.assign(new Error(`SQL_BRANCH_UNSUPPORTED:${topic}`), { code: 'SQL_BRANCH_UNSUPPORTED' })
@@ -3420,7 +3420,8 @@ export class LogApplicationSession {
 
   /**
    * Bind `topic` to a pinned module on-log (needs `bind`): a new topic joins `domain` and starts from
-   * `initialState`. A bound topic given no `initialState` (or its own) is upgraded through
+   * `initialState`. `topic` may be a list, whose topics are bound together, and `account/*` stands for
+   * every topic of that name. A bound topic given no `initialState` (or its own) is upgraded through
    * `rebindTopic`: it keeps its state, nothing is submitted when it already runs the program, and a
    * rebind that lost a race is refused (`AUTHORITY_REBIND_STALE`). A bound topic given a different
    * `initialState` is replaced and reset by a raw `bind`. `domain`
@@ -3430,9 +3431,10 @@ export class LogApplicationSession {
   async bindTopic(params: Omit<Parameters<LogSession['bindTopic']>[0], 'domain'> & { readonly domain?: string }): Promise<void> {
     const domains = this.genesis.domains
     // A new topic goes to the log's default domain (else its only one) unless the caller names one
-    const domain = params.domain ?? this.session.domainOfTopic(params.topic)
+    const names = typeof params.topic === 'string' ? [params.topic] : params.topic
+    const domain = params.domain ?? names.map(t => this.session.domainOfTopic(t)).find(d => d !== undefined)
       ?? domains.find(d => d.isDefaultDomain)?.domain ?? (domains.length === 1 ? domains[0]!.domain : undefined)
-    if (domain === undefined) throw Object.assign(new Error(`BIND_DOMAIN_REQUIRED:${params.topic}`), { code: 'BIND_DOMAIN_REQUIRED' })
+    if (domain === undefined) throw Object.assign(new Error(`BIND_DOMAIN_REQUIRED:${names.join(',')}`), { code: 'BIND_DOMAIN_REQUIRED' })
     if (!domains.some(d => d.domain === domain)) throw Object.assign(new Error(`BIND_DOMAIN_UNKNOWN:${domain}`), { code: 'BIND_DOMAIN_UNKNOWN' })
     const res = await this.session.bindTopic({ ...params, domain })
     if (!res.ok) throw Object.assign(new Error(`${res.code}: ${'reason' in res ? String(res.reason) : ''}`), { code: res.code })
@@ -5732,12 +5734,12 @@ export class LogApplicationSession {
       await child.sync()
       const bindings = this.session.authority?.latest().registers.bindings
       if (bindings !== undefined) {
-        for (const b of bindings.values()) {
-          if (b.domain !== domain) continue
-          const state = forked.engine.getTopicState(b.topic)
+        // One bind for each name, also of those bound together: each topic starts from its own state
+        for (const [topic, b] of [...bindings.values()].flatMap(b => b.domain === domain ? b.topics.map(t => [t, b] as const) : [])) {
+          const state = isTemplate(topic) ? undefined : forked.engine.getTopicState(topic)
           const res = await child.session.bindTopic({
             domain,
-            topic: b.topic,
+            topic,
             module: b.module,
             exportName: b.exportName,
             imports: b.imports,
@@ -5747,7 +5749,7 @@ export class LogApplicationSession {
           })
           if (!res.ok) {
             await child.close()
-            throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${b.topic}:${res.code}`)
+            throw new SessionError('BRANCH_BIND_FAILED', `BRANCH_BIND_FAILED:${topic}:${res.code}`)
           }
         }
         await child.sync()
@@ -5835,12 +5837,13 @@ export class LogApplicationSession {
     if (folded.kind === 'missing') throw new SessionError('BRANCH_BASE_UNAVAILABLE')
     const expected = new Map<string, string>()
     for (const b of this.session.authority?.latest().registers.bindings.values() ?? []) {
-      if (b.domain !== domain) continue
-      const state = folded.engine.getTopicState(b.topic)
-      expected.set(b.topic, forkStateDigest(state === undefined ? b.initialState : state))
+      if (b.domain === domain) for (const topic of b.topics) {
+        const state = isTemplate(topic) ? undefined : folded.engine.getTopicState(topic)
+        expected.set(topic, forkStateDigest(state === undefined ? b.initialState : state))
+      }
     }
     const bound = new Map<string, string>()
-    for (const b of child.session.authority?.latest().registers.bindings.values() ?? []) if (b.domain === domain) bound.set(b.topic, forkStateDigest(b.initialState))
+    for (const b of child.session.authority?.latest().registers.bindings.values() ?? []) if (b.domain === domain) for (const topic of b.topics) bound.set(topic, forkStateDigest(b.initialState))
     for (const [topic, digest] of expected) {
       const got = bound.get(topic)
       if (got === undefined) throw new SessionError('BRANCH_BASE_INCOMPLETE', `BRANCH_BASE_INCOMPLETE:${topic}`)

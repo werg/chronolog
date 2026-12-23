@@ -12,7 +12,7 @@ import {
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, setOwn, sha256Sync, utf8, compareBytes } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
@@ -457,6 +457,8 @@ export interface ReducerInvocationInput {
   }[])
   /** Visible topic states; read lazily by `ctx.topic()` / `ctx.query()` through host calls. */
   readonly topics: Readonly<Record<string, JsonValue>>
+  /** Those the entry names. A WASM program is handed the states of these and no others, since it can't ask for one. */
+  readonly named?: readonly string[]
   /**
    * What content the invocation may read, so that what it reads is a function of its inputs and not
    * of what this device happens to hold. Given, every content root it opens (`chronolog:cas` reads,
@@ -662,6 +664,13 @@ ${VIEW_PRELUDE}
  * name that is neither a standard word (`LOG_PROGRAM_CAPABILITY_NAMES`) nor one the log declares is a
  * program error, not a no.
  */
+/** The states of the topics `names` lists that are there. Only these are read. */
+function statesOf(topics: Readonly<Record<string, JsonValue>>, names: readonly string[] = []): Record<string, JsonValue> {
+  const out: Record<string, JsonValue> = {}
+  for (const name of names) if (Object.hasOwn(topics, name)) setOwn(out, name, topics[name]!)
+  return out
+}
+
 function programCan(input: ReducerInvocationInput, capability: string, actor: string): boolean {
   const { authorityGrants: grants, declaredCapabilities: declared = [] } = input
   if (!LOG_PROGRAM_CAPABILITY_NAMES.has(capability) && !declared.includes(capability)) {
@@ -1194,7 +1203,7 @@ export class QuickJsSandbox {
                 payload: input.payload,
                 ...(input.tx === undefined ? {} : { tx: input.tx }),
                 ...(input.conflict === undefined ? {} : { conflict: input.conflict }),
-                topics: input.topics,
+                topics: statesOf(input.topics, input.named),
                 ...(input.config === undefined ? {} : { config: input.config }),
                 host: {
                   cas: this.#guardCas(input.cas),

@@ -2,7 +2,7 @@ import { SharedMap, SharedSet } from './shared-map.js'
 import { FoldCommitment, TopicState, TopicPage, TopicPageMiss, topicDigest } from './topic-state.js'
 import { EMPTY_TREE, TopicTree, type BatchCommandBound, type BatchDomainProgram, type TreeState } from './topic-tree.js'
 import { topicView } from './topic-view.js'
-import { bytesToHex, CanonicalError, equalBytes, principalIdOfKeyHex, setOwn } from '@chronolog/canonical'
+import { bytesToHex, CanonicalError, equalBytes, principalIdOfKeyHex, setOwn, templateOf } from '@chronolog/canonical'
 import { encodeKernelCbor } from './cbor-helper.js'
 import { TextKeysMergedError, wellFormedText } from './recordable-text.js'
 import { computeFactId, computeIntentId, importedFactOf, type FactLabel, type SignedFact } from './codec.js'
@@ -179,21 +179,6 @@ const headKey = (topic: string): string => `${topic}\0head`
 const programKey = (topic: string): string => `${topic}\0program`
 const authorKey = (principal: string): string => `${principal}\0author`
 const importKey = (factId: string): string => `${factId}\0import`
-/** Whether a binding's name stands for every name that fits it (`templateOf`), and for no topic. */
-export const isTemplate = (name: string): boolean => name.includes('*')
-const NAME_PART = /^(?!\.\.?$)[A-Za-z0-9._-]{1,64}$/u
-/** Longest name of a topic that a command makes. */
-const MADE_NAME_BYTES = 160
-/**
- * The name that binds `topic` with others like it: every part after the first is `*`
- * (`account/*` makes `account/7f…`). So one lookup finds it, however many topics and templates there
- * are. Undefined where no command makes such a name.
- */
-export function templateOf(topic: string): string | undefined {
-  const parts = topic.split('/')
-  return parts.length > 1 && topic.length <= MADE_NAME_BYTES && parts.every(p => NAME_PART.test(p)) ? `${parts[0]!}${'/*'.repeat(parts.length - 1)}` : undefined
-}
-
 /** The keys committing `change` writes. */
 const keysOf = (change: FactChange | undefined): readonly string[] => change === undefined ? [] : [
   ...change.states.keys(), ...change.adds?.keys() ?? [],
@@ -384,6 +369,8 @@ export interface DomainFoldContext {
    */
   readonly updates: readonly { readonly topic: string; readonly command: string; readonly input: unknown }[]
   readonly updateIndex: number
+  /** The topics the fact expects something of (`UnsignedFact.assumes`). */
+  readonly expects: readonly string[]
   /**
    * What an earlier update of this fact answered (`result`), by its place in `updates`; undefined
    * for one that answered nothing, this one or a later one. (Shared: callers must not change it.)
@@ -1806,6 +1793,7 @@ export class DomainFoldEngine {
             commandId: writing.commandId ?? intentId,
             updates,
             updateIndex: writing.parts.slice(0, partIndex).filter(p => p.kind === 'command').length,
+            expects: (writing.assumes ?? []).map(a => a.topic),
             resultOf: i => {
               const at = writing.parts.flatMap((p, index) => p.kind === 'command' ? [index] : [])[i]
               return at === undefined ? undefined : stagedOutcomes.find(o => o.partIndex === at)?.result
@@ -1948,6 +1936,7 @@ export class DomainFoldEngine {
                   commandId: ctx.commandId,
                   updates: [...applyUpdates],
                   updateIndex: applyUpdates.length - 1,
+                  expects: ctx.expects,
                   resultOf: i => i === ctx.updateIndex ? res.result : ctx.resultOf(i),
                   content: ctx.content,
                   effectiveTimeMs: ctx.effectiveTimeMs,

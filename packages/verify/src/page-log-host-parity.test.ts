@@ -139,8 +139,8 @@ async function programSetup() {
   })
   const stdin = `cas:sha256-${(await putBlobDag(cas, utf8('process input'), 'public')).hash}`
   const bind = (topic: string, module: string, config?: JsonValue): BindRegister => {
-    const b = { topic, domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
-    return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: 0 }
+    const b = { topics: [topic], domain: 'app', module, exportName: 'default', imports: {}, builtins: {}, initialState: null, interpreter: DEFAULT_INTERPRETER, interpreterRef: QUICKJS_INTERPRETER_REF, ...(config === undefined ? {} : { config }) }
+    return { ...b, programHash: bindingProgramHash(b), revision: 0, boundMs: [0] }
   }
   return {
     cas, descriptor, wasiV3, wasiProcess, stdin,
@@ -172,14 +172,14 @@ async function foldOn(s: Setup, sandbox: ReducerSandbox, c: FoldCase) {
   const program = programs.forBinding(c.binding(s))
   const meter = new SovereignFuelMeter({ budget: 200_000_000, schedule: DEFAULT_COST_SCHEDULE })
   const ctx = {
-    label: 'public', domain: 'app', topic: c.binding(s).topic, settled: true, meter,
+    label: 'public', domain: 'app', topic: c.binding(s).topics[0]!, settled: true, meter,
     beforeWork: () => undefined, resultOf: () => undefined, readableTopics: () => c.topics ?? {},
     topicPrograms: () => new Map<string, string>(),
     authorityGrants: () => undefined, declaredCapabilities: () => undefined,
     foldHeads: () => undefined,
     importLocalView: c.localView ?? (() => undefined),
     intentId: 'aa'.repeat(32), factId: 'bb'.repeat(32), authorHex: 'cc'.repeat(32), commandId: 'stable-op',
-    effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topic, command: 'do', input: payload }], updateIndex: 0, content: [],
+    effectiveTimeMs: 1_000, updates: [{ topic: c.binding(s).topics[0]!, command: 'do', input: payload }], updateIndex: 0, content: [],
   } as unknown as FoldContext
   let outcome: unknown
   try {

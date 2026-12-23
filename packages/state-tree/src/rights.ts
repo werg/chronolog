@@ -9,6 +9,7 @@
  * The named fields are always written, so that asking for one never shows what stands beside it.
  */
 import { type AuthorityState, can, type Until } from '@chronolog/authority/evaluator'
+import { templateOf } from '@chronolog/canonical'
 import { accountSubject, ANYONE, domainTarget, keyringSubject, NEVER, PAGE, SIGNED_IN, subjectKind, targetKind, targetName } from '@chronolog/authority/model'
 
 export interface TargetRow { readonly domain: string | null; readonly cut: boolean; readonly private: boolean }
@@ -78,7 +79,11 @@ export function canByPaths(shown: ShownRow, subject: string, cap: string, target
     isRevoked: gone,
     isBanned: s => subjectKind(s) === 'account' && gone(s),
     isCut: t => row(t, 'cut') === true,
-    domainOfTopic: t => (row(`topic:${t}`, 'domain') ?? undefined) as string | undefined,
+    // A topic that a command made has no row unless somebody has a right on just that one: it is where its template is
+    domainOfTopic: t => {
+      const template = templateOf(t)
+      return (row(`topic:${t}`, 'domain') ?? (template === undefined ? undefined : row(`topic:${template}`, 'domain')) ?? undefined) as string | undefined
+    },
     isPrivateDomain: d => row(domainTarget(d), 'private') === true,
     // All of these are in the subject's own row already
     accountOf: () => undefined, keyringScopeOf: () => undefined,

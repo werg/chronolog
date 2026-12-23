@@ -310,7 +310,7 @@ describe('the live fold goes on from itself', () => {
     const bound = app.session.authority!.bindings(Number.MAX_SAFE_INTEGER)
     const bindTime = Math.max(...[...app.session.authority!.facts().values()].map(f => f.authorTime ?? 0))
     expect(bindTime).toBeGreaterThan(tip + STEP_MS)
-    expect([...bound.values()].some(b => b.topic === 'ledger')).toBe(true)
+    expect([...bound.values()].some(b => b.topics.includes('ledger'))).toBe(true)
     // A live engine holding the newer binding cannot append this older write.
     // Rebuilding later would mask an incorrect append at the time of writing.
     const appended = counter('appended')

@@ -25,7 +25,7 @@ export async function bindLogEffects(app: LogApplicationSession, config: EffectP
   if (!/^[A-Za-z][A-Za-z0-9_./-]{0,255}$/u.test(topic)) throw new Error('EFFECT_TOPIC_INVALID')
   const normalized = normalizeEffectProgram(config)
   if (normalized.source.topic === topic) throw new Error('EFFECT_SOURCE_RECURSION')
-  const source = app.session.authority?.latest().registers.bindings.get(normalized.source.topic)
+  const source = app.session.authority?.latest().registers.bindingOf(normalized.source.topic)
   if (source === undefined) throw new Error('EFFECT_SOURCE_UNBOUND')
   if ((await app.cas.put(utf8(EFFECTS_PROGRAM_SOURCE), [], 'public')) !== EFFECTS_PROGRAM_REF.slice('cas:sha256-'.length)) throw new Error('EFFECT_PROGRAM_REF_MISMATCH')
   const bound = await app.session.bindTopic({ domain: source.domain, topic, module: EFFECTS_PROGRAM_REF, exportName: 'effects',

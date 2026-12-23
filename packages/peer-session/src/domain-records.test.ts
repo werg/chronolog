@@ -322,7 +322,7 @@ describe('domain relations', () => {
     const t = T0 + 850
     const module = programRef(utf8('export default {}'))
     const other = programRef(utf8('another reducer runtime build'))
-    const bind = (interpreter?: string) => ({ relation: 'bind' as const, topic: 'list', domain: 'notes', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
+    const bind = (interpreter?: string) => ({ relation: 'bind' as const, topics: ['list'], domain: 'notes', module, exportName: 'default', imports: {}, builtins: {}, initialState: null,
       ...(interpreter !== undefined ? { interpreter } : {}) })
     const hashUnder = (interpreterRef: string) => bindingProgramHash({ module, exportName: 'default', imports: {}, builtins: {}, interpreterRef })
     // The default interpreter is the standard QuickJS entry
@@ -346,7 +346,7 @@ describe('domain relations', () => {
     expect(refused(apply(owner, t + 3, [bind('no-such')], both))).toBe('AUTHORITY_BIND_EXISTS')
     // A rebind that only changes the interpreter is a program change: the revision moves
     const from = { programHash: hashUnder(QUICKJS_INTERPRETER_REF), revision: 0 }
-    const rebind = (interpreter: string, f = from) => ({ relation: 'rebind' as const, topic: 'list', module, exportName: 'default', imports: {}, builtins: {}, interpreter, from: f })
+    const rebind = (interpreter: string, f = from) => ({ relation: 'rebind' as const, topics: ['list'], module, exportName: 'default', imports: {}, builtins: {}, interpreter, from: f })
     const moved = ok(apply(owner, t + 3, [rebind('other-js')], both))
     expect(moved.bindings.get('list')).toMatchObject({ interpreter: 'other-js', interpreterRef: other, programHash: hashUnder(other), revision: 1 })
     // Under the name it already resolves to, a rebind is a no-op; a stale rebind is refused as stale before its interpreter is looked at
@@ -469,7 +469,7 @@ group_closure(Member, Group, Until) :- group_member(Group, Member, Until).
     const t = T0 + 1_200
     const module = programRef(utf8('export default {}'))
     // `board` is in no genesis record: its binding puts it in `team`, not the default domain
-    const bound = ok(apply(owner, t, [{ relation: 'bind', topic: 'board', domain: 'team', module, exportName: 'default', imports: {}, builtins: {}, initialState: null }]))
+    const bound = ok(apply(owner, t, [{ relation: 'bind', topics: ['board'], domain: 'team', module, exportName: 'default', imports: {}, builtins: {}, initialState: null }]))
     const can = (regs: AuthorityRegisters, target: string) => capable(rules, regs, writer.publicKeyHex, 'write', target)
     expect([can(bound, 'topic:board'), can(bound, 'topic:list')]).toEqual([true, true])
     // A cut on `team` holds the page's writer grant back from `board`; the default domain stays open

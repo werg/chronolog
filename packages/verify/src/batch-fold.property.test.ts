@@ -74,10 +74,17 @@ class Program implements BatchDomainProgram {
     return { root, top: this.random() }
   }
   number(state: TreeState | null): number { return state === null ? 0 : this.nodes.get(bytesToHex(state.root))! }
+  reads = 0
+  /** The store fails on this read, once. */
+  failAt = 0
+  #read(state: TreeState | null): number {
+    if (++this.reads === this.failAt) throw new Error('disk: read failed')
+    return this.number(state)
+  }
   bound(inputs: readonly Uint8Array[]) { return inputs.map(i => { const s = decodeKernelCbor(i) as Step & { fuel?: number }; return s.do === undefined ? null : { fuel: s.fuel ?? 5, uses: usesOf(s) } }) }
   async run(commands: Parameters<BatchDomainProgram['run']>[0], topics: Parameters<BatchDomainProgram['run']>[1], _since: number, done: Parameters<BatchDomainProgram['run']>[3]): Promise<void> {
     this.calls++
-    const now = new Map([...topics].map(([t, s]) => [t, this.number(s)]))
+    const now = new Map([...topics].map(([t, s]) => [t, this.#read(s)]))
     for (const { factId, input } of commands) {
       if (this.random() < 0.2) await new Promise(resolve => setTimeout(resolve, 1))
       if (this.faults > 0 && this.random() < 0.3) { this.faults--; throw new FoldInterruptedError({ reason: 'missing-content', missing: ['d'.repeat(64)] }) }
@@ -91,7 +98,7 @@ class Program implements BatchDomainProgram {
   async merge(_topic: string, state: TreeState | null, adds: readonly Uint8Array[]): Promise<TreeState | null> {
     this.merges++
     await Promise.resolve()
-    return this.tree(adds.reduce((n, add) => n + (decodeKernelCbor(add) as number), this.number(state)))
+    return this.tree(adds.reduce((n, add) => n + (decodeKernelCbor(add) as number), this.#read(state)))
   }
 }
 
@@ -194,6 +201,37 @@ describe('a program over several topics', () => {
     expect(recovered).toBe(3)
     // Those that rest on nothing the stopped one writes went on before it
     expect([...program.ran].sort()).toEqual(facts.map(computeFactId).sort())
+  })
+
+  it('says nothing of a command whose read failed: the call ends, and the next one comes to what it would have', async () => {
+    const random = mulberry(21), entries: Entry[] = []
+    for (let i = 0; i < 24; i++) entries.push(entryOf(random, 1000 + i, entries))
+    const facts = entries.map(x => x.fact), whole = ledger(entries, begin)
+    // Two calls, so that adds of the first are merged in the second too
+    const parts = [facts.slice(0, 10), facts.slice(10)]
+    const calm = device(() => 0.5)
+    const right: (string | undefined)[] = []
+    for (const part of parts) right.push(...(await calm.e.fold(part.map(f => row(f)))).map(o => o.reason ?? o.status))
+    const root = await calm.e.mergeAdds().then(() => calm.e.computeStateRoot()), reads = calm.program.reads
+    expect(right).toEqual(entries.map(x => whole.outcome.get(x.id)))
+    expect(reads).toBeGreaterThan(10)
+    for (let failAt = 1; failAt <= reads; failAt++) {
+      const { e, program } = device(() => 0.5), told: (string | undefined)[] = []
+      program.failAt = failAt
+      let ended = 0
+      for (const part of parts) for (let from = 0; from < part.length;) {
+        const before = told.length
+        try {
+          await e.fold(part.slice(from).map(f => ({ ...row(f), committed: (x: FoldedFact) => { told.push(...x.outcomes.map(o => o.reason ?? o.status)) } })))
+        } catch (error) {
+          expect(error).toMatchObject({ reason: 'host-fault' })
+          ended++
+        }
+        from += told.length - before
+      }
+      try { await e.mergeAdds() } catch { ended++; await e.mergeAdds() }
+      expect([ended, told, e.computeStateRoot()], `read ${failAt}`).toEqual([1, right, root])
+    }
   })
 
   it('refuses before a run what the domain or the bytes alone decide', async () => {

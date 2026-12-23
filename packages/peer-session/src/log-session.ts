@@ -2,7 +2,7 @@ import type { JsonValue } from '@chronolog/protocol'
 import { type SharedMap, TopicPage, TopicPageMiss, decodeKernelCbor } from '@chronolog/kernel'
 import { TopicAffinityController, factCommandTopics, isAssertionOnlyFact } from './log-topic-affinity.js'
 import { packResults, resultRoots, takeResults, type ResultNode } from './log-result-nodes.js'
-import { needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
+import { exactNames, needsTrackedBindingSync, syncTrackedBinding } from './release-migration.js'
 import { PULL_PAGE_ENTRIES, PUT_CERTIFICATES_BATCH, PUT_CERTIFICATES_BYTES } from './log-session-wire-limits.js'
 import type { FoldScratch, PeerAnchorCursor } from './log-session-types.js'
 import { authorityGenesisOf, authorityRecordOf, genesisRecordOf, metadataHiddenAt } from './log-session-genesis.js'
@@ -43,12 +43,12 @@ interface BodyPeer {
 }
 import type { DomainDecisionRecord } from './finality-runtime.js'
 import type { LogCheckpointBase } from './log-session-store.js'
-import { assertKnownOptions, bytesToHex, equalBytes, optionKeys, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, equalBytes, isTemplate, optionKeys, templateOf, perfCount, perfTime, perfTimeAsync, sha256Sync } from '@chronolog/canonical'
 import { preloadMLDSA65 } from '@chronolog/protocol/primitives'
 import { preloadStateTree } from '@chronolog/state-tree'
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { IncrementalDatalogViews, RelationDeltaListener } from '@chronolog/datalog'
-import { templateOf, isTemplate, computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
+import { computeFactId, computeIntentId, importedFactOf, prewarmSignatures, verifyEnvelopeOuter, DomainFoldEngine, FoldInterruptedError, encodeKernelCbor, isEvidenceAssertionPart, verifySignedFact, type FoldRow, type FoldedFact, type AuthorityOracle, type CommandOutcomeRecord, type DomainProgram, type EncryptedFactEnvelope, type FactAssumption, type FactTarget, type NegentropyItem, type SignedFact, type FoldInterruption, type PendingStep, type WriteResult, RESULTS_MAX, type FactPart, type UnsignedFact, type ComputeRunner, type ComputePriority, type SignatureCheck, type JetRegistry, computeTotalFuel, DEFAULT_COST_SCHEDULE } from '@chronolog/kernel'
 import type { ContentAddressedStore } from '@chronolog/records'
 import { CAS_BLOB_ENCODING_HEADER, casNodeHashMatches, computeCasHash, contentResourceHashes, decodeCasNode, encodeCasNode, parseCasRef, tryParseCasRef, plainCasTransferBodies, plainCasTransferBody, putBlobDag, readBlobDag, openBlobDagSync, streamDecodeCasPack, trustedCasNodeLinks, type CasNode } from '@chronolog/records'
 import { FoldedTail } from './folded-tail.js'
@@ -82,14 +82,10 @@ const STEP_BASES: ReadonlySet<string> = new Set(['executed', 'claimed', 'proven'
 /** The fold's topics a read may be about besides those it is known to read, for the content read ahead of it. */
 const READ_AHEAD_TOPICS = 64
 
-/** The bindings behind `topics`: a topic's own, or that of the template it is an instance of. */
-function* bindingsOf(topics: Iterable<string>, bindings: ReadonlyMap<string, BindRegister>): Generator<BindRegister, undefined> {
-  const seen = new Set<BindRegister>()
-  for (const topic of topics) for (const name of [topic, topic.slice(0, Math.max(0, topic.lastIndexOf('/')))]) {
-    const binding = bindings.get(name)
-    if (binding !== undefined && !seen.has(binding)) { seen.add(binding); yield binding }
-  }
-  return undefined
+/** The bindings behind `topics`: that of a topic's own name, or of its template's. */
+function bindingsOf(topics: Iterable<string>, bindings: ReadonlyMap<string, BindRegister>): BindRegister[] {
+  const names = new Set([...topics].flatMap(topic => [topic, templateOf(topic) ?? topic]))
+  return names.size === 0 ? [] : [...bindings.values()].filter(b => b.topics.some(t => names.has(t)))
 }
 
 /** The domain of a snapshot that has `topic`: of several, the last by name. */
@@ -165,6 +161,7 @@ import {
   stepsOf,
   type ActUntil,
   policyFor,
+  strictest,
   sampled,
   type DerivationModule, requestIdOf, commandTopics, sameCommands } from './log-session-derivations.js'
 import { type LogSessionSyncAccess, publishOutbox, syncWithHostOnce } from './log-session-sync.js'
@@ -618,7 +615,11 @@ const NO_TIMES: ReadonlySet<number> = new Set()
 /** What `bindTopic` and `bindTopics` take for each topic. */
 export interface BindTopicParams {
   readonly domain: string
-  readonly topic: string
+  /**
+   * The topic, or several that run one program and are bound together. `account/*` stands for every
+   * topic of that name: a command that `config.instanceCommands` lists makes one.
+   */
+  readonly topic: string | readonly string[]
   readonly module: string
   readonly exportName?: string
   readonly imports?: Readonly<Record<string, string>>
@@ -637,14 +638,17 @@ function assertBindConfig(params: { readonly config?: unknown }): void {
 }
 
 /** The content a binding declares (its module, imports, config and initial state). */
-function bindContent(params: Omit<BindTopicParams, 'domain'>): readonly string[] {
+function bindContent(params: Omit<BindTopicParams, 'domain' | 'topic'>): readonly string[] {
   return contentResourceHashes([params.module, params.imports ?? {}, params.config ?? null, params.initialState ?? null])
 }
+
+/** What `params` binds, as a binding lists it. */
+const namesOf = (params: Pick<BindTopicParams, 'topic'>): readonly string[] => typeof params.topic === 'string' ? [params.topic] : [...new Set(params.topic)].sort()
 
 function bindAssertion(params: BindTopicParams): AuthorityAssertion {
   return {
     relation: 'bind',
-    topic: params.topic,
+    topics: namesOf(params),
     domain: params.domain,
     module: params.module,
     exportName: params.exportName ?? 'default',
@@ -874,7 +878,7 @@ export class LogSession {
   async programBuilds(at: { readonly domain: string; readonly topic: string }): Promise<ProgramBuilds> {
     if (this.#specOf(at.domain) === undefined) throw new Error(`SESSION_UNKNOWN_DOMAIN:${at.domain}`)
     await this.#ensureDerivations()
-    return this.#buildsFor(at.domain, at.topic)
+    return this.#buildsFor(at.domain, [at.topic, templateOf(at.topic) ?? at.topic])
   }
 
   /**
@@ -890,7 +894,9 @@ export class LogSession {
     return this.#derivations!.buildContinuationProgram({ cas, partition, source, compile, builds, fetch: async hashes => { await this.fetchContent(hashes) } })
   }
 
-  #buildsFor(domain: string, topic: string): ProgramBuilds {
+  /** `names`: what a binding names. The strictest check asked for any of them holds. */
+  #buildsFor(domain: string, names: readonly string[]): ProgramBuilds {
+    const topic = names[0]!
     return {
       find: (key, pinned) => {
         const own = this.#ownBuilds.get(key)
@@ -900,7 +906,7 @@ export class LogSession {
         if (pinned !== undefined) this.#pinnedBuilds.set(key, pinned)
         const claimed = pinned ?? this.#claimedBuild(key)?.outputRoot
         if (claimed === undefined) return undefined
-        const policy = policyFor(this.#deriveOptions?.verify, domain, topic, 'checkpoint')
+        const policy = strictest(names.map(name => policyFor(this.#deriveOptions?.verify, domain, name, 'checkpoint')))
         const seed = typeof policy === 'object' ? policy.seed ?? this.identity.publicKeyHex : ''
         if (policy === 'always' || (typeof policy === 'object' && sampled(seed, key, policy.sample))) return undefined
         return tryParseCasRef(claimed) ?? claimed
@@ -1515,7 +1521,7 @@ export class LogSession {
               !this.demand.actsOn(binding.domain, this.#tableTopics(table, binding.domain)),
           } }),
           fetchClaimNodes: hashes => this.#fetchClaimNodes(hashes),
-          builds: this.#buildsFor(binding.domain, binding.topic),
+          builds: this.#buildsFor(binding.domain, binding.topics),
           fetchProgram: async ref => {
             const node = await modules.cas.get(ref.slice('cas:sha256-'.length), 'public')
             // The program and packages with all they link: about one answer per byte budget
@@ -1541,13 +1547,13 @@ export class LogSession {
           onVerify: () => this.#costs.add('verifiedSteps'),
           onPending: () => this.#costs.add('pendingSteps'),
           ...(isPrivate ? {} : {
-            onResumeAdvice: hotPages => this.#idleAdvice(binding.topic, table, hotPages),
+            onResumeAdvice: hotPages => this.#idleAdvice(binding, table, hotPages),
             onBlindResume: (root, memoryBytes) => this.#idleImage(root, memoryBytes),
           }),
           onAnswer: a => {
             this.#costs.add(a.basis === 'executed' ? 'executedSteps' : a.basis === 'claimed' ? 'trustedSteps' : 'provenSteps')
             // A process this replica follows by claims: its program may come while idle
-            if (!isPrivate && a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(binding.topic, a.request.fn)
+            if (!isPrivate && a.basis === 'claimed' && WASI_PROFILES.has(a.profile)) this.#idleProgram(binding, a.request.fn)
             this.#derivationAnswers.set(a.keys.execKey, a)
             this.#latestAnswers.set(a.request.fn, a)
             // Queue executions even if a later part interrupts preflight. Publication deduplicates
@@ -1576,8 +1582,8 @@ export class LogSession {
               }
             }
           },
-          onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topic, drvHash: d.drvHash, outputs: d.outputs }),
-          onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topic, drvHash, signerHex, readsRoot }),
+          onDispute: d => evidence({ kind: 'dispute', domain: binding.domain, topic: binding.topics[0]!, drvHash: d.drvHash, outputs: d.outputs }),
+          onEquivocation: (signerHex, drvHash, readsRoot) => evidence({ kind: 'equivocation', domain: binding.domain, topic: binding.topics[0]!, drvHash, signerHex, readsRoot }),
           isDisproved: key => this.#disproved.has(key),
           onOverturn: o => {
             this.#costs.add('overturnedSteps')
@@ -1587,7 +1593,7 @@ export class LogSession {
             // Verification can stop on the next answer. Invalidate now, before that await.
             this.#dropFolds(binding.domain)
             this.#overturnedDomains.add(binding.domain)
-            evidence({ kind: 'overturn', domain: binding.domain, topic: binding.topic, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, executedOutputRoot: o.executedOutputRoot, claimers: o.claimers })
+            evidence({ kind: 'overturn', domain: binding.domain, topic: binding.topics[0]!, drvHash: o.drvHash, claimedOutputRoot: o.claimedOutputRoot, executedOutputRoot: o.executedOutputRoot, claimers: o.claimers })
           },
         })
         let tables = this.#derivationTables.get(binding.domain)
@@ -1677,9 +1683,12 @@ export class LogSession {
 
   /** The domain a topic folds in: its on-log binding's, else the domain that lists it. */
   domainOfTopic(topic: string): string | undefined {
-    const bound = this.#authorityView?.latest().registers.bindings.get(topic)
-    if (bound !== undefined && this.#domainSpecs.has(bound.domain)) return bound.domain
-    for (const [name, spec] of this.#domainSpecs) if (spec.topics.includes(topic)) return name
+    const names = [topic, templateOf(topic) ?? ''], registers = this.#authorityView?.latest().registers
+    for (const name of names) {
+      const bound = registers?.bindingOf(name)
+      if (bound !== undefined && this.#domainSpecs.has(bound.domain)) return bound.domain
+    }
+    for (const listed of names) for (const [name, spec] of this.#domainSpecs) if (spec.topics.includes(listed)) return name
     for (const [name, engine] of this.#engines) if (engine.topics.has(topic)) return name
     for (const [name, engine] of this.#engines) if (engine.instanceTemplate(topic)) return name
     return undefined
@@ -1991,7 +2000,7 @@ export class LogSession {
       if (base.applied < (this.#settledHistory.get(domain)?.length ?? 0)) return { kind: 'pending', reason: 'not-folded' } as const
       const hash = base.engine.getBinding(topic)
       // A topic bound since the fold's last fact has no fact of its program yet: its initial state
-      const latest = this.#authorityView?.atTime(position).registers.bindings.get(topic)
+      const latest = this.#authorityView?.atTime(position).registers.bindingOf(topic)
       const program = hash !== undefined ? this.#modulePrograms?.get(hash, domain)
         : latest !== undefined && latest.domain === domain && this.#modulePrograms !== null ? await this.#programFor(latest) : undefined
       if (program === undefined) return { kind: 'pending', reason: 'topic-not-bound' } as const
@@ -2589,7 +2598,7 @@ export class LogSession {
     // Brought there before: only a topic that runs another program since can need anything
     const last = engine.broughtTo as BroughtTo | undefined
     const asBefore = last !== undefined && last.bindings === bindingsAtCut && last.programs === programs
-    const explicitTopics = { has: (topic: string) => bindingsAtCut.has(topic) }
+    const exact = exactNames(bindingsAtCut.values())
     const pending = [...asBefore ? bindingsOf(engine.topicPrograms().changedSince(last.ran), bindingsAtCut) : bindingsAtCut.values()].filter(b =>
       b.domain === domain && needsTrackedBindingSync(engine, b))
     // Coalesce cold module reads. Registration and migrations still run in binding order.
@@ -2604,13 +2613,13 @@ export class LogSession {
       if (!engine.hasProgram(program.hash)) engine.registerProgram(program)
       if (restoring) {
         // The topics it made come with the state; the engine still has to know what made them
-        if (isTemplate(b.topic)) engine.bindTemplate(b.topic, b.programHash)
+        for (const t of b.topics) if (isTemplate(t)) engine.bindTemplate(t, b.programHash)
         continue
       }
-      try { await syncTrackedBinding(engine, b, programs, explicitTopics) }
+      try { await syncTrackedBinding(engine, b, programs, exact) }
       catch (cause) {
         if (!b.migrations?.length || cause instanceof FoldInterruptedError) throw cause
-        throw new FoldInterruptedError({ reason: 'host-fault', detail: 'TRACK_MIGRATION_FAILED:' + b.topic, cause })
+        throw new FoldInterruptedError({ reason: 'host-fault', detail: 'TRACK_MIGRATION_FAILED:' + b.topics[0]!, cause })
       }
     }
     // When each topic is first bound, bound by `cutTimeMs` or later: a command dated before it is
@@ -2628,10 +2637,10 @@ export class LogSession {
       try { await this.fetchContent(missing) }
       catch (cause) {
         if (!b.tracked && !b.migrations?.length) throw cause
-        throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'TRACK_CONTENT_MISSING:' + b.topic, cause })
+        throw new FoldInterruptedError({ reason: 'missing-content', missing, detail: 'TRACK_CONTENT_MISSING:' + b.topics[0]!, cause })
       }
       const absent = await programs.missing(b)
-      if (absent.length) throw new FoldInterruptedError({ reason: 'missing-content', missing: absent, detail: 'TRACK_CONTENT_MISSING:' + b.topic })
+      if (absent.length) throw new FoldInterruptedError({ reason: 'missing-content', missing: absent, detail: 'TRACK_CONTENT_MISSING:' + b.topics[0]! })
     }
     return programs.forBinding(b)
   }
@@ -2977,8 +2986,9 @@ export class LogSession {
     if (this.#closing === null) this.#idle?.enqueue(job)
   }
 
-  /** A claimed answer of `topic` came with its claimers' working set: the pages its next resume reads may come while idle. */
-  #idleAdvice(topic: string, table: DerivationTable, hotPages: string): void {
+  /** A claimed answer of `binding`'s program came with its claimers' working set: the pages its next resume reads may come while idle. */
+  #idleAdvice(binding: BindRegister, table: DerivationTable, hotPages: string): void {
+    const topic = binding.topics[0]!
     if (this.#idle === null) return
     if (this.#closing !== null) return
     const prior = this.#recentAdvice.get(topic)
@@ -2986,9 +2996,8 @@ export class LogSession {
     this.#recentAdvice.delete(topic)
     this.#recentAdvice.set(topic, { hotPages, table })
     while (this.#recentAdvice.size > IDLE_TOPICS) this.#recentAdvice.delete(this.#recentAdvice.keys().next().value!)
-    const domain = this.domainOfTopic(topic)
-    const active = (domain !== undefined && this.demand.observes(domain, topic)) ||
-      (this.interests.mode === 'focused' && this.interests.isInterested(topic))
+    const active = this.#tableTopics(table, binding.domain).some(t => this.demand.observes(binding.domain, t)) ||
+      (this.interests.mode === 'focused' && binding.topics.some(t => this.interests.isInterested(t)))
     const priority = active ? 'active' : 'advice'
     this.#idle.enqueue({ key: `advice:${topic}`, priority, run: fetch => table.prefetchAdvised(hotPages, h => fetch(h, { links: false })) }, { replace: true })
   }
@@ -3190,8 +3199,8 @@ export class LogSession {
   }
 
   /** A process this replica follows: its descriptor, then its program and package roots (never unused image bodies). */
-  #idleProgram(topic: string, descriptorRef: string): void {
-    if (this.interests.mode === 'focused' && !this.interests.isInterested(topic)) return
+  #idleProgram(binding: BindRegister, descriptorRef: string): void {
+    if (this.interests.mode === 'focused' && !binding.topics.some(t => this.interests.isInterested(t))) return
     const cas = this.#modulePrograms?.options.cas
     const h = CAS_REF_HEX.exec(descriptorRef)?.[1]
     if (cas === undefined || h === undefined) return
@@ -4228,7 +4237,7 @@ export class LogSession {
   async bindTopic(params: BindTopicParams): Promise<BindTopicResult> {
     this.#assertOpen()
     assertBindConfig(params)
-    const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
+    const bound = this.#authorityView?.latest().registers.bindingsOf(namesOf(params))[0]
     if (bound !== undefined && bound.domain === params.domain) {
       const { domain: _domain, ...rebind } = params
       return this.rebindTopic(rebind)
@@ -4247,14 +4256,14 @@ export class LogSession {
     this.#assertOpen()
     for (const params of list) assertBindConfig(params)
     const view = this.#authorityView
-    const bindings = view?.latest().registers.bindings
+    const registers = view?.latest().registers
     const results: (BindTopicResult | undefined)[] = list.map(() => undefined)
     type PendingBind =
       | { readonly kind: 'bind'; readonly index: number; readonly assertion: AuthorityAssertion; readonly hashes: readonly string[] }
       | { readonly kind: 'rebind'; readonly index: number; readonly assertion: AuthorityAssertion; readonly hashes: readonly string[]; readonly programHash: string }
     const pending: PendingBind[] = []
     for (const [i, params] of list.entries()) {
-      const bound = bindings?.get(params.topic)
+      const bound = registers?.bindingsOf(namesOf(params))[0]
       if (bound !== undefined && bound.domain === params.domain) {
         const plan = this.#planRebind(params, bound)
         if ('assertion' in plan) pending.push({ kind: 'rebind', index: i, ...plan })
@@ -4307,8 +4316,8 @@ export class LogSession {
   async rebindTopic(params: Omit<BindTopicParams, 'domain'>): Promise<RebindTopicResult> {
     this.#assertOpen()
     assertBindConfig(params)
-    const bound = this.#authorityView?.latest().registers.bindings.get(params.topic)
-    if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${params.topic} is not bound` }
+    const bound = this.#authorityView?.latest().registers.bindingsOf(namesOf(params))[0]
+    if (bound === undefined) return { ok: false, code: 'AUTHORITY_REBIND_UNBOUND', reason: `${namesOf(params).join(', ')} is not bound` }
     const plan = this.#planRebind(params, bound)
     if (!('assertion' in plan)) return plan
     if (this.host) await this.publishContent(plan.hashes)
@@ -4333,12 +4342,12 @@ export class LogSession {
     const initialState = params.initialState === undefined || sameJsonValue(params.initialState, bound.initialState) ? {} : { initialState: params.initialState }
     // A no-op answered here only where the fold would call it one: it checks `bind` on the topic and
     // its seal first, so a caller without `bind`, or a sealed binding, submits and gets the fold's refusal
-    const view = this.#authorityView
-    const mayNoOp = view !== null && view.can(this.identity.publicKeyHex, 'bind', `topic:${params.topic}`, Number.MAX_SAFE_INTEGER) &&
-      !view.isSealed('bind', params.topic, Number.MAX_SAFE_INTEGER)
+    const view = this.#authorityView, topics = namesOf(params)
+    const mayNoOp = view !== null && topics.join() === bound.topics.join() && topics.every(t =>
+      view.can(this.identity.publicKeyHex, 'bind', `topic:${t}`, Number.MAX_SAFE_INTEGER) && !view.latest().registers.isBindSealed(t))
     if (mayNoOp && bound.programHash === programHash && !('initialState' in initialState)) return { ok: true, submitted: false, programHash }
     const assertion = {
-      relation: 'rebind', topic: params.topic, ...program, ...initialState,
+      relation: 'rebind', topics, ...program, ...initialState,
       from: { programHash: bound.programHash, revision: bound.revision },
     } satisfies AuthorityAssertion
     return { assertion, hashes: bindContent(assertion), programHash }
@@ -10197,11 +10206,13 @@ export class LogSession {
     const engine = this.getEngine(hint.domain)
     const targets = new Set<string>()
     for (const { topic } of hint.commands) {
-      // The command may make its topic: until it has folded, use what another one of that template used last
-      const template = engine.instanceTemplate(topic)
-      if ((template === undefined && !engine.topics.has(topic)) || this.domainOfTopic(topic) !== hint.domain) return
-      const target = template === undefined ? topic : [...this.#recentAdvice.keys(), ...this.#recentContent.keys()].findLast(t => templateOf(t) === template)
-      if (target !== undefined) targets.add(target)
+      const template = templateOf(topic), there = engine.topics.has(topic)
+      if ((!there && engine.instanceTemplate(topic) === undefined) || this.domainOfTopic(topic) !== hint.domain) return
+      targets.add(topic)
+      if (template !== undefined) targets.add(template)
+      // The command makes its topic: until it has folded, use what another one of that template used last
+      const other = there ? undefined : [...this.#recentContent.keys()].findLast(t => templateOf(t) === template)
+      if (other !== undefined) targets.add(other)
     }
     if (hint.assumes.some(a => engine.getTopicLastOp(a.topic) !== a.lastOpId)) return
     // Only warm this replica's known working sets. No caller-supplied content

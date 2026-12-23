@@ -473,7 +473,7 @@ export class LogAuthorityView {
   }
 
   reservedTopic(name: string, cutTimeMs: number): boolean {
-    return this.bindings(cutTimeMs).has(name) || this.#genesis.domains.some(d => d.topics.includes(name))
+    return this.atTime(cutTimeMs).registers.bindingOf(name) !== undefined || this.#genesis.domains.some(d => d.topics.includes(name))
   }
 
   bindings(cutTimeMs: number): ReadonlyMap<string, BindRegister> {
@@ -528,7 +528,7 @@ export class LogAuthorityView {
     const { bindings } = this.#latestRegisters()
     if (this.#since.bindings !== bindings) this.#since = { bindings, of: new Map() }
     let out = this.#since.of.get(domain)
-    if (out === undefined) this.#since.of.set(domain, out = new Map([...bindings.values()].flatMap(b => b.domain === domain ? [[b.topic, b.boundMs] as const] : [])))
+    if (out === undefined) this.#since.of.set(domain, out = new Map([...bindings.values()].flatMap(b => b.domain === domain ? b.topics.map((t, i) => [t, b.boundMs[i]!] as const) : [])))
     return out
   }
 }

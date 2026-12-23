@@ -1,7 +1,8 @@
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
 import { describe, expect, it } from 'vitest'
 import { computeFactId, signFact, type SignedFact } from './codec.js'
-import { DomainFoldEngine, ProgramRejectedError, templateOf, type AuthorityOracle, type DomainProgram, type FoldRow } from './domain-fold.js'
+import { templateOf } from '@chronolog/canonical'
+import { DomainFoldEngine, ProgramRejectedError, type AuthorityOracle, type DomainProgram, type FoldRow } from './domain-fold.js'
 
 const LOG_ID = 'a1'.repeat(32), OLD = 'b1'.repeat(32), NEW = 'b2'.repeat(32), PLAIN = 'b3'.repeat(32)
 const seed = new Uint8Array(32).fill(7), author = mldsa65PublicKeyFromSeedSync(seed)
