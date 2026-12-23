@@ -195,7 +195,8 @@ equivocator could have one replica accept a fact (it listed it in time there) an
 | Policy | Tolerated `e` (default) |
 | --- | --- |
 | `notaryPolicy(key)` | 0. One signer: equivocating would only fork its own chain |
-| default (owners and admins), `sharedPolicy(key)` | 0. The signers are the log's own admin devices, which can already change its authority |
+| default (owners and admins) | 0. The signers are the log's own admin devices, which can already change its authority |
+| `sharedPolicy(key)` | 0. One administrator of two, or the service, can split two devices by signing twice ([with or without a service](#with-or-without-a-service)) |
 | `committeePolicy(signers, q)` | `floor((n - 1) / 3)` of its weight `n`, as for a consensus engine's validators |
 | any policy | `equivocators: e`, capped at `q - 1` so that a fact no signer listed can still be refused |
 
