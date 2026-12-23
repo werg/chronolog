@@ -653,9 +653,11 @@ function forwardOutput(cur, child, shown, err, tx) {
   }
 }
 
-// Start a child a quantum spawned as a process. Its budget is its package's when less than what
-// the parent has left, else the rest; a parent with a lifetime budget sets it aside until the
-// child ends and then pays what the child used.
+// Start a child a quantum spawned as a process. Of a parent with a lifetime budget its budget is
+// its package's when less than what the parent has left, else the rest; the parent sets it aside
+// until the child ends and then pays what the child used. A parent whose budget each step renews
+// (`per-transition`) sets nothing aside: each step of the child may use what one of its parent's
+// may, and the child has a budget for its life only where its package has one.
 function startChild(cur, parent, spawn, tx, ctx, events, chain) {
   if (!spawn || typeof spawn !== 'object' || !Number.isSafeInteger(spawn.pid) || spawn.pid < 2 ||
       typeof spawn.command !== 'string' || !PKG_NAME_RE.test(spawn.command) || !Array.isArray(spawn.argv) ||
@@ -676,9 +678,12 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
   if (cur.procs[pid] !== undefined) return { ok: false, code: 'proc:pid_exists' };
   const nowMs = Number(tx.authorTimestampMs || 0);
   const limit = lifetimeLimit(parent) ?? (parent.halt.fuelPolicy === 'lifetime' ? BigInt(parent.halt.maxFuel) : null);
-  const left = limit === null ? BigInt(parent.halt.maxFuel) : limit - BigInt(parent.fuelUsed) - reservedFuel(parent);
-  const own = spawn.maxFuel !== undefined && BigInt(spawn.maxFuel) < left;
+  const renews = limit === null;
+  const left = renews ? null : limit - BigInt(parent.fuelUsed) - reservedFuel(parent);
+  const own = spawn.maxFuel !== undefined && (left === null || BigInt(spawn.maxFuel) < left);
+  // Its budget for its life; null when it has none.
   const budget = own ? BigInt(spawn.maxFuel) : left;
+  const stepFuel = Math.max(1, Number(renews && (budget === null || budget > BigInt(parent.halt.maxFuel)) ? parent.halt.maxFuel : budget));
   let child = {
     specFormat: PROC_SPEC_FORMAT,
     pid,
@@ -691,14 +696,15 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
     command: spawn.command,
     guestPid: spawn.pid,
     group: parent.group ?? parent.pid,
-    ownBudget: own,
+    // Whether its parent goes on when it used its budget: not when the two shared it.
+    ownBudget: own || renews,
     // What the parent sets aside for it: nothing when the parent's budget renews each step.
-    reservation: limit === null || budget <= 0n ? '0' : budget.toString(),
+    reservation: renews || budget === null || budget <= 0n ? '0' : budget.toString(),
     reserved: '0',
     lifecycle: parent.lifecycle,
-    halt: { mode: 'quantum', fuelPolicy: 'lifetime', maxFuel: Math.max(1, Number(budget)),
-      quantumFuel: Math.max(1, Math.min(parent.halt.quantumFuel, Number(budget))), onSuspend: 'checkpoint' },
-    capabilities: { ...(parent.capabilities ?? {}), fuelBudget: Math.max(0, Number(budget)) },
+    halt: { mode: 'quantum', fuelPolicy: renews ? 'per-transition' : 'lifetime', maxFuel: stepFuel,
+      quantumFuel: Math.min(parent.halt.quantumFuel, stepFuel), onSuspend: 'checkpoint' },
+    capabilities: { ...(parent.capabilities ?? {}), ...(budget === null ? {} : { fuelBudget: Math.max(0, Number(budget)) }) },
     ...(parent.packages ? { packages: parent.packages } : {}),
     permissions: parent.permissions,
     entry: '_start',
@@ -752,7 +758,7 @@ function startChild(cur, parent, spawn, tx, ctx, events, chain) {
   }
   events.push({ type: 'proc.spawned', payload: { pid, parentPid: parent.pid, lifecycle: child.lifecycle, haltMode: 'quantum', command: spawn.command } });
   // Nothing left for it: it ends before it starts, as a program over its budget does.
-  if (budget <= 0n) return killGroup(cur, pid, 'SIGXCPU', SIGXCPU, tx, ctx, events, chain);
+  if (budget !== null && budget <= 0n) return killGroup(cur, pid, 'SIGXCPU', SIGXCPU, tx, ctx, events, chain);
   return { ok: true, pid };
 }
 

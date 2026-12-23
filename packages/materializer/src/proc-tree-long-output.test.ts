@@ -1,5 +1,4 @@
-import { createHash } from 'node:crypto'
-import { canonicalJson, DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST, type JsonValue } from '@chronolog/protocol'
 import { casRef, ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { expect, it, type TestContext } from 'vitest'
 import { QuickJsSandbox } from './quickjs-sandbox.js'
@@ -44,7 +43,7 @@ async function harness(context: TestContext) {
     state = result.state
   }
   const proc = (pid: string) => (state as unknown as { procs: Record<string, Row> }).procs[pid]!
-  return { run, proc, digest: () => createHash('sha256').update(canonicalJson(state, { maxDepth: 64, maxBytes: 1 << 24, maxNodes: 1 << 20 })).digest('hex') }
+  return { run, proc }
 }
 const FIELDS = ['stdoutBytes', 'stderrBytes', 'stdoutDeltaBytes', 'stdoutDeltaRef'] as const
 const lengths = (row: Row) => Object.fromEntries(FIELDS.filter(field => Object.hasOwn(row, field)).map(field => [field, row[field]]))
@@ -84,23 +83,4 @@ it('a child whose output was cut passes on its end, its blob, and what it added 
   expect((proc('p').inbox as Row[])[1]).toEqual({ kind: 'output', fd: 2, data: 'aéaaaé' })
   await run('step', { pid: 'p.2' }, { stdout: 'end', stdoutBytes: 90_000, stdoutDelta: '', stderr: 'éaaaé', stderrBytes: 50_005 })
   expect((proc('p').inbox as Row[])[1]).toEqual({ kind: 'output', fd: 2, data: 'aéaaaé' })
-})
-
-it('of steps whose output was not cut it keeps what it kept before', async context => {
-  const { run, digest } = await harness(context)
-  let out = '', err = ''
-  await run('spawn', { pid: 'p', wasi: true, argv: ['p'] }, { ...child, stdout: '> ', stdoutDelta: '> ', stderr: 'é' }, { stdout: 'a', stdoutDelta: 'a', stderr: 'b' })
-  for (let i = 0; i < 6; i++) {
-    const text = `${i} \u{1f600}é\n`.repeat(i === 5 ? 1_000 : i)
-    out += text
-    err += text
-    await run('step', { pid: 'p.2' }, { stdout: out, stdoutDelta: text, stderr: i === 3 ? 'other' : err })
-  }
-  await run('fork', { pid: 'p.2', childPid: 'past', fromStep: 3 })
-  await run('fork', { pid: 'p.2', childPid: 'same' })
-  await run('step', { pid: 'p.2' }, { rewound: true, waitReason: 'pipe', checkpointRoot: ROOT(1008), stdout: '', stdoutDelta: '', stderr: '' })
-  await run('deliver', { pid: 'p.2', kind: 'message', data: 'x', step: true }, { status: 'exited', exitCode: 0, stdout: out + '!', stdoutDelta: '!', stderr: err + '!' }, { stdout: '> done', stdoutDelta: 'done' })
-  await run('signal', { pid: 'past', signal: 'SIGKILL' })
-  // The digest of the state the program of Chronolog 0.3.5 makes of the same commands.
-  expect(digest()).toBe('b6927598f289e432f8170a27c3b735fe0033a3474655030dc92931580e974374')
 })

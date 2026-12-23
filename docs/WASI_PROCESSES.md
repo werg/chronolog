@@ -916,7 +916,9 @@ fact where the job spawned it.
   less than what the job has left, else the rest, as for a child inside the step. A job with a
   lifetime budget (`capabilities.fuelBudget`, or `fuelPolicy: 'lifetime'`) sets that much aside
   (`reserved`) while the child runs and pays what the child used when it ends. A job whose
-  budget renews each step (`per-transition`) gives a child at most its `maxFuel`. A child that
+  budget renews each step (`per-transition`) sets nothing aside: each step of its child may use the
+  job's `maxFuel`, and the child has a budget for its life only where its package has one, so a long
+  build runs to its end and Ctrl-C stops an endless one. A child that
   uses its own budget ends with SIGXCPU and the job's `waitpid` reports it; one that uses a
   budget it shared with the job leaves the job none, and both end with SIGXCPU.
 - **Process IDs.** A job's tree numbers its processes from one counter: the job is PID 1 with
