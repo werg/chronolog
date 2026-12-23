@@ -1329,9 +1329,14 @@ export class LogService {
     return entry
   }
 
-  #stripBody(key: string, entry: StoredLogEntry, pruned = false): void {
+  /**
+   * `prunedAt`: the time the entry is indexed by. A hidden author time shows as 0, which a reader
+   * would take for one behind whatever checkpoint it started from; the time it was indexed by is no
+   * earlier than its own, and behind the checkpoint that let the body go.
+   */
+  #stripBody(key: string, entry: StoredLogEntry, prunedAt?: number): void {
     const {publicFact, encryptedEnvelope, ...stub} = entry
-    this.#put(key, pruned ? {...stub, pruned: true} : stub)
+    this.#put(key, prunedAt !== undefined ? {...stub, authorTime: prunedAt, pruned: true} : stub)
   }
 
   /**
@@ -1359,7 +1364,7 @@ export class LogService {
       const key = decodeRecord<string>(row.value)
       const entry = await this.#get<StoredLogEntry>(key)
       const body = entry?.publicFact ?? entry?.encryptedEnvelope
-      if (entry && body && body.target.kind !== 'family') this.#stripBody(key, entry, true)
+      if (entry && body && body.target.kind !== 'family') this.#stripBody(key, entry, Number(row.key.slice(prefix.length).split('-')[0]))
       last = row.key
       if (++visited === 256) break
     }

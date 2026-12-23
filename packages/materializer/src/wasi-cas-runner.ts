@@ -1,5 +1,5 @@
 import { assertWasmCompilable } from './wasm-compile-budget.js'
-import { assertKnownOptions, bytesToHex, concatBytes, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToHex, concatBytes, optionKeys, sha256Sync, utf8, compareEntryKeys, compileWasm, instantiateWasmAsync, setOwn } from '@chronolog/canonical'
 import { isJetOutcome, USAGE_COUNTER_KINDS, type HostCapabilityProfile, type JetRegistry, type MeteringPolicy, type UsageCounterKind, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -444,7 +444,7 @@ export function createWasiCasRunner(options: WasiCasRunnerOptions = {}): Derivat
     }
     const filesRecord: Record<string, Uint8Array> = {}
     for (const [k, v] of [...outFiles.entries()].sort(compareEntryKeys)) {
-      filesRecord[k] = v
+      setOwn(filesRecord, k, v)
     }
     const tree = await putTreeDag(cas, filesRecord, partition)
     return tree.ref

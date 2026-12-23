@@ -10,3 +10,4 @@ export * from './wasm-compile.js'
 
 export * from './json-limits.js'
 export * from './options.js'
+export * from './own-key.js'

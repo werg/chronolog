@@ -200,9 +200,7 @@ edge before using its stored step reference as a predecessor.
 
 External execution adapters register by profile and function: `runners[profile][fn]`, with an optional `'*'` fallback inside that profile. `createWasiCasRunner()` and `createWasiProcessRunner()` use this interface. The direct evaluator needs a `sandbox` only for `quickjs-inline`. Sessions accept the same `runners` option, and `verificationRunners` supplies their default audit/verification registry. A registered runner implements the profile's pinned computation; registering a host callback does not prove its correctness.
 
-The current process runner accepts `wasi-proc-v2` only. A `wasi-proc-v1` node is
-refused at encode and decode (`DRV_PROFILE_INVALID:wasi-proc-v1`), and a v1 claim or
-memo result never stands for a v2 computation. See [process profile migration](WASI_PROCESSES.md#upgrading-from-wasi-proc-v1).
+The process runner accepts `wasi-proc-v2` only.
 
 ## Process derivations and views
 

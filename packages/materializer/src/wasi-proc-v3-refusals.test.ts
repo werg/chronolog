@@ -2,7 +2,7 @@
 import binaryen from 'binaryen'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
-import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDagSync } from '@chronolog/records'
+import { casRef, computeBlobDagHash, ContentAddressedStore, MemoryBytesStore, parseCasRef, putBlobDag, readBlobDagSync, contentListText } from '@chronolog/records'
 import { compileWasmContinuation } from './wasm-continuation-compiler.js'
 import { putWasmContinuationProgram } from './wasi-proc-v3-quantum.js'
 import { executeWasiProcV3, putWasiImage, WASI_PROC_V3_DESCRIPTOR_FORMAT, WASI_PROC_V3_EXCEPTIONS_V1, WASI_PROC_V3_PROFILE, type ExecuteWasiProcV3Options } from './wasi-proc-v3.js'
@@ -83,16 +83,19 @@ const cases: [string, () => Uint8Array, Ended, Ended, Ended][] = [
   ['a buffer outside memory', () => answer('(block (result i32) (i32.store (i32.const 0) (i32.const -8)) (i32.store (i32.const 4) (i32.const 4)) (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))'), 21, 21, 21],
   ['a query that is no JSON', () => answer('(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 3) (i32.const 1024) (i32.const 64))', 'vfs{x}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a query no log can record', () => answer(`(call $query (i32.const 64) (i32.const 3) (i32.const 67) (i32.const 80) (i32.const 1024) (i32.const 64))`, `vfs${'['.repeat(40)}${']'.repeat(40)}`), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
+  ['a query of 100,000 levels', () => program(`(memory.fill (i32.const 4096) (i32.const 91) (i32.const 100000)) (memory.fill (i32.const 104096) (i32.const 93) (i32.const 100000))
+    (call $exit (call $query (i32.const 64) (i32.const 3) (i32.const 4096) (i32.const 200000) (i32.const 1024) (i32.const 64)))`, 'vfs', '(memory (export "memory") 8 64)'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['SQL that is no text', () => answer('(call $sql (i32.const 0) (i32.const 0) (i32.const 64) (i32.const 22) (i32.const 1024) (i32.const 64))', '{"sql":{"toString":1}}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a child asked for with null', () => answer('(call $spawn (i32.const 64) (i32.const 4) (i32.const 1024) (i32.const 64))', 'null'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a child whose input is no base64', () => answer('(call $spawn (i32.const 64) (i32.const 36) (i32.const 1024) (i32.const 64))', '{"package":"p","stdinBase64":"!!!!"}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['half a character to a child', () => answer('(call $spawn (i32.const 64) (i32.const 34) (i32.const 1024) (i32.const 64))', '{"package":"p","args":["\\5cud800"]}'), -2, 'wasi:module_rejected', 'wasi:module_rejected'],
   ['a segment outside memory', () => wat('(module (memory (export "memory") 1 1) (data (i32.const 65535) "abc") (func (export "_start")))'), 'wasi:trapped', 'wasi:wasm_continuation_guest_trap', 'wasi:wasm_continuation_guest_trap'],
   ['a call nobody has', () => wat('(module (import "wasi_snapshot_preview1" "nothing" (func $n)) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
-  ['a call of another type, made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start") (drop (call $c (i64.const 9)))))'), 'wasi:module_rejected', 0, 0],
-  ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 0, 0, 0],
+  ['a call of another type, made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start") (drop (call $c (i64.const 9)))))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
+  ['a call of another type, never made', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i64) (result i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
+  ['a call that leaves out its answer', () => wat('(module (import "wasi_snapshot_preview1" "fd_close" (func $c (param i32))) (memory (export "memory") 1 1) (func (export "_start")))'), 'wasi:module_rejected', 'wasi:module_rejected', 'wasi:module_rejected'],
   ['no memory to answer into', () => program('(drop (call $write (i32.const 1) (i32.const 0) (i32.const 1) (i32.const 8)))', '', '(memory 1 64)'), 'wasi:module_rejected', 0, 'wasi:module_rejected'],
-  ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 'wasi:run_failed'],
+  ['a start function that takes an i64', () => wat('(module (memory (export "memory") 1 1) (func (export "_start") (param i64)))'), 'wasi:module_rejected', 'wasi:run_failed', 'wasi:module_rejected'],
 ]
 
 describe('what a program passes wrongly', () => {
@@ -123,13 +126,16 @@ describe('what a program passes wrongly', () => {
     const nothing = program(''), cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const put = async (bytes: Uint8Array) => casRef((await putBlobDag(cas, bytes, 'public')).hash)
     const descriptor = { format: WASI_PROC_V3_DESCRIPTOR_FORMAT, profile: WASI_PROC_V3_PROFILE, maxMemoryBytes: limits.maxMemoryBytes, maxFuel: 1_000_000, program: await put(nothing) } as const
-    const execute = (image: string) => executeWasiProcV3({ cas, partition: 'public', context: {}, inputs: {}, descriptor: { ...descriptor, image } })
-    for (const image of [await put(nothing), await put(new TextEncoder().encode('{"format":"chronolog-wasi-image/v1"}'))]) {
-      expect((await execute(image)).output).toEqual({ rejected: 'wasi:module_rejected' })
+    const resident = await putWasmContinuationProgram(cas, await compileWasmContinuation(nothing, { ...limits, allowWasi: true }), 'public')
+    for (const [program, inputs] of [[descriptor.program, {}], [resident, { quantum: { entry: '_start' } }]] as const) {
+      const execute = (image: string) => executeWasiProcV3({ cas, partition: 'public', context: {}, inputs, descriptor: { ...descriptor, program, image } })
+      for (const image of [await put(nothing), await put(new TextEncoder().encode('{"format":"chronolog-wasi-image/v1"}'))]) {
+        expect((await execute(image)).output).toEqual({ rejected: 'wasi:module_rejected' })
+      }
+      // An image this device does not hold is fetched, not refused
+      await expect(execute(casRef('0'.repeat(64)))).rejects.toThrow(MissingContentNodesError)
+      expect((await execute(await putWasiImage(cas, {}, 'public'))).output).toMatchObject({ exitCode: 0 })
     }
-    // An image this device does not hold is fetched, not refused
-    await expect(execute(casRef('0'.repeat(64)))).rejects.toThrow(MissingContentNodesError)
-    expect((await execute(await putWasiImage(cas, {}, 'public'))).output).toMatchObject({ exitCode: 0 })
   })
 
   it('never makes an outcome of a device that fails', async () => {
@@ -255,7 +261,8 @@ describe('a run that writes many small files', () => {
     const many = files(3000)
     const { output, cas } = await run(many, way)
     expect(output.commands).toEqual([{ command: 'writeTree', arguments: { path: '/', tree: expect.stringMatching(/^cas:sha256-/u) as unknown } }])
-    const list = JSON.parse(new TextDecoder().decode(readBlobDagSync(cas, parseCasRef(output.commands![0]!.arguments.tree as string), 'public', hash => { throw new Error(hash) }))) as { files: [string, string, number][] }
+    const text = contentListText((await cas.get(parseCasRef(output.commands![0]!.arguments.tree as string), 'public'))!) as string
+    const list = JSON.parse(new TextDecoder().decode(readBlobDagSync(cas, parseCasRef(text), 'public', hash => { throw new Error(hash) }))) as { files: [string, string, number][] }
     expect(list.files).toHaveLength(3000)
     expect(list.files[2999]).toEqual(['f2999', casRef(computeBlobDagHash(new Uint8Array(0))), 0])
   })

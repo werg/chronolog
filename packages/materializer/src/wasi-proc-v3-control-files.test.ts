@@ -12,6 +12,8 @@ const CREATE = 1, ACCES = 2, FBIG = 22, INVAL = 28, NOSPC = 51, MiB = 2 ** 20
 const FILES = {
   '/db/notes/exec': { topic: 'notes', text: (n: string) => `insert ${n};`, sent: (n: string) => ({ command: 'exec', arguments: { statements: [{ sql: `insert ${n}`, params: [] }] } }) },
   '/sys/topics/wm/ctl': { topic: 'wm', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
+  '/sys/topics/constructor/ctl': { topic: 'constructor', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
+  '/sys/topics/__proto__/ctl': { topic: '__proto__', text: (n: string) => `{"command":"${n}"}\n`, sent: (n: string) => ({ command: n, arguments: {} }) },
   '/src/a': { topic: 'source', text: (n: string) => n, sent: (n: string) => n },
 } as const
 type Control = keyof typeof FILES
@@ -76,11 +78,39 @@ it('puts a file of /src into the source once, however long the process holds it 
     const process = await machine('/src/a', [write('a'), SYNC, WAIT, SYNC, CLOSE], CREATE)
     const first = await process({ topicWrites: [...topicWrites] })
     if (exitCode !== 0) { expect(first).toMatchObject({ status: 'exited', exitCode }); continue }
-    expect(first.writes?.source).toHaveLength(1)
-    const last = await process({ topicWrites: [...topicWrites], checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'message', data: 'go' }] })
+    expect(first.writes).toBeUndefined()
+    const go = { topicWrites: [...topicWrites], checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'message', data: 'go' }] }
+    const last = await process(go)
     expect(last).toMatchObject({ exitCode: 0 })
-    expect(last.writes).toBeUndefined()
+    expect(last.writes?.source).toHaveLength(1)
+    // What was changed before a fork, the process it is a fork of commits
+    const fork = await process({ ...go, forked: true })
+    expect(fork).toMatchObject({ exitCode: 0 })
+    expect(fork.writes).toBeUndefined()
   }
+})
+
+it('a fork commits /src only once it changes it itself, also in a later step than its first', async () => {
+  for (const [more, commits] of [[[], undefined], [[write('b')], 1]] as const) {
+    const process = await machine('/src/a', [write('a'), WAIT, ...more], CREATE)
+    const first = await process()
+    const second = await process({ checkpointRoot: first.checkpointRoot!, forked: true })
+    expect(second).toMatchObject({ status: 'suspended' })
+    const last = await process({ checkpointRoot: second.checkpointRoot!, deliveries: [{ kind: 'message', data: 'go' }] })
+    expect([last.exitCode, last.writes?.source?.length]).toEqual([0, commits])
+  }
+})
+
+it.each(['/sys/topics/constructor/ctl', '/sys/topics/__proto__/ctl'] as const)('%s: a topic may have any name, and the writes are its own', async path => {
+  const { topic, sent } = FILES[path]
+  for (const kind of [[], [RESIDENT]]) {
+    const { exitCode, writes } = await (await machine(path, [write('a'), CLOSE, ...kind]))()
+    expect([exitCode, Object.entries(writes!)]).toEqual([0, [[topic, [sent('a')]]]])
+  }
+  const process = await machine(path, [write('a'), SYNC, WAIT, write('b'), CLOSE]), first = await process()
+  expect(Object.entries(first.writes!)).toEqual([[topic, [sent('a')]]])
+  const { writes } = await process({ checkpointRoot: first.checkpointRoot!, deliveries: [{ kind: 'message', data: 'go' }] })
+  expect(Object.entries(writes!)).toEqual([[topic, [sent('b')]]])
 })
 
 describe.each(['/db/notes/exec', '/sys/topics/wm/ctl'] as const)('%s', path => {

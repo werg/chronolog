@@ -1,5 +1,5 @@
 /** `$reducers` bindings, the reducer runtime manifest and per-call limits of reducer-hosted programs. */
-import { JSON_VALUE_LIMITS, utf8 } from '@chronolog/canonical'
+import { JSON_VALUE_LIMITS, utf8, setOwn } from '@chronolog/canonical'
 import { protocolInvariant } from './errors.js'
 import { normalizeJsonValue, type JsonValue } from './json.js'
 
@@ -19,10 +19,6 @@ const CONTROL_TOPIC_SET = new Set<string>(CONTROL_TOPICS)
 const HEX32 = /^[0-9a-f]{64}$/u
 const MAX_TOPIC_NAME_BYTES = 128
 const EXPORT_IDENTIFIER = /^[A-Za-z_$][A-Za-z0-9_$]*$/u
-
-function defineOwnProp<T>(target: Record<string, T>, key: string, value: T): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true })
-}
 
 export interface RuntimeManifest {
   readonly js: string
@@ -172,14 +168,14 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
   const builtins: Record<string, string> = {}
   for (const [k, v] of Object.entries(rtObj.builtins as Record<string, JsonValue>)) {
     protocolInvariant(k.startsWith('chronolog:') && typeof v === 'string' && v.length > 0 && v.length <= 256, 'SCHEMA_INVALID', `Invalid builtin mapping: ${k}`)
-    defineOwnProp(builtins, k, v)
+    setOwn(builtins, k, v)
   }
   protocolInvariant(obj.imports !== null && typeof obj.imports === 'object' && !Array.isArray(obj.imports), 'SCHEMA_INVALID', '$reducers.imports must be an object')
   const imports: Record<string, string> = {}
   for (const [spec, ref] of Object.entries(obj.imports as Record<string, JsonValue>)) {
     protocolInvariant(typeof spec === 'string' && spec.length > 0 && spec.length <= 256 && !spec.startsWith('.') && !spec.startsWith('/'), 'SCHEMA_INVALID', `Invalid import specifier: ${spec}`)
     protocolInvariant(typeof ref === 'string' && /^cas:sha256-[0-9a-f]{64}$/u.test(ref), 'SCHEMA_INVALID', `Import must pin cas:sha256-<hex>: ${spec}`)
-    defineOwnProp(imports, spec, ref)
+    setOwn(imports, spec, ref)
   }
   protocolInvariant(obj.topics !== null && typeof obj.topics === 'object' && !Array.isArray(obj.topics), 'SCHEMA_INVALID', '$reducers.topics must be an object')
   const topics: Record<string, TopicBinding> = {}
@@ -221,7 +217,7 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
           'SCHEMA_INVALID',
           `Invalid verification entry ${specId} for ${topicName}`,
         )
-        defineOwnProp(verifications, specId, { drvRef: refObj.drvRef, outputRef: refObj.outputRef })
+        setOwn(verifications, specId, { drvRef: refObj.drvRef, outputRef: refObj.outputRef })
       }
     }
     protocolInvariant(
@@ -237,7 +233,7 @@ export function assertValidReducersConfig(value: unknown): ReducersConfig {
       protocolInvariant(!isControlTopic(topicName), 'SCHEMA_INVALID', `Control topic ${topicName} cannot bind a key group`)
     }
     const fuel = b.fuel === undefined ? undefined : parseFuelPolicy(b.fuel, topicName)
-    defineOwnProp(topics, topicName, {
+    setOwn(topics, topicName, {
       module: b.module,
       ...(b.export === undefined ? {} : { export: b.export }),
       ...(b.config === undefined ? {} : { config: b.config }),

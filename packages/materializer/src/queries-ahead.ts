@@ -49,10 +49,7 @@ export class QueriesAhead {
     return answer
   }
 
-  likely(topic: string): TopicAnswer {
-    // A directory of a private tree must not seem to hold itself
-    return topic === '$content' ? { error: 'content:not_found' } : this.#lastOf.get(topic) ?? { value: null }
-  }
+  likely(topic: string): TopicAnswer { return this.#lastOf.get(topic) ?? { value: null } }
 
   /** Get the answers to what an attempt collected; the first question is one the run did ask. */
   async fetch({ collected, most }: AheadAttempt, ask: (topic: string, query: JsonValue) => Promise<TopicAnswer>): Promise<void> {
@@ -70,7 +67,7 @@ export class QueriesAhead {
         continue
       }
       this.answers.set(key, answer)
-      if (topic !== '$content') this.#lastOf.set(topic, answer)
+      this.#lastOf.set(topic, answer)
       if (first) { this.#asked++; started = performance.now() } else this.#unasked.add(key)
       first = false
     }
@@ -81,11 +78,6 @@ export class QueriesAhead {
 export class AheadAttempt {
   /** What the attempt asked that has no answer yet, by key. Not empty: the attempt has no result. */
   readonly collected = new Map<string, TopicQuery>()
-  /**
-   * Whether the program has ended, and what is left is to store what it wrote: only then are files
-   * sealed ahead, since their bytes no longer depend on an answer.
-   */
-  ended = false
   /** `most`: how many questions it may collect beyond the first. */
   constructor(private readonly ahead: QueriesAhead, readonly most: number) {}
 
@@ -97,7 +89,7 @@ export class AheadAttempt {
   /** A question nobody has the answer to: an answer to go on with, or undefined when the attempt should end here. */
   goOn(key: string, topic: string, query: JsonValue): TopicAnswer | undefined {
     if (!this.collected.has(key)) {
-      if (this.past && (this.collected.size > this.most || (seals(topic, query) && !(this.ended && sealsFile(query))))) return undefined
+      if (this.past && this.collected.size > this.most) return undefined
       this.collected.set(key, { topic, query })
     }
     return this.most > 0 ? this.ahead.likely(topic) : undefined
@@ -106,9 +98,3 @@ export class AheadAttempt {
   /** How much fuel an attempt that used `used` may go on with. */
   static fuel(used: number): number { return used + AHEAD_FUEL }
 }
-
-const field = (query: JsonValue, name: string): JsonValue | undefined =>
-  query !== null && typeof query === 'object' ? (query as Readonly<Record<string, JsonValue>>)[name] : undefined
-const seals = (topic: string, query: JsonValue): boolean => topic === '$content' && field(query, 'action') === 'seal'
-/** A file's bytes are what the run wrote; a tree names the refs of the seals before it. */
-const sealsFile = (query: JsonValue): boolean => field(query, 'mediaType') === 'application/octet-stream'

@@ -13,30 +13,33 @@ const NOTES = 'export default { reduce(state, tx) { return tx.payload === "refus
 
 /**
  * A log whose `notes` topic appends each write; an owner (`a`, on a store the test keeps, so it can
- * reopen) and a writer (`b`) who move the topic under the owner's feet.
+ * reopen) and a writer (`b`) who move the topic under the owner's feet. With `clock`, its time is
+ * everyone's, and the service signs when asked.
  */
-async function notesLog() {
-  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
+async function notesLog(clock?: { t: number }) {
+  const time = clock !== undefined ? { now: () => clock.t } : {}
+  const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore(), ...time, ...(clock !== undefined ? { autoAnchor: false } : {}) })
   const owner = createLogIdentity()
   const peer = createLogIdentity()
   const genesis = await createLog(host, {
     finality: notaryPolicy(host.info().anchorKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }),
     creator: owner,
+    ...(clock !== undefined ? { createdAtMs: clock.t } : {}),
     domains: [{ domain: 'notes', isDefaultDomain: true, topics: ['notes'] }],
   })
   await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: peer.publicKeyHex, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() } })
+  const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, ...time })
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(new TextEncoder().encode(NOTES), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'notes', topic: 'notes', module, initialState: [] })).ok).toBe(true)
   const store = new MemoryBytesStore()
-  const open = (s = store) => LogApplicationSession.open({ genesis, identity: owner, host, store: s, syncIntervalMs: 0 })
+  const open = (s = store) => LogApplicationSession.open({ genesis, identity: owner, host, store: s, syncIntervalMs: 0, ...time })
   const a = await open()
-  const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
+  const b = await LogApplicationSession.open({ genesis, identity: peer, host, store: new MemoryBytesStore(), syncIntervalMs: 0, ...time })
   await a.caughtUp()
   await b.caughtUp()
-  return { a, b, open, store }
+  return { a, b, open, store, host, logId: genesis.logId }
 }
 
 /**
@@ -120,6 +123,52 @@ describe('a write accepted here and refused later is never lost unseen', () => {
     await third.recheckOwnWrites()
     expect((await third.refusals()).map(r => [r.operationId, r.opId, r.late])).toEqual([['note.four', closedRefusal.id, true]])
     await third.close()
+    await b.close()
+  }, 120_000)
+
+  it.each([['once it is back', false], ['when the page opens again', true]] as const)('names an early offline write that a later one of the same list keeps out, with what it said: %s', async (_, closes) => {
+    const clock = { t: 1_000_000 }
+    const { a, b, open, host, logId } = await notesLog(clock)
+    const seen: LogRefusal[] = []
+    a.onRefusal(r => seen.push(r))
+    /** Two windows pass; the service signs what they close. */
+    const settle = async (...apps: LogApplicationSession[]) => {
+      for (let i = 0; i < 2; i++) { clock.t += SLACK_MS + 500; await host.anchor(logId); for (const app of apps) await app.sync() }
+    }
+    clock.t += 10
+    await a.write('notes', 'add', 'first')
+    await a.sync()
+    await settle(a, b)
+    a.setOnline(false)
+    clock.t += 10
+    const early = await a.write('notes', 'add', 'early')
+    clock.t += 10
+    await b.write('notes', 'add', 'theirs')
+    await b.sync()
+    await settle(b)
+    clock.t += 10
+    const later = await a.write('notes', 'add', 'later')
+    if (closes) await a.close()
+    const back = closes ? await open() : a
+    back.setOnline(true)
+    await back.caughtUp()
+    await until(async () => (await back.refusals()).length > 0)
+    await settle(back, b)
+    await back.recheckOwnWrites()
+    // The later one is in; the early one would now come after it
+    expect(await b.query('notes', null)).toEqual(['first', 'theirs', 'later'])
+    expect(back.session.factStatus('notes', later.id)).toBe('final')
+    const named = [{ opId: early.id, domain: 'notes', code: 'late', final: true, updates: [{ topic: 'notes', command: 'add', input: 'early' }] }]
+    expect(await back.refusals()).toMatchObject(named)
+    if (!closes) expect(seen.map(r => [r.opId, r.code])).toEqual([[early.id, 'late']])
+    await back.close()
+    const again = await open()
+    await again.caughtUp()
+    await again.recheckOwnWrites()
+    expect(await again.refusals()).toMatchObject(named)
+    await again.acknowledgeRefusal((await again.refusals())[0]!.operationId)
+    expect(await again.refusals()).toEqual([])
+    await again.close()
     await b.close()
   }, 120_000)
 

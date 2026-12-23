@@ -489,8 +489,8 @@ export class ContentAddressedStore {
   #sweepEpoch = 0n
   #observedSweep = 0n
   #readCacheIdentity: object = {}
-  /** A worker can read staged nodes through getRaw. Retire that cache when a
-   * batch discards bytes, independently of the durable store's sweep epoch. */
+  /** A new object whenever this store dropped content, deleted or in a batch given up: what a
+   * worker or a memo holds to be here may not be. */
   get readCacheIdentity(): object { return this.#readCacheIdentity }
   #writeTail: Promise<void> = Promise.resolve()
   /**
@@ -721,6 +721,19 @@ export class ContentAddressedStore {
   /** Record written hashes from now on, for `collectGarbage({ spareRecent: true })`. Idempotent. */
   trackRecentWrites(): void { this.#recent ??= new Set() }
 
+  /** The sets `recordWrites` fills. */
+  readonly #writeRecords = new Set<Set<string>>()
+
+  /**
+   * Note the hash of every node written through this instance from now on, also one it already
+   * holds, until `stop`. Writes of others in between are noted too.
+   */
+  recordWrites(): { readonly hashes: ReadonlySet<string>; stop(): void } {
+    const hashes = new Set<string>()
+    this.#writeRecords.add(hashes)
+    return { hashes, stop: () => { this.#writeRecords.delete(hashes) } }
+  }
+
   /** Encoded bytes this instance has written to its store (a monotonic counter; GC never lowers it). */
   get bytesWritten(): number { return this.#bytesWritten }
 
@@ -847,14 +860,28 @@ export class ContentAddressedStore {
     this.#cache.clear()
     this.#cacheBytes = 0
     this.#partial = true
+  }
+
+  /** Content was deleted, as of the catalogue's `sweep`: epoch and identity go together. */
+  #swept(sweep: bigint): void {
+    this.#observedSweep = sweep
+    this.#sweepEpoch++
     this.#readCacheIdentity = {}
   }
 
   #observeRevision(revision: CasRetentionRevision): void {
     if (this.#observedSweep === revision.sweep) return
-    this.#observedSweep = revision.sweep
-    this.#sweepEpoch++
+    this.#swept(revision.sweep)
     this.#invalidatePresence()
+  }
+
+  /**
+   * `readCacheIdentity`, once this store has seen what others deleted: a view of the same bytes, or
+   * another session, collects in the shared catalogue. A store learns of it here and when it writes.
+   */
+  async observeSweeps(): Promise<object> {
+    if (this.retention.supported) this.#observeRevision(await this.retention.revision())
+    return this.#readCacheIdentity
   }
 
   /** Called by a branch while it owns the mutation queue. Even a failed
@@ -864,8 +891,7 @@ export class ContentAddressedStore {
     await this.looseSettled
     await this.#writeTail
     try { await this.#overlayStore.clear() } finally {
-      this.#observedSweep = 0n
-      this.#sweepEpoch++
+      this.#swept(0n)
       this.#invalidatePresence()
     }
   }
@@ -875,6 +901,7 @@ export class ContentAddressedStore {
     if (publication !== undefined && (!publication.active || publication.closing)) throw new Error('CAS_PUBLICATION_CLOSED')
     if (this.#scope !== null && !this.retention.supported && input.some(node => node.partition === 'private')) throw new Error('CAS_SCOPE_REQUIRES_ATOMIC_STORE')
     if (publication !== undefined) publication.pending++
+    for (const hashes of this.#writeRecords) for (const node of input) hashes.add(node.hash)
     const task = this.#writeTail.then(() => this.#persistNodesInLane(input, publication))
     this.#writeTail = task.then(() => {}, () => {})
     try { return await task } finally {
@@ -1134,6 +1161,7 @@ export class ContentAddressedStore {
       else existing.partitions.add(partition)
     }
     put(this.#staged)
+    for (const hashes of this.#writeRecords) hashes.add(hash)
     let adopted = false
     for (const batch of this.#batches.values()) if (!batch.flushing) { put(batch.items); adopted = true }
     if (!adopted) { put(this.#loose); this.#persistLoose() }
@@ -2224,10 +2252,9 @@ export class ContentAddressedStore {
           const next = await this.retention.sweep(revision, chunk, { durability: 'relaxed' })
           if (next === null) { retry = true; break }
           this.#reading.clear()
-          this.#observedSweep = next.sweep
-          this.#sweepEpoch++
+          this.#swept(next.sweep)
           this.#forgetCollected(chunk)
-          if (physical !== this) { physical.#reading.clear(); physical.#observedSweep = next.sweep; physical.#sweepEpoch++; physical.#forgetCollected(chunk) }
+          if (physical !== this) { physical.#reading.clear(); physical.#swept(next.sweep); physical.#forgetCollected(chunk) }
           deleted += chunk.length
           revision = next
         }

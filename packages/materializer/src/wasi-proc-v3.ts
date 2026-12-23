@@ -1,5 +1,6 @@
+import { pushAll } from './push-all.js'
 import { assertWasmCompilable, moduleRejection } from './wasm-compile-budget.js'
-import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, concatBytes, decodeUtf8, equalBytes, perfCount, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, CanonicalError, decodeUtf8, equalBytes, joinBytes, perfCount, setOwn, sha256Sync, utf8, compileAsyncFirst, compileWasm, compileWasmSync, instantiateWasm } from '@chronolog/canonical'
 import type { ExecutionProfileId, JetRegistry, UsageVector } from '@chronolog/kernel'
 import { canonicalJson, ProtocolError, type JsonValue } from '@chronolog/protocol'
 import {
@@ -26,7 +27,7 @@ import {
 import { HostFaultError, MissingContentNodesError, MissingDependencyError, PendingWasmCompileError } from './sandbox-errors.js'
 import { wasiProcessReceiptVerifier, WASI_PROCESS_VERIFIER_MEMORY, ZK_VERIFY_BUDGET, ZK_VERIFY_FUEL, type WasiProcessReceiptVerifier, type WasiProcessVerifierSource } from './wasi-process-verifier.js'
 import {
-  committedPathOf, digestStr, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault,
+  committedPathOf, listingDigest, topicAnswerDigest, topicQueryKey, DRIVE_INLINE_WRITE_BYTES, driveTreeCommands, driveTreeDirs, getCommittedVfsChildren, getCommittedVfsEntry, INVALID_READ, isWasmMagic, loadWasiFault,
   missingInTree, movedInNames, movedPath, moveKeys, openCommittedVfsFile, PackageMounts, readDigest, recordedRead, stageDriveFiles, vfsEntryDigest, wasiDriveRoot,
   type DriveCommand, type DriveMove, type VfsEntry,
 } from './wasi-proc-v3-vfs.js'
@@ -36,10 +37,11 @@ import { posixStatImports, writePosixMode, ExtDescriptors, packageCommand, SIGXC
 import { assertContinuationProgramAdmitted, continuationProgramMemory, executeWasiProcV3Quantum, type QuantumObservations, type QuantumWorkingSet } from './wasi-proc-v3-quantum.js'
 import { WASM_ENGINE_LIMITS } from './wasm-engine-limits.js'
 import { wasiProcV3BuildKey, type ProgramBuilds, type WasiProcV3Lowering, type WasiProgramBuilds } from './program-builds.js'
-import { answering, GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, listFuel, readable, refusingCalls } from './guest-memory.js'
+import { answering, GuestCallError, GuestMemory, guestJson, guestObject, guestString, guestText, listFuel, parseJson, readable, refusingCalls } from './guest-memory.js'
 import { AheadAttempt, QueriesAhead } from './queries-ahead.js'
+import { ContentAhead, PendingContentError, RunContent } from './content-names.js'
 import { RepeatedQueries, TooManyQueriesError } from './repeated-queries.js'
-import { callFits, declaredCalls, startFits, type DeclaredCalls } from './wasm-call-types.js'
+import { assertCallsOffered, declaredCalls, startFits } from './wasm-call-types.js'
 import { segmentsFit } from './wasm-segments.js'
 import { MAX_DERIVE_READ_ENTRIES, type DeriveReadEntry, type DeriveReadSet } from './derive-bridge.js'
 import { completeWasiImports, deferredDynamicLinkImports, DynamicLinkError, DynamicLinker, isDynamicMain, parseSideModule, type SideModule } from './wasm-dynamic-linking.js'
@@ -244,7 +246,7 @@ export function validateWasiProcV3Descriptor(value: unknown): WasiProcV3Descript
       if (!PKG_NAME_RE.test(name) || typeof ref !== 'string' || !CAS_REF_RE.test(ref)) {
         throw new Error('WASI_PROC_V3_DESCRIPTOR_PACKAGES_INVALID')
       }
-      packages[name] = ref
+      setOwn(packages, name, ref)
     }
   }
   return {
@@ -318,7 +320,7 @@ function validWasiImage(value: unknown): Readonly<Record<string, string>> {
   const packages: Record<string, string> = {}
   for (const [name, ref] of entries.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) {
     if (!PKG_NAME_RE.test(name) || typeof ref !== 'string' || !CAS_REF_RE.test(ref)) throw new WasiImageInvalidError('WASI_IMAGE_INVALID')
-    packages[name] = ref
+    setOwn(packages, name, ref)
   }
   return packages
 }
@@ -381,9 +383,31 @@ export async function wasiProcV3Packages(
 
 // --- Pure derivation global memoization (Fix 2) --------------------------------------------------
 
-const pureMemoCache = new Map<string, { readonly output: JsonValue; readonly reads: WasiProcV3Reads }>()
+interface PureMemo {
+  readonly result: WasiProcV3RunResult
+  /** The content the output names (a checkpoint, the blob of a stream), and the store the run left it in. */
+  readonly roots: readonly string[]
+  /** The nodes written during the run. */
+  readonly written: ReadonlySet<string>
+  /** Stores found to have it all (`ContentAddressedStore.readCacheIdentity`: a new one once a store drops content). */
+  readonly holders: WeakSet<object>
+  readonly from: WeakRef<ContentAddressedStore>
+}
 
-export function lookupPureWasiProcV3Memo(drvHash: string): { readonly output: JsonValue; readonly reads: WasiProcV3Reads } | undefined {
+const pureMemoCache = new Map<string, PureMemo>()
+/** The most `written` hashes the memo holds in all; the oldest answers go first. */
+const MAX_MEMO_WRITTEN = 100_000
+let memoWritten = 0
+function forgetPureMemo(drvHash: string): void {
+  memoWritten -= pureMemoCache.get(drvHash)?.written.size ?? 0
+  pureMemoCache.delete(drvHash)
+}
+
+export function lookupPureWasiProcV3Memo(drvHash: string): WasiProcV3RunResult | undefined {
+  return pureMemo(drvHash)?.result
+}
+
+function pureMemo(drvHash: string): PureMemo | undefined {
   const hit = pureMemoCache.get(drvHash)
   if (hit !== undefined) {
     pureMemoCache.delete(drvHash)
@@ -392,13 +416,25 @@ export function lookupPureWasiProcV3Memo(drvHash: string): { readonly output: Js
   return hit
 }
 
-export function storePureWasiProcV3Memo(drvHash: string, entry: { readonly output: JsonValue; readonly reads: WasiProcV3Reads }): void {
-  if (!entry.reads.pure) return
-  if (pureMemoCache.size >= MAX_PURE_MEMO && !pureMemoCache.has(drvHash)) {
-    const oldest = pureMemoCache.keys().next().value
-    if (oldest !== undefined) pureMemoCache.delete(oldest)
-  }
+/** Remember a pure run's answer. On a public domain another log of this process may take it (`holdMemoContent`). */
+async function storePureWasiProcV3Memo(drvHash: string, result: WasiProcV3RunResult, cas: ContentAddressedStore, partition: CasPartition, writes: RunWrites | undefined): Promise<void> {
+  if (!result.reads.pure) return
+  // Of a private run only an answer without content of its own is remembered. A text may look like a
+  // reference: only what the store has counts.
+  const named = partition === 'public' ? contentResourceHashes([result.output]) : []
+  const held = await cas.getMany(named, 'public', { view: true })
+  const written = new Set(writes?.hashes), holders = new WeakSet<object>()
+  // Its own store has what the run wrote, unless it dropped something since the run began
+  if (writes?.store === cas.readCacheIdentity) holders.add(writes.store)
+  const entry: PureMemo = { result, roots: named.filter((_, i) => held[i] !== null), written, holders, from: new WeakRef(cas) }
+  forgetPureMemo(drvHash)
+  if (written.size > MAX_MEMO_WRITTEN) return
   pureMemoCache.set(drvHash, entry)
+  memoWritten += written.size
+  for (const oldest of pureMemoCache.keys()) {
+    if (pureMemoCache.size <= MAX_PURE_MEMO && memoWritten <= MAX_MEMO_WRITTEN) break
+    forgetPureMemo(oldest)
+  }
 }
 
 /** Tests: forget every compiled module (the next run compiles its modules again). */
@@ -409,7 +445,58 @@ export function clearCompiledWasiProcV3Modules(): void {
   takenSideCache.clear()
 }
 
+/**
+ * Whether `cas` has the content a remembered answer names, once what it lacks is copied from the store
+ * of the run: a log's store is its own, and may also have dropped a node since. Without the copy the
+ * next step would look for content nobody can send it, since only that run made it. So every node the
+ * run wrote is looked for, also below one `cas` has. A node the run did not write is one its inputs
+ * name (a page it never touched): the log has it or can fetch it, and it is copied only below a
+ * node that is.
+ */
+async function holdMemoContent(cas: ContentAddressedStore, memo: PureMemo): Promise<boolean> {
+  const from = memo.from.deref(), store = cas.readCacheIdentity
+  const known = memo.holders.has(store)
+  const made = (hash: string): boolean => memo.written.has(hash) || memo.roots.includes(hash)
+  const seen = new Set(memo.roots), copy: string[] = []
+  for (let next = memo.roots; next.length > 0;) {
+    const held = await cas.getMany(next, 'public', { view: true })
+    if (known && next === memo.roots && !held.includes(null)) return true
+    const lacking = next.filter((_, i) => held[i] === null)
+    const found = from === undefined || from === cas || lacking.length === 0 ? [] : await from.getMany(lacking, 'public', { view: true })
+    const others = new Map(lacking.map((hash, i) => [hash, found[i] ?? null]))
+    const links: string[] = []
+    for (const [i, hash] of next.entries()) {
+      const node = held[i] ?? others.get(hash) ?? null
+      if (node === null) {
+        if (made(hash)) return false
+        continue
+      }
+      const copied = held[i] === null
+      if (copied) copy.push(hash)
+      for (const link of node.links) {
+        if (seen.has(link) || !(copied || memo.written.has(link))) continue
+        seen.add(link)
+        links.push(link)
+      }
+    }
+    next = links
+  }
+  // What a node links goes in before it
+  copy.reverse()
+  for (let at = 0; at < copy.length; at += 128) {
+    const hashes = copy.slice(at, at + 128)
+    const raw = await from!.getRawMany(hashes.map(hash => ({ hash, partition: 'public' as const })))
+    if (raw.includes(null)) return false
+    await cas.putManyVerified(hashes.map((hash, i) => ({ hash, bytes: raw[i]!, partition: 'public' as const })))
+  }
+  // A store that dropped something meanwhile has another identity, and is looked through again
+  memo.holders.add(store)
+  if (copy.length > 0) perfCount('wasi-proc-v3.memo-copied', copy.length)
+  return true
+}
+
 export function clearPureWasiProcV3Memo(): void {
+  memoWritten = 0
   pureMemoCache.clear()
 }
 
@@ -422,9 +509,8 @@ interface CompiledV3Module {
   module?: WebAssembly.Module
   compiling?: Promise<WebAssembly.Module> | undefined
   engineHash?: string
-  /** What is checked of the module before it is instantiated. */
-  calls?: DeclaredCalls
-  segmentsFit?: boolean
+  /** Whether its segments lie within its memory and tables. One that has another crashes when it starts. */
+  readonly segmentsFit: boolean
 }
 // What this process lowered and metered itself, by source and memory cap: what any run of that
 // source builds, whoever vouches for what. A build a run took (its own kept one, a claimed or a
@@ -479,21 +565,17 @@ function v3Module(mod: CompiledV3Module): WebAssembly.Module {
   return mod.module = compileWasmSync(mod.bytes, 'wasi-proc-v3')
 }
 
-/** `imports`, checked against what the module declares: a call nobody has, or a start function no host can call, refuses it, and a call of another type once it is made. */
-function checkedImports(mod: CompiledV3Module, imports: WebAssembly.Imports): WebAssembly.Imports {
-  const declared = mod.calls ??= declaredCalls(mod.bytes, '_start')
-  if (declared.start !== undefined && !startFits(declared.start)) throw new WasmModuleRejectedError('start_type')
-  const out = { ...imports }
-  for (const call of declared.imports) {
-    const module = Object.hasOwn(imports, call.module) ? imports[call.module]! : {}
-    if (!Object.hasOwn(module, call.name) || typeof module[call.name] !== 'function') throw new WasmModuleRejectedError('import_missing')
-    if (call.module === 'env' || callFits(call.module, call.name, call)) continue
-    out[call.module] = { ...out[call.module], [call.name]: () => { throw new WasmModuleRejectedError('import_type') } }
-  }
-  return out
+/**
+ * Refuses a metered program by its bytes, before any engine compiles it: with a call a one-shot run
+ * does not have or has with another type, or with a start function no host can call.
+ */
+function assertCallable(program: Uint8Array, dynamic: boolean): void {
+  const calls = declaredCalls(program, '_start')
+  if (calls.start !== undefined && !startFits(calls.start)) throw new WasmModuleRejectedError('start_type')
+  assertCallsOffered(calls, 'one-shot', dynamic)
 }
 
-/** Instantiate a module that passed `checkedImports` and `segmentsFit`: nothing of the program's is left that could fail here, so what fails is the device. */
+/** Instantiate a module that passed `assertCallable` and whose segments fit: nothing of the program's is left that could fail here, so what fails is the device. */
 function instantiateChecked(module: WebAssembly.Module, imports: WebAssembly.Imports): WebAssembly.Instance {
   try { return instantiateWasm(module, imports) } catch (error) {
     throw new HostFaultError('wasi: the engine could not instantiate a program', { cause: error })
@@ -629,7 +711,6 @@ function mainBuild(bytes: Uint8Array, maxMemoryBytes: number, lowering: Exclude<
   const lowered = lowering === 'main' ? lowerWasmExceptions(bytes, 'main') : lowering === 'static' ? lowerWasmExceptions(bytes) : bytes
   return instrumentWasmModule(lowered, {
     allowWasiImports: true,
-    allowPagesImports: true,
     allowProcImports: true,
     memoryMaxBytes: maxMemoryBytes,
     ...(lowering === 'main' ? { linking: 'main' as const } : {}),
@@ -667,8 +748,9 @@ function compileV3Module(
   // Refused before it is cached or kept, so every run of it is refused alike, whichever engine
   // would compile it, and with a build taken or made.
   assertWasmCompilable(program)
+  assertCallable(program, dynamic)
   if (stored !== undefined && stored.bytes === undefined) builds!.made(stored.key, program)
-  const mod: CompiledV3Module = { bytes: program, dynamic }
+  const mod: CompiledV3Module = { bytes: program, dynamic, segmentsFit: segmentsFit(program) }
   if (stored?.bytes !== undefined) cacheSet(takenV3Cache, stored.root!, mod)
   else cacheSet(compiledV3Cache, key, mod)
   return mod
@@ -956,8 +1038,8 @@ export class DemandVfs {
     return this.#chronologFs
   }
 
-  flushChronologWrites(blobs: StagedContent[]): void {
-    this.#chronologFs?.flushWrites(blobs)
+  async flushChronologWrites(blobs: StagedContent[]): Promise<void> {
+    await this.#chronologFs?.flushWrites(blobs)
   }
 
   #split(rawPath: string): { readonly ns: 'root' | 'mnt' | 'pkg' | 'tmp' | 'dev' | 'chronolog'; readonly sub: string } | null {
@@ -1227,8 +1309,8 @@ export class DemandVfs {
 
   /** Stage the phase's commands, and begin the next phase on the drive they leave. */
   #seal(): void {
-    this.#sealedByReference.push(...this.#phaseCommands(this.#sealedByReferenceBlobs, true))
-    this.#sealed.push(...this.#phaseCommands(this.#sealedBlobs))
+    pushAll(this.#sealedByReference, this.#phaseCommands(this.#sealedByReferenceBlobs, true))
+    pushAll(this.#sealed, this.#phaseCommands(this.#sealedBlobs))
     for (const p of this.#phaseDeleted) {
       this.#sealedGone.add(p)
       this.#sealedPresent.delete(p)
@@ -1248,10 +1330,10 @@ export class DemandVfs {
    */
   stagedVfsCommands(blobs: StagedContent[], byReference = false): readonly DriveCommand[] {
     if (byReference) {
-      blobs.push(...this.#sealedByReferenceBlobs)
+      pushAll(blobs, this.#sealedByReferenceBlobs)
       return [...this.#sealedByReference, ...this.#phaseCommands(blobs, true)]
     }
-    blobs.push(...this.#sealedBlobs)
+    pushAll(blobs, this.#sealedBlobs)
     return [...this.#sealed, ...this.#phaseCommands(blobs)]
   }
 
@@ -1286,7 +1368,9 @@ export function isInlineWasiProcV3Output(output: JsonValue): boolean {
   if (!isRecord(output) || !Array.isArray(output.commands)) return true
   let inline = 0
   for (const c of output.commands) {
-    if (!isRecord(c) || c.command !== 'writeFile' || !isRecord(c.arguments)) continue
+    if (!isRecord(c) || !isRecord(c.arguments)) continue
+    if (c.command === 'writeTree') return false
+    if (c.command !== 'writeFile') continue
     if (typeof c.arguments.base64 !== 'string') return false
     inline += base64ToBytes(c.arguments.base64).byteLength
     if (inline > WASI_PROC_V3_INLINE_WRITE_BYTES) return false
@@ -1488,25 +1572,13 @@ export interface WasiProcV3Observer {
 
 /**
  * What the attempt has read so far, its children included: found or missing drive entries,
- * directories, log queries and accounts. `pure` when that is nothing at all, so a set that is empty
- * and not `pure` never says what a run read (`namesNoReads`).
+ * directories, log queries and accounts. `pure` when that is nothing at all.
  */
 function readsSoFar(vfs: DemandVfs, shared: SharedProcState): WasiProcV3Reads {
   const snap = vfs.snapshotReads()
-  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && !shared.contentReads && shared.userReads.size === 0
+  const pure = Object.keys(snap.entries).length === 0 && Object.keys(snap.dirs).length === 0 && shared.logReads.length === 0 && shared.userReads.size === 0
   return { entries: snap.entries, dirs: snap.dirs, log: shared.logReads, pure,
     ...(shared.userReads.size === 0 ? {} : { users: Object.fromEntries(shared.userReads) }) }
-}
-
-/**
- * A read set that is empty and yet not `pure`: the run read something it does not name, or nobody
- * knows. Chronolog 0.3.5 and before recorded every one-shot refusal with it, whatever the run had
- * read, so a refusal with it holds for no other context.
- */
-export function namesNoReads(reads: JsonValue): boolean {
-  if (!isRecord(reads) || reads.pure === true || reads.drive !== undefined) return false
-  const empty = (v: unknown): boolean => v === undefined || (typeof v === 'object' && v !== null && Object.keys(v).length === 0)
-  return empty(reads.entries) && empty(reads.dirs) && empty(reads.log) && empty(reads.users)
 }
 
 /** The most a stored read set holds: what any device reads of one, in bytes and values. */
@@ -1522,7 +1594,7 @@ export type WasiProcV3DriveReads = Omit<WasiProcV3Reads, 'entries' | 'dirs'> & {
 /**
  * `reads` as they are stored: whole, else naming the drive (`WasiProcV3DriveReads`), else, where the
  * queries and accounts alone are too many, `{ pure: false }`, which holds nowhere else: the run has
- * its outcome, and runs again in another context. Chronolog 0.3.5 takes neither of the last two.
+ * its outcome, and runs again in another context.
  */
 export function storedWasiProcV3Reads(reads: JsonValue, context: JsonValue): JsonValue {
   const fits = (value: JsonValue): boolean => {
@@ -1533,11 +1605,6 @@ export function storedWasiProcV3Reads(reads: JsonValue, context: JsonValue): Jso
   const { entries: _entries, dirs: _dirs, ...rest } = reads
   const drive = { ...rest, drive: wasiDriveRoot(context), pure: false } as JsonValue
   return fits(drive) ? drive : { pure: false }
-}
-
-/** Whether a one-shot output is a refusal: the run has no result, only the code it ended with. */
-export function isWasiProcV3Refusal(output: JsonValue): boolean {
-  return isRecord(output) && typeof output.rejected === 'string'
 }
 
 export interface ExecuteWasiProcV3Options {
@@ -1608,14 +1675,16 @@ interface SharedProcState {
   readonly userReads: Map<string, string>
   readonly logReads: { readonly topic: string; readonly query: JsonValue; readonly answer: string }[]
   readonly logReadSeen: Set<string>
-  /** The run asked a private domain's `$content` bridge (`askSharedTopic`): its output is not pure. */
-  contentReads: boolean
   /** The answers the run has, and what this attempt asked beyond them (`QueriesAhead`). */
   readonly ahead: AheadAttempt
+  /** What it reads and writes of a private domain's sealed content. */
+  readonly content: RunContent | undefined
   /** Fuel an attempt that goes on past a question without an answer leaves in the meter. */
   aheadFloor: number
   /** Put what is left of the fuel into the counter of the instance that runs now. */
   syncFuel: () => void
+  /** Charge the instance that runs now for host work on `bytes`. */
+  charge: (bytes: number) => void
   /** The distinct log queries the run asked, and the work they repeat. */
   readonly queries: RepeatedQueries
   readonly admittedCas: Set<string>
@@ -1661,9 +1730,8 @@ function recordedText(bytes: Uint8Array): string | undefined {
   }
 }
 
-/** The key of a query: what no log can record is the program's mistake. What a private domain's `$content` is asked is recorded nowhere. */
-function recordableQuery(topic: string, query: JsonValue, bridged: boolean): string {
-  if (bridged) return digestStr(JSON.stringify([topic, query]))
+/** The key of a query: what no log can record is the program's mistake. */
+function recordableQuery(topic: string, query: JsonValue): string {
   try { return topicQueryKey(topic, query) } catch (error) {
     if (error instanceof ProtocolError) throw new GuestCallError(ERRNO_ILSEQ)
     throw error
@@ -1673,9 +1741,10 @@ function recordableQuery(topic: string, query: JsonValue, bridged: boolean): str
 function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue): { readonly value?: JsonValue; readonly error?: string } {
   if (!shared.descriptor.queriesLog) return { error: 'PROC_LOG_QUERY_DISABLED' }
   if (shared.stagedWrites[topic] !== undefined) return { error: 'vm:read_after_write' }
-  const bridged = topic === '$content' && shared.partition !== 'public'
-  const key = recordableQuery(topic, query, bridged)
-  if (!bridged) shared.queries.ask(key)
+  // The sealed content of a private domain is for `/src` to read and write (`RunContent`)
+  if (topic === '$content' && shared.content !== undefined) return { error: 'content:unavailable' }
+  const key = recordableQuery(topic, query)
+  shared.queries.ask(key)
   let ans = shared.ahead.held(key)
   if (ans === undefined) {
     ans = shared.ahead.goOn(key, topic, query)
@@ -1685,16 +1754,13 @@ function askSharedTopic(shared: SharedProcState, topic: string, query: JsonValue
       shared.syncFuel()
     }
   }
-  // A private domain's `$content` bridge (sealed `/src` bytes, convergent seals) answers by content
-  // reference, outside the log's read set. Its answer depends on this replica's keys, so the run is
-  // never pure (never memoized). On a public domain `$content` is an ordinary topic read.
-  if (bridged) shared.contentReads = true
-  else if (!shared.logReadSeen.has(key)) {
+  if (!shared.logReadSeen.has(key)) {
     shared.logReadSeen.add(key)
     shared.logReads.push({ topic, query, answer: topicAnswerDigest(ans) })
   }
   if (ans.value !== undefined) {
     for (const h of contentResourceHashes([ans.value])) shared.admittedCas.add(h)
+    shared.content?.named(ans.value)
   }
   return ans
 }
@@ -2424,7 +2490,7 @@ function runSingleWasmInstance(
       const topic = readStr(topicPtr, topicLen)
       if (!shared.writesAllowed.has(topic)) return -3
       let req: unknown
-      try { req = JSON.parse(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
+      try { req = parseJson(readStr(reqPtr, reqLen)); canonicalJson(req as JsonValue) } catch { return -2 }
       if (!isRecord(req) || typeof req['command'] !== 'string' || req['command'].length === 0 || !Object.hasOwn(req, 'arguments')) return -2
       ;(shared.stagedWrites[topic] ??= []).push({ command: req['command'], arguments: req['arguments'] as JsonValue })
       return 0
@@ -2534,13 +2600,12 @@ function runSingleWasmInstance(
     wasi_ext: refusingCalls(answering({ ...ext.imports, ...posixStat }), refused),
     ...(mod.dynamic ? { env: dl.env } : {}),
   }
+  if (!mod.segmentsFit) throw new WasiGuestTrap()
   // Hash the actual metered module, including the memory cap. Only give the
   // local engine a copy so it cannot modify the canonical audit's input. A dynamic main, whether
   // the run's own program or a child, always runs here: the linker needs the instance's own table
   // and memory, which an engine's instance does not expose, and the run is the same either way.
-  const completed = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
-  const linked = checkedImports(mod, completed)
-  if (!(mod.segmentsFit ??= segmentsFit(mod.bytes))) throw new WasiGuestTrap()
+  const linked = mod.dynamic ? completeWasiImports(v3Module(mod), imports) : imports
   const inst = shared.instantiate === undefined || mod.dynamic
     ? instantiateChecked(v3Module(mod), linked)
     : shared.instantiate(mod.bytes.slice(), linked, mod.engineHash ??= bytesToHex(sha256Sync(mod.bytes)))
@@ -2550,8 +2615,9 @@ function runSingleWasmInstance(
   runtime.fuelGlobal = exports[WASM_FUEL_GLOBAL_EXPORT] as WebAssembly.Global
   runtime.depthGlobal = exports[WASM_DEPTH_GLOBAL_EXPORT] as WebAssembly.Global
   syncFuelToWasm()
-  const parentSync = shared.syncFuel
+  const parentSync = shared.syncFuel, parentCharge = shared.charge
   shared.syncFuel = syncFuelToWasm
+  shared.charge = chargeHost
   runtime.depthGlobal.value = 0
   if (mod.dynamic) {
     const linker = new DynamicLinker({
@@ -2588,7 +2654,7 @@ function runSingleWasmInstance(
       if (err instanceof WasiExitSignal) {
         exitCode = err.code
       } else if (err instanceof PendingProcQueryError || err instanceof ZkVerifierPendingError || err instanceof MissingDependencyError || err instanceof PendingWasmCompileError ||
-          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError) {
+          err instanceof FuelExhaustedError || err instanceof ProgramFuelLimitError || err instanceof TooManyQueriesError || err instanceof WasmStackExhaustedError || err instanceof WasmModuleRejectedError || err instanceof HostFaultError) {
         throw err
       } else {
         // The host could not grow the memory below the program's maximum: its own fault, never an outcome.
@@ -2610,11 +2676,11 @@ function runSingleWasmInstance(
     // its parent goes on. A budget it shares with its parent is the parent's to end.
     if (!(err instanceof ProgramFuelLimitError) || !budget.own) throw err
     signal = SIGXCPU
-  } finally { shared.syncFuel = parentSync }
+  } finally { shared.syncFuel = parentSync; shared.charge = parentCharge }
   for (const entry of fds.values()) flushControl(entry)
   return {
     exitCode, ...(signal === undefined ? {} : { signal }),
-    stdout: concatBytes(...stdoutChunks), stderr: concatBytes(...stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES,
+    stdout: joinBytes(stdoutChunks), stderr: joinBytes(stderrChunks), overflow: stdoutTotal > MAX_STDIO_BYTES || stderrTotal > MAX_STDIO_BYTES,
   }
 }
 
@@ -2625,12 +2691,18 @@ export async function executeWasiProcV3(options: ExecuteWasiProcV3Options): Prom
   const pinned = await descriptorPins(cas, descriptor, readPart)
   // With nothing to ask (no caller's builds, no pin), a run asks nothing and never stops to.
   const builds = options.programBuilds === undefined && pinned.size === 0 ? undefined : new RunBuilds(options.programBuilds, pinned, cas, partition)
-  const result = await runWasiProcV3(options, builds)
+  // What a public run writes goes with its remembered answer to another log's store
+  const writes = partition === 'public' && options.drvHash !== undefined ? { ...cas.recordWrites(), store: cas.readCacheIdentity } : undefined
+  let result: WasiProcV3RunResult
+  try { result = await runWasiProcV3(options, builds, writes) } finally { writes?.stop() }
   // The builds a run made are kept once it ends, whatever its outcome: each is what lowering and
   // metering its source give.
   await builds?.flush()
   return result
 }
+
+/** What a run wrote so far, and the store it began with (`PureMemo.holders`). */
+interface RunWrites { readonly hashes: ReadonlySet<string>; readonly store: object }
 
 type WasiProcV3RunResult = {
   readonly output: JsonValue
@@ -2639,7 +2711,7 @@ type WasiProcV3RunResult = {
   readonly workingSet?: QuantumWorkingSet
 }
 
-async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined): Promise<WasiProcV3RunResult> {
+async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuilds | undefined, writes: RunWrites | undefined): Promise<WasiProcV3RunResult> {
   const { cas, descriptor, inputs, context, partition, queryTopic, jetRegistry, auditMode } = options
   const readPart: CasPartition | 'any' = partition === 'public' ? 'public' : 'any'
   const quantumDrive = isRecord(inputs) && isRecord(inputs.quantum) ? wasiDriveRoot(context) : null
@@ -2654,8 +2726,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     ? (memoScope === 'public' ? drvHash : `${memoScope}:${drvHash}`)
     : undefined
   if (memoKey !== undefined && auditMode !== true) {
-    const memo = lookupPureWasiProcV3Memo(memoKey)
-    if (memo !== undefined) { perfCount('wasi-proc-v3.memo-hit'); return memo }
+    const memo = pureMemo(memoKey)
+    if (memo !== undefined && await holdMemoContent(cas, memo)) { perfCount('wasi-proc-v3.memo-hit'); return memo.result }
   }
 
   if (!isRecord(inputs)) {
@@ -2668,7 +2740,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
   }
   if (isRecord(inputs.packages)) {
     for (const [k, v] of Object.entries(inputs.packages)) {
-      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) effectivePackages[k] = v
+      if (PKG_NAME_RE.test(k) && typeof v === 'string' && CAS_REF_RE.test(v)) setOwn(effectivePackages, k, v)
     }
   }
 
@@ -2713,7 +2785,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
       partition,
       ...(options.builds !== undefined ? { builds: options.builds } : {}),
     })
-    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') storePureWasiProcV3Memo(memoKey, qRes)
+    if (memoKey !== undefined && qRes.reads.pure && partition === 'public') await storePureWasiProcV3Memo(memoKey, qRes, cas, partition, writes)
     return qRes
   }
   const args = Array.isArray(inputs.args) ? inputs.args.map(String) : []
@@ -2744,6 +2816,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
     // The program runs (a jet's engine or the canonical one): counted on the thread that runs it
     perfCount(instantiate === undefined ? 'wasi-proc-v3.run.canonical' : 'wasi-proc-v3.run.engine')
     const queries = new QueriesAhead()
+    const contentAhead = new ContentAhead(cas)
     let attempt = queries.attempt(false)
     const treeRoot = wasiDriveRoot(context)
 
@@ -2789,6 +2862,11 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         const fuel = new FuelMeter(maxFuel)
         // A proof's witness is what one attempt read: none goes on past a question then
         const ahead = attempt = queries.attempt(options.observer === undefined)
+        const repeated = new RepeatedQueries(fuel)
+        const content = partition === 'public' ? undefined : new RunContent(contentAhead, repeated, async query => {
+          if (queryTopic === undefined) throw new Error('PROC_TOPIC_QUERY_UNAVAILABLE:$content')
+          return queryTopic('$content', query)
+        })
         const admittedCas = new Set<string>([
           ...contentResourceHashes([inputs, context, descriptor]),
         ])
@@ -2812,11 +2890,12 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           userReads: new Map(),
           logReads: [],
           logReadSeen: new Set(),
-          contentReads: false,
           ahead,
           aheadFloor: 0,
+          content,
           syncFuel: () => {},
-          queries: new RepeatedQueries(fuel),
+          charge: () => {},
+          queries: repeated,
           admittedCas,
           cas,
           partition,
@@ -2835,7 +2914,8 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           vfs.setChronologFs(new ChronologFs({
             cas,
             partition: readPart,
-            isPrivate: partition !== 'public',
+            content,
+            charge: bytes => { shared.charge(bytes) },
             timeMs,
             queriesLog: true,
             askTopic: (topic, query) => askSharedTopic(shared, topic, query),
@@ -2867,7 +2947,6 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             throw error
           }
           if (ahead.past) { await answer(); continue }
-          ahead.ended = true
           // The program used the budget its package sets: the run ends as when the run's fuel is out.
           if (res.signal !== undefined) {
             const reads = readsSoFar(vfs, shared)
@@ -2877,8 +2956,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
           const blobs: StagedContent[] = []
           let drive: StagedContent[] = []
           const commands = vfs.stagedVfsCommands(drive)
-          vfs.flushChronologWrites(blobs)
-          if (ahead.past) { await answer(); continue }
+          await vfs.flushChronologWrites(blobs)
           const reads = readsSoFar(vfs, shared)
           const cwdFile = vfs.tmpNodes.get('/.chronolog_cwd')?.file
           // A path is short (PATH_MAX)
@@ -2908,18 +2986,19 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
             output = { ...output, commands: vfs.stagedVfsCommands(drive, true) }
           }
           if (res.overflow || !fitsWasiProcV3Output(output as unknown as JsonValue)) return { output: { rejected: 'wasi:output_too_large' }, reads }
-          blobs.push(...drive)
+          pushAll(blobs, drive)
           for (const blob of blobs) await putStagedContent(cas, blob, partition)
           const result = { output: output as unknown as JsonValue, reads }
           // A candidate must never enter the shared cache before audit. For private groups, memoize only
           // blob-free pure runs so a cache hit never references uncopied private CAS nodes.
           if (memoKey !== undefined && instantiate === undefined && reads.pure && (partition === 'public' || blobs.length === 0)) {
-            storePureWasiProcV3Memo(memoKey, result)
+            await storePureWasiProcV3Memo(memoKey, result, cas, partition, writes)
           }
           return result
         } catch (err) {
           // Whatever became of an attempt that went on past a question, it is not the run's
           if (ahead.past) { await answer(); continue }
+          if (err instanceof PendingContentError) { await err.fetch(); continue }
           if (err instanceof MissingDependencyError) {
             lost = { hash: err.hash, times: err.hash === lost.hash ? lost.times + 1 : 1 }
             if (lost.times > MAX_LOSSES || !await loadWasiFault(cas, err, readPart, hydrated)) throw err
@@ -2974,7 +3053,7 @@ async function runWasiProcV3(options: ExecuteWasiProcV3Options, builds: RunBuild
         return oracle
       }
     }
-    if (memoKey !== undefined && partition === 'public' && candidate.reads.pure) storePureWasiProcV3Memo(memoKey, candidate)
+    if (memoKey !== undefined && partition === 'public' && candidate.reads.pure) await storePureWasiProcV3Memo(memoKey, candidate, cas, partition, writes)
     return candidate
   }
 

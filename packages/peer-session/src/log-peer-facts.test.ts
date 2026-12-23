@@ -3,7 +3,10 @@ import type { LogApplicationSession } from './log-application.js'
 import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PeerFactLink } from './log-peer-facts.js'
 import { programRef } from './program-bodies.js'
 import { computeFactId } from '@chronolog/kernel'
-import { signAnchorStatement } from './log-anchors.js'
+import { notaryPolicy, signAnchorStatement } from './log-anchors.js'
+import { buildLogGenesis } from './log-session-authority-commands.js'
+import { admitAs } from './datalog-authority.js'
+import { LogSession } from './log-session.js'
 import { createLogIdentity } from './log-session-identity.js'
 import { closePagesAfterEach, meshPage } from './log-peer-mesh-fixture.js'
 
@@ -106,6 +109,42 @@ describe('the fact protocol on a link', () => {
     expect(await sentTo(a.publicKeyHex)).toBe(0)
     // Another peer gets them
     expect(await sentTo(createLogIdentity().publicKeyHex)).toBeGreaterThan(0)
+  }, 120_000)
+
+  it('looks at each anchor statement once a link, however many came before', async () => {
+    const clock = { t: 1_000_000 }, owner = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({ creator: owner, createdAtMs: clock.t, finality: notaryPolicy(owner.publicKeyHex, { slackMs: 10, intervalMs: 0 }), domains: [{ domain: 'd', topics: ['list'], isDefaultDomain: true }] })
+    const session = new LogSession({ logId: genesis.logId, genesis, identity: owner, domains: genesis.domains, now: () => clock.t })
+    await session.ingestPeerFacts('authority', facts)
+    const read: number[] = [], since = session.peerAnchorsSince.bind(session)
+    session.peerAnchorsSince = (domain, after) => { const r = since(domain, after); read.push(r?.ids.length ?? 0); return r }
+    const stop = new AbortController()
+    const linkTo = () => {
+      const [mine] = memoryFrameLanePair(), sent: string[] = []
+      const lane = { send: (frame: Uint8Array) => { const m = decodePeerFactMessage(frame); if (m.t === 'anchors') sent.push(...m.statements.map(s => `${s.signer}:${s.seq}`)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
+      const link = new PeerFactLink({ session, lane, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peerKey: createLogIdentity().publicKeyHex })
+      link.start()
+      return { link, sent }
+    }
+    const first = linkTo()
+    for (let i = 0; i < 12; i++) {
+      clock.t += 20
+      await session.submitAuthority(admitAs(createLogIdentity().publicKeyHex, 'reader'))
+      clock.t += 20
+      await session.publishAnchors()
+      first.link.pushAnchors('authority')
+      first.link.pushAnchors('authority')
+    }
+    const held = session.anchorStatements('authority').length
+    expect(held).toBeGreaterThanOrEqual(12)
+    expect(read.reduce((a, b) => a + b, 0)).toBe(held)
+    // A link that opens later gets them all
+    const second = linkTo()
+    second.link.pushAnchors('authority')
+    await first.link.settled()
+    await second.link.settled()
+    for (const { sent } of [first, second]) expect([sent.length, new Set(sent).size]).toEqual([held, held])
+    stop.abort()
   }, 120_000)
 })
 

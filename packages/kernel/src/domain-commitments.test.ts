@@ -18,6 +18,22 @@ describe('principal ids (chronolog-ledger spec 00 §2.2)', () => {
   })
 })
 
+describe('an exported state', () => {
+  it('leaves a topic nothing was bound to without a state, so its first binding still brings the initial one', () => {
+    const fresh = () => {
+      const fold = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: 'a'.repeat(64) })
+      fold.registerProgram({ hash: '8'.repeat(64), reduce: state => ({ state }) })
+      return fold
+    }
+    const fold = fresh(), restored = fresh()
+    restored.importState(fold.exportState())
+    expect(restored.computeStateRoot()).toBe(fold.computeStateRoot())
+    for (const engine of [fold, restored]) engine.rebind('a', '8'.repeat(64), { n: 5 })
+    expect([fold.getTopicState('a'), restored.getTopicState('a')]).toEqual([{ n: 5 }, { n: 5 }])
+    expect(restored.computeStateRoot()).toBe(fold.computeStateRoot())
+  })
+})
+
 describe('the author register is keyed by principal id', () => {
   const seed = new Uint8Array(32).fill(11)
   const author = mldsa65PublicKeyFromSeedSync(seed)
@@ -60,6 +76,16 @@ describe('the author register is keyed by principal id', () => {
       expect([...heads.authors.keys()]).toEqual([principal])
       expect(heads.authors.get(authorHeadKey(authorHex)!)).toEqual({ opId: computeFactId(second), authorTimestampMs: 2 })
     }
+  })
+
+  it('hands a program its state with every key the state has', async () => {
+    const kept: unknown[] = [], state = JSON.parse('{"__proto__":"owner","constructor":1}') as Record<string, unknown>
+    const fold = new DomainFoldEngine({ domain: 'app', label: 'public', topics: ['a'], logId: 'a'.repeat(64) })
+    fold.registerProgram({ hash: '8'.repeat(64), reduce(state) { kept.push(state); return { state } } })
+    fold.bindInitial('a', '8'.repeat(64), state)
+    await fold.fold([{ fact: first, authority, authorityPosition: 0, timeMs: 0 }])
+    expect(kept.map(v => JSON.stringify(v))).toEqual([JSON.stringify(state)])
+    expect(JSON.stringify(fold.getTopicState('a'))).toBe(JSON.stringify(state))
   })
 
   it('looks an author up by public key or by principal id, and nothing else', () => {
