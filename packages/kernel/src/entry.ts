@@ -292,16 +292,19 @@ export function sealEntries(copies: readonly Uint8Array[], signingSeed: Uint8Arr
 /** One ML-DSA-65 signature to check. */
 export interface SignatureCheck { readonly publicKey: Uint8Array; readonly message: Uint8Array; readonly signature: Uint8Array }
 
-/** The signatures that make `seal` hold for an entry: the author's over its copy, and one over its id by each of `along`, in that order. Null: none could. */
-export function sealChecks(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] = []): SignatureCheck[] | null {
-  if (seal.signatures.length !== 1 + along.length) return null
+/**
+ * The signatures that make `seal` hold for an entry: the author's over its copy, and one over its id by each of `along`, in that order. Null: none could.
+ * `along` null: whoever asks can't read who signs along, and checks the author's alone.
+ */
+export function sealChecks(seal: EntrySeal, entry: { readonly id: Uint8Array; readonly copy: Uint8Array }, authorKey: Uint8Array, along: readonly Uint8Array[] | null = []): SignatureCheck[] | null {
+  if (along !== null && seal.signatures.length !== 1 + along.length) return null
   const { count, index, path } = seal.together ?? { count: 1, index: 0, path: [] }
   const root = copiesRootBy(entry.copy, index, count, path)
-  return root === null ? null : [authorKey, ...along].map((publicKey, i) => ({ publicKey, message: i === 0 ? entriesMessage(count, root) : alongMessage(entry.id), signature: seal.signatures[i]! }))
+  return root === null ? null : [authorKey, ...along ?? []].map((publicKey, i) => ({ publicKey, message: i === 0 ? entriesMessage(count, root) : alongMessage(entry.id), signature: seal.signatures[i]! }))
 }
 
-export const sealHolds = (...seal: Parameters<typeof sealChecks>): boolean =>
-  sealChecks(...seal)?.every(c => verifyMLDSA65Sync(c.publicKey, c.message, c.signature)) ?? false
+export const signatureHolds = ({ publicKey, message, signature }: SignatureCheck): boolean => verifyMLDSA65Sync(publicKey, message, signature)
+export const sealHolds = (...seal: Parameters<typeof sealChecks>): boolean => sealChecks(...seal)?.every(signatureHolds) ?? false
 
 // ── Bytes ──
 

@@ -5,7 +5,9 @@ import type { PackedCertificate, SequencePolicy } from './settled-sequence.js'
 import type { SequenceConflict, SequenceWait } from './sequence-runtime.js'
 import type { CleanForkReconstructionResult } from '@chronolog/derivations'
 import type { ComputeRunner, DomainFoldEngine, JetRegistry } from '@chronolog/kernel'
-import type { WriteResult, CommandOutcomeRecord, DomainProgram, EncryptedFactEnvelope, FactAssumption, FactLabel, FactTarget, DomainFoldHeads, SignedFact } from '@chronolog/kernel'
+import type { WriteResult, CommandOutcomeRecord, DomainProgram, EntryExpectation, EntryRequest, FactLabel, DomainFoldHeads, LogEntry } from '@chronolog/kernel'
+import type { KeptEntry } from './entry-log.js'
+import type { WholeKey } from './log-keys.js'
 import type { SqliteBuiltinDriver, ReducerSandbox } from '@chronolog/materializer'
 import type { ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { ProllyKeyMode, ProllyProof, ProllyRangeProof } from '@chronolog/prolly'
@@ -212,23 +214,25 @@ export interface CreateDomainLogOptions {
   readonly initialAuthority?: readonly AuthorityAssertion[]
 }
 
+/** One copy of an entry (docs/ENTRY_FORMAT.md) as a service and a device store it. */
 export interface StoredLogEntry {
   readonly pruned?: true
   readonly domain: string
   readonly label: FactLabel
-  readonly factId: string
-  readonly authorTime: number
-  readonly publicFact?: SignedFact
-  readonly encryptedEnvelope?: EncryptedFactEnvelope
-  /** An entry in its own form (docs/ENTRY_FORMAT.md), open or sealed: what a domain of votes holds (`entry-log.ts`). `factId` is the digest of this copy. */
+  /** The entry, and the digest of these bytes of it: in a private domain one entry can be sealed more than once. Hex. */
+  readonly id: string
+  readonly copy: string
+  /** The author's date, 0 where the author is hidden. */
+  readonly at: number
+  /** `encodeEntry`, or `encodeSentEntry` in a private domain. Missing: the log took it back, or a checkpoint stands for it. */
   readonly entry?: Uint8Array
 }
 
-/** Entries of a domain of votes as they are given to a service. */
+/** An entry as it is given to a service. */
 export interface GivenEntry {
   readonly entry: Uint8Array
-  /** The author's whole key, which the entry names by its id alone. */
-  readonly key: Uint8Array
+  /** The whole keys of those who signed it and of an entry in it, its author's first: the entry names them by their ids alone. */
+  readonly keys: readonly WholeKey[]
 }
 
 /** Facts a session learned (`LogSession.onPeerFacts`): inner fact ids of one domain, and where they came from. */
@@ -407,18 +411,18 @@ export interface PutContentBody {
 
 export type PutContentRequest = SignedHostRequest<PutContentBody>
 
-/** An admitted fact or entry waiting to be stored. */
+/** An admitted entry waiting to be stored. */
 export interface PendingEntry extends Omit<StoredLogEntry, 'pruned' | 'domain'> {
   readonly pendingIndex: number
 }
 
 /** A relayed signal as a reader receives it. */
 export interface RelayedSignal {
-  /** Live delivery only. Signed facts (and optional small inline public CAS diff nodes) already
+  /** Live delivery only. Entries as the service took them (and optional small inline public CAS diff nodes), already
    * available by unauthenticated public pull. Never advances a service cursor or supplies evidence of settlement. */
   readonly publicBatch?: {
     readonly domain: string
-    readonly facts: readonly SignedFact[]
+    readonly entries: readonly GivenEntry[]
     readonly results?: readonly ResultNode[]
   }
   readonly seq: number
@@ -443,7 +447,7 @@ export interface LogServiceInfo {
   readonly issuerPublicKeyHex?: string
 }
 
-/** A genesis the creator built (`createLog`), with the signed authority facts that settle with it. */
+/** A genesis the creator built (`createLog`), with the signed entries that settle with it. */
 export interface OpenLogParams {
   readonly genesis: DomainLogGenesis
   /** The log's first entries (say, the `group_epoch` of its first key groups, then what it seals under it), stored with it or not at all. */
@@ -453,11 +457,9 @@ export interface OpenLogParams {
 }
 
 /** One entry of a joint write (`LogService.submitTogether`), of any domain, `authority` too. */
-export interface JointEntry {
+export interface JointEntry extends GivenEntry {
   readonly domain: string
-  readonly publicFact?: SignedFact
-  readonly encryptedEnvelope?: EncryptedFactEnvelope
-  /** Lockboxes of the epochs an authority fact starts or lists. */
+  /** Lockboxes of the epochs an entry of the authority starts or lists. */
   readonly lockboxes?: readonly GroupLockbox[]
 }
 
@@ -512,7 +514,7 @@ export interface LogSessionSnapshot {
     programOf(topic: string): ModuleProgram | undefined
     /** Each topic's cryptographic state commitment digest (changes on any state mutation, including out-of-order concurrent inserts). */
     readonly topicRoots: ReadonlyMap<string, string>
-    /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `UnsignedFact.assumes` names it. */
+    /** The fold's topic and author heads at the capture, as programs read them: `topics` has each written topic's last accepted write, as `LogEntry.expects` names it. */
     readonly foldHeads: DomainFoldHeads
     /** The results each topic keeps at the capture. */
     readonly results: (topic: string) => readonly WriteResult[]
@@ -612,7 +614,7 @@ export interface FoldedCut {
   readonly settled: readonly SettledCommandRecord[]
   readonly settledCount: number
   /** The provisional facts folded after them, in fold order. */
-  readonly provisional: readonly SignedFact[]
+  readonly provisional: readonly LogEntry[]
   /** The engine holding their outcomes (outcomes of folded facts never change in it). */
   readonly engine: DomainFoldEngine
 }
@@ -631,9 +633,10 @@ export type CandidateProgram = Pick<BindRegister, 'module' | 'exportName' | 'imp
 
 export interface CandidateSimulationOptions {
   readonly authorTimeMs?: number
-  readonly commandId?: string
-  readonly target?: FactTarget
-  readonly assumes?: readonly FactAssumption[]
+  readonly request?: EntryRequest
+  /** The family's root log, if its other logs may take the write over. */
+  readonly family?: string | null
+  readonly expects?: readonly EntryExpectation[]
   /** Content ids the write declares beyond its parts' references (`LogSubmission.content`): what its programs may read. */
   readonly content?: readonly string[]
   /** Stops a one-shot run of this simulation on a run lane at once (`modules.derive.runLane`); it then rejects with the reason. */
@@ -663,7 +666,7 @@ export interface FoldedCommand {
   readonly factId: string
   readonly authorHex: string
   readonly authorTimeMs: number | null
-  /** The request it carries, as programs see it (`tx.operationId`): the fact's signed command id, else its intent id. */
+  /** The request it carries, as programs see it (`tx.operationId`). */
   readonly operationId: string
   /** The log hid its content (`SettledCommand.hidden`). */
   readonly hidden?: true
@@ -879,7 +882,7 @@ export interface SessionForkOptions {
   /** O(1) full-history inherited-epoch fork (default) vs. disclosure-scoped clean-fork reconstruction. */
   readonly forkMode?: 'full-history' | 'clean-fork'
   /** A past moment's base (`LogSession.branchBaseAt`) instead of this device's current view. */
-  readonly at?: { readonly base: ForkBase; readonly tail: readonly SignedFact[]; readonly engine: DomainFoldEngine }
+  readonly at?: { readonly base: ForkBase; readonly tail: readonly LogEntry[]; readonly engine: DomainFoldEngine }
   /** Domain to fork (defaults to the first domain). */
   readonly domain?: string
   /** Optional SQLite-CAS inputs for `forkMode: 'clean-fork'` disclosure-scoped reconstruction via `@chronolog/derivations`. */
@@ -915,17 +918,12 @@ export interface SessionForkResult {
 
 export interface PendingOutboxItem {
   readonly domain: string
-  readonly fact: SignedFact
   readonly factId: string
-  /** Optional explicit epoch override (used to simulate offline authoring before a rotation). */
-  readonly authoredEpoch?: number
+  entry: LogEntry
+  /** The copy that goes out. A private write is sealed again after a rotation (`sealForNow`). */
+  row: KeptEntry
   /** Its key in the session's store, when it has one. */
   readonly seq?: number
-  /**
-   * The envelope a private write was sealed in before this session opened (the store keeps it,
-   * `StoredOutboxItem.envelope`): sent again as is while its epoch is the one to write under.
-   */
-  readonly envelope?: EncryptedFactEnvelope
 }
 
 export interface SettledCommand {
@@ -987,10 +985,10 @@ export interface DomainSequence extends SequenceCut {
 
 export interface SettledCommandRecord {
   readonly factId: string
-  readonly fact: SignedFact
+  readonly entry: LogEntry
 }
 
-/** An entry a session skipped because it could not be read (bad ciphertext, forged inner fact). */
+/** An entry a session skipped because it could not be read (it doesn't open, or what is in it is no entry). */
 export interface InvalidLogEntry {
   readonly domain: string
   readonly factId: string

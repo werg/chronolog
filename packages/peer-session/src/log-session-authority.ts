@@ -1,6 +1,7 @@
 import type { LogCheckpoint, PullAfterResponse, StoredLogEntry, TransferredCasNode } from './log-session-types.js'
 import { bytesToHex } from '@chronolog/canonical'
-import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
+import type { DomainFoldEngine } from '@chronolog/kernel'
+import type { EntryLogs } from './entry-log.js'
 import { factsNamedIn, AUTHORITY_DOMAIN, createAuthorityFact, signHostRequest, type JoinAttestation, type AuthorityAssertion } from './datalog-authority.js'
 import type { LogAuthorityView } from './log-authority-view.js'
 import type { AnchorStatement } from './log-anchors.js'
@@ -34,7 +35,7 @@ export interface LogSessionAuthorityAccess {
   readonly authorityView: LogAuthorityView | null
   readonly domainSpecs: Map<string, DomainRecord>
   readonly settledHistory: Map<string, SettledCommandRecord[]>
-  readonly knownFacts: Map<string, Map<string, SignedFact>>
+  readonly entries: EntryLogs
   readonly checkpointBases: Map<string, LogCheckpointBase>
   readonly staleCheckpoints: Set<string>
   /** `LogSession.holdEarlier`. */
@@ -85,7 +86,7 @@ export async function foldWithoutWithdrawn(session: LogSessionAuthorityAccess): 
     const withdrawn = factsNamedIn(session.authorityView!.latest().registers.withdrawn, domain)
     if (withdrawn.size === 0) continue
     const settled = session.settledHistory.get(domain) ?? []
-    const known = session.knownFacts.get(domain)
+    const known = session.entries.known.get(domain)
     const touched = settled.some(r => withdrawn.has(r.factId)) || [...(known?.keys() ?? [])].some(id => withdrawn.has(id))
     // A base of this device's own that holds one of them makes way for the history
     if (!session.withdrawnSince(domain)) await session.holdEarlier(domain)

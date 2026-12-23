@@ -3,7 +3,8 @@ import { bytesToHex, perfTimeAsync } from '@chronolog/canonical'
 import { verifyCheckpointClaim } from './log-signatures.js'
 import { validAnchorHeads, validSettledTail, type AnchorChainHead, type DomainDecisions } from './log-anchors.js'
 import type { FirstQuery, FirstReads, GuestQuotaCarried, LogCheckpointBase, LogCheckpointHeader } from './log-session-checkpoint-format.js'
-import type { DomainFoldEngine, SignedFact } from '@chronolog/kernel'
+import type { DomainFoldEngine } from '@chronolog/kernel'
+import type { EntryLogs } from './entry-log.js'
 import type { StateRef } from './domain-tree.js'
 import type { DomainStates } from './log-session-states.js'
 import { decodeStateNode } from '@chronolog/materializer'
@@ -36,7 +37,7 @@ export interface LogSessionCheckpointsAccess {
   finality: LogSession['finality']
   /** Decide a domain's facts against the statements held (the authority's first). */
   decide(domain: string): DomainDecisions | null
-  readonly knownFacts: Map<string, Map<string, SignedFact>>
+  readonly entries: EntryLogs
   readonly domainSpecs: Map<string, DomainRecord>
   authorityView: LogAuthorityView | null
   ensureAuthorityView(genesis: DomainLogGenesis): LogAuthorityView
@@ -122,7 +123,7 @@ export async function exportCheckpoint(session: LogSessionCheckpointsAccess, dom
     const at = view.atTime(throughMs)
     if (at.registers.approvalScope === 'every' || view.latest().registers.approvalScope === 'every') return null
     let entryCount = session.finality(AUTHORITY_DOMAIN).finalCount
-    for (const [id, fact] of view.facts()) if ((fact.authorTime ?? 0) > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
+    for (const [id, entry] of view.facts()) if (entry.head.at! > throughMs && decided.decisions.get(id) === 'accepted') entryCount--
     const previous = session.checkpointBases.get(AUTHORITY_DOMAIN)
     if (previous !== undefined && previous.throughMs >= throughMs && entryCount <= previous.entryCount) return null
     const anchorHeads = session.anchorHeads(AUTHORITY_DOMAIN, throughMs)
@@ -341,7 +342,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           // A device that follows the authority goes on from what it holds, `rebase` or not: a later
           // checkpoint would tell it nothing, and take what answers for the time before it
           if (session.checkpointBases.has(AUTHORITY_DOMAIN)
-            || [...(existingAuth?.facts().values() ?? [])].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
+            || [...(existingAuth?.facts().values() ?? [])].some(entry => entry.head.at! <= claim.throughMs)) {
             throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
           }
           const base = { ...header, stateRoot: claim.stateRoot }
@@ -378,7 +379,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           if (!session.prunedBehind.has(domain) || claim.throughMs <= (session.checkpointBases.get(domain)?.throughMs ?? -1)) throw new Error('CHECKPOINT_NOT_AHEAD')
           // The facts behind its cut go: never one of this device's whose fate it does not know yet
           if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
-        } else if (session.checkpointBases.has(domain) || [...session.knownFacts.get(domain)?.values() ?? []].some(fact => (fact.authorTime ?? 0) <= claim.throughMs)) {
+        } else if (session.checkpointBases.has(domain) || [...session.entries.known.get(domain)?.values() ?? []].some(entry => entry.head.at! <= claim.throughMs)) {
           // A fact past the cut folds on the base as one pulled after it would (a device writes
           // while it reads the checkpoint); one at or before it is history the base would hide
           throw new Error('CHECKPOINT_DOMAIN_NOT_EMPTY')
@@ -389,9 +390,7 @@ async function installCheckpointsNow(session: LogSessionCheckpointsAccess,
           // One may have been written while the content came
           if (session.hasOwnUndecided(domain, claim.throughMs)) throw new Error('CHECKPOINT_OWN_WRITES_UNDECIDED')
           session.keepRefusals(domain, claim.throughMs)
-          for (const [id, fact] of session.knownFacts.get(domain) ?? []) if ((fact.authorTime ?? 0) <= claim.throughMs) {
-            session.knownFacts.get(domain)?.delete(id)
-          }
+          for (const entry of session.entries.of(domain)) if (entry.head.at! <= claim.throughMs) session.entries.drop(domain, entry.id)
           session.prunedBehind.delete(domain)
           // The published base it leaves stays a starting point for reads of the past, at its own cut. What this device kept over it goes
           session.leaveOwnBase(domain)

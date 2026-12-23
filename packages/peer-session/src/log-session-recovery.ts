@@ -1,7 +1,7 @@
 import { epochKeyCommitment } from '@chronolog/crypto'
 import type { ContentAddressedStore } from '@chronolog/records'
-import { declaredContent } from './log-programs.js'
-import type { SignedFact } from '@chronolog/kernel'
+import { decodeEntry, readEntry } from '@chronolog/kernel'
+import { contentOf } from './log-programs.js'
 import { domainFactKey, AUTHORITY_DOMAIN, prepareAuthorityHooks } from './datalog-authority.js'
 import { evaluateLogAuthority } from './log-entries.js'
 import type { AnchorStatement } from './log-anchors.js'
@@ -15,16 +15,17 @@ import type {RestoreStep,StoredLogEntry} from './log-session-types.js'
 import { LOG_HISTORY_FORMAT, LOG_HISTORY_MAX_ENTRIES, LOG_HISTORY_MAX_FACTS, type LogHistoryRequest, type LogHistoryFact, type LogHistoryExport, historyFailure, HISTORY_FACT_ID } from './log-session-history.js'
 import { errorMessage } from './log-session-wire-limits.js'
 import type { LogSession } from './log-session.js'
+import { asSent, keysById, shownOpenly, signerKeys, type EntryLogs, type KeptEntry, type KeyOf } from './entry-log.js'
+import type { WholeKey } from './log-keys.js'
 
 export interface LogSessionRecoveryAccess {
-  /** The envelope ids each private fact is known by. */
-  aliases(domain: string, factId: string): readonly string[]
   readonly store: LogSessionStore | null
   readonly genesis: DomainLogGenesis | null
   readonly host: LogSession['host']
   logGenesis(): Promise<DomainLogGenesis>
   readonly domainSpecs: Map<string, DomainRecord>
-  readonly knownFacts: Map<string, Map<string, SignedFact>>
+  readonly entries: EntryLogs
+  readonly keyOf: KeyOf
   /** Note durably that somebody gets these. */
   handOut(domain: string, factIds: readonly string[]): Promise<ReadonlySet<string>>
   readonly logId: LogSession['logId']
@@ -43,15 +44,15 @@ export interface LogSessionRecoveryAccess {
   readonly holdFact: LogSession['holdFact']
 }
 
-/** All entries and statements in the store, whatever state this device starts from. */
-async function wholeLog(store: LogSessionStore): Promise<{ readonly received: readonly StoredLogEntry[]; readonly anchors: readonly AnchorStatement[] } | null> {
+/** All entries and statements in the store, whatever state this device starts from. What waits to go out isn't in the log yet. */
+async function wholeLog(store: LogSessionStore): Promise<{ readonly entries: readonly KeptEntry[]; readonly anchors: readonly AnchorStatement[] } | null> {
   const loaded = await store.load(() => undefined)
   if (loaded === null) return null
-  const domains = [...loaded.domains.values()]
-  return { received: domains.flatMap(d => d.received), anchors: domains.flatMap(d => d.anchors) }
+  const domains = [...loaded.domains.values()], waiting = new Set(loaded.outbox.map(item => item.row.copy))
+  return { entries: domains.flatMap(d => d.entries).filter(e => !waiting.has(e.copy)), anchors: domains.flatMap(d => d.anchors) }
 }
 
-/** Export the locally held entries and anchor statements, by author-time range or fact id, without those the log withdrew or hid. Sealed facts named by id disclose their plaintext. */
+/** Export the locally held entries and anchor statements, by time range or id, without those the log withdrew or hid. Sealed ones named by id are shown opened. */
 export async function exportHistory(session: LogSessionRecoveryAccess, request: LogHistoryRequest): Promise<LogHistoryExport> {
   const store = session.store
   if (store === null) throw historyFailure('notHeld', 'no device store keeps this log\'s history')
@@ -62,47 +63,43 @@ export async function exportHistory(session: LogSessionRecoveryAccess, request: 
   await store.flush()
   const loaded = await wholeLog(store)
   if (!loaded) throw historyFailure('notHeld','no local history')
-  const {anchors: heldAnchors} = loaded, received = loaded.received.filter(e => !session.contentGone(e.domain, e.factId))
+  const { anchors: heldAnchors } = loaded, held = loaded.entries.filter(e => e.entry !== undefined && !session.contentGone(e.domain, e.id))
   const facts: LogHistoryFact[] = []
-  let entries: readonly StoredLogEntry[]
+  let entries: readonly KeptEntry[]
   if ('factIds' in request) {
-    if (!request.factIds.length || request.factIds.length > LOG_HISTORY_MAX_FACTS || request.factIds.some(id=>!HISTORY_FACT_ID.test(id))) throw historyFailure('request','invalid fact ids')
-    const wanted = new Set<string>()
+    if (!request.factIds.length || request.factIds.length > LOG_HISTORY_MAX_FACTS || request.factIds.some(id=>!HISTORY_FACT_ID.test(id))) throw historyFailure('request','invalid ids')
     for (const id of new Set(request.factIds)) {
-      let found = false
       await session.holdFact(id)
-      for (const [domain,known] of session.knownFacts) {
-        const fact = known.get(id)
-        if (!fact || session.contentGone(domain, id)) continue
-        await session.handOut(domain, [id])
-        const entryId = session.aliases(domain, id).find(alias => received.some(e => e.domain === domain && e.factId === alias)) ?? (received.some(e => e.domain === domain && e.factId === id) ? id : undefined)
-        facts.push({domain, fact, settled: entryId !== undefined ? {entryId} : null})
-        if (entryId !== undefined) wanted.add(`${domain}:${entryId}`)
-        found = true; break
-      }
-      if (!found) throw historyFailure('notHeld',id)
+      const domain = [...session.entries.known.keys()].find(d => session.entries.known.get(d)!.has(id) && !session.contentGone(d, id))
+      if (domain === undefined) throw historyFailure('notHeld',id)
+      await session.handOut(domain, [id])
+      facts.push({ domain, ...shownOpenly(session.entries.rows(domain, id)[0]!) })
     }
-    entries = received.filter(e=>wanted.has(`${e.domain}:${e.factId}`))
+    const named = new Set(request.factIds.flatMap(id => [...session.entries.known.keys()].flatMap(d => session.entries.rows(d, id).map(row => row.copy))))
+    entries = held.filter(e => named.has(e.copy))
   } else {
     const {domain,fromMs=0,throughMs=Number.MAX_SAFE_INTEGER} = request
     if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(throughMs) || fromMs < 0 || fromMs > throughMs || ![AUTHORITY_DOMAIN,...session.domainSpecs.keys()].includes(domain)) throw historyFailure('request','invalid time range')
-    entries = received.filter(e=>e.domain===domain && e.authorTime>=fromMs && e.authorTime<=throughMs)
+    entries = held.filter(e=>e.domain===domain && e.at>=fromMs && e.at<=throughMs)
     if (entries.length > LOG_HISTORY_MAX_ENTRIES) throw historyFailure('request','select a narrower time range')
   }
   const domains = new Set(entries.map(e=>e.domain))
   const anchors = heldAnchors.filter(a => domains.has(a.domain) || a.domain === AUTHORITY_DOMAIN)
-  return {format:LOG_HISTORY_FORMAT,genesis,facts,runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain)})),...(anchors.length > 0 ? {anchors} : {})}
+  return {format:LOG_HISTORY_FORMAT,genesis,facts,keys:signerKeys([...entries.map(e => e.entry!), ...facts.map(f => f.entry)], session.keyOf),runs:[...domains].map(domain=>({domain,entries:entries.filter(e=>e.domain===domain).map(asSent)})),...(anchors.length > 0 ? {anchors} : {})}
 }
 
-export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[]; readonly anchors?: readonly AnchorStatement[] }
+export interface LogHistorySource { readonly genesis: DomainLogGenesis; readonly entries: readonly StoredLogEntry[]; readonly keys: readonly WholeKey[]; readonly anchors?: readonly AnchorStatement[] }
 export async function restoreLog(params:{service:LogServiceApi; history:LogHistorySource; signer:LogSession['identity']; now?:()=>number}) {
   const {service,history,signer} = params
-  const {logId} = history.genesis
+  const {logId} = history.genesis, keyOf = keysById(history.keys)
   const req = async(step:RestoreStep) => signHostRequest({logId,action:'restore_log',body:{step},signer,issuedAtMs:params.now?.() ?? (await service.info()).nowMs})
   await service.beginRestore({genesis:history.genesis,request:await req('begin')})
   for (const domain of new Set(history.entries.map(e=>e.domain))) {
     const rows = history.entries.filter(e=>e.domain===domain)
-    for(let i=0;i<rows.length;i+=RESTORE_PAGE_ENTRIES) await service.restoreRecords(logId,{domain,entries:rows.slice(i,i+RESTORE_PAGE_ENTRIES)},await req('records'))
+    for(let i=0;i<rows.length;i+=RESTORE_PAGE_ENTRIES) {
+      const entries = rows.slice(i,i+RESTORE_PAGE_ENTRIES)
+      await service.restoreRecords(logId,{domain,entries,keys:signerKeys(entries.flatMap(e => e.entry ?? []), keyOf)},await req('records'))
+    }
   }
   // Each signer's latest statement per domain goes with the opening, before the service signs
   // anything: a service that signs for the log resumes its own chain after it (never at a position
@@ -128,8 +125,8 @@ async function restoreDeclaredContent(session: LogSessionRecoveryAccess, entries
   if (!cas) return
   const roots = new Set<string>()
   for (const entry of entries) {
-    if (gone.has(domainFactKey(entry.domain, entry.factId))) continue
-    for (const hash of entry.publicFact ? declaredContent(entry.publicFact) : entry.encryptedEnvelope?.content ?? []) roots.add(hash)
+    if (gone.has(domainFactKey(entry.domain, entry.id))) continue
+    for (const hash of entry.entry === undefined ? [] : contentOf(entry)) roots.add(hash)
   }
   for (const root of roots) {
     const pending = [root], visited = new Set<string>()
@@ -162,18 +159,14 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
   await store.flush()
   const loaded = (await wholeLog(store))!
   // What the log withdrew or hid goes back without its body
-  const entries = loaded.received.map(e => {
-    if (!session.contentGone(e.domain, e.factId)) return e
-    const { publicFact: _fact, encryptedEnvelope: _envelope, ...stub } = e
-    return stub
-  })
-  const history: LogHistorySource = {genesis:session.genesis!,entries,anchors:loaded.anchors}
+  const entries = loaded.entries.map(e => { const { entry, ...stub } = asSent(e); return entry === undefined || session.contentGone(e.domain, e.id) ? stub : { ...stub, entry } })
+  const history: LogHistorySource = {genesis:session.genesis!,entries,keys:signerKeys(entries.flatMap(e => 'entry' in e ? e.entry : []), session.keyOf),anchors:loaded.anchors}
   await session.syncClock()
   const res = await session.withHostClock(() => restoreLog({ service: host, history, signer: session.identity, now: () => session.hostNow() }))
   // A sibling may have persisted a withdrawal this session has not polled yet. Use the cut we restored.
-  const authorityFacts = history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.publicFact ? [e.publicFact] : [])
-  await prepareAuthorityHooks({ facts: authorityFacts })
-  const { registers } = evaluateLogAuthority(history.genesis, authorityFacts)
+  const authority = history.entries.flatMap(e => e.domain === AUTHORITY_DOMAIN && e.entry !== undefined ? [readEntry(decodeEntry(e.entry))] : [])
+  await prepareAuthorityHooks({ entries: authority })
+  const { registers } = evaluateLogAuthority(history.genesis, authority)
   await restoreDeclaredContent(session, history.entries, new Set([...registers.withdrawn, ...registers.hidden.keys()]))
   // This device's own lockboxes, for every epoch key it holds that the log lists
   const lockboxes: GroupLockbox[] = []
