@@ -318,6 +318,18 @@ it('direct result hints admit only named public bytes and immediate links, withi
   for (const h of [root, leaf]) expect(await dest.getRaw(h, 'public')).toEqual(await source.getRaw(h, 'public'))
 })
 
+it('a public command with a declared input can travel directly before an execution claim exists', async () => {
+  const author = createLogIdentity()
+  const source = new ContentAddressedStore({ store: new MemoryBytesStore() })
+  const hash = await source.put(utf8('edited file'), [], 'public')
+  const fact = signFact({
+    v: 1, author: author.publicKey, authorTime: 1, label: 'public',
+    target: { kind: 'log', logId: 'aa'.repeat(32) }, nonce: utf8('input'),
+    parts: [{ kind: 'command', topic: 'editor', command: 'save', input: { file: casRef(hash) } }],
+  }, author.signingSeed)
+  expect(packResults(source, [fact], 1024).map(n => n.hash)).toEqual([hash])
+})
+
 it('execution claim hints include leaf outputs but never push interior process checkpoint trees into passive replicas', async () => {
   const author = createLogIdentity()
   const source = new ContentAddressedStore({ store: new MemoryBytesStore() })

@@ -1,7 +1,7 @@
 import { readFile } from 'node:fs/promises'
 import { describe, expect, it } from 'vitest'
 import type { JsonValue } from '@chronolog/protocol'
-import { pageSnapshotCommitment, verifyPageSequenceProof, type PageSequenceProgram } from '../../materializer/src/page-sequence-proof.js'
+import { normalizePageSequenceProgram, pageSnapshotCommitment, verifyPageSequenceProof, type PageSequenceProgram } from '../../materializer/src/page-sequence-proof.js'
 import { SEQUENCE_METERED_VERIFIER_SHA256 } from '../../materializer/src/sequence-proof-artifact.js'
 import type { SequenceProof } from '../../materializer/src/page-sequence-proof.js'
 import { FuelMeter } from '../../materializer/src/wasm-sandbox.js'
@@ -84,5 +84,9 @@ describe('page-fact sequence proofs over real receipts', () => {
     const corrupt = Uint8Array.from(verifier)
     corrupt[corrupt.length - 1] = corrupt[corrupt.length - 1]! ^ 1
     await expect(verifyPageSequenceProof({ projection, authentication: [authentication] }, requirement, { wasm: corrupt })).rejects.toThrow()
+  })
+
+  it('refuses a program of an unknown profile', () => {
+    expect(() => normalizePageSequenceProgram({ profile: { kind: 'operations' }, filter: { op: 'literal', value: true }, output: { kind: 'any' } })).toThrow('PAGE_SEQUENCE_PROGRAM_INVALID')
   })
 })

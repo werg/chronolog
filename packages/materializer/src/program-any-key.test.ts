@@ -25,10 +25,12 @@ async function programs() {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), imports = await seedStandardModules(cas), sandbox = new QuickJsSandbox()
   let seq = 0
   return async (module: string, exportName: string, state: JsonValue, input: JsonValue): Promise<{ ok: boolean; state: JsonValue; result?: JsonValue; code?: string }> => {
-    const spec = `cas:sha256-${await cas.put(new TextEncoder().encode(module), [], 'public')}`, opId = (++seq).toString(16).padStart(64, '0')
+    const spec = module.startsWith('chronolog/') ? module : `cas:sha256-${await cas.put(new TextEncoder().encode(module), [], 'public')}`, opId = (++seq).toString(16).padStart(64, '0')
+    // A standard program's input names its command
+    const { action, ...args } = input as Record<string, JsonValue>, payload = action === undefined ? input : { command: action, arguments: args }
     const res = await sandbox.invoke({
-      imports, builtins: {}, moduleSpecifier: spec, exportName, method: 'reduce', logId: 'cd'.repeat(32), state, payload: input, topics: {},
-      tx: { logId: 'cd'.repeat(32), author: AUTHOR, authorTimestampMs: seq, operationId: opId, opId, updates: [{ topic: 't', input }], updateIndex: 0, visibility: 'public' },
+      imports, builtins: {}, moduleSpecifier: spec, exportName, method: 'reduce', logId: 'cd'.repeat(32), state, payload, topics: {},
+      tx: { logId: 'cd'.repeat(32), author: AUTHOR, authorTimestampMs: seq, operationId: opId, opId, updates: [{ topic: 't', input: payload }], updateIndex: 0, visibility: 'public' },
       authorityGrants: { [AUTHOR]: ['read', 'write', 'reader', 'writer', 'admin', 'administrator'] }, cas, casPartition: 'public', readOnly: false, publicOnly: false, executionState: null,
       maxMemoryBytes: 32 * 1024 * 1024, maxFuel: 500_000,
     })
@@ -60,4 +62,17 @@ it('a program that brings the accessor back does so for its own call alone', asy
     expect((await reduce(restore, 'default', null, INPUT)).result).toEqual([false, 'owner'])
     expect((await reduce(other, 'default', null, INPUT)).result).toEqual([false, null])
   }
+})
+
+it.each(['__proto__', 'constructor'])('standard programs keep an entry and an anchor called %s (and an account called __proto__), alike on two replicas', async name => {
+  const run = async () => {
+    const reduce = await programs()
+    const map = await reduce('chronolog/crdt', 'lwwMap', null, { action: 'set', key: name, value: 1 })
+    const book = await reduce('chronolog/accounts', 'doubleEntryAccounts', null, { action: 'createAccount', id: '__proto__' })
+    const text = await reduce('chronolog/text', 'collaborativeText', null, { action: 'setAnchor', name, nodeId: null })
+    const { entries } = map.state as { entries: object }, { accounts } = book.state as { accounts: object }, { anchors } = text.state as { anchors: object }
+    expect([entries, accounts, anchors].map(record => Object.keys(record))).toEqual([[name], ['__proto__'], [name]])
+    return JSON.stringify([map.state, book.state, text.state])
+  }
+  expect(await run()).toBe(await run())
 })

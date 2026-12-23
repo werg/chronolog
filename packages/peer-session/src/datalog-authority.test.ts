@@ -1766,6 +1766,15 @@ describe('keyrings', () => {
     expectReplayAgrees(s)
   })
 
+  it('refuses an admit whose tuple is not [key, account | null, keyring scope | null]', () => {
+    const s = setup()
+    const { signature: _signature, ...fact } = createAuthorityFact({ logId: LOG, author: s.owner, authorTimeMs: 1_000, assertions: admitAs(keyring.publicKeyHex, 'reader') })
+    for (const tuple of [[keyring.publicKeyHex, null], [keyring.publicKeyHex, 'acct:a', 'recovery']]) {
+      const raw = signFact({ ...fact, parts: fact.parts.map(p => (p.kind === 'assertion' && p.relation === 'admit' ? { ...p, tuple } : p)) }, s.owner.signingSeed)
+      expect(applyAuthorityFact(s.genesis, s.regs(), evaluationOf(s.genesis, s.regs()), raw, 1_000)).toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
+    }
+  })
+
   it('derives a keyring from a recovery code, pinned', () => {
     // A fixed recovery code: existing codes keep opening what they opened (the digests are the ones
     // Tendriller's shipping pin, 59b7c6a5, derives)
