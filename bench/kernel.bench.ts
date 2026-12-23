@@ -615,7 +615,7 @@ async function benchBootCatchupAndNegentropy() {
     group: groupId,
     epoch: 1,
     epochKey: epoch1Key,
-    recipientPublicKeyHex: bob.publicKeyHex,
+    recipientHex: bob.publicKeyHex,
     recipientWrapPublicKey: bob.wrapPublicKey,
   })
   const storedLb = await host.storeLockboxes(
@@ -671,7 +671,7 @@ async function benchBootCatchupAndNegentropy() {
   const tBoot0 = performance.now()
   const bootRes = await bobBootS.bootFromHost({
     authenticated: true,
-    trustedClaimers: new Set([alice.publicKeyHex]),
+    trustedClaimers: new Set([alice.id]),
   })
   const oneRttBootMs = performance.now() - tBoot0
   assert(bootRes.response.principalHex === bob.publicKeyHex, '1-RTT authentication failed')

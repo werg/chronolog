@@ -65,7 +65,7 @@ async function log(byRoles = false) {
   await own.caughtUp()
   /** Admit `who` and open its first device, which holds the private domain's key from then on. */
   const admit = async (who: Identity, name: string, options: Parameters<typeof open>[1] = {}) => {
-    await own.admitMember({ principalHex: who.publicKeyHex, role: name })
+    await own.admitMember({ principalHex: who.id, role: name })
     const app = await open(who, options)
     await own.caughtUp()
     await app.caughtUp()
@@ -166,7 +166,7 @@ function through(host: LogService, pull: (args: Parameters<LogService['pullAfter
 /** A write of `member` under a checkpoint of `domain`, three past it, the member's removal, and the authority's checkpoint past all of it. */
 async function removedBetween(domain: Domain, covered = true) {
   const l = await log(), member = createLogIdentity(), admin = createLogIdentity()
-  await l.own.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })
+  await l.own.admitMember({ principalHex: admin.id, role: 'admin' })
   const m = await l.admit(member, 'writer')
   await l.write(m, domain, 'first')
   await l.settle()
@@ -242,7 +242,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
     expect(shown(app, 'p')).toEqual([])
     const seen: (readonly string[])[] = []
     app.session.onChange(() => { seen.push(shown(app, 'p')) })
-    await l.own.admitMember({ principalHex: later.publicKeyHex, role: 'reader' })
+    await l.own.admitMember({ principalHex: later.id, role: 'reader' })
     for (let i = 0; i < 3; i++) { await app.caughtUp(); await l.own.caughtUp() }
     await app.caughtUp()
     const all = shown(l.own, 'p')
@@ -283,7 +283,7 @@ describe('an authority checkpoint newer than a domain\'s', () => {
   it('a service that leaves a fact out of the history: nothing that depends on it turns final', async () => {
     const l = await removedBetween('a')
     const hidden = (await l.host.pullAfter(l.genesis.logId, AUTHORITY_DOMAIN, '', { limit: 1_000 })).entries
-      .find(e => e.publicFact!.parts.some(p => p.kind === 'assertion' && p.relation === 'admit' && JSON.stringify(p).includes(l.member.publicKeyHex)))!
+      .find(e => e.publicFact!.parts.some(p => p.kind === 'assertion' && p.relation === 'admit' && JSON.stringify(p).includes(l.member.id)))!
     const lying = through(l.host, async (args, answer) => {
       const page = await answer()
       return args[1] !== AUTHORITY_DOMAIN ? page : { ...page, entries: page.entries.filter(e => e.factId !== hidden.factId) }
@@ -601,7 +601,7 @@ describe('random writes, authority changes and checkpoints', () => {
     for (let i = 0; i < 30; i++) {
       l.step(200 + Math.floor(next() * 800))
       const who = pick(members), name = `m${members.indexOf(who)}`, d = pick(DOMAINS)
-      const joined = l.own.members().some(m => m.principalHex === who.publicKeyHex)
+      const joined = l.own.members().some(m => m.principalHex === who.id)
       const roll = next()
       if (roll < 0.45) {
         const app = joined && mayWrite() ? sessions.get(who) : undefined
@@ -611,7 +611,7 @@ describe('random writes, authority changes and checkpoints', () => {
       } else if (roll < 0.52) {
         if (joined) await l.own.removeDevice(who.publicKeyHex)
         else {
-          if (sessions.has(who)) await l.own.admitMember({ principalHex: who.publicKeyHex, role: 'helper' })
+          if (sessions.has(who)) await l.own.admitMember({ principalHex: who.id, role: 'helper' })
           else sessions.set(who, await l.admit(who, 'helper'))
         }
         trace.push(`${name} ${joined ? 'removed' : 'added'}`)

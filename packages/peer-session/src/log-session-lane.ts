@@ -7,7 +7,7 @@
  * time everything is decided through. A domain that was never on the lane has no record here, and
  * nothing of this module runs for it.
  */
-import { NO_STEP, type StepName } from '@chronolog/canonical'
+import { type PrincipalId, NO_STEP, type StepName } from '@chronolog/canonical'
 import { compareAuthored } from './log-entries.js'
 import { SEQUENCE_PROGRAM } from './finality-sequence.js'
 import { laneOfPolicy } from './domain-records.js'
@@ -164,7 +164,7 @@ export class SessionLanes {
     let last: SequenceRecord | null = null
     const certifying = new Map(input.segments.map(s => [s, this.bindings([s], input.resolve)] as const))
     const standing = new Set([...certifying.values()].flat().map(sequenceBindingRef))
-    let waitingOn: readonly string[] = []
+    let waitingOn: readonly PrincipalId[] = []
     let taken = 0
     const before = input.genesisMs ?? Number.NEGATIVE_INFINITY
     for (const f of input.held) if (f.t < before) decisions.set(f.id, 'refused')

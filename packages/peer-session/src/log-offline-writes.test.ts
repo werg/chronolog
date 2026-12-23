@@ -38,8 +38,8 @@ async function smallPage(privacy: Privacy, signers: 'one' | 'three') {
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['count'], ...(sealed ? { privacy: { content: { group: groupId }, authorTime: 'sealed' as const, author: 'pseudonym' as const } } : {}) }],
     ...(sealed ? { initialGroups: [groupEpoch(groupId, key, 1, [pseudonym.publicKey])] } : {}),
   })
-  for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+  for (const admin of admins) await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   if (sealed) setup.setGroupKey(groupId, 1, key, pseudonym.seed)

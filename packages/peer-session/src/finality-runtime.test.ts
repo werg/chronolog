@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
-import { bytesToHex, perfCounters, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, perfCounters, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { JetRegistry, setDefaultJetRegistry, type JetDivergenceRecord } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 import { ANCHOR_QUORUM_PROGRAM, anchorQuorumProgram, STANDARD_FINALITY_JETS } from './finality-anchor-quorum.js'
@@ -218,7 +218,7 @@ describe('the finality guard drops a violating decision, reports it and keeps th
 
 /** The anchor-quorum program: one signer, quorum 1, slack 10; fact 1 at 5 listed in time, then closed at 100. */
 const wasm = readFileSync(resolve(import.meta.dirname, '../wasm/finality-anchor-quorum.wasm'))
-const a = bytesToHex(sha256Sync(utf8('signer a')))
+const a = bytesToHex(sha256Sync(utf8('signer a'))) as PrincipalId
 const binding: BindingSegmentInput = {
   from: Number.NEGATIVE_INFINITY, bindingRef: 'b0', program: ANCHOR_QUORUM_PROGRAM,
   context: () => ({ quorum: 1, equivocators: null, slackMs: 10, segments: [{ from: Number.NEGATIVE_INFINITY, signers: [a] }], signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: false }),

@@ -77,8 +77,8 @@ describe('authority checkpointing & partial boot reuse', () => {
       now,
     })
     await ownerApp.caughtUp()
-    await ownerApp.admitMember({ principalHex: admin.publicKeyHex, role: 'admin' })
-    await ownerApp.admitMember({ principalHex: reader.publicKeyHex, role: 'reader' })
+    await ownerApp.admitMember({ principalHex: admin.id, role: 'admin' })
+    await ownerApp.admitMember({ principalHex: reader.id, role: 'reader' })
 
     // Simulate 12 authority mutations (display-name updates)
     for (let i = 1; i <= 12; i++) {
@@ -134,8 +134,8 @@ describe('authority checkpointing & partial boot reuse', () => {
     await ownerApp.setDisplayName('post-checkpoint-name')
     await settle(ownerApp, fastReader, fullReader)
     const nameOf = (app: LogApplicationSession, hex: string) => app.members().find(m => m.principalHex === hex)?.displayName
-    expect(nameOf(fastReader, owner.publicKeyHex)).toBe('post-checkpoint-name')
-    expect(nameOf(fullReader, owner.publicKeyHex)).toBe('post-checkpoint-name')
+    expect(nameOf(fastReader, owner.id)).toBe('post-checkpoint-name')
+    expect(nameOf(fullReader, owner.id)).toBe('post-checkpoint-name')
 
     // Whoever isn't on the log's list of those who sign roots offers none, and nobody starts from its word
     const bundle = (await ownerApp.session.exportCheckpoint(AUTHORITY_DOMAIN))!, bytes = encodeCheckpointBundle(bundle), byAdmin = await saidBy(admin, bundle.base)
@@ -182,7 +182,7 @@ describe('authority checkpointing & partial boot reuse', () => {
       now,
     })
     await reopenSecond.caughtUp()
-    expect(nameOf(reopenSecond, owner.publicKeyHex)).toBe('post-checkpoint-name')
+    expect(nameOf(reopenSecond, owner.id)).toBe('post-checkpoint-name')
 
     // Partial boot metadata (`firstPages` + `voteCursors`) is emitted on uncheckpointed boot
     const uncpBoot = await host.boot({ logId: genesis.logId, checkpoints: false })

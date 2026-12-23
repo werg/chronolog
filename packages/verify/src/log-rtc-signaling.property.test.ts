@@ -11,14 +11,15 @@
  * message arrives, in order. That is what makes the SDP, and the DTLS fingerprints in it, come from
  * the named member in this attempt, whichever process (a page's Worker or a native agent) signs.
  */
+import type { KeyHex, PrincipalId } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import * as fc from 'fast-check'
-import { LogSignals, createLogIdentity, decodeLogSignalFrame, signLogSignalFrame, signalKeyId, verifyLogSignalFrame, type LogSignalsHost } from '@chronolog/peer-session'
+import { LogSignals, createLogIdentity, decodeLogSignalFrame, signLogSignalFrame, verifyLogSignalFrame, type LogSignalsHost } from '@chronolog/peer-session'
 import { logPeerSignaling } from '@chronolog/peer-session/webrtc'
 import type { LogApplicationSession } from '@chronolog/peer-session'
 
 type Identity = ReturnType<typeof createLogIdentity>
-/** What the relay carries: signed frame bytes, addressed to one device's key. */
+/** What the relay carries: signed frame bytes, addressed to one device. */
 interface Frame { readonly to: string; readonly bytes: Uint8Array }
 type Action = 'deliver' | 'drop' | 'duplicate' | 'delay' | 'rewrite' | 'impersonate' | 'replay'
 
@@ -26,18 +27,18 @@ const LOG_ID = 'ab'.repeat(32)
 const SIGNATURE_BYTES = 3309
 const sleep = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 /** The device keys the log's authority lists (Mallory's too: listed is not allowed), by key id. */
-const listed = new Map<string, string>()
-const list = (key: string) => { listed.set(signalKeyId(key), key) }
-const resolveKey = (keyId: string) => listed.get(keyId) ?? null
+const listed = new Map<string, KeyHex>()
+const list = (who: Identity) => { listed.set(who.id, who.publicKeyHex) }
+const resolveKey = (id: string): KeyHex | null => listed.get(id) ?? null
 
 /** `frame` with its fields changed (`change`) under its original signature, or re-signed by `signer` with the author kept. */
 function forge(bytes: Uint8Array, change: (text: string) => string, signer?: Identity): Uint8Array {
-  const { frame, byKeyId } = decodeLogSignalFrame(bytes, LOG_ID, resolveKey)
+  const { frame } = decodeLogSignalFrame(bytes, LOG_ID, resolveKey)
   const text = frame.body.kind === 'clear' ? frame.body.text : ''
   const altered = signLogSignalFrame(signer?.signingSeed ?? createLogIdentity().signingSeed, {
     logId: frame.logId, author: frame.author, session: frame.session, seq: frame.seq, issuedAtMs: frame.issuedAtMs,
     expiresAtMs: frame.expiresAtMs, topic: frame.topic, to: frame.to, body: { kind: 'clear', text: change(text) },
-  }, { byKeyId }).bytes
+  }).bytes
   if (signer !== undefined) return altered
   // The same signature over another body: splice the original's in
   const out = altered.slice()
@@ -53,7 +54,7 @@ const rewriteBody = (text: string) => text.replace(/"seq":(\d+)/u, (_, n: string
  * whatever the relay does reaches the rendezvous only as a frame its named author signed.
  */
 function relay(actions: readonly Action[], mallory: Identity) {
-  list(mallory.publicKeyHex)
+  list(mallory)
   const inboxes = new Map<string, (frame: Frame) => void>()
   const seen: Frame[] = []
   let next = 0
@@ -74,7 +75,7 @@ function relay(actions: readonly Action[], mallory: Identity) {
         // Named as the sender, signed by a device the log does not let read; and Mallory as herself
         deliver({ ...frame, bytes: forge(frame.bytes, rewriteBody, mallory) })
         const own = verifyLogSignalFrame(frame.bytes, LOG_ID, resolveKey)
-        deliver({ ...frame, bytes: signLogSignalFrame(mallory.signingSeed, { ...own, author: mallory.publicKeyHex, body: { kind: 'clear', text: own.body.kind === 'clear' ? own.body.text.replaceAll(own.author, mallory.publicKeyHex) : '' } }).bytes })
+        deliver({ ...frame, bytes: signLogSignalFrame(mallory.signingSeed, { ...own, author: mallory.id, body: { kind: 'clear', text: own.body.kind === 'clear' ? own.body.text.replaceAll(own.author, mallory.id) : '' } }).bytes })
         deliver(frame); return
       }
       case 'replay': {
@@ -87,23 +88,23 @@ function relay(actions: readonly Action[], mallory: Identity) {
   }
   return {
     app(identity: Identity, readers: ReadonlySet<string>, lifetime: AbortSignal): LogApplicationSession {
-      for (const key of [identity.publicKeyHex, ...readers]) list(key)
+      list(identity)
       const host: LogSignalsHost = {
-        logId: LOG_ID, publicKeyHex: identity.publicKeyHex, signingSeed: identity.signingSeed, lifetime,
+        logId: LOG_ID, id: identity.id, publicKeyHex: identity.publicKeyHex, signingSeed: identity.signingSeed, lifetime,
         now: () => Date.now(),
         mayUseSignals: key => readers.has(key),
-        resolveKey,
+        resolveKey, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true,
         isReader: key => readers.has(key),
         seal: (_topic, text) => Promise.resolve({ kind: 'clear', text }),
         open: (_topic, body) => Promise.resolve(body.kind === 'clear' ? body.text : null),
-        // A listed recipient comes by key id, as the service relay resolves it
-        relay: (_topic, bytes, to) => { if (to !== null) send({ to: to.length === 64 ? resolveKey(to)! : to, bytes }); return Promise.resolve() },
+        relay: (_topic, bytes, to) => { if (to !== null) send({ to, bytes }); return Promise.resolve() },
         wakeRelay: () => undefined,
       }
       // A fresh engine per attempt (a reopened page): replays of earlier attempts pass its dedupe
       const engine = new LogSignals(host)
-      inboxes.set(identity.publicKeyHex, frame => { void engine.receiveRelayed({ f: frame.bytes }) })
+      inboxes.set(identity.id, frame => { void engine.receiveRelayed({ f: frame.bytes }) })
       return {
+        id: identity.id,
         publicKeyHex: identity.publicKeyHex,
         identity,
         logId: LOG_ID,
@@ -113,7 +114,7 @@ function relay(actions: readonly Action[], mallory: Identity) {
         signals: {
           // The link handshake binds each end's signal session (log-link.ts)
           session: engine.session,
-          send: (topic: string, payload: unknown, options: { to: string; signal?: AbortSignal }) => engine.send(topic, payload, options),
+          send: (topic: string, payload: unknown, options: { to: PrincipalId; signal?: AbortSignal }) => engine.send(topic, payload, options),
           subscribe: (options: { topics?: readonly string[]; signal?: AbortSignal }) => engine.subscribe(options),
         },
       } as unknown as LogApplicationSession
@@ -124,8 +125,8 @@ function relay(actions: readonly Action[], mallory: Identity) {
 /** One attempt: Alice sends `count` messages to Bob; returns what Bob's signalling yielded. */
 async function attempt(net: ReturnType<typeof relay>, alice: Identity, bob: Identity, readers: ReadonlySet<string>, tag: string, count: number) {
   const lifetime = new AbortController()
-  const a = logPeerSignaling(net.app(alice, readers, lifetime.signal), bob.publicKeyHex, lifetime.signal)
-  const b = logPeerSignaling(net.app(bob, readers, lifetime.signal), alice.publicKeyHex, lifetime.signal)
+  const a = logPeerSignaling(net.app(alice, readers, lifetime.signal), bob.id, lifetime.signal)
+  const b = logPeerSignaling(net.app(bob, readers, lifetime.signal), alice.id, lifetime.signal)
   const received: string[] = []
   const reading = (async () => {
     for await (const message of b.messages) received.push((message as { sdp: string }).sdp)
@@ -161,7 +162,7 @@ const action = fc.constantFrom<Action>('deliver', 'drop', 'duplicate', 'delay', 
 
 describe('page-log WebRTC signalling over an untrusted relay', () => {
   const alice = createLogIdentity(), bob = createLogIdentity(), mallory = createLogIdentity()
-  const readers = new Set([alice.publicKeyHex, bob.publicKeyHex])
+  const readers = new Set([alice.id, bob.id])
 
   it('yields only this attempt\'s messages from the named member, in order, without repeats', async () => {
     await fc.assert(fc.asyncProperty(fc.array(action, { maxLength: 40 }), fc.integer({ min: 1, max: 4 }), async (actions, count) => {
@@ -182,8 +183,8 @@ describe('page-log WebRTC signalling over an untrusted relay', () => {
   it('a device the log does not let read gets no rendezvous', () => {
     const lifetime = new AbortController()
     const app = relay([], mallory).app(alice, readers, lifetime.signal)
-    expect(() => logPeerSignaling(app, mallory.publicKeyHex, lifetime.signal)).toThrow('LOG_RTC_NOT_A_MEMBER')
-    expect(() => logPeerSignaling(app, alice.publicKeyHex, lifetime.signal)).toThrow('LOG_RTC_SELF')
+    expect(() => logPeerSignaling(app, mallory.id, lifetime.signal)).toThrow('LOG_RTC_NOT_A_MEMBER')
+    expect(() => logPeerSignaling(app, alice.id, lifetime.signal)).toThrow('LOG_RTC_SELF')
     lifetime.abort()
   })
 })

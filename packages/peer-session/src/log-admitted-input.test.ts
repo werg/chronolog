@@ -61,7 +61,7 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     tabB.writeAsGuest({ accountId: 'acct:bob', attestation: page.host.issueJoinAttestation(page.genesis.logId, { deviceHex: bob.publicKeyHex, accountId: 'acct:bob', issuedAtMs: Date.now() }) })
     expect(tabB.isWriter()).toBe(false)
     const fork = await write(tabB, 'fork', { pid: 'pi', childPid: 'bob-fork' })
-    await page.ada.admitMember({ principalHex: bob.publicKeyHex, role: 'writer' })
+    await page.ada.admitMember({ principalHex: bob.id, role: 'writer' })
     await page.ada.sync()
     return { ...page, bob, bobStore, tabB, fork }
   }
@@ -107,6 +107,8 @@ describe('input to a guest-made fork survives admission and reopen', () => {
     const { tabB, ada, fork, host, genesis } = page
     await tabB.sync(); await ada.sync(); await tabB.sync()
     expect(await final(fork)).toMatchObject({ outcome: 'accepted' })
+    // What an admitted device writes by itself (its secret) is out, so nothing else sends the input along
+    await tabB.caughtUp()
     const beta = await write(tabB, 'deliver', { pid: 'bob-fork', kind: 'stdin', data: BETA })
     const opId = (await beta.inspect()).opId
     const atHost = async () => (await host.pullAfter(genesis.logId, 'os', '', { anchorsAfter: '' })).entries.some(entry => entry.factId === opId)

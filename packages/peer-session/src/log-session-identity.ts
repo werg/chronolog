@@ -1,4 +1,4 @@
-import { bytesToHex, concatBytes, equalBytes, perfTimeAsync, sha256Sync, utf8 } from '@chronolog/canonical'
+import { bytesToHex, concatBytes, equalBytes, perfTimeAsync, principalIdHexSync, principalOf, sha256Sync, utf8, type KeyHex, type PrincipalId } from '@chronolog/canonical'
 import {
   decryptEpochPayload,
   encryptEpochPayload,
@@ -29,7 +29,9 @@ import {
  */
 export interface LogPrincipalIdentity {
   readonly publicKey: Uint8Array
-  readonly publicKeyHex: string
+  readonly publicKeyHex: KeyHex
+  /** The id of the signing key: how the log, and everybody on it, names this principal. */
+  readonly id: PrincipalId
   readonly signingSeed: Uint8Array
   readonly wrapPublicKey: Uint8Array
   readonly wrapSecretKey: Uint8Array
@@ -52,7 +54,8 @@ export function createLogIdentity(options?: {
   const kem = generateMlKemKeyPair(options?.wrapSeed)
   return {
     publicKey,
-    publicKeyHex: bytesToHex(publicKey),
+    publicKeyHex: bytesToHex(publicKey) as KeyHex,
+    id: principalIdHexSync(publicKey),
     signingSeed,
     wrapPublicKey: kem.publicKey,
     wrapSecretKey: kem.secretKey,
@@ -93,7 +96,8 @@ export interface GroupLockbox {
   readonly suite: typeof KEY_BOX_SUITE_MLKEM
   readonly group: string
   readonly epoch: number
-  readonly recipientHex: string
+  /** The id of the recipient's key. */
+  readonly recipientHex: PrincipalId
   readonly keyCommitment: string
   readonly encapsulatedKey: Uint8Array
   readonly ciphertext: Uint8Array
@@ -104,12 +108,13 @@ export async function sealGroupLockbox(params: {
   readonly group: string
   readonly epoch: number
   readonly epochKey: Uint8Array
-  readonly recipientPublicKeyHex: string
+  /** The recipient's key, or its id. */
+  readonly recipientHex: string
   readonly recipientWrapPublicKey: Uint8Array
   /** The recipient's hidden-sender pseudonym seed for this epoch (`createPseudonym().seed`). */
   readonly pseudonymSeed?: Uint8Array
 }): Promise<GroupLockbox> {
-  const commitment = epochKeyCommitment(params.epochKey)
+  const commitment = epochKeyCommitment(params.epochKey), recipientHex = principalOf(params.recipientHex)
   if (params.pseudonymSeed !== undefined && params.pseudonymSeed.length !== 32) throw new Error('PSEUDONYM_SEED_INVALID')
   const info = utf8(`chronolog/lockbox/v4:${KEY_BOX_SUITE_MLKEM}:${params.logId}:${params.group}:${params.epoch}`)
   const aad = encodeKernelCbor({
@@ -117,7 +122,7 @@ export async function sealGroupLockbox(params: {
     logId: params.logId,
     group: params.group,
     epoch: params.epoch,
-    recipientHex: params.recipientPublicKeyHex,
+    recipientHex,
     keyCommitment: commitment,
   })
   const plaintext =
@@ -127,7 +132,7 @@ export async function sealGroupLockbox(params: {
     suite: KEY_BOX_SUITE_MLKEM,
     group: params.group,
     epoch: params.epoch,
-    recipientHex: params.recipientPublicKeyHex,
+    recipientHex,
     keyCommitment: commitment,
     encapsulatedKey: sealed.encapsulatedKey,
     ciphertext: sealed.ciphertext,
@@ -140,7 +145,7 @@ export async function openGroupLockbox(params: {
   readonly lockbox: GroupLockbox
   readonly identity: LogPrincipalIdentity
 }): Promise<{ readonly epochKey: Uint8Array; readonly pseudonymSeed?: Uint8Array }> {
-  if (params.lockbox.recipientHex !== params.identity.publicKeyHex) {
+  if (params.lockbox.recipientHex !== params.identity.id) {
     throw new Error('LOCKBOX_RECIPIENT_MISMATCH')
   }
   // The suite is bound into the sealed box: a box relabelled to another suite opens under none

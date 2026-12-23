@@ -32,11 +32,11 @@ const SIZES = (process.env.CHRONOLOG_CENSUS_SIZES ?? '2').split(',').map(Number)
 const COLD_FACTS = Number(process.env.CHRONOLOG_CENSUS_FACTS ?? 40)
 const PROGRAM = 'export default { reduce(state, tx) { return { ok: true, state: [...(state ?? []), tx.payload] } }, query(state) { return state ?? [] } }'
 
-type Watchers = Set<{ logId: string; signerId: string; push: (signals: readonly RelayedSignal[]) => void }>
+type Watchers = Set<{ logId: string; signerHex: string; push: (signals: readonly RelayedSignal[]) => void }>
 function pushHub(service: LogService): Watchers {
   const watchers: Watchers = new Set()
   service.signalListener = (logId, signal) => {
-    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerId && (signal.to === null || signal.to === w.signerId)) w.push([signal])
+    for (const w of watchers) if (w.logId === logId && signal.from !== w.signerHex && (signal.to === null || signal.to === w.signerHex)) w.push([signal])
   }
   return watchers
 }
@@ -52,7 +52,7 @@ function host(service: LogService, watchers: Watchers, bytes: { relayed: number 
     onSignals(first)
     let cursor = first.cursor
     const w = {
-      logId: request.logId, signerId: first.signerId,
+      logId: request.logId, signerHex: first.signerHex,
       push: (signals: readonly RelayedSignal[]) => {
         cursor = Math.max(cursor, ...signals.map(x => x.seq))
         setTimeout(() => onSignals({ ring: first.ring, cursor, signals }), 0)
@@ -93,7 +93,7 @@ async function census(members: number) {
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(PROGRAM), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'feed', topic: 'feed', module, initialState: [] })).ok).toBe(true)
-  for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.publicKeyHex, role: 'writer' })
+  for (let i = 1; i < members; i++) await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: identities[i]!.id, role: 'writer' })
   const warm = await LogApplicationSession.open({ genesis, identity: identities[0]!, host: service, store: new MemoryBytesStore(), syncIntervalMs: 0 })
   await warm.close()
 
@@ -115,7 +115,7 @@ async function census(members: number) {
     if (peers) app.signals.join('cursor')
     return app
   }
-  const keys = identities.map(id => id.publicKeyHex)
+  const keys = identities.map(id => id.id)
   const wantedPairs = new Set<string>()
   // The memory network keys a pair by its member indices in string order
   keys.forEach((k, i) => { for (const n of wantedNeighbours(k, keys)) { const j = keys.indexOf(n); wantedPairs.add(String(i) < String(j) ? `${i}|${j}` : `${j}|${i}`) } })
@@ -177,7 +177,7 @@ async function census(members: number) {
   for (let waited = 0; await holds(COLD_FACTS) < members && waited < 600_000; waited += 1_000) await advance(1_000)
   await advance(61_000)
   const reader = createLogIdentity()
-  await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: reader.publicKeyHex, role: 'reader' })
+  await admitPrincipal(service, genesis.logId, { admitter: identities[0]!, principalHex: reader.id, role: 'reader' })
   await advance(5_000)
   const coldStore = new MemoryBytesStore()
   clearMLDSA65Memo()

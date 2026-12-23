@@ -208,7 +208,7 @@ it('replicates identical wasi_ext outputs, fuel and state roots on independent e
   const genesis = await createLog(host, { finality: notaryPolicy(host.identity.publicKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: alice, creatorAccountId: 'alice', domains: [
     { domain: 'd', isDefaultDomain: true, topics: ['tool'] },
   ] })
-  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.publicKeyHex, accountId: 'bob', role: 'writer' })
+  await admitPrincipal(host, genesis.logId, { admitter: alice, principalHex: bob.id, accountId: 'bob', role: 'writer' })
   const open = async (identity: typeof alice) => {
     const app = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(),
       syncIntervalMs: 0, derive: { policy: { mode: 'execute' }, attest: false } })

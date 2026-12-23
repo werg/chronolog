@@ -43,7 +43,7 @@ async function shared(role: 'admin' | 'owner' | null, policy: (serviceKey: strin
   }
   const write = async (app: LogApplicationSession) => { const { id } = await app.write('t', 'add', null); await app.caughtUp(); clock.t += 5; return id }
   const A = await open(a)
-  if (role !== null) await A.admitMember({ principalHex: b.publicKeyHex, role })
+  if (role !== null) await A.admitMember({ principalHex: b.id, role })
   const B = role === null ? A : await open(b)
   await settle(A, B)
   const statusOf = (app: LogApplicationSession, ...ids: readonly string[]) => ids.map(id => app.session.factStatus('app', id))
@@ -63,7 +63,7 @@ describe('a signer removed or demoted closes what it signed for', () => {
     await p.settle(A, B)
     expect(p.statusOf(A, before, after)).toEqual(['final', 'final'])
     expect(A.session.finality(AUTHORITY_DOMAIN).finalThroughMs).toBeGreaterThan(left)
-    expect(A.session.finality(AUTHORITY_DOMAIN).signers).toEqual([p.a.publicKeyHex])
+    expect(A.session.finality(AUTHORITY_DOMAIN).signers).toEqual([p.a.id])
     const signed = await p.statements(p.b.publicKeyHex)
     for (let i = 0; i < 3; i++) { await p.write(A); await p.settle(A, B) }
     expect(await p.statements(p.b.publicKeyHex)).toBe(signed)
@@ -104,8 +104,8 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     }
     await p.settle(A)
     expect(p.statusOf(A, together, before, after)).toEqual(['final', 'final', 'final'])
-    expect(roleOf(A, p.b.publicKeyHex)).toBeNull()
-    expect(A.session.finality(AUTHORITY_DOMAIN).signers).toEqual([p.a.publicKeyHex, p.service.publicKeyHex].sort())
+    expect(roleOf(A, p.b.id)).toBeNull()
+    expect(A.session.finality(AUTHORITY_DOMAIN).signers).toEqual([p.a.id, p.service.id].sort())
     void B
   }, 60_000)
 
@@ -120,18 +120,18 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     const p = await shared('admin', withService), { B } = p, c = createLogIdentity()
     const one = await p.write(B)
     await p.settle(B)
-    await B.admitMember({ principalHex: c.publicKeyHex, role: 'writer' })
+    await B.admitMember({ principalHex: c.id, role: 'writer' })
     await p.settle(B)
     await B.removeDevice(c.publicKeyHex)
     const two = await p.write(B)
     await p.settle(B)
     expect(p.statusOf(B, one, two)).toEqual(['final', 'final'])
-    expect(roleOf(B, c.publicKeyHex)).toBeNull()
+    expect(roleOf(B, c.id)).toBeNull()
   }, 60_000)
 
   it('two remove each other at once, the creator gone: one removal counts, the same on both devices', async () => {
     const p = await shared('owner', withService), { A, B } = p, c = createLogIdentity()
-    await A.admitMember({ principalHex: c.publicKeyHex, role: 'owner' })
+    await A.admitMember({ principalHex: c.id, role: 'owner' })
     await p.settle(A, B)
     const C = await p.open(c)
     await p.settle(A, B, C)
@@ -139,10 +139,10 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     p.clock.t += 5
     await p.settle(B, C)
     await p.settle(B, C)
-    const left = [B, C].map(app => [p.b, c].filter(x => roleOf(app, x.publicKeyHex) !== null).length)
+    const left = [B, C].map(app => [p.b, c].filter(x => roleOf(app, x.id) !== null).length)
     expect(left).toEqual([1, 1])
-    const stays = roleOf(B, p.b.publicKeyHex) !== null ? B : C
-    expect(roleOf(B, stays.publicKeyHex)).toBe(roleOf(C, stays.publicKeyHex))
+    const stays = roleOf(B, p.b.id) !== null ? B : C
+    expect(roleOf(B, stays.id)).toBe(roleOf(C, stays.id))
     const after = await p.write(stays)
     await p.settle(stays)
     expect(p.statusOf(stays, after)).toEqual(['final'])
@@ -150,7 +150,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
 
   it('a sole owner whose service is gone for good goes on alone, and the service alone decides nothing', async () => {
     const p = await shared(null, withService), { A } = p, w = createLogIdentity()
-    await A.admitMember({ principalHex: w.publicKeyHex, role: 'writer' })
+    await A.admitMember({ principalHex: w.id, role: 'writer' })
     const W = await p.open(w)
     await p.settle(A, W)
     // The owner is away: the service lists the write, and closes its window
@@ -174,7 +174,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     const both = await p.write(A)
     await p.settle(A, B)
     expect(p.statusOf(A, both)).toEqual(['final'])
-    expect(A.session.finality('app').signers).toContain(next.publicKeyHex)
+    expect(A.session.finality('app').signers).toContain(next.id)
     // One goes, and the new key signs with the other
     const alone = await p.write(A)
     for (let i = 0; i < 3; i++) {
@@ -201,14 +201,14 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     p.clock.t += 2 * SLACK
     for (const domain of [AUTHORITY_DOMAIN, 'app']) await p.host.putAnchors(p.genesis.logId, [await signs(p, p.b, domain, p.clock.t), await signs(p, p.service, domain, p.clock.t)])
     await A.caughtUp()
-    expect(roleOf(A, p.b.publicKeyHex)).toBe('admin')
+    expect(roleOf(A, p.b.id)).toBe('admin')
     expect(p.statusOf(A, settled)).toEqual(['final'])
     expect(A.session.finality('app').finalThroughMs).toBeGreaterThanOrEqual(cut)
     p.signing.service = true
     await A.removeDevice(p.b.publicKeyHex)
     const after = await p.write(A)
     await p.settle(A)
-    expect(roleOf(A, p.b.publicKeyHex)).toBeNull()
+    expect(roleOf(A, p.b.id)).toBeNull()
     expect(p.statusOf(A, settled, after)).toEqual(['final', 'final'])
   }, 60_000)
 
@@ -239,7 +239,7 @@ describe('owners and administrators sign, and a service breaks their ties (`shar
     await A.session.ingestAnchors([left])
     await B.session.ingestAnchors([taken])
     expect(told).toBe(2)
-    expect([A, B].map(app => app.session.finality('app').equivocations.map(e => e.signer))).toEqual([[p.service.publicKeyHex], [p.service.publicKeyHex]])
+    expect([A, B].map(app => app.session.finality('app').equivocations.map(e => e.signer))).toEqual([[p.service.id], [p.service.id]])
     p.clock.t += SLACK + 50
     for (const app of [A, B]) { await app.caughtUp(); await app.session.publishAnchors(); await app.caughtUp() }
     expect([p.statusOf(A, id), p.statusOf(B, id)]).toEqual(seen)

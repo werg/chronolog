@@ -1,8 +1,8 @@
 {
   "format": 2,
-  "builtinId": "sqlite-cas@1#sha256-3194a5d9adf2129344a250066c47924e67bd96d0f0a4499c81dbbcbefd9079b2",
-  "wasmSha256": "3194a5d9adf2129344a250066c47924e67bd96d0f0a4499c81dbbcbefd9079b2",
-  "wasmBytes": 1326438,
+  "builtinId": "sqlite-cas@1#sha256-e0ef8e77c18dac39329ea9fc5f80ae37f2a25a4106515ee66cf739398db34b60",
+  "wasmSha256": "e0ef8e77c18dac39329ea9fc5f80ae37f2a25a4106515ee66cf739398db34b60",
+  "wasmBytes": 1326686,
   "mjsSha256": "16c41417d54a920ca883e1921e5b9b9cffe5f3faa6ba4023f892e1788477d148",
   "imports": [
     "env.js_chronolog_topic_json",
@@ -30,7 +30,7 @@
   "sources": [
     {
       "path": "c/chronolog_sqlite_cas.c",
-      "sha256": "1b50458d7e4447854c2a2c7077b04f2ea7695a43b6b705845f69c8b084b63ce1"
+      "sha256": "712d43454da2e4195eb8579aa32cf8b58b5652a520aebd794d4b15bacf69405b"
     },
     {
       "path": "vendor/sqlite-vec.c",
@@ -65,5 +65,5 @@
       "archiveSha256": "3acd67cb4aff080c7050926fd3cf8227905fe5b7ee3829d8ee5024ab1283cf61"
     }
   },
-  "sourceSha256": "7035de2ff7884da6a40e18d9a8fd5fc685b6bdaa7567fd2954c1b420142f5816"
+  "sourceSha256": "c6c36393df81e8f0de5347111992556e6970dc539ebbb3cd9ccaea4c91c87a7d"
 }

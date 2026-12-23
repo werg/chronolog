@@ -1,9 +1,9 @@
 import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { blake3 } from '@noble/hashes/blake3.js'
-import { bytesToHex as hex, hexToBytes, NO_STEP, sameStep, utf8 } from '@chronolog/canonical'
+import { authorId, bytesToHex as hex, hexToBytes, utf8, NO_STEP, sameStep } from '@chronolog/canonical'
 import { decryptEpochPayload, mldsa65PublicKeyFromSeedSync, verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
+import { byStep, closingDigest, closingHolds, decodeEntry, decodeKernelCbor, decodeRun, decodeSentEntry, effectId, encodeEntry, encodeKernelCbor, encodeRun, encodeSentEntry, entryCopy, entryId, entryRoot, entrySalt, headBytes, HISTORY_START, historyAfter, onceMark, onceRefusal, programEntryId, readContents, readRequest, requestId, readVote, shownPartRoot, sealHolds, showPart, stoodFor, voteParts, type EntryHead, type EntryPart, type RootAt, type VoteRoot } from '@chronolog/kernel'
 import { describe, expect, it } from 'vitest'
 
 /**

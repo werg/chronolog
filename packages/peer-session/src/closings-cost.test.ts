@@ -107,21 +107,21 @@ it('on a service that signs: an entry has the same rows read and statements hash
 }, 240_000)
 
 it('other signers are another policy, and a policy in use cannot be changed in place', async () => {
-  const [a, b] = [createLogIdentity(), createLogIdentity()].map(i => i.publicKeyHex) as [string, string]
+  const signers = [createLogIdentity(), createLogIdentity()], [a, b] = signers.map(i => i.publicKeyHex as string) as [string, string]
   const mine: SettlementPolicy = { signers: { keys: [a] }, quorum: 'any', slackMs: 10 }
   const { genesis } = buildLogGenesis({ creator: createLogIdentity(), createdAtMs: START, finality: mine, domains: [DOMAIN] })
   const binding = genesis.domains[0]!.finality
   const first = settlementOf(binding)!
-  expect(first.keys).toEqual([a])
+  expect(first.keys).toEqual([signers[0]!.id])
   expect(settlementOf(binding)).toBe(first)
   // What the caller does with its own object changes nothing here
   ;(mine.signers.keys as string[])[0] = b
-  expect(settlementOf(binding)!.keys).toEqual([a])
+  expect(settlementOf(binding)!.keys).toEqual([signers[0]!.id])
   const used = binding.policy as unknown as { signers: { keys: string[] }; slackMs: number }
   expect(() => { used.signers.keys[0] = b }).toThrow(TypeError)
   expect(() => { used.signers.keys = [b] }).toThrow(TypeError)
   expect(() => { used.slackMs = 0 }).toThrow(TypeError)
-  expect(settlementOf({ policy: { signers: { keys: [b] }, quorum: 'any' } })!.keys).toEqual([b])
+  expect(settlementOf({ policy: { signers: { keys: [b] }, quorum: 'any' } })!.keys).toEqual([signers[1]!.id])
 })
 
 it('new signers count from their rotation on, and the old ones no more, though the old policy was remembered', async () => {

@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
-import { bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { authorId, bytesToHex, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { authorId, copyBySealing, entryId, entryRoot, showPart, sealEntries, voteParts, type EntryPart, type VoteRoot } from '@chronolog/kernel'
+import { copyBySealing, entryId, entryRoot, showPart, sealEntries, voteParts, type EntryPart, type VoteRoot } from '@chronolog/kernel'
 import { askSigners, firstSigners, saySigners, signerList, USUAL_LIST, USUAL_WAIT_MS, type SignerChange, type SignerList, type SignersState, type SignersWord } from '@chronolog/authority/signers'
 import { NO_END } from '@chronolog/authority/seats'
 import { beforeAll, describe, expect, it } from 'vitest'
@@ -29,7 +29,7 @@ const hash = (step: StepName): Uint8Array => Uint8Array.from(step.hash.match(/..
 const usual = (...on: readonly (readonly [Person, number])[]): SignerList => signerList('rules', USUAL_LIST, Object.fromEntries(on.map(([p, weight]) => [p.id, { weight, until: NO_END, since: 0 }]))) as SignerList
 function logSigners(lists: readonly (readonly [string, SignerList])[], log = LOG): LogSigners {
   const into = new Map<string, SignerList>()
-  const signers = firstSigners({ devices: { [phone.id]: 0, [laptop.id]: 0 }, proofs: { [passkey.id]: 'passkey', [code.id]: 'code' }, helpers: null, by: service.id, waitMs: USUAL_WAIT_MS }, lists, { lists: into })
+  const signers = firstSigners({ devices: { [phone.id]: 0, [laptop.id]: 0 }, proofs: { [passkey.id]: 'passkey', [code.id]: 'code' }, helpers: null, by: service.id, waitMs: USUAL_WAIT_MS, need: null }, lists, { lists: into })
   return { log: bytesToHex(log), signers, lists: into }
 }
 interface StepSaid { readonly asks?: Person; readonly says?: readonly Person[]; readonly kinds?: ShownStep['kinds']; readonly word?: SignersWord; readonly about?: Uint8Array; readonly log?: Uint8Array; readonly domain?: string }

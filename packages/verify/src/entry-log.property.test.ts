@@ -1,8 +1,8 @@
 import fc from 'fast-check'
 import { describe, expect, it } from 'vitest'
-import { bytesToHex, hexToBytes } from '@chronolog/canonical'
+import { authorId, bytesToHex, hexToBytes } from '@chronolog/canonical'
 import { mldsa65PublicKeyFromSeedSync } from '@chronolog/crypto'
-import { authorId, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryPart } from '@chronolog/kernel'
+import { encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, sealEntries, type EntryPart } from '@chronolog/kernel'
 import { DEFAULT_DOMAIN_PRIVACY } from '../../peer-session/src/domain-records.js'
 import { EntryLogs, sealFor, votesDomain, votesRecord, type KeptEntry } from '../../peer-session/src/entry-log.js'
 import type { DomainRecord } from '../../peer-session/src/log-session-types.js'
@@ -26,6 +26,7 @@ function device() {
     const logs = new EntryLogs({
       logId: LOG, record: () => record,
       keyOf: (_, by) => authors.find((a, i) => known.has(i) && bytesToHex(authorId('ml-dsa-65', a.key)) === bytesToHex(by))?.key ?? null,
+      askKeys: () => Promise.resolve(),
       seedOf: () => null, groupKey: () => Promise.resolve(state.key ? KEY : null), newestKey: () => null, isFuture: (_, at) => at > state.now,
       keep: row => { store.set(row.factId, row) }, drop: row => { store.delete(row.factId) }, stored: () => Promise.resolve(), taken: () => undefined,
     })

@@ -6,8 +6,8 @@
  * What a vote says is the callers' business. Those that ask while one is being written share the next,
  * and its signature.
  */
-import { bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
-import { authorId, encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySealing, type Vote } from '@chronolog/kernel'
+import { authorId, bytesToHex, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
+import { encodeEntry, encodeSentEntry, entryContents, entryCopy, entryId, entryRoot, MAX_ENTRY_PARTS, readVote, sealEntries, voteParts, type EntryHead, type EntryPart, type EntrySealing, type Vote } from '@chronolog/kernel'
 import type { LastSigned, ProtocolStepJournal } from '@chronolog/materializer/protocol-step-journal'
 import type { CommitteeClock } from './agreement.js'
 import { votesDomain } from './entry-log.js'

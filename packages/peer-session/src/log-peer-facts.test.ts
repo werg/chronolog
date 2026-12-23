@@ -1,3 +1,4 @@
+import type { PrincipalId } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import type { LogApplicationSession } from './log-application.js'
 import { decodePeerFactMessage, encodePeerFactMessage, memoryFrameLanePair, PEER_BODY_MAX_BYTES, PeerFactLink } from './log-peer-facts.js'
@@ -94,21 +95,21 @@ describe('the fact protocol on a link', () => {
     const signed = a.session.anchorStatements('feed').filter(s => s.signer === a.publicKeyHex)
     expect(signed.length).toBeGreaterThan(0)
     expect(b.session.anchorStatements('feed').filter(s => s.signer === a.publicKeyHex).length).toBe(signed.length)
-    const sentTo = async (peerKey: string) => {
+    const sentTo = async (peer: PrincipalId) => {
       const [mine] = memoryFrameLanePair()
       const stop = new AbortController()
       const sent: ReturnType<typeof decodePeerFactMessage>[] = []
       const tap = { send: (frame: Uint8Array) => { sent.push(decodePeerFactMessage(frame)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
-      const link = new PeerFactLink({ session: b.session, lane: tap, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peerKey })
+      const link = new PeerFactLink({ session: b.session, lane: tap, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peer })
       link.start()
       link.pushAnchors('feed')
       await link.settled()
       stop.abort()
       return sent.filter(m => m.t === 'anchors').length
     }
-    expect(await sentTo(a.publicKeyHex)).toBe(0)
+    expect(await sentTo(a.id)).toBe(0)
     // Another peer gets them
-    expect(await sentTo(createLogIdentity().publicKeyHex)).toBeGreaterThan(0)
+    expect(await sentTo(createLogIdentity().id)).toBeGreaterThan(0)
   }, 120_000)
 
   it('looks at each anchor statement once a link, however many came before', async () => {
@@ -122,7 +123,7 @@ describe('the fact protocol on a link', () => {
     const linkTo = () => {
       const [mine] = memoryFrameLanePair(), sent: string[] = []
       const lane = { send: (frame: Uint8Array) => { const m = decodePeerFactMessage(frame); if (m.t === 'anchors') sent.push(...m.statements.map(s => `${s.signer}:${s.seq}`)); return mine.send(frame) }, frames: (s?: AbortSignal) => mine.frames(s) }
-      const link = new PeerFactLink({ session, lane, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peerKey: createLogIdentity().publicKeyHex })
+      const link = new PeerFactLink({ session, lane, peerMayRead: () => true, selfReads: () => true, initiator: false, signal: stop.signal, peer: createLogIdentity().id })
       link.start()
       return { link, sent }
     }
@@ -274,7 +275,7 @@ it('aborting or overlapping fetchNodes does not violate the link when honest rep
   const violations: string[] = []
   const link = new PeerFactLink({
     session: b.session, lane: mine, peerMayRead: () => true, selfReads: () => true,
-    initiator: false, signal: stop.signal, peerKey: a.identity.publicKeyHex,
+    initiator: false, signal: stop.signal, peer: a.identity.id,
     onViolation: err => { violations.push(err.message) },
   })
   const { encodeCasNode, hashCasNode } = await import('@chronolog/records')

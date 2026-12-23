@@ -1,4 +1,4 @@
-import { perfCounters } from '@chronolog/canonical'
+import { perfCounters, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 import { AnchorBook, AnchorChains, anchorCoverAt, anchorHeader, anchorHeadsAt, anchorStatementHash, settledTailAt, validAnchorHeads, validSettledTail, committeePolicy, decideDomain as decideBook, equivocatorsOf, MAX_ANCHOR_COVERS, MAX_SETTLEMENT_WEIGHT, proveAnchorCover, quorumOf, refuseQuorumOf, resolveSettlement, settlementPolicyProblem, signAnchorStatement, staticSignerSegments, verifyAnchorHeader, verifyAnchorStatement, type AnchorCover, type AnchorStatement, type HeldFact } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
@@ -24,7 +24,7 @@ function chain(signer: typeof alice) {
 
 const policy = (quorum: 'majority' | 'all' | 'any' | number, slackMs = 100) => resolveSettlement({ signers: { roles: ['admin'] }, quorum, slackMs })!
 const fact = (n: number, t: number): HeldFact => ({ id: id(n), aliases: [id(n)], t })
-const one = (signers: readonly string[]) => [{ from: Number.NEGATIVE_INFINITY, signers }]
+const one = (signers: readonly PrincipalId[]) => [{ from: Number.NEGATIVE_INFINITY, signers }]
 
 /**
  * `decideDomain` over a book, checked against the same call over the finality verifier's state fed
@@ -68,17 +68,17 @@ describe('anchor statements', () => {
     const [s0, s1, s2] = [a.next(10, [[id(1), 1]]), a.next(20), a.next(30, [[id(2), 25]])]
     expect(book.add(s2)).toBe('waiting')
     expect(book.add(s0)).toBe('added')
-    expect(book.latestAtMs(alice.publicKeyHex)).toBe(10)
+    expect(book.latestAtMs(alice.id)).toBe(10)
     expect(book.add(s1)).toBe('added')
-    expect(book.latestAtMs(alice.publicKeyHex)).toBe(30)
+    expect(book.latestAtMs(alice.id)).toBe(30)
     expect(book.add(s1)).toBe('known')
     // Another statement at seq 1
     const other = signAnchorStatement(alice, { logId, domain, seq: 1, prev: anchorStatementHash(s0), atMs: 21, covers: [[id(3), 15]] })
     expect(book.add(other)).toBe('equivocation')
     expect(book.equivocations).toHaveLength(1)
     // Only seq 0 counts now
-    expect(book.latestAtMs(alice.publicKeyHex)).toBe(10)
-    expect(book.listedBy(alice.publicKeyHex, [id(2)])).toBe(false)
+    expect(book.latestAtMs(alice.id)).toBe(10)
+    expect(book.listedBy(alice.id, [id(2)])).toBe(false)
     expect(book.add({ ...s0, logId: 'b'.repeat(64) })).toBe('invalid')
     // Well formed but signed by someone else: not taken
     const bobs = signAnchorStatement(bob, { logId, domain, seq: 0, prev: null, atMs: 10, covers: [] })
@@ -104,14 +104,14 @@ describe('anchor statements', () => {
     expect(read()).toEqual([other, hashes[3]])
     expect([...book.held().keys()].sort()).toEqual(book.statements().map(anchorStatementHash).sort())
     // From a later checkpoint only what is past its head is held, whoever asks
-    expect(book.restartAt({ signer: alice.publicKeyHex, seq: 2, atMs: s[2]!.atMs, hash: hashes[2]!, carried: [] })).toBe(true)
+    expect(book.restartAt({ signer: alice.id, seq: 2, atMs: s[2]!.atMs, hash: hashes[2]!, carried: [] })).toBe(true)
     expect([...book.held().keys()].sort()).toEqual([other, hashes[2]!, hashes[3]!].sort())
     expect([...book.heldSince(0).hashes].sort()).toEqual([...book.held().keys()].sort())
     // However often a later checkpoint takes the place of one, nothing is kept of statements no longer held
     const more = Array.from({ length: 40 }, () => a.next(100)), before = book.heldSince(0).at
     for (const m of more) {
       book.add(m)
-      expect(book.restartAt({ signer: alice.publicKeyHex, seq: m.seq, atMs: m.atMs, hash: anchorStatementHash(m), carried: [] })).toBe(true)
+      expect(book.restartAt({ signer: alice.id, seq: m.seq, atMs: m.atMs, hash: anchorStatementHash(m), carried: [] })).toBe(true)
       expect([...book.heldSince(0).hashes].sort()).toEqual([other, anchorStatementHash(m)].sort())
     }
     // One that went on from before hears of what is held now
@@ -142,27 +142,27 @@ describe('anchor statements', () => {
     // A forged statement of a signer the book does not know leaves no trace of that signer
     const bobs = signAnchorStatement(bob, { logId, domain, seq: 0, prev: null, atMs: 10, covers: [] })
     expect(book.add({ ...bobs, atMs: 11 })).toBe('invalid')
-    expect(book.signers()).toEqual([alice.publicKeyHex])
+    expect(book.signers()).toEqual([alice.id])
     expect(book.add(s1)).toBe('added')
-    expect(book.latestAtMs(alice.publicKeyHex)).toBe(40)
+    expect(book.latestAtMs(alice.id)).toBe(40)
   })
 
   it('a vote is acceptance when listed by the first statement past the window, a veto otherwise', () => {
     const book = new AnchorBook(logId, domain)
     const a = chain(alice)
     for (const s of [a.next(50, [[id(1), 40]]), a.next(150), a.next(260, [[id(2), 100]])]) book.add(s)
-    expect(book.vote(alice.publicKeyHex, [id(1)], 40, 100)).toBe('accept')
+    expect(book.vote(alice.id, [id(1)], 40, 100)).toBe('accept')
     // Listed at seq 2, but the window of t=100 closed at seq 2 (260 >= 200): listed at the deadline counts
-    expect(book.vote(alice.publicKeyHex, [id(2)], 100, 100)).toBe('accept')
+    expect(book.vote(alice.id, [id(2)], 100, 100)).toBe('accept')
     // A fact dated 30 was not listed by seq 1 (150 >= 130)
-    expect(book.vote(alice.publicKeyHex, [id(3)], 30, 100)).toBe('veto')
+    expect(book.vote(alice.id, [id(3)], 30, 100)).toBe('veto')
     // Listed with another time: the listing does not count
-    expect(book.vote(alice.publicKeyHex, [id(1)], 41, 100)).toBe('veto')
+    expect(book.vote(alice.id, [id(1)], 41, 100)).toBe('veto')
     // No deadline yet for t=200 and not listed
-    expect(book.vote(alice.publicKeyHex, [id(4)], 200, 100)).toBe(null)
+    expect(book.vote(alice.id, [id(4)], 200, 100)).toBe(null)
     // Listed after its deadline: still a veto
     book.add(a.next(300, [[id(3), 30]]))
-    expect(book.vote(alice.publicKeyHex, [id(3)], 30, 100)).toBe('veto')
+    expect(book.vote(alice.id, [id(3)], 30, 100)).toBe('veto')
   })
 })
 
@@ -194,14 +194,14 @@ describe('decisions and the final cut', () => {
     for (const s of [a.next(50, [[id(1), 10]]), a.next(200), a.next(310, [[id(3), 300]])]) book.add(s)
     for (const s of [b.next(60, [[id(1), 10]]), b.next(210)]) book.add(s)
     for (const s of [c.next(70, [[id(2), 20]]), c.next(220)]) book.add(s)
-    const signers = [alice.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex]
+    const signers = [alice.id, bob.id, carol.id]
     const result = decideDomain({ book, policy: policy('majority'), facts: [fact(1, 10), fact(2, 20), fact(3, 300)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY })
     expect(result.decisions.get(id(1))).toBe('accepted')
     expect(result.decisions.get(id(2))).toBe('refused')
     expect(result.decisions.get(id(3))).toBe('undecided')
     // Two of three (alice 310, carol 220) closed windows through 220 - 100; fact 3 is later
     expect(result.finalThroughMs).toBe(120)
-    expect([...result.waitingOn].sort()).toEqual([bob.publicKeyHex, carol.publicKeyHex].sort())
+    expect([...result.waitingOn].sort()).toEqual([bob.id, carol.id].sort())
 
     // One accept and one veto of three, the third silent: undecided, and the cut stops before it
     const split = new AnchorBook(logId, domain)
@@ -217,18 +217,18 @@ describe('decisions and the final cut', () => {
     const book = new AnchorBook(logId, domain)
     const a = chain(alice)
     for (const s of [a.next(50, [[id(1), 10], [id(9), 30]]), a.next(500)]) book.add(s)
-    const base = { book, policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY }
+    const base = { book, policy: policy(1), segments: one([alice.id]), signersKnownThrough: Number.POSITIVE_INFINITY }
     expect(decideDomain({ ...base, facts: [fact(1, 10)] }).finalThroughMs).toBe(29)
     expect(decideDomain({ ...base, facts: [fact(1, 10), fact(9, 30)] }).finalThroughMs).toBe(400)
     const hidden = new AnchorBook(logId, domain)
     const h = chain(bob)
     for (const s of [h.next(50, [[id(7), null]]), h.next(500)]) hidden.add(s)
-    expect(decideDomain({ ...base, book: hidden, segments: one([bob.publicKeyHex]), facts: [] }).finalThroughMs).toBeNull()
+    expect(decideDomain({ ...base, book: hidden, segments: one([bob.id]), facts: [] }).finalThroughMs).toBeNull()
   })
 
   it('one equivocating signer of four, declared, cannot have two replicas decide a fact two ways: the other replica leaves it undecided', () => {
     const dave = createLogIdentity()
-    const signers = [alice.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex, dave.publicKeyHex]
+    const signers = [alice.id, bob.id, carol.id, dave.id]
     // Alice and bob list fact 1 in its window, carol passes the window without it; dave signs two
     // first statements: one listing it (shown to replica 1), one passing the window without it (replica 2)
     const honest = [chain(alice).next(50, [[id(1), 10]]), chain(bob).next(60, [[id(1), 10]]), chain(carol).next(200)]
@@ -253,9 +253,10 @@ describe('decisions and the final cut', () => {
     expect(p).toMatchObject({ signers: { keys: [{ key: k1, weight: 4 }, k2, k3, k4] }, equivocators: 2 })
     expect(settlementPolicyProblem(p)).toBeNull()
     const resolved = resolveSettlement(p)!
-    expect(resolved.keys).toEqual([k1, k2, k3, k4])
-    expect([...resolved.weights]).toEqual([[k1, 4], [k2, 1], [k3, 1], [k4, 1]])
-    expect(staticSignerSegments(resolved)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: [k1, k2, k3, k4].sort(), weights: [k1, k2, k3, k4].sort().map(k => (k === k1 ? 4 : 1)) }])
+    expect(resolved.keys).toEqual([k1!, k2!, k3!, k4!].map(principalOf))
+    const ids = resolved.keys
+    expect([...resolved.weights]).toEqual(ids.map((k, i) => [k, i === 0 ? 4 : 1]))
+    expect(staticSignerSegments(resolved)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: [...ids].sort(), weights: [...ids].sort().map(k => (k === ids[0] ? 4 : 1)) }])
     // The majority of W = 7 is 4: the heavy key alone
     expect(quorumOf('majority', 7)).toBe(4)
     const bad = (keys: readonly unknown[]) => settlementPolicyProblem({ signers: { keys: keys as never }, quorum: 1 })
@@ -267,7 +268,7 @@ describe('decisions and the final cut', () => {
     expect(bad([{ key: k1, weight: MAX_SETTLEMENT_WEIGHT - 1 }, k2])).toBeNull()
     expect(bad([{ key: k1, weight: MAX_SETTLEMENT_WEIGHT }, k2])).toEqual(expect.stringMatching(/at most/u))
     // Unweighted policies are unchanged: bare keys, each 1
-    expect(staticSignerSegments(resolveSettlement(committeePolicy([k2!, k1!], 1))!)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: [k1, k2].sort() }])
+    expect(staticSignerSegments(resolveSettlement(committeePolicy([k2!, k1!], 1))!)).toEqual([{ from: Number.NEGATIVE_INFINITY, signers: ids.slice(0, 2).sort() }])
   })
 
   it('weighted signers: a fact is accepted at weight q, not one below it, and refused by weight, not by members; an unknown or repeated signer adds nothing', () => {
@@ -308,7 +309,7 @@ describe('decisions and the final cut', () => {
   it('a late minority listing of a fact the others refused, which this replica never held, leaves the cut where it was', () => {
     const book = new AnchorBook(logId, domain)
     const [a, b, c] = [chain(alice), chain(bob), chain(carol)]
-    const signers = [alice.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex]
+    const signers = [alice.id, bob.id, carol.id]
     for (const st of [a.next(50, [[id(1), 10]]), a.next(500)]) book.add(st)
     for (const st of [b.next(60, [[id(1), 10]]), b.next(510)]) book.add(st)
     const base = { book, policy: policy('majority'), facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY }
@@ -328,7 +329,7 @@ describe('decisions and the final cut', () => {
 
   it('an entry listed with a hidden time holds the cut only past the times at which it is refused whatever its time', () => {
     const [a, b, c] = [chain(alice), chain(bob), chain(carol)]
-    const signers = [alice.publicKeyHex, bob.publicKeyHex, carol.publicKeyHex]
+    const signers = [alice.id, bob.id, carol.id]
     const book = new AnchorBook(logId, domain)
     for (const st of [a.next(50, [[id(1), 10]]), a.next(500), b.next(60, [[id(1), 10]]), b.next(510)]) book.add(st)
     const base = { book, policy: policy('majority'), facts: [fact(1, 10)], segments: one(signers), signersKnownThrough: Number.POSITIVE_INFINITY }
@@ -347,7 +348,7 @@ describe('decisions and the final cut', () => {
     const book = new AnchorBook(logId, domain)
     const a = chain(alice)
     for (const s of [a.next(50, [[id(1), 10]]), a.next(500, [[id(9), 450]]), a.next(600)]) book.add(s)
-    const base = { policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY }
+    const base = { policy: policy(1), segments: one([alice.id]), signersKnownThrough: Number.POSITIVE_INFINITY }
     expect(decideDomain({ ...base, book, facts: [fact(1, 10)] }).finalThroughMs).toBe(449)
     expect(decideDomain({ ...base, book, facts: [fact(1, 10), fact(9, 450)] }).finalThroughMs).toBe(500)
   })
@@ -357,7 +358,7 @@ describe('decisions and the final cut', () => {
     const a = chain(alice)
     // Alice lists both in their windows: by votes alone both would be accepted
     for (const s of [a.next(1_050, [[id(1), 999], [id(2), 1_000]]), a.next(1_500, [[id(9), 998]])]) book.add(s)
-    const base = { book, policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY, genesisMs: 1_000 }
+    const base = { book, policy: policy(1), segments: one([alice.id]), signersKnownThrough: Number.POSITIVE_INFINITY, genesisMs: 1_000 }
     const r = decideDomain({ ...base, facts: [fact(1, 999), fact(2, 1_000)] })
     expect([...r.decisions]).toEqual([[id(1), 'refused'], [id(2), 'accepted']])
     // Fact 9, listed (and accepted by its votes) but dated before the genesis and not held, holds nothing
@@ -373,7 +374,7 @@ describe('decisions and the final cut', () => {
     for (const s of [a.next(50, [[id(1), 10], [id(2), 150]]), a.next(400)]) book.add(s)
     for (const s of [b.next(160, [[id(2), 150]]), b.next(400)]) book.add(s)
     // Alice alone before 100, alice and bob from 100 (bob admitted at 99)
-    const segments = [{ from: Number.NEGATIVE_INFINITY, signers: [alice.publicKeyHex] }, { from: 100, signers: [alice.publicKeyHex, bob.publicKeyHex] }]
+    const segments = [{ from: Number.NEGATIVE_INFINITY, signers: [alice.id] }, { from: 100, signers: [alice.id, bob.id] }]
     const r = decideDomain({ book, policy: policy('all'), facts: [fact(1, 10), fact(2, 150)], segments, signersKnownThrough: Number.POSITIVE_INFINITY })
     expect(r.decisions.get(id(2))).toBe('accepted')
     expect(r.finalThroughMs).toBe(300)
@@ -386,7 +387,7 @@ describe('decisions and the final cut', () => {
     const book = new AnchorBook(logId, domain)
     const a = chain(alice)
     for (const s of [a.next(20, [[id(1), 10], [id(2), 15]])]) book.add(s)
-    const base = { book, policy: policy(1), segments: one([alice.publicKeyHex]), signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: true }
+    const base = { book, policy: policy(1), segments: one([alice.id]), signersKnownThrough: Number.POSITIVE_INFINITY, selfDetermined: true }
     // Nothing sealed yet: fact 1 needs every time before it final
     expect(decideDomain({ ...base, facts: [fact(1, 10), fact(2, 15)] }).decisions.get(id(1))).toBe('undecided')
     book.add(a.next(120))
@@ -401,9 +402,9 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
     const a = chain(alice)
     const s = [a.next(10, [[id(1), 5]]), a.next(20, [[id(2), 15]]), a.next(30), a.next(40, [[id(3), 35]])]
     const book = new AnchorBook(logId, domain)
-    expect(book.startAt({ signer: alice.publicKeyHex, seq: 2, atMs: s[2]!.atMs, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })).toBe(true)
+    expect(book.startAt({ signer: alice.id, seq: 2, atMs: s[2]!.atMs, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })).toBe(true)
     // Started once: a chain held goes on as it is
-    expect(book.startAt({ signer: alice.publicKeyHex, seq: 1, atMs: s[1]!.atMs, hash: anchorStatementHash(s[1]!), carried: [] })).toBe(false)
+    expect(book.startAt({ signer: alice.id, seq: 1, atMs: s[1]!.atMs, hash: anchorStatementHash(s[1]!), carried: [] })).toBe(false)
     // A forged head: another statement the signer signed at the head's position (what a service
     // could hand out to hide what came before), and one whose predecessor is not the named head
     const forged = signAnchorStatement(alice, { logId, domain, seq: 2, prev: anchorStatementHash(s[1]!), atMs: 30, covers: [[id(9), 29]] })
@@ -417,17 +418,17 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
     // The statement held past the gap was signed over the forged head: the signer forked there,
     // and nothing of its chain counts
     expect(book.equivocations.map(e => e.seq)).toEqual([2])
-    expect(book.tip(alice.publicKeyHex)).toBeUndefined()
+    expect(book.tip(alice.id)).toBeUndefined()
     // The carried listing counts as the head's; the verifier is fed positions from the chain's start
     expect(book.evidence()).toEqual([
-      { kind: 'statement', signer: alice.publicKeyHex, seq: 0, atMs: 30, covers: [[id(2), 15]] },
-      { kind: 'fork', signer: alice.publicKeyHex, seq: 0 },
+      { kind: 'statement', signer: alice.id, seq: 0, atMs: 30, covers: [[id(2), 15]] },
+      { kind: 'fork', signer: alice.id, seq: 0 },
     ])
     const clean = new AnchorBook(logId, domain)
-    clean.startAt({ signer: alice.publicKeyHex, seq: 2, atMs: s[2]!.atMs, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })
+    clean.startAt({ signer: alice.id, seq: 2, atMs: s[2]!.atMs, hash: anchorStatementHash(s[2]!), carried: [[id(2), 15]] })
     for (const x of [s[3]!, s[2]!]) clean.add(x)
-    expect(clean.tip(alice.publicKeyHex)?.seq).toBe(3)
-    expect(clean.vote(alice.publicKeyHex, [id(2)], 15, 100)).toBe('accept')
+    expect(clean.tip(alice.id)?.seq).toBe(3)
+    expect(clean.vote(alice.id, [id(2)], 15, 100)).toBe('accept')
     expect(clean.statements().map(x => x.seq)).toEqual([2, 3])
   })
 
@@ -441,7 +442,7 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
     for (const x of [...a.out, ...b.out]) book.add(x)
     const placed = new Map([[id(1), 5], [id(2), 55]])
     const heads = anchorHeadsAt(book, 50, i => placed.get(i))
-    expect(heads).toEqual([{ signer: alice.publicKeyHex, seq: 1, atMs: a.out[1]!.atMs, hash: anchorStatementHash(a.out[1]!), carried: [[id(2), 40], [id(7), null]] }])
+    expect(heads).toEqual([{ signer: alice.id, seq: 1, atMs: a.out[1]!.atMs, hash: anchorStatementHash(a.out[1]!), carried: [[id(2), 40], [id(7), null]] }])
     expect(validAnchorHeads(heads)).toBe(true)
     expect(validAnchorHeads([{ ...heads[0]!, carried: [...heads[0]!.carried].reverse() }])).toBe(false)
     expect(validAnchorHeads([heads[0], heads[0]])).toBe(false)
@@ -456,14 +457,14 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
     const rand = () => { seed = (seed + 0x6d2b79f5) | 0; let t = Math.imul(seed ^ (seed >>> 15), 1 | seed); t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t; return ((t ^ (t >>> 14)) >>> 0) / 4294967296 }
     const int = (n: number) => Math.floor(rand() * n)
     const signers = [alice, bob, carol]
-    const keys = signers.map(x => x.publicKeyHex)
+    const keys = signers.map(x => x.id)
     const slack = 10, floor = 50
     let compared = 0, carriedSeen = 0, cutsCompared = 0, tailCompared = 0
     for (let round = 0; round < 1000; round++) {
       const facts = Array.from({ length: 10 }, (_, i) => ({ n: 100 + i, t: 1 + int(100) }))
       // Some facts past the cut are listed but held by no replica here
       const unheld = new Set(facts.filter(f => f.t > floor && rand() < 0.1).map(f => f.n))
-      const chains = keys.map(signer => {
+      const chains = signers.map(({ publicKeyHex: signer }) => {
         const out: AnchorStatement[] = []
         let at = 1 + int(10)
         const count = 3 + int(7)
@@ -493,7 +494,7 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
       const delivered = chains.flat().sort(() => rand() - 0.5)
       for (const st of delivered) {
         const r = from.add(st, true)
-        const head = heads.find(h => h.signer === st.signer)
+        const head = heads.find(h => h.signer === principalOf(st.signer))
         if (head !== undefined && st.seq < head.seq) expect(r).toBe('known')
       }
       const held = facts.filter(f => !unheld.has(f.n)).map(f => fact(f.n, f.t))
@@ -515,7 +516,7 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
       // hidden time or one past the floor holds a replica that started there (only a signer listing
       // a fact twice, or one it could no longer list, does that): the cut is compared where none does
       const listsSettled = (covered: boolean) => chains.flat().some(st => {
-        const head = heads.find(h => h.signer === st.signer)
+        const head = heads.find(h => h.signer === principalOf(st.signer))
         return (head === undefined || st.seq >= head.seq) && st.covers.some(([i, t]) => { const p = placed.get(i); return p !== undefined && p <= floor && (t === null || t > floor) && tail.has(i) === covered })
       })
       if (!listsSettled(false) && whole.finalThroughMs !== null && whole.finalThroughMs >= floor) {
@@ -545,7 +546,7 @@ describe('chains started at a checkpoint\'s heads (docs/FINALITY.md "Statements 
       for (const at of [500, 650, 1000, 5000, 50000]) for (const c of cs) c.next(at, at === 650 ? [[id(2), null]] : [])
       const all = new AnchorBook(logId, domain)
       for (const c of cs) for (const s of c.out) all.add(s)
-      const whole0 = { policy: policy(quorum, slack), segments: one(ids.map(s => s.publicKeyHex)), signersKnownThrough: Number.POSITIVE_INFINITY }
+      const whole0 = { policy: policy(quorum, slack), segments: one(ids.map(s => s.id)), signersKnownThrough: Number.POSITIVE_INFINITY }
       const input = { ...whole0, floor }
       const g = [fact(2, 600)]
       const whole = decideDomain({ ...whole0, book: all, facts: [fact(1, 290), ...g] })

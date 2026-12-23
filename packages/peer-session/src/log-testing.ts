@@ -123,7 +123,7 @@ export async function createLogSessionTest(options: CreateLogSessionTestOptions)
         group: privateGroupId,
         epoch: 1,
         epochKey: epoch1Key,
-        recipientPublicKeyHex: id.publicKeyHex,
+        recipientHex: id.publicKeyHex,
         recipientWrapPublicKey: id.wrapPublicKey,
       })))
     : []

@@ -377,7 +377,7 @@ describe('LogApplicationSession.branch', () => {
   it('creates a shared branch backed by a child log that another participant joins and publishes back', async context => {
     const { host, owner, genesis, app: alice } = await setupCounter(context)
     const bobId = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     const bob = await LogApplicationSession.open({
       genesis,
       identity: bobId,
@@ -399,7 +399,7 @@ describe('LogApplicationSession.branch', () => {
     expect(shared.logId).toBe(shared.genesis!.logId)
 
     // Admit Bob to the shared branch's child log and join it
-    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     const bobBranch = await bob.joinBranch(shared.genesis!)
     context.onTestFinished(() => bobBranch.close())
 
@@ -456,7 +456,7 @@ describe('LogApplicationSession.branch', () => {
   it('starts a shared branch from what its creator shows now, a write inside the notary window included, and a participant joins from that base', async context => {
     const { host, owner, genesis, app: alice } = await setupCounter(context, { finality: 'host-notary' })
     const bobId = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     // Bob's page gets no pushed notices, so it holds only what it pulled
     const quiet = new Proxy(host, {
       get: (target, key) => {
@@ -480,7 +480,7 @@ describe('LogApplicationSession.branch', () => {
     expect(shared.genesis!.origin!.base).toMatchObject({ domain: 'app', tailCount: 1, tailThrough: { factId: recent.id } })
 
     // Bob lacks the base's write: joining fetches it, then forks from the same base
-    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, shared.logId!, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     const bobBranch = await bob.joinBranch(shared.genesis!)
     context.onTestFinished(() => bobBranch.close())
     expect(await bob.query('counter', null)).toBe(5)
@@ -505,8 +505,8 @@ describe('LogApplicationSession.branch', () => {
     context.onTestFinished(() => owned.close())
     expect(owned.genesis!.creatorAccountId).toBe('owner')
     const carol = createLogIdentity(), dave = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: carol.publicKeyHex, role: 'writer', accountId: 'acct:carol' })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: dave.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: carol.id, role: 'writer', accountId: 'acct:carol' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: dave.id, role: 'writer' })
     for (const [identity, account] of [[carol, 'acct:carol'], [dave, undefined]] as const) {
       const member = await LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
       context.onTestFinished(() => member.close())
@@ -788,14 +788,14 @@ describe('LogApplicationSession.branch', () => {
   it('shared branch publish promotes collaborator writes across peers', async context => {
     const { host, owner, genesis, app: alice } = await setupCounter(context)
     const bobId = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     const bob = await LogApplicationSession.open({ genesis, identity: bobId, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     context.onTestFinished(() => bob.close())
     await bob.sync()
 
     const aliceBranch = await alice.branch({ domain: 'app', shared: true })
     context.onTestFinished(() => aliceBranch.close())
-    await admitPrincipal(host, aliceBranch.logId!, { admitter: owner, principalHex: bobId.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, aliceBranch.logId!, { admitter: owner, principalHex: bobId.id, role: 'writer' })
     const bobBranch = await bob.joinBranch(aliceBranch.genesis!)
     context.onTestFinished(() => bobBranch.close())
 
@@ -839,7 +839,7 @@ describe('LogApplicationSession.branch', () => {
 
     // Non-writer reader (no writer grant on the parent log) opens a persisted private branch.
     const guestId = createLogIdentity()
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: guestId.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: guestId.id, role: 'reader' })
     const guestStore = new MemoryBytesStore()
     const guestApp = await LogApplicationSession.open({ genesis, identity: guestId, host, store: guestStore, syncIntervalMs: 0 })
     context.onTestFinished(() => guestApp.close())

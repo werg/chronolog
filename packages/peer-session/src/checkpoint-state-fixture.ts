@@ -1,7 +1,7 @@
 /** For tests: what a checkpoint says, read from the parts that came along with it, and one that says something else. */
 import { decodeCasNode, encodeCasNode, hashCasNode } from '@chronolog/records'
-import { hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
-import { authorId, type EntryPart, TopicPage, voteParts, type DomainRows } from '@chronolog/kernel'
+import { authorId, hexToBytes, NO_STEP, type StepName } from '@chronolog/canonical'
+import { type EntryPart, TopicPage, voteParts, type DomainRows } from '@chronolog/kernel'
 import { authorityRoot } from './authority-roots.js'
 import { AuthorityRegisters, signHostRequest, type AuthorityRegistersRecord } from './datalog-authority.js'
 import { DomainTree, type StateKey, type StateNode } from './domain-tree.js'
@@ -41,7 +41,7 @@ export async function saidBy(key: { readonly publicKey: Uint8Array; readonly sig
   const { domain, throughMs, before, cut, stateRoot } = base
   const parts: EntryPart[] = [['after', null], ...voteParts({ under, root: { through: cut.throughMs, authority: cut.authorityMs, root: hexToBytes(stateRoot) } })]
   const { entry } = await signVote(key, { log: hexToBytes(base.logId), domain: votesDomain(domain), by: authorId('ml-dsa-65', key.publicKey), at: atMs }, parts)
-  return { domain, throughMs, before, votes: [showRoot({ entry, sealing: null }, key.publicKey)] }
+  return { domain, throughMs, before, votes: [showRoot({ entry, sealing: null, key: key.publicKey })] }
 }
 
 /** `bundle` of the authority with other registers, and the root they come to. */

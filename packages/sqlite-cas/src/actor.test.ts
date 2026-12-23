@@ -2,12 +2,12 @@ import { createHash } from 'node:crypto'
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { utf8 } from '@chronolog/canonical'
-import { DEFAULT_RUNTIME_MANIFEST, MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import { DEFAULT_RUNTIME_MANIFEST } from '@chronolog/protocol'
 import { QuickJsSandbox } from '@chronolog/materializer'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { createSqliteCasDriver, SQLITE_CAS_BUILTIN_ID } from './driver.js'
 
-describe('SQLite ML-DSA-65 identity boundary', () => {
+describe('who wrote, in SQL', () => {
   it('pins the rebuilt WASM in both the driver and default runtime', () => {
     const bytes = readFileSync(new URL('../wasm/sqlite-cas.wasm', import.meta.url))
     const manifest = JSON.parse(readFileSync(new URL('../wasm/manifest.json', import.meta.url), 'utf8')) as { wasmSha256: string; builtinId: string; wasmBytes: number }
@@ -19,7 +19,7 @@ describe('SQLite ML-DSA-65 identity boundary', () => {
     expect(DEFAULT_RUNTIME_MANIFEST.builtins['chronolog:sqlite']).toBe(manifest.builtinId)
   })
 
-  it('keeps the entire actor in SQL scalars and transaction rows, including a different final byte', async () => {
+  it('keeps the whole id of the actor in SQL scalars and transaction rows, including a different final byte', async () => {
     const driver = await createSqliteCasDriver()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const module = await cas.put(utf8(`
@@ -30,7 +30,7 @@ describe('SQLite ML-DSA-65 identity boundary', () => {
       } };
     `), [], 'private')
     const sandbox = new QuickJsSandbox({ sqliteDriver: driver })
-    const prefix = 'ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES - 1)
+    const prefix = 'ab'.repeat(31)
     const opId = 'c'.repeat(64)
     try {
       for (const author of [prefix + '01', prefix + '02', prefix + '01']) {
@@ -50,7 +50,7 @@ describe('SQLite ML-DSA-65 identity boundary', () => {
   it('no statement sees the caller of another: each field alone, two databases open at once', async () => {
     const driver = await createSqliteCasDriver()
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
-    const key = 'ab'.repeat(MLDSA65_PUBLIC_KEY_BYTES - 1)
+    const key = 'ab'.repeat(31)
     type Caller = { actor: string; opId: string; factId: string; time: number; operationId: string; visibility: 'public' | 'encrypted'; readOnly: boolean }
     const base: Caller = { actor: `${key}01`, opId: 'c'.repeat(64), factId: 'd'.repeat(64), time: 5, operationId: 'one', visibility: 'encrypted', readOnly: false }
     const open = (c: Caller) => driver.openDb({

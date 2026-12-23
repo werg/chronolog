@@ -761,7 +761,7 @@ describe('LogSession folds on a worker host agree with in-process folds', () => 
 
 const ADMIN_GRANTS = ['administrator', 'publisher', 'writer', 'reader', 'member']
 const MEMBER_GRANTS = ['writer', 'reader', 'member']
-const pks = ['aa', 'bb', 'cc', 'dd'].map(b => b.repeat(1952))
+const pks = ['aa', 'bb', 'cc', 'dd'].map(b => b.repeat(32))
 const accounts = ['acc-1', 'acc-2', 'acc-3']
 const groups = ['eng', 'Ops', 'design', 'VIP']
 const links = ['lnk-1', 'lnk-2']
@@ -772,7 +772,7 @@ const policyArb: fc.Arbitrary<BranchPolicyLike> = fc.record({
   kind: fc.constantFrom<'shared' | 'personal'>('shared', 'personal'),
   owner: fc.option(fc.record({
     accountId: fc.option(fc.constantFrom(...accounts), { nil: undefined }),
-    publicKey: fc.option(fc.constantFrom(...pks), { nil: undefined }),
+    key: fc.option(fc.constantFrom(...pks), { nil: undefined }),
   }), { nil: undefined }),
   read: fc.record({
     mode: fc.constantFrom<'all' | 'members' | 'restricted'>('all', 'members', 'restricted'),
@@ -786,26 +786,17 @@ const policyArb: fc.Arbitrary<BranchPolicyLike> = fc.record({
   kind: r.kind,
   ...(r.owner === undefined ? {} : { owner: {
     ...(r.owner.accountId === undefined ? {} : { accountId: r.owner.accountId }),
-    ...(r.owner.publicKey === undefined ? {} : { publicKey: r.owner.publicKey }),
+    ...(r.owner.key === undefined ? {} : { key: r.owner.key }),
   } }),
   read: r.read,
 }))
 
 const memberArb: fc.Arbitrary<BranchAdmissionMemberLike> = fc.record({
-  publicKey: fc.constantFrom(...pks),
+  id: fc.constantFrom(...pks),
   administrator: fc.boolean(),
-  attested: fc.option(fc.record({
-    accountId: fc.option(fc.constantFrom(...accounts), { nil: undefined }),
-    groups: fc.subarray(groups),
-  }), { nil: undefined }),
-}).map(m => ({
-  publicKey: m.publicKey,
-  administrator: m.administrator,
-  ...(m.attested === undefined ? {} : { attested: {
-    ...(m.attested.accountId === undefined ? {} : { accountId: m.attested.accountId }),
-    attestation: { payload: { publicKey: m.publicKey, groups: m.attested.groups } },
-  } }),
-}))
+  accountId: fc.constantFrom(...accounts),
+  groups: fc.subarray(groups),
+}, { requiredKeys: ['id', 'administrator'] })
 
 const principalArb: fc.Arbitrary<BranchReadPrincipal> = fc.record({
   accountId: fc.option(fc.constantFrom(...accounts), { nil: null }),
@@ -816,7 +807,7 @@ const principalArb: fc.Arbitrary<BranchReadPrincipal> = fc.record({
   isAnonymous: fc.boolean(),
 })
 
-const routeTargets = [...accounts.map(a => `account:${a}`), ...pks.map(k => `pk:${k}`), ...invites.map(i => `invite:${i}`), ...links.map(l => `link:${l}`)]
+const routeTargets = [...accounts.map(a => `acct:${a}`), ...pks.map(k => `pid:${k}`), ...invites.map(i => `invite:${i}`), ...links.map(l => `link:${l}`)]
 
 const caseArb = fc.record({
   members: fc.array(memberArb, { minLength: 0, maxLength: 4 }),
@@ -864,7 +855,7 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
 
   it('hides prototype-property branch names in both, and never routes to one', async () => {
     const query = await publications()
-    const { state, ts } = publicationsState('main', [['main', { kind: 'shared', read: { mode: 'all' } }]], [['account:evil', 'toString']])
+    const { state, ts } = publicationsState('main', [['main', { kind: 'shared', read: { mode: 'all' } }]], [['acct:evil', 'toString']])
     const admission = branchAdmissionFromMembers([])
     for (const bad of ['toString', 'constructor', '__proto__', 'valueOf', 'hasOwnProperty']) {
       expect(evaluateBranchRead(ts, bad, {}, admission)).toEqual({ allowed: false, hidden: true })
@@ -883,13 +874,13 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     const query = await publications()
     await fc.assert(fc.asyncProperty(caseArb, async scenario => {
       const byKey = new Map<string, BranchAdmissionMemberLike>()
-      for (const m of scenario.members) byKey.set(m.publicKey, m)
+      for (const m of scenario.members) byKey.set(m.id, m)
       const members = [...byKey.values()]
       const { state, ts } = publicationsState(scenario.defaultBranch, scenario.branches, scenario.routes)
       // The authority answers ctx.can: an administrator holds `administrator`, as a page log grants it
-      const grants = Object.fromEntries(members.map(m => [m.publicKey, m.administrator === true ? ADMIN_GRANTS : MEMBER_GRANTS]))
+      const grants = Object.fromEntries(members.map(m => [m.id, m.administrator === true ? ADMIN_GRANTS : MEMBER_GRANTS]))
       // What a page-log program knows of them: who administers (ctx.can), no attested account or group
-      const admission = branchAdmissionFromMembers(members.map(m => ({ publicKey: m.publicKey, administrator: m.administrator === true })))
+      const admission = branchAdmissionFromMembers(members.map(m => ({ id: m.id, administrator: m.administrator === true })))
       const principal = scenario.principal as unknown as JsonValue
       expect(await query(state, { kind: 'canRead', branch: scenario.queryBranch, principal }, { grants }))
         .toEqual(evaluateBranchRead(ts, scenario.queryBranch, scenario.principal, admission))
@@ -903,7 +894,7 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), writer = createLogIdentity(), outsider = createLogIdentity()
     const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'app', isDefaultDomain: true, topics: ['releases'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const sandbox = new QuickJsSandbox()
     sandboxes.push(sandbox)
@@ -911,16 +902,16 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     await session.bootFromHost()
     const imports = await seedStandardModules(cas)
     const { state, ts } = publicationsState('main', [
-      ['main', { kind: 'shared', read: { mode: 'restricted', keys: [writer.publicKeyHex] } }],
+      ['main', { kind: 'shared', read: { mode: 'restricted', keys: [writer.id] } }],
       ['team', { kind: 'shared', read: { mode: 'members', hidden: true } }],
       ['alice', { kind: 'personal', owner: { accountId: 'acc-1' }, read: { mode: 'restricted', groups: ['eng'] } }],
-    ], [['account:acc-1', 'alice'], [`pk:${outsider.publicKeyHex}`, 'team']])
+    ], [['acct:acc-1', 'alice'], [`pid:${outsider.id}`, 'team']])
     expect((await session.bindTopic({ domain: 'app', topic: 'releases', module: imports['chronolog/publications']!, exportName: 'signedReleases', imports, initialState: state })).ok).toBe(true)
     await session.syncWithHost()
     // The page log grants the creator administration; its programs see no admitted records
-    const admission = branchAdmissionFromMembers([{ publicKey: owner.publicKeyHex, administrator: true }])
+    const admission = branchAdmissionFromMembers([{ id: owner.id, administrator: true }])
     const principals: BranchReadPrincipal[] = [
-      { keys: [owner.publicKeyHex] }, { keys: [writer.publicKeyHex] }, { keys: [outsider.publicKeyHex] },
+      { keys: [owner.id] }, { keys: [writer.id] }, { keys: [outsider.id] },
       { accountId: 'acc-1', keys: [] }, { keys: [], isAnonymous: true }, {},
     ]
     const answers: unknown[] = []
@@ -935,9 +926,9 @@ describe('branch read ACL: TypeScript and chronolog/publications in QuickJS answ
     // The nearest refusals hold on the log: an outsider key is refused the restricted branch the
     // owner reads. A page log gives programs no admitted records, so a `groups` read policy
     // grants nobody (no attested groups to match) while its owner account still reads it
-    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [outsider.publicKeyHex] } })).toEqual({ allowed: false, hidden: false })
-    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [owner.publicKeyHex] } })).toEqual({ allowed: true, hidden: false })
-    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'alice', principal: { keys: [writer.publicKeyHex] } })).toEqual({ allowed: false, hidden: false })
+    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [outsider.id] } })).toEqual({ allowed: false, hidden: false })
+    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'main', principal: { keys: [owner.id] } })).toEqual({ allowed: true, hidden: false })
+    expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'alice', principal: { keys: [writer.id] } })).toEqual({ allowed: false, hidden: false })
     expect(await session.query('app', 'releases', { kind: 'canRead', branch: 'alice', principal: { accountId: 'acc-1', keys: [] } })).toEqual({ allowed: true, hidden: false })
     expect(answers).toContainEqual({ allowed: false, hidden: true })
   }, 120_000)

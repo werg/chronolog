@@ -48,7 +48,7 @@ describe('topics bound on-log to pinned modules', () => {
       creator: owner,
       domains: [{ domain: 'tasks', isDefaultDomain: true, topics: ['tasks'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
 
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
@@ -111,7 +111,7 @@ describe('topics bound on-log to pinned modules', () => {
       creator: owner,
       domains: [{ domain: 'board', isDefaultDomain: true, topics: ['board'] }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: reader.id, role: 'writer' })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
     const source = `export default {
@@ -130,15 +130,15 @@ describe('topics bound on-log to pinned modules', () => {
     const posted = await a.session.authorCommand({ domain: 'board', topic: 'board', command: 'post', input: { text: 'hello' } })
     expect(posted.provisionalOutcome?.status).toBe('accepted')
     await a.session.syncWithHost()
-    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ by: owner.publicKeyHex.slice(0, 8), text: 'hello', writer: true }])
-    expect(await a.session.query('board', 'board', { who: reader.publicKeyHex })).toEqual({ size: 1, readerIsMember: true, publisher: false })
+    expect(a.session.getEngine('board').getTopicState('board')).toEqual([{ by: owner.id.slice(0, 8), text: 'hello', writer: true }])
+    expect(await a.session.query('board', 'board', { who: reader.id })).toEqual({ size: 1, readerIsMember: true, publisher: false })
     // Whoever may bind publishes releases: a publisher
-    expect(await a.session.query('board', 'board', { who: owner.publicKeyHex })).toMatchObject({ publisher: true })
+    expect(await a.session.query('board', 'board', { who: owner.id })).toMatchObject({ publisher: true })
     // One grammar: a name outside it (an authority action, a v2 scope or guardian, a typo) is a
     // program error, never a silent no
-    expect(await a.session.query('board', 'board', { who: owner.publicKeyHex, ask: 'administrator' })).toBe(true)
+    expect(await a.session.query('board', 'board', { who: owner.id, ask: 'administrator' })).toBe(true)
     for (const ask of ['admin', 'write', 'bind', 'guardian', 'scope:drafts', 'adminstrator']) {
-      await expect(a.session.query('board', 'board', { who: owner.publicKeyHex, ask })).rejects.toThrow(/capability:unknown/u)
+      await expect(a.session.query('board', 'board', { who: owner.id, ask })).rejects.toThrow(/capability:unknown/u)
     }
 
     // A writer who is no administrator: the log lets it write, the program refuses it (a principal
@@ -155,7 +155,7 @@ describe('topics bound on-log to pinned modules', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity(), arbiter = createLogIdentity()
     const genesis = await createLog(host, { creator: owner, domains: [{ domain: 'deals', isDefaultDomain: true, topics: ['deals'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: arbiter.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: arbiter.id, role: 'writer' })
     const a = await device(host, genesis, owner)
     await a.session.bootFromHost()
     const source = `export default {
@@ -165,8 +165,8 @@ describe('topics bound on-log to pinned modules', () => {
     const module = `cas:sha256-${await a.cas.put(utf8(source), [], 'public')}`
     expect((await a.session.bindTopic({ domain: 'deals', topic: 'deals', module, initialState: [] })).ok).toBe(true)
     const act = async (...assertions: Parameters<typeof a.session.submitAuthority>[0]) => { expect(await a.session.submitAuthority(assertions)).toEqual(expect.objectContaining({ ok: true })) }
-    const judge = (who = arbiter.publicKeyHex) => a.session.authorCommand({ domain: 'deals', topic: 'deals', command: 'judge', input: { who } })
-    const ask = (name: string) => a.session.query('deals', 'deals', { ask: name, who: arbiter.publicKeyHex })
+    const judge = (who: string = arbiter.id) => a.session.authorCommand({ domain: 'deals', topic: 'deals', command: 'judge', input: { who } })
+    const ask = (name: string) => a.session.query('deals', 'deals', { ask: name, who: arbiter.id })
 
     // Not declared yet: a program error
     expect((await judge()).provisionalOutcome).toMatchObject({ status: 'rejected', reason: expect.stringContaining('capability:unknown') as string })
@@ -178,7 +178,7 @@ describe('topics bound on-log to pinned modules', () => {
     expect(await ask('escrow.arbiter')).toBe(false)
     await expect(ask('escrow.arbitre')).rejects.toThrow(/capability:unknown.*escrow\.arbiter/u)
     await judge()
-    await judge(owner.publicKeyHex)
+    await judge(owner.id)
     await act({ relation: 'grant', subject: deviceSubjectOf(arbiter.publicKeyHex), role: 'arbiter', target: 'page' })
     expect(await ask('escrow.arbiter')).toBe(true)
     await judge()
@@ -310,7 +310,7 @@ describe('topics bound on-log to pinned modules', () => {
       expect((await a.session.bindTopic({ domain: 'app', topic, module, initialState: null })).ok).toBe(true)
     }
     await a.session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null })
-    const input = { who: owner.publicKeyHex, page: 3, filter: ['open'] }
+    const input = { who: owner.id, page: 3, filter: ['open'] }
     expect((await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input })).provisionalOutcome?.status).toBe('accepted')
     const expected = { answer: { echo: input, n: 1 }, can: 1 }
     expect(a.session.getEngine('app').getTopicState('probe')).toEqual(expected)
@@ -350,7 +350,7 @@ describe('topics bound on-log to pinned modules', () => {
     const t0 = Date.now()
     const at = (ms: number) => ({ authorTimeMs: t0 + ms })
     const tick = await a.session.authorCommand({ domain: 'app', topic: 'counter', command: 'tick', input: null, ...at(1) })
-    const asked = await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input: { who: owner.publicKeyHex }, ...at(2) })
+    const asked = await a.session.authorCommand({ domain: 'app', topic: 'probe', command: 'ask', input: { who: owner.id }, ...at(2) })
     expect(asked.provisionalOutcome?.status).toBe('accepted')
     // In the write: the state before it (the author's last write is the tick, the probe has none)
     const before = { counter: tick.factId, probe: null, author: tick.factId }
@@ -358,9 +358,9 @@ describe('topics bound on-log to pinned modules', () => {
     // In a read: the state after it, as topicLastOpId reports it
     expect(a.session.topicLastOp('probe')).toBe(asked.factId)
     const after = { counter: tick.factId, probe: asked.factId, author: asked.factId }
-    expect(await a.session.query('app', 'probe', { who: owner.publicKeyHex })).toEqual({ sql: after, vm: { ...after, time: t0 + 2 } })
+    expect(await a.session.query('app', 'probe', { who: owner.id })).toEqual({ sql: after, vm: { ...after, time: t0 + 2 } })
     const never = { counter: tick.factId, probe: asked.factId, author: null }
-    expect(await a.session.query('app', 'probe', { who: stranger.publicKeyHex })).toEqual({ sql: never, vm: { ...never, time: null } })
+    expect(await a.session.query('app', 'probe', { who: stranger.id })).toEqual({ sql: never, vm: { ...never, time: null } })
   }, 120_000)
 
   it('keeps offline writes across a reload and delivers them when back online', async () => {

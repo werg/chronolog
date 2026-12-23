@@ -3,7 +3,7 @@ import { checkPullProgress, compareAuthored, validLogEntry } from './log-entries
 import { briefCut, signExportedViewCutQuorum, signQuorumRotationCert, type QuorumState } from './log-signatures.js'
 import { deriveInitialQuorumFromGenesis } from './release-track.js'
 import type { SubmitEntryResult, DomainRecord, DomainLogGenesis, PublishedExportView } from './log-session-types.js'
-import { bytesToHex } from '@chronolog/canonical'
+import { bytesToHex, principalOf, type PrincipalId } from '@chronolog/canonical'
 import { computeFactId, decodeSignedFact, type CommandOutcomeRecord, encodeSignedFact, importedFactOf, signFact, verifySignedFact, type SignedFact } from '@chronolog/kernel'
 import { admitAs, delegationViewEntries, importSigners, viewSigners, type DelegationGrant, type DelegationViewChanges, type SourceGenesis, type HostRequestAction, type SignedHostRequest } from './datalog-authority.js'
 import { readDelegationImport } from './delegation-import.js'
@@ -67,7 +67,7 @@ export async function publishDelegationView(session: LogSessionForeignAccess,
   return racing(async () => {
     const { held } = await signersHeld(session, viewName)
     const next = await signersDue(session)
-    return publishSigned(session, body, held, next.includes(session.identity.publicKeyHex) ? next : held.signers, session.identity)
+    return publishSigned(session, body, held, next.includes(session.identity.id) ? next : held.signers, session.identity)
   })
 }
 
@@ -93,16 +93,16 @@ async function signersHeld(session: LogSessionForeignAccess, viewName: string): 
 }
 
 /** The signers the log gives now (`viewSigners`). */
-async function signersDue(session: LogSessionForeignAccess): Promise<string[]> {
+async function signersDue(session: LogSessionForeignAccess): Promise<PrincipalId[]> {
   await session.syncWithHost()
   if (session.authority === null) throw new Error('SESSION_NOT_SYNCED')
   return viewSigners(authorityGenesisOf(await session.logGenesis()), session.authority.latest().registers)
 }
 
 /** Publish `body` as `signer`, one of the signers `held` names, and hand the signing on to `next` where that is another set. */
-function publishSigned(session: LogSessionForeignAccess, body: ExportedViewBody, held: QuorumState, next: readonly string[], signer: LogSession['identity']): Promise<PublishedExportView> {
+function publishSigned(session: LogSessionForeignAccess, body: ExportedViewBody, held: QuorumState, next: readonly PrincipalId[], signer: LogSession['identity']): Promise<PublishedExportView> {
   const { domain, viewName } = body, { logId } = session
-  if (!held.signers.includes(signer.publicKeyHex)) {
+  if (!held.signers.includes(signer.id)) {
     return Promise.reject(Object.assign(new Error(`VIEW_SIGNER_REQUIRED: ${viewName} is signed by other devices of this log; one of them takes this one in (updateViewSigners)`), { code: 'VIEW_SIGNER_REQUIRED' }))
   }
   // The service computes the root; the signer signs the cut over it
@@ -124,14 +124,15 @@ function publishSigned(session: LogSessionForeignAccess, body: ExportedViewBody,
  */
 export async function updateViewSigners(session: LogSessionForeignAccess, viewName: string,
   options: { readonly without?: string; readonly signer?: LogSession['identity']; readonly domain?: string } = {},
-): Promise<{ readonly changed: boolean; readonly signers: readonly string[] }> {
+): Promise<{ readonly changed: boolean; readonly signers: readonly PrincipalId[] }> {
   if (!session.host) throw new Error('SESSION_NO_HOST')
   const signer = options.signer ?? session.identity
   return racing(async () => {
-    const next = (await signersDue(session)).filter(p => p !== options.without)
+    const without = options.without === undefined ? null : principalOf(options.without)
+    const next = (await signersDue(session)).filter(p => p !== without)
     const { held, domain: published } = await signersHeld(session, viewName)
     if (next.join() === held.signers.join()) return { changed: false, signers: next }
-    if (!next.includes(signer.publicKeyHex)) throw Object.assign(new Error('VIEW_SIGNER_REQUIRED: a device that stays an owner\'s signs the next set'), { code: 'VIEW_SIGNER_REQUIRED' })
+    if (!next.includes(signer.id)) throw Object.assign(new Error('VIEW_SIGNER_REQUIRED: a device that stays an owner\'s signs the next set'), { code: 'VIEW_SIGNER_REQUIRED' })
     const domain = published ?? options.domain ?? defaultDomainOf(session)
     const body: ExportedViewBody = published === null
       ? { domain, viewName, entries: [], keyMode: 'order-keyed' }
@@ -391,7 +392,7 @@ async function admitImportedAuthors(
   const t = session.hostNow()
   const pending = new Map<string, number[]>()
   for (const { index, fact } of facts) {
-    const authorHex = bytesToHex(fact.author)
+    const authorHex = principalOf(bytesToHex(fact.author))
     const asWritten: SignedFact = { ...fact, target: { kind: 'log', logId: session.logId } }
     const member = view !== null && fact.parts.every(part => part.kind === 'command' &&
       view.guest(asWritten, part.topic, t, t) === undefined && view.can(authorHex, 'write', part.topic, t))

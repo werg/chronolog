@@ -48,7 +48,7 @@ async function page(service: LogService, options: { readonly private?: boolean }
   await setup.bootFromHost()
   const module = `cas:sha256-${await cas.put(utf8(POLL), [], 'public')}`
   expect((await setup.bindTopic({ domain: 'poll', topic: 'votes', module, initialState: {} })).ok).toBe(true)
-  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: voter.publicKeyHex, role: 'writer' })
+  await admitPrincipal(service, genesis.logId, { admitter: owner, principalHex: voter.id, role: 'writer' })
   const open = async (identity: typeof owner, store = new MemoryBytesStore()) => {
     const app = await LogApplicationSession.open({ genesis, identity, host: service, store, syncIntervalMs: 0 })
     if (options.private === true) app.session.setGroupKey(SECRET, 1, key)
@@ -282,7 +282,7 @@ describe('a session reads a key-group domain only as a reader of the log', () =>
     expect(pulled).not.toContain('poll')
     expect(synced.rejected.filter(r => r.code === 'PULL_UNAUTHORIZED')).toEqual([])
     // Admitted as a writer (a reader of the log), the next sync reads the group's domain
-    await admitPrincipal(service, source.genesis.logId, { admitter: source.ownerIdentity, principalHex: visitor.publicKeyHex, role: 'writer' })
+    await admitPrincipal(service, source.genesis.logId, { admitter: source.ownerIdentity, principalHex: visitor.id, role: 'writer' })
     pulled.length = 0
     expect((await session.syncWithHost()).rejected).toEqual([])
     expect(pulled).toContain('poll')

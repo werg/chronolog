@@ -4,6 +4,7 @@ import { ownBaseOn, partsNamed, type LogFoldSnapshot, type OwnBase } from './log
 import type { KeptEntry } from './entry-log.js'
 import { ofThisBuild, type StoredGenesis } from './log-session-storage.js'
 import type { DomainLogGenesis, LogCheckpoint, StoredLogEntry } from './log-session-types.js'
+import type { WholeKey } from './log-keys.js'
 import type { HeldSeatSecret } from './seat-secrets.js'
 import { AUTHORITY_DOMAIN } from './datalog-authority.js'
 import type { SequenceCertificate } from './settled-sequence.js'
@@ -13,7 +14,7 @@ import type { SettledBatch } from './sequence-runtime.js'
 import type { EncryptedFactEnvelope, SignedFact } from '@chronolog/kernel'
 import { decodeKernelCbor, decodeSignedFact, encodeKernelCbor, encodeSignedFact } from '@chronolog/kernel'
 import { BYTES_STORE_CONDITIONAL_BATCH_LIMIT, deleteBytesMany, readBytesMany, writeBytesMany, type BytesStore, type BytesStoreEntry } from '@chronolog/records'
-import { bytesToHex, sha256Sync } from '@chronolog/canonical'
+import { bytesToHex, principalOf, sha256Sync, type PrincipalId } from '@chronolog/canonical'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 
 const seg = (s: string): string => encodeURIComponent(s)
@@ -162,6 +163,7 @@ export interface LoadedSessionState {
   readonly disproofs: readonly StoredDisproof[]
   readonly groupKeys: readonly { readonly group: string; readonly epoch: number; readonly key: Uint8Array; readonly pseudonymSeed?: Uint8Array }[]
   readonly seatSecrets: readonly HeldSeatSecret[]
+  readonly keys: readonly WholeKey[]
   /** Builds this device made: build key (`buildKey`) to stored program. */
   readonly builds: ReadonlyMap<string, string>
 }
@@ -563,6 +565,11 @@ export class LogSessionStore {
     this.#del(`ss/${digestHex}`)
   }
 
+  /** The key behind an id (`LogKeys`). */
+  putKey(id: PrincipalId, key: WholeKey): void {
+    this.#put(`id/${id}`, key)
+  }
+
   /** A build this device made (`buildKey` to the stored program). */
   putBuild(key: string, programRef: string): void {
     this.#put(`b/${key}`, programRef)
@@ -637,6 +644,7 @@ export class LogSessionStore {
     const disproofs: StoredDisproof[] = []
     const groupKeys: LoadedSessionState['groupKeys'][number][] = []
     const seatSecrets: HeldSeatSecret[] = []
+    const keys: WholeKey[] = []
     const builds = new Map<string, string>()
     const oldParts: string[] = [], partsUntil = pad(Date.now() - MOVE_PARTS_KEPT_MS)
     for await (const e of this.#store.iteratePrefix!(this.#prefix)) {
@@ -678,6 +686,9 @@ export class LogSessionStore {
         case 'ss':
           seatSecrets.push(value as HeldSeatSecret)
           break
+        case 'id':
+          keys.push(value as WholeKey)
+          break
         case 'b':
           if (typeof value === 'string' && /^[0-9a-f]{64}$/u.test(parts[1] ?? '') && /^cas:sha256-[0-9a-f]{64}$/u.test(value)) builds.set(parts[1]!, value)
           break
@@ -697,7 +708,7 @@ export class LogSessionStore {
       return base == null ? undefined : loadAfter(base)
     })
     const domains = new Map(await Promise.all(names.map(async domain => [domain, await this.domainRows(domain, from(domain))] as const)))
-    return { domains, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
+    return { domains, keys, voidEntries, givenUp, contactTime, checkpointBases, ownBases, pastCheckpoints, peerCheckpoints, foldSnapshots, serviceCursors, genesis, outbox, quotaRefusals, disproofs, groupKeys, seatSecrets, builds }
   }
 }
 

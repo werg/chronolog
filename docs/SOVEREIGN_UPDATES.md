@@ -16,15 +16,16 @@ source repository is the topic named `source`. Keep the private administration
 interface on a separate log from publicly readable release evidence.
 
 An administrator submits `{ action: 'protectMain', mode: 'dual', server, recovery }`
-before accepting writes. The server is a distinct ML-DSA-65 public key in
-lowercase hex. Dual control pins the enrolling device as the author. Server
+before accepting writes. `server` and `recovery` are whole ML-DSA-65 public keys in
+lowercase hex, since each signs a message that the program checks. Everybody else is named
+by the id of their key. Dual control pins the enrolling device as the author. Server
 mode (`mode: 'server'`) allows any otherwise authorized writer to present a
 service approval. Without enrollment the ordinary branch policy applies.
 Enrollment requires a distinct offline ML-DSA-65 recovery public key and fixes the mode.
 A current administrator on the replacement device queries
-`{ kind: 'recoveryReview', topic, owner, server, recovery }` with their own
-public key and a fresh offline key. Independently check the log, topic, revision
-and fingerprints. The current offline signer signs the UTF-8 message
+`{ kind: 'recoveryReview', topic, owner, server, recovery }` with the id of their own
+key as `owner` and a fresh offline key. Independently check the log, topic, revision
+and the ids of the keys. The current offline signer signs the UTF-8 message
 `chronolog/source/recover/v1:` followed by the lowercase SHA-256 of the canonical
 review body. Submit only `{ action: 'recoverMain', server, recovery, signature }`
 from the reviewed device. This replaces the policy keys, consumes the revision
@@ -36,7 +37,7 @@ permanent. Preserve the keys and test recovery before choosing it.
 1. Push a fast-forward candidate to a different branch. Resolve conflicts in
    Git and push the revised proposal there.
 2. Query `{ kind: 'mergeReview', from: 'refs/heads/review', topic, author }`
-   using the actual repository topic and submitting device key. Review the
+   using the actual repository topic and the id of the submitting device's key. Review the
    returned commits and tree. The message commits to the log, topic, policy
    revision, author, both ref revisions and content. A move away and back
    invalidates the review even when the commit hash matches.

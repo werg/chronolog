@@ -6,7 +6,7 @@ import { closePagesAfterEach, expectedLinks, meshPage } from './log-peer-mesh-fi
 import { notaryPolicy } from './log-anchors.js'
 import { LOG_CHANGED_SIGNAL, LOG_SERVICE_METHODS, LogService, createLog, createLogIdentity, noticeTag, type LogChangeNotice, type LogServiceApi, type RelayedSignal } from './log-session.js'
 import { authorityEvaluationCounters, signHostRequest } from './datalog-authority.js'
-import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, decodeLinkSignalFrame, decodeLogSignalFrame, isLinkSignalFrame, signalClockOffset, signalKeyId, signalRecipientDigest, verifyLogSignalFrame } from './log-signal-frame.js'
+import { LOG_SIGNAL_MAX_CLOCK_OFFSET_MS, atReceiverClock, decodeLinkSignalFrame, decodeLogSignalFrame, isLinkSignalFrame, signalClockOffset, verifyLogSignalFrame } from './log-signal-frame.js'
 import { LogSignals, linkDigestOf } from './log-signals.js'
 import { decodeLogWire } from './log-wire.js'
 
@@ -27,8 +27,8 @@ function fakeLeaver() {
   const frames: Uint8Array[] = []
   const state = { seals: [] as (() => void)[], hold: true }
   const signals = new LogSignals({
-    logId, publicKeyHex: self.publicKeyHex, signingSeed: self.signingSeed, lifetime: lifetime.signal,
-    now: () => Date.now(), mayUseSignals: () => true, resolveKey: () => null, isReader: () => true,
+    logId, id: self.id, publicKeyHex: self.publicKeyHex, signingSeed: self.signingSeed, lifetime: lifetime.signal,
+    now: () => Date.now(), mayUseSignals: () => true, missesKey: () => undefined, heardKey: () => undefined, isListed: () => true, resolveKey: () => null, isReader: () => true,
     seal: (_topic, text) => new Promise(resolve => {
       const done = () => { resolve({ kind: 'clear', text }) }
       if (state.hold) state.seals.push(done)
@@ -36,11 +36,11 @@ function fakeLeaver() {
     }),
     open: async () => null, relay: async () => undefined, wakeRelay: () => undefined,
   }, { siblings: null })
-  signals.attachRoute({ peer: createLogIdentity().publicKeyHex, session: 'cd'.repeat(16), trySend: async bytes => { frames.push(bytes); return true } })
+  signals.attachRoute({ peer: createLogIdentity().id, session: 'cd'.repeat(16), trySend: async bytes => { frames.push(bytes); return true } })
   const sent = () => frames.map(bytes => {
     // Signed when it announces the session, else a link frame
     const frame = isLinkSignalFrame(bytes)
-      ? decodeLinkSignalFrame(bytes, logId, self.publicKeyHex, signals.session)
+      ? decodeLinkSignalFrame(bytes, logId, self.id, signals.session)
       : decodeLogSignalFrame(bytes, logId, () => self.publicKeyHex).frame
     const body = frame.body as { readonly text: string }
     return { seq: frame.seq, online: (decodeLogWire(body.text) as { readonly online: boolean }).online }
@@ -49,20 +49,6 @@ function fakeLeaver() {
 }
 
 describe('signals on the mesh and the relay', () => {
-  it('reuses the recipient digest across frames without aliasing distinct device keys', () => {
-    const first = createLogIdentity().publicKeyHex
-    const second = createLogIdentity().publicKeyHex
-    const digest = signalRecipientDigest(first), id = signalKeyId(first)
-    expect(id).not.toBe(digest)
-    expect(signalRecipientDigest(second)).not.toBe(digest)
-    const calls = perfCounters().sha256Sync
-    for (let i = 0; i < 13; i++) {
-      expect(signalRecipientDigest(first)).toBe(digest)
-      expect(signalKeyId(first)).toBe(id)
-    }
-    expect(perfCounters().sha256Sync).toBe(calls)
-  })
-
   it('rejects frames a relay forged or altered, and delivers the genuine ones', async () => {
     const page = await meshPage(2, { mesh: false })
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
@@ -136,10 +122,10 @@ describe('signals on the mesh and the relay', () => {
     a.signals.join('call')
     d.signals.join('lobby')
     // Everyone sees who joined what
-    for (const member of [b, c, unlinked]) await expect.poll(() => a.presence.get(member.publicKeyHex)?.topics ?? [], { timeout: 10_000 }).toContain('call')
-    await expect.poll(() => a.presence.get(d.publicKeyHex)?.topics ?? [], { timeout: 10_000 }).toEqual(['lobby'])
+    for (const member of [b, c, unlinked]) await expect.poll(() => a.presence.get(member.id)?.topics ?? [], { timeout: 10_000 }).toContain('call')
+    await expect.poll(() => a.presence.get(d.id)?.topics ?? [], { timeout: 10_000 }).toEqual(['lobby'])
     // The mesh links group members for the group's sake too
-    await expect.poll(() => a.peers.list().find(p => p.peer === b.publicKeyHex)?.reasons ?? [], { timeout: 10_000 }).toContain('group:call')
+    await expect.poll(() => a.peers.list().find(p => p.peer === b.id)?.reasons ?? [], { timeout: 10_000 }).toContain('group:call')
     await new Promise(resolve => setTimeout(resolve, 300))
     const before = d.signals.diagnostics()
     await a.signals.send('call', 'hi group')
@@ -159,11 +145,11 @@ describe('signals on the mesh and the relay', () => {
     const apps = page.apps
     for (const app of apps) app.presence.start()
     // Every member's presence lists its three links
-    for (const app of apps) for (const other of apps) if (other !== app) await expect.poll(() => app.presence.get(other.publicKeyHex)?.links.length ?? 0, { timeout: 15_000 }).toBe(3)
+    for (const app of apps) for (const other of apps) if (other !== app) await expect.poll(() => app.presence.get(other.id)?.links.length ?? 0, { timeout: 15_000 }).toBe(3)
     const got = apps.map(() => 0)
     const stop = new AbortController()
     for (const [i, app] of apps.entries()) if (i > 0) void (async () => { for await (const _ of app.signals.subscribe({ topics: ['room'], signal: stop.signal })) got[i]! += 1 })()
-    for (const app of apps) await expect.poll(() => apps[0]!.presence.get(app.publicKeyHex)?.topics ?? ['room'], { timeout: 10_000 }).toContain('room')
+    for (const app of apps) await expect.poll(() => apps[0]!.presence.get(app.id)?.topics ?? ['room'], { timeout: 10_000 }).toContain('room')
     const before = apps.map(app => ({ ...app.signals.diagnostics(), dropped: { ...app.signals.diagnostics().dropped } }))
     for (let k = 0; k < 3; k++) await apps[0]!.signals.send('room', k)
     await expect.poll(() => got.slice(1), { timeout: 10_000 }).toEqual([3, 3, 3])
@@ -205,12 +191,12 @@ describe('signals on the mesh and the relay', () => {
     // links so a cached announcement from the relay cannot satisfy this check.
     await Promise.all(apps.map(app => app.presence.set('linked')))
     for (const app of apps) for (const other of apps) if (other !== app) {
-      await vi.waitFor(() => expect(app.presence.get(other.publicKeyHex)).toMatchObject({ online: true, state: 'linked' }), { timeout: 15_000 })
+      await vi.waitFor(() => expect(app.presence.get(other.id)).toMatchObject({ online: true, state: 'linked' }), { timeout: 15_000 })
     }
     const got = apps.map(() => [] as unknown[])
     const stop = new AbortController()
     for (const [i, app] of apps.entries()) void (async () => { for await (const s of app.signals.subscribe({ topics: ['room'], signal: stop.signal })) got[i]!.push(s.payload) })()
-    for (const app of apps) for (const other of apps) await vi.waitFor(() => expect(app.presence.get(other.publicKeyHex)?.topics ?? ['room']).toContain('room'), { timeout: 10_000 })
+    for (const app of apps) for (const other of apps) await vi.waitFor(() => expect(app.presence.get(other.id)?.topics ?? ['room']).toContain('room'), { timeout: 10_000 })
     for (const [i, app] of apps.entries()) await app.signals.send('room', `from ${i}`)
     await vi.waitFor(() => expect(got.map(list => [...list].sort())).toEqual([['from 1', 'from 2'], ['from 0', 'from 2'], ['from 0', 'from 1']]), { timeout: 10_000 })
     // None of their frames was dropped as expired
@@ -227,21 +213,21 @@ describe('signals on the mesh and the relay', () => {
     for (const app of page.apps) app.presence.start()
     // b is in the group too: frames travel between group members
     b.signals.join('room')
-    await until(() => (a.presence.get(c.publicKeyHex)?.links.length ?? 0) === 1, 15_000)
-    expect(a.presence.get(c.publicKeyHex)?.links.length ?? 0).toBe(1)
-    await until(() => (b.presence.get(a.publicKeyHex)?.links.length ?? 0) === 1, 15_000)
-    expect(b.presence.get(a.publicKeyHex)?.links.length ?? 0).toBe(1)
-    await until(() => (a.presence.get(b.publicKeyHex)?.links.length ?? 0) === 2, 15_000)
-    expect(a.presence.get(b.publicKeyHex)?.links.length ?? 0).toBe(2)
-    await until(() => (c.presence.get(b.publicKeyHex)?.links.length ?? 0) === 2, 15_000)
-    expect(c.presence.get(b.publicKeyHex)?.links.length ?? 0).toBe(2)
+    await until(() => (a.presence.get(c.id)?.links.length ?? 0) === 1, 15_000)
+    expect(a.presence.get(c.id)?.links.length ?? 0).toBe(1)
+    await until(() => (b.presence.get(a.id)?.links.length ?? 0) === 1, 15_000)
+    expect(b.presence.get(a.id)?.links.length ?? 0).toBe(1)
+    await until(() => (a.presence.get(b.id)?.links.length ?? 0) === 2, 15_000)
+    expect(a.presence.get(b.id)?.links.length ?? 0).toBe(2)
+    await until(() => (c.presence.get(b.id)?.links.length ?? 0) === 2, 15_000)
+    expect(c.presence.get(b.id)?.links.length ?? 0).toBe(2)
     const got: [unknown, string][] = []
     const stop = new AbortController()
     void (async () => { for await (const s of c.signals.subscribe({ topics: ['room'], signal: stop.signal })) got.push([s.payload, s.via]) })()
-    await until(() => (a.presence.get(c.publicKeyHex)?.topics ?? []).includes('room'), 10_000)
-    expect(a.presence.get(c.publicKeyHex)?.topics ?? []).toContain('room')
-    await until(() => (a.presence.get(b.publicKeyHex)?.topics ?? []).includes('room'), 10_000)
-    expect(a.presence.get(b.publicKeyHex)?.topics ?? []).toContain('room')
+    await until(() => (a.presence.get(c.id)?.topics ?? []).includes('room'), 10_000)
+    expect(a.presence.get(c.id)?.topics ?? []).toContain('room')
+    await until(() => (a.presence.get(b.id)?.topics ?? []).includes('room'), 10_000)
+    expect(a.presence.get(b.id)?.topics ?? []).toContain('room')
     const forwarded = b.signals.diagnostics().forwarded
     await a.signals.send('room', 'over b')
     // Waited for, then asserted: a frame that never arrives fails the assertion, not a timeout
@@ -259,16 +245,16 @@ describe('signals on the mesh and the relay', () => {
     await b.presence.set({ name: 'bea' })
     c.signals.join('room')
     await a.presence.set(null)
-    await expect.poll(() => a.presence.get(b.publicKeyHex)?.state, { timeout: 10_000 }).toEqual({ name: 'bea' })
-    await expect.poll(() => a.presence.get(c.publicKeyHex)?.topics, { timeout: 10_000 }).toEqual(['room'])
-    expect(a.presence.online().map(e => e.device).sort()).toEqual([b.publicKeyHex, c.publicKeyHex].sort())
+    await expect.poll(() => a.presence.get(b.id)?.state, { timeout: 10_000 }).toEqual({ name: 'bea' })
+    await expect.poll(() => a.presence.get(c.id)?.topics, { timeout: 10_000 }).toEqual(['room'])
+    expect(a.presence.online().map(e => e.device).sort()).toEqual([b.id, c.id].sort())
     await expect(b.presence.set({ blob: 'x'.repeat(2_000) })).rejects.toThrow('PRESENCE_STATE_TOO_LARGE')
     // b goes silent (its sends fail): its entry expires after the TTL
     page.gates[1]!.muted = true
-    await expect.poll(() => a.presence.get(b.publicKeyHex), { timeout: 10_000 }).toBeUndefined()
+    await expect.poll(() => a.presence.get(b.id), { timeout: 10_000 }).toBeUndefined()
     // c closes: it says it left, at once
     await c.close()
-    await expect.poll(() => a.presence.get(c.publicKeyHex)?.online ?? false, { timeout: 5_000 }).toBe(false)
+    await expect.poll(() => a.presence.get(c.id)?.online ?? false, { timeout: 5_000 }).toBe(false)
     expect(a.presence.online()).toEqual([])
     expect(changes.length).toBeGreaterThan(2)
   }, 60_000)
@@ -278,9 +264,9 @@ describe('signals on the mesh and the relay', () => {
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     a.presence.start()
     b.presence.start()
-    await vi.waitFor(() => expect(a.presence.get(b.publicKeyHex)?.online ?? false).toBe(true), { timeout: 10_000 })
+    await vi.waitFor(() => expect(a.presence.get(b.id)?.online ?? false).toBe(true), { timeout: 10_000 })
     await b.close()
-    await vi.waitFor(() => expect(a.presence.list().filter(e => e.device !== a.publicKeyHex)).toEqual([]), { timeout: 10_000 })
+    await vi.waitFor(() => expect(a.presence.list().filter(e => e.device !== a.id)).toEqual([]), { timeout: 10_000 })
     // Alone: refreshes (every 500 ms here) go nowhere, the relay included
     const alone = a.signals.diagnostics().relayed
     await new Promise(resolve => setTimeout(resolve, 3_000))
@@ -288,8 +274,8 @@ describe('signals on the mesh and the relay', () => {
     // A newcomer announces itself through the relay and hears the member answer
     const c = await page.open(1, false)
     c.presence.start()
-    await vi.waitFor(() => expect(c.presence.get(a.publicKeyHex)?.online ?? false).toBe(true), { timeout: 5_000 })
-    await vi.waitFor(() => expect(a.presence.get(c.publicKeyHex)?.online ?? false).toBe(true), { timeout: 5_000 })
+    await vi.waitFor(() => expect(c.presence.get(a.id)?.online ?? false).toBe(true), { timeout: 5_000 })
+    await vi.waitFor(() => expect(a.presence.get(c.id)?.online ?? false).toBe(true), { timeout: 5_000 })
     expect(a.signals.diagnostics().relayed).toBeGreaterThan(alone)
   }, 60_000)
 
@@ -305,8 +291,8 @@ describe('signals on the mesh and the relay', () => {
     page.gates[1]!.relay = signals => signals.filter(s => s.sentAtMs >= since)
     const c = await page.open(1, false)
     c.presence.start()
-    await until(() => c.presence.get(a.publicKeyHex)?.online ?? false, 5_000)
-    expect(c.presence.get(a.publicKeyHex)?.online ?? false).toBe(true)
+    await until(() => c.presence.get(a.id)?.online ?? false, 5_000)
+    expect(c.presence.get(a.id)?.online ?? false).toBe(true)
   }, 60_000)
 
   it('a signer closes a window once it passes, though nothing is written after it', async () => {
@@ -484,7 +470,7 @@ describe('signals on the mesh and the relay', () => {
     await writer.sync()
     await expect.poll(() => heard.member.flatMap(n => n.sealed ?? []).flatMap(([, tags]) => tags).length, { timeout: 10_000 }).toBe(2)
     stop.abort()
-    const pushed = await Promise.all(reported.map(s => page.service.signalFor(logId, guest.publicKeyHex, s)))
+    const pushed = await Promise.all(reported.map(s => page.service.signalFor(logId, guest.id, s)))
     const guestViews = [...heard.guest, ...pushed.map(s => s!.payload as LogChangeNotice)]
     expect(guestViews.length).toBeGreaterThan(1)
     for (const notice of guestViews) {
@@ -577,22 +563,22 @@ describe('signals on the mesh and the relay', () => {
     const [a, b] = page.apps as [LogApplicationSession, LogApplicationSession]
     a.presence.start()
     b.presence.start()
-    await until(() => b.presence.get(a.publicKeyHex)?.online === true, 15_000)
+    await until(() => b.presence.get(a.id)?.online === true, 15_000)
     // The host goes away for signals: streams end, new ones fail, frames have nowhere to go
     for (const gate of page.gates) gate.socketDown = true
     const relayedBefore = page.gates.map(gate => gate.relayed.frames)
     const streamsBefore = page.gates.map(gate => gate.streams ?? 0)
     await a.presence.set({ name: 'ada' })
-    await until(() => JSON.stringify(b.presence.get(a.publicKeyHex)?.state) === '{"name":"ada"}', 10_000)
-    expect(b.presence.get(a.publicKeyHex)?.state).toEqual({ name: 'ada' })
+    await until(() => JSON.stringify(b.presence.get(a.id)?.state) === '{"name":"ada"}', 10_000)
+    expect(b.presence.get(a.id)?.state).toEqual({ name: 'ada' })
     expect(page.gates.map(gate => gate.relayed.frames)).toEqual(relayedBefore)
     // Each session keeps trying its stream, soon (within the 4 s cap)
     await until(() => page.gates.every((gate, i) => (gate.streams ?? 0) >= streamsBefore[i]! + 2), 10_000)
     expect(page.gates.every((gate, i) => (gate.streams ?? 0) >= streamsBefore[i]! + 2)).toBe(true)
     for (const gate of page.gates) gate.socketDown = false
     await b.presence.set({ name: 'bea' })
-    await until(() => JSON.stringify(a.presence.get(b.publicKeyHex)?.state) === '{"name":"bea"}', 10_000)
-    expect(a.presence.get(b.publicKeyHex)?.state).toEqual({ name: 'bea' })
+    await until(() => JSON.stringify(a.presence.get(b.id)?.state) === '{"name":"bea"}', 10_000)
+    expect(a.presence.get(b.id)?.state).toEqual({ name: 'bea' })
   }, 120_000)
 
   it('a visitor on a page it only reads hears signals and sends none: no frame, no refusal', async () => {
@@ -602,8 +588,7 @@ describe('signals on the mesh and the relay', () => {
     const host = {
       ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
       relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
-        const devices = (await service.authorityRegisters(logId)).devices
-        const author = verifyLogSignalFrame(frame, logId, keyId => devices.get(`pid:${keyId}`) ?? null).author
+        const author = verifyLogSignalFrame(frame, logId, id => [owner, visitor].find(who => who.id === id)?.publicKeyHex ?? null).author
         sent.set(author, (sent.get(author) ?? 0) + 1)
         try { return await service.relaySignalFrame(logId, frame, to) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
       },
@@ -627,17 +612,17 @@ describe('signals on the mesh and the relay', () => {
       void (async () => { for await (const s of guest.signals.subscribe({ topics: ['feed'], signal: stop.signal })) heard.push(s.payload) })()
       member.presence.start()
       member.signals.join('feed')
-      await until(() => guest.presence.get(owner.publicKeyHex)?.online === true, 10_000)
+      await until(() => guest.presence.get(owner.id)?.online === true, 10_000)
       await member.signals.send('feed', 'news')
       await until(() => heard.length > 0, 5_000)
       expect(heard).toEqual(['news'])
       // Refreshes come and go (every 500 ms): the visitor still sends nothing
       await new Promise(resolve => setTimeout(resolve, 2_000))
       await expect(guest.signals.send('feed', 'hi')).rejects.toThrow('SIGNAL_UNAUTHORIZED')
-      expect(sent.get(visitor.publicKeyHex) ?? 0).toBe(0)
-      expect(refused.get(visitor.publicKeyHex) ?? 0).toBe(0)
+      expect(sent.get(visitor.id) ?? 0).toBe(0)
+      expect(refused.get(visitor.id) ?? 0).toBe(0)
       expect([...refused.values()].reduce((x, y) => x + y, 0)).toBe(0)
-      expect(sent.get(owner.publicKeyHex) ?? 0).toBeGreaterThan(0)
+      expect(sent.get(owner.id) ?? 0).toBeGreaterThan(0)
       stop.abort()
     } finally {
       await guest.close()
@@ -648,7 +633,7 @@ describe('signals on the mesh and the relay', () => {
   it('presence: a member republishes a burst of opening links as one frame, and no member forwards a frame to a neighbour linked to its author', async () => {
     const page = await meshPage(5, { presenceTtlMs: 60_000 })
     const apps = page.apps
-    const keys = page.identities.map(id => id.publicKeyHex)
+    const keys = page.identities.map(i => i.id)
     // Distinct presence frames of member 1 that any member hears (each frame reaches at least the
     // members linked to 1 when it goes out)
     const heard = new Set<number>()
@@ -685,7 +670,7 @@ describe('signals on the mesh and the relay', () => {
   it('presence reaches every member over the links of a partial mesh, though forwarders skip neighbours linked to the author', async () => {
     const members = [...Array(10).keys()]
     const page = await meshPage(10, { presenceTtlMs: 60_000 })
-    const keys = page.identities.map(id => id.publicKeyHex)
+    const keys = page.identities.map(i => i.id)
     // The neighbour ring, and the group rings of the topics members join as their presence shows
     // them (more links, which may link one member to all): wait until the links stop changing
     const want = expectedLinks(page, members)
@@ -747,7 +732,7 @@ describe('signals on the mesh and the relay', () => {
   it('a member whose link to the author just closed hears its presence from the others, though its presence still declares that link', async () => {
     const members = [0, 1, 2, 3]
     const page = await meshPage(4, { presenceTtlMs: 60_000 })
-    const keys = page.identities.map(id => id.publicKeyHex)
+    const keys = page.identities.map(i => i.id)
     const digests = page.apps.map((a, i) => linkDigestOf(keys[i]!, a.signals.session))
     const linked = (i: number) => page.apps[i]!.peers.list().map(p => keys.indexOf(p.peer)).sort()
     const declared = (by: number, of: number) => (page.apps[by]!.presence.get(keys[of]!)?.links ?? []).map(d => digests.indexOf(d)).sort()
@@ -776,7 +761,7 @@ describe('signals on the mesh and the relay', () => {
   it('a closing session\'s offline presence reaches every linked member at once, though its links still held the frame when it closed them and its process exits right after', async () => {
     const members = [0, 1, 2]
     const page = await meshPage(3, { presenceTtlMs: 60_000 })
-    const keys = page.identities.map(id => id.publicKeyHex)
+    const keys = page.identities.map(i => i.id)
     const online = (by: number, of: number) => page.apps[by]!.presence.get(keys[of]!)?.online === true
     // Attached at both ends, not merely connected: the network lists a link while its handshake
     // still runs, and presence shows online over the relay by then
@@ -822,7 +807,7 @@ describe('signals on the mesh and the relay', () => {
 
   it('a closing session waits a bounded while for a stuck link to send its offline presence', async () => {
     const page = await meshPage(2, { presenceTtlMs: 60_000 })
-    const keys = page.identities.map(id => id.publicKeyHex)
+    const keys = page.identities.map(i => i.id)
     await until(() => JSON.stringify(page.network.links()) === JSON.stringify(expectedLinks(page, [0, 1])) && page.apps[0]!.presence.get(keys[1]!)?.online === true, 60_000)
     expect(page.network.links()).toEqual(expectedLinks(page, [0, 1]))
     // 1's link holds what it sends for 10 s: the close gives up on it (250 ms) and does not wait
@@ -852,7 +837,7 @@ it('pushes one signal with one authority evaluation, isolating listener failures
   const signal: RelayedSignal = { topic: LOG_CHANGED_SIGNAL, from: 'host', to: null, seq: 1, sentAtMs: 1,
     payload: { mark: 'mark', entries: ['public'], sealed: [['private', ['hidden']]], lockboxes: true } }
   const filtered = { ...signal, payload: { mark: 'mark', entries: ['public'] } }
-  const listeners = [guest.publicKeyHex, owner.publicKeyHex, guest.publicKeyHex]
+  const listeners = [guest.id, owner.id, guest.id]
   const before = authorityEvaluationCounters.evaluations
   const views = await host.signalForMany(logId, listeners, signal)
   expect(views).toEqual([filtered, signal, filtered])

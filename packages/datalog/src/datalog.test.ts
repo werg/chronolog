@@ -1,3 +1,4 @@
+import { encodeCanonicalCbor } from '@chronolog/canonical'
 import { describe, expect, it } from 'vitest'
 
 import { FUEL_AND_NOTIFICATIONS_RULES } from './fuel-notifications.js'
@@ -98,6 +99,13 @@ describe('@chronolog/datalog values', () => {
     const tupleDecoded = decodeTuple(tupleEncoded)
     expect(tupleDecoded).toHaveLength(3)
     expect(valuesEqual(tupleDecoded[2]!, recA)).toBe(true)
+  })
+
+  it('writes numbers of any size as canonical CBOR does', () => {
+    for (const n of [0n, 23n, 24n, 0xffn, 0x100n, 0xffffn, 0x1_0000n, 0xffff_ffffn, 0x1_0000_0000n, 1_800_000_000_000n, BigInt(Number.MAX_SAFE_INTEGER), 0xffff_ffff_ffff_ffffn, 0x1_0000_0000_0000_0000n, -1n, -(2n ** 40n)]) {
+      expect([n, encodeTuple([vInt(n)])]).toEqual([n, encodeCanonicalCbor([[2n, n]])])
+      expect(encodeValue(vInt(n))).toEqual(encodeCanonicalCbor([2n, n]))
+    }
   })
 
   it('computes mathematical floor buckets and domain-separated hash keys', () => {

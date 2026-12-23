@@ -66,13 +66,13 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       creator: m1,
       domains: [{ domain: 'release', isDefaultDomain: true, topics: ['source', 'builders', 'packages', 'releases'] }],
     })
-    const initial = { authoritySeq: 0, signers: [m1.publicKeyHex, m2.publicKeyHex, m3.publicKeyHex].sort(), threshold: 2 }
+    const initial = { authoritySeq: 0, signers: [m1.id, m2.id, m3.id].sort(), threshold: 2 }
 
     // Rotation 0 -> 1: replace m3 with m4 (signed by m1 & m2)
     const rot1 = signQuorumRotationCert([m1, m2], {
       logId: genesis.logId,
       authoritySeq: 1,
-      nextSigners: [m1.publicKeyHex, m2.publicKeyHex, m4.publicKeyHex],
+      nextSigners: [m1.id, m2.id, m4.id],
       nextThreshold: 2,
       effectiveAtMs: 1_000,
     })
@@ -80,7 +80,7 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     const rot2 = signQuorumRotationCert([m1, m4], {
       logId: genesis.logId,
       authoritySeq: 2,
-      nextSigners: [m1.publicKeyHex, m4.publicKeyHex],
+      nextSigners: [m1.id, m4.id],
       nextThreshold: 2,
       effectiveAtMs: 2_000,
     })
@@ -102,11 +102,11 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     expect(okOffline.ok).toBe(true)
     if (okOffline.ok) {
       expect(okOffline.state.authoritySeq).toBe(2)
-      expect(okOffline.state.signers).toEqual([m1.publicKeyHex, m4.publicKeyHex].sort())
+      expect(okOffline.state.signers).toEqual([m1.id, m4.id].sort())
     }
 
     // Follower already bootstrapped at seq 1 skips rot1 and applies rot2 cleanly
-    const okFrom1 = verifyExportedViewCutQuorum(cut, { authoritySeq: 1, signers: [m1.publicKeyHex, m2.publicKeyHex, m4.publicKeyHex].sort(), threshold: 2 })
+    const okFrom1 = verifyExportedViewCutQuorum(cut, { authoritySeq: 1, signers: [m1.id, m2.id, m4.id].sort(), threshold: 2 })
     expect(okFrom1.ok).toBe(true)
 
     // Mutation 1: Missing intermediate rotation (rot1 omitted) fails closed
@@ -210,8 +210,8 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
       finality: { signers: { keys: [owner.publicKeyHex] }, quorum: 1, slackMs: 50, intervalMs: 0 },
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['notes'] }],
     })
-    await admitPrincipal(host, pageGenesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
-    await admitPrincipal(host, pageGenesis.logId, { admitter: owner, principalHex: reader.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, pageGenesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
+    await admitPrincipal(host, pageGenesis.logId, { admitter: owner, principalHex: reader.id, role: 'reader' })
 
     const open = () => LogApplicationSession.open({ genesis: pageGenesis, identity: owner, host, now: () => clock, store: new MemoryBytesStore(), syncIntervalMs: 0 })
     const app = await open()
@@ -431,10 +431,10 @@ describe('Workstream A: Quorum cuts, selective Prolly import, pending chunks, an
     const [owner, m1, m2, m3] = [createLogIdentity(), createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const genesis = (keys: readonly unknown[]) => ({ creatorPublicKeyHex: owner.publicKeyHex, settlement: { signers: { keys }, quorum: 2 } })
     const keys = [m1, m2, m3].map(m => m.publicKeyHex)
-    expect(deriveInitialQuorumFromGenesis(genesis(keys), 'channel/main')).toEqual({ authoritySeq: 0, signers: [...keys].sort(), threshold: 2 })
+    expect(deriveInitialQuorumFromGenesis(genesis(keys), 'channel/main')).toEqual({ authoritySeq: 0, signers: [m1.id, m2.id, m3.id].sort(), threshold: 2 })
     // One key weighs 3: two of three by count is not this committee's quorum
     expect(deriveInitialQuorumFromGenesis(genesis([{ key: keys[0], weight: 3 }, keys[1], keys[2]]), 'channel/main'))
-      .toEqual({ authoritySeq: 0, signers: [owner.publicKeyHex], threshold: 1 })
+      .toEqual({ authoritySeq: 0, signers: [owner.id], threshold: 1 })
   })
 
   it('enforces private-channel confidentiality boundary and schema-safe migration / rollback decisions', () => {

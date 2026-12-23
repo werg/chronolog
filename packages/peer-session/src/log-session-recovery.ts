@@ -194,7 +194,7 @@ export async function restoreHost(session: LogSessionRecoveryAccess): Promise<{ 
         group,
         epoch,
         epochKey: key,
-        recipientPublicKeyHex: session.identity.publicKeyHex,
+        recipientHex: session.identity.publicKeyHex,
         recipientWrapPublicKey: session.identity.wrapPublicKey,
         ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}),
       }))

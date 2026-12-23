@@ -13,9 +13,9 @@
 import {
   areSignerChanges, askSigners, isSignersWord, MAX_SIGNERS, saySigners, type SignerChange, type SignerList, type Signers, type SignersState, type SignersWord,
 } from '@chronolog/authority/signers'
-import { bytesToHex, compareBytes, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
+import { authorId, bytesToHex, compareBytes, hexToBytes, sameStep, type StepName } from '@chronolog/canonical'
 import { verifyMLDSA65Sync } from '@chronolog/crypto'
-import { authorId, copiesRootBy, copyBySealing, entriesMessage, entryId, readVote, shownPartRoot, type EntryHead, type EntryPart, type EntrySeal, type ShownPart } from '@chronolog/kernel'
+import { copiesRootBy, copyBySealing, entriesMessage, entryId, readVote, shownPartRoot, type EntryHead, type EntryPart, type EntrySeal, type ShownPart } from '@chronolog/kernel'
 import { type Answer, check } from './check.js'
 import type { Path } from './value.js'
 

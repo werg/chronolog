@@ -27,6 +27,8 @@ export const LogStoreKeys = {
   recipientLockboxes: (logId: string, recipientHex: string) => `log/${logId}/lbr/${recipientHex}/`,
   recipientLockbox: (logId: string, recipientHex: string, group: string, epoch: number) =>
     `log/${logId}/lbr/${recipientHex}/${seg(group)}/${pad(epoch)}`,
+  /** The key behind an id (`LogKeys`), as long as the log is here. */
+  key: (logId: string, id: string) => `log/${logId}/id/${id}`,
   view: (logId: string, viewName: string, cutTimeMs: number) => `log/${logId}/xv/${seg(viewName)}/${pad(cutTimeMs)}`,
   latestView: (logId: string, viewName: string) => `log/${logId}/xvl/${seg(viewName)}`,
   nonce: (key: string) => `nonce/${seg(key)}`,

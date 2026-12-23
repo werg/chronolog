@@ -48,7 +48,7 @@ it('relays signals between two sessions over real WebSockets, and refuses after 
     a.presence.start()
     b.presence.start()
     await a.presence.set({ name: 'ada' })
-    await vi.waitFor(() => expect(b.presence.get(owner.publicKeyHex)?.state).toEqual({ name: 'ada' }), { timeout: 10_000, interval: 20 })
+    await vi.waitFor(() => expect(b.presence.get(owner.id)?.state).toEqual({ name: 'ada' }), { timeout: 10_000, interval: 20 })
     expect(sockets.stats.sockets).toBeGreaterThanOrEqual(2)
     expect(sockets.stats.relayed).toBeGreaterThan(0)
     // Another protocol number, or none: taken, and closed with the reason a page can read

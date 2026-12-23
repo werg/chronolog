@@ -1,6 +1,7 @@
+import type { LogKeys } from './log-keys.js'
+import { LOG_CHECKPOINT_FORMAT, type LogCheckpointBase, sameCheckpointBase, type LogBase } from './log-session-checkpoint-format.js'
 import { NO_LOG_ROWS } from './log-rows.js'
 import type { DomainStates } from './log-session-states.js'
-import { LOG_CHECKPOINT_FORMAT, type LogBase, type LogCheckpointBase, sameCheckpointBase } from './log-session-checkpoint-format.js'
 import type { KeptEntry } from './entry-log.js'
 import type { StoredLogEntry } from './log-session-types.js'
 import type { SeatSecrets } from './seat-secrets.js'
@@ -56,6 +57,7 @@ export interface LogSessionPersistenceAccess {
   readonly pseudonymSeeds: Map<string, Uint8Array>
   readonly groupKeys: Map<string, Map<number, Uint8Array>>
   readonly seatSecrets: SeatSecrets
+  readonly keys: LogKeys
   readonly domainSpecs: Map<string, DomainRecord>
   readonly knownFacts: Map<string, Map<string, SignedFact>>
   ingestClaims(domain: string, fact: SignedFact, timeMs?: number): void
@@ -108,6 +110,7 @@ export async function restore(session: LogSessionPersistenceAccess): Promise<voi
     byEpoch.set(k.epoch, k.key)
   }
   session.seatSecrets.restore(loaded.seatSecrets)
+  session.keys.restore(loaded.keys)
   // Before any fold: a claim disproved in an earlier session is never shown again
   for (const d of loaded.disproofs) if (typeof d.disproof === 'string') session.disproved.add(d.disproof)
   for (const [d, c] of loaded.serviceCursors) { session.serviceCursors.set(d, c.entries); session.voteCursors.set(d, c.votes) }
@@ -208,6 +211,7 @@ export async function syncFromStore(session: LogSessionPersistenceAccess): Promi
     session.setGroupKey(k.group, k.epoch, k.key, k.pseudonymSeed)
   }
   session.seatSecrets.restore(loaded.seatSecrets)
+  session.keys.restore(loaded.keys)
   const changed: string[] = []
   session.changeSource = 'store'
   try {

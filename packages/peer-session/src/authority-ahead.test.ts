@@ -24,7 +24,7 @@ async function page() {
   const host = new LogService({ identity: notary, store: new MemoryBytesStore(), now, autoVote: false })
   const genesis = await createLog(host, { creator: owner, createdAtMs: clock.t, finality: notaryPolicy(notary.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
     domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }, { domain: 'quiet', isDefaultDomain: false, topics: ['quiet'] }] })
-  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.publicKeyHex, role: 'admin' })
+  await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: admin.id, role: 'admin' })
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
   const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
   await setup.bootFromHost()
@@ -87,7 +87,7 @@ function slowSandbox() {
 /** One write under a checkpoint of the app (or none), three more, a change of the authority (or none), then the authority's checkpoint past all of it. */
 async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
   const p = await page(), app = await p.open(p.owner)
-  if (change !== 'admitted') await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.publicKeyHex, role: 'writer' })
+  if (change !== 'admitted') await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.id, role: 'writer' })
   await app.write('counter', 'inc', { first: true })
   await p.settle(app)
   if (covered) expect(await app.publishCheckpoint('app')).toHaveLength(1)
@@ -96,7 +96,7 @@ async function pair(change: 'none' | 'removed' | 'admitted', covered: boolean) {
     for (let i = 0; i < 3; i++, writes++) await app.write('counter', 'inc', { i })
     const before = p.clock.t
     p.clock.t += 10
-    await app.admitMember({ principalHex: p.writer.publicKeyHex, role: 'writer' })
+    await app.admitMember({ principalHex: p.writer.id, role: 'writer' })
     p.clock.t += 10
     // Dated before it was given the right to write: refused for good, also by who knows of the right alone
     const member = await p.open(p.writer)
@@ -288,7 +288,7 @@ describe('a change of rights the log refused as late', () => {
     const p = await page(), app = await p.open(p.owner), change = changer(p)
     await change(role('read', 'write'))
     p.clock.t += 5
-    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.publicKeyHex, role: 'helper' })
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.id, role: 'helper' })
     await app.write('counter', 'inc', { first: true })
     await p.settle(app)
     const member = await p.open(p.writer), dated = p.clock.t
@@ -316,7 +316,7 @@ describe('a change of rights the log refused as late', () => {
     const p = await page(), app = await p.open(p.owner), change = changer(p)
     await change(role('read', 'write'))
     p.clock.t += 5
-    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.publicKeyHex, role: 'helper' })
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.id, role: 'helper' })
     const member = await p.open(p.writer), dated = p.clock.t
     p.clock.t += 10
     for (let i = 0; i < 3; i++) await member.write('counter', 'inc', { i })
@@ -371,12 +371,12 @@ describe('a change of rights the log refused as late', () => {
 
   it('keeps nothing of a fold going on under a forged authority checkpoint when that is dropped', async () => {
     const p = await page(), app = await p.open(p.owner)
-    await app.admitMember({ principalHex: p.writer.publicKeyHex, role: 'writer' })
+    await app.admitMember({ principalHex: p.writer.id, role: 'writer' })
     const member = await p.open(p.writer)
     await member.write('counter', 'inc', {})
     await p.settle(app, member)
     // Without the writer: what it writes from here on folds to nothing under it
-    await p.publish(app, otherAuthority((await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { revoked: new Set([p.writer.publicKeyHex]) }))
+    await p.publish(app, otherAuthority((await app.session.exportCheckpoint(AUTHORITY_DOMAIN))!, { revoked: new Set([p.writer.id]) }))
     expect(await app.publishCheckpoint('app')).toHaveLength(1)
     await app.write('counter', 'inc', {})
     await app.caughtUp()
@@ -411,7 +411,7 @@ describe('a change of rights the log refused as late', () => {
     const p = await page(), change = changer(p)
     await change(role('read', 'write'))
     p.clock.t += 5
-    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.publicKeyHex, role: 'helper' })
+    await admitPrincipal(p.host, p.genesis.logId, { admitter: p.owner, principalHex: p.writer.id, role: 'helper' })
     let down = false
     const flaky = new Proxy(p.host, { get(target, key) {
       const value = Reflect.get(target, key) as unknown

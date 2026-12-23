@@ -68,7 +68,7 @@ describe('the authority view', () => {
       view.ingest(facts)
       for (const i of [...asked, ...asked]) {
         const table = view.grants(at[i]!)
-        expect([table[ada.publicKeyHex]?.includes('administrator'), table[ben.publicKeyHex]?.includes('writer')], `${asked.join()} at ${i}`).toEqual(held[i])
+        expect([table[ada.id]?.includes('administrator'), table[ben.id]?.includes('writer')], `${asked.join()} at ${i}`).toEqual(held[i])
         // As the check of a single right says
         expect([view.can(ada.publicKeyHex, 'bind', 'page', at[i]!), view.can(ben.publicKeyHex, 'write', 'page', at[i]!)]).toEqual(held[i])
       }

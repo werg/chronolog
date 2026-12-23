@@ -169,12 +169,12 @@ describe('Milestone 3: narrow courier role', () => {
     await (await ownerApp.write('notes', 'add', { text: 'before the keyring' })).finalized()
     // The keyring is not online: its admitter states its wrap key and seals it the keys at once
     const wrapKeyHex = bytesToHex(keyring.wrapPublicKey)
-    await ownerApp.admitMember({ principalHex: keyring.publicKeyHex, role: 'courier', keyringScope: 'home', wrapKeyHex })
-    expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.publicKeyHex)).not.toBeNull()
+    await ownerApp.admitMember({ principalHex: keyring.id, role: 'courier', keyringScope: 'home', wrapKeyHex })
+    expect(await host.fetchLockbox(genesis.logId, 'default', 1, keyring.id)).not.toBeNull()
     // A wrap key the member published itself is never replaced
-    const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.publicKeyHex, wrapKeyHex }])
+    const stated = await ownerApp.session.submitAuthority([{ relation: 'member_wrap_key', principalHex: owner.id, wrapKeyHex }])
     expect(stated.ok).toBe(true)
-    expect((await host.authorityRegisters(genesis.logId)).wrapKeys.get(owner.publicKeyHex)).toBe(bytesToHex(owner.wrapPublicKey))
+    expect((await host.authorityRegisters(genesis.logId)).wrapKeys.get(owner.id)).toBe(bytesToHex(owner.wrapPublicKey))
     await ownerApp.close()
 
     // Nobody else online: a new device of the account joins and waits for keys

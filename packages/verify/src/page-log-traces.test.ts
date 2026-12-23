@@ -23,7 +23,7 @@ import {
 import { ContentAddressedStore, MemoryBytesStore, casRef, putPackageDag } from '@chronolog/records'
 import { lyingAbout } from '../../peer-session/src/checkpoint-state-fixture.js'
 import {
-  admitAs, admitPrincipal, deviceSubjectOf, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
+  admitAs, admitPrincipal, createLog, createLogIdentity, encodeCheckpointBundle, generateEpochKey, groupEpoch,
   LogApplicationSession, LogService, LogSession, notaryPolicy, publishCheckpointClaim, removeDeviceAndRotateGroup,
   sealGroupLockbox, type LogPrincipalIdentity,
 } from '@chronolog/peer-session'
@@ -62,13 +62,13 @@ describe('live page-log traces against the TLA+ specifications', () => {
     closes.push(() => cluster.close())
     const host = new LogService({ now: () => cluster.virtualTimeMs })
     const [a, b, c] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
-    const names = new Map<string, string>([[a.publicKeyHex, 'a'], [b.publicKeyHex, 'b'], [c.publicKeyHex, 'c']])
+    const names = new Map<string, string>([[a.id, 'a'], [b.id, 'b'], [c.id, 'c']])
     const group = bytesToHex(sha256Sync(utf8('traces:key-group')))
     const keys = new Map<number, Uint8Array>([[1, generateEpochKey()]])
     const genesis = await createLog(host, { creator: a, domains: [{ domain: 'team', privacy: { content: { group } }, isDefaultDomain: true, topics: ['notes'] }],
-      initialGroups: [groupEpoch(group, keys.get(1)!)], initialAuthority: admitAs(b.publicKeyHex, 'writer') })
+      initialGroups: [groupEpoch(group, keys.get(1)!)], initialAuthority: admitAs(b.id, 'writer') })
     const seal = (epoch: number, to: readonly LogPrincipalIdentity[]) => Promise.all(to.map(m => sealGroupLockbox({
-      logId: genesis.logId, group, epoch, epochKey: keys.get(epoch)!, recipientPublicKeyHex: m.publicKeyHex, recipientWrapPublicKey: m.wrapPublicKey,
+      logId: genesis.logId, group, epoch, epochKey: keys.get(epoch)!, recipientHex: m.id, recipientWrapPublicKey: m.wrapPublicKey,
     })))
 
     const peer = (id: string, identity: LogPrincipalIdentity) => cluster.addPeer({ id, identity, host, genesis, programs: [NOTES],
@@ -88,22 +88,22 @@ describe('live page-log traces against the TLA+ specifications', () => {
       const registers = pa.session.authority!.latest().registers
       const current = registers.groups.get(group)!.currentEpoch - 1
       const members = [a, b, c]
-      const held = await pa.session.lockboxPresence(members.flatMap(m => [0, 1, 2, 3].map(e => ({ group, epoch: e + 1, recipientHex: m.publicKeyHex }))))
-      const holds = (m: LogPrincipalIdentity, e: number) => held.has(`${group}@${e + 1}:${m.publicKeyHex}`)
+      const held = await pa.session.lockboxPresence(members.flatMap(m => [0, 1, 2, 3].map(e => ({ group, epoch: e + 1, recipientHex: m.id }))))
+      const holds = (m: LogPrincipalIdentity, e: number) => held.has(`${group}@${e + 1}:${m.id}`)
       // A removed device stays known to the registers (as removed): active is admitted and not removed
-      const active = members.filter(m => registers.devices.has(deviceSubjectOf(m.publicKeyHex)) && !registers.revoked.has(m.publicKeyHex) && !(registers.withdrawn?.has(m.publicKeyHex) ?? false))
-      for (const m of active) everActive.add(m.publicKeyHex)
+      const active = members.filter(m => registers.devices.has(m.id) && !registers.revoked.has(m.id) && !(registers.withdrawn?.has(m.id) ?? false))
+      for (const m of active) everActive.add(m.id)
       const firstHeld = (m: LogPrincipalIdentity) => [0, 1, 2, 3].find(e => holds(m, e))
-      const removedAt = (m: LogPrincipalIdentity) => !everActive.has(m.publicKeyHex) || active.includes(m) ? 0
+      const removedAt = (m: LogPrincipalIdentity) => !everActive.has(m.id) || active.includes(m) ? 0
         : [0, 1, 2, 3].find(e => e <= current && !holds(m, e)) ?? 0
       const envelopes = (await cluster.factsOf('b')).find(d => d.domain === 'team')?.envelopes ?? []
       const notes = (pa.session.getEngine('team').getTopicState('notes') ?? []) as string[]
       return {
-        activeMembers: { $tlaSet: active.map(m => names.get(m.publicKeyHex)!).sort() },
-        removedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.publicKeyHex)!, removedAt(m)])),
-        joinedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.publicKeyHex)!, firstHeld(m) ?? 0])),
+        activeMembers: { $tlaSet: active.map(m => names.get(m.id)!).sort() },
+        removedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.id)!, removedAt(m)])),
+        joinedAtEpoch: Object.fromEntries(members.map(m => [names.get(m.id)!, firstHeld(m) ?? 0])),
         currentEpoch: current,
-        epochHolders: { $tlaFn: [0, 1, 2, 3].map(e => [e, { $tlaSet: members.filter(m => holds(m, e)).map(m => names.get(m.publicKeyHex)!).sort() }]) },
+        epochHolders: { $tlaFn: [0, 1, 2, 3].map(e => [e, { $tlaSet: members.filter(m => holds(m, e)).map(m => names.get(m.id)!).sort() }]) },
         offlineOpEpoch: envelopes.length === 0 ? 0 : Math.max(...envelopes.map(e => e.epoch)) - 1,
         offlineApplied: notes.filter(t => t === 'offline-b').length,
       }
@@ -118,7 +118,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
 
     // c is admitted with a lockbox for every epoch held so far (as #deliverKeys seals them)
     cluster.advanceTime(100)
-    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: c.publicKeyHex, role: 'writer', lockboxes: await seal(1, [c]) })
+    await admitPrincipal(host, genesis.logId, { admitter: a, principalHex: c.id, role: 'writer', lockboxes: await seal(1, [c]) })
     await pc.session.syncWithHost()
     await pc.session.fetchGroupKeys()
     expect(pc.session.getGroupKey(group, 1)).not.toBeNull()
@@ -175,7 +175,7 @@ describe('live page-log traces against the TLA+ specifications', () => {
     const owner = createLogIdentity(), writer = createLogIdentity()
     const genesis = await createLog(host, { creator: owner, finality: notaryPolicy(service.publicKeyHex, { slackMs: SLACK, intervalMs: 0 }),
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['counter'] }] })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.publicKeyHex, role: 'writer' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: writer.id, role: 'writer' })
     const cas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({ logId: genesis.logId, identity: owner, host, domains: genesis.domains, modules: { cas, sandbox: new QuickJsSandbox() }, now })
     await setup.bootFromHost()

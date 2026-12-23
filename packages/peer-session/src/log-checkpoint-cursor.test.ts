@@ -313,7 +313,7 @@ describe('signed roots: the fold cursor moves past a cut only with its verified 
       const device = await LogApplicationSession.open({ genesis, identity: member, host, store: new MemoryBytesStore(), syncIntervalMs: 0, now })
       await device.caughtUp()
       expect(device.session.heldForCheckpoint('app')).toBe(true)
-      await app.admitMember({ principalHex: member.publicKeyHex, role: 'reader' })
+      await app.admitMember({ principalHex: member.id, role: 'reader' })
       await device.caughtUp()
       await app.sync()
       if (peerFirst) {

@@ -7,10 +7,10 @@
  * (`branchAdmissionOf`).
  * Import nothing here but dependency-free protocol modules: reducers bundle this file as is.
  */
-import { SIGNING_PUBLIC_KEY_HEX } from './standard-constants.js'
 
 export interface BranchReadPrincipal {
   readonly accountId?: string | null
+  /** Its devices, by the ids of their keys. */
   readonly keys?: readonly string[]
   readonly linkId?: string | null
   readonly inviteIds?: readonly string[]
@@ -36,7 +36,7 @@ export interface BranchPolicyWrite {
 
 export interface BranchPolicyLike {
   readonly kind?: 'shared' | 'personal'
-  readonly owner?: { readonly accountId?: string; readonly publicKey?: string }
+  readonly owner?: { readonly accountId?: string; readonly key?: string }
   readonly read?: BranchPolicyRead
   readonly write?: BranchPolicyWrite
 }
@@ -47,24 +47,22 @@ export interface BranchStateLike {
   readonly routes?: Readonly<Record<string, string | undefined>>
 }
 
-/** The parts of an admitted member's record branch policy reads. */
+/** What branch policy reads of an admitted device: its account and the account's organization groups as they were attested when it joined. */
 export interface BranchAdmissionMemberLike {
-  readonly publicKey: string
+  readonly id: string
   readonly administrator?: boolean
-  readonly attested?: {
-    readonly accountId?: string
-    readonly attestation?: { readonly payload?: { readonly publicKey?: string; readonly groups?: readonly unknown[] } }
-  }
+  readonly accountId?: string
+  readonly groups?: readonly string[]
 }
 
 /** What branch policy asks of the log's admissions. */
 export interface BranchAdmission {
-  /** May `key` administer the log (`can('administrator', key)`)? */
-  isAdministrator(key: string): boolean
-  /** The admitted record of `key`, if any. */
-  member(key: string): BranchAdmissionMemberLike | undefined
-  /** Visits every admitted `[key, record]` until `visit` returns true. */
-  visit(visit: (record: BranchAdmissionMemberLike, key: string) => boolean): void
+  /** May the device with this id administer the log (`can('administrator', id)`)? */
+  isAdministrator(id: string): boolean
+  /** Its admitted record, if any. */
+  member(id: string): BranchAdmissionMemberLike | undefined
+  /** Visits every admitted record until `visit` returns true. */
+  visit(visit: (record: BranchAdmissionMemberLike) => boolean): void
 }
 
 /**
@@ -74,7 +72,7 @@ export interface BranchAdmission {
  */
 export function branchAdmissionOf(ctx: { can?(role: string, key: string): boolean } | null | undefined): BranchAdmission {
   return {
-    isAdministrator: key => typeof ctx?.can === 'function' && ctx.can('administrator', key),
+    isAdministrator: id => typeof ctx?.can === 'function' && ctx.can('administrator', id),
     member: () => undefined,
     visit: () => {},
   }
@@ -82,12 +80,12 @@ export function branchAdmissionOf(ctx: { can?(role: string, key: string): boolea
 
 /** A `BranchAdmission` over a list of admitted records (an administrator is flagged on its record). */
 export function branchAdmissionFromMembers(list: readonly BranchAdmissionMemberLike[]): BranchAdmission {
-  const byKey = new Map<string, BranchAdmissionMemberLike>()
-  for (const m of list) byKey.set(m.publicKey, m)
+  const byId = new Map<string, BranchAdmissionMemberLike>()
+  for (const m of list) byId.set(m.id, m)
   return {
-    isAdministrator: key => byKey.get(key)?.administrator === true,
-    member: key => byKey.get(key),
-    visit: visit => { for (const [key, m] of byKey) if (visit(m, key)) return },
+    isAdministrator: id => byId.get(id)?.administrator === true,
+    member: id => byId.get(id),
+    visit: visit => { for (const m of byId.values()) if (visit(m)) return },
   }
 }
 
@@ -99,28 +97,19 @@ const objectOr = <T>(value: unknown, fallback: T): T => value !== null && typeof
 
 /** The attested account of an admitted `author`, or null. */
 export function branchAttestedAccount(admission: BranchAdmission, author: string): string | null {
-  if (typeof author !== 'string' || !SIGNING_PUBLIC_KEY_HEX.test(author)) return null
-  const accountId = admission.member(author)?.attested?.accountId
-  return typeof accountId === 'string' ? accountId : null
+  return nonEmpty(admission.member(author)?.accountId)
 }
 
 /**
- * The org groups the host attested for `principal`: `attested.attestation.payload.groups` of the
- * admitted records of its keys (or of its account), which admission verified against the host key
- * when it recorded them. A principal never names its own groups.
+ * The organization groups of `principal`: those in the admitted records of its devices, or of its account.
+ * A principal never names its own groups.
  */
 export function branchAttestedGroups(admission: BranchAdmission, principal: BranchReadPrincipal): Set<string> {
   const held = new Set<string>()
   const keys = strings(principal.keys)
   const accountId = nonEmpty(principal.accountId)
-  admission.visit((record, key) => {
-    if (!SIGNING_PUBLIC_KEY_HEX.test(key) || record === null || typeof record !== 'object') return false
-    const attested = record.attested
-    const payload = attested?.attestation?.payload
-    if (!payload || !Array.isArray(payload.groups) || payload.publicKey !== key) return false
-    if (keys.includes(key) || (accountId !== null && attested?.accountId === accountId)) {
-      for (const g of payload.groups) if (typeof g === 'string' && g) held.add(g.toLowerCase())
-    }
+  admission.visit(({ id, accountId: account, groups }) => {
+    if (keys.includes(id) || (accountId !== null && account === accountId)) for (const g of strings(groups)) if (g) held.add(g.toLowerCase())
     return false
   })
   return held
@@ -153,7 +142,7 @@ export function evaluateBranchRead(
     for (const inv of strings(p.inviteIds)) if (inv && links.includes('invite:' + inv)) return { allowed: true, hidden }
   }
   const readKeys = strings(read.keys)
-  if (keys.some(k => owner?.publicKey === k || readKeys.includes(k))) return { allowed: true, hidden }
+  if (keys.some(k => owner?.key === k || readKeys.includes(k))) return { allowed: true, hidden }
   const groups = strings(read.groups)
   if (groups.length > 0) {
     const held = branchAttestedGroups(admission, p)
@@ -171,7 +160,7 @@ export interface ResolvedBranch {
 
 /**
  * The branch `principal` lands on (`$publications` `query({ kind: 'resolveBranch' })`). Priority:
- * `account:<id>` → `pk:<hex>` → `invite:<inviteId>` → `link:<linkId>` → personal branch owned by
+ * `acct:<id>` → `pid:<key id>` → `invite:<inviteId>` → `link:<linkId>` → personal branch owned by
  * the account → `defaultBranch` (null when the principal may not read it).
  */
 export function resolveBranchForPrincipal(
@@ -197,8 +186,8 @@ export function resolveBranchForPrincipal(
   const landed = (branch: string): ResolvedBranch => ({ branch, defaultBranch, personalized: branch !== defaultBranch, readable })
   const accountId = nonEmpty(p.accountId)
   const routed = [
-    ...(accountId !== null ? ['account:' + accountId] : []),
-    ...strings(p.keys).map(pk => 'pk:' + pk),
+    ...(accountId !== null ? ['acct:' + accountId] : []),
+    ...strings(p.keys).map(id => 'pid:' + id),
     ...strings(p.inviteIds).map(inv => 'invite:' + inv),
     ...(nonEmpty(p.linkId) !== null ? ['link:' + p.linkId!] : []),
   ]
@@ -241,7 +230,7 @@ export function branchWriteAllowed(
   if (strings(write.keys).includes(author)) return { ok: true }
   for (const s of strings(write.scopes)) if (ctx.can(s.startsWith('scope:') ? s : 'scope:' + s, author)) return { ok: true }
   const owner = objectOr<NonNullable<BranchPolicyLike['owner']> | null>(policy?.owner, null)
-  if (owner?.publicKey === author) return { ok: true }
+  if (owner?.key === author) return { ok: true }
   if (typeof owner?.accountId === 'string' && write.allowOwnerAccount !== false && branchAttestedAccount(admission, author) === owner.accountId) return { ok: true }
   return { ok: false, code: 'branch_write_forbidden' }
 }

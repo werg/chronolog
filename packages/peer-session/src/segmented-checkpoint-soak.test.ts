@@ -53,7 +53,7 @@ describe('long-history segmented checkpoint compaction soak (10,000 updates)', (
       finality: settlement,
       domains: [{ domain: 'app', isDefaultDomain: true, topics: topicNames }],
     })
-    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.publicKeyHex, role: 'reader' })
+    await admitPrincipal(host, genesis.logId, { admitter: owner, principalHex: readerId.id, role: 'reader' })
 
     const setupCas = new ContentAddressedStore({ store: new MemoryBytesStore() })
     const setup = new LogSession({
