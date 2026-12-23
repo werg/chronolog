@@ -12,7 +12,7 @@ import {
   type QuickJSWASMModule,
 } from 'quickjs-emscripten-core'
 import baseVariant from '@jitl/quickjs-ng-wasmfile-release-sync'
-import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, bytesToHex, decodeUtf8, getOwn, hexToBytes, perfCount, sha256Sync, utf8 } from '@chronolog/canonical'
 import { hmacSha256Sync, verifyMLDSA65Sync } from '@chronolog/crypto'
 import { clearMLDSA65Memo, LOG_PROGRAM_CAPABILITY_NAMES } from '@chronolog/protocol'
 import {
@@ -1175,13 +1175,13 @@ export class QuickJsSandbox {
           // Check if target module is a standalone pure-WASM package (chronolog-pkg/v1 with runtime: 'wasm-pure')
           const targetRef = tryParseCasRef(input.moduleSpecifier) !== null
             ? input.moduleSpecifier
-            : input.imports[input.moduleSpecifier]
+            : getOwn(input.imports, input.moduleSpecifier)
           const targetHash = targetRef !== undefined ? tryParseCasRef(targetRef) : null
           if (targetHash !== null && input.method !== 'derive') {
             const onMissing = (h: string): never => { throw new MissingDependencyError(h, 'module') }
             const inspected = this.#inspectCasModuleSync(targetHash, input.cas, readPartition, onMissing)
             if (inspected.kind === 'package' && inspected.pkg.runtime === 'wasm-pure' && inspected.pkg.wasm !== undefined) {
-              const wasmFileRef = inspected.pkg.files[inspected.pkg.wasm.entry]
+              const wasmFileRef = getOwn(inspected.pkg.files, inspected.pkg.wasm.entry)
               if (wasmFileRef === undefined) return { ok: false, code: 'vm:module_load_error', detail: 'WASM_ENTRY_MISSING' }
               const wasmHash = parseCasRef(wasmFileRef)
               const wasmResult = this.#wasmSandbox.invokeReducer({
@@ -1297,7 +1297,7 @@ export class QuickJsSandbox {
       return null
     }
     const topicState: JsonValue = Object.hasOwn(input.topics, topicName) ? input.topics[topicName]! : null
-    const binding = input.topicBindings?.[topicName]
+    const binding = getOwn(input.topicBindings, topicName)
     if (binding === undefined) {
       return topicState
     }
@@ -1589,7 +1589,7 @@ export class QuickJsSandbox {
       try {
         const inspected = inspectModule(hash)
         if (inspected.kind === 'package') {
-          const exported = inspected.pkg.exports[subpath]
+          const exported = getOwn(inspected.pkg.exports, subpath)
           if (exported !== undefined) return `pkg:${hash}/${exported}`
           // Allow direct file path fallback when subpath starts with './'
           const direct = subpath.startsWith('./') ? subpath.slice(2) : subpath
@@ -1738,7 +1738,7 @@ export class QuickJsSandbox {
             try {
               const inspected = inspectModule(pkgHash)
               if (inspected.kind !== 'package') return { error: new Error(`PACKAGE_EXPECTED:${pkgHash}`) }
-              const fileRef = inspected.pkg.files[filePath]
+              const fileRef = getOwn(inspected.pkg.files, filePath)
               if (fileRef === undefined) return { error: new Error(`PACKAGE_FILE_NOT_FOUND:${pkgHash}/${filePath}`) }
               const fileHash = parseCasRef(fileRef)
               const fileEntry = inspectModule(fileHash)
@@ -1836,12 +1836,12 @@ export class QuickJsSandbox {
             try {
               const inspected = inspectModule(pkgHash)
               if (inspected.kind === 'package') {
-                const exactDep = inspected.pkg.dependencies[requestedName]
+                const exactDep = getOwn(inspected.pkg.dependencies, requestedName)
                 if (exactDep !== undefined) {
                   return resolveCasTargetToCanonical(exactDep, '.')
                 }
                 const { pkgName, subpath } = splitBareSpecifier(requestedName)
-                const scopedDep = inspected.pkg.dependencies[pkgName]
+                const scopedDep = getOwn(inspected.pkg.dependencies, pkgName)
                 if (scopedDep !== undefined) {
                   return resolveCasTargetToCanonical(scopedDep, subpath)
                 }
@@ -1857,12 +1857,12 @@ export class QuickJsSandbox {
           if (input.closedImports === true) {
             return { error: new Error(`MODULE_CLOSED_IMPORTS:${requestedName}`) }
           }
-          const directRef = input.imports[requestedName]
+          const directRef = getOwn(input.imports, requestedName)
           if (directRef !== undefined) {
             return resolveCasTargetToCanonical(directRef, '.')
           }
           const { pkgName, subpath } = splitBareSpecifier(requestedName)
-          const pkgRef = input.imports[pkgName]
+          const pkgRef = getOwn(input.imports, pkgName)
           if (pkgRef !== undefined) {
             return resolveCasTargetToCanonical(pkgRef, subpath)
           }

@@ -1,4 +1,4 @@
-import { decodeUtf8 } from '@chronolog/canonical'
+import { decodeUtf8, getOwn } from '@chronolog/canonical'
 import { assertValidReducersConfig, type ReducersConfig } from '@chronolog/protocol'
 import { parseCasRef, readBlobDag, resolvePackageRelativePath, tryDecodePackageNode, type CasPartition, type ChronologPackageNode, type ContentAddressedStore } from '@chronolog/records'
 import { loadQuickJsModule, MissingDependencyError, QUICKJS_STACK_BYTES, type QuickJsSandboxOptions } from './quickjs-sandbox.js'
@@ -71,7 +71,7 @@ export async function collectReducerModuleImports(
     }
     if (entry.pkg.runtime === 'wasm-pure' && subpath === '.') return { hash, pkg: entry.pkg }
     const direct = subpath.startsWith('./') ? subpath.slice(2) : subpath
-    const path = entry.pkg.exports[subpath] ?? (Object.hasOwn(entry.pkg.files, direct) ? direct : undefined)
+    const path = getOwn(entry.pkg.exports, subpath) ?? (Object.hasOwn(entry.pkg.files, direct) ? direct : undefined)
     if (path === undefined) throw new Error(`PACKAGE_EXPORT_NOT_FOUND:${ref}:${subpath}`)
     return { hash, pkg: entry.pkg, path }
   }
@@ -94,13 +94,13 @@ export async function collectReducerModuleImports(
     }
     const { pkgName, subpath } = splitBare(specifier)
     if (base?.pkg !== undefined) {
-      const exact = base.pkg.dependencies[specifier]
+      const exact = getOwn(base.pkg.dependencies, specifier)
       if (exact !== undefined) return target(exact, '.')
-      const scoped = base.pkg.dependencies[pkgName]
+      const scoped = getOwn(base.pkg.dependencies, pkgName)
       if (scoped !== undefined) return target(scoped, subpath)
     }
-    const alias = config.imports[specifier] === undefined ? pkgName : specifier
-    const ref = config.imports[alias]
+    const alias = Object.hasOwn(config.imports, specifier) ? specifier : pkgName
+    const ref = getOwn(config.imports, alias)
     if (ref === undefined) throw new Error(`MODULE_NOT_FOUND:${specifier}`)
     imports.set(alias, ref)
     return target(ref, alias === specifier ? '.' : subpath)

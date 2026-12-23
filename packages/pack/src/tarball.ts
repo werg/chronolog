@@ -1,5 +1,6 @@
 import { createHash } from 'node:crypto'
 import { gunzipSync } from 'node:zlib'
+import { setOwn } from '@chronolog/canonical'
 import {
   normalizePosixPath,
   putTreeDag,
@@ -127,7 +128,7 @@ export async function ingestTarballToCas(
 ): Promise<{ readonly hash: string; readonly ref: string; readonly tree: ChronologTreeNode; readonly fileCount: number }> {
   const entries = parseCanonicalTarball(archiveBytes, options)
   const files: Record<string, Uint8Array> = {}
-  for (const e of entries) files[e.path] = e.bytes
+  for (const e of entries) setOwn(files, e.path, e.bytes)
   const placed = await putTreeDag(cas, files, options.partition ?? 'public')
   return { ...placed, fileCount: entries.length }
 }

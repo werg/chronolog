@@ -57,6 +57,7 @@ import {
   recipientHoldsSuiteKey,
   parseHexJson,
 } from 'chronolog/keybox';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 
 
 
@@ -592,14 +593,14 @@ export const keyGroups = {
       if(!receiveBridgeValid(b) || b.source===tx.logId)return {ok:false,code:'receive_bridge_invalid'};
       if(Object.hasOwn(bridges,b.id) || Object.keys(bridges).length>=128)return {ok:false,code:'receive_bridge_exists_or_limit'};
       if(Object.values(bridges).some(row=>row.bridge.sourceRecipient.mailboxVerifyKey===b.sourceRecipient.mailboxVerifyKey && row.bridge.sourceRecipient.recipientKey!==b.sourceRecipient.recipientKey && row.bridge.groups.some(g=>b.groups.includes(g))))return {ok:false,code:'receive_bridge_recipient_conflict'};
-      if(b.groups.some(g=>!cur.groups[g] || cur.groups[g].policy?.history==='from-join'))return {ok:false,code:'receive_bridge_history_unsupported'};
+      if(b.groups.some(g=>!Object.hasOwn(cur.groups, g) || cur.groups[g].policy?.history==='from-join'))return {ok:false,code:'receive_bridge_history_unsupported'};
       return {ok:true,state:{...cur,receiveBridges:{...bridges,[b.id]:{bridge:b,revoked:false}}}};
     }
 
     if (input.action === 'setPolicy') {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
       const gid = groupIdOf(input);
-      if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
+      if (!isPublicGroupId(gid) || !Object.hasOwn(cur.groups, gid)) return { ok: false, code: 'group_not_found' };
       const group = groupView(cur.groups[gid]);
       const policy = normalizePolicy({ ...group.policy, ...(input.policy || {}) });
       if (!policy) return { ok: false, code: 'invalid_keys_policy' };
@@ -616,7 +617,7 @@ export const keyGroups = {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
       const gid = input.group;
       if (typeof gid !== 'string' || !HEX32.test(gid)) return { ok: false, code: 'group_id_invalid' };
-      if (cur.groups[gid]) return { ok: false, code: 'group_exists' };
+      if (Object.hasOwn(cur.groups, gid)) return { ok: false, code: 'group_exists' };
       const base = groupView(cur.groups[DEFAULT_GROUP]);
       const policy = input.policy === undefined ? base.policy : normalizePolicy(input.policy);
       if (!policy) return { ok: false, code: 'invalid_keys_policy' };
@@ -634,7 +635,7 @@ export const keyGroups = {
 
     if (input.action === 'suspendGroupEpoch') {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
-      const gid = groupIdOf(input), group = cur.groups[gid];
+      const gid = groupIdOf(input), group = getOwn(cur.groups, gid);
       if (!isPublicGroupId(gid) || !group || gid === DEFAULT_GROUP || input.epoch !== group.currentEpoch)
         return { ok: false, code: 'epoch_sequence_invalid' };
       const holders = epochHolders(latestEpoch(group));
@@ -646,7 +647,7 @@ export const keyGroups = {
     if (input.action === 'rotateGroupEpoch') {
       if (!isAdmin(ctx, tx.author)) return { ok: false, code: 'admin_required' };
       const gid = groupIdOf(input);
-      if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
+      if (!isPublicGroupId(gid) || !Object.hasOwn(cur.groups, gid)) return { ok: false, code: 'group_not_found' };
       const roster = rosterOf(ctx, boxKeys(input), tx.authorTimestampMs);
       const previous = groupView(cur.groups[gid]);
       if (gid !== DEFAULT_GROUP && previous.currentEpoch >= 0 && !epochHolders(latestEpoch(previous)).has(tx.author)) return { ok: false, code: 'group_holder_required' };
@@ -671,7 +672,7 @@ export const keyGroups = {
 
     if (input.action === 'grantGroupBoxes') {
       const gid = groupIdOf(input);
-      if (!isPublicGroupId(gid) || !cur.groups[gid]) return { ok: false, code: 'group_not_found' };
+      if (!isPublicGroupId(gid) || !Object.hasOwn(cur.groups, gid)) return { ok: false, code: 'group_not_found' };
       if (!HEX_PUBLIC_KEY.test(input.member || '')) return { ok: false, code: 'grant_boxes_invalid' };
       const roster = rosterOf(ctx, [input.member], tx.authorTimestampMs);
       const bridge=receiveBridgeRecipients(cur,gid,ctx)[input.member];
@@ -747,7 +748,7 @@ export const keyGroups = {
     if (!input || typeof input !== 'object') return cur;
     if(input.kind==='receiveBridgeRecipients')return Object.values(receiveBridgeRecipients(cur,groupIdOf(input),ctx));
     if(input.kind==='receiveBridge') {
-      const row=cur.receiveBridges?.[input.id];
+      const row=getOwn(cur.receiveBridges, input.id);
       if(!row)return null;
       const live=receiveBridgeLive(row,ctx),b=row.bridge,epochs=[];
       for(const gid of b.groups) {
@@ -773,20 +774,20 @@ export const keyGroups = {
     }
     if (input.kind === 'policy') {
       const gid = groupIdOf(input);
-      const g = cur.groups[gid] ? groupView(cur.groups[gid]) : null;
+      const g = Object.hasOwn(cur.groups, gid) ? groupView(cur.groups[gid]) : null;
       return g ? { distribution: g.distribution, ...g.policy } : null;
     }
     if (input.kind === 'group') {
       const gid = groupIdOf(input);
-      return cur.groups[gid] ? groupView(cur.groups[gid]) : null;
+      return Object.hasOwn(cur.groups, gid) ? groupView(cur.groups[gid]) : null;
     }
     if (input.kind === 'releaseKeyAvailable') {
-      const group = cur.groups[groupIdOf(input)];
+      const group = getOwn(cur.groups, groupIdOf(input));
       return !!group && !(group.minimumWriteEpoch > group.currentEpoch) && (group.currentEpoch === input.epoch ||
         Object.hasOwn(group.releaseKeys || {}, input.epoch + '/' + input.id));
     }
     if (input.kind === 'currentEpoch') {
-      const gid = groupIdOf(input), g = cur.groups[gid] ? groupView(cur.groups[gid]) : null;
+      const gid = groupIdOf(input), g = Object.hasOwn(cur.groups, gid) ? groupView(cur.groups[gid]) : null;
       const epoch = g ? latestEpoch(g) : null;
       return epoch && !(g.minimumWriteEpoch > g.currentEpoch) ? {group:gid,epoch:g.currentEpoch,keyCommitment:epoch.keyCommitment,
         recipientKey:epoch.recipientKey || null,
@@ -832,15 +833,15 @@ export const keyGroups = {
     }
     if (typeof input.recoveryFor === 'string') {
       const vault = cur.recovery ? cur.recovery.vault : null;
-      const shares = cur.recoveryGrants && cur.recoveryGrants[input.recoveryFor] ? cur.recoveryGrants[input.recoveryFor] : {};
+      const shares = getOwn(cur.recoveryGrants, input.recoveryFor) ?? {};
       return { vault, shares };
     }
     if (typeof input.guardianShareFor === 'string') {
-      return cur.recovery && cur.recovery.guardianShares ? (cur.recovery.guardianShares[input.guardianShareFor] || null) : null;
+      return getOwn(cur.recovery?.guardianShares, input.guardianShareFor) ?? null;
     }
     if (typeof input.member === 'string') {
       const gid = groupIdOf(input);
-      const g = cur.groups[gid] ? groupView(cur.groups[gid]) : emptyGroup();
+      const g = Object.hasOwn(cur.groups, gid) ? groupView(cur.groups[gid]) : emptyGroup();
       return { group: gid, currentEpoch: g.currentEpoch, memberEpochs: memberEpochs(g, input.member) };
     }
     return cur;
@@ -882,7 +883,7 @@ export const privateGroups = {
     const done = (group, event) => ({ ok: true, state: { groups: { ...groups, [gid]: group } }, events: [event] });
 
     if (input.action === 'createGroup') {
-      if (groups[gid]) return { ok: false, code: 'group_exists' };
+      if (Object.hasOwn(groups, gid)) return { ok: false, code: 'group_exists' };
       const admins = sortedKeys([tx.author, ...(Array.isArray(input.admins) ? input.admins : [])]);
       const members = sortedKeys([...admins, ...(Array.isArray(input.members) ? input.members : [])]);
       if (input.history !== undefined && input.history !== 'visible' && input.history !== 'from-join') return { ok: false, code: 'invalid_keys_policy' };
@@ -893,7 +894,7 @@ export const privateGroups = {
       return done(rotated.group, { topic: 'groups.created', payload: { group: gid, members: members.length } });
     }
 
-    const raw = groups[gid];
+    const raw = getOwn(groups, gid);
     if (!raw) return { ok: false, code: 'group_not_found' };
     const group = { ...groupView(raw), policy: { ...groupView(raw).policy, minSuite } };
     const admins = Array.isArray(raw.admins) ? raw.admins : [];
@@ -950,7 +951,7 @@ export const privateGroups = {
     const groups = state && typeof state === 'object' && state.groups && typeof state.groups === 'object' ? state.groups : {};
     if (!input || typeof input !== 'object') return { groups };
     if (input.kind === 'list') return Object.keys(groups).sort();
-    const g = typeof input.group === 'string' ? groups[input.group] : undefined;
+    const g = typeof input.group === 'string' ? getOwn(groups, input.group) : undefined;
     if (input.kind === 'group') return g || null;
     if (input.kind === 'members') return g && Array.isArray(g.members) ? g.members : [];
     if (input.kind === 'canAccess' && typeof input.actor === 'string') return Boolean(g && Array.isArray(g.members) && g.members.includes(input.actor));

@@ -1,4 +1,4 @@
-import { base64ToBytes, bytesToBase64, utf8 } from '@chronolog/canonical'
+import { base64ToBytes, bytesToBase64, getOwn, utf8 } from '@chronolog/canonical'
 import { extractClaimAssertions } from '@chronolog/derivations'
 import { FoldInterruptedError, jetRunsOnWorkers, type ChronologJet, type ComputePriority, type ExecutionProfileId, type JetRegistry, type PendingStep, type SignedFact, type UsageVector } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
@@ -1766,7 +1766,7 @@ export class DerivationTable implements DeriveHost {
         return { error: 'content:invalid_request' }
       }
       const topicState: JsonValue = Object.hasOwn(view.topics, topicName) ? view.topics[topicName]! : null
-      const binding = view.topicBindings?.[topicName]
+      const binding = getOwn(view.topicBindings, topicName)
       if (binding === undefined) return { value: topicState }
       const res = await this.#options.sandbox.invoke({
         imports: binding.imports ?? view.imports,

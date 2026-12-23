@@ -84,6 +84,26 @@ it('standard programs keep an entry, an account and an anchor of that name', asy
   expect(own((text.state as { anchors: object }).anchors)).toMatchObject({ updatedBy: AUTHOR })
 })
 
+it('standard programs take a name every object inherits for one nobody has used yet', async () => {
+  const reduce = await programs(), own = (record: unknown) => Object.getOwnPropertyDescriptor(record, 'constructor')?.value as Record<string, unknown> | undefined
+  const accounts = (state: JsonValue, input: JsonValue) => reduce('chronolog/accounts', 'doubleEntryAccounts', state, input)
+  expect(await accounts(null, { action: 'post', postings: [{ account: 'constructor', delta: -5 }, { account: 'toString', delta: 5 }] })).toMatchObject({ ok: false, code: 'accounts:account_not_found' })
+  const book = await accounts(null, { action: 'createAccount', id: 'constructor' })
+  expect(own((book.state as { accounts: object }).accounts)).toMatchObject({ balance: 0 })
+
+  const map = await reduce('chronolog/crdt', 'lwwMap', null, { action: 'set', key: 'constructor', value: 1 })
+  expect(own((map.state as { entries: object }).entries)?.value).toBe(1)
+  const set = await reduce('chronolog/crdt', 'orSet', null, { action: 'add', value: 'constructor' })
+  expect(own((set.state as { tags: object }).tags)).toHaveLength(1)
+  let list = await reduce('chronolog/crdt', 'orderedList', null, { action: 'insert', id: 'constructor', value: 1 })
+  list = await reduce('chronolog/crdt', 'orderedList', list.state, { action: 'insert', id: 'b', afterId: 'toString', value: 2 })
+  expect(Object.keys((list.state as { nodes: object }).nodes)).toHaveLength(2)
+
+  const item = await reduce('chronolog/workflow', 'stateMachine', null, { action: 'create', id: 'constructor' })
+  expect(own((item.state as { items: object }).items)).toMatchObject({ state: 'proposed' })
+  expect(await reduce('chronolog/workflow', 'stateMachine', null, { action: 'transition', id: 'constructor', transition: 'approve' })).toMatchObject({ ok: false, code: 'workflow:item_not_found' })
+})
+
 it("a process's packages may include one of that name", async () => {
   const cas = new ContentAddressedStore({ store: new MemoryBytesStore() }), ref = `cas:sha256-${await cas.put(new Uint8Array([1]), [], 'public')}`
   const packages = Object.fromEntries([['__proto__', ref], ['tool', ref]])

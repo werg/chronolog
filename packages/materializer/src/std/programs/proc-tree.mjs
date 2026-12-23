@@ -1,6 +1,7 @@
 import { canonicalJson, sha256 } from 'chronolog:crypto';
 import { derive } from 'chronolog:derive';
 import { componentProgram } from 'chronolog/reducer';
+import { getOwn } from '../../../../canonical/src/own-key.ts';
 
 /**
  * `chronolog/proc-tree` (`chronolog-proc-spec/v1`): Declarative Process Tree Reducer.
@@ -1458,7 +1459,7 @@ export const procTreeComponent = {
     const q = req && typeof req === 'object' ? req : {};
     const kind = q.query ?? q.kind ?? 'list';
     if (kind === 'get') {
-      return typeof q.pid === 'string' ? (cur.procs[q.pid] ?? null) : null;
+      return typeof q.pid === 'string' ? (getOwn(cur.procs, q.pid) ?? null) : null;
     }
     if (kind === 'pipes') {
       // Each pipe between processes: the bytes it holds and the processes holding each end.
