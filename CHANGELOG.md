@@ -8,6 +8,11 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+- **A member always gets its keys, whoever let it in.** When a second person's agreement or another administrator let a device in, only a device that holds the group's key could deliver it, and it did so only in a sync of its own. If a link brought the news before the service's notice did, or something else on the device pulled the log, that sync never came: the new device waited up to ten minutes, with nothing said. A device now looks at what it owes after every change of the log or of its keys, by whatever way it came: linked members get their keys at once, and a sync delivers the rest. There is one delivery for all of it.
+- **`status.owedKeys` says which keys a device owes and could not deliver** (`{ group, epoch, principalHex }`), the other side of `missingKeys`. It keeps trying while any is owed. A delivery that fails or gets no answer no longer keeps the sync from publishing content and fetching the device's own keys, nor a later delivery from starting.
+- **A member whose published wrap key is none keeps nobody else from a key.** Sealing to it failed, and with it every delivery and every new epoch of the group. That member is now left out until it publishes a usable one.
+- **A rotation asks the service nothing more.** The device that started an epoch asked at its next sync whether the lockboxes it had just stored were there.
+
 ### On-log modules
 
 ## [0.3.9] - 2026-12-23

@@ -654,6 +654,11 @@ export const SIGNAL_STREAM_BLOCKED_MS = 60_000
 export const SIGNAL_STREAM_STABLE_MS = 30_000
 /** How many syncs in a row come one interval apart while something waits, before they back off. */
 const WAIT_PROMPT_TRIES = 5
+/**
+ * How long a key delivery or rotation holds up the next one, and how long a sync waits for its own
+ * delivery: one that takes longer (a request nobody answers) goes on by itself, and the next begins.
+ */
+const KEY_WORK_PATIENCE_MS = 20_000
 /** Roots per `publishContent` when a sync sends content that waited (a service takes up to 4096). */
 const PUBLISH_ROOTS_PER_REQUEST = 1_024
 /**
@@ -780,6 +785,13 @@ export interface LogApplicationStatus {
    * its own unsettled writes. Empty while it holds every key it needs.
    */
   readonly missingKeys: readonly { readonly group: string; readonly epoch: number }[]
+  /**
+   * The group keys this device owes members and could not deliver yet (`missingKeys` on the other
+   * side): the service holds no lockbox of them, or did not answer. It looks again whenever the log or
+   * the keys it holds change, and keeps trying while any is owed. Empty once each is delivered, on a
+   * device that may not deliver keys, and until it first asked the service.
+   */
+  readonly owedKeys: readonly { readonly group: string; readonly epoch: number; readonly principalHex: string }[]
   /**
    * Domains whose fold stopped before a fact on a fault of this device (`LogSession.interruptedFolds`):
    * waiting for content it could not fetch (`reason: 'missing-content'`, `missing` names it), after
@@ -970,6 +982,40 @@ function foldedEvents(commands: readonly FoldedCommand[]): readonly LogEvent[] {
     })
   }
   return Object.freeze(out)
+}
+
+/** A group epoch's key that a member entitled to it may lack (`#keysOwed`). */
+interface OwedKey {
+  readonly group: string
+  readonly epoch: number
+  readonly key: Uint8Array
+  readonly member: LogMember
+  readonly wrapKeyHex: string
+  /** `owedKeyId` */
+  readonly id: string
+  /** The member writes in a hidden-sender epoch: it gets a pseudonym with the key. */
+  readonly pseudonym: boolean
+}
+
+/** One key for one member as the log names both: another key under that epoch, or a new wrap key, is owed anew. */
+function owedKeyId(group: string, epoch: number, commitment: string, principalHex: string, wrapKeyHex: string): string {
+  return `${group}@${epoch}:${commitment.slice(0, 16)}:${principalHex}:${wrapKeyHex.slice(0, 16)}`
+}
+
+/** `work`'s result, or `KEYS_NOT_DELIVERED` after `ms`: the work itself goes on. */
+async function within<T>(ms: number, work: Promise<T>): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const late = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => { reject(Object.assign(new Error('KEYS_NOT_DELIVERED: the service did not answer yet'), { code: 'KEYS_NOT_DELIVERED' })) }, ms)
+    ;(timer as { unref?: () => void }).unref?.()
+  })
+  try { return await Promise.race([work, late]) } finally { clearTimeout(timer) }
+}
+
+/** Run `work` after `before`, however that ends; it waits `KEY_WORK_PATIENCE_MS` at most. */
+async function inTurn<T>(before: Promise<unknown>, work: () => Promise<T>): Promise<T> {
+  await within(KEY_WORK_PATIENCE_MS, before).catch(() => undefined)
+  return work()
 }
 
 /** Facts settled past a domain's last checkpoint before an owner or admin device publishes another. */
@@ -1433,28 +1479,18 @@ export class LogApplicationSession {
       // A write of this device the change refused (or accepted after all) is rebased or reported
       this.#own.schedule()
     })
-    // Authority a link brought, and keys a link handed over, take effect here at once: no sync
+    // Authority a link brought, and keys a link handed over, take effect here at once: no sync.
+    // Whichever way either came, this device may owe somebody a key now
     const stopAuthority = session.onPeerFacts(event => {
-      if (event.source === 'peer' && event.domain === AUTHORITY_DOMAIN) this.#authorityFromLink()
+      if (event.domain !== AUTHORITY_DOMAIN || this.#closed) return
+      if (event.source === 'peer') this.#emitStatus()
+      this.#lookAtKeys()
     })
-    const stopKeys = session.onPeerKeys(() => this.#emitStatus())
+    const stopKeys = session.onPeerKeys(() => { this.#emitStatus(); this.#lookAtKeys() })
     // A dropped authority checkpoint shows in the status at once (`authorityCheckpointWarnings`), not at the next sync
     const stopChecked = session.onAuthorityCheckpointChecked(outcome => { if (outcome === 'replayed' && !this.#closed) this.#emitStatus() })
     const stopChanges = this.#unsubscribe
     this.#unsubscribe = () => { stopChanges(); stopAuthority(); stopKeys(); stopChecked() }
-  }
-
-  /**
-   * Authority facts a link brought (a member admitted or removed, a role given, a key epoch
-   * started) change what this device may do, whom it links and whom it owes keys, as a sync that
-   * pulled them would: say so (`onStatus`, the signal engine, the mesh) and seal keys to the linked
-   * members they entitle, over their links. No service request: the service is for members no
-   * link reaches, and the next sync stores what is still due there.
-   */
-  #authorityFromLink(): void {
-    if (this.#closed) return
-    this.#emitStatus()
-    void this.#deliverKeysOverLinks().catch(() => {})
   }
 
   /** Open the application session: restore the device state, then boot and sync in the background. */
@@ -3043,15 +3079,29 @@ export class LogApplicationSession {
   /**
    * Start a new epoch of every group this device may key that needs one: a declared group with no
    * epoch yet (an excluded creator could not key it), a stale group (a member left it), or one whose
-   * current epoch a reader's `until` passed. Whether it started any.
+   * current epoch a reader's `until` passed. Whether it started any. One rotation runs at a time: the
+   * next starts from what the last one did.
    */
-  async #rotateStale(): Promise<boolean> {
+  #rotateStale(): Promise<boolean> {
+    const run = inTurn(this.#rotating, async () => {
+      const targets = this.#groupsToRotate()
+      if (targets.length > 0) await this.#startEpochs(targets, null)
+      return targets.length > 0
+    })
+    this.#rotating = run
+    return run
+  }
+
+  #rotating: Promise<unknown> = Promise.resolve()
+
+  /** The groups `#rotateStale` would start a new epoch of now. */
+  #groupsToRotate(): string[] {
     const at = this.session.authority?.latest()
-    if (at === undefined) return false
+    if (at === undefined) return []
     const keyer = this.can('admit') || this.can('deliver_keys')
     // A writer may rekey stale or expired groups only (the log lets it heal a group a removed or
     // expired device reads)
-    if (!keyer && !this.can('write')) return false
+    if (!keyer && !this.can('write')) return []
     const groups = new Set<string>(at.registers.staleGroups)
     for (const group of at.registers.groups.keys()) if (this.#epochExpired(group, at)) groups.add(group)
     if (keyer) {
@@ -3059,11 +3109,8 @@ export class LogApplicationSession {
         if (domainLabel(d) !== 'public' && !at.registers.groups.has(domainLabel(d))) groups.add(domainLabel(d))
       }
     }
-    const targets = [...groups].filter(group => this.holdsGroup(group) &&
+    return [...groups].filter(group => this.holdsGroup(group) &&
       (!at.registers.groups.has(group) || this.session.getGroupKey(group, at.registers.groups.get(group)!.currentEpoch) !== null))
-    if (targets.length === 0) return false
-    await this.#startEpochs(targets, null)
-    return true
   }
 
   /** One authority fact starting the next epoch of `groups`, sealed to their entitled members. */
@@ -3072,6 +3119,7 @@ export class LogApplicationSession {
     const assertions: AuthorityAssertion[] = [...before]
     const lockboxes: GroupLockbox[] = []
     const started: StartingEpochKey[] = []
+    const ids: string[] = []
     for (const group of groups) {
       const g = at.registers.groups.get(group)
       const epoch = g === undefined ? 1 : g.currentEpoch + 1
@@ -3085,20 +3133,23 @@ export class LogApplicationSession {
       const spec = groupEpoch(group, key, epoch, [...seeds.values(), own].flatMap(p => (p === null ? [] : [p.publicKey])))
       assertions.push({ relation: 'group_epoch', ...spec })
       for (const r of recipients) {
-        const pseudonym = seeds.get(r.principalHex)
-        lockboxes.push(await sealGroupLockbox({
-          logId: this.logId, group, epoch, epochKey: key,
-          recipientPublicKeyHex: r.principalHex,
-          recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(r.principalHex)!),
-          ...(pseudonym ? { pseudonymSeed: pseudonym.seed } : {}),
-        }))
+        const pseudonym = seeds.get(r.principalHex), wrapKeyHex = at.registers.wrapKeys.get(r.principalHex)!
+        const lockbox = await this.#seal(group, epoch, key, r.principalHex, wrapKeyHex, pseudonym?.seed)
+        if (lockbox === null) continue
+        lockboxes.push(lockbox)
+        ids.push(owedKeyId(group, epoch, lockbox.keyCommitment, r.principalHex, wrapKeyHex))
       }
       started.push({ group, epoch, key, ...(own !== null ? { pseudonymSeed: own.seed } : {}) })
     }
     // The session holds each key from the fold that shows its epoch (never after: a reader would see
     // this device's own epoch without its key), and not at all when the fact is refused or another
     // device's epoch of that number comes first
-    await this.#authority(assertions, lockboxes, started)
+    // The lockboxes go to the service with it: they are owed only if that fails
+    for (const id of ids) this.#delivered.add(id)
+    try { await this.#authority(assertions, lockboxes, started) } catch (err) {
+      for (const id of ids) this.#delivered.delete(id)
+      throw err
+    }
     await this.#watchProvisional(lockboxes.map(l => ({ group: l.group, epoch: l.epoch, recipientHex: l.recipientHex })))
   }
 
@@ -4181,139 +4232,182 @@ export class LogApplicationSession {
 
   /** Publish this device's wrap key once it is a member, so others can seal group keys to it. */
   async #ensureWrapKey(): Promise<void> {
-    const at = this.session.authority?.latest()
-    if (at === undefined || !this.isReader()) return
-    const mine = bytesToHex(this.identity.wrapPublicKey)
-    if (at.registers.wrapKeys.get(this.publicKeyHex) === mine) return
-    await this.#authority([{ relation: 'wrap_key', wrapKeyHex: mine }])
+    if (this.#wrapKeyDue()) await this.#authority([{ relation: 'wrap_key', wrapKeyHex: bytesToHex(this.identity.wrapPublicKey) }])
   }
 
+  #wrapKeyDue(): boolean {
+    const at = this.session.authority?.latest()
+    return at !== undefined && this.isReader() && at.registers.wrapKeys.get(this.publicKeyHex) !== bytesToHex(this.identity.wrapPublicKey)
+  }
+
+  // --- Keys this device owes ---
+  //
+  // Which member a device owes which key follows from the log (who may read a group, under which
+  // wrap key, which key it commits for each epoch), the keys it holds, and what is delivered
+  // (`#keysOwed`). A change of either, by whatever way, makes it look again (`#lookAtKeys`): over its
+  // links at once, and by a sync where the service has to take part. Nobody has to know who let a
+  // member in, or how this device heard of it.
+
+  /** Keys (`owedKeyId`) the service holds a lockbox of. */
   readonly #delivered = new Set<string>()
-  /** Lockboxes handed over links only (`#deliverKeysOverLinks`): the next delivery still stores them on the service. */
-  readonly #linkDelivered = new Set<string>()
-  /** The delivery in progress: deliveries run one at a time, each after the one before it. */
-  #delivering: Promise<void> = Promise.resolve()
+  /** Keys handed over a link only: the next sync still stores them on the service. */
+  readonly #handed = new Set<string>()
+  /** Keys nothing can be sealed to: their member published a wrap key that is none. */
+  readonly #unsealable = new Set<string>()
+  /** What this device found it owes and could not deliver yet (`LogApplicationStatus.owedKeys`). */
+  #owedKeys: readonly OwedKey[] = []
+  /** The delivery in progress: deliveries through the service run one at a time, each after the one before it. */
+  #delivering: Promise<unknown> = Promise.resolve()
+  /** A sync runs and has yet to deliver: what it pulls until then needs no look of its own. */
+  #deliveryAhead = false
 
   /**
-   * As a member who may admit: seal each group's keys to members who have none yet, every epoch
-   * this device holds and not only the current one. A member reads the log in order, so a key it
+   * As a member who may admit or deliver keys: every key it holds that a member entitled to it may
+   * lack, of every epoch and not only the current one. A member reads the log in order, so a key it
    * lacks for an earlier epoch would stop it before every later fact, those it could read included.
-   * One delivery runs at a time (a sync and an admission both deliver): the next one starts from
-   * what the last one delivered, so this device seals each lockbox once.
    */
-  #deliverKeys(recheck: string | null = null): Promise<void> {
-    const run = this.#delivering.catch(() => {}).then(() => {
-      // Ask the host again about `recheck`'s lockboxes, whatever this device delivered before
-      if (recheck !== null) for (const id of this.#delivered) if (id.includes(`:${recheck}:`)) this.#delivered.delete(id)
-      return this.#deliverKeysNow(recheck)
-    })
-    this.#delivering = run
-    return run
-  }
-
-  async #deliverKeysNow(explicitRecipient: string | null = null): Promise<void> {
-    if (this.session.authority?.latest() === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
-    await this.#keysToProvisional()
+  #keysOwed(explicitRecipient: string | null = null): OwedKey[] {
     const at = this.session.authority?.latest()
-    if (at === undefined) return
-    // Every (group, epoch, member) this device can key and has not checked yet; the host is asked a
-    // few at a time rather than one request after another
-    const todo: { group: string; epoch: number; key: Uint8Array; member: LogMember; id: string; hidden: boolean }[] = []
+    if (at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return []
+    const owed: OwedKey[] = []
     for (const [group, g] of at.registers.groups) {
       // A group's keys go only to the members its policy admits
       const members = this.#recipients(group, null, explicitRecipient)
       for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
         const key = this.session.getGroupKey(group, epoch)
         if (key === null || key.epoch !== epoch) continue
+        const commitment = epochKeyCommitment(key.key)
         // Writes go under the newest epoch: a writer joining a hidden-sender group mid-epoch needs a
         // pseudonym on that epoch's list to write at all
         const hidden = epoch === g.currentEpoch && (g.pseudonyms.get(epoch)?.size ?? 0) > 0
-        for (const m of members) {
-          const id = `${group}@${epoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
-          if (!this.#delivered.has(id)) todo.push({ group, epoch, key: key.key, member: m, id, hidden })
+        for (const member of members) {
+          const wrapKeyHex = at.registers.wrapKeys.get(member.principalHex)!
+          const id = owedKeyId(group, epoch, commitment, member.principalHex, wrapKeyHex)
+          if (this.#delivered.has(id) || this.#unsealable.has(id)) continue
+          owed.push({ group, epoch, key: key.key, member, wrapKeyHex, id, pseudonym: hidden && member.capabilities.includes('write') })
         }
       }
     }
-    const lockboxes: GroupLockbox[] = []
-    const pseudonyms = new Map<string, { group: string; epoch: number; hashes: string[] }>()
-    // Which of them the host already holds a lockbox for: one request per MAX_LOCKBOX_PRESENCE, not one each
-    const held = await this.session.lockboxPresence(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
-    for (const t of todo) {
-      if (!held.has(`${t.group}@${t.epoch}:${t.member.principalHex}`)) {
-        const pseudonym = t.hidden && t.member.capabilities.includes('write') ? createPseudonym() : null
-        if (pseudonym !== null) {
-          const list = pseudonyms.get(`${t.group}@${t.epoch}`) ?? { group: t.group, epoch: t.epoch, hashes: [] }
-          list.hashes.push(pseudonym.hash)
-          pseudonyms.set(`${t.group}@${t.epoch}`, list)
-        }
-        lockboxes.push(await sealGroupLockbox({
-          logId: this.logId, group: t.group, epoch: t.epoch, epochKey: t.key,
-          recipientPublicKeyHex: t.member.principalHex,
-          recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(t.member.principalHex)!),
-          ...(pseudonym !== null ? { pseudonymSeed: pseudonym.seed } : {}),
-        }))
-      }
+    return owed
+  }
+
+  /** Seal an epoch's key to a member; null where the member published a wrap key that is none (nobody else waits for that). */
+  async #seal(group: string, epoch: number, epochKey: Uint8Array, principalHex: string, wrapKeyHex: string, pseudonymSeed?: Uint8Array): Promise<GroupLockbox | null> {
+    try {
+      return await sealGroupLockbox({
+        logId: this.logId, group, epoch, epochKey, recipientPublicKeyHex: principalHex, recipientWrapPublicKey: hexToBytes(wrapKeyHex),
+        ...(pseudonymSeed !== undefined ? { pseudonymSeed } : {}),
+      })
+    } catch {
+      this.#unsealable.add(owedKeyId(group, epoch, epochKeyCommitment(epochKey), principalHex, wrapKeyHex))
+      return null
     }
-    if (pseudonyms.size > 0) {
-      // The new pseudonyms are listed in the same authority fact that stores their lockboxes
-      await this.#authority(
-        [...pseudonyms.values()].map(p => ({ relation: 'group_pseudonyms' as const, group: p.group, epoch: p.epoch, pseudonyms: [...p.hashes].sort() })),
-        lockboxes,
-      )
-    } else if (lockboxes.length > 0) {
-      await this.session.storeLockboxes(lockboxes)
-      this.#mesh?.pushLockboxes(lockboxes)
-    }
-    // Keys sealed to a member whose admission is not final yet are followed until it is
-    await this.#watchProvisional(todo.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
-    for (const t of todo) this.#delivered.add(t.id)
   }
 
   /**
-   * Seal each group's keys to the linked members the authority entitles and hand them over their
-   * links (`LogPeerMesh.pushLockboxes`), with no service request: a member a link admitted reads at
-   * once. Members no link reaches, and the service's copies, wait for the next delivery
-   * (`#deliverKeysNow`), which asks the service what it holds. A hidden-sender epoch's writer needs a
-   * pseudonym listed on the log, an authority write, so it waits for that delivery too.
+   * The log's authority or the keys this device holds changed: hand linked members what it owes them
+   * now, with no request, and sync if it still has to do something about keys a moment later (deliver
+   * to a member no link reaches, rotate a group a member left, publish its own wrap key). Whoever
+   * made the change does that as a rule: the moment lets them, and the sync first pulls what they did.
    */
-  #deliverKeysOverLinks(): Promise<void> {
-    const run = this.#delivering.catch(() => {}).then(() => this.#deliverKeysOverLinksNow())
+  #lookAtKeys(): void {
+    if (this.#closed || this.#deliveryAhead || this.#needsBoot) return
+    void this.#deliverKeysNow(null, false).catch(() => {})
+    if (this.#keyLook !== null) return
+    this.#keyLook = setTimeout(() => {
+      this.#keyLook = null
+      void this.#keysDue().then(due => { if (due && (this.#pushed || this.#intervalMs > 0)) this.#moved() })
+    }, CHANGE_LINK_GRACE_MS)
+    ;(this.#keyLook as { unref?: () => void }).unref?.()
+  }
+
+  #keyLook: ReturnType<typeof setTimeout> | null = null
+
+  /** Whether this device has to do something about keys that no delivery, rotation or sync under way does. */
+  async #keysDue(): Promise<boolean> {
+    await Promise.all([this.#delivering, this.#rotating].map(work => within(KEY_WORK_PATIENCE_MS, work).catch(() => undefined)))
+    if (this.#closed || this.#deliveryAhead || this.#needsBoot) return false
+    const owed = this.#keysOwed().filter(t => !this.#handed.has(t.id))
+    if (owed.length > 0 || this.#owedKeys.length > 0) {
+      this.#owedKeys = owed
+      this.#emitStatus()
+    }
+    return owed.length > 0 || this.#groupsToRotate().length > 0 || this.#wrapKeyDue()
+  }
+
+  /**
+   * Deliver every key this device owes (`#keysOwed`) and the service lacks. One delivery runs at a
+   * time (a sync and an admission both deliver): the next one starts from what the last one
+   * delivered, so this device seals each lockbox once.
+   */
+  #deliverKeys(recheck: string | null = null): Promise<void> {
+    const run = inTurn(this.#delivering, () => {
+      // Ask the host again about `recheck`'s lockboxes, whatever this device delivered before
+      if (recheck !== null) for (const id of this.#delivered) if (id.includes(`:${recheck}:`)) this.#delivered.delete(id)
+      return this.#deliverKeysNow(recheck, true)
+    })
     this.#delivering = run
     return run
   }
 
-  async #deliverKeysOverLinksNow(): Promise<void> {
-    const mesh = this.#mesh
-    const at = this.session.authority?.latest()
-    if (mesh === null || at === undefined || (!this.can('admit') && !this.can('deliver_keys'))) return
-    const linked = new Set(mesh.list().map(info => info.peer))
-    if (linked.size === 0) return
-    const lockboxes: GroupLockbox[] = []
-    const sealed: { group: string; epoch: number; recipientHex: string; id: string }[] = []
-    for (const [group, g] of at.registers.groups) {
-      const members = this.#recipients(group).filter(m => linked.has(m.principalHex))
-      for (let epoch = 1; epoch <= g.currentEpoch; epoch++) {
-        const key = this.session.getGroupKey(group, epoch)
-        if (key === null || key.epoch !== epoch) continue
-        const hidden = epoch === g.currentEpoch && (g.pseudonyms.get(epoch)?.size ?? 0) > 0
-        for (const m of members) {
-          if (hidden && m.capabilities.includes('write')) continue
-          const id = `${group}@${epoch}:${m.principalHex}:${at.registers.wrapKeys.get(m.principalHex)!.slice(0, 16)}`
-          if (this.#delivered.has(id) || this.#linkDelivered.has(id)) continue
-          lockboxes.push(await sealGroupLockbox({
-            logId: this.logId, group, epoch, epochKey: key.key,
-            recipientPublicKeyHex: m.principalHex,
-            recipientWrapPublicKey: hexToBytes(at.registers.wrapKeys.get(m.principalHex)!),
-          }))
-          sealed.push({ group, epoch, recipientHex: m.principalHex, id })
-        }
+  /**
+   * Seal what is owed and hand it over: to linked members over their links (`LogPeerMesh.pushLockboxes`),
+   * and, with `service`, all of it that the service lacks to the service, for members no link reaches.
+   * Without it no request is made: a member a link admitted reads at once, and the service's copy
+   * follows with the next sync. A writer of a hidden-sender epoch needs a pseudonym listed on the log,
+   * an authority write, so its key goes through the service only.
+   */
+  async #deliverKeysNow(explicitRecipient: string | null, service: boolean): Promise<void> {
+    if (!this.can('admit') && !this.can('deliver_keys')) { this.#owedKeys = []; return }
+    if (service) await this.#keysToProvisional()
+    const linked = new Set(this.#mesh?.list().map(info => info.peer))
+    if (!service && linked.size === 0) return
+    const owed = this.#keysOwed(explicitRecipient).filter(t => service || (linked.has(t.member.principalHex) && !t.pseudonym && !this.#handed.has(t.id)))
+    let lacking = owed
+    try {
+      if (service) {
+        // Which of them the host already holds a lockbox for: one request per MAX_LOCKBOX_PRESENCE, not one each
+        const held = await this.session.lockboxPresence(owed.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
+        lacking = owed.filter(t => !held.has(`${t.group}@${t.epoch}:${t.member.principalHex}`))
       }
+      const lockboxes: GroupLockbox[] = [], sealed: OwedKey[] = []
+      const pseudonyms = new Map<string, { group: string; epoch: number; hashes: string[] }>()
+      for (const t of lacking) {
+        const pseudonym = t.pseudonym ? createPseudonym() : null
+        const lockbox = await this.#seal(t.group, t.epoch, t.key, t.member.principalHex, t.wrapKeyHex, pseudonym?.seed)
+        if (lockbox === null) continue
+        lockboxes.push(lockbox)
+        sealed.push(t)
+        if (pseudonym === null) continue
+        const list = pseudonyms.get(`${t.group}@${t.epoch}`) ?? { group: t.group, epoch: t.epoch, hashes: [] }
+        list.hashes.push(pseudonym.hash)
+        pseudonyms.set(`${t.group}@${t.epoch}`, list)
+      }
+      if (!service) {
+        const reached = this.#mesh?.pushLockboxes(lockboxes)
+        const handed = sealed.filter(t => reached?.has(t.member.principalHex) === true)
+        // Keys sealed to a member whose admission is not final yet are followed until it is
+        await this.#watchProvisional(handed.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
+        for (const t of handed) this.#handed.add(t.id)
+        return
+      }
+      if (pseudonyms.size > 0) {
+        // The new pseudonyms are listed in the same authority fact that stores their lockboxes
+        await this.#authority(
+          [...pseudonyms.values()].map(p => ({ relation: 'group_pseudonyms' as const, group: p.group, epoch: p.epoch, pseudonyms: [...p.hashes].sort() })),
+          lockboxes,
+        )
+      } else if (lockboxes.length > 0) {
+        await this.session.storeLockboxes(lockboxes)
+        this.#mesh?.pushLockboxes(lockboxes)
+      }
+      await this.#watchProvisional(owed.map(t => ({ group: t.group, epoch: t.epoch, recipientHex: t.member.principalHex })))
+      for (const t of owed) this.#delivered.add(t.id)
+      this.#owedKeys = []
+    } catch (err) {
+      if (service) this.#owedKeys = lacking.filter(t => !this.#handed.has(t.id) && !this.#unsealable.has(t.id))
+      throw err
     }
-    const reached = mesh.pushLockboxes(lockboxes)
-    const handed = sealed.filter(t => reached.has(t.recipientHex))
-    // Keys handed to a member whose admission is not final yet are followed until it is
-    await this.#watchProvisional(handed)
-    for (const t of handed) this.#linkDelivered.add(t.id)
   }
 
   // --- sync and status ---
@@ -4335,6 +4429,7 @@ export class LogApplicationSession {
       canAuthor: this.session.authority === null || this.isWriter() || (!this.session.authority.latest().registers.banned.has(this.publicKeyHex) && opensWrites(this.session.authority.latest().registers, ANYONE)),
       awaitingKeys: missingKeys.length > 0,
       missingKeys,
+      owedKeys: this.#owedKeys.map(({ group, epoch, member }) => ({ group, epoch, principalHex: member.principalHex })),
       interruptedFolds: [...this.session.interruptedFolds].map(([domain, i]) => ({ domain, ...i })),
       authorityCheckpointWarnings: [...this.session.authorityCheckpointWarnings],
 
@@ -4676,12 +4771,12 @@ export class LogApplicationSession {
   }
 
   /**
-   * Whether the last sync left work undone: writes not yet settled, an error, a missing key, a domain
+   * Whether the last sync left work undone: writes not yet settled, an error, a missing key or one it owes, a domain
    * behind the service's kept history or a checkpoint waiting for this device's own writes, or a fold
    * waiting for content or a fault.
    */
   #waiting(): boolean {
-    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.session.settlingOwnWrites ||
+    return this.#syncError !== null || this.session.pendingCount > 0 || this.#missingKeys().length > 0 || this.#owedKeys.length > 0 || this.session.settlingOwnWrites ||
       (this.#checkpointTrust !== 'none' && this.session.prunedBehind().some(d => this.#readable(d))) ||
       // A step left pending for a late claim is no work undone: the claim, or the user, moves it
       [...this.session.interruptedFolds.values()].some(i => i.reason !== 'derivation-pending')
@@ -4708,7 +4803,7 @@ export class LogApplicationSession {
 
   /** What a session that syncs still lacks: when it is another thing than before, something moved. */
   #waitingFor(): string {
-    return JSON.stringify([this.#missingKeys(), this.session.settlingOwnWrites, this.session.prunedBehind(), [...this.session.interruptedFolds].map(([domain, i]) => [domain, i.reason, i.factId])])
+    return JSON.stringify([this.#missingKeys(), this.#owedKeys.map(t => t.id), this.session.settlingOwnWrites, this.session.prunedBehind(), [...this.session.interruptedFolds].map(([domain, i]) => [domain, i.reason, i.factId])])
   }
 
   /** Syncs in a row that left something waiting and moved nothing (`#waitDelay`). */
@@ -4842,6 +4937,7 @@ export class LogApplicationSession {
       })
     }
     if (this.#closed || !this.session.online) return
+    this.#deliveryAhead = true
     try {
       // Only this pass can reuse the boot answer. Notices during it schedule a fresh pass;
       // explicit syncs and timer polls must still discover writes without a notice.
@@ -4880,7 +4976,14 @@ export class LogApplicationSession {
       await this.#ensureWrapKey()
       // Writes the service kept back under an expired epoch (`EPOCH_EXPIRED`) go out under the new one at once
       if (await this.#rotateStale() && this.session.pendingCount > 0) this.#syncAgain = true
-      await this.#deliverKeys()
+      const delivery = this.#deliverKeys()
+      this.#deliveryAhead = false
+      // Keys that do not go out hold up nothing else this sync does
+      let undelivered: unknown = null
+      await within(KEY_WORK_PATIENCE_MS, delivery).catch((err: unknown) => {
+        if ((err as { status?: unknown } | null)?.status === 429) throw err
+        undelivered = err ?? new Error('KEYS_NOT_DELIVERED')
+      })
       // What waited (put offline, or refused) goes in few requests, not one per root
       const waiting = [...this.#unpublished]
       for (let i = 0; i < waiting.length; i += PUBLISH_ROOTS_PER_REQUEST) {
@@ -4899,9 +5002,11 @@ export class LogApplicationSession {
       if (this.#relayWanted()) this.#startSignalLoop()
       this.#hints?.afterSync()
       this.#syncError = res.rejected.length > 0 ? `${res.rejected[0]!.code}${res.rejected[0]!.reason !== undefined ? `: ${res.rejected[0]!.reason}` : ''}` : null
+      if (undelivered !== null) this.#failed(undelivered)
     } catch (err) {
       this.#failed(err)
     }
+    this.#deliveryAhead = false
     for (const w of [...this.#settleWaiters]) w()
     this.#emitStatus()
   }
@@ -5941,6 +6046,7 @@ export class LogApplicationSession {
     await Promise.all([...this.#localBranches].map(branch => branch.close()))
     this.#signalWatchStop?.abort()
     if (this.#timer !== null) clearTimeout(this.#timer)
+    if (this.#keyLook !== null) clearTimeout(this.#keyLook)
     if (this.#anchorTimer !== null) clearTimeout(this.#anchorTimer)
     if (this.#checkpointTimer !== null) clearTimeout(this.#checkpointTimer)
     while (this.#syncing !== null) await this.#syncing.catch(() => undefined)
