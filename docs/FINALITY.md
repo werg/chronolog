@@ -200,6 +200,8 @@ signers all list it or none does (after Dolev and Strong), and what one of them 
 
 - While a connection is down, the rounds stand still. It holds things up for as long as it lasts.
 - After days in which nobody wrote, one round takes a signer to its present clock.
+- A signer that was away enters the round where enough others are, without going through those it
+  missed.
 - A round lasts at least `roundMs`, so that slower signers are heard as well.
 - Whose word a signer goes by includes signers that show two chains (`AnchorBook.listers`): one that
   could take its word back that way would split the honest signers in the last round.
@@ -222,6 +224,20 @@ nobody out. How many may lie (`L`) is a share of all enrolled, since those who l
 awake. More than `3 L` must be present; if fewer would be, those of the period before go on. A
 segment carries its `L` (`SignerSegment.liars`), and with `n` signers a fact is in with more than
 `(n + L) / 2` of them. **Not wired yet:** no policy names it, and nobody signs such lists.
+
+### Histories by topic
+
+`topic-histories.ts` decides the same question without windows. Signers vote on what comes next in the
+history of each topic an entry writes. More than `(n + 3 L) / 2` of `n` make it final at once, in one
+exchange. If they do not agree, a further round takes the first entry, by date, that has enough votes
+together with all before it for one of them to be final already. An entry counts when it is final in
+every topic it writes. It is out as soon as one of them has gone past its date without it, and is then
+dated anew. A closing is an ordinary entry that writes every topic: once it is final, everything dated
+before it is in or out.
+
+It needs `n > 5 L` where the liars do not help. Never two results, however late votes are. Two rounds
+decide if votes are handed on between them. **Not wired yet.** A domain that takes entries written long
+ago keeps its windows, since a history does not go back.
 
 ### Equivocating signers
 

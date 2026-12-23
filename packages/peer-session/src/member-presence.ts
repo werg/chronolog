@@ -64,14 +64,20 @@ export interface Presence {
  * nothing dated in it can become final.
  *
  * With `L` who may lie, more than `3 L` must be present. If fewer would be, those of the period
- * before go on, less whoever was put out: two halves of a split network could otherwise each go on
- * with their own few.
+ * before go on: two halves of a split network could otherwise each go on with their own few.
+ *
+ * Whoever is stopped, for a stolen key say, votes no more at once and is not present in the next
+ * period, but is counted: in the votes a fact needs until the period ends, and among those enrolled
+ * until taking them out has waited `newForMs`. So by stopping others nobody comes to decide alone.
+ * At worst nothing goes on.
  */
 export function presentSegments(input: {
   readonly policy: PresencePolicy
   readonly first: readonly string[]
   /** Who is enrolled at a time that is final, each with since when. */
   readonly enrolledAt: (atMs: number) => ReadonlyMap<string, number>
+  /** Who of them is stopped at that time. */
+  readonly stoppedAt?: (atMs: number) => ReadonlySet<string>
   readonly lists: readonly PresenceList[]
   readonly finalThroughMs: number | null
 }): Presence {
@@ -94,12 +100,13 @@ export function presentSegments(input: {
     const next = policy.startMs + (period + 1) * policy.periodMs, settled = next - policy.settleMs
     if (final < settled) return { segments, knownThrough: next - 1, carriedOver }
     const enrolled = input.enrolledAt(settled), liars = liarsAmong(policy, enrolled.size), now = new Set(present)
+    const stopped = input.stoppedAt?.(settled) ?? new Set<string>()
     // Each member's word counts once, however many lists it signs: for whomever any of them names
     const word = new Map<string, Set<string>>()
     for (const l of byPeriod.get(period) ?? []) {
-      if (!now.has(l.by) || !enrolled.has(l.by)) continue
+      if (!now.has(l.by) || !enrolled.has(l.by) || stopped.has(l.by)) continue
       for (const who of l.answered) {
-        if (!enrolled.has(who) || who === l.by) continue
+        if (!enrolled.has(who) || stopped.has(who) || who === l.by) continue
         let by = word.get(who)
         if (by === undefined) word.set(who, by = new Set())
         by.add(l.by)

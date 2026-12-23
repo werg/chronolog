@@ -8,12 +8,6 @@ import { acceptWeight, mostLiars, signerWeight, type ResolvedSettlement, type Si
 
 type Quorums = Pick<ResolvedSettlement, 'quorum' | 'equivocators'>
 
-/** A signer's newest vote, as another signer holds it. */
-export interface HeardRound {
-  readonly round: number
-  readonly reachedMs: number
-}
-
 /**
  * The rounds after a signer has passed a window until it closes it: two for each signer that may lie
  * and two more. Two, because signers pass a window up to one round apart. A signer alone closes at once.
@@ -30,13 +24,17 @@ function roundsPast(reached: readonly number[], endMs: number): number {
 }
 
 /**
- * The time `me` reaches in its next round, or null while it has to wait. `reached` are the times of
- * its rounds so far, `startedMs` when the last one began. It has to hold votes of this round, or a
- * later one, from others who make up an accepting quorum with it, and `roundMs` must have passed. It
- * goes to its own clock, or to what others had reached if that is later (at most `leadMs`), so that
- * no two signers are more than a round apart.
+ * The times `me` reaches in the rounds it enters now: none while it has to wait, one as a rule.
+ * `reached` are the times of its rounds so far, `startedMs` when the last one began, `heard` the times
+ * of each other signer's rounds, from its votes. It has to hold votes of this round, or a later one,
+ * from others who make up an accepting quorum with it, and `roundMs` must have passed. It goes to its
+ * own clock, or to what others had reached if that is later (at most `leadMs`), so that no two signers
+ * are more than a round apart.
+ *
+ * A signer that was away enters the round where enough others are, without going through those it
+ * missed. For these it takes a time that at least one honest signer had reached.
  */
-export function nextRound(input: {
+export function nextRounds(input: {
   readonly policy: Quorums
   readonly segment: SignerSegment
   readonly me: string
@@ -45,21 +43,36 @@ export function nextRound(input: {
   readonly nowMs: number
   readonly roundMs: number
   readonly leadMs: number
-  readonly heard: ReadonlyMap<string, HeardRound>
-}): number | null {
-  const { segment: seg, reached, nowMs, heard } = input, before = reached.at(-1) ?? Number.NEGATIVE_INFINITY
-  if (reached.length > 0) {
-    if (nowMs < input.startedMs + input.roundMs) return null
-    let weight = 0
-    seg.signers.forEach((s, i) => { if (s === input.me || (heard.get(s)?.round ?? -1) >= reached.length - 1) weight += signerWeight(seg, i) })
-    if (weight < acceptWeight(input.policy, seg)) return null
+  readonly heard: ReadonlyMap<string, readonly number[]>
+}): readonly number[] {
+  const { policy, segment: seg, me, reached, nowMs, heard } = input, before = reached.at(-1) ?? Number.NEGATIVE_INFINITY
+  const others = seg.signers.flatMap((s, i) => s === me ? [] : [{ weight: signerWeight(seg, i), rounds: heard.get(s) ?? [] }])
+  const own = seg.signers.indexOf(me), need = acceptWeight(policy, seg) - (own < 0 ? 0 : signerWeight(seg, own))
+  const due = reached.length === 0 || nowMs >= input.startedMs + input.roundMs
+  if (!due && !others.some(o => o.rounds.length > reached.length + 1)) return []
+  // In how many rounds enough others have voted
+  let there = Number.POSITIVE_INFINITY, weight = 0
+  for (const o of [...others].sort((a, b) => b.rounds.length - a.rounds.length)) {
+    if (weight >= need) break
+    weight += o.weight
+    there = o.rounds.length
   }
+  if (weight < need) return []
+  if (there !== Number.POSITIVE_INFINITY && there > reached.length + 1) {
+    const missed: number[] = [], liars = mostLiars(policy, seg)
+    for (let k = reached.length, last = before; k < there; k++) {
+      const times = others.flatMap(o => o.rounds.length > k ? [o.rounds[k]!] : []).sort((a, b) => a - b)
+      missed.push(last = Math.max(last, times[Math.min(liars, times.length - 1)]!))
+    }
+    return missed
+  }
+  if (reached.length > 0 && (there < reached.length || !due)) return []
   let to = Math.max(before, nowMs)
-  for (const s of seg.signers) {
-    const h = heard.get(s)
-    if (h !== undefined && h.reachedMs <= nowMs + input.leadMs) to = Math.max(to, h.reachedMs)
+  for (const o of others) {
+    const at = o.rounds.at(-1)
+    if (at !== undefined && at <= nowMs + input.leadMs) to = Math.max(to, at)
   }
-  return to
+  return [to]
 }
 
 /** How many other signers must have listed a fact whose window ends at `endMs` before a signer lists it in the round it is in: none while that is open. */

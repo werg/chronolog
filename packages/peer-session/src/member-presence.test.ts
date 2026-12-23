@@ -46,6 +46,13 @@ describe('members who validate while present', () => {
     expect(last(run(lists(all, all.slice(1, 5)), 1_070, { enrolled }))).toEqual(all.slice(1, 5))
     expect(run([], 1_270).carriedOver).toEqual([1_100, 1_200, 1_300])
   })
+  it('takes a stopped member out of the next period and counts it until then, however many are stopped', () => {
+    const stop = (n: number) => presentSegments({ policy: POLICY, first: all, enrolledAt: () => new Map(all.map(m => [m, 0])), stoppedAt: () => new Set(all.slice(0, n)), lists: lists(all, all), finalThroughMs: 1_070 })
+    expect(stop(1).segments.at(-1)).toEqual({ from: 1_100, signers: all.slice(1), liars: 2 })
+    expect(last(stop(13))).toEqual(all.slice(13))
+    // Six would not be enough where two may lie: the twenty go on, and those left decide nothing alone
+    expect(stop(14)).toMatchObject({ carriedOver: [1_100], segments: [{}, { signers: all, liars: 2 }] })
+  })
   it('lets no more new members validate at once than may lie, the oldest first', () => {
     const flood = names(60, 'z'), enrolled = [...all, ...flood], p = run(lists(all, enrolled), 1_070, { enrolled })
     // 80 enrolled: eight may lie

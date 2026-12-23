@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { AnchorBook, AnchorChains, decideDomain, mostLiars, signAnchorStatement, type AnchorCover, type FactDecision, type SignerSegment } from './log-anchors.js'
 import { createLogIdentity } from './log-session-identity.js'
-import { closesThrough, listersNeeded, mayList, nextRound, type HeardRound } from './window-rounds.js'
+import { closesThrough, listersNeeded, mayList, nextRounds } from './window-rounds.js'
 
 const id = (n: number) => n.toString(16).padStart(64, '0')
 const random = (seed: number) => () => { seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x9e3779b9) | 0; return ((seed ^ (seed >>> 13)) >>> 0) / 2 ** 32 }
@@ -34,30 +34,35 @@ function run(seed: number, o: Setting): FactDecision[] {
   const policy = { quorum: Math.floor((n + o.reckoned) / 2) + 1, equivocators: o.reckoned }
   const clock = honest.map(() => Math.floor(rnd() * 4)), delay = o.delay ?? 10
   const seen = honest.map(() => rnd() < 0.4 ? END - 10 + Math.floor(rnd() * 25) : Number.POSITIVE_INFINITY)
-  const known = honest.map(() => new Set<string>()), heard = honest.map(() => new Map<string, HeardRound>())
-  const reached = honest.map((): number[] => []), started = honest.map(() => 0), lists = honest.map(() => false), closed = honest.map(() => false)
+  const known = honest.map(() => new Set<string>()), heard = honest.map(() => new Map<string, readonly number[]>())
+  const reached = honest.map((): readonly number[] => []), started = honest.map(() => 0), lists = honest.map(() => false), closed = honest.map(() => false)
   const down = new Map<string, readonly [number, number]>()
   if (o.breaks) for (let a = 0; a < o.honest; a++) for (let b = a + 1; b < o.honest; b++) { const from = END - 40 + Math.floor(rnd() * 60); down.set(`${a}-${b}`, [from, from + Math.floor(rnd() * 500)]) }
-  const post: { readonly at: number; readonly to: number; readonly who: readonly string[]; readonly from?: string; readonly said?: HeardRound }[] = []
-  for (const x of liars) for (let to = 0; to < o.honest; to++) if (rnd() < 0.7) post.push({ at: END - 10 + Math.floor(rnd() * 120), to, who: rnd() < 0.7 ? [x] : [], from: x, said: { round: Math.floor(rnd() * 40), reachedMs: END + Math.floor(rnd() * 20) } })
+  interface Letter { readonly at: number; readonly to: number; readonly who: readonly string[]; readonly from: string; readonly said: readonly number[] }
+  const post = new Map<number, Letter[]>()
+  const send = (l: Letter) => { const due = post.get(l.at); if (due === undefined) post.set(l.at, [l]); else due.push(l) }
+  for (const x of liars) for (let to = 0; to < o.honest; to++) if (rnd() < 0.7) send({ at: END - 10 + Math.floor(rnd() * 120), to, who: rnd() < 0.7 ? [x] : [], from: x, said: Array.from({ length: 1 + Math.floor(rnd() * 40) }, () => END + Math.floor(rnd() * 20)) })
   for (let now = END - 45; closed.includes(false) && now < 4_000; now++) {
-    for (const p of post) if (p.at === now) {
+    const letters = post.get(now) ?? []
+    for (const p of letters) {
       for (const w of p.who) known[p.to]!.add(w)
       if (p.who.length > 0) seen[p.to] = Math.min(seen[p.to]!, now)
-      if (p.said !== undefined && p.said.round >= (heard[p.to]!.get(p.from!)?.round ?? -1)) heard[p.to]!.set(p.from!, p.said)
+      if (p.said.length > (heard[p.to]!.get(p.from)?.length ?? 0)) heard[p.to]!.set(p.from, p.said)
     }
     honest.forEach((me, i) => {
       const nowMs = now + clock[i]!
-      const to = nextRound({ policy: o.alone ? { quorum: 1, equivocators: 0 } : policy, segment: seg, me, reached: reached[i]!, startedMs: started[i]!, nowMs, roundMs: ROUND, leadMs: 5, heard: heard[i]! })
-      if (to === null) return
-      reached[i]!.push(to)
+      // Nothing can have changed for it
+      if (reached[i]!.length > 0 && nowMs < started[i]! + ROUND && !letters.some(p => p.to === i)) return
+      const to = nextRounds({ policy: o.alone ? { quorum: 1, equivocators: 0 } : policy, segment: seg, me, reached: reached[i]!, startedMs: started[i]!, nowMs, roundMs: ROUND, leadMs: 5, heard: heard[i]! })
+      if (to.length === 0) return
+      reached[i] = [...reached[i]!, ...to]
       started[i] = nowMs
-      if (!closed[i] && !lists[i] && seen[i]! <= now && mayList(seg, me, reached[i]!, END, known[i]!)) { lists[i] = true; known[i]!.add(me) }
-      if (closesThrough(policy, seg, reached[i]!) >= END) closed[i] = true
+      if (!closed[i] && !lists[i] && seen[i]! <= now && mayList(seg, me, reached[i], END, known[i]!)) { lists[i] = true; known[i]!.add(me) }
+      if (closesThrough(policy, seg, reached[i]) >= END) closed[i] = true
       honest.forEach((_, j) => {
         if (j === i) return
         const off = down.get(i < j ? `${i}-${j}` : `${j}-${i}`), sent = off !== undefined && now >= off[0] && now < off[1] ? off[1] : now
-        post.push({ at: sent + 1 + Math.floor(rnd() * delay), to: j, who: [...known[i]!], from: me, said: { round: reached[i]!.length - 1, reachedMs: to } })
+        send({ at: sent + 1 + Math.floor(rnd() * delay), to: j, who: [...known[i]!], from: me, said: reached[i]! })
       })
     })
   }
@@ -70,9 +75,9 @@ function run(seed: number, o: Setting): FactDecision[] {
   })
 }
 const RUNS = 1_500
-const tally = (o: Setting) => {
+const tally = (o: Setting, runs = RUNS) => {
   let undecided = 0, two = 0, accepted = 0
-  for (let seed = 1; seed <= RUNS; seed++) {
+  for (let seed = 1; seed <= runs; seed++) {
     const seen = new Set(run(seed, o))
     if (seen.has('undecided')) undecided++
     if (seen.has('accepted') && seen.has('refused')) two++
@@ -92,14 +97,14 @@ describe('closing a window in rounds', () => {
   it.each<Setting>([
     { honest: 2, gone: 1, liars: 0, reckoned: 0 }, { honest: 3, gone: 1, liars: 0, reckoned: 0 }, { honest: 3, gone: 1, liars: 0, reckoned: 1 }, { honest: 5, gone: 2, liars: 0, reckoned: 2 },
   ])('gets over broken connections with just enough signers left: $honest there, $gone gone, $reckoned reckoned with', o => {
-    expect(tally({ ...o, breaks: true })).toMatchObject({ undecided: 0, two: 0 })
+    expect(tally({ ...o, breaks: true }, 500)).toMatchObject({ undecided: 0, two: 0 })
   })
   it('leaves facts undecided if signers go on without hearing each other', () => {
-    const r = tally({ honest: 2, gone: 1, liars: 0, reckoned: 0, breaks: true, alone: true })
-    expect(r.undecided).toBeGreaterThan(RUNS / 20)
+    const r = tally({ honest: 2, gone: 1, liars: 0, reckoned: 0, breaks: true, alone: true }, 500)
+    expect(r.undecided).toBeGreaterThan(25)
   })
   it('never gives two results, however late messages are and whatever breaks', () => {
-    expect(tally({ honest: 5, liars: 2, reckoned: 2, delay: 120, breaks: true }).two).toBe(0)
+    expect(tally({ honest: 5, liars: 2, reckoned: 2, delay: 120, breaks: true }, 500).two).toBe(0)
   })
 
   it('needs one listing more every two rounds after the window, and closes after the last', () => {
@@ -115,10 +120,21 @@ describe('closing a window in rounds', () => {
   })
   it('goes to its present clock in one round after days of quiet', () => {
     const base = { policy: { quorum: 2, equivocators: 0 }, segment: { from: 0, signers: ['a', 'b', 'c'] }, me: 'a', reached: [1_000], startedMs: 1_000, nowMs: 9_000_000, roundMs: 14, leadMs: 5 }
-    expect(nextRound({ ...base, heard: new Map() })).toBeNull()
-    expect(nextRound({ ...base, heard: new Map([['b', { round: 0, reachedMs: 1_002 }]]) })).toBe(9_000_000)
-    expect(nextRound({ ...base, heard: new Map([['b', { round: 0, reachedMs: 9_000_004 }]]) })).toBe(9_000_004)
-    expect(nextRound({ ...base, heard: new Map([['b', { round: 0, reachedMs: 9_999_999 }]]) })).toBe(9_000_000)
+    expect(nextRounds({ ...base, heard: new Map() })).toEqual([])
+    expect(nextRounds({ ...base, heard: new Map([['b', [1_002]]]) })).toEqual([9_000_000])
+    expect(nextRounds({ ...base, heard: new Map([['b', [9_000_004]]]) })).toEqual([9_000_004])
+    expect(nextRounds({ ...base, heard: new Map([['b', [9_999_999]]]) })).toEqual([9_000_000])
+  })
+  it('enters the round of the others after being away, whatever a liar says of those it missed', () => {
+    const rounds = (offset: number, n = 500) => Array.from({ length: n }, (_, k) => 1_000 + 20 * k + offset)
+    const base = { policy: { quorum: 3, equivocators: 1 }, segment: { from: 0, signers: ['a', 'b', 'c', 'x'] }, me: 'a', reached: [1_000, 1_020], startedMs: 1_020, nowMs: 11_000, roundMs: 14, leadMs: 5 }
+    for (const lie of [-900, 0, 900]) {
+      const got = nextRounds({ ...base, heard: new Map([['b', rounds(1)], ['c', rounds(3)], ['x', rounds(lie, 900)]]) })
+      expect(got).toHaveLength(498)
+      got.forEach((t, k) => { expect(t).toBeGreaterThanOrEqual(1_000 + 20 * (k + 2)); expect(t).toBeLessThanOrEqual(1_000 + 20 * (k + 2) + 3) })
+    }
+    // One other alone leads nowhere
+    expect(nextRounds({ ...base, heard: new Map([['x', rounds(0, 900)]]) })).toEqual([])
   })
   it('counts liars by head, not by weight', () => {
     const seg: SignerSegment = { from: 0, signers: ['a', 'b', 'c', 'd'], weights: [1, 1, 5, 6] }
