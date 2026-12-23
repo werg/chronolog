@@ -6988,7 +6988,7 @@ export class LogSession {
     const origin = this.#origins.get(factId)
     if (origin == null || this.#superseded.has(factId) || this.#quotaRefused.has(factId) || this.#refusedWrites.has(factId)) return false
     // What the log withdrew does not come back under another id
-    if (this.#authorityView?.withdrawn(factId, Number.MAX_SAFE_INTEGER) === true) return false
+    if (this.#withdrawal(factId) === 'final') return false
     if (this.#decisions.get(domain)?.decisions.get(factId) !== 'refused') return false
     const facts = this.#knownFacts.get(domain)
     const fact = facts?.get(factId)
@@ -7003,6 +7003,16 @@ export class LogSession {
     for (const [id, f] of facts) if (id !== factId && (f.commandId ?? id) === command && bytesToHex(f.author) === me) rewrites++
     return rewrites < MAX_LATE_REWRITES
   }
+
+  /** Whether the log withdrew `factId`: `open` while its signers may still refuse the withdrawal. */
+  #withdrawal(factId: string): 'none' | 'open' | 'final' {
+    const view = this.#authorityView
+    if (view === null || !view.withdrawn(factId, Number.MAX_SAFE_INTEGER)) return 'none'
+    return view.withdrawn(factId, this.#authorityFinal(this.#decisions.get(AUTHORITY_DOMAIN) ?? null)) ? 'final' : 'open'
+  }
+
+  /** Refused writes of this device whose withdrawal is open: written again only if it is refused (`#requeueNow`). */
+  readonly #withdrawalOpen = new Set<string>()
 
   /** Late writes of this device that stay refused: written again, each would undo a newer write of it. */
   readonly #superseded = new Set<string>()
@@ -7161,6 +7171,7 @@ export class LogSession {
     // Refused as late, dated by the clock: written again now, in the open window
     const late = new Map([...this.#ownUndecided.keys()].flatMap(d => this.#sweepOwnWrites(d)).map(w => [w.id, w] as const))
     for (const [id, w] of late) todo.set(id, { domain: w.domain, fact: w.fact })
+    this.#withdrawalOpen.clear()
     let written = 0, waiting = false
     const superseded = new Set<string>()
     // A restart enumerates stored facts by hash. Preserve the fold's original
@@ -7170,6 +7181,7 @@ export class LogSession {
     for (const { id, domain, fact } of retries) {
       if (late.has(id)) {
         if (!this.#lateRewritable(domain, id)) continue
+        if (this.#withdrawal(id) === 'open') { this.#withdrawalOpen.add(id); continue }
         const newer = this.#newerOwnWrites(domain, id)
         const undoes = await this.#undoesNewer(domain, id, newer)
         // Another write of this device came meanwhile, or what it rests on is still folding: again shortly
@@ -7207,8 +7219,14 @@ export class LogSession {
       if (view === null || spec === undefined) { this.#quotaBounced.set(id, { domain, fact }); continue }
       const t = fact.authorTime ?? 0
       const regs = view.registersAt(t)
+      const withdrawal = this.#withdrawal(id)
       // No guest writes any more, or the log withdrew it: the refusal stands
-      if (!opensGuestWrites(regs) || view.withdrawn(id, Number.MAX_SAFE_INTEGER)) { settled(); continue }
+      if (!opensGuestWrites(regs) || withdrawal === 'final') { settled(); continue }
+      if (withdrawal === 'open') {
+        this.#withdrawalOpen.add(id)
+        if (recorded.has(id)) this.#quotaBounced.set(id, { domain, fact })
+        continue
+      }
       const authorTime = Math.max(guestQuotaWindow(t, guestLimitsOf(regs.guestLimits)).to, this.#authorNow(domain))
       const { signature: _signature, nonce: _nonce, content: _content, ...rest } = fact
       // The current sign-in, or the one the write was signed under (a restart forgets the sign-in)
@@ -7226,7 +7244,8 @@ export class LogSession {
       settled()
       written++
     }
-    if (this.#quotaBounced.size > 0) setTimeout(() => this.#scheduleRequeue(), 50)
+    // One whose withdrawal is open waits for the authority's signers instead (`#decideAuthority`)
+    if ([...this.#quotaBounced.keys()].some(id => !this.#withdrawalOpen.has(id))) setTimeout(() => this.#scheduleRequeue(), 50)
     else if (waiting) setTimeout(() => this.#scheduleRequeue(), 250)
     // Refused for good now: counted, and its outcome reads as refused
     for (const domain of superseded) this.#sweepOwnWrites(domain)
@@ -7268,7 +7287,7 @@ export class LogSession {
     if (fact === undefined && this.#quotaRefused.has(factId)) for (const facts of this.#knownFacts.values()) fact ??= facts.get(factId)
     if (fact === undefined || bytesToHex(fact.author) !== this.identity.publicKeyHex) return false
     const view = this.#authorityView
-    return view != null && opensGuestWrites(view.registersAt(fact.authorTime ?? 0)) && !view.withdrawn(factId, Number.MAX_SAFE_INTEGER)
+    return view != null && opensGuestWrites(view.registersAt(fact.authorTime ?? 0)) && this.#withdrawal(factId) !== 'final'
   }
 
   /** A fact of `domain` this device holds, by id. */
@@ -7313,6 +7332,7 @@ export class LogSession {
       ? base.throughMs : committed.finalThroughMs
     const result = this.#ratchet(AUTHORITY_DOMAIN, { ...committed, finalThroughMs })
     this.#decisions.set(AUTHORITY_DOMAIN, result)
+    if ([...this.#withdrawalOpen].some(id => this.#withdrawal(id) !== 'open')) this.#scheduleRequeue()
     return result
   }
 

@@ -282,6 +282,36 @@ describe('finality with no service', () => {
     expect(perfCounters()['session.ownWrite.refused:late']).toBe(1)
   }, 60_000)
 
+  it.each(['taken', 'refused'])('a late write whose withdrawal is open waits for the signers: the withdrawal is %s', async outcome => {
+    const clock = { t: 90_000 }
+    const owner = createLogIdentity(), writer = createLogIdentity()
+    const { genesis, facts } = buildLogGenesis({ creator: owner, creatorAccountId: 'owner', createdAtMs: clock.t, finality: POLICY, domains: [DOMAIN], initialAuthority: admitAs(writer.publicKeyHex, 'writer') })
+    const a = open(genesis, owner, clock), w = open(genesis, writer, clock)
+    await a.ingestPeerFacts('authority', facts)
+    await gossip(a, w)
+    clock.t += 10
+    const away = await write(w, 'while away')
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
+    // The writer hears of the withdrawal before the signer does
+    clock.t += 10
+    const withdraw = createAuthorityFact({ logId: genesis.logId, author: owner, authorTimeMs: clock.t, assertions: [{ relation: 'withdraw', factIds: [away] }] })
+    const statements = async () => { for (const domain of ['authority', 'notes']) await w.ingestPeerAnchors(domain, a.anchorStatements(domain)) }
+    await w.ingestPeerFacts('authority', [withdraw])
+    await statements()
+    expect(w.refusalOf(away)?.code).toBe('late')
+    expect([await w.requeueQuotaWrites(), w.requeuePending(away)]).toEqual([0, true])
+    if (outcome === 'taken') await a.ingestPeerFacts('authority', [withdraw])
+    // Something of its own to sign for, so its cut goes on
+    await write(a, 'after')
+    for (let i = 0; i < 2; i++) await settle(clock, SLACK + 10, a)
+    await statements()
+    await w.requeueQuotaWrites()
+    expect(w.authority!.latest().registers.withdrawn.has(away)).toBe(outcome === 'taken')
+    expect(w.revisedWrite(away) !== undefined).toBe(outcome === 'refused')
+    expect(w.requeuePending(away)).toBe(false)
+    expect(liveState(w)).toEqual(outcome === 'refused' ? ['while away'] : [])
+  }, 60_000)
+
   it('a fact withdrawn after it was final leaves the final state of a device that hears of it over a link', async () => {
     const clock = { t: 60_000 }
     const owner = createLogIdentity()
