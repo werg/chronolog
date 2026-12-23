@@ -1,5 +1,5 @@
 import { isModuleRejection } from './wasm-compile-budget.js'
-import { assertKnownOptions, base64ToBytes, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, setOwn, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
+import { assertKnownOptions, bytesToBase64, bytesToHex, concatBytes, decodeUtf8, hexToBytes, optionKeys, setOwn, sha256Sync, utf8, compileAsyncFirst, instantiateWasm, WasmModuleCache } from '@chronolog/canonical'
 import { JetRegistry, ZERO_USAGE } from '@chronolog/kernel'
 import { canonicalJson, type JsonValue } from '@chronolog/protocol'
 import {
@@ -16,6 +16,7 @@ import {
   isInlineWasiProcV3Output,
   resolveExecutableIdentity,
   wasiProcV3Packages,
+  wasiProcV3Stdin,
   WASI_PROC_V3_PROFILE,
   type ExecuteWasiProcV3Options,
   type ProcTopicQueryFn,
@@ -162,16 +163,17 @@ function domainHash(domain: string, ...parts: Uint8Array[]): string {
 const PKG_NAME_RE = WASI_PACKAGE_NAME_RE
 const CAS_REF_RE = /^cas:sha256-[0-9a-f]{64}$/u
 
-/** Mirror `executeWasiProcV3`'s input normalization for a run (not a quantum). */
+/** Mirror `executeWasiProcV3`'s input normalization for a run (not a quantum). `stdin` is what `wasiProcV3Stdin` reads for it. */
 export function normalizeWasiProcessInvocation(
   descriptor: Pick<WasiProcV3Descriptor, 'maxFuel' | 'maxMemoryBytes' | 'packages' | 'queriesLog'>,
   inputs: JsonValue,
+  stdin: Uint8Array | null,
   options: {
     readonly toolEnv?: Readonly<Record<string, string>>; readonly salt?: Uint8Array; readonly executables?: readonly WasiProcessExecutable[]
     readonly programLimits?: ChronologProgramLimits
   } = {},
 ): WasiProcessInvocation {
-  if (!isRecord(inputs)) throw new Error('WASI_PROCESS_INPUT_INVALID')
+  if (!isRecord(inputs) || stdin === null) throw new Error('WASI_PROCESS_INPUT_INVALID')
   if (isRecord(inputs.quantum)) throw new Error('WASI_PROCESS_QUANTUM_UNSUPPORTED')
   const salt = options.salt ?? new Uint8Array(32)
   if (salt.length !== 32) throw new Error('WASI_PROCESS_SALT_INVALID')
@@ -188,9 +190,7 @@ export function normalizeWasiProcessInvocation(
     args: Array.isArray(inputs.args) ? inputs.args.map(String) : [],
     env: { ...(options.toolEnv ?? {}), ...env },
     cwd: typeof inputs.cwd === 'string' && inputs.cwd.startsWith('/') ? inputs.cwd : '/mnt',
-    stdin: typeof inputs.stdinBase64 === 'string'
-      ? base64ToBytes(inputs.stdinBase64)
-      : typeof inputs.stdin === 'string' ? utf8(inputs.stdin) : new Uint8Array(0),
+    stdin,
     timeMs: typeof inputs.timeMs === 'number' && Number.isSafeInteger(inputs.timeMs) ? inputs.timeMs : 0,
     intentId: typeof inputs.intentId === 'string' ? inputs.intentId : '0'.repeat(64),
     maxFuel: typeof inputs.maxFuel === 'number' && Number.isSafeInteger(inputs.maxFuel) && inputs.maxFuel > 0
@@ -496,7 +496,7 @@ export async function runWasiProcessForProof(
   const root = programs.get(`${descriptor.program}\0${args0}`)
   // The packages the run mounted: an image's under the descriptor's own (`wasiProcV3Packages`)
   const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
-  const invocation = normalizeWasiProcessInvocation(mounted, inputs, {
+  const invocation = normalizeWasiProcessInvocation(mounted, inputs, await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition), {
     executables, ...(root === undefined ? {} : { toolEnv: root.toolEnv }), ...(options.salt === undefined ? {} : { salt: options.salt }),
     ...(root?.limits === undefined ? {} : { programLimits: root.limits }),
   })
@@ -804,7 +804,7 @@ export async function adoptWasiProcessProof(
   const root = executables.find(e => e.package === descriptor.program && e.bin === args0)
   if (root === undefined) throw new Error('WASI_PROCESS_EXECUTABLE_MISMATCH')
   const mounted = { ...descriptor, packages: await wasiProcV3Packages(cas, descriptor, partition) }
-  const invocation = normalizeWasiProcessInvocation(mounted, inputs, {
+  const invocation = normalizeWasiProcessInvocation(mounted, inputs, await wasiProcV3Stdin(cas, isRecord(inputs) ? inputs : {}, partition), {
     toolEnv: root.env, executables, ...(root.limits === undefined ? {} : { programLimits: root.limits }),
   })
   // Bound first, then verified: the verifier is read only for a proof that names this run

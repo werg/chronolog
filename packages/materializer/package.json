@@ -20,6 +20,7 @@
     "./machine-bridge": "./src/machine-bridge.ts",
     "./derivation": "./src/derivation.ts",
     "./wasi-proc-v3": "./src/wasi-proc-v3.ts",
+    "./wasi-proc-v3-derivation": "./src/wasi-proc-v3-derivation.ts",
     "./reducer-worker": "./src/reducer-worker.ts",
     "./wasi-run-lane": "./src/wasi-run-lane.ts",
     "./builtin-runtime": "./src/builtin-runtime.ts",

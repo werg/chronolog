@@ -115,8 +115,7 @@ describe('Layer 3 — derivation profile and invocation isolation', () => {
         const checked = await verifyDerivationOutput({
           cas: copy, drvRefOrHash: drv.ref, expectedOutputRef: forged, runners, partition,
         })
-        expect(checked.valid).toBe(false)
-        expect(checked.actualOutputRef).toBe(evaluated.outputRef)
+        expect(checked).toEqual({ valid: false, expectedOutputRef: forged, actualOutputRef: evaluated.outputRef })
       },
     ), { numRuns: 12 })
   })
