@@ -8,6 +8,12 @@ upgrading **On-Log** pinned standard modules / deterministic-core versions.
 
 ### Outer shell
 
+### On-log modules
+
+## [0.3.5] - 2026-12-23
+
+### Outer shell
+
 - **A service signs a domain at most once per `intervalMs`.** Since 0.3.4 a service that signs a log's finality could sign a domain twice within an interval while writes went on: once to list new writes, once to seal a window that had passed. A seal now waits for the interval, and one statement does both. A write may turn final up to one interval later than in 0.3.4.
 - **Opening a log costs the same however long it was written to.** Since 0.3.4 a quiet domain, above all the authority domain, is sealed while others are written to, and a device that opened the log checked every one of those statements: a checkpoint was renewed only for new facts. An owner's or admin's device now also renews it once 8 statements (64 for other domains than the authority) lie behind the cut, no more often than `checkpoints.minIntervalMs`. A log gets this once such a device runs this version. Nothing about the format or what a reader accepts changes.
 - **A new device no longer loses writes made between two checkpoints.** When the authority's checkpoint was newer than a domain's, a device that started from both refused every write of the domain dated between the two, and an owner's or admin's device could then publish that state as a checkpoint for others to start from. All versions with authority checkpoints did this, 0.3.4 included. The writes themselves were never lost: the log still has them. Now:
