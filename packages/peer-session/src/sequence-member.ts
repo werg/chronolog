@@ -13,6 +13,7 @@
  * like a stranger's. Its frames go over the session's links to other members; certificates reach
  * everyone, members that were away included, by the links' own certificate exchange.
  */
+import type { StepName } from '@chronolog/authority'
 import { assertKnownOptions, optionKeys } from '@chronolog/canonical'
 import type { ProtocolEngineFactory } from '@chronolog/materializer/protocol-engine'
 import type { BytesStore } from '@chronolog/records'
@@ -83,7 +84,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
   // Frames that come before the driver runs are lost, like any other: it asks for them
   const frames = session.attachCommittee(domain, (frame, from) => driver?.receive(frame, from))
 
-  const open = async ({ policy, epoch }: { readonly policy: SequencePolicy; readonly epoch: number }): Promise<void> => {
+  const open = async ({ policy, step, epoch }: { readonly policy: SequencePolicy; readonly step: StepName; readonly epoch: number }): Promise<void> => {
     const kind = policy.kind === 'crash-quorum' ? 'crash-quorum' : 'bft-qc'
     const Driver = kind === 'crash-quorum'
       ? (await import(/*! @chronolog-lazy */ './crash-committee.js')).CrashCommittee
@@ -91,7 +92,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
     const engine = typeof options.engine === 'function' ? await options.engine(kind) : options.engine
     if (closed) return
     const opened = await Driver.open({
-      logId: session.logId, domain, policy, epoch, engine, store: options.store, owner: options.owner, clock,
+      logId: session.logId, domain, policy, step, epoch, engine, store: options.store, owner: options.owner, clock,
       signer: { key: orderingKey.publicKeyHex, signingSeed: orderingKey.signingSeed },
       ...(create ? { create: true as const } : {}), ...(options.timing !== undefined ? { timing: options.timing } : {}),
       host: {
@@ -110,7 +111,7 @@ export async function joinCommittee(session: LogSession, options: CommitteeMembe
     if (closed) return
     const seat = side.seat()
     const wanted = seat !== null && seat.policy.kind !== 'sequencer' ? seat : null
-    const id = wanted === null ? null : sequenceCommitteeId(session.logId, domain, wanted.policy, wanted.epoch)
+    const id = wanted === null ? null : sequenceCommitteeId(session.logId, domain, wanted.policy, wanted.step, wanted.epoch)
     if (id !== seated) {
       driver?.close()
       // Its last step ends before another driver reads the journal

@@ -40,6 +40,7 @@ fn key(n: usize) -> Vec<u8> {
 #[derive(Default)]
 struct Shelf {
     nodes: HashMap<[u8; 32], (Vec<u8>, Vec<[u8; 32]>)>,
+    digests: HashMap<[u8; 32], Digest>,
 }
 /// What the shelf knows of one instance: which node each digest was.
 #[derive(Default)]
@@ -57,6 +58,7 @@ impl Shelf {
             let id = *blake3::hash(&[&node.bytes[..], &links.concat()].concat()).as_bytes();
             known.0.insert(node.digest, id);
             self.nodes.insert(id, (node.bytes.clone(), links));
+            self.digests.insert(id, node.digest);
             ids.push(id);
         }
         ids.last().copied()
@@ -83,7 +85,7 @@ struct Instance {
 impl Instance {
     fn new(keys: &[(u32, Key)], cut: usize) -> Self {
         let nodes = if keys.is_empty() { Nodes::public() } else { Nodes::private(keys, keys[keys.len() - 1].0).unwrap() };
-        Self { store: Store::new(), nodes: nodes.with_cut(cut), known: Known::default(), loaded: 0 }
+        Self { store: Store::new(), nodes: nodes.with_cut(cut).with_states(), known: Known::default(), loaded: 0 }
     }
     fn open(&mut self, shelf: &Shelf, root: &Digest, top: [u8; 32]) -> Id {
         assert!(shelf.nodes.contains_key(&top));
@@ -220,24 +222,23 @@ fn load_all(shelf: &Shelf, instance: &mut Instance) {
 }
 
 /// Batches by chance on a warm copy and on a cold one, against the tree without nodes and against plain data.
-fn history(seed: u64, private: bool, cuts: &[usize], batches: usize, size: usize) {
+fn history(seed: u64, private: bool, cut: usize, batches: usize, size: usize) {
     let mut random = Random(seed);
     let (mut shelf, mut model) = (Shelf::default(), Model::default());
     let mut keys = if private { all_keys(1) } else { vec![] };
     let mut plain = Store::new();
     let mut whole = plain.build(&Model::empty(), keys.first().map(|(_, k)| k)).unwrap();
-    let mut warm = Instance::new(&keys, cuts[0]);
+    let mut warm = Instance::new(&keys, cut);
     let mut tree = warm.nodes.build(&mut warm.store, &Model::empty()).unwrap();
     let first = warm.nodes.write(&warm.store, tree).unwrap();
     let mut top = shelf.put(&mut warm.known, &first).unwrap();
     for batch in 0..batches {
-        let cut = cuts[random.below(cuts.len())];
         if private && random.below(6) == 0 {
             keys = all_keys(keys.len() as u32 + 1);
         }
         let root = warm.store.digest(tree);
         // An instance works with one set of keys, and may go at any time
-        if private && warm.nodes.keys.as_ref().unwrap().0.len() != keys.len() || random.below(5) == 0 || cuts.len() > 1 {
+        if private && warm.nodes.keys.as_ref().unwrap().0.len() != keys.len() || random.below(5) == 0 {
             warm = Instance::new(&keys, cut);
             tree = warm.open(&shelf, &root, top);
         }
@@ -278,15 +279,13 @@ fn history(seed: u64, private: bool, cuts: &[usize], batches: usize, size: usize
             let all = again.open(&shelf, &plain.digest(whole), top);
             load_all(&shelf, &mut again);
             model.check(&shelf, &mut again, all, &mut random, 20);
-            if cuts.len() == 1 {
-                again.nodes.parts.clear();
-                again.nodes.from.clear();
-                again.nodes.states.clear();
-                let nodes = again.nodes.write(&again.store, all).unwrap();
-                let mut other = Shelf::default();
-                let id = other.put(&mut Known::default(), &nodes).unwrap();
-                assert_eq!(other.below(id), shelf.below(top), "batch {batch}");
-            }
+            again.nodes.parts.clear();
+            again.nodes.from.clear();
+            again.nodes.states.clear();
+            let nodes = again.nodes.write(&again.store, all).unwrap();
+            let mut other = Shelf::default();
+            let id = other.put(&mut Known::default(), &nodes).unwrap();
+            assert_eq!(other.below(id), shelf.below(top), "batch {batch}");
         }
     }
 }
@@ -294,27 +293,23 @@ fn history(seed: u64, private: bool, cuts: &[usize], batches: usize, size: usize
 #[test]
 fn a_state_in_nodes_is_the_state() {
     for seed in 1..=12 {
-        history(seed * 7919, seed % 2 == 0, &[CUT], 40, 60);
+        history(seed * 7919, seed % 2 == 0, CUT, 40, 60);
     }
 }
 
 #[test]
 fn small_nodes_make_many_levels() {
     for seed in 1..=12 {
-        history(seed * 104_729, seed % 2 == 0, &[300], 30, 60);
-    }
-}
-
-#[test]
-fn any_cut_is_read() {
-    for seed in 1..=12 {
-        history(seed * 1299_709, seed % 2 == 0, &[200, 700, CUT], 30, 60);
+        history(seed * 104_729, seed % 2 == 0, 300, 30, 60);
     }
 }
 
 /// A state of some size: its nodes, its top one and its root.
 fn some(shelf: &mut Shelf, keys: &[(u32, Key)], rows: usize) -> (Digest, [u8; 32], Model) {
-    let (mut random, mut model, mut one) = (Random(5), Model::default(), Instance::new(keys, CUT));
+    some_cut(shelf, keys, rows, CUT)
+}
+fn some_cut(shelf: &mut Shelf, keys: &[(u32, Key)], rows: usize, cut: usize) -> (Digest, [u8; 32], Model) {
+    let (mut random, mut model, mut one) = (Random(5), Model::default(), Instance::new(keys, cut));
     let empty = one.nodes.build(&mut one.store, &Model::empty()).unwrap();
     let changes = model.change(&mut random, rows);
     let tree = one.nodes.edit(&mut one.store, empty, &edits(&changes)).unwrap();
@@ -326,11 +321,11 @@ fn some(shelf: &mut Shelf, keys: &[(u32, Key)], rows: usize) -> (Digest, [u8; 32
 fn a_node_that_was_changed_is_refused_and_the_right_one_still_works() {
     for keys in [vec![], all_keys(2)] {
         let mut shelf = Shelf::default();
-        let (root, top, model) = some(&mut shelf, &keys, 300);
+        let (root, top, model) = some(&mut shelf, &keys, 1500);
         let mut random = Random(77);
         let mut one = Instance::new(&keys, CUT);
-        let tree = one.open(&shelf, &root, top);
-        let (mut refused, mut taken) = (0, 0);
+        let mut tree = one.open(&shelf, &root, top);
+        let (mut refused, mut taken, mut given) = (0, 0, Vec::new());
         loop {
             let open = one.nodes.closed.iter().find(|(_, spots)| !spots.is_empty()).map(|(digest, _)| *digest);
             let piece = one.nodes.long.values().flatten().find(|p| !one.nodes.pieces.contains_key(*p)).copied();
@@ -341,25 +336,47 @@ fn a_node_that_was_changed_is_refused_and_the_right_one_still_works() {
             let right = &shelf.nodes[&one.known.0[&digest]].0;
             for _ in 0..40 {
                 let mut wrong = right.clone();
-                match random.below(4) {
+                match random.below(5) {
                     0 => { wrong.truncate(random.below(right.len())); }
                     1 => { let at = random.below(right.len() + 1); wrong.insert(at, random.below(12) as u8); }
                     2 => { let at = random.below(right.len()); wrong[at] = random.below(12) as u8; }
-                    _ => { let at = random.below(right.len()); wrong[at] ^= 1 << random.below(8); }
+                    3 => { let at = random.below(right.len()); wrong[at] ^= 1 << random.below(8); }
+                    // What a link says of level, of size and of what is in the part
+                    _ => {
+                        let links = &shelf.nodes[&one.known.0[&digest]].1;
+                        let sizes: Vec<usize> = (0..right.len().saturating_sub(35)).filter(|at| links.iter().any(|link| right[*at] == CLOSED && shelf.digests[link][..] == right[at + 4..at + 36])).collect();
+                        if !sizes.is_empty() { wrong[sizes[random.below(sizes.len())] + 1 + random.below(3)] ^= 1 << random.below(8); }
+                    }
                 }
                 if wrong == *right { continue }
                 match one.nodes.load(&mut one.store, &digest, &wrong) {
                     Err(Error::Witness(_)) => refused += 1,
                     // Another number of a key, one that nobody has
                     Err(Error::Key(at)) => assert!(at == digest && !keys.is_empty()),
-                    // Only what a link says of level and size is in no digest
-                    Ok(()) => { taken += 1; break }
+                    // Only that is in no digest. It shows with the node behind it
+                    Ok(()) => {
+                        taken += 1;
+                        let open: Vec<Digest> = one.nodes.closed.keys().copied().collect();
+                        let lied = shelf.nodes[&one.known.0[&digest]].1.iter().any(|child| {
+                            open.iter().any(|digest| one.nodes.load(&mut one.store, digest, &shelf.nodes[child].0) == Err(Error::Witness("it is not cut as the tree cuts it")))
+                        });
+                        assert!(lied);
+                        // Such a copy of the state is done for
+                        one = Instance::new(&keys, CUT);
+                        tree = one.open(&shelf, &root, top);
+                        for (digest, id) in &given {
+                            one.known.0.insert(*digest, *id);
+                            one.nodes.load(&mut one.store, digest, &shelf.nodes[id].0).unwrap();
+                        }
+                        break;
+                    }
                     other => panic!("{other:?}"),
                 }
             }
             one.nodes.load(&mut one.store, &digest, right).unwrap();
+            given.push((digest, one.known.0[&digest]));
         }
-        assert!(refused > 200 && taken < refused / 20, "{refused} refused, {taken} taken");
+        assert!(refused > 200 && taken > 0 && taken < refused / 5, "{refused} refused, {taken} taken");
         model.check(&shelf, &mut one, tree, &mut random, 300);
     }
 }
@@ -395,11 +412,12 @@ fn a_look_loads_only_the_way() {
 #[test]
 fn names_are_found_without_what_stands_under_them() {
     let row = |n: usize, size: usize| bytes(&vec![n as u8; size]);
-    // Short values, ones that would fill most of a node, a list and long ones, side by side; and an item of the list that is the same as one of them
+    // Short values, ones that would fill most of a node, lists and long ones, side by side; and an item of a list that is the same as one of them
+    let large = |n: usize| [&[0xa2, 0x61, b'x'][..], &row(n, 3000), &[0x61, b'y', 0x80]].concat();
     let value = |n: usize| match n % 4 {
         0 => row(n, 20),
-        1 => row(n, 3000),
-        2 => [head(4, 3), row(n - 1, 3000), row(n, 2000), row(n, 10)].concat(),
+        1 => large(n),
+        2 => [head(4, 3), large(n - 1), row(n, 2000), row(n, 10)].concat(),
         _ => row(n, 9000),
     };
     let mut state = [&[0xa2][..], &head(3, 4), b"last", &[0xa0], &head(3, 5), b"topic", &head(5, 80)].concat();
@@ -442,7 +460,7 @@ fn names_are_found_without_what_stands_under_them() {
         assert!(cold.loaded <= 6 && first.len() > 60, "{} of {}", cold.loaded, first.len());
         assert!(whole(&shelf, &mut cold, theirs, &[]).0 == Some(state.clone()));
         // A value that changes takes its own node and the way there with it, and a device that began with the root writes the same
-        let (path, to) = ([layout::text("topic"), layout::text("t11")], row(1, 2500));
+        let (path, to) = ([layout::text("topic"), layout::text("t13")], [&[0x82][..], &row(1, 2500), &[0xa0]].concat());
         let edit = [Edit { path: &path, what: What::Value(&to) }];
         let next = warm.nodes.edit(&mut warm.store, tree, &edit).unwrap();
         let new = warm.nodes.write(&warm.store, next).unwrap();
@@ -528,6 +546,154 @@ fn what_differs_is_what_differs() {
             }
         }
     }
+}
+
+/// Loads all there is, until a node is refused.
+fn load_until(shelf: &Shelf, one: &mut Instance) -> Result<usize> {
+    let mut loaded = 0;
+    loop {
+        let open = one.nodes.closed.iter().find(|(_, spots)| !spots.is_empty()).map(|(digest, _)| *digest);
+        let Some(digest) = open else { return Ok(loaded) };
+        if let Some((node, at)) = one.nodes.place_of(&digest) {
+            one.known.0.insert(digest, shelf.nodes[&one.known.0[&node]].1[at as usize]);
+        }
+        one.nodes.load(&mut one.store, &digest, &shelf.nodes[&one.known.0[&digest]].0)?;
+        loaded += 1;
+    }
+}
+
+/// Whoever reads a state has the same work, whoever served it: a state that somebody cut in another way is none.
+#[test]
+fn another_cut_is_refused() {
+    const OTHER: Result<usize> = Err(Error::Witness("it is not cut as the tree cuts it"));
+    for keys in [vec![], all_keys(2)] {
+        for (cut, reads) in [(300, CUT), (CUT, 300), (CUT / 2, CUT), (CUT, CUT / 2), (CUT, CUT)] {
+            let mut shelf = Shelf::default();
+            let (root, top, _) = some_cut(&mut shelf, &keys, 1500, cut);
+            let mut one = Instance::new(&keys, reads);
+            one.open(&shelf, &root, top);
+            let read = load_until(&shelf, &mut one);
+            if cut == reads { assert!(read.unwrap() > 5) } else { assert_eq!(read, OTHER, "cut at {cut}, read at {reads}") }
+        }
+        // Two nodes in one: a part that is a link, written out in its place, with the links it has
+        let mut shelf = Shelf::default();
+        let (root, top, _) = some(&mut shelf, &keys, 1500);
+        let mut joined = 0;
+        for (id, (bytes, links)) in &shelf.nodes {
+            for at in 0..bytes.len().saturating_sub(35) {
+                let Some(n) = links.iter().position(|link| bytes[at] == CLOSED && shelf.digests[link][..] == bytes[at + 4..at + 36]) else { continue };
+                let child = &shelf.nodes[&links[n]];
+                let bytes = [&bytes[..at], &child.0[1..], &bytes[at + 36..]].concat();
+                if !matches!(child.0[0], MAP_PART | LIST_PART | TOP) || bytes.len() > MAX_NODE {
+                    continue;
+                }
+                let mut other = Shelf { nodes: shelf.nodes.clone(), digests: HashMap::new() };
+                other.nodes.insert(*id, (bytes, [&links[..n], &child.1, &links[n + 1..]].concat()));
+                let mut one = Instance::new(&keys, CUT);
+                one.open(&other, &root, top);
+                assert_eq!(load_until(&other, &mut one), OTHER);
+                joined += 1;
+            }
+        }
+        assert!(joined > 5, "{joined}");
+    }
+}
+
+/// A value that is large and holds a map or a list has a node of its own, and nothing else has one that way.
+#[test]
+fn a_value_is_cut_off_only_where_it_has_to_be() {
+    const OTHER: Result<usize> = Err(Error::Witness("it is not cut as the tree cuts it"));
+    let row = |n: u8, size: usize| bytes(&vec![n; size]);
+    let name = |n: u8| [&[0x61][..], &[n]].concat();
+    // As a node counts them: 27 bytes and those of the row
+    let holds = |n: u8, size: usize| [&[0x82][..], &row(n, size - 27), &[0x80]].concat();
+    let flat = |n: u8, size: usize| [&[0x81][..], &row(n, size - 18)].concat();
+    let quarter = CUT / 4;
+    let parts = [(b'a', holds(1, quarter)), (b'b', holds(2, quarter + 1)), (b'c', flat(3, quarter + 1)), (b'd', row(4, quarter)), (b'e', holds(5, 40))];
+    let state = [&[0xa5][..], &parts.iter().flat_map(|(n, value)| [name(*n), value.clone()].concat()).collect::<Vec<u8>>()].concat();
+    let (mut shelf, mut one) = (Shelf::default(), Instance::new(&[], CUT));
+    one.nodes.takes_states = false;
+    let tree = one.nodes.build(&mut one.store, &state).unwrap();
+    let new = one.nodes.write(&one.store, tree).unwrap();
+    let (root, top) = (one.store.digest(tree), shelf.put(&mut one.known, &new).unwrap());
+    let read = |shelf: &Shelf, top| {
+        let mut other = Instance::new(&[], CUT);
+        other.nodes.takes_states = false;
+        other.open(shelf, &root, top);
+        load_until(shelf, &mut other)
+    };
+    // `b` alone has one
+    assert_eq!((new.len(), read(&shelf, top)), (2, Ok(2)));
+    let place = |value: &[u8]| {
+        let mut alone = Instance::new(&[], CUT);
+        let tree = alone.nodes.build(&mut alone.store, value).unwrap();
+        (alone.nodes.write(&alone.store, tree).unwrap()[0].bytes[1..].to_vec(), alone.store.digest(tree))
+    };
+    let whole = &shelf.nodes[&top];
+    for (at, (_, value)) in parts.iter().enumerate() {
+        let (written, digest) = place(value);
+        let linked = [&[STATE][..], &digest].concat();
+        let (from, to, links) = if at == 1 { (&linked, &written, vec![]) } else { (&written, &linked, vec![[9; 32]; 1]) };
+        let begins = whole.0.windows(from.len()).position(|bytes| bytes == &from[..]).unwrap();
+        // The links stand in the order in which a node names them
+        let b = whole.0.windows(33).position(|bytes| bytes == &[&[STATE][..], &place(&parts[1].1).1].concat()[..]).unwrap();
+        let links = if at == 1 { links } else if begins < b { [&links[..], &whole.1].concat() } else { [&whole.1, &links[..]].concat() };
+        let mut other = Shelf { nodes: shelf.nodes.clone(), digests: HashMap::new() };
+        other.nodes.insert([8; 32], ([&whole.0[..begins], to, &whole.0[begins + from.len()..]].concat(), links));
+        other.nodes.insert([9; 32], ([&[TOP][..], &written].concat(), vec![]));
+        assert_eq!(read(&other, [8; 32]), OTHER, "{at}");
+    }
+}
+
+/// A digest names one node, wherever that stands.
+#[test]
+fn the_same_part_has_the_same_nodes_everywhere() {
+    let row = |n: usize, size: usize| bytes(&vec![n as u8; size]);
+    let name = |n: usize| [&[0x62][..], &[33 + (n / 14) as u8, 40 + (n % 14) as u8]].concat();
+    let map = |rows: usize, value: &dyn Fn(usize) -> Vec<u8>| [&head(5, rows)[..], &(0..rows).flat_map(|n| [name(n), value(n)].concat()).collect::<Vec<u8>>()].concat();
+    // Rows that are plain, that hold a list, and tables of such
+    let table = map(120, &|n| match n % 3 { 0 => row(n, 600 + n), 1 => [&[0x82][..], &row(n, 900 + 2 * n), &[0x80]].concat(), _ => row(n, 9) });
+    let topic = map(3, &|n| if n < 2 { table.clone() } else { row(n, 700) });
+    let nodes = |state: &[u8]| {
+        let (mut shelf, mut one) = (Shelf::default(), Instance::new(&[], CUT));
+        one.nodes.takes_states = false;
+        let tree = one.nodes.build(&mut one.store, state).unwrap();
+        let new = one.nodes.write(&one.store, tree).unwrap();
+        let (root, top) = (one.store.digest(tree), shelf.put(&mut one.known, &new).unwrap());
+        let mut other = Instance::new(&[], CUT);
+        other.nodes.takes_states = false;
+        other.open(&shelf, &root, top);
+        assert_eq!(load_until(&shelf, &mut other), Ok(new.len()));
+        new.into_iter().map(|node| (node.digest, node.bytes)).collect::<HashMap<_, _>>()
+    };
+    let alone = nodes(&topic);
+    assert!(alone.len() > 40, "{}", alone.len());
+    let copied = [&[0xa2, 0x61, b't'][..], &table, &[0x61, b'x', 0xa1, 0x61, b'y'], &table].concat();
+    for around in [[&[0xa1, 0x61, b't', 0xa1, 0x61, b'x'][..], &topic].concat(), [&[0x82][..], &row(1, 5), &topic].concat(), [&[0x81, 0xa1, 0x61, b'x', 0x82, 0x01][..], &topic].concat(), copied] {
+        let all = nodes(&around);
+        let theirs = if around[1] == 0x61 && around[2] == b't' && around[0] == 0xa2 { nodes(&table) } else { alone.clone() };
+        for (digest, bytes) in &theirs {
+            // The whole of it is written out where there is room for it, and not in a node of its own
+            assert!(all.get(digest).map_or(bytes[0] == TOP, |there| there == bytes));
+        }
+    }
+}
+
+/// A state can be an item of a list in the next one, and has the same node there.
+#[test]
+fn a_state_that_becomes_an_item_keeps_its_node() {
+    let (mut shelf, mut one) = (Shelf::default(), Instance::new(&[], 100));
+    let long = |n: u8| bytes(&[n; 90]);
+    let state = [&[0x82][..], &long(1), &long(2)].concat();
+    let first = one.nodes.build(&mut one.store, &state).unwrap();
+    let new = one.nodes.write(&one.store, first).unwrap();
+    shelf.put(&mut one.known, &new);
+    let second = one.nodes.build(&mut one.store, &[&[0x82][..], &state, &long(3)].concat()).unwrap();
+    let new = one.nodes.write(&one.store, second).unwrap();
+    let top = shelf.put(&mut one.known, &new).unwrap();
+    let mut other = Instance::new(&[], 100);
+    other.open(&shelf, &one.store.digest(second), top);
+    assert!(load_until(&shelf, &mut other).unwrap() > 2);
 }
 
 /// Each topic is kept by itself, and all of them are read from the one root above.

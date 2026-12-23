@@ -117,10 +117,15 @@ function readResults(topic: string, value: unknown): TopicResults {
 
 interface Point { readonly rows: DomainRows; readonly tree: PartsTree }
 
-/** How many topics the two have as different objects: a look at none of the values. */
+/** How many topics the two have as different objects: a look at none of the values. From `a` nothing leads to `b` where `b` has one that isn't loaded and `a` has another. */
 function apart(a: DomainRows, b: DomainRows): number {
+  const lacks = (was: unknown, now: unknown): boolean => was !== now && now instanceof TopicPage && !now.resident
   let n = Math.abs(a.topics.size - b.topics.size)
-  for (const topic of b.topics.keys()) if (a.topics.raw(topic) !== b.topics.raw(topic)) n++
+  for (const topic of b.topics.keys()) {
+    const was = a.topics.raw(topic), now = b.topics.raw(topic)
+    if (lacks(was, now) || lacks(a.results.get(topic), b.results.get(topic))) return Infinity
+    if (was !== now) n++
+  }
   return n
 }
 

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { NO_STEP } from '@chronolog/authority'
 import { bytesToHex, sha256Sync, utf8 } from '@chronolog/canonical'
 import { computeFactId, type DomainProgram } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
@@ -35,7 +36,7 @@ const TIMING = { windowMs: WINDOW, intervalMs: 0, quietMs: 0 } as const
 /** The next batch over what `s` holds of the chain, without a fact, as its sequencer would make it at `atMs`. */
 function emptyBatch(s: LogSession, atMs: number, domain = 'notes'): SequenceBatch {
   const { height, head } = s.finality(domain).sequence!, authorityMs = atMs - SLACK - 10
-  return { height: height + 1, prev: head, recovery: 0, atMs, authorityMs, programs: programsRoot(s.authority!.bindings(authorityMs), domain), ids: [] }
+  return { height: height + 1, prev: head, step: NO_STEP, atMs, authorityMs, programs: programsRoot(s.authority!.bindings(authorityMs), domain), ids: [] }
 }
 const stateNamed = (s: LogSession, batch: SequenceBatch, root: string, key = 0): BatchState => ({ format: FORMAT, root, key, authority: authorityRoot(s.authority!.registersAt(batch.authorityMs)) })
 
