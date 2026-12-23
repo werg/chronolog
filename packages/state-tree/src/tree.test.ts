@@ -30,6 +30,7 @@ const step = fc.constantFrom<Step>('a', 'b', 'c', 'a/b', '1', '', 'é', 0, 1, 2,
 const path = fc.array(step, { maxLength: 4 })
 const edit: fc.Arbitrary<oracle.Edit> = fc.oneof(
   fc.record({ path, value: anyValue }), fc.record({ path, gone: fc.constant(true as const) }), fc.record({ path, record: fc.constant(new Uint8Array(64).fill(7)) }),
+  fc.record({ path, known: fc.constant(new Uint8Array(32).fill(9)), private: fc.boolean() }),
 )
 
 describe('the module and the oracle', () => {
