@@ -57,3 +57,27 @@ it('reads an unsigned LEB128 of one to five bytes, and refuses one cut short, to
   expect(() => read(0x80, 0x80, 0x80, 0x80, 0x80, 0x00)).toThrow('WASM_MODULE_REJECTED:leb_too_long')
   expect(() => read(0xff, 0xff, 0xff, 0xff, 0x1f)).toThrow('WASM_MODULE_REJECTED:leb_overflow')
 })
+
+it('refuses a module with one memory that names it as one of several, which an engine that runs one memory only does not know', () => {
+  const ZERO = [0x41, 0], DROP = 0x1a
+  // Each instruction with the place for a memory in the form every engine knows, and in another
+  const forms: Record<string, [number[], number[]]> = {
+    'memory.size': [[0x3f, 0, DROP], [0x3f, 0x80, 0, DROP]],
+    'memory.grow': [[...ZERO, 0x40, 0, DROP], [...ZERO, 0x40, 0x80, 0, DROP]],
+    'i32.load': [[...ZERO, 0x28, 2, 0, DROP], [...ZERO, 0x28, 0x42, 0, 0, DROP]],
+    'memory.copy': [[...ZERO, ...ZERO, ...ZERO, 0xfc, 10, 0, 0], [...ZERO, ...ZERO, ...ZERO, 0xfc, 10, 0, 0x80, 0]],
+    'memory.fill': [[...ZERO, ...ZERO, ...ZERO, 0xfc, 11, 0], [...ZERO, ...ZERO, ...ZERO, 0xfc, 11, 0x80, 0]],
+  }
+  const module = (body: number[], memories: number[]) => Uint8Array.of(
+    0, 97, 115, 109, 1, 0, 0, 0, 1, 4, 1, ...VOID, 3, 2, 1, 0, 5, memories.length, ...memories, 10, body.length + 4, 1, body.length + 2, 0, ...body, END,
+  )
+  const ONE = [1, 1, 1, 1], TWO = [2, 1, 1, 1, 1, 1, 1]
+  for (const [name, [plain, other]] of Object.entries(forms)) {
+    for (const fixedMemories of [false, true]) {
+      expect(() => instrumentWasmModule(module(plain, ONE), { fixedMemories }), name).not.toThrow()
+      expect(() => instrumentWasmModule(module(other, ONE), { fixedMemories }), name).toThrow('WASM_MODULE_REJECTED')
+    }
+    // With several memories it is how they are named
+    if (name !== 'memory.grow') expect(() => instrumentWasmModule(module(other, TWO), { fixedMemories: true }), name).not.toThrow()
+  }
+})
