@@ -274,40 +274,38 @@ for a module that imports it; the `posix/v1` host refuses the call, so a run tha
 
 ## Measurements
 
-One machine (16 threads, 30 GB, CPU prover through `r0vm` 3.1.0, `RISC0_PROVER=ipc`), shared
-with other jobs, so wall times are upper bounds; cycle counts are exact.
+Cycle counts are exact. Times are upper bounds, since the computers ran other jobs too; those that name
+no computer are from one with 16 threads and 30 GB.
 
-**posix/v1 runs** (statement v2, from `chronolog-wasi-prover execute` and `prove`; proofs at
-`nice -n 15` beside other jobs):
+**posix/v1 runs** (statement v2), with the reference image `5f8c0232…` and jets of the translator
+`681ffc1a…`. Proved on 2026-12-23 with `r0vm` 3.1.0 on an ARM computer, on 6 of its cores and without a
+graphics card. Rows without a time were only executed.
 
-| Run | Fuel used | Engine | User / total cycles | Segments (po2 19) | Proving |
-| --- | ---: | --- | ---: | ---: | --- |
-| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,104 | reference | 1,096,648 / 1,835,008 | 4 | 25 min 57 s |
-| | | jet | 284,336 / 524,288 | 1 | 2 min 28 s |
-| `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 41,506,608 / 47,710,208 | 46 at po2 20 | not proved (about 30 times the jet's cycles) |
-| | | jet | 872,459 / 1,572,864 | 3 | 21 min 01 s |
-| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,378,110 / 3,801,088 | 8 | 17 min 28 s |
-| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 21,714 | reference | 41,885,538 / 48,234,496 | 46 at po2 20 | not proved (executed only) |
-| | | jet | 848,072 / 1,572,864 | 3 | 8 min 51 s |
+| Run | Fuel used | Engine | User / total cycles | Segments | Running | Proving the segments | Joining them | In all |
+| --- | ---: | --- | ---: | --- | ---: | ---: | ---: | ---: |
+| `notes` (1.4 KB `no_std` module): drive read, drive write | 1,104 | reference | 1,101,600 / 1,835,008 | 4 (po2 19) | | | | |
+| | | jet | 266,177 / 524,288 | 1 (po2 19) | 0.02 s | 51 s | 11 s | 1 min 02 s |
+| `drive-cat` (121 KB Rust `tool` module) | 18,159 | reference | 42,453,052 / 48,758,784 | 47 (po2 20) | | | | |
+| | | jet | 864,492 / 1,572,864 | 2 (po2 20) | | | | |
+| `pipeline` (1.9 KB module): drive read, pipe, `/pkg` child, waitpid, drive write | 1,474 | reference | 2,397,209 / 3,670,016 | 4 (po2 20) | 0.07 s | 6 min 33 s | 1 min 15 s | 7 min 48 s |
+| `drive-mv-dir` (121 KB `tool`): a directory moved by reference, then a read through its new path | 21,714 | reference | 42,820,692 / 49,283,072 | 47 (po2 20) | | | | |
+| | | jet | 833,442 / 1,572,864 | 2 (po2 20) | 0.06 s | 2 min 47 s | 33 s | 3 min 19 s |
 
-The `notes` jet, `pipeline` and `drive-mv-dir` rows were proved on 2026-12-15 (reference image
-`174a10d2…`, translator `0970f507…`, after one-shot drive moves); the others are from the previous
-image. The `drive-mv-dir` jet (`e2ed44c9…`) proves the one `move` a one-shot run stages for a
-directory rename, with the run's journal byte for byte.
-Peak RSS was 4.8 GB for every proof at po2 19, and every receipt is about 225 KB. Wall times
-vary with the machine's load more than with segment count. Both `notes`
-proofs commit the same journal. The committed receipts are `proofs/wasi/fixtures/proofs/notes-jet`
-and `drive-mv-dir-jet` (jets) and `proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in
-`wasi-process-proof.test.ts`.
+Over 80% of the time is the proof of the segments: about 1 min 50 s for a full one of 2^20 cycles, half
+of that for 2^19. Joining takes about 11 s for each segment, to make its proof one that can be joined, and 11 s for each
+join. Peak memory was 4.8 GB at po2 19 and 9.6 GB at po2 20, and every receipt is about 225 KB. The
+`drive-mv-dir` jet proves the one `move` a one-shot run stages for a directory rename. The committed
+receipts are `proofs/wasi/fixtures/proofs/notes-jet` and `drive-mv-dir-jet` (jets) and
+`proofs/wasi/fixtures/proofs/pipeline` (reference), each verified in `wasi-process-proof.test.ts`.
 
 The reference pays a fixed cost per module in the guest (hashing, metering, validating and
 compiling every executable with wasmi), which dominates small runs: about 1 M cycles for the
 1.4 KB `notes` and 40 M for the 121 KB `tool`. The jet's fixed cost is about 0.27 M cycles in
 posix/v1 (decoding the witness, hashing the executables and the drive pages, the statement).
-For a large program the jet needs 48 times fewer user cycles (30 times fewer in total, with
-paging) on `drive-cat`; for a tiny `no_std` one, 4 times. Building a jet takes 26 s once the guest's dependencies are compiled, and an
-independent rebuild of the `notes` jet under translator `0970f507…` reproduced its build record
-and image id (`0e3eb838…`). A run with children still needs the reference image.
+For a large program the jet needs 49 times fewer user cycles (31 times fewer in total, with
+paging) on `drive-cat`; for a tiny `no_std` one, 4 times. Building a jet takes 28 s once the guest's dependencies are compiled, and an
+independent rebuild of the `notes` jet under the same translator reproduced its build record
+and image id (`2f975426…`). A run with children still needs the reference image.
 
 **Differential.** `tools/wasi-process-proof.ts jet-differential` executes every proven case in the zkVM,
 on the reference image and on a jet built for its (module, memory limit). Each commits the runtime's
