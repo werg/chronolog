@@ -23,7 +23,7 @@ export const putGenesis = async (cas: ContentAddressedStore, genesis: Uint8Array
 
 /** Where a batch program finds what it needs on this device. */
 export interface BatchAccess {
-  /** The public key that made the log. */
+  /** The id of the key that made the log. */
   creator(): Promise<Uint8Array>
   /** Who reads the domain: `public`, or its group. */
   label(domain: string): FactLabel

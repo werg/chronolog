@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it } from 'vitest'
-import { authorId, bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
+import { KEY_SCHEME, authorId, bytesToHex, hexToBytes, utf8 } from '@chronolog/canonical'
 import { decodeEntry, showPart } from '@chronolog/kernel'
 import { ContentAddressedStore, MemoryBytesStore } from '@chronolog/records'
 import { QuickJsSandbox } from '@chronolog/materializer'
@@ -222,7 +222,7 @@ describe('a service that lies', () => {
     await app.caughtUp()
     return { shown, read: await app.query('notes', { all: false }).catch((error: unknown) => error) }
   }
-  const beside = (checkpoint: LogCheckpoint, authority?: Partial<LogCheckpoint>) => (right: Boot): Boot => ({ ...right, bestCheckpoints: {
+  const beside = (checkpoint: LogCheckpoint, authority?: Partial<LogCheckpoint>, by?: Key) => (right: Boot): Boot => ({ ...right, keys: [...right.keys, ...(by === undefined ? [] : [[KEY_SCHEME, by.publicKey] as const])], bestCheckpoints: {
     ...right.bestCheckpoints, app: { ...right.bestCheckpoints['app']!, ...checkpoint }, ...(authority === undefined ? {} : { authority: { ...right.bestCheckpoints['authority']!, ...authority } }),
   } })
 
@@ -231,7 +231,7 @@ describe('a service that lies', () => {
     const head = { log: hexToBytes(p.genesis.logId), domain: 'authority', by: authorId('ml-dsa-65', key.publicKey), at: p.now() }
     const { entry } = await signVote(key, head, [['say/0', 'signers_ask', { changes: [{ admit: key.id, lists: { roots: 1 } }], step: NO_STEP_SAID }]] as never)
     const { head: said, seed, parts, seal: { signatures } } = decodeEntry(entry)
-    return { ask: { head: said, key: key.publicKey, parts: [showPart(seed, parts, 0)], seal: { signatures: [signatures[0]!] } }, words: [], kinds: { [key.id]: 'device' } } as never
+    return { ask: { head: said, parts: [showPart(seed, parts, 0)], seal: { signatures: [signatures[0]!] } }, words: [], kinds: { [key.id]: 'device' } } as never
   }
 
   it('shows nobody a picture it made up, not for a moment', async () => {
@@ -240,11 +240,11 @@ describe('a service that lies', () => {
     expect((await shownBy(p, answer => answer)).shown).toMatchObject([{ pictures: [{ answers: [{ value: ['one'] }] }] }])
     const own = await saidBy(service, base, { picture: forged }), lies: Record<string, (answer: Boot) => Boot> = {
       'beside the right votes': beside({ ...right, picture: forged }),
-      'signed with its own key': beside(own),
-      'signed with its own key beside the right votes': beside({ ...right, picture: forged, votes: [...own.votes, ...right.votes] }),
-      'the other way around': beside({ ...right, picture: forged, votes: [...right.votes, ...own.votes] }),
-      'and called itself one who signs': beside(own, { steps: [await ownStep(p, service)] }),
-      'for a page of its own under this name': answer => ({ ...beside(own)(answer), genesis: { ...answer.genesis, creatorPublicKeyHex: service.publicKeyHex } }),
+      'signed with its own key': beside(own, undefined, service),
+      'signed with its own key beside the right votes': beside({ ...right, picture: forged, votes: [...own.votes, ...right.votes] }, undefined, service),
+      'the other way around': beside({ ...right, picture: forged, votes: [...right.votes, ...own.votes] }, undefined, service),
+      'and called itself one who signs': beside(own, { steps: [await ownStep(p, service)] }, service),
+      'for a page of its own under this name': answer => ({ ...beside(own, undefined, service)(answer), genesis: { ...answer.genesis, creator: service.id } }),
       'as the picture of another domain': answer => ({ ...answer, bestCheckpoints: { ...answer.bestCheckpoints, app: { ...answer.bestCheckpoints['app']!, domain: 'authority', votes: answer.bestCheckpoints['authority']!.votes, picture: forged } } }),
     }
     for (const [name, lie] of Object.entries(lies)) {

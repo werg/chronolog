@@ -1,3 +1,4 @@
+import type { WholeKey } from './log-keys.js'
 import { perfCounters } from '@chronolog/canonical'
 import { describe, expect, it, vi } from 'vitest'
 import { MemoryBytesStore } from '@chronolog/records'
@@ -248,7 +249,7 @@ describe('signals on the mesh and the relay', () => {
   }, 120_000)
 
   it('linked members that do not vote take the service\'s votes: a write on a page it votes on becomes final on both', async () => {
-    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterKeyHex, { slackMs: 300, intervalMs: 0 }) })
+    const page = await meshPage(2, { finality: service => notaryPolicy(service.info().voterId, { slackMs: 300, intervalMs: 0 }) })
     await expect.poll(() => page.network.links().length, { timeout: 30_000, interval: 100 }).toBe(1)
     const [writer, reader] = page.apps as [LogApplicationSession, LogApplicationSession]
     expect([writer.session.nextVoteDueAt(), reader.session.nextVoteDueAt()]).toEqual([null, null])
@@ -401,10 +402,10 @@ describe('signals on the mesh and the relay', () => {
     const refused = new Map<string, number>()
     const host = {
       address: service.address, ...Object.fromEntries(LOG_SERVICE_METHODS.map(m => [m, (...args: unknown[]) => (service[m] as (...a: unknown[]) => unknown)(...args)])),
-      relaySignalFrame: async (logId: string, frame: Uint8Array, to: string | null = null) => {
-        const author = verifyLogSignalFrame(frame, logId, id => [owner, visitor].find(who => who.id === id)?.publicKeyHex ?? null).author
+      relaySignalFrame: async (logId: string, frame: Uint8Array, ...rest: readonly [to?: string | null, keys?: readonly WholeKey[]]) => {
+        const author = verifyLogSignalFrame(frame, logId, id => [owner, visitor].find(who => who.id === id)?.publicKey ?? null).author
         sent.set(author, (sent.get(author) ?? 0) + 1)
-        try { return await service.relaySignalFrame(logId, frame, to) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
+        try { return await service.relaySignalFrame(logId, frame, ...rest) } catch (err) { refused.set(author, (refused.get(author) ?? 0) + 1); throw err }
       },
       watchSignals: service.watchSignals.bind(service),
     } as unknown as LogServiceApi

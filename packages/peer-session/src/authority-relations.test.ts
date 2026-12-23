@@ -125,7 +125,7 @@ const SAID: { readonly [R in Relation]: readonly Omit<Extract<AuthorityAssertion
   recover: [{ principalHex: ann }],
   display_name: [{ displayName: 'Ann' }, { displayName: null }],
   circle: [{ circle: circleId(ann, '01'.repeat(16)), keepers: [ann], members: [], gone: [] }, { circle: circleId(ann, '01'.repeat(16)), keepers: [], members: [ben], gone: [ann] }],
-  domain_finality: [{ domain: 'app', verifier: { verifier: 'anchor-quorum', policy: { signers: { keys: [whole] }, quorum: 'majority', slackMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } }],
+  domain_finality: [{ domain: 'app', verifier: { verifier: 'anchor-quorum', policy: { signers: { keys: [id] }, quorum: 'majority', slackMs: 1, intervalMs: 1, maxFutureSkewMs: 1 } } }],
   domain_privacy: [{ domain: 'app', privacy: DEFAULT_DOMAIN_PRIVACY }],
   domain_uses: [{ domain: 'app', uses: ['quickjs'] }],
   registry_entry: [{ registry: 'interpreter', name: 'other-js', ref: MODULE, profile: 'p' }, { registry: 'hook', name: 'own', ref: MODULE, profile: 'p', body: new Uint8Array([1, 2]) }],

@@ -635,7 +635,7 @@ and any two others accept, `a` and one other refuse (`v = 5`), and the three lig
 Counted in members, the three light signers (three of four) could refuse a fact that `a` and a
 lying light signer accepted on another replica.
 
-- A weight is a positive integer. A weight of 1 is written as the bare key, so each policy has one
+- A key is named by its id, and a weight is a positive integer. A weight of 1 is written as the bare id, so each policy has one
   encoding (`committeePolicy` writes it so). A role holder whom `keys` doesn't name weighs `roleWeight`, or 1.
 - Keys are distinct and weigh at most `MAX_SETTLEMENT_WEIGHT` (2^52) together: weights are JSON
   numbers in the genesis and the authority registers, and the sums stay exact. The verifier's byte
@@ -643,8 +643,8 @@ lying light signer accepted on another replica.
 - `committeePolicy` tolerates `floor((W - 1) / 3)` of lying weight unless told otherwise.
 
 A key listed in the policy needs no membership. It only votes. The genesis names no
-service's key by itself. A service that votes publishes its key (`LogService.info().voterKeyHex`),
-and a log creator who wants it puts that key in the policy.
+service by itself. A service that votes says who it is (`LogService.info().voterId`), and a log's
+creator who wants it puts that id in the policy. The whole key comes with its first vote.
 
 ### Offline signers, writers, joins and clocks
 

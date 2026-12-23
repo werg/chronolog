@@ -107,7 +107,7 @@ function setup(overrides?: Partial<AuthorityGenesis>) {
   const owner = createLogIdentity()
   const genesis: AuthorityGenesis = {
     logId: LOG,
-    creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
+    creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
     creatorAccountId: 'acct:owner',
     authorityRules: STANDARD_AUTHORITY_RULES_REF,
     roles: STANDARD_ROLES_REF,
@@ -933,7 +933,7 @@ describe('host actions need signed facts or signed requests', () => {
     const imp = { activator: owner, held: null, alias: 'self', sourceLogId: genesis.logId, viewName: 'v', cut: cut.cut }
     await expect(activateForeignImport(host, genesis.logId, imp)).rejects.toThrow(/not the source log genesis/u)
     // A genesis naming another creator (who signs the cuts) no longer hashes to the source log id
-    const swapped = { ...genesis, creatorPublicKeyHex: outsider.publicKeyHex }
+    const swapped = { ...genesis, creator: outsider.id }
     await expect(activateForeignImport(host, genesis.logId, { ...imp, sourceGenesis: swapped })).rejects.toThrow(
       /not the source log genesis/u,
     )
@@ -1642,7 +1642,7 @@ describe('delegation: grants a source log (a Home) lists', () => {
     expect(() => delegationViewEntries([{ deviceHex: 'not hex', role: 'reader' }])).toThrow(/AUTHORITY_MALFORMED/u)
     expect(delegationViewEntries([{ deviceHex: device.id, role: 'owner' }])).toHaveLength(1)
     // A genesis that does not hash to the source log id, a cut the source creator did not sign
-    expect(s.submit(s.owner, [{ ...importOf(s, h, cut, grants), sourceGenesis: { ...h.genesis, creatorPublicKeyHex: s.owner.publicKeyHex } }]))
+    expect(s.submit(s.owner, [{ ...importOf(s, h, cut, grants), sourceGenesis: { ...h.genesis, creator: s.owner.id } }]))
       .toMatchObject({ ok: false, code: 'AUTHORITY_MALFORMED' })
     const forged = { ...cut.cut, viewRoot: delegationViewRoot('delegation', [{ deviceHex: device.id, role: 'admin' }]) }
     expect(s.submit(s.owner, [{ ...importOf(s, h, cut, [{ deviceHex: device.id, role: 'admin' }]), cut: forged }]))
@@ -2280,7 +2280,7 @@ describe('evaluation work', () => {
       // A page of its own (the engine is kept per page), with n writers already in it
       const logId = n.toString(16).padStart(64, 'e')
       const genesis: AuthorityGenesis = {
-        logId, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
+        logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'acct:owner',
         authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF, grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
       }
       const regs = AuthorityRegisters.initial(genesis)
@@ -2318,7 +2318,7 @@ describe('evaluation work', () => {
     const logId = 'c'.repeat(64)
     const genesis: AuthorityGenesis = {
       logId,
-      creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex),
+      creator: owner.id, signers: genesisSigners(owner.publicKeyHex),
       creatorAccountId: 'owner',
       authorityRules: STANDARD_AUTHORITY_RULES_REF,
       roles: STANDARD_ROLES_REF,

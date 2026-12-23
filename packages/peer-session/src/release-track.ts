@@ -3,7 +3,7 @@
  * chunked pending-import assembly, private-channel confidentiality boundary, and deterministic
  * activation evaluation (docs/SOVEREIGN_UPDATES.md §4–§6).
  */
-import { bytesToHex, decodeUtf8, sha256Sync, utf8, principalOf } from '@chronolog/canonical'
+import { bytesToHex, decodeUtf8, isPrincipalId, sha256Sync, utf8, type PrincipalId } from '@chronolog/canonical'
 import { encodeKernelCbor } from '@chronolog/kernel'
 import {
   decodeProllyProof,
@@ -16,7 +16,6 @@ import {
 import { canonicalQuorumState, type QuorumState } from './log-signatures.js'
 
 const HEX64 = /^[0-9a-f]{64}$/u
-const PUBKEY_HEX = /^[0-9a-f]{3904}$/u
 const CAS_REF = /^cas:sha256-[0-9a-f]{64}$/u
 const TRACK_ID_RE = /^[a-z0-9][a-z0-9._:-]{0,63}$/u
 const KEY_SPEC_RE = /^[a-z0-9][a-z0-9._:/-]{0,127}\*?$/u
@@ -443,14 +442,14 @@ export function checkTrackedSubscriptionCompleteness(
 
 /** Derive the initial `QuorumState` (`authoritySeq: 0`) from a source log's verified genesis. */
 export function deriveInitialQuorumFromGenesis(sourceGenesis: {
-  readonly creatorPublicKeyHex: string
+  readonly creator: PrincipalId
   readonly authorityFinality?: { readonly policy?: unknown }
   readonly settlement?: unknown
 }, viewName?: string): QuorumState {
   // A page's settlement notary does not sign the creator's ordinary lookup views.
   // Channel streams use the genesis committee, including single-signer committees.
   if (viewName !== undefined && !viewName.startsWith('channel/')) {
-    return { authoritySeq: 0, signers: [principalOf(sourceGenesis.creatorPublicKeyHex)], threshold: 1 }
+    return { authoritySeq: 0, signers: [sourceGenesis.creator], threshold: 1 }
   }
   const rawPolicy = (sourceGenesis.authorityFinality?.policy ?? sourceGenesis.settlement) as
     | { readonly signers?: { readonly keys?: readonly unknown[] }; readonly quorum?: number | 'majority' }
@@ -460,9 +459,9 @@ export function deriveInitialQuorumFromGenesis(sourceGenesis: {
   // roles-only policy does (never to a count over some of its keys)
   const counted = rawPolicy && typeof rawPolicy === 'object' && Array.isArray(rawPolicy.signers?.keys) && rawPolicy.signers.keys.every(k => typeof k === 'string')
   if (counted && rawPolicy.signers.keys.length > 0) {
-    const validKeys = rawPolicy.signers.keys.filter((k): k is string => typeof k === 'string' && PUBKEY_HEX.test(k))
+    const validKeys = rawPolicy.signers.keys.filter((k): k is PrincipalId => typeof k === 'string' && isPrincipalId(k))
     if (validKeys.length > 0) {
-      const unique = [...new Set(validKeys.map(principalOf))].sort()
+      const unique = [...new Set(validKeys)].sort()
       const threshold = typeof rawPolicy.quorum === 'number' && Number.isSafeInteger(rawPolicy.quorum)
         ? Math.max(1, Math.min(unique.length, rawPolicy.quorum))
         : Math.floor(unique.length / 2) + 1
@@ -470,7 +469,7 @@ export function deriveInitialQuorumFromGenesis(sourceGenesis: {
       if (state !== null) return state
     }
   }
-  return { authoritySeq: 0, signers: [principalOf(sourceGenesis.creatorPublicKeyHex)], threshold: 1 }
+  return { authoritySeq: 0, signers: [sourceGenesis.creator], threshold: 1 }
 }
 
 /**

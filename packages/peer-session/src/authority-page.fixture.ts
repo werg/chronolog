@@ -35,7 +35,7 @@ export const only = (list: AuthorityAssertion): AuthorityAssertion[] => [list]
 export function page(overrides?: Partial<AuthorityGenesis>) {
   const [issuer, owner] = [createLogIdentity(), createLogIdentity()]
   const genesis: AuthorityGenesis = {
-    logId: LOG, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+    logId: LOG, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
     grants: [], trustedIssuers: [issuer.publicKeyHex], maxAttestationSkewMs: 300_000, ...overrides,
   }
   let regs = AuthorityRegisters.initial(genesis)

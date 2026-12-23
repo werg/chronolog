@@ -2,7 +2,7 @@ import { said, written, badlySigned } from './entries.fixture.js'
 import { CHRONOLOG_PROTOCOL } from '@chronolog/protocol'
 import { computeCasHash, ContentAddressedStore, DEFAULT_CAS_MAX_CHUNK_BYTES, encodeCasNode, MemoryBytesStore, type BytesStore } from '@chronolog/records'
 import { decodeEntry, encodeEntry, type DomainProgram } from '@chronolog/kernel'
-import { bytesToHex, perfCounters, type PrincipalId, utf8 } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, perfCounters, type PrincipalId, utf8 } from '@chronolog/canonical'
 import { clearMLDSA65Memo } from '@chronolog/protocol'
 import { describe, expect, it, vi } from 'vitest'
 import { LogApplicationSession } from './log-application.js'
@@ -796,12 +796,13 @@ describe('hosted log service', () => {
     const owner = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner })
     let seq = 0
+    const guest = createLogIdentity()
     const frame = (signer = owner) => {
       const issuedAtMs = Date.now()
       return signLogSignalFrame(signer.signingSeed, {
         logId, author: signer.id, session: 'ef'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
         topic: 'presence', to: null, body: { kind: 'clear', text: '"here"' },
-      }, signer === owner ? undefined : signer.publicKeyHex).bytes
+      }).bytes
     }
     const served = signalService(host)
     // A frame waits for a stream at most `timeoutMs` (here 300 ms) before it fails
@@ -814,14 +815,15 @@ describe('hosted log service', () => {
     served.state.hold = new Promise<void>(resolve => { release = resolve })
     const stop = new AbortController()
     const watching = client.watchSignals!(poll(), () => {}, stop.signal)
-    const early = client.relaySignalFrame!(logId, frame(), null)
+    const early = client.relaySignalFrame!(logId, frame(), null, [[KEY_SCHEME, owner.publicKey]])
     await new Promise(resolve => setTimeout(resolve, 20))
     release()
     await expect(early).resolves.toMatchObject({ seq: 1 })
     await expect(client.relaySignalFrame!(logId, frame(), null)).resolves.toMatchObject({ seq: 2 })
     expect(served.sockets[0]!.sent).toMatchObject([{ logId }, { relay: 1 }, { relay: 2 }])
     // The service's refusal is the call's
-    await expect(client.relaySignalFrame!(logId, frame(createLogIdentity()), null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    await expect(client.relaySignalFrame!(logId, frame(guest), null)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
+    await expect(client.relaySignalFrame!(logId, frame(guest), null, [[KEY_SCHEME, guest.publicKey]])).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     // A stream that closes before it answers a frame: the frame fails, and is not sent again by request
     served.state.dropRelays = true
     await expect(client.relaySignalFrame!(logId, frame(), null)).rejects.toThrow('SIGNAL_STREAM_CLOSED')
@@ -879,12 +881,12 @@ describe('hosted log service', () => {
       return signLogSignalFrame(signer.signingSeed, {
         logId, author: signer.id, session: 'cd'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
         topic: 'presence', to: null, body: { kind: 'clear', text: JSON.stringify(text) },
-      }, signer === guest ? guest.publicKeyHex : undefined).bytes
+      }).bytes
     }
     const poll = () => signHostRequest({ to: HERE, action: 'signal_poll', logId, signer: guest, issuedAtMs: Date.now(), body: {} })
     const hello = send(owner, 'hello')
     await host.relaySignalFrame(logId, hello, null)
-    await expect(host.relaySignalFrame(logId, send(guest, 'here'), null)).resolves.toMatchObject({ seq: 2 })
+    await expect(host.relaySignalFrame(logId, send(guest, 'here'), null, [[KEY_SCHEME, guest.publicKey]])).resolves.toMatchObject({ seq: 2 })
     const signals = [{ from: owner.id, payload: { f: hello } }]
     await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: guest.id, cursor: 2, signals })
     expect(await host.service.canReadLog(logId, guest.id)).toBe(true)
@@ -897,12 +899,12 @@ describe('hosted log service', () => {
     const outsider = createLogIdentity()
     const { logId } = await createLog(host, { creator: owner, initialAuthority: admitAs(member.publicKeyHex, 'reader') })
     let seq = 0
-    const frame = (signer: LogPrincipalIdentity, to: PrincipalId | null, signedLogId = logId, withKey?: LogPrincipalIdentity['publicKeyHex']) => {
+    const frame = (signer: LogPrincipalIdentity, to: PrincipalId | null, signedLogId = logId) => {
       const issuedAtMs = Date.now()
       return signLogSignalFrame(signer.signingSeed, {
         logId: signedLogId, author: signer.id, session: 'ab'.repeat(16), seq: ++seq, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
         topic: 'chat', to, body: { kind: 'clear', text: '"hi"' },
-      }, withKey).bytes
+      }).bytes
     }
     const poll = () => signHostRequest({ to: HERE, action: 'signal_poll', logId, signer: member, issuedAtMs: Date.now(), body: {} })
     // Addressed to the member: relayed to it, as the frame itself
@@ -922,7 +924,7 @@ describe('hosted log service', () => {
     await expect(host.relaySignalFrame(logId, forged, null)).rejects.toThrow('SIGNAL_REQUEST_INVALID')
     await expect(host.relaySignalFrame(logId, frame(owner, null, 'f'.repeat(64)), null)).rejects.toThrow('SIGNAL_REQUEST_INVALID')
     await expect(host.relaySignalFrame(logId, frame(outsider, null), null)).rejects.toThrow('SIGNAL_AUTHOR_UNKNOWN')
-    await expect(host.relaySignalFrame(logId, frame(outsider, null, logId, outsider.publicKeyHex), null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    await expect(host.relaySignalFrame(logId, frame(outsider, null), null, [[KEY_SCHEME, outsider.publicKey]])).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     // Another one to the member
     const again = frame(owner, member.id)
     await expect(host.relaySignalFrame(logId, again, member.id)).resolves.toMatchObject({ seq: 3 })
@@ -964,8 +966,8 @@ describe('hosted log service', () => {
     const frame = signLogSignalFrame(signer.signingSeed, {
       logId, author: signer.id, session: 'ef'.repeat(16), seq: 1, issuedAtMs, expiresAtMs: issuedAtMs + 30_000,
       topic: 'presence', to: null, body: { kind: 'clear', text: '"here"' },
-    }, signer.publicKeyHex).bytes
-    await expect(host.relaySignalFrame(logId, frame, null)).rejects.toThrow('SIGNAL_UNAUTHORIZED')
+    }).bytes
+    await expect(host.relaySignalFrame(logId, frame, null, [[KEY_SCHEME, signer.publicKey]])).rejects.toThrow('SIGNAL_UNAUTHORIZED')
     if (!privateDefault && !suspended) {
       await expect(host.service.authorizeSignalWatch(poll())).resolves.toMatchObject({ signerHex: signer.id, signals: [] })
       expect(await host.service.canReadLog(logId, signer.id)).toBe(true)

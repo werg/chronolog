@@ -1,80 +1,82 @@
 /**
- * The keys behind the ids (docs/ENTRY_FORMAT.md §4). Everybody on a log is named by a key's id, 32 bytes, and whoever checks a
- * signature needs the key itself, 1,952. So each device and the service keep one for each log: `id → [scheme, key]`.
- *
- * A key comes in with what it signed, once the signature held (`add`, `learn`), or by asking whoever has it, hashed against the id
- * that was asked for (`takeAnswer`). Keys that arrive beside something unchecked are there for that alone (`beside`).
- *
- * No key is taken out yet: one may go when nothing signed by it is kept any more, and no checkpoint names its id.
+ * The keys of a log's people that a device has, by their ids. What they signed travels without (`keysBeside`), and whoever
+ * lacks one all the same asks for it by id. A key comes in with what it signed, once the signature held (`add`, `pass`), or by asking
+ * whoever has it, hashed against the id that was asked for (`takeAnswer`).
  */
-import { KEY_SCHEME, bytesToHex, equalBytes, hexToBytes, principalIdHexSync, principalOf, type KeyHex, type PrincipalId } from '@chronolog/canonical'
+import { KEY_SCHEME, bytesToHex, principalIdHexSync, type PrincipalId } from '@chronolog/canonical'
+import { decodeKernelCbor, encodeKernelCbor, idOfKey, type KeyOf, type WholeKey } from '@chronolog/kernel'
 import { MLDSA65_PUBLIC_KEY_BYTES } from '@chronolog/protocol'
+import type { ContentAddressedStore } from '@chronolog/records'
+
+export { idOfKey, keysBeside, wholeKeys, type KeyOf, type WholeKey } from '@chronolog/kernel'
 
 /** Most ids one question names. */
 export const MAX_KEYS_ASKED = 256
+/** So many keys are here only in passing: the oldest go, since they can be read or asked for again. */
+const MAX_PASSING = 4096
 
-/** A whole key as it is stored and sent. */
-export type WholeKey = readonly [scheme: string, key: Uint8Array]
+const hexOf = (id: Uint8Array | string): PrincipalId => (typeof id === 'string' ? id : bytesToHex(id)) as PrincipalId
 
-/** The id of a whole key, or null where it is none of a scheme that is known here. */
-export function idOfKey(raw: unknown): PrincipalId | null {
-  if (!Array.isArray(raw) || raw.length !== 2) return null
-  const [scheme, key] = raw as readonly unknown[]
-  return scheme === KEY_SCHEME && key instanceof Uint8Array && key.length === MLDSA65_PUBLIC_KEY_BYTES ? principalIdHexSync(key) : null
-}
-
-/** Something that has keys by their ids: null says that this one isn't here, which is no judgement of what it signed. */
-export interface KeySource { readonly get: (id: string) => KeyHex | null }
-
-export class LogKeys implements KeySource {
-  readonly #keys = new Map<PrincipalId, KeyHex>()
-  /** The last key heard of those that begin with the same eight bytes. */
-  readonly #heard = new Map<bigint, Uint8Array>()
+export class LogKeys {
+  readonly #kept = new Map<PrincipalId, Uint8Array>()
+  readonly #passing = new Map<PrincipalId, Uint8Array>()
   readonly #keep: (id: PrincipalId, key: WholeKey) => void
 
+  /** `keep`: called once with each key that is here for good (`add`). */
   constructor(keep: (id: PrincipalId, key: WholeKey) => void = () => undefined) { this.#keep = keep }
 
   /** What the store had: nothing is written again. */
   restore(keys: Iterable<WholeKey>): void {
-    for (const key of keys) { const id = idOfKey(key); if (id !== null) this.#keys.set(id, bytesToHex(key[1]) as KeyHex) }
+    for (const key of keys) { const id = idOfKey(key); if (id !== null) this.#kept.set(id, key[1]) }
   }
 
-  get = (id: string): KeyHex | null => this.#keys.get(id as PrincipalId) ?? null
+  readonly get: KeyOf = id => { const hex = hexOf(id); return this.#kept.get(hex) ?? this.#passing.get(hex) ?? null }
+
+  /** Whether the key of `id` is here for good. */
+  stays(id: Uint8Array | string): boolean { return this.#kept.has(hexOf(id)) }
 
   /** Those of `ids` that aren't here. */
-  lacks(ids: Iterable<PrincipalId>): PrincipalId[] { return [...new Set(ids)].filter(id => !this.#keys.has(id)) }
+  lacks(ids: Iterable<Uint8Array | string>): PrincipalId[] { return [...new Set([...ids].map(hexOf))].filter(id => this.get(id) === null) }
 
-  /** `add` for the key as an entry has it: most entries come from somebody who is known, so that costs a look and no hash. */
-  learn(key: Uint8Array): void {
-    if (key.length !== MLDSA65_PUBLIC_KEY_BYTES) return
-    const at = new DataView(key.buffer, key.byteOffset, 8).getBigUint64(0), known = this.#heard.get(at)
-    if (known !== undefined && equalBytes(known, key)) return
-    this.#heard.set(at, key.slice())
-    this.add(bytesToHex(key))
-  }
-
-  /** Keep the key of something whose signature held. Returns its id. */
-  add(keyHex: string): PrincipalId {
-    const id = principalOf(keyHex)
-    if (!this.#keys.has(id) && keyHex.length === MLDSA65_PUBLIC_KEY_BYTES * 2) {
-      this.#keys.set(id, keyHex as KeyHex)
-      this.#keep(id, [KEY_SCHEME, hexToBytes(keyHex)])
+  /** Keep the key of something that stays here and whose signature held. Returns its id. */
+  add(key: Uint8Array): PrincipalId {
+    const id = principalIdHexSync(key)
+    if (!this.#kept.has(id) && key.length === MLDSA65_PUBLIC_KEY_BYTES) {
+      const own = key.slice()
+      this.#passing.delete(id)
+      this.#kept.set(id, own)
+      this.#keep(id, [KEY_SCHEME, own])
     }
     return id
   }
 
-  /** Keys that came with something not checked yet: they are here for that, and one stays only once it was added. */
-  beside(sent: Iterable<WholeKey>): KeySource {
-    const found = new Map<string, KeyHex>()
-    for (const key of sent) { const id = idOfKey(key); if (id !== null) found.set(id, bytesToHex(key[1]) as KeyHex) }
-    return { get: id => this.get(id) ?? found.get(id) ?? null }
+  /** The same of something that is gone in a moment, such as a live signal: only the newest of these stay, and nothing is stored. */
+  pass(key: Uint8Array): PrincipalId {
+    const id = principalIdHexSync(key)
+    if (this.get(id) !== null || key.length !== MLDSA65_PUBLIC_KEY_BYTES) return id
+    if (this.#passing.size >= MAX_PASSING) this.#passing.delete(this.#passing.keys().next().value!)
+    this.#passing.set(id, key.slice())
+    return id
   }
 
-  /** Keep what was asked for by id, and nothing else that an answer holds. Returns how many came. */
-  takeAnswer(asked: readonly PrincipalId[], answer: readonly WholeKey[]): number {
-    const wanted = new Set(this.lacks(asked))
-    let came = 0
-    for (const key of answer) { const id = idOfKey(key); if (id !== null && wanted.delete(id)) { this.add(bytesToHex(key[1])); came += 1 } }
+  /** Take what was asked for by id, and nothing else that an answer holds. `stays`: whether something kept here needs it. Returns which came. */
+  takeAnswer(asked: Iterable<PrincipalId>, answer: readonly WholeKey[], stays: (id: PrincipalId) => boolean = () => true): PrincipalId[] {
+    const open = new Set(asked), came: PrincipalId[] = []
+    for (const key of answer.slice(0, MAX_KEYS_ASKED)) {
+      const id = idOfKey(key)
+      if (id === null || !open.delete(id)) continue
+      came.push(stays(id) ? this.add(key[1]) : this.pass(key[1]))
+    }
     return came
   }
+}
+
+/** Store keys as content, one node each: what is made to be shown to others names them once, however often they signed in it. Returns their hashes, sorted. */
+export const putKeys = async (cas: ContentAddressedStore, keys: readonly WholeKey[]): Promise<string[]> =>
+  [...new Set(await Promise.all(keys.map(key => cas.put(encodeKernelCbor(key), [], 'public'))))].sort()
+
+/** A key from such a node, or null where it holds something else. */
+export function keyInNode(bytes: Uint8Array): WholeKey | null {
+  const key: unknown = decodeKernelCbor(bytes)
+  return idOfKey(key) === null ? null : key as WholeKey
 }

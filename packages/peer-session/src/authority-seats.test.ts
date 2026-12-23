@@ -485,7 +485,7 @@ describe('what a change writes', () => {
   const measure = (n: number) => {
     const owner = createLogIdentity(), logId = n.toString(16).padStart(64, 'c')
     const genesis: AuthorityGenesis = {
-      logId, creatorPublicKeyHex: owner.publicKeyHex, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
+      logId, creator: owner.id, signers: genesisSigners(owner.publicKeyHex), creatorAccountId: 'owner', authorityRules: STANDARD_AUTHORITY_RULES_REF, roles: STANDARD_ROLES_REF,
       grants: [], trustedIssuers: [], maxAttestationSkewMs: 300_000,
     }
     let regs = AuthorityRegisters.initial(genesis), at = START, from = performance.now()

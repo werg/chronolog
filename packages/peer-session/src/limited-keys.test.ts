@@ -18,7 +18,7 @@ const codeOf = (p: Promise<unknown>): Promise<string> => p.then(() => 'done', (e
 async function page(held: ReadonlySet<string> = new Set()) {
   const service = createLogIdentity(), host = new LogService({ identity: service, store: new MemoryBytesStore(), suspendedAccount: (_, account) => held.has(account) }), [owner, key] = [createLogIdentity(), generateEpochKey()]
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 2_500, intervalMs: 0 }), creator: owner, creatorAccountId: 'acct:owner', trustedIssuers: [service.publicKeyHex],
+    finality: notaryPolicy(host.info().voterId, { slackMs: 2_500, intervalMs: 0 }), creator: owner, creatorAccountId: 'acct:owner', trustedIssuers: [service.publicKeyHex],
     grants: [{ subject: `acct:${ANN}`, role: 'writer', target: 'page' }, { subject: `acct:${BEN}`, role: 'writer', target: 'page' }],
     domains: [{ domain: 'app', privacy: { content: { group: TEAM } }, isDefaultDomain: true, topics: ['notes', 'plans'] }], initialGroups: [groupEpoch(TEAM, key)],
   })

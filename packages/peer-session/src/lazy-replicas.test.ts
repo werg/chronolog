@@ -56,7 +56,7 @@ export default {
 async function pageLog(context: TestContext, reducer: string, descriptorOf: (app: LogApplicationSession) => Promise<string>, ownerSandbox?: QuickJsSandbox) {
   const host = new LogService({ origins: ['https://example.test'], identity: createLogIdentity(), store: new MemoryBytesStore() })
   const owner = createLogIdentity()
-  const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
+  const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
     { domain: 'os', isDefaultDomain: true, topics: ['process'] },
   ] })
   const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0,
@@ -313,7 +313,7 @@ describe('lazy against eager replicas', () => {
   it('a replica reads a header of a large file for a few nodes, asks whether content exists for its root only, and reads the same bytes as a full read', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['files'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -351,7 +351,7 @@ describe('lazy against eager replicas', () => {
   it('a feed reads its tail and then only what is new, wakes for its own topics, rests while paused, and a change hashes no state nobody reads', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['chat', 'pipe'] },
       { domain: 'misc', isDefaultDomain: false, topics: ['other'] },
     ] })
@@ -432,7 +432,7 @@ describe('lazy against eager replicas', () => {
   it('a write carries a signed preview that readers list for nothing and fetch alone when they show it, and that is never state', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })
@@ -483,7 +483,7 @@ describe('lazy against eager replicas', () => {
   it('a write for the fork family carries its preview itself', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['windows', 'other', 'third'] },
     ] })
     const app = await LogApplicationSession.open({ genesis, identity: owner, host, store: new MemoryBytesStore(), syncIntervalMs: 0, writeTarget: 'family' })
@@ -533,7 +533,7 @@ describe('lazy against eager replicas', () => {
   it('writes a late edit again beside newer writes to other records, and before a newer one of its own to the same record', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['notes'] },
     ] })
     const store = new MemoryBytesStore()
@@ -579,7 +579,7 @@ describe('lazy against eager replicas', () => {
   it('rewrites late offline commands in author order after reopening a hash-keyed store', async context => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const owner = createLogIdentity()
-    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterKeyHex, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
+    const genesis = await createLog(host, { finality: notaryPolicy(host.info().voterId, { slackMs: SLACK_MS, intervalMs: 0 }), creator: owner, creatorAccountId: 'owner', domains: [
       { domain: 'os', isDefaultDomain: true, topics: ['windows'] },
     ] })
     const store = new MemoryBytesStore()

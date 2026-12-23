@@ -21,7 +21,7 @@ async function page(options: { readonly approvers: Approvers; readonly ben?: boo
   const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
   const [ada, ben, cem] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
   const genesis = await createLog(host, {
-    finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, grants: [],
+    finality: notaryPolicy(host.info().voterId, { slackMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, grants: [],
     trustedIssuers: options.keysOnly === true ? [] : [host.identity.publicKeyHex], domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
   })
   const rules = authorityGenesisOf(genesis)
@@ -172,7 +172,7 @@ describe('a recovery code belongs to one person', () => {
     const host = new LogService({ identity: createLogIdentity(), store: new MemoryBytesStore() })
     const [ada, phone, code] = [createLogIdentity(), createLogIdentity(), createLogIdentity()]
     const genesis = await createLog(host, {
-      finality: notaryPolicy(host.info().voterKeyHex, { slackMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, trustedIssuers: [host.identity.publicKeyHex],
+      finality: notaryPolicy(host.info().voterId, { slackMs: 60_000, intervalMs: 0 }), creator: ada, creatorAccountId: ADA, trustedIssuers: [host.identity.publicKeyHex],
       domains: [{ domain: 'app', isDefaultDomain: true, topics: ['book'] }],
     })
     const open = async (identity: LogPrincipalIdentity) => LogApplicationSession.open({ genesis, identity, host, store: new MemoryBytesStore(), syncIntervalMs: 0 })

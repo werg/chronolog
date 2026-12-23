@@ -149,7 +149,7 @@ export interface DomainLogGenesis {
   readonly logId: string
   /** 32 random bytes (hex) that the parts' salts are made of: whoever is shown one part learns nothing of the others. */
   readonly seed: string
-  readonly creatorPublicKeyHex: string
+  readonly creator: PrincipalId
   readonly createdAtMs: number
   /** The authority rule set the log starts under (a CAS ref: `STANDARD_AUTHORITY_RULES_REF`). */
   readonly authorityRules: string
@@ -294,6 +294,10 @@ export interface PublishedCheckpoint extends LogCheckpoint {
   readonly state: string | null
 }
 export type BootCheckpoint = LogCheckpoint
+/** A checkpoint in an answer that has votes of its domain as well: those that are in both stand there, whole, and only their copies' names here (`checkpointWhole`). */
+export interface OfferedCheckpoint extends LogCheckpoint {
+  readonly among?: readonly string[]
+}
 export interface BootResponse {
   /** The whole keys of who signed the entries and votes here, each once. */
   readonly keys: readonly WholeKey[]
@@ -313,7 +317,7 @@ export interface BootResponse {
    */
   readonly votes: Readonly<Record<string, readonly StoredLogEntry[]>>
   readonly voteCursors: Readonly<Record<string, string>>
-  readonly bestCheckpoints: Readonly<Record<string, LogCheckpoint | null>>
+  readonly bestCheckpoints: Readonly<Record<string, OfferedCheckpoint | null>>
   /** The content those checkpoints consist of, as `getContent` answers for it, for the domains a device has no cursor in: it starts from them without asking again. What is missing here is fetched as any content. */
   readonly content: readonly TransferredCasNode[]
   readonly authenticated: boolean
@@ -371,7 +375,8 @@ export type SubmitEntryResult =
     }
   | {
       readonly ok: false
-      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'
+      /** `KEY_NEEDED`: it came without the key of somebody who signed it, and doesn't hold with what the service has. It is to come again with the keys. */
+      readonly code: 'UNAUTHORIZED' | 'PRINCIPAL_SUSPENDED' | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'UNKNOWN_DOMAIN' | 'UNKNOWN_LOG' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'
         | FamilyRefusal
       readonly reason: string
     }
@@ -466,7 +471,7 @@ export interface RelayedSignal {
 export interface LogServiceInfo {
   readonly nowMs: number
   /** The key the service votes with, for logs whose settlement policy lists it (`notaryPolicy`). */
-  readonly voterKeyHex?: string
+  readonly voterId?: string
   /** The key the service signs guest join attestations with (a log's default `trustedIssuers`). */
   readonly issuerPublicKeyHex?: string
 }
@@ -503,7 +508,7 @@ export interface StartingEpochKey {
 export type AuthorityFactResult =
   /** `standing`: how the author stands now, where it has no right to read the log (`LogService.standing`). */
   | { readonly ok: true; readonly entry: EntryReceipt; readonly factId: string; readonly authorityPage?: PullAfterResponse; readonly deduplicated?: boolean; readonly standing?: LogStanding }
-  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
+  | { readonly ok: false; readonly code: AuthorityRejection | 'ENTRY_INVALID' | 'INVALID_SIGNATURE' | 'KEY_NEEDED' | 'DUPLICATE_FACT' | 'LOCKBOX_REJECTED' | 'CONTENT_UNAVAILABLE' | 'BEFORE_GENESIS'; readonly reason: string }
   | { readonly ok: false; readonly code: 'FACT_FROM_FUTURE'; readonly retryAtMs: number; readonly reason: string }
   /** By a key that is not on the page, whose clock is behind: it dates the fact by `nowMs` and sends it again. */
   | { readonly ok: false; readonly code: 'FACT_STALE'; readonly nowMs: number; readonly reason: string }

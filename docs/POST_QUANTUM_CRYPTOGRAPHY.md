@@ -197,7 +197,7 @@ bundles; downstream archive and deployment qualification remains separate.
 Re-measure signature generation/verification, browser startup and replay,
 signal rates, Worker CPU use, package bytes and storage. Measure full member
 records and evidence, not only raw signature size: ML-DSA public keys appear in
-rosters, operation authors, maps and proofs. Revisit control-operation limits,
+certificates, exports and what a new reader is sent, each once. Revisit control-operation limits,
 topic-state limits, HTTP/body/header limits, replication frames, snapshots and
 large-group rotations using realistic workloads. Pre-change timings and
 thousand-member size figures do not qualify the new format. Keep rejection
